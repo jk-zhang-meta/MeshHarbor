@@ -4994,6 +4994,8 @@ mod tests {
             relay_home: None,
             warm_relay_endpoint: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -5588,6 +5590,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         let np_b = mk_np(
             &kp_b,

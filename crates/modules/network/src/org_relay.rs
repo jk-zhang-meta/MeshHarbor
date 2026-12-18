@@ -3182,6 +3182,9 @@ async fn probe_targets_inner(
             overlay_ip: &node.overlay_ip,
             approved_routes: &relay_routes,
         };
+        if agent.external_contained {
+            continue;
+        }
         let relay_zone = agent_zone(state, &agent).filter(|z| addresses_agree(state, node, *z));
         let granted = agent.peer_relay_policy.serve
             && evaluate_overlay(&acl.policies, &src, relay_ref).visible;
@@ -3856,6 +3859,9 @@ async fn plan_mint_candidates_with_trial_diagnostics(
         if state.org_relay.sessions_on_relay(relay_id) >= limits::MAX_SESSIONS_PER_RELAY
             && !reuse.is_some_and(|session| session.relay_nodes().any(|node| node == relay_id))
         {
+            continue;
+        }
+        if agent.external_contained {
             continue;
         }
         // Gate 2 — BOTH members must be granted this relay; each binds to it.

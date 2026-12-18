@@ -3808,8 +3808,29 @@ pub async fn lookup_agent_personal_owner(
     .flatten()
 }
 
-/// Collect the set of temporary/invited agent IDs currently active in `tenant_id`.
-async fn collect_temporary_agent_ids(
+/// Fail-closed check for whether `agent_id` is forbidden from Smart Mesh VPN
+/// roles (temporary/invited OR persistently externally contained).
+pub(crate) async fn is_agent_vpn_restricted(state: &NetworkState, agent_id: ObjectId) -> bool {
+    if !matches!(
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id).await,
+        Ok(None)
+    ) {
+        return true;
+    }
+    !matches!(
+        meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            agent_id,
+            meshharbor_id::now_ms_truncated(),
+        )
+        .await,
+        Ok(false)
+    )
+}
+
+/// Collect the set of temporary/invited AND externally contained agent IDs
+/// currently active in `tenant_id`. Fails closed on containment query errors.
+pub(crate) async fn collect_temporary_agent_ids(
     state: &NetworkState,
     tenant_id: ObjectId,
     live_nodes: &[OverlayNode],
@@ -3822,6 +3843,32 @@ async fn collect_temporary_agent_ids(
             temp.insert(agent_id);
         }
     }
+    // External-Access Zero-Trust Containment: exclude all externally contained
+    // (receive-only) devices from Smart Mesh VPN roles, topology, and transit.
+    match meshharbor_core::containment::contained_agents_in_tenant(
+        &state.core,
+        tenant_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await
+    {
+        Ok(facts) => {
+            for (aid, fact) in facts {
+                if fact.contained {
+                    temp.insert(aid);
+                }
+            }
+        }
+        Err(_) => {
+            // Fail closed: treat every agent node in `live_nodes` as restricted.
+            for n in live_nodes {
+                if let NodeRef::Agent { agent_id } = n.node_ref {
+                    temp.insert(agent_id);
+                }
+            }
+            return temp;
+        }
+    }
     // Also cross-check active device-invite grants for agents in this tenant so
     // an invited device that hasn't stamped `OverlayNode.temporary` yet is still rejected.
     if let Ok(agents) = state
@@ -3832,6 +3879,10 @@ async fn collect_temporary_agent_ids(
     {
         for a in agents {
             let Some(aid) = a.id else { continue };
+            if a.external_contained {
+                temp.insert(aid);
+                continue;
+            }
             if temp.contains(&aid) {
                 continue;
             }
@@ -4740,12 +4791,7 @@ pub async fn push_topology_for_users_local(
                     gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
 
                 for (agent_id, caps) in connected {
-                    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
+                    if is_agent_vpn_restricted(state, agent_id).await {
                         continue;
                     }
                     let node = state
@@ -4891,12 +4937,7 @@ pub async fn push_topology_for_users_local(
         if !caps.gateway && !cross_tenant_targets.contains(&agent.owner_user_id) {
             continue;
         }
-        if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        if is_agent_vpn_restricted(state, agent_id).await {
             continue;
         }
         let node = state
@@ -4997,12 +5038,7 @@ pub async fn push_vpn_topology_to_agent(
     else {
         return false;
     };
-    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    if is_agent_vpn_restricted(state, agent_id).await {
         return false;
     }
     let node = state
@@ -5307,13 +5343,8 @@ pub async fn reconcile_agent_on_connect(
         return;
     };
 
-    // Invited/temporary devices unconditionally receive no VPN grants/configs.
-    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    // Invited/temporary and externally contained devices unconditionally receive no VPN grants/configs.
+    if is_agent_vpn_restricted(state, agent_id).await {
         return;
     }
     let node = state
@@ -5545,13 +5576,8 @@ pub async fn handle_gateway_status(
     core_version: Option<String>,
     tls_fallback_enabled: bool,
 ) {
-    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        warn!(agent = %agent_id, "vpn: ignoring gateway_status from temporary invited agent");
+    if is_agent_vpn_restricted(state, agent_id).await {
+        warn!(agent = %agent_id, "vpn: ignoring gateway_status from temporary or externally contained agent");
         return;
     }
 
@@ -5656,13 +5682,8 @@ pub async fn handle_usage_report(
     if records.is_empty() && node_carrier.is_none() {
         return;
     }
-    if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        warn!(agent = %agent_id, "vpn: ignoring usage_report from temporary invited agent");
+    if is_agent_vpn_restricted(state, agent_id).await {
+        warn!(agent = %agent_id, "vpn: ignoring usage_report from temporary or externally contained agent");
         return;
     }
 
@@ -9596,5 +9617,93 @@ mod tests {
             .expect("sh entry");
         assert_eq!(sh_entry.name, "sh-iplc-01");
         assert_eq!(sh_entry.display_name.as_deref(), Some("IPLC(SH-TYO)"));
+    }
+
+    #[test]
+    fn external_contained_permanent_agent_is_excluded_from_vpn_topology_and_gateway_mgmt() {
+        let tid = ObjectId::new();
+        let admin_uid = ObjectId::new();
+
+        let trusted_exit_nid = ObjectId::new();
+        let trusted_exit_aid = ObjectId::new();
+        let contained_exit_nid = ObjectId::new();
+        let contained_exit_aid = ObjectId::new();
+
+        let mut trusted_exit =
+            mk_vpn_node(tid, "hk-exit", "100.64.0.20", VpnNodeRole::Exit, Some("HK"), false);
+        trusted_exit.id = Some(trusted_exit_nid);
+        trusted_exit.node_ref = NodeRef::Agent {
+            agent_id: trusted_exit_aid,
+        };
+
+        let mut contained_exit =
+            mk_vpn_node(tid, "shared-exit", "100.64.0.21", VpnNodeRole::Exit, Some("US"), false);
+        contained_exit.id = Some(contained_exit_nid);
+        contained_exit.node_ref = NodeRef::Agent {
+            agent_id: contained_exit_aid,
+        };
+
+        let live_nodes = vec![trusted_exit, contained_exit];
+        // `collect_temporary_agent_ids` unions externally contained agent IDs into this set.
+        let restricted_agents = HashSet::from([contained_exit_aid]);
+        let secret = [0x22u8; 32];
+
+        // 1. Trusted admin gets only the trusted exit; contained exit is excluded.
+        let trusted_topo = build_topology_payload_pure_with_carrier_and_names(
+            tid,
+            admin_uid,
+            true,
+            false,
+            &secret,
+            1_760_000_000_000,
+            None,
+            &live_nodes,
+            &restricted_agents,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            vec![],
+            0,
+            Some("CN"),
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(trusted_topo.exits.len(), 1);
+        assert_eq!(trusted_topo.exits[0].node_id, trusted_exit_nid.to_hex());
+
+        // 2. Contained caller (even VPN admin!) gets zero VPN exits/entries and empty entitlements.
+        let contained_caller_topo = build_topology_payload_pure_with_carrier_and_names(
+            tid,
+            admin_uid,
+            true,
+            true, // caller_is_temporary / restricted
+            &secret,
+            1_760_000_000_000,
+            None,
+            &live_nodes,
+            &restricted_agents,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            vec![],
+            0,
+            Some("CN"),
+            &HashMap::new(),
+            None,
+        );
+        assert!(contained_caller_topo.exits.is_empty());
+        assert!(contained_caller_topo.entries.is_empty());
+
+        // 3. Contained device can NEVER be managed as a remote VPN gateway even by tenant owner.
+        assert!(!can_manage_vpn_gateway(
+            admin_uid,
+            admin_uid,
+            permissions::ADMINISTRATOR,
+            admin_uid,
+            Some(admin_uid),
+            true,
+        ));
     }
 }

@@ -139,13 +139,19 @@ async fn resolve_agent_caller(
     let grant = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent.agent_id)
         .await
         .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        agent.agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
     let node = state
         .overlay_nodes
         .find_live_by_agent(agent.tenant_id, agent.agent_id)
         .await?;
-    if grant.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    if grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
         return Err(ApiError::Forbidden(
-            "invited/guest (temporary) devices are forbidden from accessing org services"
+            "invited/guest or externally contained (receive-only) devices are forbidden from accessing org services"
                 .to_string(),
         ));
     }
@@ -828,7 +834,13 @@ async fn resolve_via_gateway(
     let grant = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
         .await
         .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
-    let is_temporary = node.temporary.is_some() || grant.is_some();
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
+    let is_temporary = node.temporary.is_some() || grant.is_some() || contained;
     Ok((
         node,
         agent_id,

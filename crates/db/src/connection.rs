@@ -13,6 +13,10 @@ use tracing::{info, warn};
 /// Embedded initial PostgreSQL 17 schema DDL (idempotent).
 pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
 
+/// Embedded External-Access Zero-Trust Containment DDL + backfill (idempotent).
+pub const EXTERNAL_CONTAINMENT_MIGRATION_SQL: &str =
+    include_str!("../migrations/0002_external_containment.sql");
+
 /// Single-block invariant index name toggled by [`Database::ensure_multi_block_index`].
 pub const OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX: &str = "uq_overlay_blocks_single_assigned";
 
@@ -313,9 +317,15 @@ impl Database {
                 let _ = sqlx::query("SET client_min_messages = warning")
                     .execute(&mut *conn)
                     .await;
-                let res = sqlx::raw_sql(INITIAL_MIGRATION_SQL)
+                let res = match sqlx::raw_sql(INITIAL_MIGRATION_SQL)
                     .execute(&mut *conn)
-                    .await;
+                    .await
+                {
+                    Ok(_) => sqlx::raw_sql(EXTERNAL_CONTAINMENT_MIGRATION_SQL)
+                        .execute(&mut *conn)
+                        .await,
+                    Err(e) => Err(e),
+                };
                 let _ = sqlx::query("RESET client_min_messages")
                     .execute(&mut *conn)
                     .await;
@@ -436,5 +446,34 @@ mod tests {
             derive_db_name_from_url("postgres://u:p@host:5432"),
             "meshharbor"
         );
+    }
+
+    #[test]
+    fn external_containment_migration_guards_historical_backfill_once_via_schema_migrations() {
+        let sql = EXTERNAL_CONTAINMENT_MIGRATION_SQL;
+        let create_table_pos = sql
+            .find("CREATE TABLE IF NOT EXISTS schema_migrations")
+            .expect("0002 must create schema_migrations ledger table");
+        let guard_pos = sql
+            .find("IF NOT EXISTS (")
+            .expect("0002 must wrap historical backfill in once-only IF NOT EXISTS guard");
+        let first_update_pos = sql
+            .find("UPDATE agents a")
+            .expect("0002 must contain agent backfill UPDATE");
+        let last_update_pos = sql
+            .rfind("UPDATE agents a")
+            .expect("0002 must contain sibling backfill UPDATE");
+        let insert_marker_pos = sql
+            .find("INSERT INTO schema_migrations (id)")
+            .expect("0002 must atomically record backfill completion");
+        let end_if_pos = sql
+            .find("END IF;")
+            .expect("0002 must close once-only IF NOT EXISTS block");
+        assert!(create_table_pos < guard_pos);
+        assert!(guard_pos < first_update_pos);
+        assert!(first_update_pos < last_update_pos);
+        assert!(last_update_pos < insert_marker_pos);
+        assert!(insert_marker_pos < end_if_pos);
+        assert!(sql.contains("'0002_external_containment_backfill'"));
     }
 }

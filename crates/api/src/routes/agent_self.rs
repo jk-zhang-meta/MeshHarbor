@@ -223,13 +223,16 @@ async fn visibility(state: &AppState, agent: &HostAuthAgent) -> Result<Visibilit
     })
 }
 
-/// Fail-closed check for whether `agent` is a temporary invited guest in `tid`,
-/// returning `(temporary_caller, temporary_agents)`.
+/// Fail-closed check for whether `agent` is restricted from discovering peers
+/// (either a temporary invited guest OR persistently externally contained via
+/// `DeviceTrust::ReceiveOnly`), returning `(restricted_caller, temporary_agents)`.
 ///
-/// Always consults existing temporary-invitation records regardless of
-/// `native_device_invite_enabled` (disabling new invitations must never
-/// upgrade an already-enrolled guest to permanent inventory access), and
-/// propagates any DB lookup error (`?`) so failures fail closed.
+/// Always consults existing temporary-invitation and containment records
+/// regardless of `native_device_invite_enabled`, and propagates any DB lookup
+/// error (`?`) so failures fail closed. Note that `temporary_agents` remains
+/// strictly the invite-temporary peer set so trusted Account A devices can
+/// still see A's own shared permanent devices in `/api/agent/self/devices` and
+/// `/api/agent/self/gpu/fleet` for inbound access.
 async fn resolve_temporary_caller(
     fleet: &meshharbor_mod_fleet::FleetState,
     tid: ObjectId,
@@ -242,7 +245,13 @@ async fn resolve_temporary_caller(
         || temporary_agents.contains(&agent_id)
         || meshharbor_mod_fleet::device_invite::grant_for_agent(fleet, agent_id)
             .await?
-            .is_some();
+            .is_some()
+        || meshharbor_core::containment::is_agent_contained(
+            &fleet.core,
+            agent_id,
+            now_ms_truncated(),
+        )
+        .await?;
     Ok((temporary_caller, temporary_agents))
 }
 

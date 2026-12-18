@@ -354,6 +354,34 @@ pub(crate) fn effective_exec_run_as(
     }
 }
 
+/// Pure origin-device gate for the CLI/device-originated leg of [`authorize`].
+///
+/// Even platform admins and devices with `can_originate == true` are DENIED
+/// when the origin device is externally contained (`DeviceTrust::ReceiveOnly`)
+/// or when the containment PDP fails (fail-closed `None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_origin_device(
+    pdp_contained: Option<bool>,
+    origin_agent_contained: bool,
+    origin_live: bool,
+    can_originate: bool,
+    same_tenant: bool,
+    is_platform_admin: bool,
+    padmin_cross_tenant_ok: bool,
+) -> Result<(), ExecDenyReason> {
+    if pdp_contained.unwrap_or(true) || origin_agent_contained {
+        return Err(ExecDenyReason::OriginNotAllowed);
+    }
+    if !origin_live || !can_originate {
+        return Err(ExecDenyReason::OriginNotAllowed);
+    }
+    if same_tenant || (is_platform_admin && padmin_cross_tenant_ok) {
+        Ok(())
+    } else {
+        Err(ExecDenyReason::OriginNotAllowed)
+    }
+}
+
 /// Evaluate gates 1–3. `Ok(())` means the command may be pushed; `Err` carries
 /// the reason, which the caller must audit before returning it.
 ///
@@ -430,31 +458,63 @@ pub async fn authorize(
         shell,
     )?;
 
-    // The CLI leg only: the ORIGINATING device must be blessed. Without this,
-    // compromising any enrolled laptop would inherit its owner's exec rights
-    // across the whole fleet. LIVE: a removed device cannot originate,
-    // whatever `can_originate` its tombstone still says (#1821). Platform
-    // admins may originate cross-tenant from a live blessed device they own
-    // (or in any active tenant).
+    // The CLI leg only: the ORIGINATING device must be blessed AND must NEVER
+    // be externally contained (`DeviceTrust::ReceiveOnly`), even for platform
+    // admins and even if `can_originate == true`. Without this, compromising
+    // any enrolled laptop would inherit its owner's exec rights across the
+    // whole fleet. LIVE: a removed device cannot originate, whatever
+    // `can_originate` its tombstone still says (#1821). Platform admins may
+    // originate cross-tenant from a live blessed device they own (or in any
+    // active tenant).
     if let Some(origin) = caller.origin_agent_id {
-        let allowed = match state.agents.find_live_in_tenant(tenant_id, origin).await {
-            Ok(a) => a.exec_policy.can_originate,
-            Err(_) if is_padmin => match state.agents.find_by_id(origin).await {
-                Ok(a) if a.deleted_at.is_none() && a.exec_policy.can_originate => {
-                    a.owner_user_id == caller.user_id
-                        || state
-                            .tenants
-                            .find_by_id(a.tenant_id)
-                            .await
-                            .is_ok_and(|t| t.deleted_at.is_none() && !t.is_archived)
-                }
-                _ => false,
-            },
-            Err(_) => false,
-        };
-        if !allowed {
+        let pdp_contained = meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            origin,
+            now_ms_truncated(),
+        )
+        .await
+        .ok();
+        if pdp_contained.unwrap_or(true) {
             return Err(ExecDenyReason::OriginNotAllowed);
         }
+        let (origin_contained, origin_live, can_originate, same_tenant, padmin_cross_ok) =
+            match state.agents.find_live_in_tenant(tenant_id, origin).await {
+                Ok(a) => (
+                    a.external_contained,
+                    a.deleted_at.is_none(),
+                    a.exec_policy.can_originate,
+                    true,
+                    true,
+                ),
+                Err(_) if is_padmin => match state.agents.find_by_id(origin).await {
+                    Ok(a) => {
+                        let cross_ok = a.owner_user_id == caller.user_id
+                            || state
+                                .tenants
+                                .find_by_id(a.tenant_id)
+                                .await
+                                .is_ok_and(|t| t.deleted_at.is_none() && !t.is_archived);
+                        (
+                            a.external_contained,
+                            a.deleted_at.is_none(),
+                            a.exec_policy.can_originate,
+                            a.tenant_id == tenant_id,
+                            cross_ok,
+                        )
+                    }
+                    Err(_) => (false, false, false, false, false),
+                },
+                Err(_) => (false, false, false, false, false),
+            };
+        authorize_origin_device(
+            pdp_contained,
+            origin_contained,
+            origin_live,
+            can_originate,
+            same_tenant,
+            is_padmin,
+            padmin_cross_ok,
+        )?;
     }
 
     // FR-94 — the org requires Windows commands to run as SYSTEM, and this
@@ -1143,6 +1203,22 @@ pub async fn set_policy(
                 .into(),
         ));
     }
+    if body.can_originate {
+        let target_aid = agent.id.unwrap_or_default();
+        if meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            target_aid,
+            now_ms_truncated(),
+        )
+        .await?
+        {
+            return Err(ApiError::Conflict(
+                "Cannot enable Exec origination on an externally contained (receive-only) device; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
+    }
     let policy = ExecPolicy {
         mode: body.mode,
         can_originate: body.can_originate,
@@ -1641,6 +1717,43 @@ mod tests {
         assert_eq!(
             effective_exec_run_as(false, &on_console, false),
             ExecRunAs::ConsoleUser
+        );
+    }
+
+    #[test]
+    fn external_contained_origin_denied_even_for_platform_admin_while_inbound_preserved() {
+        // Contained origin is denied EVEN if is_platform_admin == true AND can_originate == true.
+        assert_eq!(
+            authorize_origin_device(Some(true), false, true, true, true, true, true),
+            Err(ExecDenyReason::OriginNotAllowed)
+        );
+        assert_eq!(
+            authorize_origin_device(Some(false), true, true, true, true, true, true),
+            Err(ExecDenyReason::OriginNotAllowed)
+        );
+        // Fail-closed when containment PDP errors (None), even for platform admin.
+        assert_eq!(
+            authorize_origin_device(None, false, true, true, true, true, true),
+            Err(ExecDenyReason::OriginNotAllowed)
+        );
+        // Trusted origin A -> contained target B succeeds (inbound is unaffected by target containment).
+        assert_eq!(
+            authorize_origin_device(Some(false), false, true, true, true, false, false),
+            Ok(())
+        );
+        // Cross-tenant platform admin from trusted origin succeeds.
+        assert_eq!(
+            authorize_origin_device(Some(false), false, true, true, false, true, true),
+            Ok(())
+        );
+        // Unblessed or deleted origin stays denied.
+        assert_eq!(
+            authorize_origin_device(Some(false), false, true, false, true, true, true),
+            Err(ExecDenyReason::OriginNotAllowed)
+        );
+        assert_eq!(
+            authorize_origin_device(Some(false), false, false, true, true, true, true),
+            Err(ExecDenyReason::OriginNotAllowed)
         );
     }
 }

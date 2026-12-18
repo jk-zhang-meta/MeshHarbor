@@ -361,12 +361,82 @@ pub(super) fn exit_node_status(
 /// are host-wide, and on a managed laptop they would cut off its internal
 /// names. Only the SOCKS5 front's dials use the exit. Pure, so the gate is
 /// tested on every OS.
+/// Serialized background OS-DNS operations executed off the `OverlayRuntime`
+/// event loop so slow OS shell commands (`resolvectl`, PowerShell NRPT,
+/// `scdns`) can never stall the 5 s containment `OverlayNetmapAck` barrier and
+/// rapid MagicDNS / exit-DNS transitions execute in strict FIFO order without
+/// racing each other.
+pub(super) enum OsDnsOp {
+    RevertSplit {
+        unsteer_exit_magic: Option<Option<String>>,
+    },
+    ConfigureSplit {
+        generation: u64,
+        self_v4: Ipv4Addr,
+        magic_domain: String,
+        link: Option<String>,
+        unsteer_exit_magic: Option<Option<String>>,
+    },
+    SteerExit {
+        generation: u64,
+        target: Ipv4Addr,
+        magic_domain: Option<String>,
+    },
+    UnsteerExit {
+        magic_domain: Option<String>,
+    },
+    Shutdown {
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+/// Completion notifications emitted by the serialized OS-DNS worker back to
+/// `OverlayRuntime::run` so LocalAPI DNS/exit status stays accurate.
+pub(super) enum OsDnsEvent {
+    SplitConfigured {
+        generation: u64,
+        active: bool,
+        bypassed: Option<String>,
+    },
+    ExitSteered {
+        generation: u64,
+        steered: bool,
+    },
+}
+
 pub(super) fn dns_steer_allowed(state: &ExitRoutingState) -> bool {
     state.split_default_installed
         && !state.dns_steered
+        && !state.dns_steer_pending
         && state.socks5_port.is_none()
         && (state.dns_magic_domain.is_none() || state.dns_bound)
         && state.dns_target.is_some()
+}
+
+/// Reset exit-node DNS steering state during an in-place MagicDNS or upstream
+/// nameserver transition so `reconcile_exit_routing` re-steers against the new
+/// target instead of leaving the OS pointing at a stopped MagicDNS listener.
+///
+/// Returns `Some(previous_magic_domain)` if an exit DNS catch-all steer was
+/// active or pending and must be withdrawn before installing any new steer.
+pub(super) fn reset_exit_dns_for_transition(
+    state: &mut ExitRoutingState,
+    next_magic: Option<String>,
+    next_target: Option<Ipv4Addr>,
+    next_bound: bool,
+) -> Option<Option<String>> {
+    state.dns_steer_gen = state.dns_steer_gen.wrapping_add(1);
+    let prev_steered_magic = if state.dns_steered || state.dns_steer_pending {
+        state.dns_steered = false;
+        state.dns_steer_pending = false;
+        Some(state.dns_magic_domain.clone())
+    } else {
+        None
+    };
+    state.dns_magic_domain = next_magic;
+    state.dns_target = next_target;
+    state.dns_bound = next_bound;
+    prev_steered_magic
 }
 
 /// S4 — record the split-tunnel WITHHELD reason on the state and log it ONCE per
@@ -472,6 +542,15 @@ pub(super) struct ExitRoutingState {
     pub(super) dns_target: Option<Ipv4Addr>,
     pub(super) dns_bound: bool,
     pub(super) dns_steered: bool,
+    /// True while a serialized `OsDnsOp::SteerExit` is queued/running on the
+    /// background OS-DNS worker (prevents duplicate enqueueing across sweeps).
+    pub(super) dns_steer_pending: bool,
+    /// Monotonic generation bumped on every steer/unsteer/transition so stale
+    /// `OsDnsEvent::ExitSteered` completions are discarded.
+    pub(super) dns_steer_gen: u64,
+    /// Optional serialized OS-DNS worker channel (`Some` in `OverlayRuntime::run`,
+    /// `None` in standalone `ExitRoutingState::default()` unit tests).
+    pub(super) os_dns_tx: Option<mpsc::UnboundedSender<OsDnsOp>>,
     /// The node a NAME selector first resolved to, this process lifetime.
     /// Overlay names are RELEASED when a device is removed and can be taken by a
     /// different machine, so once we have routed our whole egress through one we
@@ -870,7 +949,20 @@ impl OverlayRuntime {
         if dns_steer_allowed(state)
             && let Some(target) = state.dns_target
         {
-            if dns::steer_default_dns(target, state.dns_magic_domain.as_deref()).await {
+            if let Some(tx) = &state.os_dns_tx {
+                state.dns_steer_gen = state.dns_steer_gen.wrapping_add(1);
+                let generation = state.dns_steer_gen;
+                if tx
+                    .send(OsDnsOp::SteerExit {
+                        generation,
+                        target,
+                        magic_domain: state.dns_magic_domain.clone(),
+                    })
+                    .is_ok()
+                {
+                    state.dns_steer_pending = true;
+                }
+            } else if dns::steer_default_dns(target, state.dns_magic_domain.as_deref()).await {
                 state.dns_steered = true;
                 info!(exit = %selector, "overlay exit-node: DNS now steers all queries through the exit (no DNS leak)");
             } else {
@@ -905,6 +997,7 @@ impl OverlayRuntime {
             && state.exemptions.is_empty()
             && state.active_peer.is_none()
             && !state.dns_steered
+            && !state.dns_steer_pending
         {
             return;
         }
@@ -933,9 +1026,17 @@ impl OverlayRuntime {
         // S4b — revert DNS steering (drop the "." catch-all). With MagicDNS on the
         // P2 suffix rule stays, so overlay names keep resolving; otherwise the
         // physical resolver is restored.
-        if state.dns_steered {
-            dns::unsteer_default_dns(state.dns_magic_domain.as_deref()).await;
+        if state.dns_steered || state.dns_steer_pending {
+            state.dns_steer_gen = state.dns_steer_gen.wrapping_add(1);
+            if let Some(tx) = &state.os_dns_tx {
+                let _ = tx.send(OsDnsOp::UnsteerExit {
+                    magic_domain: state.dns_magic_domain.clone(),
+                });
+            } else {
+                dns::unsteer_default_dns(state.dns_magic_domain.as_deref()).await;
+            }
             state.dns_steered = false;
+            state.dns_steer_pending = false;
         }
         state.split_default_installed = false;
         state.active_peer = None;

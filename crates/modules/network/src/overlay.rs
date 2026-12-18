@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use dashmap::{DashMap, DashSet};
+use meshharbor_core::containment::ContainmentFact;
 use meshharbor_core::control_cache::SingleFlightCache;
 use meshharbor_id::{ObjectId, now_ms_truncated};
 type DateTime = chrono::DateTime<chrono::Utc>;
@@ -2030,12 +2031,29 @@ async fn handle_overlay_join(
             debug!(?ident, "overlay: stale connection's join discarded");
             return;
         };
-        let validated_kwg = meshharbor_remote_control::signaling::validate_kwg_advert(
-            &self_node.overlay_ip,
-            kwg_pubkey.as_deref(),
-            kwg_port,
-            kwg_ip.as_deref(),
-        );
+        let self_contained_join = self_node.temporary.is_some()
+            || match &self_node.node_ref {
+                NodeRef::Agent { agent_id } => !matches!(
+                    meshharbor_core::containment::is_agent_contained(
+                        &state.core,
+                        *agent_id,
+                        now_ms_truncated(),
+                    )
+                    .await,
+                    Ok(false)
+                ),
+                NodeRef::TunnelClient { .. } => false,
+            };
+        let validated_kwg = if self_contained_join {
+            None
+        } else {
+            meshharbor_remote_control::signaling::validate_kwg_advert(
+                &self_node.overlay_ip,
+                kwg_pubkey.as_deref(),
+                kwg_port,
+                kwg_ip.as_deref(),
+            )
+        };
         state
             .org_relay
             .set_kwg_advert(network_id, id, validated_kwg);
@@ -2174,6 +2192,13 @@ async fn handle_overlay_join(
         if let Some(self_id) = self_node.id {
             peer_zones.insert(self_id, joiner_zone);
         }
+        let containment = match load_tenant_containment(state, tenant_id).await {
+            Ok(map) => map,
+            Err(e) => {
+                warn!(%tenant_id, %e, "overlay.join: containment lookup failed; refusing join for retry");
+                return Err(false);
+            }
+        };
         let shaped = shape_full_netmap_with_preloaded(
             state,
             &self_node,
@@ -2182,9 +2207,18 @@ async fn handle_overlay_join(
             Some(&lines),
             Some(&peer_sources),
             Some(&peer_zones),
+            Some(&containment),
         )
         .await;
-        Ok((all, joiner_zone, lines, peer_sources, peer_zones, shaped))
+        Ok((
+            all,
+            joiner_zone,
+            lines,
+            peer_sources,
+            peer_zones,
+            containment,
+            shaped,
+        ))
     })
     .await;
     let (
@@ -2193,6 +2227,7 @@ async fn handle_overlay_join(
         lines,
         peer_sources,
         peer_zones,
+        containment,
         ShapedNetmap {
             acl,
             self_src: joiner_src,
@@ -2268,10 +2303,16 @@ async fn handle_overlay_join(
         cancel_join_netmap_retry(state, tenant_id, self_id).await;
     }
 
+    let self_fact = containment_fact_for(&self_node, &containment);
+    let has_contained_in_tenant = containment.values().any(|f| f.contained);
+
     // Overlay ACL — refresh the DERP relay allow table off the join path.
     // On unchanged routine reconnects where the network already has a live
     // table in RAM, the node's pubkey and permissions are unchanged (WS-2d).
-    if (acl.gating() || iso == business_isolation::Mode::Enforce || lines.has_network_zones())
+    if (acl.gating()
+        || iso == business_isolation::Mode::Enforce
+        || lines.has_network_zones()
+        || has_contained_in_tenant)
         && (semantic_changed || !state.derp_acl.contains_key(&network_id))
     {
         schedule_derp_acl_rebuild(state, tenant_id, network_id);
@@ -2293,13 +2334,14 @@ async fn handle_overlay_join(
     ) = match await_with_join_budget(join_deadline, async {
         // Phase 2 MagicDNS — carry the tenant's DNS suffix + upstreams so the node
         // brings up its split-DNS resolver. Absent tenant settings → MagicDNS off.
-        // Temporary invited nodes never receive the inviter org's MagicDNS zone.
-        let (magic_domain, nameservers) = if self_node.temporary.is_some() {
-            magic_dns_for_node(&self_node, None, Vec::new())
+        // Temporary and externally contained nodes never receive the org's MagicDNS zone.
+        let (magic_domain, nameservers) = if self_fact.contained {
+            magic_dns_for_node_with_containment(&self_node, true, None, Vec::new())
         } else {
             match state.tenants.find_by_id(tenant_id).await {
-                Ok(t) => magic_dns_for_node(
+                Ok(t) => magic_dns_for_node_with_containment(
                     &self_node,
+                    false,
                     t.settings.magic_dns_domain.clone(),
                     t.settings.magic_dns_nameservers.clone(),
                 ),
@@ -2322,8 +2364,11 @@ async fn handle_overlay_join(
             .flatten();
         let relay_probe_targets =
             crate::org_relay::probe_targets(state, &self_node, Some(&lines)).await;
-        let backbone_probe_targets =
-            crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await;
+        let backbone_probe_targets = if self_fact.contained {
+            Vec::new()
+        } else {
+            crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await
+        };
         // FR-139 — attach tenant-scoped offline capability verification keys only
         // when the organization opted into `TenantSettings::offline_access`.
         let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) =
@@ -2396,7 +2441,8 @@ async fn handle_overlay_join(
             joiner_zone,
             business_isolation::rides_lines(state, peer),
         );
-        let (upserts, removes) = match shape_peer(
+        let peer_fact = containment_fact_for(peer, &containment);
+        let (upserts, removes) = match shape_peer_with_containment(
             &acl,
             peer,
             &peer_src,
@@ -2404,9 +2450,19 @@ async fn handle_overlay_join(
             joiner_ingress,
             true,
             zones,
+            peer_fact,
+            self_fact,
         ) {
             Some(mut u) => {
-                stamp_row(state, &mut u, peer, &self_node, verdict);
+                stamp_row_with_containment(
+                    state,
+                    &mut u,
+                    peer,
+                    &self_node,
+                    verdict,
+                    peer_fact.contained,
+                    self_fact.contained,
+                );
                 (vec![u], vec![])
             }
             None => (vec![], vec![self_node.id.unwrap_or_default()]),
@@ -2492,6 +2548,7 @@ async fn handle_overlay_join(
                 offline_cap_keys,
                 offline_caps_not_before_ms,
                 offline_max_age_s,
+                self_receive_only: self_fact.contained,
             },
             peers,
             epoch,
@@ -2967,6 +3024,12 @@ async fn try_complete_join_netmap(
     } else {
         peer_zones.get(&self_id).copied().flatten()
     };
+    let Ok(containment) = load_tenant_containment(state, tenant_id).await else {
+        warn!(%tenant_id, %network_id, "overlay.join retry: containment lookup failed; retrying");
+        return JoinCompletionOutcome::Retry;
+    };
+    let self_fact = containment_fact_for(&self_node, &containment);
+    let has_contained_in_tenant = containment.values().any(|f| f.contained);
     let ShapedNetmap {
         acl,
         self_src: joiner_src,
@@ -2979,19 +3042,24 @@ async fn try_complete_join_netmap(
         Some(&lines),
         Some(&peer_sources),
         Some(&peer_zones),
+        Some(&containment),
     )
     .await;
-    if (acl.gating() || iso == business_isolation::Mode::Enforce || lines.has_network_zones())
+    if (acl.gating()
+        || iso == business_isolation::Mode::Enforce
+        || lines.has_network_zones()
+        || has_contained_in_tenant)
         && !super::derp_acl::rebuild(state, tenant_id, network_id).await
     {
         return JoinCompletionOutcome::Retry;
     }
-    let (magic_domain, nameservers) = if self_node.temporary.is_some() {
-        magic_dns_for_node(&self_node, None, Vec::new())
+    let (magic_domain, nameservers) = if self_fact.contained {
+        magic_dns_for_node_with_containment(&self_node, true, None, Vec::new())
     } else {
         match state.tenants.find_by_id(tenant_id).await {
-            Ok(t) => magic_dns_for_node(
+            Ok(t) => magic_dns_for_node_with_containment(
                 &self_node,
+                false,
                 t.settings.magic_dns_domain.clone(),
                 t.settings.magic_dns_nameservers.clone(),
             ),
@@ -3007,8 +3075,11 @@ async fn try_complete_join_netmap(
         .flatten();
     let relay_probe_targets =
         crate::org_relay::probe_targets(state, &self_node, Some(&lines)).await;
-    let backbone_probe_targets =
-        crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await;
+    let backbone_probe_targets = if self_fact.contained {
+        Vec::new()
+    } else {
+        crate::org_relay::backbone_probe_targets(state, &self_node, Some(&lines)).await
+    };
     if generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
         return JoinCompletionOutcome::Cancelled;
     }
@@ -3052,7 +3123,8 @@ async fn try_complete_join_netmap(
             joiner_zone,
             business_isolation::rides_lines(state, peer),
         );
-        let (upserts, removes) = match shape_peer(
+        let peer_fact = containment_fact_for(peer, &containment);
+        let (upserts, removes) = match shape_peer_with_containment(
             &acl,
             peer,
             &peer_src,
@@ -3060,9 +3132,19 @@ async fn try_complete_join_netmap(
             joiner_ingress,
             self_reachable,
             zones,
+            peer_fact,
+            self_fact,
         ) {
             Some(mut u) => {
-                stamp_row(state, &mut u, peer, &self_node, verdict);
+                stamp_row_with_containment(
+                    state,
+                    &mut u,
+                    peer,
+                    &self_node,
+                    verdict,
+                    peer_fact.contained,
+                    self_fact.contained,
+                );
                 (vec![u], vec![])
             }
             None => (vec![], vec![self_node.id.unwrap_or_default()]),
@@ -3176,6 +3258,7 @@ async fn try_complete_join_netmap(
                 offline_cap_keys,
                 offline_caps_not_before_ms,
                 offline_max_age_s,
+                self_receive_only: self_fact.contained,
             },
             peers,
             epoch,
@@ -3858,6 +3941,9 @@ async fn handle_org_relay_discover(
     };
     // Same pair visibility guard as relay_request, with unreadable policy
     // inputs failing closed rather than leaking discovery metadata.
+    if pair_both_contained(state, &requester, &peer).await {
+        return;
+    }
     let Ok(acl) = try_load_acl(state, requester.tenant_id, PolicyLoad::Always).await else {
         return;
     };
@@ -3913,6 +3999,9 @@ async fn handle_org_relay_fallback_request(
     };
     let pk = pair_key(requester_id, peer_node_id);
     if org_fallback_forced_derp(state, &pk) {
+        return;
+    }
+    if pair_both_contained(state, &requester, &peer).await {
         return;
     }
     let Ok(acl) = try_load_acl(state, requester.tenant_id, PolicyLoad::Always).await else {
@@ -4049,6 +4138,18 @@ async fn handle_overlay_relay_request(
             .has_carrier_negative_memo(&neg_memo_key, req_now)
     {
         maybe_emit_relay_denied(state, &self_node, peer_node_id, "carrier_policy_denied");
+        return;
+    }
+
+    // External-Access Zero-Trust Containment: two contained/temporary nodes
+    // may NEVER obtain TURN/ORG relay credentials to communicate with each other.
+    if pair_both_contained(state, &self_node, &peer).await {
+        if guard_on {
+            state
+                .overlay_caches
+                .note_relay_pair_denied(self_id, peer_node_id, req_now);
+        }
+        maybe_emit_relay_denied(state, &self_node, peer_node_id, "containment_denied");
         return;
     }
 
@@ -6211,6 +6312,7 @@ fn build_consolidated_tenant_refan_deliveries(
         let mut upserts = Vec::with_capacity(nodes.len().saturating_sub(1));
         let mut removes = Vec::new();
 
+        let recipient_fact = containment_fact_for(recipient, &ctx.containment);
         for other in nodes {
             if other.id == recipient.id {
                 continue;
@@ -6218,6 +6320,7 @@ fn build_consolidated_tenant_refan_deliveries(
             let Some(other_id) = other.id else {
                 continue;
             };
+            let other_fact = containment_fact_for(other, &ctx.containment);
             let other_src = if peer_identity_required(acl, recipient, other) {
                 Some(source_for(other_id))
             } else {
@@ -6234,7 +6337,7 @@ fn build_consolidated_tenant_refan_deliveries(
                 recipient_rides,
             );
             let reachable = is_reachable(&ctx.reach, other);
-            match shape_peer(
+            match shape_peer_with_containment(
                 acl,
                 recipient,
                 &recipient_src,
@@ -6242,9 +6345,19 @@ fn build_consolidated_tenant_refan_deliveries(
                 other_src.as_ref(),
                 reachable,
                 zones,
+                recipient_fact,
+                other_fact,
             ) {
                 Some(mut u) => {
-                    stamp_row(state, &mut u, recipient, other, verdict);
+                    stamp_row_with_containment(
+                        state,
+                        &mut u,
+                        recipient,
+                        other,
+                        verdict,
+                        recipient_fact.contained,
+                        other_fact.contained,
+                    );
                     upserts.push(u);
                 }
                 None => removes.push(other_id),
@@ -6811,6 +6924,7 @@ struct FanBatchContext {
     peer_sources: HashMap<ObjectId, OverlaySource>,
     batch_zones: HashMap<ObjectId, Option<meshharbor_core::business_authority::BusinessZone>>,
     reach: HashMap<ObjectId, bool>,
+    containment: HashMap<ObjectId, ContainmentFact>,
 }
 
 impl FanBatchContext {
@@ -6829,11 +6943,15 @@ async fn build_fan_batch_context(
     let peer_sources = try_resolve_peer_sources_batch(state, tenant_id, nodes).await?;
     let batch_zones = business_isolation::try_zones_of_batch(state, iso, tenant_id, nodes).await?;
     let reach = reachability(state, nodes).await;
+    let containment = load_tenant_containment(state, tenant_id)
+        .await
+        .map_err(|e| DaoError::Other(e.to_string()))?;
     Ok(FanBatchContext {
         auth_revision,
         peer_sources,
         batch_zones,
         reach,
+        containment,
     })
 }
 
@@ -7007,10 +7125,27 @@ async fn fan_upsert_shaped_with_context(
     // delta re-stamping its outgoing edges whenever it is present and
     // U2-capable (verdicts are the only per-edge data its change moves;
     // pre-U2 nodes ignore stamps, so the delta would be pure noise there).
+    let owned_containment;
+    let containment = match preloaded {
+        Some(ctx) => &ctx.containment,
+        None => match load_tenant_containment(state, node.tenant_id).await {
+            Ok(map) => {
+                owned_containment = map;
+                &owned_containment
+            }
+            Err(e) => {
+                warn!(tenant_id = %node.tenant_id, %e, "overlay: containment lookup failed during delta fan-out; preserving existing peer netmaps");
+                return false;
+            }
+        },
+    };
+    let node_fact = containment_fact_for(node, containment);
     let reverse = reachable
         && (node.supports_server_relay_strategy
             || iso == business_isolation::Mode::Enforce
-            || lines.has_network_zones());
+            || lines.has_network_zones()
+            || node_fact.contained
+            || node_fact.exposure_epoch > 0);
     let (node_recip_src, peer_reach) = if reverse {
         let reach_map = match preloaded {
             Some(ctx) if missing_peers.is_empty() => ctx.reach.clone(),
@@ -7025,6 +7160,7 @@ async fn fan_upsert_shaped_with_context(
     let mut reverse_removes: Vec<ObjectId> = Vec::new();
     for peer in peers.iter().filter(|p| p.id != node.id) {
         let peer_id = peer.id.unwrap_or_default();
+        let peer_fact = containment_fact_for(peer, containment);
         let src = source_for(peer_id);
         // U2 — the edge is `recipient=peer → this fanned node`; both full
         // rows are in hand, so stamp the server verdict onto the shaped peer.
@@ -7038,14 +7174,31 @@ async fn fan_upsert_shaped_with_context(
             node_zone,
             business_isolation::rides_lines(state, peer),
         );
-        let (upserts, removes) =
-            match shape_peer(&acl, peer, &src, node, node_src.as_ref(), reachable, zones) {
-                Some(mut u) => {
-                    stamp_row(state, &mut u, peer, node, verdict);
-                    (vec![u], vec![])
-                }
-                None => (vec![], vec![node.id.unwrap_or_default()]),
-            };
+        let (upserts, removes) = match shape_peer_with_containment(
+            &acl,
+            peer,
+            &src,
+            node,
+            node_src.as_ref(),
+            reachable,
+            zones,
+            peer_fact,
+            node_fact,
+        ) {
+            Some(mut u) => {
+                stamp_row_with_containment(
+                    state,
+                    &mut u,
+                    peer,
+                    node,
+                    verdict,
+                    peer_fact.contained,
+                    node_fact.contained,
+                );
+                (vec![u], vec![])
+            }
+            None => (vec![], vec![node.id.unwrap_or_default()]),
+        };
         deliveries.push((
             peer.clone(),
             ServerMsg::OverlayNetmapDelta {
@@ -7074,7 +7227,7 @@ async fn fan_upsert_shaped_with_context(
                 peer_zone,
                 business_isolation::rides_lines(state, node),
             );
-            if let Some(mut r) = shape_peer(
+            if let Some(mut r) = shape_peer_with_containment(
                 &acl,
                 node,
                 rsrc,
@@ -7082,10 +7235,20 @@ async fn fan_upsert_shaped_with_context(
                 peer_src_arg,
                 is_reachable(&peer_reach, peer),
                 back,
+                node_fact,
+                peer_fact,
             ) {
-                stamp_row(state, &mut r, node, peer, rev_verdict);
+                stamp_row_with_containment(
+                    state,
+                    &mut r,
+                    node,
+                    peer,
+                    rev_verdict,
+                    node_fact.contained,
+                    peer_fact.contained,
+                );
                 reverse_rows.push(r);
-            } else if iso == business_isolation::Mode::Enforce
+            } else if (iso == business_isolation::Mode::Enforce || node_fact.contained)
                 && let Some(pid) = peer.id
             {
                 reverse_removes.push(pid);
@@ -7199,8 +7362,19 @@ async fn fan_pair_rows(
         );
         return;
     }
+    let Ok(containment) = load_tenant_containment(state, a.tenant_id).await else {
+        warn!(
+            tenant_id = %a.tenant_id,
+            a = %a.name,
+            b = %b.name,
+            "overlay: containment read failed during pair verdict fan-out; skipping"
+        );
+        return;
+    };
+    let a_fact = containment_fact_for(a, &containment);
+    let b_fact = containment_fact_for(b, &containment);
     if (prefer.is_some() || a.supports_server_relay_strategy)
-        && let Some(mut row) = shape_peer(
+        && let Some(mut row) = shape_peer_with_containment(
             &acl,
             a,
             &a_src,
@@ -7219,9 +7393,19 @@ async fn fan_pair_rows(
                 b_zone,
                 business_isolation::rides_lines(state, a),
             ),
+            a_fact,
+            b_fact,
         )
     {
-        stamp_row(state, &mut row, a, b, server_relay_verdict(state, a, b));
+        stamp_row_with_containment(
+            state,
+            &mut row,
+            a,
+            b,
+            server_relay_verdict(state, a, b),
+            a_fact.contained,
+            b_fact.contained,
+        );
         withdraw_prefer_relay(&mut row, prefer);
         send_to_node(
             state,
@@ -7236,7 +7420,7 @@ async fn fan_pair_rows(
         .await;
     }
     if (prefer.is_some() || b.supports_server_relay_strategy)
-        && let Some(mut row) = shape_peer(
+        && let Some(mut row) = shape_peer_with_containment(
             &acl,
             b,
             &b_src,
@@ -7255,9 +7439,19 @@ async fn fan_pair_rows(
                 a_zone,
                 business_isolation::rides_lines(state, b),
             ),
+            b_fact,
+            a_fact,
         )
     {
-        stamp_row(state, &mut row, b, a, server_relay_verdict(state, b, a));
+        stamp_row_with_containment(
+            state,
+            &mut row,
+            b,
+            a,
+            server_relay_verdict(state, b, a),
+            b_fact.contained,
+            a_fact.contained,
+        );
         withdraw_prefer_relay(&mut row, prefer);
         send_to_node(
             state,
@@ -8907,10 +9101,20 @@ pub async fn shape_full_netmap_with_lines(
     reach: &HashMap<ObjectId, bool>,
     preloaded_lines: Option<&business_isolation::Lines>,
 ) -> ShapedNetmap {
-    shape_full_netmap_with_preloaded(state, self_node, all, reach, preloaded_lines, None, None)
-        .await
+    shape_full_netmap_with_preloaded(
+        state,
+        self_node,
+        all,
+        reach,
+        preloaded_lines,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shape_full_netmap_with_preloaded(
     state: &NetworkState,
     self_node: &OverlayNode,
@@ -8921,6 +9125,7 @@ async fn shape_full_netmap_with_preloaded(
     preloaded_zones: Option<
         &HashMap<ObjectId, Option<meshharbor_core::business_authority::BusinessZone>>,
     >,
+    preloaded_containment: Option<&HashMap<ObjectId, ContainmentFact>>,
 ) -> ShapedNetmap {
     let acl = load_acl(state, self_node.tenant_id).await;
     let self_src = match (self_node.id, preloaded_sources) {
@@ -8938,6 +9143,29 @@ async fn shape_full_netmap_with_preloaded(
             peers: Vec::new(),
         };
     }
+    let owned_containment;
+    let containment = match preloaded_containment {
+        Some(c) => c,
+        None => match load_tenant_containment(state, self_node.tenant_id).await {
+            Ok(map) => {
+                owned_containment = map;
+                &owned_containment
+            }
+            Err(e) => {
+                warn!(
+                    tenant_id = %self_node.tenant_id,
+                    %e,
+                    "overlay: containment lookup failed during full-netmap shaping; failing closed with empty peer set"
+                );
+                return ShapedNetmap {
+                    acl,
+                    self_src,
+                    peers: Vec::new(),
+                };
+            }
+        },
+    };
+    let self_fact = containment_fact_for(self_node, containment);
     let iso = business_isolation::mode(state);
     let owned_lines;
     let lines = match preloaded_lines {
@@ -9005,7 +9233,8 @@ async fn shape_full_netmap_with_preloaded(
         } else {
             None
         };
-        if let Some(mut p) = shape_peer(
+        let peer_fact = containment_fact_for(n, containment);
+        if let Some(mut p) = shape_peer_with_containment(
             &acl,
             self_node,
             &self_src,
@@ -9013,6 +9242,8 @@ async fn shape_full_netmap_with_preloaded(
             peer_src.as_ref(),
             is_reachable(reach, n),
             zones,
+            self_fact,
+            peer_fact,
         ) {
             if !lines.roles_read_failed
                 && lines.unknown_role == business_isolation::Mode::Warn
@@ -9024,12 +9255,14 @@ async fn shape_full_netmap_with_preloaded(
                 }
             }
             // U2 — the recipient's full-netmap edge is `self_node → n`.
-            stamp_row(
+            stamp_row_with_containment(
                 state,
                 &mut p,
                 self_node,
                 n,
                 server_relay_verdict(state, self_node, n),
+                self_fact.contained,
+                peer_fact.contained,
             );
             peers.push(p);
         }
@@ -9194,6 +9427,56 @@ fn peer_identity_required(acl: &AclCtx, recipient: &OverlayNode, peer: &OverlayN
         || peer.temporary.is_some()
 }
 
+async fn load_tenant_containment(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> Result<HashMap<ObjectId, ContainmentFact>, meshharbor_core::ApiError> {
+    meshharbor_core::containment::contained_agents_in_tenant(
+        &state.core,
+        tenant_id,
+        now_ms_truncated(),
+    )
+    .await
+}
+
+fn containment_fact_for(
+    node: &OverlayNode,
+    containment: &HashMap<ObjectId, ContainmentFact>,
+) -> ContainmentFact {
+    let mut fact = match &node.node_ref {
+        NodeRef::Agent { agent_id } => containment.get(agent_id).copied().unwrap_or_default(),
+        NodeRef::TunnelClient { .. } => ContainmentFact::default(),
+    };
+    if node.temporary.is_some() {
+        fact.contained = true;
+        fact.exposure_epoch = fact.exposure_epoch.max(1);
+    }
+    fact
+}
+
+async fn node_is_contained_fail_closed(state: &NetworkState, node: &OverlayNode) -> bool {
+    if node.temporary.is_some() {
+        return true;
+    }
+    match &node.node_ref {
+        NodeRef::Agent { agent_id } => !matches!(
+            meshharbor_core::containment::is_agent_contained(
+                &state.core,
+                *agent_id,
+                now_ms_truncated(),
+            )
+            .await,
+            Ok(false)
+        ),
+        NodeRef::TunnelClient { .. } => false,
+    }
+}
+
+async fn pair_both_contained(state: &NetworkState, a: &OverlayNode, b: &OverlayNode) -> bool {
+    node_is_contained_fail_closed(state, a).await && node_is_contained_fail_closed(state, b).await
+}
+
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn shape_peer(
     acl: &AclCtx,
@@ -9204,8 +9487,76 @@ fn shape_peer(
     reachable: bool,
     zones: Zones,
 ) -> Option<NetmapPeer> {
+    shape_peer_with_containment(
+        acl,
+        recipient,
+        src,
+        peer,
+        peer_src,
+        reachable,
+        zones,
+        ContainmentFact::default(),
+        ContainmentFact::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_peer_with_containment(
+    acl: &AclCtx,
+    recipient: &OverlayNode,
+    src: &OverlaySource,
+    peer: &OverlayNode,
+    peer_src: Option<&OverlaySource>,
+    reachable: bool,
+    zones: Zones,
+    recipient_fact: ContainmentFact,
+    peer_fact: ContainmentFact,
+) -> Option<NetmapPeer> {
+    shape_peer_with_containment_and_bidir(
+        acl,
+        recipient,
+        src,
+        peer,
+        peer_src,
+        reachable,
+        zones,
+        recipient_fact,
+        peer_fact,
+        bidir_peer_visibility_enabled(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_peer_with_containment_and_bidir(
+    acl: &AclCtx,
+    recipient: &OverlayNode,
+    src: &OverlaySource,
+    peer: &OverlayNode,
+    peer_src: Option<&OverlaySource>,
+    reachable: bool,
+    zones: Zones,
+    recipient_fact: ContainmentFact,
+    peer_fact: ContainmentFact,
+    bidir_visibility: bool,
+) -> Option<NetmapPeer> {
+    let recipient_contained = recipient_fact.contained || recipient.temporary.is_some();
+    let peer_contained = peer_fact.contained || peer.temporary.is_some();
+    if recipient_contained && peer_contained {
+        return None;
+    }
     let central_relay_denied = zones.central_relay_denied;
-    let mut p = shape_peer_unprofiled(acl, recipient, src, peer, peer_src, reachable, zones)?;
+    let mut p = shape_peer_unprofiled_with_containment(
+        acl,
+        recipient,
+        src,
+        peer,
+        peer_src,
+        reachable,
+        zones,
+        recipient_contained,
+        peer_contained,
+        bidir_visibility,
+    )?;
     if central_relay_denied {
         p = without_central_relay(p);
     }
@@ -9224,10 +9575,61 @@ fn shape_peer(
     {
         p.routes = Vec::new();
     }
+    apply_containment_shaping(recipient, recipient_fact, peer, peer_fact, p)
+}
+
+/// Apply External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`)
+/// shaping invariants onto a compiled `NetmapPeer`:
+/// - Two contained/temporary nodes NEVER see each other (`None`).
+/// - A trusted peer X viewing a contained peer B ALWAYS receives
+///   `reply_only_peer = true`, `ingress_rules = Some(vec![])` (even when
+///   `OverlayAclMode::Off` or `Warn`), `routes = vec![]`, `origin_exposure_epoch`,
+///   and stripped KWG fast-lane metadata.
+/// - A contained peer B viewing a trusted peer X has X's fleet identity
+///   (`name`, `agent_id`, `supports_p2pctl`, `routes`, KWG metadata) stripped
+///   while preserving inbound transport reachability from X -> B.
+/// - Any non-zero `exposure_epoch` is stamped on `origin_exposure_epoch` even
+///   after trust restoration so pre-exposure offline caps remain invalidated.
+fn apply_containment_shaping(
+    recipient: &OverlayNode,
+    recipient_fact: ContainmentFact,
+    peer: &OverlayNode,
+    peer_fact: ContainmentFact,
+    mut p: NetmapPeer,
+) -> Option<NetmapPeer> {
+    let recipient_contained = recipient_fact.contained || recipient.temporary.is_some();
+    let peer_contained = peer_fact.contained || peer.temporary.is_some();
+    if recipient_contained && peer_contained {
+        return None;
+    }
+    if peer_contained {
+        p.reply_only_peer = true;
+        p.ingress_rules = Some(Vec::new());
+        p.ingress_rules_preview = None;
+        p.routes = Vec::new();
+        p.origin_exposure_epoch = Some(peer_fact.exposure_epoch);
+        p.kwg_pubkey = None;
+        p.kwg_port = None;
+        p.kwg_ip = None;
+    } else if recipient_contained {
+        p.name = String::new();
+        p.agent_id = None;
+        p.supports_p2pctl = false;
+        p.routes = Vec::new();
+        p.kwg_pubkey = None;
+        p.kwg_port = None;
+        p.kwg_ip = None;
+        p.reply_only_peer = false;
+        p.origin_exposure_epoch = (peer_fact.exposure_epoch > 0).then_some(peer_fact.exposure_epoch);
+    } else {
+        p.reply_only_peer = false;
+        p.origin_exposure_epoch = (peer_fact.exposure_epoch > 0).then_some(peer_fact.exposure_epoch);
+    }
     Some(p)
 }
 
-fn shape_peer_unprofiled(
+#[allow(clippy::too_many_arguments)]
+fn shape_peer_unprofiled_with_containment(
     acl: &AclCtx,
     recipient: &OverlayNode,
     src: &OverlaySource,
@@ -9235,6 +9637,9 @@ fn shape_peer_unprofiled(
     peer_src: Option<&OverlaySource>,
     reachable: bool,
     zones: Zones,
+    recipient_contained: bool,
+    peer_contained: bool,
+    bidir_visibility: bool,
 ) -> Option<NetmapPeer> {
     if !peer.is_key_authorized_at(now_ms_truncated()) {
         return None;
@@ -9269,10 +9674,32 @@ fn shape_peer_unprofiled(
         }
         debug!(source = %src.node_id, peer = %peer.name, ?zones,
             "business isolation: peer shown backbone-only (an approved cross-border line)");
-        return shape_peer_zoned(acl, recipient, src, peer, peer_src, reachable, Zones::OFF)
-            .map(line_only);
+        return shape_peer_zoned_with_containment(
+            acl,
+            recipient,
+            src,
+            peer,
+            peer_src,
+            reachable,
+            Zones::OFF,
+            recipient_contained,
+            peer_contained,
+            bidir_visibility,
+        )
+        .map(line_only);
     }
-    shape_peer_zoned(acl, recipient, src, peer, peer_src, reachable, zones)
+    shape_peer_zoned_with_containment(
+        acl,
+        recipient,
+        src,
+        peer,
+        peer_src,
+        reachable,
+        zones,
+        recipient_contained,
+        peer_contained,
+        bidir_visibility,
+    )
 }
 
 /// v039 GEO-06 — `node` without its routes, when its route approval is bound
@@ -9327,12 +9754,14 @@ fn without_central_relay(mut p: NetmapPeer) -> NetmapPeer {
 /// member receives goes through here, so a row built for any other reason
 /// (an endpoint trickle, an ACL change) carries the standing verdict too and
 /// re-anchors the member's hold instead of leaving it to run out.
-fn stamp_row(
+fn stamp_row_with_containment(
     state: &NetworkState,
     p: &mut NetmapPeer,
     recipient: &OverlayNode,
     peer: &OverlayNode,
     verdict: Option<RelayStrategyWire>,
+    recipient_contained: bool,
+    peer_contained: bool,
 ) {
     stamp_verdict(p, verdict);
     stamp_prefer_relay(
@@ -9345,7 +9774,7 @@ fn stamp_row(
     let adv = peer
         .id
         .and_then(|peer_id| state.org_relay.kwg_advert(peer.network_id, peer_id));
-    stamp_kwg_advert(p, recipient, peer, adv);
+    stamp_kwg_advert_with_containment(p, recipient, peer, adv, recipient_contained, peer_contained);
 }
 
 /// Stamp `(kwg_pubkey, kwg_port, kwg_ip)` onto a shaped peer row, including
@@ -9353,11 +9782,26 @@ fn stamp_row(
 /// remain strictly stripped; only the Curve25519 WG public key, port, and
 /// `100.126.x.y` fast-lane overlay IP are advertised so Carrier-authorized
 /// `PrivateIntranet` CCN neighbors and multi-hop Carrier FIB L3 peers can pair).
+///
+/// External-Access Zero-Trust Containment: NEVER attaches KWG fast-lane metadata
+/// to OR from any `temporary` or `external_contained` node.
+#[allow(dead_code)]
 fn stamp_kwg_advert(
     p: &mut NetmapPeer,
     recipient: &OverlayNode,
     peer: &OverlayNode,
     adv: Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>,
+) {
+    stamp_kwg_advert_with_containment(p, recipient, peer, adv, false, false);
+}
+
+fn stamp_kwg_advert_with_containment(
+    p: &mut NetmapPeer,
+    recipient: &OverlayNode,
+    peer: &OverlayNode,
+    adv: Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>,
+    recipient_contained: bool,
+    peer_contained: bool,
 ) {
     let recipient_overlay_ip = recipient.overlay_ip.trim();
     let recipient_kwg_ip = recipient_overlay_ip
@@ -9366,6 +9810,9 @@ fn stamp_kwg_advert(
         .and_then(meshharbor_remote_control::signaling::derive_kwg_ipv4)
         .map(|ip| ip.to_string());
     if p.reachable
+        && !p.reply_only_peer
+        && !recipient_contained
+        && !peer_contained
         && recipient.temporary.is_none()
         && peer.temporary.is_none()
         && let Some(adv) = adv
@@ -9450,7 +9897,7 @@ fn line_only(mut p: NetmapPeer) -> NetmapPeer {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shape_peer_zoned(
+fn shape_peer_zoned_with_containment(
     acl: &AclCtx,
     recipient: &OverlayNode,
     src: &OverlaySource,
@@ -9458,6 +9905,9 @@ fn shape_peer_zoned(
     peer_src: Option<&OverlaySource>,
     reachable: bool,
     zones: Zones,
+    recipient_contained: bool,
+    peer_contained: bool,
+    bidir_visibility: bool,
 ) -> Option<NetmapPeer> {
     // MeshHarbor #21 — the hard mainland/non-mainland rule comes BEFORE the
     // ACL: no grant, share or relay can make a peer across it visible.
@@ -9516,11 +9966,23 @@ fn shape_peer_zoned(
             approved_routes: &routes,
         },
     );
+    // External-Access Zero-Trust Containment: a contained node NEVER originates
+    // overlay connections, so its outbound ACL rules must NEVER create visibility
+    // in either direction (only trusted -> contained establishes the pair).
+    let forward_visible = !recipient_contained && access.visible;
     // T9-1 — compose reverse visibility (`peer -> recipient`) at the caller so
     // a one-way grant installs the WG peer on BOTH ends while keeping routes
     // and new-flow ingress unidirectional.
-    let reverse_visible = !access.visible
-        && bidir_peer_visibility_enabled()
+    //
+    // External-Access Zero-Trust Containment: when `recipient` is contained,
+    // its own outbound ACL is suppressed (`forward_visible == false`), so
+    // authorized trusted initiators (`peer -> recipient`) MUST ALWAYS retain
+    // an anonymized return-transport row on `recipient` even when
+    // `MESHHARBOR__OVERLAY__BIDIR_PEER_VISIBILITY=false`. The trusted peer
+    // unconditionally enforces `reply_only_peer = true` (`ingress_rules = Some([])`).
+    let reverse_visible = !forward_visible
+        && !peer_contained
+        && (recipient_contained || bidir_visibility)
         && peer_src.is_some_and(|ps| {
             let recipient_routes = recipient.effective_routes();
             evaluate_overlay(
@@ -9535,10 +9997,10 @@ fn shape_peer_zoned(
             .visible
         });
     if !acl.enforcing() {
-        if !access.visible && !reverse_visible {
+        if !forward_visible && !reverse_visible {
             debug!(source = %src.node_id, peer = %peer.name,
                 "overlay acl [warn]: would WITHHOLD peer");
-        } else if access.visible && access.routes.len() != routes.len() {
+        } else if forward_visible && access.routes.len() != routes.len() {
             debug!(source = %src.node_id, peer = %peer.name,
                 granted = access.routes.len(), approved = routes.len(),
                 "overlay acl [warn]: would narrow routes");
@@ -9553,11 +10015,11 @@ fn shape_peer_zoned(
         }
         return Some(shaped);
     }
-    if !access.visible && !reverse_visible {
+    if !forward_visible && !reverse_visible {
         return None;
     }
     let mut shaped = to_netmap_peer(peer, reachable);
-    shaped.routes = if access.visible {
+    shaped.routes = if forward_visible {
         access.routes
     } else {
         Vec::new()
@@ -9572,14 +10034,24 @@ fn shape_peer_zoned(
     Some(shaped)
 }
 
-/// Temporary invited nodes never receive the inviter organization's MagicDNS
-/// domain or upstream nameservers.
+/// Temporary invited and externally contained nodes never receive the
+/// organization's MagicDNS domain or upstream nameservers.
+#[allow(dead_code)]
 fn magic_dns_for_node(
     node: &OverlayNode,
     magic_domain: Option<String>,
     nameservers: Vec<String>,
 ) -> (Option<String>, Vec<String>) {
-    if node.temporary.is_some() {
+    magic_dns_for_node_with_containment(node, false, magic_domain, nameservers)
+}
+
+fn magic_dns_for_node_with_containment(
+    node: &OverlayNode,
+    self_contained: bool,
+    magic_domain: Option<String>,
+    nameservers: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    if node.temporary.is_some() || self_contained {
         (None, Vec::new())
     } else {
         (magic_domain, nameservers)
@@ -9783,6 +10255,8 @@ fn to_netmap_peer(node: &OverlayNode, reachable: bool) -> NetmapPeer {
         kwg_pubkey: None,
         kwg_port: None,
         kwg_ip: None,
+        reply_only_peer: false,
+        origin_exposure_epoch: None,
     }
 }
 
@@ -10219,6 +10693,7 @@ struct PreloadedTenantRepush {
     join_blocks: meshharbor_remote_control::models::BlockList,
     offline_caps: (Vec<String>, Option<u64>, Option<u64>),
     name_projections: HashMap<ObjectId, (String, Option<i64>)>,
+    containment: HashMap<ObjectId, ContainmentFact>,
 }
 
 async fn load_name_projections_for_network(
@@ -10279,6 +10754,26 @@ async fn repush_node_full_netmap_checked(
             }
         },
     };
+    let owned_containment;
+    let containment = match preloaded {
+        Some(p) => &p.containment,
+        None => match load_tenant_containment(state, self_node.tenant_id).await {
+            Ok(map) => {
+                owned_containment = map;
+                &owned_containment
+            }
+            Err(e) => {
+                warn!(
+                    tenant_id = %self_node.tenant_id,
+                    node = %self_node.name,
+                    %e,
+                    "overlay: containment lookup failed during full-netmap repush; preserving existing client netmap"
+                );
+                return false;
+            }
+        },
+    };
+    let self_fact = containment_fact_for(self_node, containment);
     let ShapedNetmap { peers, .. } = shape_full_netmap_with_preloaded(
         state,
         self_node,
@@ -10287,9 +10782,11 @@ async fn repush_node_full_netmap_checked(
         Some(lines),
         Some(peer_sources),
         None,
+        Some(containment),
     )
     .await;
-    let (magic_domain, nameservers) = magic_dns_for_node(self_node, magic_domain, nameservers);
+    let (magic_domain, nameservers) =
+        magic_dns_for_node_with_containment(self_node, self_fact.contained, magic_domain, nameservers);
     let owned_blocks;
     let join_blocks = match preloaded {
         Some(p) => &p.join_blocks,
@@ -10310,10 +10807,13 @@ async fn repush_node_full_netmap_checked(
             .flatten(),
     };
     let relay_probe_targets = crate::org_relay::probe_targets(state, self_node, Some(lines)).await;
-    let Ok(backbone_probe_targets) =
-        crate::org_relay::try_backbone_probe_targets(state, self_node, Some(lines)).await
-    else {
-        return false;
+    let backbone_probe_targets = if self_fact.contained {
+        Vec::new()
+    } else {
+        match crate::org_relay::try_backbone_probe_targets(state, self_node, Some(lines)).await {
+            Ok(targets) => targets,
+            Err(_) => return false,
+        }
     };
     let (stun_urls, strict_stun) = stun_policy_for_node(state, self_node, lines);
     let (offline_cap_keys, offline_caps_not_before_ms, offline_max_age_s) = match preloaded {
@@ -10359,6 +10859,7 @@ async fn repush_node_full_netmap_checked(
                 offline_cap_keys,
                 offline_caps_not_before_ms,
                 offline_max_age_s,
+                self_receive_only: self_fact.contained,
             },
             peers,
             epoch,
@@ -10540,11 +11041,23 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
             return;
         }
     };
+    let containment = match load_tenant_containment(state, tenant_id).await {
+        Ok(map) => map,
+        Err(e) => {
+            warn!(
+                %tenant_id,
+                %e,
+                "overlay: containment lookup failed during tenant full-netmap repush; preserving existing client netmaps"
+            );
+            return;
+        }
+    };
     let preloaded = PreloadedTenantRepush {
         peer_sources,
         join_blocks: state.overlay_networks.block_list(&network).await,
         offline_caps: offline_cap_netmap_fields(state, tenant_id).await,
         name_projections: load_name_projections_for_network(state, tenant_id, network_id).await,
+        containment,
     };
     let (magic_domain, nameservers) = match state
         .core
@@ -12977,6 +13490,7 @@ mod tests {
             peer_sources: HashMap::new(),
             batch_zones: HashMap::new(),
             reach: HashMap::new(),
+            containment: HashMap::new(),
         };
         assert!(ctx.matches_revision(7));
         assert!(!ctx.matches_revision(8));
@@ -13329,5 +13843,422 @@ mod tests {
         assert!(peers[1].kwg_ip.is_none());
         assert!(peers[1].kwg_pubkey.is_none());
         assert!(peers[1].kwg_port.is_none());
+    }
+
+    #[test]
+    fn external_containment_netmap_shaping_reply_only_acl_and_kwg_exclusion() {
+        use base64::Engine as _;
+        use meshharbor_remote_control::models::{
+            OverlayAclMode, OverlayPolicy, OverlayRule, OverlaySelector, OverlayTarget, PortRange,
+            ProtocolKind, TemporaryMark,
+        };
+
+        let now = now_ms_truncated();
+        let tid = ObjectId::new();
+        let owner = ObjectId::new();
+
+        let mut trusted = node("trusted-laptop", "100.65.0.10");
+        trusted.id = Some(ObjectId::new());
+        trusted.tenant_id = tid;
+        trusted.supports_p2pctl = true;
+        trusted.approved_routes = vec!["10.20.0.0/16".into()];
+
+        let mut contained = node("shared-gpu-box", "100.65.0.11");
+        contained.id = Some(ObjectId::new());
+        contained.tenant_id = tid;
+        contained.supports_p2pctl = true;
+        contained.approved_routes = vec!["10.30.0.0/16".into()];
+
+        let mut contained2 = node("shared-gpu-box-2", "100.65.0.12");
+        contained2.id = Some(ObjectId::new());
+        contained2.tenant_id = tid;
+
+        let mut guest = node("guest-host", "100.65.0.13");
+        guest.id = Some(ObjectId::new());
+        guest.tenant_id = tid;
+        guest.temporary = Some(TemporaryMark {
+            feature_grants: vec![],
+            ssh_port: Some(2222),
+            invite_id: ObjectId::new(),
+            inviter_user_id: owner,
+            allow_role_ids: vec![],
+            also_user_ids: vec![],
+        });
+
+        let src_trusted = OverlaySource {
+            node_id: trusted.id.unwrap(),
+            owner_user_id: Some(owner),
+            role_ids: vec![],
+        };
+        let src_contained = OverlaySource {
+            node_id: contained.id.unwrap(),
+            owner_user_id: Some(owner),
+            role_ids: vec![],
+        };
+        let src_contained2 = OverlaySource {
+            node_id: contained2.id.unwrap(),
+            owner_user_id: Some(owner),
+            role_ids: vec![],
+        };
+        let src_guest = OverlaySource {
+            node_id: guest.id.unwrap(),
+            owner_user_id: None,
+            role_ids: vec![],
+        };
+
+        let trusted_fact = ContainmentFact {
+            contained: false,
+            exposure_epoch: 0,
+        };
+        let contained_fact = ContainmentFact {
+            contained: true,
+            exposure_epoch: 3,
+        };
+        let restored_fact = ContainmentFact {
+            contained: false,
+            exposure_epoch: 4,
+        };
+
+        // 1. Under OverlayAclMode::Off, Warn, AND Enforce (with trusted -> contained allowed):
+        //    Trusted X's view of contained B MUST have reply_only_peer = true,
+        //    ingress_rules = Some([]), ingress_rules_preview = None, routes = [],
+        //    origin_exposure_epoch = Some(3), and KWG stripped.
+        let trusted_to_contained = vec![OverlayPolicy {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            name: "trusted-to-contained".into(),
+            enabled: true,
+            sources: vec![OverlaySelector::NodeId {
+                node_id: trusted.id.unwrap(),
+            }],
+            via: vec![OverlayTarget::NodeId {
+                node_id: contained.id.unwrap(),
+            }],
+            destinations: vec![OverlayRule {
+                expires_at_ms: None,
+                cidr: "100.65.0.11/32".into(),
+                port_range: PortRange { low: 22, high: 22 },
+                proto: ProtocolKind::Tcp,
+            }],
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }];
+        let pubkey = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+        let adv_contained = meshharbor_remote_control::signaling::KwgFastlaneAdvert {
+            pubkey: pubkey.clone(),
+            port: 51822,
+            ip: "100.126.0.11".into(),
+        };
+        let adv_trusted = meshharbor_remote_control::signaling::KwgFastlaneAdvert {
+            pubkey: pubkey.clone(),
+            port: 51822,
+            ip: "100.126.0.10".into(),
+        };
+
+        for (mode, policies) in [
+            (OverlayAclMode::Off, vec![]),
+            (OverlayAclMode::Warn, vec![]),
+            (OverlayAclMode::Enforce, trusted_to_contained.clone()),
+        ] {
+            let acl = AclCtx { mode, policies };
+            let mut x_sees_b = shape_peer_with_containment(
+                &acl,
+                &trusted,
+                &src_trusted,
+                &contained,
+                Some(&src_contained),
+                true,
+                Zones::OFF,
+                trusted_fact,
+                contained_fact,
+            )
+            .expect("trusted X must still see contained B for inbound access");
+            assert!(x_sees_b.reply_only_peer, "mode={mode:?}");
+            assert_eq!(x_sees_b.ingress_rules, Some(Vec::new()), "mode={mode:?}");
+            assert_eq!(x_sees_b.ingress_rules_preview, None, "mode={mode:?}");
+            assert!(x_sees_b.routes.is_empty(), "mode={mode:?}");
+            assert_eq!(x_sees_b.origin_exposure_epoch, Some(3), "mode={mode:?}");
+
+            // KWG advert MUST be withheld when peer is contained.
+            stamp_kwg_advert_with_containment(
+                &mut x_sees_b,
+                &trusted,
+                &contained,
+                Some(adv_contained.clone()),
+                false,
+                true,
+            );
+            assert!(x_sees_b.kwg_pubkey.is_none());
+            assert!(x_sees_b.kwg_port.is_none());
+            assert!(x_sees_b.kwg_ip.is_none());
+
+            // Contained B's view of trusted X MUST anonymize fleet identity & strip KWG/routes.
+            let mut b_sees_x = shape_peer_with_containment(
+                &acl,
+                &contained,
+                &src_contained,
+                &trusted,
+                Some(&src_trusted),
+                true,
+                Zones::OFF,
+                contained_fact,
+                trusted_fact,
+            )
+            .expect("contained B keeps anonymized transport row for X->B replies");
+            assert_eq!(b_sees_x.name, "", "mode={mode:?}");
+            assert_eq!(b_sees_x.agent_id, None, "mode={mode:?}");
+            assert!(!b_sees_x.supports_p2pctl, "mode={mode:?}");
+            assert!(b_sees_x.routes.is_empty(), "mode={mode:?}");
+            assert!(!b_sees_x.reply_only_peer, "mode={mode:?}");
+
+            stamp_kwg_advert_with_containment(
+                &mut b_sees_x,
+                &contained,
+                &trusted,
+                Some(adv_trusted.clone()),
+                true,
+                false,
+            );
+            assert!(b_sees_x.kwg_pubkey.is_none());
+            assert!(b_sees_x.kwg_port.is_none());
+            assert!(b_sees_x.kwg_ip.is_none());
+        }
+
+        // 2. Contained <-> Contained and Contained <-> Temporary MUST be withheld completely.
+        let acl_off = AclCtx::off();
+        assert!(
+            shape_peer_with_containment(
+                &acl_off,
+                &contained,
+                &src_contained,
+                &contained2,
+                Some(&src_contained2),
+                true,
+                Zones::OFF,
+                contained_fact,
+                contained_fact,
+            )
+            .is_none(),
+            "contained <-> contained must be withheld even when ACL=Off"
+        );
+        assert!(
+            shape_peer_with_containment(
+                &acl_off,
+                &contained,
+                &src_contained,
+                &guest,
+                Some(&src_guest),
+                true,
+                Zones::OFF,
+                contained_fact,
+                trusted_fact,
+            )
+            .is_none(),
+            "contained -> temporary must be withheld even when ACL=Off"
+        );
+        assert!(
+            shape_peer_with_containment(
+                &acl_off,
+                &guest,
+                &src_guest,
+                &contained,
+                Some(&src_contained),
+                true,
+                Zones::OFF,
+                trusted_fact,
+                contained_fact,
+            )
+            .is_none(),
+            "temporary -> contained must be withheld even when ACL=Off"
+        );
+
+        // 3. Under Enforce, a policy allowing ONLY contained -> trusted yields None in BOTH directions.
+        let contained_to_trusted_only = AclCtx {
+            mode: OverlayAclMode::Enforce,
+            policies: vec![OverlayPolicy {
+                id: Some(ObjectId::new()),
+                tenant_id: tid,
+                name: "contained-to-trusted".into(),
+                enabled: true,
+                sources: vec![OverlaySelector::NodeId {
+                    node_id: contained.id.unwrap(),
+                }],
+                via: vec![OverlayTarget::NodeId {
+                    node_id: trusted.id.unwrap(),
+                }],
+                destinations: vec![OverlayRule {
+                    expires_at_ms: None,
+                    cidr: "100.65.0.10/32".into(),
+                    port_range: PortRange { low: 22, high: 22 },
+                    proto: ProtocolKind::Tcp,
+                }],
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            }],
+        };
+        assert!(
+            shape_peer_with_containment(
+                &contained_to_trusted_only,
+                &trusted,
+                &src_trusted,
+                &contained,
+                Some(&src_contained),
+                true,
+                Zones::OFF,
+                trusted_fact,
+                contained_fact,
+            )
+            .is_none()
+        );
+        assert!(
+            shape_peer_with_containment(
+                &contained_to_trusted_only,
+                &contained,
+                &src_contained,
+                &trusted,
+                Some(&src_trusted),
+                true,
+                Zones::OFF,
+                contained_fact,
+                trusted_fact,
+            )
+            .is_none()
+        );
+
+        // 4. MagicDNS is stripped for contained nodes and retained for trusted nodes.
+        assert_eq!(
+            magic_dns_for_node_with_containment(
+                &contained,
+                true,
+                Some("mesh.internal".into()),
+                vec!["1.1.1.1".into()],
+            ),
+            (None, Vec::new())
+        );
+        assert_eq!(
+            magic_dns_for_node_with_containment(
+                &trusted,
+                false,
+                Some("mesh.internal".into()),
+                vec!["1.1.1.1".into()],
+            ),
+            (Some("mesh.internal".into()), vec!["1.1.1.1".into()])
+        );
+
+        // 5. Restored node keeps non-zero origin_exposure_epoch (revoking old offline caps)
+        //    while clearing reply_only_peer and allowing KWG again.
+        let mut x_sees_restored = shape_peer_with_containment(
+            &acl_off,
+            &trusted,
+            &src_trusted,
+            &contained,
+            Some(&src_contained),
+            true,
+            Zones::OFF,
+            trusted_fact,
+            restored_fact,
+        )
+        .expect("restored peer visible");
+        assert!(!x_sees_restored.reply_only_peer);
+        assert_eq!(x_sees_restored.origin_exposure_epoch, Some(4));
+        assert_eq!(x_sees_restored.ingress_rules, None);
+        stamp_kwg_advert_with_containment(
+            &mut x_sees_restored,
+            &trusted,
+            &contained,
+            Some(adv_contained),
+            false,
+            false,
+        );
+        assert_eq!(x_sees_restored.kwg_pubkey.as_deref(), Some(pubkey.as_str()));
+        assert_eq!(x_sees_restored.kwg_port, Some(51822));
+        assert_eq!(x_sees_restored.kwg_ip.as_deref(), Some("100.126.0.11"));
+
+        // 6. Enforce + BIDIR_PEER_VISIBILITY=false: authorized trusted A -> contained B
+        //    MUST preserve B's anonymized return-transport row for A so WireGuard
+        //    handshakes and A -> B replies complete, while A remains reply_only_peer=true
+        //    and ordinary non-contained pairs keep strict bidir=false behavior.
+        let enforce_trusted_to_contained = AclCtx {
+            mode: OverlayAclMode::Enforce,
+            policies: trusted_to_contained.clone(),
+        };
+        let x_sees_b_no_bidir = shape_peer_with_containment_and_bidir(
+            &enforce_trusted_to_contained,
+            &trusted,
+            &src_trusted,
+            &contained,
+            Some(&src_contained),
+            true,
+            Zones::OFF,
+            trusted_fact,
+            contained_fact,
+            false,
+        )
+        .expect("trusted A must still see contained B under Enforce with bidir=false");
+        assert!(x_sees_b_no_bidir.reply_only_peer);
+        assert_eq!(x_sees_b_no_bidir.ingress_rules, Some(Vec::new()));
+
+        let b_sees_x_no_bidir = shape_peer_with_containment_and_bidir(
+            &enforce_trusted_to_contained,
+            &contained,
+            &src_contained,
+            &trusted,
+            Some(&src_trusted),
+            true,
+            Zones::OFF,
+            contained_fact,
+            trusted_fact,
+            false,
+        )
+        .expect("contained B MUST retain anonymized return-transport row for trusted A even when BIDIR_PEER_VISIBILITY=false");
+        assert_eq!(b_sees_x_no_bidir.name, "");
+        assert_eq!(b_sees_x_no_bidir.agent_id, None);
+        assert!(!b_sees_x_no_bidir.supports_p2pctl);
+        assert!(b_sees_x_no_bidir.routes.is_empty());
+        assert!(b_sees_x_no_bidir.kwg_ip.is_none());
+        assert!(
+            b_sees_x_no_bidir
+                .ingress_rules
+                .as_ref()
+                .is_some_and(|r| !r.is_empty()),
+            "contained B must still admit A's authorized inbound rule"
+        );
+
+        // Unauthorized contained -> trusted only MUST STILL be withheld under bidir=false.
+        assert!(
+            shape_peer_with_containment_and_bidir(
+                &contained_to_trusted_only,
+                &contained,
+                &src_contained,
+                &trusted,
+                Some(&src_trusted),
+                true,
+                Zones::OFF,
+                contained_fact,
+                trusted_fact,
+                false,
+            )
+            .is_none()
+        );
+
+        // Ordinary non-contained one-way pair keeps strict bidir=false behavior.
+        assert!(
+            shape_peer_with_containment_and_bidir(
+                &enforce_trusted_to_contained,
+                &contained,
+                &src_contained,
+                &trusted,
+                Some(&src_trusted),
+                true,
+                Zones::OFF,
+                trusted_fact,
+                trusted_fact,
+                false,
+            )
+            .is_none(),
+            "non-contained recipient must preserve BIDIR_PEER_VISIBILITY=false behavior"
+        );
     }
 }

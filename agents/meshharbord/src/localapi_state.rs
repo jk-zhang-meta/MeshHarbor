@@ -1789,6 +1789,40 @@ impl DaemonState {
 
 #[async_trait]
 impl LocalApiState for DaemonState {
+    fn is_receive_only(&self) -> bool {
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        {
+            if let Some((path, _)) = self.config_persist.as_ref()
+                && crate::overlay_cache::is_any_receive_only(path)
+            {
+                return true;
+            }
+            if let Some(rc) = self.remote_config.as_ref()
+                && crate::overlay_cache::is_any_receive_only(rc.config_path())
+            {
+                return true;
+            }
+        }
+        if let Some(tid) = self.current_tenant_id() {
+            let nid = self.current_node_id();
+            let primary_key = crate::config::AgentConfig::runtime_org_key(&tid, &nid);
+            if !primary_key.is_empty() && crate::p2pctl::is_org_receive_only(&primary_key) {
+                return true;
+            }
+        }
+        if let Some(orgs) = self.orgs.as_ref()
+            && let Ok(rows) = orgs.lock()
+        {
+            for r in rows.iter() {
+                let org_key = crate::config::AgentConfig::runtime_org_key(&r.tenant_id, &r.agent_id);
+                if !org_key.is_empty() && crate::p2pctl::is_org_receive_only(&org_key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn status(&self) -> NodeStatus {
         let primary_retired = self.is_primary_retired();
         let node_id = self.current_node_id();
@@ -1858,7 +1892,7 @@ impl LocalApiState for DaemonState {
         };
         let attention_message = attention_info.as_ref().map(|i| i.message.clone());
         let attention_reason = attention_info.and_then(|i| i.reason);
-        NodeStatus {
+        let status = NodeStatus {
             name_sync: if primary_retired {
                 None
             } else {
@@ -2157,7 +2191,16 @@ impl LocalApiState for DaemonState {
             companion_version: crate::companion::connected_version(),
             supports_event_stream: !self.is_macos_delegated_mode(),
             revisions: (!self.is_macos_delegated_mode()).then(|| self.event_revisions()),
+        };
+        if self.is_receive_only() {
+            return match tunnel_core::localapi::receive_only_view(Response::Status(Box::new(
+                status,
+            ))) {
+                Response::Status(st) => *st,
+                _ => unreachable!(),
+            };
         }
+        status
     }
 
     fn companion_hello(&self, version: &str, pid: Option<u32>) -> bool {
@@ -2223,6 +2266,9 @@ impl LocalApiState for DaemonState {
     }
 
     fn peers(&self) -> Vec<PeerInfo> {
+        if self.is_receive_only() {
+            return Vec::new();
+        }
         // FR-139 — when control WS is down, relayed carriers are stale/gone,
         // but active Direct LAN/loopback carriers continue flowing through the
         // persistent overlay runtime. Retain only live `Direct` peers while
@@ -2454,6 +2500,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn ping(&self, target: &str, timeout_ms: u64, prefer_v6: bool) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         if self.is_primary_retired() {
             return Self::primary_retired_error();
         }
@@ -2659,6 +2708,9 @@ impl LocalApiState for DaemonState {
     /// the daemon's own config file, so pending not-yet-restarted edits
     /// show (the boot-time snapshot would lie after a `ConfigSet`).
     async fn config_entries(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config editing is not available on this daemon".into(),
@@ -2684,6 +2736,9 @@ impl LocalApiState for DaemonState {
     /// per-key in [`crate::config_surface::apply`]; a validation error
     /// leaves the file untouched.
     async fn config_set(&self, key: &str, value: Option<&str>) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "config editing is not available on this daemon".into(),
@@ -3400,6 +3455,9 @@ impl LocalApiState for DaemonState {
         timeout_ms: u64,
         two_factor_code: Option<&str>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         if self.is_primary_retired() {
             return Self::primary_retired_error();
         }
@@ -3492,6 +3550,9 @@ impl LocalApiState for DaemonState {
         session_secs: u64,
         two_factor_code: Option<&str>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         if self.is_primary_retired() {
             return Self::primary_retired_error();
         }
@@ -3604,6 +3665,11 @@ impl LocalApiState for DaemonState {
     /// the root half's, asked over its person socket
     /// ([`crate::person_socket::or_machine_view`]).
     async fn devices(&self, org: &str, query: &tunnel_core::localapi::DevicesQuery) -> Response {
+        if self.is_receive_only() {
+            let mut page = self.temporary_devices_page(org, query);
+            page.overlay = "receive_only".into();
+            return Response::Devices(Box::new(page));
+        }
         if self.is_org_primary(org) && self.is_primary_retired() {
             return Response::Upstream {
                 code: "unauthorized".into(),
@@ -3657,12 +3723,20 @@ impl LocalApiState for DaemonState {
             role: query.role.clone(),
             tag: query.tag.clone(),
         };
-        crate::person_socket::or_machine_view(own, req).await
+        crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }
 
     /// FR-84 D5b — the mesh graph for the same set (and, FR-97 P2g, the
     /// machine's on a Mac's per-user half, as [`Self::devices`]).
     async fn mesh(&self, org: &str) -> Response {
+        if self.is_receive_only() {
+            return Response::Mesh(Box::new(tunnel_core::localapi::MeshView {
+                org: Self::resolved_org_label(org),
+                enabled: false,
+                overlay: "receive_only".into(),
+                ..Default::default()
+            }));
+        }
         if self.is_org_primary(org) && self.is_primary_retired() {
             return Response::Upstream {
                 code: "unauthorized".into(),
@@ -3689,7 +3763,7 @@ impl LocalApiState for DaemonState {
         let req = tunnel_core::localapi::Request::Mesh {
             org: org.to_string(),
         };
-        crate::person_socket::or_machine_view(own, req).await
+        crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }
 
     /// FR-139 — live or cached GPU fleet view from `/api/agent/self/gpu/fleet`
@@ -3702,6 +3776,9 @@ impl LocalApiState for DaemonState {
         hosts: &[String],
         interval_ms: Option<u32>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         if self.is_org_primary(org) && self.is_primary_retired() {
             return Response::Upstream {
                 code: "unauthorized".into(),
@@ -3731,11 +3808,14 @@ impl LocalApiState for DaemonState {
             hosts: hosts.to_vec(),
             interval_ms,
         };
-        crate::person_socket::or_machine_view(own, req).await
+        crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }
 
     /// FR-139 — per-Linux-user GPU·h usage table from `/api/agent/self/gpu/users`.
     async fn gpu_users(&self, org: &str, range: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         if self.is_org_primary(org) && self.is_primary_retired() {
             return Response::Upstream {
                 code: "unauthorized".into(),
@@ -3763,7 +3843,7 @@ impl LocalApiState for DaemonState {
             org: org.to_string(),
             range: range.to_string(),
         };
-        crate::person_socket::or_machine_view(own, req).await
+        crate::person_socket::or_machine_view(own, req, self.is_receive_only()).await
     }
 
     async fn invitations_list(&self) -> Response {
@@ -3788,6 +3868,9 @@ impl LocalApiState for DaemonState {
         features: Option<&serde_json::Value>,
         server: Option<&str>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -3921,6 +4004,9 @@ impl LocalApiState for DaemonState {
         expected_generation: Option<&str>,
         clear_guest_invites: bool,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4100,6 +4186,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn profile_list(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4151,6 +4240,9 @@ impl LocalApiState for DaemonState {
         profile_id: &str,
         expected_generation: Option<u64>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4241,6 +4333,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn profile_delete(&self, profile_id: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4268,6 +4363,9 @@ impl LocalApiState for DaemonState {
         expected_revision: Option<u32>,
         allow_widen: bool,
     ) -> Response {
+        // On a receive-only host, local owners may narrow or revoke invitation
+        // features, but widening is strictly forbidden while contained.
+        let allow_widen = allow_widen && !self.is_receive_only();
         const WIDEN_ADMIN_REQUIRED: &str = "Administrator rights are required to enable additional invitation permissions on a system-installed device.";
         use meshharbor_node_core::device_invite;
 
@@ -4814,6 +4912,9 @@ impl LocalApiState for DaemonState {
         target_port: Option<u16>,
         target_path: Option<&str>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         self.handle_service_expose(
             name,
             proto,
@@ -4827,29 +4928,44 @@ impl LocalApiState for DaemonState {
     }
 
     async fn public_ingress_expose(&self, params: PublicIngressExposeParams) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         self.handle_public_ingress_expose(params).await
     }
 
     async fn service_list(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         self.handle_service_list().await
     }
 
     async fn service_status(&self, name: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         self.handle_service_status(name).await
     }
 
     async fn service_remove(&self, name: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         self.handle_service_remove(name).await
     }
 
     async fn why_diag(&self, target: &str, mode: WhyMode) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         Response::WhyDiag(self.build_why_diag(target, mode))
     }
 
     /// FR-139 — recent GPU alerts received on `rc:gpu.alert` strictly newer
     /// than `after_seq`. Read-only from the host-wide GPU supervisor ring.
     fn gpu_alerts(&self, after_seq: u64) -> tunnel_core::localapi::GpuAlertsPage {
-        if self.is_primary_retired() {
+        if self.is_primary_retired() || self.is_receive_only() {
             return tunnel_core::localapi::GpuAlertsPage { alerts: Vec::new() };
         }
         let alerts = self
@@ -4878,11 +4994,12 @@ impl LocalApiState for DaemonState {
     /// root half's ([`crate::person_socket::or_machine_status`]). Everywhere
     /// else, and on a half with a node of its own, the status is its own.
     async fn status_view(&self) -> NodeStatus {
+        let receive_only = self.is_receive_only();
         #[cfg(target_os = "macos")]
         {
             let own = self.status();
             let own_has_ip = own.overlay_ip.is_some();
-            let mut merged = crate::person_socket::or_machine_status(own).await;
+            let mut merged = crate::person_socket::or_machine_status(own, receive_only).await;
             if !own_has_ip && merged.overlay_ip.is_some() {
                 merged.supports_event_stream = false;
                 merged.revisions = None;
@@ -4891,18 +5008,29 @@ impl LocalApiState for DaemonState {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.status()
+            let mut st = self.status();
+            if receive_only {
+                st.path_trials = None;
+                st.direct_socks.clear();
+                st.exit_node = None;
+                st.dns = None;
+            }
+            st
         }
     }
 
     /// FR-97 P2h — and so are its peers, the live links the companion's
     /// Connection column and Overview count read.
     async fn peers_view(&self) -> Vec<PeerInfo> {
+        let receive_only = self.is_receive_only();
+        if receive_only {
+            return Vec::new();
+        }
         #[cfg(target_os = "macos")]
         {
             // Cloned out first: no borrow of the overlay state across the await.
             let own_ip = self.overlay.borrow().self_ip.clone();
-            crate::person_socket::or_machine_peers(self.peers(), own_ip.as_deref()).await
+            crate::person_socket::or_machine_peers(self.peers(), own_ip.as_deref(), false).await
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -5011,6 +5139,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_status(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::VpnStatus(Box::new(LocalVpnStatus {
                 gateway_mode: "off".into(),
@@ -5023,6 +5154,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -5040,6 +5174,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_select_group(&self, group: &str, member: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -5067,6 +5204,9 @@ impl LocalApiState for DaemonState {
         url: Option<&str>,
         timeout_ms: Option<u32>,
     ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -5092,6 +5232,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_refresh_rule_provider(&self, name: Option<&str>) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -5109,6 +5252,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_close_connections(&self, connection_id: Option<&str>) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -5126,6 +5272,9 @@ impl LocalApiState for DaemonState {
     }
 
     async fn vpn_sync_core(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
         let Some(vpn) = self.vpn.as_ref() else {
             return Response::Error {
                 message: "Smart VPN runtime is not available on this daemon".into(),
@@ -9789,10 +9938,25 @@ pub async fn leave_invite_at_config(
     for p in &resolved_cleanups {
         let _ = device_invite::clear_pending_cleanup(config_path, &p.invite_id, &p.agent_id);
     }
-    if let Ok(mut post_cfg) = crate::config::load(&config_path.to_path_buf())
-        && crate::org_join::heal_netstack_ports(&mut post_cfg)
-    {
-        let _ = crate::config::save_without_prev(&config_path.to_path_buf(), &post_cfg);
+    if let Ok(mut post_cfg) = crate::config::load(&config_path.to_path_buf()) {
+        if crate::org_join::heal_netstack_ports(&mut post_cfg) {
+            let _ = crate::config::save_without_prev(&config_path.to_path_buf(), &post_cfg);
+        }
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        if crate::overlay_cache::is_any_receive_only(config_path) {
+            // Leaving an invitation NEVER lifts containment early: ensure any
+            // surviving enrollment retains a receive-only marker before pruning
+            // retired secondary markers so a future restore-trust on the
+            // surviving enrollment cleanly unblocks the host.
+            for (_, _, tid, aid, _, _) in config_enrollments(&post_cfg) {
+                let ok = crate::config::AgentConfig::runtime_org_key(&tid, &aid);
+                if !ok.is_empty() {
+                    crate::overlay_cache::purge_and_suspend_receive_only(config_path, &ok, &tid);
+                }
+            }
+            let active_keys = crate::overlay_cache::active_org_keys_for_config(&post_cfg);
+            crate::overlay_cache::reconcile_receive_only_markers(config_path, &active_keys);
+        }
     }
     Ok(LeaveInviteOutcome {
         left,
@@ -16983,5 +17147,135 @@ mod tests {
         assert_eq!(rev2, rev0 + 1, "group batch probe must bump vpn_rev");
 
         srv.abort();
+    }
+
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn daemon_state_receive_only_blocks_outbound_and_redacts_discovery_across_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let connected = Arc::new(AtomicBool::new(true));
+        let mut ov = OverlayView::default();
+        ov.self_ip = Some("100.64.0.2".into());
+        ov.peers = vec![serde_json::from_str::<PeerInfo>(
+            r#"{"node_id":"peer-1","name":"secret-prod","overlay_ip":"100.64.0.9","online":true,"connection":"direct"}"#,
+        )
+        .unwrap()];
+        let (_overlay_tx, overlay_rx) = watch::channel(ov);
+        let tenant = format!("t-ro-{}", meshharbor_id::ObjectId::new().to_hex());
+        let node_id = "507f1f77bcf86cd799439029".to_string();
+        let org_key = crate::config::AgentConfig::runtime_org_key(&tenant, &node_id);
+
+        let state = DaemonState::new(
+            node_id.clone(),
+            "box-b".into(),
+            DaemonMode::Service,
+            Some(tenant.clone()),
+            connected.clone(),
+            overlay_rx,
+            consent_broker("ro-state"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+
+        assert!(!state.is_receive_only());
+        assert_eq!(state.peers().len(), 1);
+
+        // Engage containment via overlay_cache marker (exact path signaling.rs triggers).
+        crate::overlay_cache::purge_and_suspend_receive_only(&cfg_path, &org_key, &tenant);
+        assert!(state.is_receive_only());
+
+        // Simulate transient WS disconnect/reconnect: containment MUST NOT flicker off!
+        connected.store(false, Ordering::SeqCst);
+        assert!(state.is_receive_only());
+        connected.store(true, Ordering::SeqCst);
+        assert!(state.is_receive_only());
+
+        // Direct DaemonState defense-in-depth guards:
+        assert!(state.peers().is_empty());
+        assert!(state.peers_view().await.is_empty());
+        match state
+            .devices("", &tunnel_core::localapi::DevicesQuery::default())
+            .await
+        {
+            Response::Devices(page) => {
+                assert_eq!(page.overlay, "receive_only");
+                assert!(page.items.iter().all(|r| r.is_self));
+            }
+            other => panic!("expected self-only Devices, got {other:?}"),
+        }
+        match state.mesh("").await {
+            Response::Mesh(m) => {
+                assert!(!m.enabled);
+                assert_eq!(m.overlay, "receive_only");
+            }
+            other => panic!("expected empty Mesh, got {other:?}"),
+        }
+        for resp in [
+            state.ssh_session("prod", "ssh-ed25519 AAAA", 60, None).await,
+            state.exec_remote("prod", "sh", "id", 1000, None).await,
+            state.ping("prod", 500, false).await,
+            state.gpu_fleet("", false, 0, &[], None).await,
+            state.join_invite("12345678", None, None, None).await,
+            state.profile_switch("p2", None).await,
+            state.vpn_status().await,
+            state.config_entries().await,
+        ] {
+            match resp {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains(tunnel_core::localapi::RECEIVE_ONLY_ERROR_CODE),
+                        "expected receive-only error, got {message}"
+                    );
+                }
+                other => panic!("expected receive-only refusal, got {other:?}"),
+            }
+        }
+
+        // Invitation management (`invitations_list`, `leave_invite`, `edit_invite_features`)
+        // MUST NOT be blocked by receive-only containment, and leaving never clears containment.
+        match state.invitations_list().await {
+            Response::Invitations(_) => {}
+            Response::Error { message } => assert!(
+                !message.contains(tunnel_core::localapi::RECEIVE_ONLY_ERROR_CODE),
+                "invitations_list must not fail with receive-only refusal: {message}"
+            ),
+            other => panic!("unexpected invitations_list response: {other:?}"),
+        }
+        match state.leave_invite(None, true).await {
+            Response::LeaveInviteResult { .. } => {}
+            Response::Error { message } => assert!(
+                !message.contains(tunnel_core::localapi::RECEIVE_ONLY_ERROR_CODE),
+                "leave_invite must not fail with receive-only refusal: {message}"
+            ),
+            other => panic!("unexpected leave_invite response: {other:?}"),
+        }
+        assert!(
+            state.is_receive_only(),
+            "leave_invite must never auto-restore receive-only containment"
+        );
+        match state
+            .edit_invite_features(
+                "660000000000000000000001",
+                &serde_json::json!("none"),
+                None,
+                true,
+            )
+            .await
+        {
+            Response::InviteFeaturesResult(_) => {}
+            Response::Error { message } => assert!(
+                !message.contains(tunnel_core::localapi::RECEIVE_ONLY_ERROR_CODE),
+                "edit_invite_features must not fail with receive-only refusal: {message}"
+            ),
+            other => panic!("unexpected edit_invite_features response: {other:?}"),
+        }
+
+        // Lift containment -> normal state resumes.
+        crate::overlay_cache::clear_receive_only_for_org(&cfg_path, &org_key);
+        assert!(!state.is_receive_only());
+        assert_eq!(state.peers().len(), 1);
     }
 }

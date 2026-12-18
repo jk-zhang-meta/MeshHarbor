@@ -1402,6 +1402,119 @@ fn warn_if_slow(stage: &'static str, t0: Instant) {
 #[cfg(test)]
 static TEST_NETMAP_STALL: std::sync::Mutex<Option<([u8; 32], u64)>> = std::sync::Mutex::new(None);
 
+/// Test hook (R3-#4): injects artificial OS DNS teardown latency inside the
+/// background `OsDnsWorker` for a specific runtime public key, proving that
+/// slow OS DNS shell commands (`resolvectl` / PowerShell NRPT / `scdns`)
+/// cannot stall `OverlayNetmapAck` past the 5 s containment barrier.
+#[cfg(test)]
+static TEST_OS_DNS_TEARDOWN_DELAY: std::sync::Mutex<Option<([u8; 32], u64)>> =
+    std::sync::Mutex::new(None);
+
+fn spawn_os_dns_worker(
+    #[cfg(test)] pubkey: [u8; 32],
+) -> (
+    mpsc::UnboundedSender<OsDnsOp>,
+    mpsc::UnboundedReceiver<OsDnsEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (op_tx, mut op_rx) = mpsc::unbounded_channel::<OsDnsOp>();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel::<OsDnsEvent>();
+    let handle = tokio::spawn(async move {
+        let mut guard: Option<dns::DnsOsGuard> = None;
+
+        async fn drop_guard_off_loop(
+            prev: Option<dns::DnsOsGuard>,
+            #[cfg(test)] pubkey: [u8; 32],
+        ) {
+            #[cfg(test)]
+            {
+                let delay_ms = TEST_OS_DNS_TEARDOWN_DELAY
+                    .lock()
+                    .unwrap()
+                    .filter(|(k, _)| *k == pubkey)
+                    .map_or(0, |(_, ms)| ms);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            if let Some(g) = prev {
+                let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+            }
+        }
+
+        while let Some(op) = op_rx.recv().await {
+            match op {
+                OsDnsOp::RevertSplit { unsteer_exit_magic } => {
+                    drop_guard_off_loop(
+                        guard.take(),
+                        #[cfg(test)]
+                        pubkey,
+                    )
+                    .await;
+                    if let Some(old_magic) = unsteer_exit_magic {
+                        dns::unsteer_default_dns(old_magic.as_deref()).await;
+                    }
+                }
+                OsDnsOp::ConfigureSplit {
+                    generation,
+                    self_v4,
+                    magic_domain,
+                    link,
+                    unsteer_exit_magic,
+                } => {
+                    drop_guard_off_loop(
+                        guard.take(),
+                        #[cfg(test)]
+                        pubkey,
+                    )
+                    .await;
+                    if let Some(old_magic) = unsteer_exit_magic {
+                        dns::unsteer_default_dns(old_magic.as_deref()).await;
+                    }
+                    let next_guard =
+                        dns::configure_os(self_v4, &magic_domain, link.as_deref()).await;
+                    let active = next_guard.active();
+                    let bypassed = next_guard.bypassed().map(str::to_string);
+                    guard = Some(next_guard);
+                    let _ = evt_tx.send(OsDnsEvent::SplitConfigured {
+                        generation,
+                        active,
+                        bypassed,
+                    });
+                }
+                OsDnsOp::SteerExit {
+                    generation,
+                    target,
+                    magic_domain,
+                } => {
+                    let steered = dns::steer_default_dns(target, magic_domain.as_deref()).await;
+                    let _ = evt_tx.send(OsDnsEvent::ExitSteered {
+                        generation,
+                        steered,
+                    });
+                }
+                OsDnsOp::UnsteerExit { magic_domain } => {
+                    dns::unsteer_default_dns(magic_domain.as_deref()).await;
+                }
+                OsDnsOp::Shutdown { done } => {
+                    drop_guard_off_loop(
+                        guard.take(),
+                        #[cfg(test)]
+                        pubkey,
+                    )
+                    .await;
+                    let _ = done.send(());
+                    break;
+                }
+            }
+        }
+        if let Some(g) = guard.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+        }
+    });
+    (op_tx, evt_rx, handle)
+}
+
 /// rc.211 — a finished OFF-LOOP QUIC-over-TURN carrier build (see
 /// [`RelayBuildQueue`]). `quic: None` = the QUIC handshake failed/timed out →
 /// the commit installs the link's already-built raw relay carrier (today's
@@ -5027,20 +5140,28 @@ impl OverlayRuntime {
         // domain, and keep the resolver's name→IP map synced with the netmap.
         // `None` when MagicDNS is off. `_dns_os_guard` reverts the OS DNS config
         // on runtime exit (WS disconnect / shutdown).
-        // P5/Phase2 DNS. Compute the upstream once — the resolver's forward target
+        // P5/Phase2 DNS. Compute the upstream — the resolver's forward target
         // AND (when MagicDNS is off) the exit-DNS catch-all target. `dns_magic` is
-        // the normalised suffix, `None` when MagicDNS is off.
-        let dns_upstream = network
+        // the normalised suffix, `None` when MagicDNS is off. Both can transition
+        // in-place on authoritative full netmaps (e.g. entering or leaving
+        // receive-only containment) without tearing down the overlay runtime.
+        let mut dns_upstream = network
             .nameservers
             .iter()
             .find_map(|s| dns::parse_upstream(s))
             .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)));
-        let dns_magic: Option<String> = network
+        let mut dns_magic: Option<String> = network
             .magic_domain
             .as_deref()
             .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty());
-        let mut _dns_os_guard: Option<dns::DnsOsGuard> = None;
+        let (os_dns_tx, mut os_dns_evt_rx, _os_dns_worker) = spawn_os_dns_worker(
+            #[cfg(test)]
+            self.keypair.public.to_bytes(),
+        );
+        let mut os_dns_evt_closed = false;
+        let mut os_dns_split_gen: u64 = 0;
+        let mut dns_os_configure_sent = false;
         // P5 S4b — did the local resolver actually bind :53? Only meaningful when
         // MagicDNS is on (else exit-DNS steers the public upstream directly). Gates
         // the "." steer so we never point the OS at a dead resolver (→ a total DNS
@@ -5057,7 +5178,7 @@ impl OverlayRuntime {
         // host's own queries), put the names in the hosts file instead.
         let mut dns_ladder: Option<dns_hosts::Ladder> = None;
         let dns_services: dns::NameMap = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        let dns_names: Option<dns::NameMap> = if let Some(magic_domain) = dns_magic.clone() {
+        let mut dns_names: Option<dns::NameMap> = if let Some(magic_domain) = dns_magic.clone() {
             let names: dns::NameMap = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
             sync_name_map(
                 &names,
@@ -5129,8 +5250,15 @@ impl OverlayRuntime {
             // don't resolve via the OS (SOCKS DOMAIN resolution still
             // works), surfaced below as `os_steer_active=false`.
             if dns_bound {
-                _dns_os_guard =
-                    Some(dns::configure_os(self_v4, &magic_domain, tun.os_name().as_deref()).await);
+                dns_os_configure_sent = true;
+                os_dns_split_gen = os_dns_split_gen.wrapping_add(1);
+                let _ = os_dns_tx.send(OsDnsOp::ConfigureSplit {
+                    generation: os_dns_split_gen,
+                    self_v4,
+                    magic_domain: magic_domain.clone(),
+                    link: tun.os_name(),
+                    unsteer_exit_magic: None,
+                });
             } else {
                 tracing::warn!(
                     %magic_domain,
@@ -5157,12 +5285,10 @@ impl OverlayRuntime {
             self_name_revision: network.self_name_revision.clone(),
             magic_domain,
             resolver_bound: dns_bound,
-            os_steer_active: _dns_os_guard.as_ref().is_some_and(|g| g.active()),
+            os_steer_active: false,
             upstream: dns_upstream.to_string(),
             answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref() != Some("0"),
-            os_steer_bypassed: _dns_os_guard
-                .as_ref()
-                .and_then(|g| g.bypassed().map(str::to_string)),
+            os_steer_bypassed: None,
         });
 
         // Independent of TURN coordination and the installed P2P/DERP carrier.
@@ -5515,6 +5641,7 @@ impl OverlayRuntime {
             dns_magic_domain: dns_magic.clone(),
             dns_target: Some(dns_target),
             dns_bound,
+            os_dns_tx: Some(os_dns_tx.clone()),
             socks5_port: self.netstack_socks,
             awaiting_first_live_netmap: seeded_from_cache,
             ..Default::default()
@@ -5693,6 +5820,60 @@ impl OverlayRuntime {
         // off-loop.
         loop {
             tokio::select! {
+                os_dns_evt = os_dns_evt_rx.recv(), if !os_dns_evt_closed => {
+                    match os_dns_evt {
+                        Some(OsDnsEvent::SplitConfigured { generation, active, bypassed }) => {
+                            if generation == os_dns_split_gen
+                                && let Some(status) = &mut self.dns_status
+                            {
+                                status.os_steer_active = active;
+                                status.os_steer_bypassed = bypassed;
+                                self.publish_view(
+                                    &self_ip,
+                                    &by_node,
+                                    &current_peers,
+                                    &upgrade_probes,
+                                    exit_node_status(self.exit_node.as_deref(), &exit_state),
+                                    &wg,
+                                    &path_trials,
+                                    server_path_trial_v1,
+                                );
+                            }
+                        }
+                        Some(OsDnsEvent::ExitSteered { generation, steered }) => {
+                            if generation == exit_state.dns_steer_gen {
+                                exit_state.dns_steer_pending = false;
+                                exit_state.dns_steered = steered
+                                    && exit_state.split_default_installed
+                                    && (exit_state.dns_magic_domain.is_none() || exit_state.dns_bound);
+                                if exit_state.dns_steered {
+                                    info!(
+                                        exit = self.exit_node.as_deref().unwrap_or(""),
+                                        "overlay exit-node: DNS now steers all queries through the exit (no DNS leak)"
+                                    );
+                                } else if !steered {
+                                    debug!(
+                                        exit = self.exit_node.as_deref().unwrap_or(""),
+                                        "overlay exit-node: DNS steer command failed (resolvectl/NRPT unavailable?) — DNS NOT steered"
+                                    );
+                                }
+                                self.publish_view(
+                                    &self_ip,
+                                    &by_node,
+                                    &current_peers,
+                                    &upgrade_probes,
+                                    exit_node_status(self.exit_node.as_deref(), &exit_state),
+                                    &wg,
+                                    &path_trials,
+                                    server_path_trial_v1,
+                                );
+                            }
+                        }
+                        None => {
+                            os_dns_evt_closed = true;
+                        }
+                    }
+                }
                 changed = relay_listener_changed(&mut listener_changes) => {
                     if changed {
                         post_join_retry = None;
@@ -6590,15 +6771,21 @@ impl OverlayRuntime {
                         l.tick(names, crate::env::node_env("DNS_AAAA").as_deref() != Some("0"))
                             .await;
                     }
-                    if _dns_os_guard.is_none()
+                    if !dns_os_configure_sent
                         && let Some(rx) = dns_bound_rx.as_mut()
                         && *rx.borrow_and_update()
                         && let Some(magic_domain) = exit_state.dns_magic_domain.clone()
                     {
                         info!(%magic_domain, "magicdns: resolver bound late — steering the OS now");
-                        _dns_os_guard = Some(
-                            dns::configure_os(self_v4, &magic_domain, tun.os_name().as_deref()).await,
-                        );
+                        dns_os_configure_sent = true;
+                        os_dns_split_gen = os_dns_split_gen.wrapping_add(1);
+                        let _ = os_dns_tx.send(OsDnsOp::ConfigureSplit {
+                            generation: os_dns_split_gen,
+                            self_v4,
+                            magic_domain: magic_domain.clone(),
+                            link: tun.os_name(),
+                            unsteer_exit_magic: None,
+                        });
                         // The exit-DNS "." steer is gated on the same fact.
                         exit_state.dns_bound = true;
                         self.dns_status = Some(DnsStatus {
@@ -6606,12 +6793,10 @@ impl OverlayRuntime {
                             self_name_revision: network.self_name_revision.clone(),
                             magic_domain: magic_domain.clone(),
                             resolver_bound: true,
-                            os_steer_active: _dns_os_guard.as_ref().is_some_and(|g| g.active()),
+                            os_steer_active: false,
                             upstream: dns_upstream.to_string(),
                             answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref() != Some("0"),
-                            os_steer_bypassed: _dns_os_guard
-                                .as_ref()
-                                .and_then(|g| g.bypassed().map(str::to_string)),
+                            os_steer_bypassed: None,
                         });
                     }
                     // FR-19 P4b — expire org-relay sessions past their lifetime
@@ -7868,34 +8053,146 @@ impl OverlayRuntime {
                         post_store_retry.reset();
                         // A re-join can only reconcile onto the SAME identity.
                         // A different self_ip (re-enroll / tenant renumber) or
-                        // network shape (cidr → netmask/NAT guard, magic
-                        // domain → DNS resolver — both baked from the FIRST
-                        // netmap) needs the full rebuild this persistent
-                        // runtime deliberately avoids — exit; the agent-side
-                        // slot spawns a fresh runtime on the next session
-                        // (its Reattach send fails).
+                        // subnet CIDR (netmask/NAT guard baked from the first
+                        // netmap) needs a full rebuild — exit so the agent
+                        // spawns a fresh runtime. MagicDNS domain / nameserver
+                        // changes (e.g. entering or leaving receive-only
+                        // containment) are applied in-place below so the
+                        // authoritative netmap is applied and acknowledged
+                        // immediately without a 25 s respawn stall.
                         if new_network.central_relay_denied != network.central_relay_denied {
                             info!(denied = new_network.central_relay_denied,
                                 "overlay: this device's zone changed what it may relay through — exiting for a clean rebuild");
                             break;
                         }
-                        if new_self_ip != self_ip
-                            || new_network.cidr != network.cidr
-                            || new_network.magic_domain != network.magic_domain
-                        {
+                        if new_self_ip != self_ip || new_network.cidr != network.cidr {
                             warn!(old = %self_ip, new = %new_self_ip,
                                 "overlay: re-join returned a different identity/network — exiting for a clean rebuild");
                             break;
                         }
                         merge_self_name(&mut network, &new_network);
                         network.cidrs = new_network.cidrs.clone();
+                        network.magic_domain = new_network.magic_domain.clone();
                         network.nameservers = new_network.nameservers.clone();
+                        network.self_receive_only = new_network.self_receive_only;
                         network.auth_revision = applied_auth_revision;
                         network.network_id = new_network.network_id;
                         network.offline_cap_keys = new_network.offline_cap_keys.clone();
                         network.offline_caps_not_before_ms = new_network.offline_caps_not_before_ms;
                         network.offline_max_age_s = new_network.offline_max_age_s;
-                        if let Some(status) = &mut self.dns_status {
+                        let next_dns_upstream = network
+                            .nameservers
+                            .iter()
+                            .find_map(|s| dns::parse_upstream(s))
+                            .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)));
+                        let next_dns_magic: Option<String> = network
+                            .magic_domain
+                            .as_deref()
+                            .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+                            .filter(|d| !d.is_empty());
+                        if next_dns_magic != dns_magic || next_dns_upstream != dns_upstream {
+                            info!(
+                                old_magic = ?dns_magic,
+                                new_magic = ?next_dns_magic,
+                                old_upstream = %dns_upstream,
+                                new_upstream = %next_dns_upstream,
+                                "overlay: applying MagicDNS/upstream change in-place"
+                            );
+                            if let Some(mut l) = dns_ladder.take() {
+                                l.shutdown();
+                            }
+                            if let Some(h) = dns_task.take() {
+                                h.abort();
+                                let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                            }
+                            dns_bound_rx = None;
+                            dns_bound = false;
+                            dns_names = None;
+                            dns_os_configure_sent = false;
+                            dns_magic = next_dns_magic;
+                            dns_upstream = next_dns_upstream;
+                            if let Some(magic_domain) = dns_magic.clone() {
+                                let names: dns::NameMap =
+                                    Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+                                let (bound_tx, mut bound_rx) = tokio::sync::watch::channel(false);
+                                dns_bound_rx = Some(bound_rx.clone());
+                                dns_task = Some(tokio::spawn(dns::run(
+                                    dns::DnsConfig {
+                                        bind: SocketAddr::new(self_v4.into(), 53),
+                                        magic_domain: magic_domain.clone(),
+                                        upstream: dns_upstream,
+                                        names: names.clone(),
+                                        services: dns_services.clone(),
+                                        answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref()
+                                            != Some("0"),
+                                    },
+                                    bound_tx,
+                                )));
+                                // Local UDP bind completes in microseconds; keep the
+                                // wait short so an occupied `:53` never burns the 5 s
+                                // containment ack barrier (the late-bind tick picks up
+                                // delayed binds).
+                                dns_bound = tokio::time::timeout(Duration::from_millis(250), async {
+                                    loop {
+                                        if *bound_rx.borrow_and_update() {
+                                            return true;
+                                        }
+                                        if bound_rx.changed().await.is_err() {
+                                            return false;
+                                        }
+                                    }
+                                })
+                                .await
+                                .unwrap_or(false);
+                                dns_ladder = Some(dns_hosts::Ladder::new(
+                                    magic_domain,
+                                    crate::env::node_env("MAGICDNS_HOSTS").as_deref() == Some("1"),
+                                ));
+                                dns_names = Some(names);
+                            }
+                            let next_exit_dns_target = if dns_magic.is_some() {
+                                self_v4
+                            } else {
+                                match dns_upstream.ip() {
+                                    IpAddr::V4(v4) => v4,
+                                    IpAddr::V6(_) => Ipv4Addr::new(1, 1, 1, 1),
+                                }
+                            };
+                            let unsteer_exit_magic = reset_exit_dns_for_transition(
+                                &mut exit_state,
+                                dns_magic.clone(),
+                                Some(next_exit_dns_target),
+                                dns_bound,
+                            );
+                            os_dns_split_gen = os_dns_split_gen.wrapping_add(1);
+                            if let Some(magic_domain) = dns_magic.clone()
+                                && dns_bound
+                            {
+                                dns_os_configure_sent = true;
+                                let _ = os_dns_tx.send(OsDnsOp::ConfigureSplit {
+                                    generation: os_dns_split_gen,
+                                    self_v4,
+                                    magic_domain,
+                                    link: tun.os_name(),
+                                    unsteer_exit_magic,
+                                });
+                            } else {
+                                let _ = os_dns_tx.send(OsDnsOp::RevertSplit {
+                                    unsteer_exit_magic,
+                                });
+                            }
+                            self.dns_status = dns_magic.clone().map(|magic_domain| DnsStatus {
+                                self_name: network.self_name.clone(),
+                                self_name_revision: network.self_name_revision.clone(),
+                                magic_domain,
+                                resolver_bound: dns_bound,
+                                os_steer_active: false,
+                                upstream: dns_upstream.to_string(),
+                                answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref()
+                                    != Some("0"),
+                                os_steer_bypassed: None,
+                            });
+                        } else if let Some(status) = &mut self.dns_status {
                             status.self_name = network.self_name.clone();
                             status.self_name_revision = network.self_name_revision.clone();
                         }
@@ -8741,6 +9038,13 @@ impl OverlayRuntime {
             // it (bounded, so a wedged task can't stall a reconnect) so the
             // successor cannot lose the race to its own aborted predecessor.
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+        }
+        let (dns_done_tx, dns_done_rx) = tokio::sync::oneshot::channel();
+        if os_dns_tx
+            .send(OsDnsOp::Shutdown { done: dns_done_tx })
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(5), dns_done_rx).await;
         }
     }
 
@@ -9625,6 +9929,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         let base = mk(
             &["192.168.68.126:51573"],
@@ -10045,6 +10351,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -10250,6 +10558,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
                 backbone_only: false,
+                reply_only_peer: false,
+                origin_exposure_epoch: None,
             },
         );
 
@@ -13553,6 +13863,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
                 backbone_only: false,
+                reply_only_peer: false,
+                origin_exposure_epoch: None,
             }
         }
         fn installed(
@@ -13786,6 +14098,7 @@ mod tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         }
     }
     pub(super) fn peer(kp: &WgKeypair, ip: &str) -> NetmapPeer {
@@ -13821,6 +14134,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -14484,6 +14799,8 @@ mod tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
 
         // 1. Peer Y delta (epoch = 105) arrives FIRST at auth_revision = 5.
@@ -14879,6 +15196,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -15061,6 +15380,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         let strs: Vec<String> = exit_peer_allowed_ips(&exit)
             .iter()
@@ -17326,6 +17647,8 @@ mod org_upgrade_tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -18385,6 +18708,7 @@ mod org_upgrade_tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         };
 
         // 1. Initial unrestricted netmap with HK STUN.
@@ -18603,6 +18927,8 @@ mod org_upgrade_tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         let mk_net = |rev: u64| OverlayNetworkInfo {
             cidr: "100.64.0.0/10".into(),
@@ -18626,6 +18952,7 @@ mod org_upgrade_tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         };
         evt_tx
             .send(OverlayEvent::Netmap {
@@ -19078,6 +19405,7 @@ mod org_upgrade_tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         };
         let peer_kept = NetmapPeer {
             node_id: nid_kept,
@@ -19111,6 +19439,8 @@ mod org_upgrade_tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         let peer_revoked = NetmapPeer {
             node_id: nid_revoked,
@@ -19144,6 +19474,8 @@ mod org_upgrade_tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
 
         // 1. Cold boot from CachedNetmap brings up TUN + publishes both peers as online
@@ -19343,6 +19675,7 @@ mod org_upgrade_tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         };
         evt_tx
             .send(OverlayEvent::Netmap {
@@ -19723,5 +20056,467 @@ mod org_upgrade_tests {
         ));
         assert!(pending2.is_none());
         assert_eq!(next2, t_disc + retry);
+    }
+
+    /// Regression test for Codex R2 P1-2 & P1-3:
+    /// 1. Transitioning `magic_domain` (`Some -> None` on entering containment,
+    ///    then `None -> Some` on trust restoration) MUST apply in-place without
+    ///    exiting the overlay runtime, and immediately emit `OverlayNetmapAck`
+    ///    well inside the 5 s device-share barrier.
+    /// 2. Full-netmap reconciliation MUST propagate `self_receive_only` in both
+    ///    directions (`false -> true` AND `true -> false`) into emitted
+    ///    `NetmapSnapshot`s so trust restoration clears daemon containment
+    ///    without requiring a daemon restart.
+    #[tokio::test]
+    async fn full_netmap_applies_self_receive_only_and_magic_domain_changes_in_place_with_immediate_ack()
+    {
+        let kp_self = WgKeypair::generate();
+        let nid_self = ObjectId::new();
+        let self_ip = "100.64.0.77".to_string();
+
+        let kept_tun_channels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept_tun_channels_c = Arc::clone(&kept_tun_channels);
+        let tun_factory: TunFactory = Box::new(move |_ip, _mask, _mtu| {
+            let (tun_mock, inj, del) = crate::overlay::runtime::tests::MockTun::new();
+            kept_tun_channels_c.lock().unwrap().push((inj, del));
+            Ok(tun_mock as Arc<dyn TunIo>)
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        let (view_tx, view_rx) = watch::channel(OverlayView::default());
+        let (evt_tx, evt_rx) = mpsc::channel(32);
+        let (snap_tx, mut snap_rx) = mpsc::unbounded_channel::<NetmapSnapshot>();
+        let snap_sink: NetmapSnapshotSink = Arc::new(move |s| {
+            let _ = snap_tx.send(s);
+        });
+
+        let rt = OverlayRuntime::new_relay(kp_self, out_tx, tun_factory, 1280)
+            .with_peer_view(view_tx)
+            .with_netmap_snapshot_sink(Some(snap_sink));
+        let handle = tokio::spawn(rt.run(evt_rx, vec![]));
+
+        let mk_net = |auth_revision: u64, magic_domain: Option<&str>, self_receive_only: bool| {
+            OverlayNetworkInfo {
+                org_relay_fallback_v1: false,
+                org_relay_loss_v1: false,
+                path_quality_v1: false,
+                cidr: "100.64.0.0/10".into(),
+                cidrs: vec!["100.64.0.0/10".into()],
+                mtu: 1280,
+                magic_domain: magic_domain.map(str::to_string),
+                nameservers: vec![],
+                self_name: Some("box-b".into()),
+                self_node_id: Some(nid_self),
+                self_name_revision: None,
+                stun_urls: vec![],
+                strict_stun: false,
+                central_relay_denied: false,
+                relay_probe_targets: vec![],
+                backbone_probe_targets: vec![],
+                auth_revision,
+                network_id: None,
+                offline_cap_keys: Vec::new(),
+                offline_caps_not_before_ms: None,
+                offline_max_age_s: None,
+                self_receive_only,
+            }
+        };
+
+        async fn wait_ack(rx: &mut mpsc::Receiver<ClientMsg>, want_rev: u64) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match rx.recv().await {
+                        Some(ClientMsg::OverlayNetmapAck { auth_revision, .. })
+                            if auth_revision == want_rev =>
+                        {
+                            return;
+                        }
+                        Some(_) => continue,
+                        None => panic!("outbound channel closed before ack for rev {want_rev}"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for OverlayNetmapAck");
+        }
+
+        // 1. Initial join with MagicDNS ON (`corp.mesh.test`) and trusted (`self_receive_only=false`).
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.clone(),
+                network: mk_net(1, Some("corp.mesh.test"), false),
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+        wait_ack(&mut out_rx, 1).await;
+        let s1 = tokio::time::timeout(Duration::from_secs(2), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!s1.network.self_receive_only);
+        assert_eq!(s1.network.magic_domain.as_deref(), Some("corp.mesh.test"));
+        assert_eq!(
+            view_rx
+                .borrow()
+                .dns
+                .as_ref()
+                .map(|d| d.magic_domain.as_str()),
+            Some("corp.mesh.test")
+        );
+
+        // 2. Device sharing engages containment: `self_receive_only: false -> true` AND
+        //    `magic_domain: Some("corp.mesh.test") -> None`. MUST apply in-place (no runtime exit!)
+        //    and send OverlayNetmapAck(rev=2) well within 5 s (here < 1 s).
+        let t_contain = Instant::now();
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.clone(),
+                network: mk_net(2, None, true),
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+        wait_ack(&mut out_rx, 2).await;
+        assert!(
+            t_contain.elapsed() < Duration::from_secs(2),
+            "containment transition with MagicDNS teardown must ack immediately"
+        );
+        let s2 = tokio::time::timeout(Duration::from_secs(2), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s2.network.self_receive_only);
+        assert!(s2.network.magic_domain.is_none());
+        assert!(s2.urgent_flush, "false -> true containment must trigger urgent_flush");
+        assert!(view_rx.borrow().dns.is_none(), "MagicDNS view must clear on containment");
+        assert!(!handle.is_finished(), "runtime must stay alive across MagicDNS teardown");
+
+        // 3. Trust restoration: `self_receive_only: true -> false` AND `magic_domain: None -> Some(...)`.
+        //    MUST propagate `self_receive_only = false` into emitted snapshot AND ack rev=3!
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.clone(),
+                network: mk_net(3, Some("corp.mesh.test"), false),
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+        wait_ack(&mut out_rx, 3).await;
+        let s3 = tokio::time::timeout(Duration::from_secs(3), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !s3.network.self_receive_only,
+            "restored full netmap MUST emit self_receive_only=false so daemon lifts containment"
+        );
+        assert_eq!(s3.network.magic_domain.as_deref(), Some("corp.mesh.test"));
+        assert_eq!(
+            view_rx
+                .borrow()
+                .dns
+                .as_ref()
+                .map(|d| d.magic_domain.as_str()),
+            Some("corp.mesh.test")
+        );
+        assert!(!handle.is_finished());
+
+        drop(evt_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+
+    /// Regression test for Codex R3-#3:
+    /// When MagicDNS or upstream nameservers change in-place while an exit
+    /// node is active and `dns_steered == true`, `reset_exit_dns_for_transition`
+    /// MUST clear `dns_steered`, schedule withdrawal of the previous exit DNS
+    /// steer, and allow `reconcile_exit_routing` to re-steer `.` to the new
+    /// target (or withhold steering when MagicDNS is re-enabled but unbound)
+    /// in strict FIFO order on the serialized OS-DNS worker.
+    #[tokio::test]
+    async fn magic_domain_change_resets_and_re_steers_active_exit_dns() {
+        let kp = WgKeypair::generate();
+        let id = ObjectId::new();
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let (tun, _inj, _del) = crate::overlay::runtime::tests::MockTun::new();
+        let rt = OverlayRuntime::new_relay(
+            kp.clone(),
+            out_tx,
+            Box::new(|_, _, _| unreachable!()),
+            1280,
+        )
+        .with_exit_node(
+            Some("exit-a".into()),
+            vec!["203.0.113.10".parse().unwrap()],
+        );
+        let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+        let dev: Arc<dyn TunIo> = tun.clone();
+        let pk = [9u8; 32];
+        let mut peers = HashMap::new();
+        peers.insert(
+            id,
+            NetmapPeer {
+                node_id: id,
+                overlay_ip: "100.64.0.1".into(),
+                name: "exit-a".into(),
+                wg_public_key: String::new(),
+                endpoints: vec![],
+                lan_endpoints: vec![],
+                srflx_endpoints: vec![],
+                srflx_nat: None,
+                udp_dialer_ok: None,
+                relay_home: None,
+                warm_relay_endpoint: None,
+                reachable: true,
+                supports_quic: false,
+                supports_relay_single: false,
+                supports_derp: false,
+                supports_forced_derp: false,
+                supports_derp_floor: false,
+                caps: None,
+                supports_overlay_echo: false,
+                supports_p2pctl: false,
+                supports_org_relay: false,
+                relay_strategy: None,
+                prefer_relay_ms: None,
+                routes: vec!["0.0.0.0/0".into()],
+                agent_id: None,
+                ingress_rules: None,
+                ingress_rules_preview: None,
+                kwg_pubkey: None,
+                kwg_port: None,
+                kwg_ip: None,
+                backbone_only: false,
+                reply_only_peer: false,
+                origin_exposure_epoch: None,
+            },
+        );
+        let mut by_node = HashMap::new();
+        by_node.insert(
+            id,
+            Installed::base(
+                pk,
+                Ipv4Addr::new(100, 64, 0, 1),
+                DirectTier::Lan,
+                Instant::now(),
+            ),
+        );
+
+        let (op_tx, mut op_rx) = mpsc::unbounded_channel::<OsDnsOp>();
+        let mut st = ExitRoutingState {
+            active_peer: Some(id),
+            split_default_installed: true,
+            dns_magic_domain: Some("corp.mesh.test".into()),
+            dns_target: Some(Ipv4Addr::new(100, 64, 0, 77)),
+            dns_bound: true,
+            dns_steered: true,
+            os_dns_tx: Some(op_tx.clone()),
+            ..Default::default()
+        };
+
+        // 1. MagicDNS turns OFF (`Some -> None`, e.g. containment or admin toggle)
+        //    while exit node stays active: previous catch-all pointing at the now-stopped
+        //    local resolver `100.64.0.77` MUST be unsteered and replaced with `1.1.1.1`.
+        let unsteer = reset_exit_dns_for_transition(
+            &mut st,
+            None,
+            Some(Ipv4Addr::new(1, 1, 1, 1)),
+            false,
+        );
+        assert_eq!(unsteer, Some(Some("corp.mesh.test".to_string())));
+        assert!(!st.dns_steered);
+        assert!(dns_steer_allowed(&st));
+        op_tx
+            .send(OsDnsOp::RevertSplit {
+                unsteer_exit_magic: unsteer,
+            })
+            .unwrap();
+
+        rt.reconcile_exit_routing(&mut wg, &dev, &by_node, &peers, &mut st)
+            .await;
+        assert!(
+            st.dns_steer_pending,
+            "reconcile_exit_routing must enqueue re-steering against the new upstream target"
+        );
+        match op_rx.try_recv().unwrap() {
+            OsDnsOp::RevertSplit {
+                unsteer_exit_magic: Some(Some(dom)),
+            } => assert_eq!(dom, "corp.mesh.test"),
+            _ => panic!("expected RevertSplit withdrawing prior corp.mesh.test exit steer first"),
+        }
+        match op_rx.try_recv().unwrap() {
+            OsDnsOp::SteerExit {
+                target,
+                magic_domain,
+                ..
+            } => {
+                assert_eq!(target, Ipv4Addr::new(1, 1, 1, 1));
+                assert_eq!(magic_domain, None);
+            }
+            _ => panic!("expected SteerExit to 1.1.1.1 immediately after RevertSplit"),
+        }
+
+        // 2. MagicDNS turns back ON (`None -> Some`) while `:53` has NOT bound yet:
+        //    previous upstream steer MUST be withdrawn, `dns_steer_allowed` must stay
+        //    false, and reconcile must NOT enqueue steering at an unbound resolver.
+        let unsteer2 = reset_exit_dns_for_transition(
+            &mut st,
+            Some("corp.mesh.test".into()),
+            Some(Ipv4Addr::new(100, 64, 0, 77)),
+            false,
+        );
+        assert_eq!(unsteer2, Some(None));
+        assert!(!st.dns_steered);
+        assert!(!st.dns_steer_pending);
+        assert!(!dns_steer_allowed(&st));
+        rt.reconcile_exit_routing(&mut wg, &dev, &by_node, &peers, &mut st)
+            .await;
+        assert!(
+            op_rx.try_recv().is_err(),
+            "unbound MagicDNS transition must NOT steer '.' at a dead local resolver"
+        );
+    }
+
+    /// Regression test for Codex R3-#4:
+    /// A 6-second OS DNS teardown inside `OsDnsWorker` (exceeding the 5 s
+    /// containment ack barrier) MUST NOT block `OverlayNetmapAck` once
+    /// WireGuard ingress, internal DNS task teardown, and `self_receive_only`
+    /// snapshot emission are complete.
+    #[tokio::test]
+    async fn slow_os_dns_teardown_does_not_stall_containment_netmap_ack() {
+        struct DelayReset;
+        impl Drop for DelayReset {
+            fn drop(&mut self) {
+                *TEST_OS_DNS_TEARDOWN_DELAY.lock().unwrap() = None;
+            }
+        }
+
+        let kp_self = WgKeypair::generate();
+        let pub_bytes = kp_self.public.to_bytes();
+        let nid_self = ObjectId::new();
+        let self_ip = "100.64.0.88".to_string();
+
+        *TEST_OS_DNS_TEARDOWN_DELAY.lock().unwrap() = Some((pub_bytes, 6_000));
+        let _reset = DelayReset;
+
+        let kept_tun_channels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept_tun_channels_c = Arc::clone(&kept_tun_channels);
+        let tun_factory: TunFactory = Box::new(move |_ip, _mask, _mtu| {
+            let (tun_mock, inj, del) = crate::overlay::runtime::tests::MockTun::new();
+            kept_tun_channels_c.lock().unwrap().push((inj, del));
+            Ok(tun_mock as Arc<dyn TunIo>)
+        });
+
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        let (view_tx, _view_rx) = watch::channel(OverlayView::default());
+        let (evt_tx, evt_rx) = mpsc::channel(32);
+        let (snap_tx, mut snap_rx) = mpsc::unbounded_channel::<NetmapSnapshot>();
+        let snap_sink: NetmapSnapshotSink = Arc::new(move |s| {
+            let _ = snap_tx.send(s);
+        });
+
+        let rt = OverlayRuntime::new_relay(kp_self, out_tx, tun_factory, 1280)
+            .with_peer_view(view_tx)
+            .with_netmap_snapshot_sink(Some(snap_sink));
+        let handle = tokio::spawn(rt.run(evt_rx, vec![]));
+
+        let mk_net = |auth_revision: u64, magic_domain: Option<&str>, self_receive_only: bool| {
+            OverlayNetworkInfo {
+                org_relay_fallback_v1: false,
+                org_relay_loss_v1: false,
+                path_quality_v1: false,
+                cidr: "100.64.0.0/10".into(),
+                cidrs: vec!["100.64.0.0/10".into()],
+                mtu: 1280,
+                magic_domain: magic_domain.map(str::to_string),
+                nameservers: vec![],
+                self_name: Some("box-r3".into()),
+                self_node_id: Some(nid_self),
+                self_name_revision: None,
+                stun_urls: vec![],
+                strict_stun: false,
+                central_relay_denied: false,
+                relay_probe_targets: vec![],
+                backbone_probe_targets: vec![],
+                auth_revision,
+                network_id: None,
+                offline_cap_keys: Vec::new(),
+                offline_caps_not_before_ms: None,
+                offline_max_age_s: None,
+                self_receive_only,
+            }
+        };
+
+        async fn wait_ack(rx: &mut mpsc::Receiver<ClientMsg>, want_rev: u64, budget: Duration) {
+            tokio::time::timeout(budget, async {
+                loop {
+                    match rx.recv().await {
+                        Some(ClientMsg::OverlayNetmapAck { auth_revision, .. })
+                            if auth_revision == want_rev =>
+                        {
+                            return;
+                        }
+                        Some(_) => continue,
+                        None => panic!("outbound channel closed before ack for rev {want_rev}"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for OverlayNetmapAck");
+        }
+
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.clone(),
+                network: mk_net(1, Some("corp.mesh.test"), false),
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+        wait_ack(&mut out_rx, 1, Duration::from_secs(3)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), snap_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Trigger containment (`magic_domain: Some -> None`, `self_receive_only: true`).
+        // Even with a 6-second injected OS DNS teardown delay in `OsDnsWorker`,
+        // `OverlayNetmapAck` MUST arrive in < 1.5 s (well inside the 5 s barrier)
+        // AND the containment snapshot must already have been emitted!
+        let t0 = Instant::now();
+        evt_tx
+            .send(OverlayEvent::Netmap {
+                self_ip: self_ip.clone(),
+                network: mk_net(2, None, true),
+                peers: vec![],
+                org_relay_discovery: false,
+                path_trial_v1: false,
+            })
+            .await
+            .unwrap();
+        wait_ack(&mut out_rx, 2, Duration::from_millis(1500)).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "slow OS DNS teardown must NOT stall containment OverlayNetmapAck (elapsed={:?})",
+            t0.elapsed()
+        );
+        let s2 = snap_rx
+            .try_recv()
+            .expect("containment snapshot must be emitted before OverlayNetmapAck");
+        assert!(s2.network.self_receive_only);
+        assert!(s2.network.magic_domain.is_none());
+
+        // Clear delay before shutdown so runtime exits cleanly without sleeping 6s.
+        *TEST_OS_DNS_TEARDOWN_DELAY.lock().unwrap() = None;
+        drop(evt_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
 }

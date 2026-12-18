@@ -68,6 +68,10 @@ pub async fn make_temporary(
             "An ephemeral device cannot be made temporary".into(),
         ));
     }
+    let family_ids =
+        meshharbor_core::containment::collect_host_family_agent_ids(&state.core, aid).await?;
+    meshharbor_core::containment::check_infrastructure_role_conflict(&state.core, &family_ids)
+        .await?;
     let row = device_invite::create_bound(
         &state.fleet,
         tid,
@@ -267,6 +271,20 @@ pub async fn make_temporary(
             }
         }
     };
+    // External-Access Zero-Trust Containment: persistently contain the entire
+    // host family BEFORE refreshing network authority so every peer receives
+    // `reply_only_peer = true`, `ingress_rules = Some([])`, KWG withdrawal,
+    // and the bumped `origin_exposure_epoch`.
+    let contained_pairs = meshharbor_core::containment::engage_host_family_containment(
+        &state.core,
+        aid,
+        "device_invite_convert",
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
+    for &(cid, ctid) in &contained_pairs {
+        meshharbor_mod_fleet::invalidate_agent_row_cluster(&state.fleet, ctid, cid).await;
+    }
     // Always run the monotonic revision-fenced projection & checked cross-pod
     // publication AFTER committing (even when `node` was initially None, in
     // case a first join created the node concurrently, or an earlier projection
@@ -283,6 +301,21 @@ pub async fn make_temporary(
         return Err(ApiError::ServiceUnavailable(
             "Temporary policy saved, but cluster propagation failed; retrying automatically".into(),
         ));
+    }
+    // Also refresh any sibling enrollments in other tenants (same host family).
+    for &(cid, ctid) in &contained_pairs {
+        if cid == aid && ctid == tid {
+            continue;
+        }
+        if let Err(e) = crate::overlay::refresh_access_authority(&state, ctid, cid).await {
+            tracing::warn!(
+                tenant = %ctid,
+                agent = %cid,
+                invite = %row.id,
+                error = %e,
+                "temporary: sibling containment refresh failed"
+            );
+        }
     }
     let _ =
         device_invite::clear_projection_sync_pending(&state.fleet, &[(row.id, commit_sync_gen)])

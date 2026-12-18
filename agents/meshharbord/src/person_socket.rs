@@ -143,7 +143,17 @@ fn overlay_reason(r: &Response) -> Option<&str> {
 /// where [`machine_view_wanted`] and [`machine_view_usable`] say so; `own`
 /// itself in every other case, on every other OS, and whenever the root half
 /// does not answer (an older one, `MESHHARBORD_PERSON_SOCKET=0`, no root half).
-pub async fn or_machine_view(own: Response, req: tunnel_core::localapi::Request) -> Response {
+/// When `receive_only` is `true`, NEVER queries the root half and returns the
+/// redacted self-only view immediately.
+pub async fn or_machine_view(
+    own: Response,
+    req: tunnel_core::localapi::Request,
+    receive_only: bool,
+) -> Response {
+    if receive_only {
+        let _ = req;
+        return tunnel_core::localapi::receive_only_view(own);
+    }
     #[cfg(target_os = "macos")]
     {
         // SAFETY: geteuid never fails.
@@ -205,7 +215,29 @@ pub fn network_view_wanted(own_overlay_ip: Option<&str>, euid: u32) -> bool {
 /// addresses, its exit status and its MagicDNS. Everything else stays the
 /// per-user half's: its name, version, mode, and its own link to the server.
 /// A machine view that holds no overlay address lends nothing.
-pub fn with_machine_network(mut own: NodeStatus, machine: &NodeStatus) -> NodeStatus {
+pub fn with_machine_network(own: NodeStatus, machine: &NodeStatus) -> NodeStatus {
+    with_machine_network_scoped(own, machine, false)
+}
+
+/// Containment-aware variant of [`with_machine_network`]: when `receive_only`
+/// is `true`, strips exit/DNS/path-trial/direct-socket topology fields and
+/// never adopts them from the root half.
+pub fn with_machine_network_scoped(
+    mut own: NodeStatus,
+    machine: &NodeStatus,
+    receive_only: bool,
+) -> NodeStatus {
+    if receive_only {
+        if machine.overlay_ip.is_some() {
+            own.overlay_ip = machine.overlay_ip.clone();
+            own.overlay_ip6 = machine.overlay_ip6.clone();
+        }
+        own.exit_node = None;
+        own.dns = None;
+        own.path_trials = None;
+        own.direct_socks.clear();
+        return own;
+    }
     if machine.overlay_ip.is_some() {
         own.overlay_ip = machine.overlay_ip.clone();
         own.overlay_ip6 = machine.overlay_ip6.clone();
@@ -225,14 +257,20 @@ pub fn with_machine_network(mut own: NodeStatus, machine: &NodeStatus) -> NodeSt
 /// FR-97 P2h — the status a Mac's per-user half answers: its own, with the
 /// root half's network fields where [`network_view_wanted`] says so.
 #[cfg(target_os = "macos")]
-pub async fn or_machine_status(own: NodeStatus) -> NodeStatus {
+pub async fn or_machine_status(own: NodeStatus, receive_only: bool) -> NodeStatus {
+    if receive_only {
+        return match tunnel_core::localapi::receive_only_view(Response::Status(Box::new(own))) {
+            Response::Status(st) => *st,
+            _ => unreachable!(),
+        };
+    }
     // SAFETY: geteuid never fails.
     let euid = unsafe { libc::geteuid() };
     if network_view_wanted(own.overlay_ip.as_deref(), euid)
         && let Some(Response::Status(machine)) =
             machine_answer(euid, &tunnel_core::localapi::Request::Status, LIVE_ANSWER).await
     {
-        return with_machine_network(own, &machine);
+        return with_machine_network_scoped(own, &machine, false);
     }
     own
 }
@@ -240,11 +278,16 @@ pub async fn or_machine_status(own: NodeStatus) -> NodeStatus {
 /// FR-97 P2h — the peers a Mac's per-user half answers: the root half's where
 /// [`network_view_wanted`] says so (its own list is empty then). They arrive
 /// as the person socket serves them, without endpoints (`localapi::person_view`).
+/// When `receive_only` is `true`, NEVER queries the root half and returns empty.
 #[cfg(target_os = "macos")]
 pub async fn or_machine_peers(
     own: Vec<tunnel_core::localapi::PeerInfo>,
     own_overlay_ip: Option<&str>,
+    receive_only: bool,
 ) -> Vec<tunnel_core::localapi::PeerInfo> {
+    if receive_only {
+        return Vec::new();
+    }
     // SAFETY: geteuid never fails.
     let euid = unsafe { libc::geteuid() };
     if network_view_wanted(own_overlay_ip, euid)
@@ -523,5 +566,60 @@ mod tests {
             r#"{"node_id":"d","name":"mac-d","version":"0.4.149","mode":"service","connected":true}"#,
         );
         assert_eq!(with_machine_network(own.clone(), &off), own);
+    }
+
+    #[tokio::test]
+    async fn receive_only_prevents_machine_view_and_network_leakage() {
+        assert!(!machine_view_usable(&devices("receive_only")));
+        assert!(!machine_view_usable(&mesh("receive_only")));
+
+        let leaky = Response::Devices(Box::new(DevicesPage {
+            overlay: "ok".into(),
+            org_name: Some("Corp".into()),
+            items: vec![
+                tunnel_core::localapi::DeviceRowLite {
+                    id: "self".into(),
+                    is_self: true,
+                    ..Default::default()
+                },
+                tunnel_core::localapi::DeviceRowLite {
+                    id: "other".into(),
+                    is_self: false,
+                    ..Default::default()
+                },
+            ],
+            total: 2,
+            ..Default::default()
+        }));
+        let redacted = or_machine_view(
+            leaky,
+            tunnel_core::localapi::Request::Mesh { org: String::new() },
+            true,
+        )
+        .await;
+        match redacted {
+            Response::Devices(p) => {
+                assert_eq!(p.overlay, "receive_only");
+                assert_eq!(p.items.len(), 1);
+                assert!(p.items[0].is_self);
+                assert!(p.org_name.is_none());
+            }
+            other => panic!("expected redacted Devices, got {other:?}"),
+        }
+
+        let own = status(
+            r#"{"node_id":"u","name":"mac-u","version":"0.4.150","mode":"user","connected":true}"#,
+        );
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.149","mode":"service","connected":true,
+                "overlay_ip":"100.64.0.9","overlay_ip6":"fd7a:115c:a1e0::9","overlay_socks5_port":1089,
+                "dns":{"magic_domain":"vmtest.meshharbor.itachi.fans","resolver_bound":true,
+                       "os_steer_active":true,"upstream":"192.0.2.53:53","answer_aaaa":true}}"#,
+        );
+        let merged = with_machine_network_scoped(own, &machine, true);
+        assert_eq!(merged.overlay_ip.as_deref(), Some("100.64.0.9"));
+        assert!(merged.dns.is_none(), "dns must not be adopted while contained");
+        assert!(merged.exit_node.is_none());
+        assert!(merged.overlay_socks5_port.is_none());
     }
 }

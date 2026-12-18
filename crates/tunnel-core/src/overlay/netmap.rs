@@ -111,6 +111,11 @@ pub struct PeerConfig {
     /// DERP (a server pin included), no TURN. The server mints the line as an
     /// org-relay session on our side of it.
     pub backbone_only: bool,
+    /// External-Access Zero-Trust Containment: this peer is in
+    /// `DeviceTrust::ReceiveOnly` and may only send replies to flows we initiated.
+    pub reply_only_peer: bool,
+    /// External-Access Zero-Trust Containment: monotonic exposure epoch of this peer.
+    pub origin_exposure_epoch: Option<u64>,
 }
 
 /// Decode a netmap peer. `None` if the pubkey isn't valid base64/length
@@ -145,6 +150,8 @@ pub fn peer_config_from_netmap(peer: &NetmapPeer) -> Option<PeerConfig> {
         relay_home: peer.relay_home.clone(),
         warm_relay_endpoint: peer.warm_relay_endpoint.clone(),
         backbone_only: peer.backbone_only,
+        reply_only_peer: peer.reply_only_peer,
+        origin_exposure_epoch: peer.origin_exposure_epoch,
     })
 }
 
@@ -187,6 +194,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 

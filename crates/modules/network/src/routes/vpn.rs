@@ -184,13 +184,20 @@ pub async fn get_agent_self_topology(
         meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
             .await
             .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        auth_agent.agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
     let node = state
         .overlay_nodes
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
-    if invite_grant.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
         return Err(ApiError::Forbidden(
-            "invited/guest (temporary) devices are forbidden from Smart Mesh VPN".to_string(),
+            "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
+                .to_string(),
         ));
     }
 
@@ -646,11 +653,7 @@ pub async fn list_admin_nodes(
             continue;
         }
         if let NodeRef::Agent { agent_id } = n.node_ref
-            && meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
+            && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
         {
             continue;
         }
@@ -683,14 +686,11 @@ pub async fn update_admin_node(
         ));
     }
     if let NodeRef::Agent { agent_id } = existing.node_ref
-        && meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
     {
         return Err(ApiError::Forbidden(
-            "temporary/invited nodes cannot be provisioned as VPN nodes".to_string(),
+            "temporary/invited or externally contained (receive-only) nodes cannot be provisioned as VPN nodes"
+                .to_string(),
         ));
     }
 
@@ -917,14 +917,11 @@ pub async fn calibrate_admin_node_quota(
         ));
     }
     if let NodeRef::Agent { agent_id } = node.node_ref
-        && meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        && crate::vpn::is_agent_vpn_restricted(&state, agent_id).await
     {
         return Err(ApiError::Forbidden(
-            "temporary/invited nodes cannot be calibrated as VPN nodes".to_string(),
+            "temporary/invited or externally contained (receive-only) nodes cannot be calibrated as VPN nodes"
+                .to_string(),
         ));
     }
 
@@ -1225,11 +1222,12 @@ pub async fn update_admin_grant(
     let exit_ids = parse_oid_list(&body.allowed_exit_node_ids, "allowed_exit_node_ids")?;
     let entry_ids = parse_oid_list(&body.allowed_entry_node_ids, "allowed_entry_node_ids")?;
 
-    // Verify all referenced nodes belong to this tenant and are live & non-temporary.
+    // Verify all referenced nodes belong to this tenant and are live, non-temporary, and uncontained.
     let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+    let restricted_agents = crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await;
     let valid_nodes: HashSet<ObjectId> = live_nodes
         .iter()
-        .filter(|n| n.temporary.is_none())
+        .filter(|n| !crate::vpn::is_node_temporary(n, &restricted_agents))
         .filter_map(|n| n.id)
         .collect();
     for nid in exit_ids.iter().chain(entry_ids.iter()) {
@@ -1653,9 +1651,10 @@ pub async fn upsert_transit_policy(
 
     let pinned_entries = parse_oid_list(&body.pinned_entry_node_ids, "pinned_entry_node_ids")?;
     let live_nodes = state.vpn.list_live_nodes_for_tenant(tid).await?;
+    let restricted_agents = crate::vpn::collect_temporary_agent_ids(&state, tid, &live_nodes).await;
     let valid_nodes: HashSet<ObjectId> = live_nodes
         .iter()
-        .filter(|n| n.temporary.is_none())
+        .filter(|n| !crate::vpn::is_node_temporary(n, &restricted_agents))
         .filter_map(|n| n.id)
         .collect();
     if let Some(eid) = target_exit
@@ -1683,10 +1682,15 @@ pub async fn upsert_transit_policy(
     let (transit_chains, fallback_to_auto) = if body.mode == VpnTransitMode::DirectOnly {
         (Vec::new(), true)
     } else {
+        let eligible_live_nodes: Vec<OverlayNode> = live_nodes
+            .iter()
+            .filter(|n| !crate::vpn::is_node_temporary(n, &restricted_agents))
+            .cloned()
+            .collect();
         let chains = validate_transit_chains_spec(
             &body.transit_chains,
             target_exit,
-            &live_nodes,
+            &eligible_live_nodes,
             &caps_by_agent,
         )?;
         let fb = body.fallback_to_auto.unwrap_or(chains.is_empty());
@@ -1873,11 +1877,20 @@ async fn authorize_gateway_caller(
     let invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
         .await
         .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
     let node = state
         .overlay_nodes
         .find_live_by_agent(tenant_id, agent_id)
         .await?;
-    let is_temp = invite.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    let is_temp = invite.is_some()
+        || contained
+        || agent.external_contained
+        || node.as_ref().is_some_and(|n| n.temporary.is_some());
     let personal_owner =
         lookup_agent_personal_owner(state, tenant_id, agent_id, node.as_ref()).await;
 
@@ -2488,13 +2501,20 @@ pub async fn get_agent_self_template(
         meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
             .await
             .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        auth_agent.agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
     let node = state
         .overlay_nodes
         .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
-    if invite_grant.is_some() || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
         return Err(ApiError::Forbidden(
-            "invited/guest (temporary) devices are forbidden from Smart Mesh VPN".to_string(),
+            "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
+                .to_string(),
         ));
     }
 

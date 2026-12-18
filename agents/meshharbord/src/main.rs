@@ -6476,6 +6476,12 @@ async fn run_cmd(
     let (primary_drained_tx, primary_drained_rx) = tokio::sync::watch::channel(false);
     let org_stops: localapi_state::OrgStopRegistry =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // Prune any orphaned `.receive_only` markers left behind by retired
+    // enrollments (e.g. an invited secondary left offline) while strictly
+    // preserving markers for all currently configured enrollments.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    meshharbord::overlay_cache::reconcile_receive_only_markers_from_config(config_path);
+
     let daemon_state = localapi_state::DaemonState::new(
         cfg.agent_id.clone(),
         cfg.machine_name.clone(),
@@ -7614,6 +7620,12 @@ async fn run_standby_mode(
     } else {
         cfg.machine_name.clone()
     };
+
+    // Prune any orphaned `.receive_only` markers left behind by retired
+    // enrollments (e.g. an invited secondary left offline) while strictly
+    // preserving markers for all currently configured enrollments.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    meshharbord::overlay_cache::reconcile_receive_only_markers_from_config(config_path);
 
     let daemon_state = localapi_state::DaemonState::new(
         String::new(),

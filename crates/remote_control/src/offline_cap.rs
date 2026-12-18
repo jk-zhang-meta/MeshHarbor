@@ -100,6 +100,11 @@ pub struct OfflineCapClaims {
     /// on the target device (`"auto" | "always" | "ask" | "deny"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_mode: Option<String>,
+    /// External-Access Zero-Trust Containment: originating device's
+    /// `external_exposure_epoch` at mint time. Targets compare this against
+    /// `VerifyContext::min_origin_exposure_epoch` to reject pre-exposure caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_exposure_epoch: Option<u64>,
 }
 
 /// Server-side Ed25519 signer and active verification public-key set for
@@ -218,6 +223,13 @@ pub struct VerifyContext<'a> {
     pub expected_opk: &'a str,
     pub now_secs: u64,
     pub not_before_ms: Option<u64>,
+    /// When `true`, the origin peer is externally contained (`reply_only_peer` /
+    /// `DeviceTrust::ReceiveOnly`) and may NEVER exercise offline capabilities.
+    pub origin_contained: bool,
+    /// Minimum accepted `OfflineCapClaims::origin_exposure_epoch` for the origin
+    /// peer. When `Some(min_ep)` with `min_ep > 0`, capabilities missing the
+    /// field or carrying an epoch `< min_ep` are rejected.
+    pub min_origin_exposure_epoch: Option<u64>,
 }
 
 /// Verify an offline capability JWT against the tenant's cached Ed25519 public
@@ -293,8 +305,19 @@ pub fn verify_offline_cap(
     if claims.tgt != ctx.expected_tgt {
         return Err("offline_cap target device mismatch".into());
     }
+    if ctx.origin_contained {
+        return Err(
+            "offline_cap rejected: origin device is externally contained (receive-only)".into(),
+        );
+    }
     if claims.opk != ctx.expected_opk {
         return Err("offline_cap origin WireGuard key mismatch".into());
+    }
+    if let Some(min_ep) = ctx.min_origin_exposure_epoch
+        && min_ep > 0
+        && claims.origin_exposure_epoch.unwrap_or(0) < min_ep
+    {
+        return Err("offline_cap revoked by origin exposure epoch".into());
     }
 
     Ok(claims)
@@ -324,6 +347,7 @@ mod tests {
             exec_run_as: (verb == VERB_EXEC).then(|| "console_user".into()),
             exec_max_timeout_ms: (verb == VERB_EXEC).then_some(60_000),
             consent_mode: Some("auto".into()),
+            origin_exposure_epoch: None,
         }
     }
 
@@ -339,6 +363,8 @@ mod tests {
             expected_opk: "b3JpZ2luLXdnLXB1YmtleS0xMjM0NTY3ODkwMTIzNDU=",
             now_secs,
             not_before_ms: None,
+            origin_contained: false,
+            min_origin_exposure_epoch: None,
         }
     }
 
@@ -414,5 +440,61 @@ mod tests {
 
         // Empty public_keys (offline_access disabled) -> refused.
         assert!(verify_offline_cap(&ssh_tok, &[], base_ctx(VERB_SSH, now)).is_err());
+    }
+
+    #[test]
+    fn containment_rejects_contained_origin_and_stale_exposure_epoch() {
+        let now = 1_770_000_000u64;
+        let signer = OfflineCapSigner::from_jwt_secrets("primary-secret", &[]);
+        let keys = signer.public_keys_b64();
+
+        // Legacy / epoch-absent claim serializes without origin_exposure_epoch.
+        let legacy_claims = sample_claims(VERB_SSH, now - 60, now + 3600);
+        let legacy_json = serde_json::to_string(&legacy_claims).unwrap();
+        assert!(
+            !legacy_json.contains("origin_exposure_epoch"),
+            "None origin_exposure_epoch must be omitted on wire: {legacy_json}"
+        );
+        let legacy_tok = signer.mint(&legacy_claims).unwrap();
+
+        // When origin_contained == true, EVEN a fresh matching-epoch token is rejected.
+        let mut epoch2_claims = sample_claims(VERB_SSH, now - 60, now + 3600);
+        epoch2_claims.origin_exposure_epoch = Some(2);
+        let epoch2_json = serde_json::to_string(&epoch2_claims).unwrap();
+        assert!(epoch2_json.contains(r#""origin_exposure_epoch":2"#));
+        let epoch2_tok = signer.mint(&epoch2_claims).unwrap();
+
+        let mut c = base_ctx(VERB_SSH, now);
+        c.origin_contained = true;
+        c.min_origin_exposure_epoch = Some(2);
+        let err = verify_offline_cap(&epoch2_tok, keys, c).unwrap_err();
+        assert!(err.contains("externally contained"), "unexpected err: {err}");
+
+        // Stale or absent epoch rejected when min_origin_exposure_epoch > 0.
+        let mut c = base_ctx(VERB_SSH, now);
+        c.min_origin_exposure_epoch = Some(2);
+        assert!(
+            verify_offline_cap(&legacy_tok, keys, c)
+                .unwrap_err()
+                .contains("exposure epoch")
+        );
+
+        let mut epoch1_claims = sample_claims(VERB_SSH, now - 60, now + 3600);
+        epoch1_claims.origin_exposure_epoch = Some(1);
+        let epoch1_tok = signer.mint(&epoch1_claims).unwrap();
+        assert!(
+            verify_offline_cap(&epoch1_tok, keys, c)
+                .unwrap_err()
+                .contains("exposure epoch")
+        );
+
+        // Matching or newer epoch succeeds when origin is not contained.
+        let verified = verify_offline_cap(&epoch2_tok, keys, c)
+            .expect("matching epoch on trusted origin must succeed");
+        assert_eq!(verified.origin_exposure_epoch, Some(2));
+
+        let mut c_zero = base_ctx(VERB_SSH, now);
+        c_zero.min_origin_exposure_epoch = Some(0);
+        assert!(verify_offline_cap(&legacy_tok, keys, c_zero).is_ok());
     }
 }

@@ -2448,6 +2448,24 @@ pub struct Agent {
     /// Devices UI can suggest "4x A100 detected — mark as GPU server".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<crate::gpu::GpuInventory>,
+    /// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
+    /// persistently `true` once this device (or any sibling enrollment in its
+    /// host family) has been exposed via `device_share_grants` or `device_invites`.
+    #[serde(default)]
+    pub external_contained: bool,
+    /// Monotonic exposure epoch bumped on every containment engagement and
+    /// explicit trust restoration; bound into offline capabilities and netmap
+    /// peers so pre-exposure capabilities are deterministically invalidated.
+    #[serde(default)]
+    pub external_exposure_epoch: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_lenient_datetime::option"
+    )]
+    pub external_contained_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_contained_reason: Option<String>,
     #[serde(with = "serde_lenient_datetime")]
     pub created_at: DateTime,
     #[serde(with = "serde_lenient_datetime")]

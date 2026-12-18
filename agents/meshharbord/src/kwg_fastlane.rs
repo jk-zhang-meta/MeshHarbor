@@ -139,6 +139,9 @@ struct NetmapSnapshotInput {
     primary_runtime_gen: u64,
     org_id: Option<String>,
     self_overlay_ip: Option<Ipv4Addr>,
+    /// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
+    /// when `true`, completely exclude this host from `mh-kwg0` fast-lane.
+    self_receive_only: bool,
     peers: Vec<NetmapPeer>,
 }
 
@@ -179,6 +182,7 @@ pub fn register_primary_runtime(org_id: &str) -> KwgPrimaryRuntimeGuard {
             guard.generation = guard.generation.saturating_add(1);
             guard.org_id = None;
             guard.self_overlay_ip = None;
+            guard.self_receive_only = false;
             guard.peers.clear();
         }
         publish_inactive_state(false);
@@ -229,6 +233,17 @@ pub fn advert_readiness() -> watch::Receiver<Option<KwgFastlaneAdvert>> {
 /// `self_ip`, and shaped `peers`) to the kernel WG fast-lane supervisor and wake
 /// reconciliation.
 pub fn update_netmap(org_id: &str, self_ip: &str, peers: &[NetmapPeer]) {
+    update_netmap_with_containment(org_id, self_ip, false, peers);
+}
+
+/// Containment-aware variant of [`update_netmap`] propagating
+/// `OverlayNetworkInfo::self_receive_only`.
+pub fn update_netmap_with_containment(
+    org_id: &str,
+    self_ip: &str,
+    self_receive_only: bool,
+    peers: &[NetmapPeer],
+) {
     let trimmed_org = org_id.trim();
     if trimmed_org.is_empty() {
         clear_netmap();
@@ -241,14 +256,32 @@ pub fn update_netmap(org_id: &str, self_ip: &str, peers: &[NetmapPeer]) {
         guard.generation = guard.generation.saturating_add(1);
         guard.org_id = Some(trimmed_org.to_owned());
         guard.self_overlay_ip = parsed_self;
-        guard.peers = peers.to_vec();
+        guard.self_receive_only = self_receive_only;
+        if self_receive_only {
+            guard.peers.clear();
+        } else {
+            guard.peers = peers.to_vec();
+        }
     }
-    reg.wake.notify_one();
+    if self_receive_only {
+        publish_inactive_state(false);
+        reg.wake.notify_waiters();
+    } else {
+        withdraw_reply_only_active_peers(trimmed_org, peers);
+        reg.wake.notify_one();
+    }
 }
 
-/// Generation-guarded variant of [`update_netmap`] used by primary overlay
-/// runtimes so an older exiting runtime cannot overwrite a newer replacement.
-pub fn update_netmap_for_gen(org_id: &str, runtime_gen: u64, self_ip: &str, peers: &[NetmapPeer]) {
+/// Generation-guarded variant of [`update_netmap_with_containment`] used by
+/// primary overlay runtimes so an older exiting runtime cannot overwrite a
+/// newer replacement.
+pub fn update_netmap_for_gen(
+    org_id: &str,
+    runtime_gen: u64,
+    self_ip: &str,
+    self_receive_only: bool,
+    peers: &[NetmapPeer],
+) {
     let trimmed_org = org_id.trim();
     if trimmed_org.is_empty() {
         clear_netmap_if_org_gen(org_id, runtime_gen);
@@ -265,9 +298,40 @@ pub fn update_netmap_for_gen(org_id: &str, runtime_gen: u64, self_ip: &str, peer
         guard.generation = guard.generation.saturating_add(1);
         guard.org_id = Some(trimmed_org.to_owned());
         guard.self_overlay_ip = parsed_self;
-        guard.peers = peers.to_vec();
+        guard.self_receive_only = self_receive_only;
+        if self_receive_only {
+            guard.peers.clear();
+        } else {
+            guard.peers = peers.to_vec();
+        }
     }
-    reg.wake.notify_one();
+    if self_receive_only {
+        publish_inactive_state(false);
+        reg.wake.notify_waiters();
+    } else {
+        withdraw_reply_only_active_peers(trimmed_org, peers);
+        reg.wake.notify_one();
+    }
+}
+
+/// Immediately withdraw any peer marked `reply_only_peer == true` from the
+/// active fast-lane lookup table before async `fabricd` peer deletion completes.
+fn withdraw_reply_only_active_peers(org_id: &str, peers: &[NetmapPeer]) {
+    let reply_only_ips: HashSet<Ipv4Addr> = peers
+        .iter()
+        .filter(|p| p.reply_only_peer)
+        .filter_map(|p| p.overlay_ip.trim().parse::<Ipv4Addr>().ok())
+        .collect();
+    if reply_only_ips.is_empty() {
+        return;
+    }
+    let reg = global_registry();
+    let mut guard = reg.active.write().unwrap_or_else(|e| e.into_inner());
+    if guard.primary_org_id.as_deref() == Some(org_id) {
+        guard
+            .peers_by_overlay_ip
+            .retain(|ip, _| !reply_only_ips.contains(ip));
+    }
 }
 
 /// Clear the primary org's netmap snapshot (e.g. when the primary org retires,
@@ -280,6 +344,22 @@ pub fn clear_netmap() {
         guard.generation = guard.generation.saturating_add(1);
         guard.org_id = None;
         guard.self_overlay_ip = None;
+        guard.self_receive_only = false;
+        guard.peers.clear();
+    }
+    publish_inactive_state(false);
+    reg.wake.notify_waiters();
+}
+
+/// Immediately engage host-wide receive-only containment on the KWG fast-lane
+/// supervisor, clearing active peers/advertisement and waking reconciliation to
+/// tear down `mh-kwg0` fail-closed.
+pub fn engage_receive_only_containment() {
+    let reg = global_registry();
+    {
+        let mut guard = reg.netmap.write().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.self_receive_only = true;
         guard.peers.clear();
     }
     publish_inactive_state(false);
@@ -302,6 +382,7 @@ pub fn clear_netmap_if_org(org_id: &str) {
             guard.generation = guard.generation.saturating_add(1);
             guard.org_id = None;
             guard.self_overlay_ip = None;
+            guard.self_receive_only = false;
             guard.peers.clear();
             should_clear = true;
         }
@@ -341,6 +422,7 @@ pub fn clear_netmap_if_org_gen(org_id: &str, runtime_gen: u64) {
             guard.generation = guard.generation.saturating_add(1);
             guard.org_id = None;
             guard.self_overlay_ip = None;
+            guard.self_receive_only = false;
             guard.peers.clear();
             should_clear = true;
         }
@@ -943,7 +1025,7 @@ pub(crate) fn plan_kwg_peers(
 
     let mut validated_peers: Vec<ValidatedPeer<'_>> = Vec::new();
     for peer in sorted_peers {
-        if !peer.reachable {
+        if !peer.reachable || peer.reply_only_peer {
             continue;
         }
         let Ok(peer_overlay_ip) = peer.overlay_ip.trim().parse::<Ipv4Addr>() else {
@@ -2584,7 +2666,8 @@ async fn run_kwg_supervisor(cfg: KwgSupervisorConfig, mut stop_rx: watch::Receiv
         let local_kwg_collides =
             local_kwg_ip.is_some_and(|ip| local_kwg_ip_collides_with_peer(ip, &snapshot.peers));
 
-        if hard_exhausted
+        if snapshot.self_receive_only
+            || hard_exhausted
             || local_kwg_ip.is_none()
             || local_kwg_collides
             || snapshot.org_id.is_none()
@@ -2597,11 +2680,18 @@ async fn run_kwg_supervisor(cfg: KwgSupervisorConfig, mut stop_rx: watch::Receiv
             if let Some(r) = probe_responder.take() {
                 r.shutdown().await;
             }
-            if local_kwg_collides {
-                warn!(
-                    local_kwg_ip = ?local_kwg_ip,
-                    "kwg_fastlane: legacy peer owns derived local 100.126.x.y IP; tearing down mh-kwg0 fail-closed"
-                );
+            if snapshot.self_receive_only || local_kwg_collides {
+                if snapshot.self_receive_only {
+                    warn!(
+                        ifname = %cfg.ifname,
+                        "kwg_fastlane: host is externally contained (self_receive_only=true); tearing down mh-kwg0 fail-closed"
+                    );
+                } else {
+                    warn!(
+                        local_kwg_ip = ?local_kwg_ip,
+                        "kwg_fastlane: legacy peer owns derived local 100.126.x.y IP; tearing down mh-kwg0 fail-closed"
+                    );
+                }
                 if interface_possibly_installed {
                     let Some(del_res) =
                         cancellable(&mut stop_rx, client.delete_wg_interface(&cfg.ifname)).await
@@ -2619,7 +2709,7 @@ async fn run_kwg_supervisor(cfg: KwgSupervisorConfig, mut stop_rx: watch::Receiv
                             warn!(
                                 ifname = %cfg.ifname,
                                 error = %e,
-                                "kwg_fastlane: failed deleting colliding mh-kwg0; scheduling rapid retry"
+                                "kwg_fastlane: failed deleting mh-kwg0 during fail-closed teardown; scheduling rapid retry"
                             );
                             force_rapid_reconcile = true;
                         }
@@ -3621,15 +3711,26 @@ fn publish_active_state(
     }
 
     let reg = global_registry();
-    // Guard against publishing stale state if `clear_netmap` / `update_netmap`
-    // ran concurrently while `fabricd` RPCs were in flight.
-    {
+    // Guard against publishing stale or contained state if `clear_netmap` /
+    // `update_netmap` ran concurrently while `fabricd` RPCs were in flight.
+    let reply_only_ips: HashSet<Ipv4Addr> = {
         let nm = reg.netmap.read().unwrap_or_else(|e| e.into_inner());
+        if nm.self_receive_only {
+            drop(nm);
+            publish_inactive_state(false);
+            reg.wake.notify_one();
+            return;
+        }
         if nm.generation != expected_netmap_gen || nm.org_id.as_deref() != Some(org_id) {
             reg.wake.notify_one();
             return;
         }
-    }
+        nm.peers
+            .iter()
+            .filter(|p| p.reply_only_peer)
+            .filter_map(|p| p.overlay_ip.trim().parse::<Ipv4Addr>().ok())
+            .collect()
+    };
 
     let advert = KwgFastlaneAdvert {
         pubkey: local_pubkey.to_owned(),
@@ -3664,7 +3765,9 @@ fn publish_active_state(
             let live_allowed_set: HashSet<&str> =
                 live.allowed_ips.iter().map(|s| s.as_str()).collect();
             let own_cidr = format!("{}/32", spec.kwg_ip);
-            if live_allowed_set.contains(own_cidr.as_str()) {
+            if !reply_only_ips.contains(&spec.overlay_ip)
+                && live_allowed_set.contains(own_cidr.as_str())
+            {
                 active_peers.insert(
                     spec.overlay_ip,
                     SyncedPeerEntry {
@@ -3686,6 +3789,9 @@ fn publish_active_state(
                 .is_some_and(|ts| ts > 0 && now_unix.saturating_sub(ts) <= KWG_HANDSHAKE_FRESH_SECS);
             if handshake_fresh {
                 for routed in &spec.routed_peers {
+                    if reply_only_ips.contains(&routed.overlay_ip) {
+                        continue;
+                    }
                     let dst_cidr = format!("{}/32", routed.kwg_ip);
                     let probe_key = MultihopProbeKey {
                         local_kwg_ip: local_kwg,
@@ -5044,7 +5150,7 @@ mod tests {
 
         let g1 = register_primary_runtime("org-primary");
         let rgen1 = g1.runtime_gen();
-        update_netmap_for_gen("org-primary", rgen1, "100.65.0.7", std::slice::from_ref(&p));
+        update_netmap_for_gen("org-primary", rgen1, "100.65.0.7", false, std::slice::from_ref(&p));
 
         // Simulate active published state for org-primary.
         {
@@ -5087,7 +5193,7 @@ mod tests {
         assert!(global_registry().netmap.read().unwrap().peers.is_empty());
 
         // Gen 2 delivers its own netmap and becomes active.
-        update_netmap_for_gen("org-primary", rgen2, "100.65.0.7", std::slice::from_ref(&p));
+        update_netmap_for_gen("org-primary", rgen2, "100.65.0.7", false, std::slice::from_ref(&p));
         {
             let reg = global_registry();
             let mut active = reg.active.write().unwrap();
@@ -5122,7 +5228,7 @@ mod tests {
         assert!(advert_readiness().borrow().is_some());
 
         // Stale update from rgen1 must also be ignored once rgen2 is active.
-        update_netmap_for_gen("org-primary", rgen1, "100.65.0.99", &[]);
+        update_netmap_for_gen("org-primary", rgen1, "100.65.0.99", false, &[]);
         {
             let nm = global_registry().netmap.read().unwrap();
             assert_eq!(nm.self_overlay_ip, Some(Ipv4Addr::new(100, 65, 0, 7)));
@@ -5657,6 +5763,11 @@ mod tests {
                                     protocol: req.protocol,
                                     target_node_id: req.target_node_id.clone(),
                                     target_addr: req.target_addr.clone(),
+                                    local_listen_addr: Some(SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                        42123,
+                                    )),
+                                    kernel_fastpath: true,
                                     persistent: false,
                                 });
                                 (
@@ -7692,5 +7803,423 @@ mod tests {
             "expected preserved MultihopBackbone relay, got {:?}",
             la.transport
         );
+    }
+
+    #[cfg(all(unix, any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    #[tokio::test]
+    async fn self_receive_only_tears_down_kwg_and_trusted_peer_withdraws_reply_only_peer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let _guard = global_test_lock().lock().await;
+        clear_netmap();
+
+        // 1. Pure planner proof (Pass 1 direct AND Pass 2 multi-hop L3):
+        //    A peer marked `reply_only_peer == true` is NEVER planned directly
+        //    and NEVER attached as a multi-hop `/32` AllowedIP on its next-hop.
+        let local_ov = Ipv4Addr::new(100, 65, 0, 7);
+        let mut hk_direct = sample_peer(
+            "100.65.0.10",
+            Some(&valid_pubkey(10)),
+            Some(51822),
+            Some("100.126.0.10"),
+            vec!["198.51.100.10:41641"],
+            vec![],
+        );
+        hk_direct.name = "hyonix-hk".into();
+
+        let mut contained_direct = sample_peer(
+            "100.65.0.11",
+            Some(&valid_pubkey(11)),
+            Some(51822),
+            Some("100.126.0.11"),
+            vec!["198.51.100.11:41641"],
+            vec![],
+        );
+        contained_direct.name = "contained-direct".into();
+        contained_direct.reply_only_peer = true;
+
+        let mut contained_multihop = sample_peer(
+            "100.65.72.10",
+            Some(&valid_pubkey(20)),
+            Some(51822),
+            Some("100.126.72.10"),
+            vec!["203.0.113.20:41641"],
+            vec![],
+        );
+        contained_multihop.name = "hyonix-la".into();
+        contained_multihop.reply_only_peer = true;
+
+        let mut table = FabricCarrierRoutingTable {
+            version: 1,
+            generation: 1,
+            local_node_id: "po0-hk".into(),
+            enforcement_mode: RoutingEnforcementMode::Enforce,
+            authorized_neighbors: vec![
+                fabric_client::AuthorizedNeighbor {
+                    peer_node_id: "hyonix-hk".into(),
+                    allowed_ips: vec!["198.51.100.10/32".into()],
+                    scope: Some(NetworkScope::PublicInternet),
+                    priority: 10,
+                    ..Default::default()
+                },
+                fabric_client::AuthorizedNeighbor {
+                    peer_node_id: "contained-direct".into(),
+                    allowed_ips: vec!["198.51.100.11/32".into()],
+                    scope: Some(NetworkScope::PublicInternet),
+                    priority: 10,
+                    ..Default::default()
+                },
+            ],
+            known_backbone_ips: vec!["203.0.113.20/32".into()],
+            ..Default::default()
+        };
+        table.fib.insert(
+            "hyonix-la".into(),
+            fabric_client::FibEntry {
+                dst_node_id: "hyonix-la".into(),
+                dst_ips: vec!["203.0.113.20/32".into()],
+                primary: Some(fabric_client::FibPath {
+                    next_hop_node_id: "hyonix-hk".into(),
+                    next_hop_ip: "198.51.100.10".into(),
+                    full_chain: vec!["po0-hk".into(), "hyonix-hk".into(), "hyonix-la".into()],
+                    healthy: true,
+                    ..Default::default()
+                }),
+                backups: vec![],
+            },
+        );
+
+        let (planned, _) = plan_kwg_peers(
+            local_ov,
+            &[hk_direct.clone(), contained_direct, contained_multihop],
+            Some(&table),
+            KWG_BUSINESS_ID,
+        );
+        assert_eq!(planned.len(), 1, "only trusted direct peer may be planned");
+        assert_eq!(planned[0].kwg_ip, Ipv4Addr::new(100, 126, 0, 10));
+        assert_eq!(
+            planned[0].allowed_ips,
+            vec!["100.126.0.10/32".to_string()],
+            "reply_only multi-hop peer /32 MUST NOT be attached to next-hop allowed_ips"
+        );
+        assert!(planned[0].routed_peers.is_empty());
+
+        // 2. Live mock-fabricd supervisor proof:
+        //    (a) trusted peer X withdraws a peer flipping to `reply_only_peer = true`,
+        //    (b) contained host B (`self_receive_only = true`) immediately withdraws
+        //        advertisement/active peers and tears down `mh-kwg0` without recreating it.
+        #[derive(Default)]
+        struct MockState {
+            iface_present: bool,
+            iface_upserts: usize,
+            iface_deletes: usize,
+            iface_mtu: Option<u32>,
+            iface_addrs: Vec<String>,
+            iface_gen: u64,
+            peers: BTreeMap<String, WgPeerStatsView>,
+        }
+        let state = Arc::new(tokio::sync::Mutex::new(MockState::default()));
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd-containment.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_c = server_stop.clone();
+        let state_c = state.clone();
+
+        let server_task = tokio::spawn(async move {
+            while !server_stop_c.load(Ordering::Relaxed) {
+                let accept =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accept else {
+                    continue;
+                };
+                let state = state_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap().to_owned();
+                    let path = parts.next().unwrap().to_owned();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let make_status = |st: &MockState| -> WgInterfaceStatusResponse {
+                        WgInterfaceStatusResponse {
+                            interface_id: "mh-kwg0".into(),
+                            business_id: KWG_BUSINESS_ID.into(),
+                            ifname: "mh-kwg0".into(),
+                            listen_port: Some(51822),
+                            mtu: st.iface_mtu,
+                            addresses: st.iface_addrs.clone(),
+                            desired_generation: st.iface_gen,
+                            observed_generation: st.iface_gen,
+                            condition: "ready".into(),
+                            last_error: None,
+                            routes_installed: st.peers.len(),
+                            hard_stopped: false,
+                            peers: st.peers.values().cloned().collect(),
+                        }
+                    };
+
+                    let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                        ("GET", "/v1/health") => (
+                            "200 OK",
+                            serde_json::to_vec(&fabric_client::HealthResponse {
+                                status: "ok".into(),
+                                node_id: "test-node".into(),
+                                version: "0.9.0".into(),
+                                protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                kernel_fastpath: true,
+                                dataplane_name: "linux-kernel-wg".into(),
+                                capabilities: fabric_client::DataplaneCapabilityStatus {
+                                    kernel_wireguard: true,
+                                    ..Default::default()
+                                },
+                                active_businesses: 1,
+                                active_routes: 0,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/businesses/register") => (
+                            "200 OK",
+                            serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                lease_id: "lease-1".into(),
+                                ttl_secs: 60,
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/businesses/heartbeat")
+                        | ("POST", "/v1/businesses/unregister") => {
+                            ("200 OK", br#"{"ok":true}"#.to_vec())
+                        }
+                        ("GET", "/v1/quota/status") | ("GET", "/v1/routing/table") => (
+                            "404 Not Found",
+                            br#"{"code":"not_found","error":"none"}"#.to_vec(),
+                        ),
+                        ("PUT", "/v1/wg/interfaces/mh-kwg0") => {
+                            let req: UpsertWgInterfaceRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let mut st = state.lock().await;
+                            st.iface_present = true;
+                            st.iface_upserts += 1;
+                            st.iface_mtu = req.mtu;
+                            st.iface_addrs = req.addresses;
+                            st.iface_gen = req.generation;
+                            ("200 OK", serde_json::to_vec(&make_status(&st)).unwrap())
+                        }
+                        ("GET", "/v1/wg/interfaces/mh-kwg0/stats") => {
+                            let st = state.lock().await;
+                            if !st.iface_present {
+                                (
+                                    "404 Not Found",
+                                    br#"{"code":"not_found","error":"missing"}"#.to_vec(),
+                                )
+                            } else {
+                                ("200 OK", serde_json::to_vec(&make_status(&st)).unwrap())
+                            }
+                        }
+                        ("DELETE", "/v1/wg/interfaces/mh-kwg0") => {
+                            let mut st = state.lock().await;
+                            st.iface_present = false;
+                            st.iface_deletes += 1;
+                            st.peers.clear();
+                            (
+                                "200 OK",
+                                serde_json::to_vec(&fabric_client::DeleteResourceResponse {
+                                    resource_id: "mh-kwg0".into(),
+                                    removed: true,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("PUT", p) if p.starts_with("/v1/wg/interfaces/mh-kwg0/peers/") => {
+                            let peer_id = p
+                                .trim_start_matches("/v1/wg/interfaces/mh-kwg0/peers/")
+                                .to_owned();
+                            let req: UpsertWgPeerRequest = serde_json::from_slice(&body).unwrap();
+                            let mut st = state.lock().await;
+                            st.peers.insert(
+                                peer_id.clone(),
+                                WgPeerStatsView {
+                                    peer_id,
+                                    public_key: req.public_key,
+                                    endpoint: req.endpoint,
+                                    allowed_ips: req.allowed_ips,
+                                    last_handshake_unix: Some(now_unix_secs()),
+                                    rx_bytes: 0,
+                                    tx_bytes: 0,
+                                    keepalive_secs: req.keepalive_secs,
+                                },
+                            );
+                            ("200 OK", serde_json::to_vec(&make_status(&st)).unwrap())
+                        }
+                        ("DELETE", p) if p.starts_with("/v1/wg/interfaces/mh-kwg0/peers/") => {
+                            let peer_id = p
+                                .trim_start_matches("/v1/wg/interfaces/mh-kwg0/peers/")
+                                .to_owned();
+                            let mut st = state.lock().await;
+                            st.peers.remove(&peer_id);
+                            (
+                                "200 OK",
+                                serde_json::to_vec(&fabric_client::DeleteResourceResponse {
+                                    resource_id: peer_id,
+                                    removed: true,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        _ => (
+                            "404 Not Found",
+                            br#"{"code":"not_found","error":"unhandled"}"#.to_vec(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&resp_body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let p_target = sample_peer(
+            "100.65.0.8",
+            Some(&valid_pubkey(8)),
+            Some(51822),
+            Some("100.126.0.8"),
+            vec!["203.0.113.8:41641"],
+            vec![],
+        );
+        let p_target_id = kwg_peer_id(&p_target.node_id.to_hex());
+
+        update_netmap_with_containment(
+            "org-primary",
+            "100.65.0.7",
+            false,
+            std::slice::from_ref(&p_target),
+        );
+
+        let mut fabric_cfg = FabricClientConfig::for_socket(&sock_path);
+        fabric_cfg.business_id = KWG_BUSINESS_ID.into();
+        fabric_cfg.display_name = KWG_BUSINESS_DISPLAY_NAME.into();
+        fabric_cfg.io_timeout = Duration::from_secs(12);
+        let sup_cfg = KwgSupervisorConfig {
+            data_dir: tmp.path().to_path_buf(),
+            ifname: DEFAULT_KWG_IFNAME.into(),
+            listen_port: DEFAULT_KWG_PORT,
+            multihop_probe_port: KWG_MULTIHOP_PROBE_PORT,
+            mtu_override: None,
+            fabric_config: fabric_cfg,
+            reconcile_interval: Duration::from_millis(60),
+            require_root_owner: false,
+            publish_global: true,
+            test_multihop_probe: None,
+        };
+        let (_daemon_tx, daemon_rx) = watch::channel(false);
+        let sup = start_with_config(sup_cfg, daemon_rx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while active_peer_pair("org-primary", IpAddr::V4(Ipv4Addr::new(100, 65, 0, 8))).is_none()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(active_peer_pair("org-primary", IpAddr::V4(Ipv4Addr::new(100, 65, 0, 8))).is_some());
+        assert!(state.lock().await.peers.contains_key(&p_target_id));
+
+        // 2a. Peer flips to `reply_only_peer = true` on trusted peer X:
+        //     immediately withdrawn from active_peers AND deleted from kernel WG!
+        let mut p_ro = p_target.clone();
+        p_ro.reply_only_peer = true;
+        update_netmap_with_containment("org-primary", "100.65.0.7", false, &[p_ro]);
+        assert_eq!(
+            active_peer_pair("org-primary", IpAddr::V4(Ipv4Addr::new(100, 65, 0, 8))),
+            None,
+            "reply_only_peer must be withdrawn immediately from active lookup"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while state.lock().await.peers.contains_key(&p_target_id)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !state.lock().await.peers.contains_key(&p_target_id),
+            "supervisor must DELETE reply_only_peer from mh-kwg0"
+        );
+
+        // 2b. Host itself becomes contained (`self_receive_only = true`):
+        //     immediately clears advert/active state and tears down `mh-kwg0`!
+        let upserts_before = state.lock().await.iface_upserts;
+        update_netmap_with_containment(
+            "org-primary",
+            "100.65.0.7",
+            true,
+            std::slice::from_ref(&p_target),
+        );
+        assert!(
+            advert_readiness().borrow().is_none(),
+            "self_receive_only=true must immediately withdraw KWG advert"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while state.lock().await.iface_present && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let st = state.lock().await;
+            assert!(!st.iface_present, "mh-kwg0 must be deleted on self_receive_only=true");
+            assert!(st.iface_deletes >= 1);
+        }
+        // Reconcile cycles while self_receive_only == true must NEVER recreate mh-kwg0.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        {
+            let st = state.lock().await;
+            assert!(!st.iface_present);
+            assert_eq!(
+                st.iface_upserts, upserts_before,
+                "supervisor must never upsert mh-kwg0 while self_receive_only=true"
+            );
+        }
+
+        assert!(sup.shutdown().await);
+        server_stop.store(true, Ordering::Relaxed);
+        let _ = server_task.await;
+        clear_netmap();
     }
 }

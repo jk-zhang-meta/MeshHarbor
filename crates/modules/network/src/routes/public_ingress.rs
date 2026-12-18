@@ -585,6 +585,12 @@ async fn ensure_permanent_agent_and_node(
     let grant = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
         .await
         .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        agent_id,
+        now_ms_truncated(),
+    )
+    .await?;
     let node = state
         .overlay_nodes
         .find_live_by_agent(agent.tenant_id, agent_id)
@@ -595,9 +601,14 @@ async fn ensure_permanent_agent_and_node(
                 agent.name
             ))
         })?;
-    if grant.is_some() || node.temporary.is_some() || agent.ephemeral {
+    if grant.is_some()
+        || contained
+        || agent.external_contained
+        || node.temporary.is_some()
+        || agent.ephemeral
+    {
         return Err(ApiError::Forbidden(format!(
-            "temporary/guest device '{}' cannot be used as a {role_label}",
+            "temporary/guest or externally contained (receive-only) device '{}' cannot be used as a {role_label}",
             agent.name
         )));
     }
@@ -1078,18 +1089,31 @@ pub async fn list_edges(
 
     for agent in &agents {
         let Some(agent_id) = agent.id else { continue };
-        if agent.ephemeral || agent.deleted_at.is_some() {
+        if agent.ephemeral || agent.external_contained || agent.deleted_at.is_some() {
             continue;
         }
         let temp_set = if let Some(existing) = temp_by_tenant.get(&agent.tenant_id) {
             existing
         } else {
-            let fetched = meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
+            let mut fetched = meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
                 &state.fleet,
                 agent.tenant_id,
             )
             .await
             .unwrap_or_default();
+            if let Ok(facts) = meshharbor_core::containment::contained_agents_in_tenant(
+                &state.core,
+                agent.tenant_id,
+                now_ms_truncated(),
+            )
+            .await
+            {
+                for (aid, fact) in facts {
+                    if fact.contained {
+                        fetched.insert(aid);
+                    }
+                }
+            }
             temp_by_tenant.insert(agent.tenant_id, fetched);
             temp_by_tenant.get(&agent.tenant_id).unwrap()
         };
@@ -1156,6 +1180,7 @@ pub async fn list_edges(
         {
             for agent in all_agents {
                 if is_default_edge_agent(&state, &agent)
+                    && !agent.external_contained
                     && let Some(aid) = agent.id
                     && seen_edge_ids.insert(aid)
                     && let Ok(Some(node)) = state

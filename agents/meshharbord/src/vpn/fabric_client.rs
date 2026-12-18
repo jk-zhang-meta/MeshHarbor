@@ -615,6 +615,10 @@ pub struct ListedFabricRoute {
     pub target_node_id: String,
     #[serde(default)]
     pub target_addr: String,
+    #[serde(default, alias = "bind_addr")]
+    pub local_listen_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub kernel_fastpath: bool,
     #[serde(default)]
     pub persistent: bool,
 }
@@ -1276,6 +1280,12 @@ mod unix_impl {
         /// `target_addr -> route_id`) updated atomically on register, replay, unregister,
         /// lease loss, and shutdown. NEVER held across `.await`.
         live_routes: std::sync::RwLock<LiveRouteTable>,
+        /// Last route specs explicitly confirmed by a successful `POST /v1/routes/register`
+        /// (or replay). Used to gate `try_adopt_listed_live_route` because `GET /v1/routes`
+        /// omits fields like `egress_if`: a failed spec replacement clears this entry so an
+        /// older listener on `fabricd` is never falsely adopted as healthy. NEVER held across
+        /// `.await`.
+        confirmed_route_specs: std::sync::RwLock<HashMap<String, RegisterRouteRequest>>,
         hard_exhausted: AtomicBool,
         last_quota_status: std::sync::RwLock<Option<NodeQuotaStatusResponse>>,
         quota_sync_hook: std::sync::RwLock<Option<QuotaSyncHook>>,
@@ -1510,6 +1520,16 @@ mod unix_impl {
         TransientFailure,
     }
 
+    /// Snapshot carried from Step 1 into Step 2 of `reconcile_routes_unix` so
+    /// Step 2 can re-verify adoption right before `POST /v1/routes/register`
+    /// and defer blind re-registration of unchanged confirmed routes when
+    /// `GET /v1/routes` was inconclusive.
+    enum ReconcileLiveSnapshot {
+        Checked(HashMap<String, ListedFabricRoute>),
+        UnsupportedLegacy,
+        TransientFailure,
+    }
+
     impl FabricClientInner {
         fn upsert_live_route(&self, req: &RegisterRouteRequest, resp: &RegisterRouteResponse) {
             let active = ActiveFabricRoute {
@@ -1524,6 +1544,10 @@ mod unix_impl {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .upsert(active);
+            self.confirmed_route_specs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req.route_id.clone(), req.clone());
         }
 
         fn remove_live_route(&self, route_id: &str) {
@@ -1540,11 +1564,83 @@ mod unix_impl {
                 .clear();
         }
 
+        fn clear_confirmed_route_spec(&self, route_id: &str) {
+            self.confirmed_route_specs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(route_id);
+        }
+
+        fn clear_all_confirmed_route_specs(&self) {
+            self.confirmed_route_specs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+
+        fn is_confirmed_route_spec(&self, req: &RegisterRouteRequest) -> bool {
+            self.confirmed_route_specs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&req.route_id)
+                .is_some_and(|confirmed| route_spec_matches(confirmed, req))
+        }
+
         fn has_live_route(&self, route_id: &str) -> bool {
             self.live_routes
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(route_id)
+        }
+
+        /// Adopt an already-live route returned by `GET /v1/routes` into the local
+        /// `live_routes` cache when its spec matches `req`, `req` was previously
+        /// confirmed by `POST /v1/routes/register`, and it carries a valid
+        /// loopback listener address — avoiding an unnecessary re-registration that
+        /// would rotate the ephemeral UDP listener port and disrupt sibling flows,
+        /// while refusing to adopt an old listener whose unlisted fields (such as
+        /// `egress_if`) were never confirmed for a replacement spec.
+        fn try_adopt_listed_live_route(
+            &self,
+            req: &RegisterRouteRequest,
+            live: &ListedFabricRoute,
+        ) -> bool {
+            if !self.is_confirmed_route_spec(req) {
+                return false;
+            }
+            if live.route_id != req.route_id || live.protocol != req.protocol {
+                return false;
+            }
+            if !live.target_addr.is_empty() && live.target_addr != req.target_addr {
+                return false;
+            }
+            if !live.target_node_id.is_empty() && live.target_node_id != req.target_node_id {
+                return false;
+            }
+            let Some(addr) = live.local_listen_addr else {
+                return false;
+            };
+            if addr.port() == 0 {
+                return false;
+            }
+            if let Some(expected_bind) = req.bind_local
+                && expected_bind != addr
+            {
+                return false;
+            }
+            let active = ActiveFabricRoute {
+                route_id: req.route_id.clone(),
+                protocol: req.protocol,
+                target_node_id: req.target_node_id.clone(),
+                target_addr: req.target_addr.clone(),
+                local_listen_addr: addr,
+                kernel_fastpath: live.kernel_fastpath,
+            };
+            self.live_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .upsert(active);
+            true
         }
 
         async fn request_empty<Resp: DeserializeOwned>(
@@ -1609,6 +1705,7 @@ mod unix_impl {
             // so hot-path dials never attempt dead ephemeral ports from a prior fabricd process.
             if replay_routes {
                 self.clear_live_routes();
+                self.clear_all_confirmed_route_specs();
             }
             let (policy, snap_gen) = {
                 let guard = self.policy.read().await;
@@ -1825,11 +1922,35 @@ mod unix_impl {
                     .fetch_live_routes_and_protected(self.config.io_timeout.min(rem))
                     .await
                 {
-                    LiveRoutesCheck::Checked { protected_ids, .. } => {
+                    LiveRoutesCheck::Checked {
+                        live_routes,
+                        protected_ids,
+                    } => {
                         if !protected_ids.is_empty() {
                             self.scrub_protected_local_state(&protected_ids).await;
                             to_delete.retain(|id| !protected_ids.contains(id));
                             missing.retain(|req| !protected_ids.contains(&req.route_id));
+                        }
+                        if !missing.is_empty() {
+                            let live_by_id: HashMap<&str, &ListedFabricRoute> = live_routes
+                                .iter()
+                                .filter(|r| !protected_ids.contains(&r.route_id))
+                                .map(|r| (r.route_id.as_str(), r))
+                                .collect();
+                            missing.retain(|req| {
+                                if let Some(live) = live_by_id.get(req.route_id.as_str())
+                                    && self.try_adopt_listed_live_route(req, live)
+                                {
+                                    tracing::debug!(
+                                        route_id = %req.route_id,
+                                        local_listen_addr = ?live.local_listen_addr,
+                                        "fabric_client: adopted existing live route from GET /v1/routes without rotating listener port"
+                                    );
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
                         }
                     }
                     LiveRoutesCheck::UnsupportedLegacy => {}
@@ -2074,6 +2195,7 @@ mod unix_impl {
                 pending.remove(pid);
                 tracked.remove(pid);
                 self.remove_live_route(pid);
+                self.clear_confirmed_route_spec(pid);
             }
         }
 
@@ -2155,6 +2277,7 @@ mod unix_impl {
             tracked_routes: Mutex::new(HashMap::new()),
             pending_deletes: Mutex::new(HashSet::new()),
             live_routes: std::sync::RwLock::new(LiveRouteTable::default()),
+            confirmed_route_specs: std::sync::RwLock::new(HashMap::new()),
             hard_exhausted: AtomicBool::new(false),
             last_quota_status: std::sync::RwLock::new(None),
             quota_sync_hook: std::sync::RwLock::new(None),
@@ -2257,6 +2380,7 @@ mod unix_impl {
         // Stop routing new data-plane connections and remove from desired `tracked_routes`
         // immediately so lease replay NEVER resurrects an unregistered route.
         inner.remove_live_route(route_id);
+        inner.clear_confirmed_route_spec(route_id);
         inner.tracked_routes.lock().await.remove(route_id);
         let res = inner.delete_route_request(route_id).await;
         match &res {
@@ -2369,7 +2493,7 @@ mod unix_impl {
         // 2. UnsupportedLegacy (404/405/501): fall back cleanly to local diff.
         // 3. TransientFailure: fail closed on deletion — defer `stale_ids` into
         //    `pending_deletes` without sending `DELETE /v1/routes/{id}` blind.
-        {
+        let mut reconcile_live = {
             let rem = deadline.saturating_duration_since(Instant::now());
             let live_check = if rem.is_zero() {
                 LiveRoutesCheck::TransientFailure
@@ -2386,10 +2510,10 @@ mod unix_impl {
                     // Evict any locally cached in-scope route that vanished from `fabricd`'s
                     // live listing (or drifted in protocol/target) so Step 2 immediately
                     // re-registers it instead of treating the stale cache entry as healthy.
-                    let live_by_id: HashMap<&str, &ListedFabricRoute> = live_routes
+                    let live_by_id: HashMap<String, ListedFabricRoute> = live_routes
                         .iter()
                         .filter(|r| !protected_ids.contains(&r.route_id))
-                        .map(|r| (r.route_id.as_str(), r))
+                        .map(|r| (r.route_id.clone(), r.clone()))
                         .collect();
                     let evicted_ids: Vec<String> = inner
                         .live_routes
@@ -2423,6 +2547,32 @@ mod unix_impl {
                     for id in evicted_ids {
                         inner.remove_live_route(&id);
                     }
+                    // Adopt any desired route whose local cache entry was evicted/invalidated
+                    // but which is STILL live with a valid bind_addr on `fabricd`, so Step 2
+                    // preserves the existing UDP/TCP listener port instead of rotating it.
+                    {
+                        let tracked = inner.tracked_routes.lock().await;
+                        for (route_id, desired_req) in &desired_map {
+                            if inner.has_live_route(route_id) {
+                                continue;
+                            }
+                            let Some(prev) = tracked.get(route_id) else {
+                                continue;
+                            };
+                            if !route_spec_matches(prev, desired_req) {
+                                continue;
+                            }
+                            if let Some(live) = live_by_id.get(route_id.as_str())
+                                && inner.try_adopt_listed_live_route(desired_req, live)
+                            {
+                                tracing::debug!(
+                                    route_id = %route_id,
+                                    local_listen_addr = ?live.local_listen_addr,
+                                    "fabric_client: adopted existing live route during reconcile without re-registering"
+                                );
+                            }
+                        }
+                    }
                     if let Some(prefixes) = managed_prefixes {
                         for route in &live_routes {
                             if protected_ids.contains(&route.route_id)
@@ -2450,8 +2600,9 @@ mod unix_impl {
                             }
                         }
                     }
+                    ReconcileLiveSnapshot::Checked(live_by_id)
                 }
-                LiveRoutesCheck::UnsupportedLegacy => {}
+                LiveRoutesCheck::UnsupportedLegacy => ReconcileLiveSnapshot::UnsupportedLegacy,
                 LiveRoutesCheck::TransientFailure => {
                     if !stale_ids.is_empty() {
                         let deferred = stale_ids.len();
@@ -2459,14 +2610,16 @@ mod unix_impl {
                         let mut tracked = inner.tracked_routes.lock().await;
                         for stale_id in std::mem::take(&mut stale_ids) {
                             inner.remove_live_route(&stale_id);
+                            inner.clear_confirmed_route_spec(&stale_id);
                             tracked.remove(&stale_id);
                             pending.insert(stale_id);
                         }
                         report.failed += deferred;
                     }
+                    ReconcileLiveSnapshot::TransientFailure
                 }
             }
-        }
+        };
 
         let stale_list: Vec<String> = stale_ids.into_iter().collect();
         for (idx, stale_id) in stale_list.iter().enumerate() {
@@ -2484,6 +2637,7 @@ mod unix_impl {
                 );
                 for rem_id in &stale_list[idx..] {
                     inner.remove_live_route(rem_id);
+                    inner.clear_confirmed_route_spec(rem_id);
                     inner.tracked_routes.lock().await.remove(rem_id);
                     inner.pending_deletes.lock().await.insert(rem_id.clone());
                 }
@@ -2491,6 +2645,7 @@ mod unix_impl {
                 break;
             }
             inner.remove_live_route(stale_id);
+            inner.clear_confirmed_route_spec(stale_id);
             inner.tracked_routes.lock().await.remove(stale_id);
             let rpc_timeout = inner.config.io_timeout.min(remaining);
             match inner
@@ -2506,6 +2661,8 @@ mod unix_impl {
                     // bound loopback listener is gone, so clear `live_routes`, pending deletes,
                     // and lease state so Step 2 re-registers the business and all desired routes.
                     inner.clear_live_routes();
+                    inner.clear_all_confirmed_route_specs();
+                    reconcile_live = ReconcileLiveSnapshot::Checked(HashMap::new());
                     inner.pending_deletes.lock().await.clear();
                     inner.lease.lock().await.lease_id = None;
                     report.unregistered += 1;
@@ -2540,12 +2697,41 @@ mod unix_impl {
                 ));
             }
             let existing = inner.tracked_routes.lock().await.get(route_id).cloned();
-            if let Some(ref prev) = existing
-                && route_spec_matches(prev, desired_req)
-                && inner.has_live_route(route_id)
-            {
+            let spec_unchanged = existing
+                .as_ref()
+                .is_some_and(|prev| route_spec_matches(prev, desired_req));
+            if spec_unchanged && inner.has_live_route(route_id) {
                 report.kept += 1;
                 continue;
+            }
+            if spec_unchanged {
+                match &reconcile_live {
+                    ReconcileLiveSnapshot::Checked(listed_by_id) => {
+                        if let Some(live) = listed_by_id.get(route_id.as_str())
+                            && inner.try_adopt_listed_live_route(desired_req, live)
+                        {
+                            tracing::debug!(
+                                route_id = %route_id,
+                                local_listen_addr = ?live.local_listen_addr,
+                                "fabric_client: re-adopted live route before register_route without rotating listener"
+                            );
+                            report.kept += 1;
+                            continue;
+                        }
+                    }
+                    ReconcileLiveSnapshot::TransientFailure
+                        if inner.is_confirmed_route_spec(desired_req) =>
+                    {
+                        tracing::debug!(
+                            route_id = %route_id,
+                            "fabric_client: deferring re-registration of unchanged confirmed route because GET /v1/routes was inconclusive"
+                        );
+                        report.failed += 1;
+                        continue;
+                    }
+                    ReconcileLiveSnapshot::UnsupportedLegacy
+                    | ReconcileLiveSnapshot::TransientFailure => {}
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -2562,6 +2748,7 @@ mod unix_impl {
                             && !route_spec_matches(prev, rem_req)
                         {
                             inner.remove_live_route(rem_id);
+                            inner.clear_confirmed_route_spec(rem_id);
                         }
                         pending.remove(rem_id);
                         tracked.insert(rem_id.clone(), rem_req.clone());
@@ -2678,6 +2865,7 @@ mod unix_impl {
                         .is_some_and(|prev| !route_spec_matches(prev, desired_req))
                     {
                         inner.remove_live_route(route_id);
+                        inner.clear_confirmed_route_spec(route_id);
                         // Replace tracked desired spec with the new desired target so a future
                         // replay never resurrects the superseded target spec.
                         inner.pending_deletes.lock().await.remove(route_id);
@@ -2804,6 +2992,7 @@ mod unix_impl {
     pub(super) async fn shutdown_unix(inner: &FabricClientInner) {
         inner.shutting_down.store(true, Ordering::Release);
         inner.clear_live_routes();
+        inner.clear_all_confirmed_route_specs();
         stop_heartbeat_unix(inner).await;
 
         // Hold `op_lock` across route drain and teardown so no concurrent registration or
@@ -2813,6 +3002,7 @@ mod unix_impl {
         // pre-publish `shutting_down` check right before we set the flag can NEVER leave a stale
         // entry cached after teardown!
         inner.clear_live_routes();
+        inner.clear_all_confirmed_route_specs();
         let mut route_ids_set: BTreeSet<String> = {
             let mut routes = inner.tracked_routes.lock().await;
             routes.drain().map(|(id, _)| id).collect()
@@ -3630,6 +3820,12 @@ impl FabricClientHandle {
         unix_impl::active_routes_unix(&self.inner)
     }
 
+    /// Stable process-local handle identity key (used to scope single-flight
+    /// route probes to this exact `FabricClientHandle` instance).
+    pub fn identity_key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     /// Remove a stale live route entry if its `local_listen_addr` still equals `failed_addr`
     /// (called when a loopback dial fails after a `fabricd` restart before the next heartbeat).
     pub fn invalidate_live_route_addr(&self, route_id: &str, failed_addr: SocketAddr) -> bool {
@@ -3845,6 +4041,10 @@ impl FabricClientHandle {
     }
 
     pub fn active_routes(&self) -> Vec<ActiveFabricRoute> {
+        match self._never {}
+    }
+
+    pub fn identity_key(&self) -> usize {
         match self._never {}
     }
 
@@ -4342,6 +4542,8 @@ mod tests {
                             protocol: r.protocol,
                             target_node_id: r.target_node_id.clone(),
                             target_addr: r.target_addr.clone(),
+                            local_listen_addr: None,
+                            kernel_fastpath: true,
                             persistent: persistent_ids.contains(&r.route_id),
                         })
                         .collect();
@@ -6339,6 +6541,11 @@ mod tests {
                                     protocol: req.protocol,
                                     target_node_id: req.target_node_id.clone(),
                                     target_addr: req.target_addr.clone(),
+                                    local_listen_addr: Some(SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                        port,
+                                    )),
+                                    kernel_fastpath: true,
                                     persistent: false,
                                 });
                                 (
@@ -6426,6 +6633,744 @@ mod tests {
                 .unwrap()
                 .local_listen_addr;
             assert_eq!(second_addr.port(), 41002);
+
+            client.shutdown().await;
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn recovery_adopts_existing_live_route_without_rotating_ephemeral_port() {
+            use std::net::{IpAddr, Ipv4Addr};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::UnixListener;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("fabricd-adopt.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let live_routes: Arc<tokio::sync::Mutex<Vec<ListedFabricRoute>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let reg_c = Arc::clone(&register_calls);
+            let live_c = Arc::clone(&live_routes);
+
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let reg_c = Arc::clone(&reg_c);
+                    let live_c = Arc::clone(&live_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let clen: usize = lines
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let mut body = buf[header_end..].to_vec();
+                        while body.len() < clen {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                        }
+                        let (status, resp_body) = match (method, path) {
+                            ("GET", "/v1/health") => (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    node_id: "po0-gz".into(),
+                                    version: "0.3.0".into(),
+                                    protocol: PROTOCOL_VERSION.into(),
+                                    kernel_fastpath: true,
+                                    dataplane_name: "linux-udp-batch".into(),
+                                    capabilities: Default::default(),
+                                    active_businesses: 1,
+                                    active_routes: live_c.lock().await.len(),
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/register") => (
+                                "200 OK",
+                                serde_json::to_vec(&RegisterBusinessResponse {
+                                    lease_id: "lease-adopt-1".into(),
+                                    ttl_secs: 60,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/heartbeat") => (
+                                "200 OK",
+                                serde_json::to_vec(&HeartbeatResponse {
+                                    lease_id: "lease-adopt-1".into(),
+                                    ttl_secs: 60,
+                                    active_routes: live_c.lock().await.len(),
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/unregister") => {
+                                ("200 OK", br#"{"ok":true}"#.to_vec())
+                            }
+                            ("GET", "/v1/routes") => {
+                                let routes = live_c.lock().await.clone();
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&ListRoutesResponse { routes }).unwrap(),
+                                )
+                            }
+                            ("POST", "/v1/routes/register") => {
+                                let req: RegisterRouteRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let count =
+                                    reg_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let port = 43000u16 + count as u16;
+                                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                                let mut routes = live_c.lock().await;
+                                routes.retain(|r| r.route_id != req.route_id);
+                                routes.push(ListedFabricRoute {
+                                    route_id: req.route_id.clone(),
+                                    business_id: req.business_id.clone(),
+                                    protocol: req.protocol,
+                                    target_node_id: req.target_node_id.clone(),
+                                    target_addr: req.target_addr.clone(),
+                                    local_listen_addr: Some(addr),
+                                    kernel_fastpath: true,
+                                    persistent: false,
+                                });
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&RegisterRouteResponse {
+                                        route_id: req.route_id,
+                                        local_listen_addr: addr,
+                                        next_hop_addr: "203.0.113.50:3478".into(),
+                                        effective_chain: vec!["po0-gz".into(), "po0-hk".into()],
+                                        kernel_fastpath: true,
+                                        direction: req.link_direction,
+                                        scope: req.network_scope,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("DELETE", _) => ("200 OK", br#"{"route_id":"x","removed":true}"#.to_vec()),
+                            _ => ("404 Not Found", br#"{"code":"not_found","error":"nope"}"#.to_vec()),
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    });
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&sock);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+            client.ensure_registered().await.unwrap();
+
+            let req = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-shared1",
+                "meshharbor-backbone",
+                "10.99.0.2:3478",
+            );
+            client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req.clone()])
+                .await
+                .unwrap();
+            let orig_addr = client
+                .lookup_active_route("mh-bb-shared1")
+                .unwrap()
+                .local_listen_addr;
+            assert_eq!(orig_addr.port(), 43001);
+            assert_eq!(register_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // Simulate cache invalidation while `fabricd` STILL holds the live route on port 43001.
+            assert!(client.invalidate_live_route_addr("mh-bb-shared1", orig_addr));
+            assert!(client.lookup_active_route("mh-bb-shared1").is_none());
+
+            // Heartbeat healing MUST adopt the existing live bind_addr from `GET /v1/routes`
+            // with ZERO `POST /v1/routes/register` calls (preserving port 43001 for siblings!).
+            client.heartbeat_once().await.unwrap();
+            assert_eq!(
+                client
+                    .lookup_active_route("mh-bb-shared1")
+                    .map(|r| r.local_listen_addr),
+                Some(orig_addr),
+                "heartbeat healing must adopt existing live bind_addr"
+            );
+            assert_eq!(
+                register_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "heartbeat healing must NOT re-register / rotate live route"
+            );
+
+            // Same check for `reconcile_managed_routes`: evict local cache again, reconcile
+            // must adopt the existing live route without rotating its ephemeral port!
+            assert!(client.invalidate_live_route_addr("mh-bb-shared1", orig_addr));
+            let r = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req])
+                .await
+                .unwrap();
+            assert_eq!(r.kept, 1);
+            assert_eq!(r.registered, 0);
+            assert_eq!(r.updated, 0);
+            assert_eq!(register_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                client
+                    .lookup_active_route("mh-bb-shared1")
+                    .map(|r| r.local_listen_addr),
+                Some(orig_addr)
+            );
+
+            client.shutdown().await;
+            srv.abort();
+        }
+
+        /// Regression test for Codex R3-#1:
+        /// `GET /v1/routes` omits `egress_if`. If replacing a live route's
+        /// `egress_if` fails, subsequent heartbeat healing and reconciliation
+        /// MUST NOT adopt the old listed listener as healthy — they must keep
+        /// retrying `POST /v1/routes/register` until the new spec is confirmed.
+        #[tokio::test]
+        async fn failed_egress_if_replacement_is_not_adopted_as_healthy() {
+            use std::net::{IpAddr, Ipv4Addr};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrd};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::UnixListener;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("fabricd-egress-replace.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let fail_register = Arc::new(AtomicBool::new(false));
+            let register_attempts = Arc::new(AtomicUsize::new(0));
+            let confirmed_egress: Arc<tokio::sync::Mutex<Option<String>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            let live_routes: Arc<tokio::sync::Mutex<Vec<ListedFabricRoute>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+            let fail_c = Arc::clone(&fail_register);
+            let att_c = Arc::clone(&register_attempts);
+            let eg_c = Arc::clone(&confirmed_egress);
+            let live_c = Arc::clone(&live_routes);
+
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let fail_c = Arc::clone(&fail_c);
+                    let att_c = Arc::clone(&att_c);
+                    let eg_c = Arc::clone(&eg_c);
+                    let live_c = Arc::clone(&live_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let clen: usize = lines
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let mut body = buf[header_end..].to_vec();
+                        while body.len() < clen {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                        }
+                        let (status, resp_body) = match (method, path) {
+                            ("GET", "/v1/health") => (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    node_id: "po0-gz".into(),
+                                    version: "0.3.0".into(),
+                                    protocol: PROTOCOL_VERSION.into(),
+                                    kernel_fastpath: true,
+                                    dataplane_name: "linux-udp-batch".into(),
+                                    capabilities: Default::default(),
+                                    active_businesses: 1,
+                                    active_routes: live_c.lock().await.len(),
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/register") => (
+                                "200 OK",
+                                serde_json::to_vec(&RegisterBusinessResponse {
+                                    lease_id: "lease-egress-1".into(),
+                                    ttl_secs: 60,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/heartbeat") => (
+                                "200 OK",
+                                serde_json::to_vec(&HeartbeatResponse {
+                                    lease_id: "lease-egress-1".into(),
+                                    ttl_secs: 60,
+                                    active_routes: live_c.lock().await.len(),
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/unregister") => {
+                                ("200 OK", br#"{"ok":true}"#.to_vec())
+                            }
+                            ("GET", "/v1/routes") => {
+                                let routes = live_c.lock().await.clone();
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&ListRoutesResponse { routes }).unwrap(),
+                                )
+                            }
+                            ("POST", "/v1/routes/register") => {
+                                let req: RegisterRouteRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let n = att_c.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                                if fail_c.load(AtomicOrd::SeqCst) {
+                                    (
+                                        "500 Internal Server Error",
+                                        br#"{"code":"internal","error":"injected egress bind failure"}"#
+                                            .to_vec(),
+                                    )
+                                } else {
+                                    let port = 43100u16 + n as u16;
+                                    let addr =
+                                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                                    *eg_c.lock().await = req.egress_if.clone();
+                                    let mut routes = live_c.lock().await;
+                                    routes.retain(|r| r.route_id != req.route_id);
+                                    routes.push(ListedFabricRoute {
+                                        route_id: req.route_id.clone(),
+                                        business_id: req.business_id.clone(),
+                                        protocol: req.protocol,
+                                        target_node_id: req.target_node_id.clone(),
+                                        target_addr: req.target_addr.clone(),
+                                        local_listen_addr: Some(addr),
+                                        kernel_fastpath: true,
+                                        persistent: false,
+                                    });
+                                    (
+                                        "200 OK",
+                                        serde_json::to_vec(&RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: addr,
+                                            next_hop_addr: "203.0.113.50:3478".into(),
+                                            effective_chain: vec!["po0-gz".into(), "po0-hk".into()],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                            }
+                            ("DELETE", _) => {
+                                ("200 OK", br#"{"route_id":"x","removed":true}"#.to_vec())
+                            }
+                            _ => (
+                                "404 Not Found",
+                                br#"{"code":"not_found","error":"nope"}"#.to_vec(),
+                            ),
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    });
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&sock);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+            client.ensure_registered().await.unwrap();
+
+            let mut req_eth0 = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-egress1",
+                "meshharbor-backbone",
+                "10.99.0.2:3478",
+            );
+            req_eth0.egress_if = Some("eth0".into());
+            client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_eth0.clone()])
+                .await
+                .unwrap();
+            let eth0_addr = client
+                .lookup_active_route("mh-bb-egress1")
+                .unwrap()
+                .local_listen_addr;
+            assert_eq!(eth0_addr.port(), 43101);
+            assert_eq!(confirmed_egress.lock().await.as_deref(), Some("eth0"));
+
+            // Inject register failure and request replacement to `egress_if = "eth1"`.
+            fail_register.store(true, AtomicOrd::SeqCst);
+            let mut req_eth1 = req_eth0.clone();
+            req_eth1.egress_if = Some("eth1".into());
+            let r1 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_eth1.clone()])
+                .await
+                .unwrap();
+            assert_eq!(r1.failed, 1);
+            assert!(
+                client.lookup_active_route("mh-bb-egress1").is_none(),
+                "failed replacement must evict old live route"
+            );
+
+            // Heartbeat healing MUST NOT adopt the old eth0 listener from GET /v1/routes!
+            client.heartbeat_once().await.unwrap();
+            assert!(
+                client.lookup_active_route("mh-bb-egress1").is_none(),
+                "heartbeat healing must refuse adopting unconfirmed eth0 listener for eth1 spec"
+            );
+            assert!(
+                register_attempts.load(AtomicOrd::SeqCst) >= 3,
+                "heartbeat healing must retry POST /v1/routes/register for unconfirmed replacement"
+            );
+
+            // Reconcile while still failing must ALSO refuse adopting the old eth0 listener.
+            let r2 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_eth1.clone()])
+                .await
+                .unwrap();
+            assert_eq!(r2.kept, 0);
+            assert_eq!(r2.failed, 1);
+            assert!(client.lookup_active_route("mh-bb-egress1").is_none());
+
+            // Once fabricd accepts the replacement, reconcile installs and confirms `eth1`.
+            fail_register.store(false, AtomicOrd::SeqCst);
+            let r3 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![req_eth1])
+                .await
+                .unwrap();
+            assert_eq!(r3.updated, 1);
+            assert_eq!(r3.failed, 0);
+            assert_eq!(confirmed_egress.lock().await.as_deref(), Some("eth1"));
+            assert_ne!(
+                client
+                    .lookup_active_route("mh-bb-egress1")
+                    .unwrap()
+                    .local_listen_addr,
+                eth0_addr
+            );
+
+            client.shutdown().await;
+            srv.abort();
+        }
+
+        /// Regression test for Codex R3-#2:
+        /// 1. Concurrent local invalidation arriving AFTER Step 1's adoption scan
+        ///    (e.g. while Step 1 deletes a stale sibling) MUST be re-adopted from
+        ///    Step 1's `GET /v1/routes` listing right before `POST /v1/routes/register`
+        ///    so the healthy shared listener is NOT rotated.
+        /// 2. When `GET /v1/routes` fails transiently (`TransientFailure`),
+        ///    reconciliation MUST defer re-registering an unchanged confirmed route
+        ///    instead of blindly rotating its live listener port.
+        #[tokio::test]
+        async fn reconcile_adopts_concurrently_invalidated_route_and_defers_on_inconclusive_list_routes()
+        {
+            use std::net::{IpAddr, Ipv4Addr};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrd};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::UnixListener;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("fabricd-r3-race.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let register_calls = Arc::new(AtomicUsize::new(0));
+            let fail_list_routes = Arc::new(AtomicBool::new(false));
+            let live_routes: Arc<tokio::sync::Mutex<Vec<ListedFabricRoute>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let delete_started = Arc::new(tokio::sync::Notify::new());
+            let delete_release = Arc::new(tokio::sync::Notify::new());
+
+            let reg_c = Arc::clone(&register_calls);
+            let fl_c = Arc::clone(&fail_list_routes);
+            let live_c = Arc::clone(&live_routes);
+            let ds_c = Arc::clone(&delete_started);
+            let dr_c = Arc::clone(&delete_release);
+
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let reg_c = Arc::clone(&reg_c);
+                    let fl_c = Arc::clone(&fl_c);
+                    let live_c = Arc::clone(&live_c);
+                    let ds_c = Arc::clone(&ds_c);
+                    let dr_c = Arc::clone(&dr_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let clen: usize = lines
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let mut body = buf[header_end..].to_vec();
+                        while body.len() < clen {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&chunk[..n]);
+                        }
+                        let (status, resp_body) = match (method, path) {
+                            ("GET", "/v1/health") => (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    node_id: "po0-gz".into(),
+                                    version: "0.3.0".into(),
+                                    protocol: PROTOCOL_VERSION.into(),
+                                    kernel_fastpath: true,
+                                    dataplane_name: "linux-udp-batch".into(),
+                                    capabilities: Default::default(),
+                                    active_businesses: 1,
+                                    active_routes: live_c.lock().await.len(),
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/register") => (
+                                "200 OK",
+                                serde_json::to_vec(&RegisterBusinessResponse {
+                                    lease_id: "lease-race-1".into(),
+                                    ttl_secs: 60,
+                                })
+                                .unwrap(),
+                            ),
+                            ("POST", "/v1/businesses/unregister") => {
+                                ("200 OK", br#"{"ok":true}"#.to_vec())
+                            }
+                            ("GET", "/v1/routes") => {
+                                if fl_c.load(AtomicOrd::SeqCst) {
+                                    (
+                                        "500 Internal Server Error",
+                                        br#"{"code":"busy","error":"transient list failure"}"#
+                                            .to_vec(),
+                                    )
+                                } else {
+                                    let routes = live_c.lock().await.clone();
+                                    (
+                                        "200 OK",
+                                        serde_json::to_vec(&ListRoutesResponse { routes }).unwrap(),
+                                    )
+                                }
+                            }
+                            ("POST", "/v1/routes/register") => {
+                                let req: RegisterRouteRequest =
+                                    serde_json::from_slice(&body).unwrap();
+                                let count = reg_c.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                                let port = 43200u16 + count as u16;
+                                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                                let mut routes = live_c.lock().await;
+                                routes.retain(|r| r.route_id != req.route_id);
+                                routes.push(ListedFabricRoute {
+                                    route_id: req.route_id.clone(),
+                                    business_id: req.business_id.clone(),
+                                    protocol: req.protocol,
+                                    target_node_id: req.target_node_id.clone(),
+                                    target_addr: req.target_addr.clone(),
+                                    local_listen_addr: Some(addr),
+                                    kernel_fastpath: true,
+                                    persistent: false,
+                                });
+                                (
+                                    "200 OK",
+                                    serde_json::to_vec(&RegisterRouteResponse {
+                                        route_id: req.route_id,
+                                        local_listen_addr: addr,
+                                        next_hop_addr: "203.0.113.50:3478".into(),
+                                        effective_chain: vec!["po0-gz".into(), "po0-hk".into()],
+                                        kernel_fastpath: true,
+                                        direction: req.link_direction,
+                                        scope: req.network_scope,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            ("DELETE", p) if p.ends_with("/mh-bb-stale") => {
+                                ds_c.notify_one();
+                                dr_c.notified().await;
+                                live_c.lock().await.retain(|r| r.route_id != "mh-bb-stale");
+                                (
+                                    "200 OK",
+                                    br#"{"route_id":"mh-bb-stale","removed":true}"#.to_vec(),
+                                )
+                            }
+                            ("DELETE", _) => {
+                                ("200 OK", br#"{"route_id":"x","removed":true}"#.to_vec())
+                            }
+                            _ => (
+                                "404 Not Found",
+                                br#"{"code":"not_found","error":"nope"}"#.to_vec(),
+                            ),
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    });
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&sock);
+            cfg.business_id = "meshharbor-relay".into();
+            cfg.display_name = "MeshHarbor Relay".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+            client.ensure_registered().await.unwrap();
+
+            let keep_req = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-keep",
+                "meshharbor-backbone",
+                "10.99.0.2:3478",
+            );
+            let stale_req = RegisterRouteRequest::udp(
+                "meshharbor-relay",
+                "mh-bb-stale",
+                "meshharbor-backbone",
+                "10.99.0.3:3478",
+            );
+            client
+                .reconcile_managed_routes(&["mh-bb-"], vec![keep_req.clone(), stale_req])
+                .await
+                .unwrap();
+            let keep_addr = client
+                .lookup_active_route("mh-bb-keep")
+                .unwrap()
+                .local_listen_addr;
+            assert_eq!(register_calls.load(AtomicOrd::SeqCst), 2);
+
+            // Part 1: Trigger concurrent invalidation of `mh-bb-keep` AFTER Step 1's
+            // `GET /v1/routes` adoption scan (while Step 1 is paused inside DELETE).
+            let client_for_reconcile = client.clone();
+            let keep_for_reconcile = keep_req.clone();
+            let reconcile_task = tokio::spawn(async move {
+                client_for_reconcile
+                    .reconcile_managed_routes(&["mh-bb-"], vec![keep_for_reconcile])
+                    .await
+                    .unwrap()
+            });
+            delete_started.notified().await;
+            assert!(client.invalidate_live_route_addr("mh-bb-keep", keep_addr));
+            assert!(client.lookup_active_route("mh-bb-keep").is_none());
+            delete_release.notify_one();
+
+            let r1 = reconcile_task.await.unwrap();
+            assert_eq!(r1.kept, 1, "Step 2 must re-adopt from Step 1's live listing");
+            assert_eq!(r1.updated, 0);
+            assert_eq!(r1.registered, 0);
+            assert_eq!(
+                register_calls.load(AtomicOrd::SeqCst),
+                2,
+                "concurrent invalidation must NOT rotate healthy shared listener"
+            );
+            assert_eq!(
+                client
+                    .lookup_active_route("mh-bb-keep")
+                    .map(|r| r.local_listen_addr),
+                Some(keep_addr)
+            );
+
+            // Part 2: Invalidate locally while `GET /v1/routes` fails transiently ->
+            // reconcile MUST defer re-registration instead of blindly rotating port.
+            assert!(client.invalidate_live_route_addr("mh-bb-keep", keep_addr));
+            fail_list_routes.store(true, AtomicOrd::SeqCst);
+            let r2 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![keep_req.clone()])
+                .await
+                .unwrap();
+            assert_eq!(r2.failed, 1);
+            assert_eq!(r2.updated, 0);
+            assert_eq!(r2.registered, 0);
+            assert_eq!(
+                register_calls.load(AtomicOrd::SeqCst),
+                2,
+                "inconclusive GET /v1/routes must defer re-registration of unchanged confirmed route"
+            );
+
+            // Once `GET /v1/routes` recovers, next reconcile adopts the original listener!
+            fail_list_routes.store(false, AtomicOrd::SeqCst);
+            let r3 = client
+                .reconcile_managed_routes(&["mh-bb-"], vec![keep_req])
+                .await
+                .unwrap();
+            assert_eq!(r3.kept, 1);
+            assert_eq!(r3.updated, 0);
+            assert_eq!(register_calls.load(AtomicOrd::SeqCst), 2);
+            assert_eq!(
+                client
+                    .lookup_active_route("mh-bb-keep")
+                    .map(|r| r.local_listen_addr),
+                Some(keep_addr)
+            );
 
             client.shutdown().await;
             srv.abort();

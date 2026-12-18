@@ -303,6 +303,22 @@ pub async fn set_approved_routes(
         .cloned()
         .ok_or_else(|| ApiError::NotFound("overlay node not found".into()))?;
 
+    if !body.approved_routes.is_empty()
+        && let meshharbor_remote_control::models::NodeRef::Agent { agent_id } = node.node_ref
+        && meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            agent_id,
+            meshharbor_id::now_ms_truncated(),
+        )
+        .await?
+    {
+        return Err(ApiError::Conflict(
+            "Externally contained (receive-only) devices cannot approve subnet routes; \
+             restore device trust after all external shares and invitations end"
+                .into(),
+        ));
+    }
+
     // Only routes the node advertised may be approved (dedup, preserve order).
     // P5: the `0.0.0.0/0` default route is REJECTED here — it may only be
     // approved via the exit-node toggle (`set_exit_node`), so a mis-clicked
@@ -520,13 +536,30 @@ pub async fn set_exit_node(
         .find(|n| n.id == Some(nid))
         .ok_or_else(|| ApiError::NotFound("overlay node not found".into()))?;
 
-    // Gate: can only become an exit node if it actually advertised `0.0.0.0/0`.
-    if body.enabled && !node.advertised_routes.iter().any(|r| r == DEFAULT_ROUTE_V4) {
-        return Err(ApiError::BadRequest(
-            "node has not advertised 0.0.0.0/0 — enable exit-node mode in its \
-             config first (overlay_exit_node_enabled), then re-join"
-                .into(),
-        ));
+    // Gate: can only become an exit node if it actually advertised `0.0.0.0/0`
+    // and is not externally contained (`DeviceTrust::ReceiveOnly`).
+    if body.enabled {
+        if let meshharbor_remote_control::models::NodeRef::Agent { agent_id } = node.node_ref
+            && meshharbor_core::containment::is_agent_contained(
+                &state.core,
+                agent_id,
+                meshharbor_id::now_ms_truncated(),
+            )
+            .await?
+        {
+            return Err(ApiError::Conflict(
+                "Externally contained (receive-only) devices cannot serve as overlay exit nodes; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
+        if !node.advertised_routes.iter().any(|r| r == DEFAULT_ROUTE_V4) {
+            return Err(ApiError::BadRequest(
+                "node has not advertised 0.0.0.0/0 — enable exit-node mode in its \
+                 config first (overlay_exit_node_enabled), then re-join"
+                    .into(),
+            ));
+        }
     }
 
     let updated = state.overlay_nodes.set_exit_node(nid, body.enabled).await?;

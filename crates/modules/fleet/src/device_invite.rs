@@ -1773,6 +1773,14 @@ pub async fn redeem(
                     json!({ "error": "already_member", "message": "This device is already a regular device in that organization" }),
                 ));
             }
+            let family_ids =
+                meshharbor_core::containment::collect_host_family_agent_ids(&state.core, aid)
+                    .await?;
+            meshharbor_core::containment::check_infrastructure_role_conflict(
+                &state.core,
+                &family_ids,
+            )
+            .await?;
             Some((aid, agent))
         }
     };
@@ -1875,6 +1883,24 @@ pub async fn redeem(
                     .capabilities
                     .has_rpc(meshharbor_remote_control::models::RpcCap::Gpu),
             );
+        }
+        // External-Access Zero-Trust Containment: ensure the entire host family
+        // persistently enters containment and re-fans immediately.
+        let contained_pairs = meshharbor_core::containment::engage_host_family_containment(
+            &state.core,
+            aid,
+            "device_invite_attach",
+            now_ms_truncated(),
+        )
+        .await?;
+        for &(cid, ctid) in &contained_pairs {
+            crate::invalidate_agent_row_cluster(&state, ctid, cid).await;
+        }
+        for &(cid, ctid) in &contained_pairs {
+            if let Err(e) = state.hooks.agent_access_changed(ctid, cid).await {
+                tracing::warn!(invite = %row.id, agent = %cid, tenant = %ctid, error = %e,
+                    "device-invite: attached, but host-family containment refresh failed");
+            }
         }
         // The new inviter's devices learn of it on the re-fan; the live gates
         // already admit them. A failed re-fan only delays that visibility.
@@ -3740,46 +3766,149 @@ pub async fn self_link(
             "Only a device of its own organization links invitations".into(),
         ));
     }
+    let now = now_ms_truncated();
+    let agent_hex = agent.agent_id.to_hex();
+    let parsed_proofs: Vec<(ObjectId, String)> = body
+        .proofs
+        .iter()
+        .filter_map(|p| {
+            let iid = ObjectId::parse_str(&p.invite_id).ok()?;
+            if p.proof.len() != 64 {
+                return None;
+            }
+            Some((iid, hash_secret("device-invite-proof", &p.proof)))
+        })
+        .collect();
+
+    // Check infrastructure role conflict ONLY when a proof would attach a new
+    // host link onto a live/pending invitation (so routine 10-minute historical
+    // proof syncs after explicit trust restoration do not conflict).
+    if !parsed_proofs.is_empty() {
+        let mut has_pending_active_link = false;
+        for (iid, proof_hash) in &parsed_proofs {
+            let needs_active_link: bool = storage(
+                sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 FROM device_invites \
+                         WHERE id = $1 \
+                           AND device_proof_hash = $2 \
+                           AND NOT (hosts @> jsonb_build_array(jsonb_build_object('agent_id', $3))) \
+                           AND ( \
+                               (state <> 'ended' AND access_until > $4) \
+                               OR revocation_pending = TRUE \
+                               OR activation_pending = TRUE \
+                               OR removal_pending = TRUE \
+                           ) \
+                     )",
+                )
+                .bind(iid)
+                .bind(proof_hash)
+                .bind(&agent_hex)
+                .bind(now)
+                .fetch_one(state.core.db.pool())
+                .await,
+            )?;
+            if needs_active_link {
+                has_pending_active_link = true;
+                break;
+            }
+        }
+        if has_pending_active_link {
+            let family_ids = meshharbor_core::containment::collect_host_family_agent_ids(
+                &state.core,
+                agent.agent_id,
+            )
+            .await?;
+            meshharbor_core::containment::check_infrastructure_role_conflict(
+                &state.core,
+                &family_ids,
+            )
+            .await?;
+        }
+    }
+
     let mut linked = 0u64;
+    let mut linked_active = 0u64;
     let link_arr = storage(serde_json::to_value(vec![HostLink {
         tenant_id: agent.tenant_id,
         agent_id: agent.agent_id,
-        linked_at: now_ms_truncated(),
+        linked_at: now,
     }]))?;
-    let agent_hex = agent.agent_id.to_hex();
-    for p in &body.proofs {
-        let Ok(iid) = ObjectId::parse_str(&p.invite_id) else {
-            continue;
-        };
-        if p.proof.len() != 64 {
-            continue;
-        }
-        let r = storage(
-            sqlx::query(
+    for (iid, proof_hash) in &parsed_proofs {
+        let is_active: Option<bool> = storage(
+            sqlx::query_scalar(
                 "UPDATE device_invites \
                  SET hosts = hosts || $4::jsonb \
                  WHERE id = $1 \
                    AND device_proof_hash = $2 \
-                   AND NOT (hosts @> jsonb_build_array(jsonb_build_object('agent_id', $3)))",
+                   AND NOT (hosts @> jsonb_build_array(jsonb_build_object('agent_id', $3))) \
+                 RETURNING ( \
+                     (state <> 'ended' AND access_until > $5) \
+                     OR revocation_pending = TRUE \
+                     OR activation_pending = TRUE \
+                     OR removal_pending = TRUE \
+                 )",
             )
             .bind(iid)
-            .bind(hash_secret("device-invite-proof", &p.proof))
+            .bind(proof_hash)
             .bind(&agent_hex)
             .bind(&link_arr)
-            .execute(state.core.db.pool())
+            .bind(now)
+            .fetch_optional(state.core.db.pool())
             .await,
         )?;
-        linked += r.rows_affected();
+        if let Some(active) = is_active {
+            linked += 1;
+            if active {
+                linked_active += 1;
+            }
+        }
     }
     if linked > 0 {
         invalidate_invite_cache(&state).await;
-        tracing::info!(agent = %agent.agent_id, tenant = %agent.tenant_id, linked,
+        tracing::info!(agent = %agent.agent_id, tenant = %agent.tenant_id, linked, linked_active,
             "device-invite: the device linked the invitations its machine accepted");
     }
-    // A newly proven primary host can already have open overlay sessions.
-    // Reconcile pending deny-all marks even on an idempotent link retry.
-    if !body.proofs.is_empty() {
-        refan_host_family(&state, agent.agent_id).await?;
+    // Transactional, idempotent containment reconciliation (P1-5):
+    // Acquires the exact same ascending-`id` `FOR UPDATE` host-family lock as
+    // `restore-trust` and re-evaluates active external exposures UNDER that
+    // lock with a fresh timestamp before deciding whether to contain.
+    // - Routine 10-minute resync (`linked == 0`) after an invite ends and
+    //   `restore-trust` completes sees `has_active_exposure == false` under
+    //   the lock -> pure no-op (never re-contains a restored host!).
+    // - Routine resync while an active exposure exists under the lock ONLY
+    //   transitions still-uncontained family members (`OnlyIfUncontained`),
+    //   preserving exposure epoch and active `A -> B` `ReplyFlows`.
+    // - Newly linked active invite (`linked_active > 0`) still active under
+    //   the lock runs `NewExposureEvent`; if already ended before locking,
+    //   falls back to `OnlyIfNeverRestored` (`epoch = 0` only).
+    if !parsed_proofs.is_empty() {
+        let contained_pairs = meshharbor_core::containment::reconcile_self_link_containment(
+            &state.core,
+            agent.agent_id,
+            "device_invite_host_link",
+            linked,
+            linked_active,
+            now,
+        )
+        .await?;
+        for &(cid, ctid) in &contained_pairs {
+            crate::invalidate_agent_row_cluster(&state, ctid, cid).await;
+        }
+        for &(cid, ctid) in &contained_pairs {
+            state
+                .hooks
+                .agent_access_changed(ctid, cid)
+                .await
+                .map_err(|_| {
+                    ApiError::ServiceUnavailable(
+                        "Host link saved but containment network refresh failed".into(),
+                    )
+                })?;
+        }
+        if linked > 0 || !contained_pairs.is_empty() {
+            refan_host_family(&state, agent.agent_id).await?;
+        }
     }
     Ok(Json(json!({ "linked": linked })))
 }
@@ -4600,5 +4729,43 @@ mod tests {
         assert!(ACTIVE_INVITE_STATES.contains(&STATE_REDEEMED));
         assert!(ACTIVE_INVITE_STATES.contains(&STATE_OPEN));
         assert!(!ACTIVE_INVITE_STATES.contains(&STATE_ENDED));
+    }
+
+    #[test]
+    fn self_link_containment_is_idempotent_and_never_bumps_epoch_or_recontains_restored_hosts() {
+        use meshharbor_core::containment::decide_self_link_containment_under_lock;
+        use meshharbor_services::dao::agent::ContainmentUpdateMode;
+
+        // 1. Newly linked live/pending invite still active under host-family lock -> full exposure event.
+        assert_eq!(
+            decide_self_link_containment_under_lock(1, 1, true),
+            Some(ContainmentUpdateMode::NewExposureEvent)
+        );
+        // If that invite already ended before the lock was acquired (e.g. concurrent
+        // restore-trust), downgrade to OnlyIfNeverRestored (`epoch = 0` only).
+        assert_eq!(
+            decide_self_link_containment_under_lock(2, 1, false),
+            Some(ContainmentUpdateMode::OnlyIfNeverRestored)
+        );
+
+        // 2. Routine 10-minute resync while a live exposure STILL exists under the lock:
+        //    must ONLY transition uncontained siblings (`OnlyIfUncontained`) so already-contained
+        //    hosts keep their exposure epoch and active `A -> B` ReplyFlows intact.
+        assert_eq!(
+            decide_self_link_containment_under_lock(0, 0, true),
+            Some(ContainmentUpdateMode::OnlyIfUncontained)
+        );
+
+        // 3. First-time linkage of an already-ended invite: only contain never-restored hosts
+        //    (`external_exposure_epoch = 0`), never overriding explicit `restore-trust`.
+        assert_eq!(
+            decide_self_link_containment_under_lock(1, 0, false),
+            Some(ContainmentUpdateMode::OnlyIfNeverRestored)
+        );
+
+        // 4. P1-5 regression: routine 10-minute resync (`linked == 0`) where the final invite
+        //    ended and `restore-trust` completed before lock acquisition sees
+        //    `has_active_exposure == false` under the lock -> pure no-op (`None`)!
+        assert_eq!(decide_self_link_containment_under_lock(0, 0, false), None);
     }
 }

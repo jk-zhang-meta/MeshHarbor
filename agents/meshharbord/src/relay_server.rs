@@ -1971,6 +1971,256 @@ fn install_bridge_for(
     );
 }
 
+/// Bounded UDS probe timeout when verifying whether a shared `mh-bb-*` route is
+/// still live on `fabricd` after an individual bridge fails.
+const FABRIC_ROUTE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short cache TTL for coalesced `GET /v1/routes` probe results per
+/// `(client, route_id, local_listen_addr)` so a burst of simultaneous bridge
+/// drops never stamps `fabricd` with redundant probes.
+const FABRIC_ROUTE_PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+enum RouteProbeSlot {
+    InFlight(watch::Receiver<Option<FabricBridgeFailureAction>>),
+    Cached {
+        action: FabricBridgeFailureAction,
+        at: std::time::Instant,
+    },
+}
+
+type RouteProbeKey = (usize, String, SocketAddr);
+
+static SHARED_ROUTE_PROBES: OnceLock<Mutex<HashMap<RouteProbeKey, RouteProbeSlot>>> =
+    OnceLock::new();
+
+fn shared_route_probes() -> &'static Mutex<HashMap<RouteProbeKey, RouteProbeSlot>> {
+    SHARED_ROUTE_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct RouteProbeLeaderGuard {
+    key: RouteProbeKey,
+    tx: Option<watch::Sender<Option<FabricBridgeFailureAction>>>,
+}
+
+impl RouteProbeLeaderGuard {
+    fn finish(mut self, action: FabricBridgeFailureAction) {
+        let now = std::time::Instant::now();
+        {
+            let mut map = shared_route_probes()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Keep the cache bounded so long-running relays never accumulate old entries.
+            if map.len() > 256 {
+                map.retain(|_, v| match v {
+                    RouteProbeSlot::InFlight(_) => true,
+                    RouteProbeSlot::Cached { at, .. } => {
+                        now.saturating_duration_since(*at) < FABRIC_ROUTE_PROBE_CACHE_TTL
+                    }
+                });
+            }
+            map.insert(self.key.clone(), RouteProbeSlot::Cached { action, at: now });
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(action));
+        }
+    }
+}
+
+impl Drop for RouteProbeLeaderGuard {
+    fn drop(&mut self) {
+        // Cancelled before completion: remove the in-flight slot and release
+        // waiters with the fail-safe `KeepRouteNoRetry` verdict so nobody hangs.
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut map = shared_route_probes()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if matches!(map.get(&self.key), Some(RouteProbeSlot::InFlight(_))) {
+                    map.remove(&self.key);
+                }
+            }
+            let _ = tx.send(Some(FabricBridgeFailureAction::KeepRouteNoRetry));
+        }
+    }
+}
+
+async fn probe_shared_fabric_route_coalesced(
+    client: &FabricClientHandle,
+    route: &fabric_client::ActiveFabricRoute,
+    probe_timeout: Duration,
+) -> FabricBridgeFailureAction {
+    enum ProbeStep {
+        Cached(FabricBridgeFailureAction),
+        Wait(watch::Receiver<Option<FabricBridgeFailureAction>>),
+        Lead(RouteProbeLeaderGuard),
+    }
+    let key: RouteProbeKey = (
+        client.identity_key(),
+        route.route_id.clone(),
+        route.local_listen_addr,
+    );
+    let step = {
+        let mut map = shared_route_probes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        match map.get(&key) {
+            Some(RouteProbeSlot::Cached { action, at })
+                if now.saturating_duration_since(*at) < FABRIC_ROUTE_PROBE_CACHE_TTL =>
+            {
+                ProbeStep::Cached(*action)
+            }
+            Some(RouteProbeSlot::InFlight(rx)) => ProbeStep::Wait(rx.clone()),
+            _ => {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), RouteProbeSlot::InFlight(rx));
+                ProbeStep::Lead(RouteProbeLeaderGuard { key, tx: Some(tx) })
+            }
+        }
+    };
+    match step {
+        ProbeStep::Cached(action) => action,
+        ProbeStep::Lead(guard) => {
+            let action = probe_shared_fabric_route_once(client, route, probe_timeout).await;
+            guard.finish(action);
+            action
+        }
+        ProbeStep::Wait(mut rx) => loop {
+            if let Some(action) = *rx.borrow_and_update() {
+                return action;
+            }
+            if rx.changed().await.is_err() {
+                return FabricBridgeFailureAction::KeepRouteNoRetry;
+            }
+        },
+    }
+}
+
+async fn probe_shared_fabric_route_once(
+    client: &FabricClientHandle,
+    route: &fabric_client::ActiveFabricRoute,
+    probe_timeout: Duration,
+) -> FabricBridgeFailureAction {
+    // Single-bridge timeouts (`backbone remote leg unanswered`,
+    // `backbone bind budget elapsed`) routinely occur when ONE far-side VNI is
+    // revoked or expires while dozens of sibling bridges share the exact same
+    // `mh-bb-*` loopback listener. Only invalidate when `fabricd` explicitly
+    // proves the route is absent, explicitly lost our lease, or its UDS socket
+    // is hard-dead; inconclusive probe timeouts MUST preserve the shared route!
+    match tokio::time::timeout(probe_timeout, client.list_routes()).await {
+        Ok(Ok(routes)) => {
+            if routes.iter().any(|r| r.route_id == route.route_id) {
+                FabricBridgeFailureAction::KeepRouteNoRetry
+            } else {
+                FabricBridgeFailureAction::InvalidateAndFallback
+            }
+        }
+        Ok(Err(ref e @ fabric_client::FabricClientError::Api { .. })) => {
+            if e.needs_re_register() {
+                FabricBridgeFailureAction::InvalidateAndFallback
+            } else {
+                FabricBridgeFailureAction::KeepRouteNoRetry
+            }
+        }
+        // Hard UDS socket errors prove local `fabricd` is dead/gone; transient
+        // timeouts/would-block on the control socket stay fail-safe (`KeepRouteNoRetry`).
+        Ok(Err(fabric_client::FabricClientError::Io(ref io_err))) => match io_err.kind() {
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted => {
+                FabricBridgeFailureAction::InvalidateAndFallback
+            }
+            _ => FabricBridgeFailureAction::KeepRouteNoRetry,
+        },
+        // Inconclusive probe timeout or transient control-plane stall: preserve
+        // the shared `mh-bb-*` route so slow UDS responses never rotate ports
+        // underneath healthy sibling bridges!
+        Ok(Err(
+            fabric_client::FabricClientError::Timeout(_)
+            | fabric_client::FabricClientError::Http(_)
+            | fabric_client::FabricClientError::Json(_)
+            | fabric_client::FabricClientError::UnsupportedPlatform
+            | fabric_client::FabricClientError::InvalidRouteId(_)
+            | fabric_client::FabricClientError::InvalidRequest(_),
+        ))
+        | Err(_) => FabricBridgeFailureAction::KeepRouteNoRetry,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FabricBridgeFailureAction {
+    /// The shared `mh-bb-*` route on `fabricd` is still live (or the failure is
+    /// policy/session-level or an inconclusive control-plane probe timeout).
+    /// Keep the shared route untouched for sibling bridges and do not bypass
+    /// `fabricd` with a doomed direct retry.
+    KeepRouteNoRetry,
+    /// Genuine local `fabricd` transport failure (local loopback socket I/O
+    /// error, dead `fabricd` UDS socket, lost business lease, or `mh-bb-*`
+    /// confirmed missing from `fabricd`). Invalidate the stale loopback
+    /// address, wake background recovery, and allow direct fallback (subject to
+    /// `carrier_blocks_direct`).
+    InvalidateAndFallback,
+}
+
+fn is_policy_or_grant_bridge_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+    ) || err.to_string().contains("backbone grant expired during bind")
+}
+
+fn is_local_fabric_loopback_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+async fn classify_fabric_bridge_failure(
+    fabric_client: Option<&FabricClientHandle>,
+    via_route: Option<&fabric_client::ActiveFabricRoute>,
+    err: &std::io::Error,
+) -> FabricBridgeFailureAction {
+    classify_fabric_bridge_failure_with_timeout(
+        fabric_client,
+        via_route,
+        err,
+        FABRIC_ROUTE_HEALTH_PROBE_TIMEOUT,
+    )
+    .await
+}
+
+async fn classify_fabric_bridge_failure_with_timeout(
+    fabric_client: Option<&FabricClientHandle>,
+    via_route: Option<&fabric_client::ActiveFabricRoute>,
+    err: &std::io::Error,
+    probe_timeout: Duration,
+) -> FabricBridgeFailureAction {
+    if is_policy_or_grant_bridge_error(err) {
+        return FabricBridgeFailureAction::KeepRouteNoRetry;
+    }
+    if is_local_fabric_loopback_io_error(err) {
+        return FabricBridgeFailureAction::InvalidateAndFallback;
+    }
+    let (Some(client), Some(route)) = (fabric_client, via_route) else {
+        return FabricBridgeFailureAction::KeepRouteNoRetry;
+    };
+    match client.lookup_active_route(&route.route_id) {
+        None => return FabricBridgeFailureAction::InvalidateAndFallback,
+        Some(active) if active.local_listen_addr != route.local_listen_addr => {
+            return FabricBridgeFailureAction::InvalidateAndFallback;
+        }
+        Some(_) => {}
+    }
+    probe_shared_fabric_route_coalesced(client, route, probe_timeout).await
+}
+
 async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnStart, B>(
     build_grant: impl Fn() -> AuthorizedBridgeGrant,
     remote: SocketAddr,
@@ -1987,8 +2237,9 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
     FOnStart: FnMut(&B),
 {
     let invalidate_route = || {
-        if let (Some(client), Some(route)) = (fabric_client.as_ref(), via_route.as_ref()) {
-            client.invalidate_live_route_addr(&route.route_id, route.local_listen_addr);
+        if let (Some(client), Some(route)) = (fabric_client.as_ref(), via_route.as_ref())
+            && client.invalidate_live_route_addr(&route.route_id, route.local_listen_addr)
+        {
             client.trigger_background_recovery();
         }
     };
@@ -1998,18 +2249,32 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
     let bridge_res = match start_bridge(build_grant(), remote_via_local).await {
         Ok(bridge) => Ok(bridge),
         Err(err) if used_fabric => {
-            invalidate_route();
-            used_fabric = false;
-            let retry_grant = build_grant();
-            if retry_grant.lifetime.is_zero() {
-                Err(err)
-            } else {
-                tracing::debug!(
-                    %err,
-                    %remote,
-                    "backbone bridge via local fabricd failed; falling back to direct SO_BINDTODEVICE"
-                );
-                start_bridge(retry_grant, None).await
+            match classify_fabric_bridge_failure(fabric_client.as_ref(), via_route.as_ref(), &err)
+                .await
+            {
+                FabricBridgeFailureAction::KeepRouteNoRetry => {
+                    tracing::debug!(
+                        %err,
+                        %remote,
+                        "backbone bridge via local fabricd failed while shared mh-bb-* route remains healthy; keeping route for sibling bridges"
+                    );
+                    Err(err)
+                }
+                FabricBridgeFailureAction::InvalidateAndFallback => {
+                    invalidate_route();
+                    used_fabric = false;
+                    let retry_grant = build_grant();
+                    if retry_grant.lifetime.is_zero() {
+                        Err(err)
+                    } else {
+                        tracing::debug!(
+                            %err,
+                            %remote,
+                            "backbone bridge via local fabricd failed on local transport error; falling back to direct SO_BINDTODEVICE"
+                        );
+                        start_bridge(retry_grant, None).await
+                    }
+                }
             }
         }
         Err(err) => Err(err),
@@ -2020,40 +2285,57 @@ async fn run_bridge_with_fabric_fallback<FStart, FutStart, FWait, FutWait, FOnSt
             on_started(&bridge);
             if let Err(err) = wait_bridge(bridge).await {
                 if used_fabric {
-                    invalidate_route();
-                    let retry_grant = build_grant();
-                    if !retry_grant.lifetime.is_zero() {
-                        tracing::warn!(
-                            %err,
-                            %remote,
-                            remaining_secs = retry_grant.lifetime.as_secs(),
-                            "established backbone bridge via local fabricd failed; retrying direct SO_BINDTODEVICE"
-                        );
-                        match start_bridge(retry_grant, None).await {
-                            Ok(direct_bridge) => {
-                                on_started(&direct_bridge);
-                                if let Err(direct_err) = wait_bridge(direct_bridge).await {
-                                    tracing::warn!(
-                                        error = %direct_err,
-                                        %remote,
-                                        "direct fallback backbone bridge ended with error"
-                                    );
-                                }
-                            }
-                            Err(direct_err) => {
+                    match classify_fabric_bridge_failure(
+                        fabric_client.as_ref(),
+                        via_route.as_ref(),
+                        &err,
+                    )
+                    .await
+                    {
+                        FabricBridgeFailureAction::KeepRouteNoRetry => {
+                            tracing::debug!(
+                                %err,
+                                %remote,
+                                "established backbone bridge via local fabricd ended while shared mh-bb-* route remains healthy; keeping route for sibling bridges"
+                            );
+                        }
+                        FabricBridgeFailureAction::InvalidateAndFallback => {
+                            invalidate_route();
+                            let retry_grant = build_grant();
+                            if !retry_grant.lifetime.is_zero() {
                                 tracing::warn!(
-                                    error = %direct_err,
+                                    %err,
                                     %remote,
-                                    "direct fallback backbone bridge failed; active direct remains unchanged"
+                                    remaining_secs = retry_grant.lifetime.as_secs(),
+                                    "established backbone bridge via local fabricd failed on local transport error; retrying direct SO_BINDTODEVICE"
+                                );
+                                match start_bridge(retry_grant, None).await {
+                                    Ok(direct_bridge) => {
+                                        on_started(&direct_bridge);
+                                        if let Err(direct_err) = wait_bridge(direct_bridge).await {
+                                            tracing::warn!(
+                                                error = %direct_err,
+                                                %remote,
+                                                "direct fallback backbone bridge ended with error"
+                                            );
+                                        }
+                                    }
+                                    Err(direct_err) => {
+                                        tracing::warn!(
+                                            error = %direct_err,
+                                            %remote,
+                                            "direct fallback backbone bridge failed; active direct remains unchanged"
+                                        );
+                                    }
+                                }
+                            } else {
+                                tracing::debug!(
+                                    %err,
+                                    %remote,
+                                    "established backbone bridge via local fabricd failed with no grant lifetime remaining"
                                 );
                             }
                         }
-                    } else {
-                        tracing::debug!(
-                            %err,
-                            %remote,
-                            "established backbone bridge via local fabricd failed with no grant lifetime remaining"
-                        );
                     }
                 } else {
                     tracing::debug!(%err, %remote, "backbone bridge ended with error");
@@ -5698,6 +5980,658 @@ machine_name = "box"
         target_task.abort();
         let _ = target_task.await;
         mock.stop().await;
+    }
+
+    /// Regression test for the live `po0-gz -> po0-hk` shared `mh-bb-*` route
+    /// self-destruct storm:
+    /// - A single bridge's `"backbone remote leg unanswered"` (wait) or
+    ///   `"backbone bind budget elapsed"` (start) while `fabricd` still holds
+    ///   the shared `mh-bb-*` route MUST NOT invalidate the shared route for
+    ///   sibling bridges and MUST NOT attempt a doomed direct retry.
+    /// - Genuine local loopback socket errors (`ConnectionRefused`) OR verified
+    ///   disappearance of the route from `fabricd` (`GET /v1/routes` empty)
+    ///   MUST STILL invalidate the stale route and fall back cleanly.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_fabric_route_survives_single_bridge_remote_leg_unanswered() {
+        use orgrelay::bind::BindSecret;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+        let list_contains_route = Arc::new(AtomicBool::new(true));
+        let register_count = Arc::new(AtomicUsize::new(0));
+        let delete_count = Arc::new(AtomicUsize::new(0));
+        let stored_route_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let srv_list_present = Arc::clone(&list_contains_route);
+        let srv_reg_cnt = Arc::clone(&register_count);
+        let srv_del_cnt = Arc::clone(&delete_count);
+        let srv_rid = Arc::clone(&stored_route_id);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let list_present = Arc::clone(&srv_list_present);
+                        let reg_cnt = Arc::clone(&srv_reg_cnt);
+                        let del_cnt = Arc::clone(&srv_del_cnt);
+                        let rid_slot = Arc::clone(&srv_rid);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut lines = head.split("\r\n");
+                            let mut parts = lines.next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap().to_owned();
+                            let path = parts.next().unwrap().to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[end + 4..].to_vec();
+                            if body.len() < content_len {
+                                let start = body.len();
+                                body.resize(content_len, 0);
+                                if stream.read_exact(&mut body[start..]).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                body.truncate(content_len);
+                            }
+
+                            let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/health") => (
+                                    200u16,
+                                    serde_json::to_vec(&fabric_client::HealthResponse {
+                                        status: "ok".into(),
+                                        node_id: "relay-gz-1".into(),
+                                        version: "0.3.0-test".into(),
+                                        protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                        kernel_fastpath: true,
+                                        dataplane_name: "linux-udp-batch".into(),
+                                        capabilities: Default::default(),
+                                        active_businesses: 1,
+                                        active_routes: 1,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/register") => (
+                                    200,
+                                    serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                        lease_id: "lease-shared-1".into(),
+                                        ttl_secs: 60,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/routes/register") => {
+                                    reg_cnt.fetch_add(1, Ordering::SeqCst);
+                                    let req: RegisterRouteRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    *rid_slot.lock().unwrap() = Some(req.route_id.clone());
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: "127.0.0.1:44123".parse().unwrap(),
+                                            next_hop_addr: req.target_addr,
+                                            effective_chain: vec![
+                                                "relay-gz-1".into(),
+                                                req.target_node_id,
+                                            ],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("GET", "/v1/routes") => {
+                                    let routes = if list_present.load(Ordering::SeqCst) {
+                                        rid_slot
+                                            .lock()
+                                            .unwrap()
+                                            .clone()
+                                            .into_iter()
+                                            .map(|route_id| serde_json::json!({
+                                                "route_id": route_id,
+                                                "business_id": RELAY_FABRIC_BUSINESS_ID,
+                                                "protocol": "udp",
+                                                "target_node_id": RELAY_FABRIC_BACKBONE_TARGET_NODE,
+                                                "target_addr": "10.99.0.2:3478",
+                                                "persistent": false,
+                                            }))
+                                            .collect::<Vec<_>>()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    (
+                                        200,
+                                        serde_json::to_vec(&serde_json::json!({ "routes": routes }))
+                                            .unwrap(),
+                                    )
+                                }
+                                ("DELETE", p) if p.starts_with("/v1/routes/") => {
+                                    del_cnt.fetch_add(1, Ordering::SeqCst);
+                                    let id = &p["/v1/routes/".len()..];
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::UnregisterRouteResponse {
+                                            route_id: id.to_owned(),
+                                            removed: true,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                _ => (404, b"{}".to_vec()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let target_remote: SocketAddr = "10.99.0.2:3478".parse().unwrap();
+        let target_key = target_remote.to_string();
+        let policy = backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: "eth0".into(),
+            allowed_cidrs: vec!["10.99.0.0/24".parse().unwrap()],
+            overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+        };
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let fabric_client = FabricClientHandle::detect_and_connect_with_config(fcfg)
+            .await
+            .expect("connect mock fabricd");
+        let (business_policy, desired) = build_relay_fabric_desired(
+            &fabric_client,
+            Some(&policy),
+            std::slice::from_ref(&target_key),
+            &[],
+            None,
+            false,
+        )
+        .await;
+        fabric_client.set_policy(business_policy).await;
+        fabric_client.ensure_registered().await.unwrap();
+        fabric_client
+            .reconcile_managed_routes(&[RELAY_FABRIC_BACKBONE_PREFIX], desired.clone())
+            .await
+            .unwrap();
+        let via_route = fabric_client
+            .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+            .expect("shared mh-bb-* route registered");
+        let proxy_addr = via_route.local_listen_addr;
+        assert_eq!(register_count.load(Ordering::SeqCst), 1);
+
+        let mk_grant = move || AuthorizedBridgeGrant {
+            source_relay_id: "src".into(),
+            target_relay_id: "dst".into(),
+            local: BridgeLeg {
+                relay: "127.0.0.1:3478".parse().unwrap(),
+                vni: 101,
+                generation: 1,
+                secret: BindSecret::from_bytes([1; 32]),
+            },
+            remote: BridgeLeg {
+                relay: target_remote,
+                vni: 202,
+                generation: 1,
+                secret: BindSecret::from_bytes([2; 32]),
+            },
+            lifetime: Duration::from_secs(60),
+        };
+
+        // 1. Far-side session drop (`backbone remote leg unanswered`) while `fabricd`
+        //    is healthy MUST NOT invalidate the shared `mh-bb-*` route or retry direct!
+        let vias_wait = Arc::new(Mutex::new(Vec::new()));
+        let vias_wait_c = Arc::clone(&vias_wait);
+        run_bridge_with_fabric_fallback(
+            mk_grant,
+            target_remote,
+            Some(fabric_client.clone()),
+            Some(via_route.clone()),
+            move |_g, via| {
+                vias_wait_c.lock().unwrap().push(via);
+                async { Ok(()) }
+            },
+            |()| async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backbone remote leg unanswered",
+                ))
+            },
+            |()| {},
+        )
+        .await;
+        assert_eq!(
+            *vias_wait.lock().unwrap(),
+            vec![Some(proxy_addr)],
+            "remote-leg timeout on healthy mh-bb-* route must NOT trigger direct fallback"
+        );
+        let still_live = fabric_client
+            .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+            .expect("shared mh-bb-* route MUST remain intact for sibling bridges");
+        assert_eq!(still_live.local_listen_addr, proxy_addr);
+        assert_eq!(register_count.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+
+        // 2. Bind timeout (`backbone bind budget elapsed`) while `fabricd` is healthy
+        //    MUST also leave the shared `mh-bb-*` route intact and NOT retry direct!
+        let vias_start = Arc::new(Mutex::new(Vec::new()));
+        let vias_start_c = Arc::clone(&vias_start);
+        run_bridge_with_fabric_fallback(
+            mk_grant,
+            target_remote,
+            Some(fabric_client.clone()),
+            Some(via_route.clone()),
+            move |_g, via| {
+                vias_start_c.lock().unwrap().push(via);
+                async {
+                    Err::<(), _>(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "backbone bind budget elapsed",
+                    ))
+                }
+            },
+            |()| async { Ok(()) },
+            |()| {},
+        )
+        .await;
+        assert_eq!(*vias_start.lock().unwrap(), vec![Some(proxy_addr)]);
+        assert_eq!(
+            fabric_client
+                .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+                .map(|r| r.local_listen_addr),
+            Some(proxy_addr),
+            "bind budget timeout on healthy mh-bb-* route must NOT invalidate shared route"
+        );
+
+        // 3. When `fabricd` drops the route (`GET /v1/routes` no longer lists it),
+        //    wait for the short probe cache window or use a distinct route address so
+        //    the fresh probe observes the missing route, invalidates, and falls back.
+        {
+            let mut map = shared_route_probes().lock().unwrap();
+            map.clear();
+        }
+        list_contains_route.store(false, Ordering::SeqCst);
+        let vias_missing = Arc::new(Mutex::new(Vec::new()));
+        let vias_missing_c = Arc::clone(&vias_missing);
+        run_bridge_with_fabric_fallback(
+            mk_grant,
+            target_remote,
+            Some(fabric_client.clone()),
+            Some(via_route.clone()),
+            move |_g, via| {
+                vias_missing_c.lock().unwrap().push(via);
+                async { Ok(()) }
+            },
+            {
+                let first = Arc::new(AtomicBool::new(true));
+                move |()| {
+                    let is_first = first.swap(false, Ordering::SeqCst);
+                    async move {
+                        if is_first {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "backbone remote leg unanswered",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            },
+            |()| {},
+        )
+        .await;
+        assert_eq!(
+            *vias_missing.lock().unwrap(),
+            vec![Some(proxy_addr), None],
+            "verified missing route on fabricd must invalidate and retry direct"
+        );
+        assert!(
+            fabric_client
+                .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+                .is_none()
+        );
+
+        // 4. Genuine local loopback I/O error (`ConnectionRefused`) MUST invalidate
+        //    immediately even when `GET /v1/routes` would still report the route.
+        list_contains_route.store(true, Ordering::SeqCst);
+        fabric_client
+            .reconcile_managed_routes(&[RELAY_FABRIC_BACKBONE_PREFIX], desired)
+            .await
+            .unwrap();
+        let via_route2 = fabric_client
+            .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+            .expect("re-registered mh-bb-* route");
+        let vias_io = Arc::new(Mutex::new(Vec::new()));
+        let vias_io_c = Arc::clone(&vias_io);
+        run_bridge_with_fabric_fallback(
+            mk_grant,
+            target_remote,
+            Some(fabric_client.clone()),
+            Some(via_route2.clone()),
+            move |_g, via| {
+                vias_io_c.lock().unwrap().push(via);
+                async { Ok(()) }
+            },
+            {
+                let first = Arc::new(AtomicBool::new(true));
+                move |()| {
+                    let is_first = first.swap(false, Ordering::SeqCst);
+                    async move {
+                        if is_first {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                "local loopback proxy reset",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            },
+            |()| {},
+        )
+        .await;
+        assert_eq!(
+            *vias_io.lock().unwrap(),
+            vec![Some(via_route2.local_listen_addr), None],
+            "local loopback ConnectionRefused must invalidate and retry direct"
+        );
+        assert!(
+            fabric_client
+                .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+                .is_none()
+        );
+
+        fabric_client.shutdown().await;
+        uds_stop_tx.send_replace(true);
+        let _ = uds_task.await;
+    }
+
+    /// Regression test for Codex R2 P1-1:
+    /// 1. An inconclusive `GET /v1/routes` probe timeout (slow `fabricd` control
+    ///    plane) MUST preserve the shared `mh-bb-*` route (`KeepRouteNoRetry`)
+    ///    instead of rotating ports underneath sibling bridges.
+    /// 2. Concurrent bridge timeouts against the same shared `mh-bb-*` route
+    ///    MUST coalesce into a single `GET /v1/routes` UDS probe.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_fabric_route_probe_timeout_preserves_route_and_coalesces_concurrent_probes() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("fabricd-coalesce.sock");
+        let uds = UnixListener::bind(&sock_path).unwrap();
+        let (uds_stop_tx, mut uds_stop_rx) = watch::channel(false);
+        let list_delay_ms = Arc::new(AtomicU64::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let stored_route_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let srv_delay = Arc::clone(&list_delay_ms);
+        let srv_list_calls = Arc::clone(&list_calls);
+        let srv_rid = Arc::clone(&stored_route_id);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = uds_stop_rx.changed() => {
+                        if *uds_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    acc = uds.accept() => {
+                        let Ok((mut stream, _)) = acc else { break; };
+                        let delay_ms = Arc::clone(&srv_delay);
+                        let list_calls = Arc::clone(&srv_list_calls);
+                        let rid_slot = Arc::clone(&srv_rid);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut chunk = [0u8; 2048];
+                            let end = loop {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p;
+                                }
+                                let Ok(n) = stream.read(&mut chunk).await else { return; };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            };
+                            let head = std::str::from_utf8(&buf[..end]).unwrap();
+                            let mut lines = head.split("\r\n");
+                            let mut parts = lines.next().unwrap().split_whitespace();
+                            let method = parts.next().unwrap().to_owned();
+                            let path = parts.next().unwrap().to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            let mut body = buf[end + 4..].to_vec();
+                            if body.len() < content_len {
+                                let start = body.len();
+                                body.resize(content_len, 0);
+                                if stream.read_exact(&mut body[start..]).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                body.truncate(content_len);
+                            }
+                            let (status, resp_bytes) = match (method.as_str(), path.as_str()) {
+                                ("GET", "/v1/health") => (
+                                    200u16,
+                                    serde_json::to_vec(&fabric_client::HealthResponse {
+                                        status: "ok".into(),
+                                        node_id: "relay-gz-1".into(),
+                                        version: "0.3.0-test".into(),
+                                        protocol: fabric_client::PROTOCOL_VERSION.into(),
+                                        kernel_fastpath: true,
+                                        dataplane_name: "linux-udp-batch".into(),
+                                        capabilities: Default::default(),
+                                        active_businesses: 1,
+                                        active_routes: 1,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/businesses/register") => (
+                                    200,
+                                    serde_json::to_vec(&fabric_client::RegisterBusinessResponse {
+                                        lease_id: "lease-coalesce-1".into(),
+                                        ttl_secs: 60,
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("POST", "/v1/routes/register") => {
+                                    let req: RegisterRouteRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    *rid_slot.lock().unwrap() = Some(req.route_id.clone());
+                                    (
+                                        200,
+                                        serde_json::to_vec(&fabric_client::RegisterRouteResponse {
+                                            route_id: req.route_id,
+                                            local_listen_addr: "127.0.0.1:44234".parse().unwrap(),
+                                            next_hop_addr: req.target_addr,
+                                            effective_chain: vec!["relay-gz-1".into(), req.target_node_id],
+                                            kernel_fastpath: true,
+                                            direction: req.link_direction,
+                                            scope: req.network_scope,
+                                        })
+                                        .unwrap(),
+                                    )
+                                }
+                                ("GET", "/v1/routes") => {
+                                    list_calls.fetch_add(1, Ordering::SeqCst);
+                                    let d = delay_ms.load(Ordering::SeqCst);
+                                    if d > 0 {
+                                        tokio::time::sleep(Duration::from_millis(d)).await;
+                                    }
+                                    let routes = rid_slot
+                                        .lock()
+                                        .unwrap()
+                                        .clone()
+                                        .into_iter()
+                                        .map(|route_id| serde_json::json!({
+                                            "route_id": route_id,
+                                            "business_id": RELAY_FABRIC_BUSINESS_ID,
+                                            "protocol": "udp",
+                                            "target_node_id": RELAY_FABRIC_BACKBONE_TARGET_NODE,
+                                            "target_addr": "10.99.0.9:3478",
+                                            "local_listen_addr": "127.0.0.1:44234",
+                                            "kernel_fastpath": true,
+                                            "persistent": false,
+                                        }))
+                                        .collect::<Vec<_>>();
+                                    (
+                                        200,
+                                        serde_json::to_vec(&serde_json::json!({ "routes": routes }))
+                                            .unwrap(),
+                                    )
+                                }
+                                ("DELETE", _) => (200, br#"{"route_id":"x","removed":true}"#.to_vec()),
+                                _ => (404, b"{}".to_vec()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_bytes.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&resp_bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let target_key = "10.99.0.9:3478".to_string();
+        let policy = backbone::LocalBackbonePolicy {
+            enabled: true,
+            interface: "eth0".into(),
+            allowed_cidrs: vec!["10.99.0.0/24".parse().unwrap()],
+            overlay_cidrs: vec!["100.64.0.0/10".parse().unwrap()],
+        };
+        let mut fcfg = FabricClientConfig::for_socket(&sock_path);
+        fcfg.business_id = RELAY_FABRIC_BUSINESS_ID.into();
+        fcfg.display_name = RELAY_FABRIC_DISPLAY_NAME.into();
+        let fabric_client = FabricClientHandle::detect_and_connect_with_config(fcfg)
+            .await
+            .expect("connect mock fabricd");
+        let (business_policy, desired) = build_relay_fabric_desired(
+            &fabric_client,
+            Some(&policy),
+            std::slice::from_ref(&target_key),
+            &[],
+            None,
+            false,
+        )
+        .await;
+        fabric_client.set_policy(business_policy).await;
+        fabric_client.ensure_registered().await.unwrap();
+        fabric_client
+            .reconcile_managed_routes(&[RELAY_FABRIC_BACKBONE_PREFIX], desired)
+            .await
+            .unwrap();
+        let via_route = fabric_client
+            .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+            .expect("shared route registered");
+
+        // 1. Coalesce 8 simultaneous bridge probes into 1 `GET /v1/routes` RPC.
+        list_calls.store(0, Ordering::SeqCst);
+        list_delay_ms.store(120, Ordering::SeqCst);
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let c = fabric_client.clone();
+            let r = via_route.clone();
+            futs.push(tokio::spawn(async move {
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "backbone remote leg unanswered",
+                );
+                classify_fabric_bridge_failure_with_timeout(
+                    Some(&c),
+                    Some(&r),
+                    &err,
+                    Duration::from_secs(2),
+                )
+                .await
+            }));
+        }
+        for f in futs {
+            assert_eq!(f.await.unwrap(), FabricBridgeFailureAction::KeepRouteNoRetry);
+        }
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            1,
+            "8 simultaneous bridge failures must coalesce into 1 GET /v1/routes probe"
+        );
+
+        // 2. Probe timeout (`fabricd` slow > probe_timeout) MUST preserve shared route
+        //    (`KeepRouteNoRetry`) instead of invalidating and rotating the UDP port!
+        {
+            let mut map = shared_route_probes().lock().unwrap();
+            map.clear();
+        }
+        list_delay_ms.store(400, Ordering::SeqCst);
+        let err = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "backbone remote leg unanswered",
+        );
+        let action = classify_fabric_bridge_failure_with_timeout(
+            Some(&fabric_client),
+            Some(&via_route),
+            &err,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(
+            action,
+            FabricBridgeFailureAction::KeepRouteNoRetry,
+            "inconclusive probe timeout MUST preserve shared mh-bb-* route"
+        );
+        assert!(
+            fabric_client
+                .lookup_managed_udp_route_by_target(&[RELAY_FABRIC_BACKBONE_PREFIX], &target_key)
+                .is_some(),
+            "shared route must stay cached after inconclusive probe timeout"
+        );
+
+        fabric_client.shutdown().await;
+        uds_stop_tx.send_replace(true);
+        let _ = uds_task.await;
     }
 }
 

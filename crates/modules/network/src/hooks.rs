@@ -156,6 +156,7 @@ impl FleetLifecycle for NetworkHooks {
             access_changed_ssh_revoke_payload(tenant_id, agent_id),
         )
         .await;
+        crate::vpn::notify_vpn_sync(&self.state, tenant_id, "all", None, Some(agent_id)).await;
         Ok(())
     }
 }

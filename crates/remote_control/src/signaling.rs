@@ -5953,6 +5953,17 @@ pub struct NetmapPeer {
     /// fast-lane IPv4 (verified server-side against `peer.overlay_ip`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kwg_ip: Option<String>,
+    /// External-Access Zero-Trust Containment: `true` when this peer is
+    /// persistently contained (`DeviceTrust::ReceiveOnly`). Receiving peers
+    /// MUST enforce reply-only L3 ingress, reject offline capabilities from it,
+    /// and never pair with it on kernel WireGuard fast-lane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_only_peer: bool,
+    /// External-Access Zero-Trust Containment: peer's current exposure epoch
+    /// (`agents.external_exposure_epoch`). Receiving peers reject any offline
+    /// capability minted with `origin_exposure_epoch < origin_exposure_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_exposure_epoch: Option<u64>,
 }
 
 /// Validated kernel WireGuard fast-lane (`mh-kwg0`) advertisement metadata.
@@ -6163,6 +6174,12 @@ pub struct OverlayNetworkInfo {
     /// FR-139 — tenant ceiling on offline netmap cache / capability lifetime (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_max_age_s: Option<u64>,
+    /// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
+    /// `true` when this recipient node is persistently contained because it
+    /// (or a host-family sibling) was exposed via `device_share_grants` or
+    /// `device_invites`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_receive_only: bool,
 }
 
 /// One relay [`OverlayNetworkInfo::relay_probe_targets`] names: what to probe,
@@ -9100,6 +9117,7 @@ mod tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         };
         let s = serde_json::to_string(&net).unwrap();
         let back: OverlayNetworkInfo = serde_json::from_str(&s).unwrap();
@@ -9190,6 +9208,7 @@ mod tests {
                 offline_cap_keys: Vec::new(),
                 offline_caps_not_before_ms: None,
                 offline_max_age_s: None,
+                self_receive_only: false,
             },
             peers: vec![],
             epoch: 7,
@@ -10042,6 +10061,7 @@ mod tests {
                 offline_cap_keys: Vec::new(),
                 offline_caps_not_before_ms: None,
                 offline_max_age_s: None,
+                self_receive_only: false,
             },
             peers: vec![NetmapPeer {
                 node_id,
@@ -10075,6 +10095,8 @@ mod tests {
                 kwg_pubkey: None,
                 kwg_port: None,
                 kwg_ip: None,
+                reply_only_peer: false,
+                origin_exposure_epoch: None,
             }],
             epoch: 7,
         };
@@ -12364,5 +12386,53 @@ mod fr130_wire_tests {
             serde_json::from_str::<ServerMsg>(&probe_json).unwrap(),
             ServerMsg::VpnGatewayProbe { timeout_ms: 5000, .. }
         ));
+    }
+
+    #[test]
+    fn external_containment_netmap_wire_fields_default_omit_and_roundtrip() {
+        // Legacy JSON missing the new fields must deserialize with safe defaults
+        // and re-serialize without emitting those keys.
+        let default_info: OverlayNetworkInfo = serde_json::from_value(serde_json::json!({
+            "cidr": "100.64.0.0/10",
+            "mtu": 1280,
+        }))
+        .unwrap();
+        assert!(!default_info.self_receive_only);
+        let default_info_json = serde_json::to_string(&default_info).unwrap();
+        assert!(!default_info_json.contains("self_receive_only"));
+
+        let mut contained_info = default_info;
+        contained_info.self_receive_only = true;
+        let contained_info_json = serde_json::to_string(&contained_info).unwrap();
+        assert!(contained_info_json.contains(r#""self_receive_only":true"#));
+        let decoded_contained: OverlayNetworkInfo =
+            serde_json::from_str(&contained_info_json).unwrap();
+        assert!(decoded_contained.self_receive_only);
+
+        let default_peer: NetmapPeer = serde_json::from_value(serde_json::json!({
+            "node_id": ObjectId::new().to_hex(),
+            "overlay_ip": "100.64.0.3",
+            "name": "host-b",
+            "wg_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "endpoints": [],
+            "reachable": true,
+        }))
+        .unwrap();
+        assert!(!default_peer.reply_only_peer);
+        assert_eq!(default_peer.origin_exposure_epoch, None);
+        let default_peer_json = serde_json::to_string(&default_peer).unwrap();
+        assert!(!default_peer_json.contains("reply_only_peer"));
+        assert!(!default_peer_json.contains("origin_exposure_epoch"));
+
+        let mut contained_peer = default_peer;
+        contained_peer.reply_only_peer = true;
+        contained_peer.origin_exposure_epoch = Some(7);
+        let contained_peer_json = serde_json::to_string(&contained_peer).unwrap();
+        assert!(contained_peer_json.contains(r#""reply_only_peer":true"#));
+        assert!(contained_peer_json.contains(r#""origin_exposure_epoch":7"#));
+        let decoded_contained_peer: NetmapPeer =
+            serde_json::from_str(&contained_peer_json).unwrap();
+        assert!(decoded_contained_peer.reply_only_peer);
+        assert_eq!(decoded_contained_peer.origin_exposure_epoch, Some(7));
     }
 }

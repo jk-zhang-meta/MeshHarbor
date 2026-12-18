@@ -905,9 +905,36 @@ async fn handle_tunnel_open(
     // agent's socket, but re-checking at the origination entry point stops
     // a mid-session quarantine from spawning a fresh tunnel.
     if let Principal::Agent(origin_id) = orig.principal {
+        let origin_contained = match meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            origin_id,
+            now_ms_truncated(),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(_) => true, // Fail closed on any storage error.
+        };
+        if origin_contained {
+            send_msg(
+                &orig.outbound_tx,
+                ServerMsg::Error {
+                    session_id: None,
+                    code: "origin_contained".into(),
+                    message: "externally contained (receive-only) devices cannot originate tunnels"
+                        .into(),
+                    open_nonce: open_nonce.clone(),
+                },
+            )
+            .await;
+            return None;
+        }
         let origin_ok = matches!(
             state.fleet.agents.find_by_id(origin_id).await,
-            Ok(a) if a.deleted_at.is_none() && !matches!(a.status, AgentStatus::Quarantined)
+            Ok(a)
+                if a.deleted_at.is_none()
+                    && !a.external_contained
+                    && !matches!(a.status, AgentStatus::Quarantined)
         );
         if !origin_ok {
             send_msg(
@@ -2689,6 +2716,17 @@ async fn temporary_flow_refusal(
             Ok(None) => {}
             Ok(Some(_)) => return Some("temporary_device_origin"),
             Err(_) => return Some("temporary_device_unverified"),
+        }
+        match meshharbor_core::containment::is_agent_contained(
+            &state.core,
+            id,
+            now_ms_truncated(),
+        )
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => return Some("external_contained_origin"),
+            Err(_) => return Some("external_contained_unverified"),
         }
     }
     if !meshharbor_mod_fleet::device_invite::allows_feature(

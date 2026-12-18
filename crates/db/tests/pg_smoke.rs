@@ -400,3 +400,156 @@ async fn postgres17_wave0_migration_idempotency_constraints_and_retention_smoke(
         "unexpected error: {invalid_err}"
     );
 }
+
+#[tokio::test]
+async fn external_containment_backfill_runs_once_and_preserves_restored_trust_across_restarts() {
+    let Ok(url) = std::env::var("MESHHARBOR_PG_SMOKE_URL") else {
+        eprintln!("MESHHARBOR_PG_SMOKE_URL unset — skipping live PG 17 containment migration test");
+        return;
+    };
+
+    let db = Database::connect_with_schema(&url, "mh_smoke_containment", 4)
+        .await
+        .expect("connect_with_schema mh_smoke_containment");
+    sqlx::query("DROP SCHEMA IF EXISTS \"mh_smoke_containment\" CASCADE")
+        .execute(db.pool())
+        .await
+        .expect("drop schema");
+    sqlx::query("CREATE SCHEMA \"mh_smoke_containment\"")
+        .execute(db.pool())
+        .await
+        .expect("create schema");
+
+    // 1. Seed a pre-0002 database state (initial schema + an agent with historical
+    //    revoked share & ended invite rows + a sibling enrollment sharing machine_id).
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
+        .execute(db.pool())
+        .await
+        .expect("apply 0001_initial.sql");
+
+    let now = meshharbor_id::now_ms_truncated();
+    let tid = ObjectId::new();
+    let tid_sib = ObjectId::new();
+    let owner = ObjectId::new();
+    let recipient = ObjectId::new();
+    let shared_agent = ObjectId::new();
+    let sibling_agent = ObjectId::new();
+
+    for (aid, tenant, name) in [
+        (shared_agent, tid, "shared-box"),
+        (sibling_agent, tid_sib, "shared-box-sib"),
+    ] {
+        sqlx::query(
+            "INSERT INTO agents ( \
+                id, tenant_id, owner_user_id, machine_id, name, os, agent_version, \
+                agent_token_hash, status, last_seen_at, ssh_policy, exec_policy, created_at, updated_at \
+             ) VALUES ( \
+                $1, $2, $3, 'mach-restore-test', $4, 'linux', '7.8.0', \
+                'tokhash', 'online', $5, '{\"can_originate\": true}'::jsonb, \
+                '{\"can_originate\": true}'::jsonb, $5, $5 \
+             )",
+        )
+        .bind(aid)
+        .bind(tenant)
+        .bind(owner)
+        .bind(name)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert agent");
+    }
+
+    // Historical revoked share grant + ended device invite remain in DB.
+    sqlx::query(
+        "INSERT INTO device_share_grants ( \
+            id, device_id, tenant_id, owner_user_id, recipient_user_id, \
+            created_at, expires_at, revoked_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $6)",
+    )
+    .bind(ObjectId::new())
+    .bind(shared_agent)
+    .bind(tid)
+    .bind(owner)
+    .bind(recipient)
+    .bind(now)
+    .bind(now + Duration::hours(1))
+    .execute(db.pool())
+    .await
+    .expect("insert revoked share");
+
+    sqlx::query(
+        "INSERT INTO device_invites ( \
+            id, tenant_id, inviter_user_id, code_hash, state, access_until, created_at, agent_id, ended_at \
+         ) VALUES ($1, $2, $3, 'endedhash', 'ended', $4, $4, $5, $4)",
+    )
+    .bind(ObjectId::new())
+    .bind(tid)
+    .bind(owner)
+    .bind(now)
+    .bind(shared_agent)
+    .execute(db.pool())
+    .await
+    .expect("insert ended invite");
+
+    // 2. First `run_migrations()` runs the one-time 0002 backfill on both agents.
+    db.run_migrations().await.expect("first run_migrations");
+    for aid in [shared_agent, sibling_agent] {
+        let (contained, epoch, ssh_orig, exec_orig): (bool, i64, bool, bool) = sqlx::query_as(
+            "SELECT external_contained, external_exposure_epoch, \
+                    COALESCE((ssh_policy->>'can_originate')::boolean, FALSE), \
+                    COALESCE((exec_policy->>'can_originate')::boolean, FALSE) \
+             FROM agents WHERE id = $1",
+        )
+        .bind(aid)
+        .fetch_one(db.pool())
+        .await
+        .expect("select backfilled agent");
+        assert!(contained, "first backfill must contain {aid}");
+        assert!(epoch >= 1);
+        assert!(!ssh_orig);
+        assert!(!exec_orig);
+    }
+
+    // 3. Simulate explicit `POST .../restore-trust` + admin re-enabling origination.
+    for aid in [shared_agent, sibling_agent] {
+        sqlx::query(
+            "UPDATE agents \
+             SET external_contained = FALSE, \
+                 external_contained_at = NULL, \
+                 external_contained_reason = NULL, \
+                 external_exposure_epoch = external_exposure_epoch + 1, \
+                 ssh_policy = jsonb_set(ssh_policy, '{can_originate}', 'true'::jsonb, true), \
+                 exec_policy = jsonb_set(exec_policy, '{can_originate}', 'true'::jsonb, true) \
+             WHERE id = $1",
+        )
+        .bind(aid)
+        .execute(db.pool())
+        .await
+        .expect("simulate restore-trust");
+    }
+
+    // 4. Subsequent server restart (`run_migrations()`) MUST NOT re-run the backfill
+    //    or reverse the owner's restored trust / origination policy!
+    db.run_migrations()
+        .await
+        .expect("second run_migrations (server restart)");
+    for aid in [shared_agent, sibling_agent] {
+        let (contained, epoch, ssh_orig, exec_orig): (bool, i64, bool, bool) = sqlx::query_as(
+            "SELECT external_contained, external_exposure_epoch, \
+                    COALESCE((ssh_policy->>'can_originate')::boolean, FALSE), \
+                    COALESCE((exec_policy->>'can_originate')::boolean, FALSE) \
+             FROM agents WHERE id = $1",
+        )
+        .bind(aid)
+        .fetch_one(db.pool())
+        .await
+        .expect("select restored agent after restart");
+        assert!(
+            !contained,
+            "server restart must NOT re-contain explicitly restored agent {aid}"
+        );
+        assert_eq!(epoch, 2, "server restart must NOT alter exposure epoch");
+        assert!(ssh_orig, "server restart must preserve restored ssh can_originate");
+        assert!(exec_orig, "server restart must preserve restored exec can_originate");
+    }
+}

@@ -3885,6 +3885,8 @@ mod tests {
             relay_home: None,
             warm_relay_endpoint: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 

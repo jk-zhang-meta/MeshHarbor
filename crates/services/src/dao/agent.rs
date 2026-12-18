@@ -32,7 +32,8 @@ const AGENT_SELECT_COLS: &str = "\
     access_policy, exec_policy, exec_anchor, ssh_service, install, \
     ssh_policy, peer_relay_policy, external_access_policy, desired_config, config_report, \
     key_rotation, key_rotation_report, overlay_identity, routes, advertised_routes, \
-    relay_rtt, gpu_inventory, created_at, updated_at, deleted_at";
+    relay_rtt, gpu_inventory, external_contained, external_contained_at, external_contained_reason, \
+    external_exposure_epoch, created_at, updated_at, deleted_at";
 
 /// SQL expression that atomically advances `access_policy_rev` when missing or
 /// valid (`1..i64::MAX`), while preserving invalid (`<= 0`) or exhausted
@@ -48,6 +49,21 @@ const BUMP_ACCESS_POLICY_REV_EXPR: &str = "\
 
 pub struct AgentDao {
     db: Database,
+}
+
+/// Update mode for [`AgentDao::mark_external_contained_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainmentUpdateMode {
+    /// Genuinely new external exposure event: mark all listed agents contained
+    /// and strictly bump `external_exposure_epoch`.
+    NewExposureEvent,
+    /// Idempotent sync against an already-active exposure: update ONLY rows
+    /// currently at `external_contained = FALSE`.
+    OnlyIfUncontained,
+    /// First-time linkage of an already-ended historical invitation: update
+    /// ONLY rows at `external_contained = FALSE AND external_exposure_epoch = 0`
+    /// so explicit `restore-trust` (`external_exposure_epoch > 0`) is preserved.
+    OnlyIfNeverRestored,
 }
 
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
@@ -266,6 +282,8 @@ impl AgentDao {
             .as_ref()
             .map(PgDaoHelpers::to_jsonb)
             .transpose()?;
+        let external_exposure_epoch =
+            i64::try_from(agent.external_exposure_epoch).unwrap_or(i64::MAX);
 
         sqlx::query(
             "INSERT INTO agents (\
@@ -281,7 +299,8 @@ impl AgentDao {
                 access_policy, exec_policy, exec_anchor, ssh_service, install, \
                 ssh_policy, peer_relay_policy, external_access_policy, desired_config, config_report, \
                 key_rotation, key_rotation_report, overlay_identity, routes, advertised_routes, \
-                relay_rtt, gpu_inventory, created_at, updated_at, deleted_at\
+                relay_rtt, gpu_inventory, external_contained, external_contained_at, external_contained_reason, \
+                external_exposure_epoch, created_at, updated_at, deleted_at\
              ) VALUES (\
                 $1, $2, $3, $4, $5, \
                 $6, $7, $8, $9, $10, \
@@ -295,7 +314,8 @@ impl AgentDao {
                 $46, $47, $48, $49, $50, \
                 $51, $52, $53, $54, $55, \
                 $56, $57, $58, $59, $60, \
-                $61, $62, $63, $64, $65\
+                $61, $62, $63, $64, $65, \
+                $66, $67, $68, $69\
              )",
         )
         .bind(id)
@@ -360,6 +380,10 @@ impl AgentDao {
         .bind(&agent.advertised_routes)
         .bind(relay_rtt_json)
         .bind(gpu_inventory_json)
+        .bind(agent.external_contained)
+        .bind(agent.external_contained_at)
+        .bind(agent.external_contained_reason.as_deref())
+        .bind(external_exposure_epoch)
         .bind(agent.created_at)
         .bind(agent.updated_at)
         .bind(agent.deleted_at)
@@ -446,6 +470,10 @@ impl AgentDao {
             relay_rtt: None,
             gpu_server: false,
             gpu_inventory: None,
+            external_contained: false,
+            external_exposure_epoch: 0,
+            external_contained_at: None,
+            external_contained_reason: None,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -2636,6 +2664,324 @@ impl AgentDao {
             .map_err(map_pg_err)?;
         Ok(res.rows_affected() > 0)
     }
+
+    /// Update predicate for [`AgentDao::mark_external_contained_with_mode`].
+    ///
+    /// - [`ContainmentUpdateMode::NewExposureEvent`]: genuinely new share / invite
+    ///   exposure — marks every listed agent contained AND strictly increments
+    ///   `external_exposure_epoch` to invalidate pre-exposure `offline_cap`s and
+    ///   `ReplyFlows`.
+    /// - [`ContainmentUpdateMode::OnlyIfUncontained`]: idempotent sync against an
+    ///   already-active exposure — ONLY updates rows still at `external_contained = FALSE`
+    ///   so routine syncs never bump epochs or snap active `A -> B` connections.
+    /// - [`ContainmentUpdateMode::OnlyIfNeverRestored`]: first-time linkage of an
+    ///   already-ended historical invite — ONLY updates rows at
+    ///   `external_contained = FALSE AND external_exposure_epoch = 0` so an
+    ///   explicit `restore-trust` (`external_exposure_epoch > 0`) is never reversed.
+    pub async fn mark_external_contained_with_mode(
+        &self,
+        agent_ids: &[ObjectId],
+        reason: &str,
+        now: DateTime<Utc>,
+        mode: ContainmentUpdateMode,
+    ) -> DaoResult<Vec<ObjectId>> {
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = Self::mark_external_contained_sql(mode);
+        let rows = sqlx::query(&sql)
+            .bind(agent_ids)
+            .bind(now)
+            .bind(reason)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|r| r.try_get("id").map_err(map_pg_err))
+            .collect()
+    }
+
+    /// Executor-generic variant of [`AgentDao::mark_external_contained_with_mode`]
+    /// returning `(agent_id, tenant_id)` pairs directly inside a caller-managed
+    /// PostgreSQL transaction.
+    pub async fn mark_external_contained_with_mode_on<'e, E>(
+        exec: E,
+        agent_ids: &[ObjectId],
+        reason: &str,
+        now: DateTime<Utc>,
+        mode: ContainmentUpdateMode,
+    ) -> DaoResult<Vec<(ObjectId, ObjectId)>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = Self::mark_external_contained_returning_pairs_sql(mode);
+        let rows = sqlx::query(&sql)
+            .bind(agent_ids)
+            .bind(now)
+            .bind(reason)
+            .fetch_all(exec)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let id: ObjectId = r.try_get("id").map_err(map_pg_err)?;
+                let tid: ObjectId = r.try_get("tenant_id").map_err(map_pg_err)?;
+                Ok((id, tid))
+            })
+            .collect()
+    }
+
+    fn containment_update_extra_predicate(mode: ContainmentUpdateMode) -> &'static str {
+        match mode {
+            ContainmentUpdateMode::NewExposureEvent => "",
+            ContainmentUpdateMode::OnlyIfUncontained => " AND external_contained = FALSE",
+            ContainmentUpdateMode::OnlyIfNeverRestored => {
+                " AND external_contained = FALSE AND external_exposure_epoch = 0"
+            }
+        }
+    }
+
+    /// Build the exact `UPDATE agents ... RETURNING id` statement for `mode`.
+    pub fn mark_external_contained_sql(mode: ContainmentUpdateMode) -> String {
+        let extra_predicate = Self::containment_update_extra_predicate(mode);
+        format!(
+            "UPDATE agents \
+             SET external_contained = TRUE, \
+                 external_contained_at = COALESCE(external_contained_at, $2), \
+                 external_contained_reason = $3, \
+                 external_exposure_epoch = external_exposure_epoch + 1, \
+                 ssh_policy = jsonb_set(COALESCE(ssh_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 exec_policy = jsonb_set(COALESCE(exec_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 access_policy_rev = {BUMP_ACCESS_POLICY_REV_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = ANY($1){extra_predicate} \
+             RETURNING id"
+        )
+    }
+
+    /// Executor-generic variant of [`AgentDao::mark_external_contained_with_mode`]
+    /// returning `(agent_id, tenant_id, external_exposure_epoch)` directly
+    /// inside a caller-managed PostgreSQL transaction (R3-#5).
+    pub async fn mark_external_contained_with_epochs_on<'e, E>(
+        exec: E,
+        agent_ids: &[ObjectId],
+        reason: &str,
+        now: DateTime<Utc>,
+        mode: ContainmentUpdateMode,
+    ) -> DaoResult<Vec<(ObjectId, ObjectId, u64)>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = Self::mark_external_contained_returning_epochs_sql(mode);
+        let rows = sqlx::query(&sql)
+            .bind(agent_ids)
+            .bind(now)
+            .bind(reason)
+            .fetch_all(exec)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let id: ObjectId = r.try_get("id").map_err(map_pg_err)?;
+                let tid: ObjectId = r.try_get("tenant_id").map_err(map_pg_err)?;
+                let epoch_i64: i64 = r.try_get("external_exposure_epoch").map_err(map_pg_err)?;
+                Ok((id, tid, u64::try_from(epoch_i64).unwrap_or(0)))
+            })
+            .collect()
+    }
+
+    /// Build the transactional `UPDATE agents ... RETURNING id, tenant_id, external_exposure_epoch`
+    /// statement for `mode`.
+    pub fn mark_external_contained_returning_epochs_sql(mode: ContainmentUpdateMode) -> String {
+        let extra_predicate = Self::containment_update_extra_predicate(mode);
+        format!(
+            "UPDATE agents \
+             SET external_contained = TRUE, \
+                 external_contained_at = COALESCE(external_contained_at, $2), \
+                 external_contained_reason = $3, \
+                 external_exposure_epoch = external_exposure_epoch + 1, \
+                 ssh_policy = jsonb_set(COALESCE(ssh_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 exec_policy = jsonb_set(COALESCE(exec_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 access_policy_rev = {BUMP_ACCESS_POLICY_REV_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = ANY($1){extra_predicate} \
+             RETURNING id, tenant_id, external_exposure_epoch"
+        )
+    }
+
+    /// Build the transactional `UPDATE agents ... RETURNING id, tenant_id` statement for `mode`.
+    pub fn mark_external_contained_returning_pairs_sql(mode: ContainmentUpdateMode) -> String {
+        let extra_predicate = Self::containment_update_extra_predicate(mode);
+        format!(
+            "UPDATE agents \
+             SET external_contained = TRUE, \
+                 external_contained_at = COALESCE(external_contained_at, $2), \
+                 external_contained_reason = $3, \
+                 external_exposure_epoch = external_exposure_epoch + 1, \
+                 ssh_policy = jsonb_set(COALESCE(ssh_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 exec_policy = jsonb_set(COALESCE(exec_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true), \
+                 access_policy_rev = {BUMP_ACCESS_POLICY_REV_EXPR}, \
+                 updated_at = $2 \
+             WHERE id = ANY($1){extra_predicate} \
+             RETURNING id, tenant_id"
+        )
+    }
+
+    /// Atomically place every agent in `agent_ids` into persistent
+    /// `external_contained = TRUE` (`DeviceTrust::ReceiveOnly`), bumping
+    /// `external_exposure_epoch` and clearing `can_originate` on both SSH and Exec.
+    pub async fn mark_external_contained(
+        &self,
+        agent_ids: &[ObjectId],
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> DaoResult<u64> {
+        let updated = self
+            .mark_external_contained_with_mode(
+                agent_ids,
+                reason,
+                now,
+                ContainmentUpdateMode::NewExposureEvent,
+            )
+            .await?;
+        Ok(updated.len() as u64)
+    }
+
+    /// Return all live agent IDs (across all tenants) sharing a non-empty `machine_id`.
+    pub async fn find_sibling_ids_by_machine_id(&self, machine_id: &str) -> DaoResult<Vec<ObjectId>> {
+        let trimmed = machine_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id FROM agents \
+             WHERE machine_id = $1 AND deleted_at IS NULL \
+             ORDER BY id ASC",
+        )
+        .bind(trimmed)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|r| r.try_get("id").map_err(map_pg_err))
+            .collect()
+    }
+
+    /// Explicitly restore external trust on `agent_id` after all active shares
+    /// and device invitations have ended. Clears `external_contained`, bumps
+    /// `external_exposure_epoch` so pre-restoration offline caps stay revoked,
+    /// and keeps `can_originate = false` until explicitly re-enabled by an admin.
+    pub async fn restore_external_trust(
+        &self,
+        agent_id: ObjectId,
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool> {
+        let restored = Self::restore_external_trust_batch_on(self.db.pool(), &[agent_id], now).await?;
+        Ok(!restored.is_empty())
+    }
+
+    /// SQL used by [`AgentDao::restore_external_trust_batch_on`] to restore all
+    /// eligible host-family enrollments atomically in a single statement.
+    ///
+    /// For previously-contained rows (`external_contained = TRUE`), clears
+    /// containment, strictly increments `external_exposure_epoch`, keeps
+    /// `can_originate = false` on both SSH and Exec, and bumps
+    /// `access_policy_rev`.
+    ///
+    /// For already-uncontained siblings (`external_contained = FALSE`, e.g.
+    /// epoch-0 siblings stamped during host-family restoration in R3-#6),
+    /// stamps `external_exposure_epoch = GREATEST(external_exposure_epoch, 1)`
+    /// so delayed historical `self_link` (`OnlyIfNeverRestored`) can never
+    /// re-contain the family while preserving their existing trusted
+    /// `ssh_policy`, `exec_policy`, and `access_policy_rev` verbatim.
+    pub fn restore_external_trust_batch_sql() -> String {
+        format!(
+            "UPDATE agents \
+             SET external_contained = FALSE, \
+                 external_contained_at = NULL, \
+                 external_contained_reason = NULL, \
+                 external_exposure_epoch = CASE \
+                     WHEN external_contained THEN external_exposure_epoch + 1 \
+                     ELSE GREATEST(external_exposure_epoch, 1) \
+                 END, \
+                 ssh_policy = CASE \
+                     WHEN external_contained THEN jsonb_set(COALESCE(ssh_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true) \
+                     ELSE ssh_policy \
+                 END, \
+                 exec_policy = CASE \
+                     WHEN external_contained THEN jsonb_set(COALESCE(exec_policy, '{{}}'::jsonb), '{{can_originate}}', 'false'::jsonb, true) \
+                     ELSE exec_policy \
+                 END, \
+                 access_policy_rev = CASE \
+                     WHEN external_contained THEN {BUMP_ACCESS_POLICY_REV_EXPR} \
+                     ELSE access_policy_rev \
+                 END, \
+                 updated_at = $2 \
+             WHERE id = ANY($1) AND deleted_at IS NULL \
+             RETURNING id, tenant_id"
+        )
+    }
+
+    /// Atomically restore external trust across every live agent in `agent_ids`
+    /// inside a caller-managed executor or PostgreSQL transaction, returning
+    /// every updated `(agent_id, tenant_id)` pair.
+    pub async fn restore_external_trust_batch_on<'e, E>(
+        exec: E,
+        agent_ids: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> DaoResult<Vec<(ObjectId, ObjectId)>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = Self::restore_external_trust_batch_sql();
+        let rows = sqlx::query(&sql)
+            .bind(agent_ids)
+            .bind(now)
+            .fetch_all(exec)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|r| {
+                let id: ObjectId = r.try_get("id").map_err(map_pg_err)?;
+                let tid: ObjectId = r.try_get("tenant_id").map_err(map_pg_err)?;
+                Ok((id, tid))
+            })
+            .collect()
+    }
+
+    /// Lightweight batched projection of `(external_contained, external_exposure_epoch)`
+    /// for all live agents in `tenant_id` (used by overlay netmap and DERP ACL shaping).
+    pub async fn list_containment_facts_for_tenant(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<HashMap<ObjectId, (bool, u64)>> {
+        let rows = sqlx::query(
+            "SELECT id, external_contained, external_exposure_epoch \
+             FROM agents \
+             WHERE tenant_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(tenant_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let id: ObjectId = r.try_get("id").map_err(map_pg_err)?;
+            let contained: bool = r.try_get("external_contained").map_err(map_pg_err)?;
+            let epoch_i64: i64 = r.try_get("external_exposure_epoch").map_err(map_pg_err)?;
+            out.insert(id, (contained, u64::try_from(epoch_i64).unwrap_or(0)));
+        }
+        Ok(out)
+    }
 }
 
 fn build_agent_page(
@@ -2730,6 +3076,9 @@ fn row_to_agent(row: &PgRow) -> DaoResult<Agent> {
     let relay_rtt_val: Option<serde_json::Value> = row.try_get("relay_rtt").map_err(map_pg_err)?;
     let gpu_inventory_val: Option<serde_json::Value> =
         row.try_get("gpu_inventory").map_err(map_pg_err)?;
+    let external_exposure_epoch_i64: i64 = row
+        .try_get("external_exposure_epoch")
+        .map_err(map_pg_err)?;
 
     Ok(Agent {
         id: Some(id),
@@ -2792,6 +3141,12 @@ fn row_to_agent(row: &PgRow) -> DaoResult<Agent> {
         relay_rtt: PgDaoHelpers::from_opt_jsonb(relay_rtt_val)?,
         gpu_server: row.try_get("gpu_server").map_err(map_pg_err)?,
         gpu_inventory: PgDaoHelpers::from_opt_jsonb(gpu_inventory_val)?,
+        external_contained: row.try_get("external_contained").map_err(map_pg_err)?,
+        external_exposure_epoch: u64::try_from(external_exposure_epoch_i64).unwrap_or(0),
+        external_contained_at: row.try_get("external_contained_at").map_err(map_pg_err)?,
+        external_contained_reason: row
+            .try_get("external_contained_reason")
+            .map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
         deleted_at: row.try_get("deleted_at").map_err(map_pg_err)?,
@@ -2881,5 +3236,36 @@ mod tests {
             ..hb
         };
         assert_eq!(hb2.label(), "host-a");
+    }
+
+    #[test]
+    fn batch_restore_and_transactional_containment_sql_preserve_invariants() {
+        let restore_sql = AgentDao::restore_external_trust_batch_sql();
+        assert!(restore_sql.contains("SET external_contained = FALSE"));
+        assert!(restore_sql.contains("WHEN external_contained THEN external_exposure_epoch + 1"));
+        assert!(restore_sql.contains("ELSE GREATEST(external_exposure_epoch, 1)"));
+        assert!(restore_sql.contains("'{can_originate}', 'false'::jsonb"));
+        assert!(restore_sql.contains("ELSE ssh_policy"));
+        assert!(restore_sql.contains("ELSE exec_policy"));
+        assert!(restore_sql.contains("WHERE id = ANY($1) AND deleted_at IS NULL"));
+        assert!(restore_sql.contains("RETURNING id, tenant_id"));
+
+        let epochs_new = AgentDao::mark_external_contained_returning_epochs_sql(
+            ContainmentUpdateMode::NewExposureEvent,
+        );
+        assert!(epochs_new.contains("WHERE id = ANY($1) RETURNING id, tenant_id, external_exposure_epoch"));
+
+        let pairs_only_uncontained = AgentDao::mark_external_contained_returning_pairs_sql(
+            ContainmentUpdateMode::OnlyIfUncontained,
+        );
+        assert!(pairs_only_uncontained
+            .contains("WHERE id = ANY($1) AND external_contained = FALSE RETURNING id, tenant_id"));
+
+        let pairs_never_restored = AgentDao::mark_external_contained_returning_pairs_sql(
+            ContainmentUpdateMode::OnlyIfNeverRestored,
+        );
+        assert!(pairs_never_restored.contains(
+            "WHERE id = ANY($1) AND external_contained = FALSE AND external_exposure_epoch = 0 RETURNING id, tenant_id"
+        ));
     }
 }

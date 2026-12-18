@@ -1373,7 +1373,7 @@ impl Ingress {
         // `tun_tx.send().await` below.
         let routing_dst = Router::dst_of_ip_packet(packet);
         let off = self.mode == RpfMode::Off;
-        let (verdict, in_scope, rules, preview_rules, reply, p2pctl_spoofed) = {
+        let (verdict, in_scope, rules, preview_rules, reply, p2pctl_spoofed, reply_only_denied) = {
             let g = self.send.0.read().unwrap();
             // FR-139 — UNCONDITIONAL exact `/32` WG-key source gate for the
             // overlay P2P control plane (`P2P_CTL_PORT = 41642`). Enforced even
@@ -1394,7 +1394,33 @@ impl Ingress {
                     None,
                     false,
                     true,
+                    None,
                 )
+            } else if g.reply_only_peers.contains(&self.peer) {
+                // External-Access Zero-Trust Containment (`reply_only_peer`):
+                // UNCONDITIONALLY enforce strict reply-only ingress regardless of
+                // `OverlayAclMode` (`Off`/`Warn`/`Enforce`) and regardless of
+                // `RpfMode` (`Off`/`Warn`/`Enforce`), across IPv4, IPv6, TUN,
+                // and userspace netstack.
+                let src_ok = g.router.is_exact_peer_src(&self.peer, src);
+                let dst_self = g.scope.has_self_ip() && g.scope.is_self_dst(routing_dst);
+                if src_ok
+                    && dst_self
+                    && super::ingress::strict_reply_admitted(packet, &g.flows, mono_ms_now())
+                {
+                    return (true, false);
+                }
+                let deny = if !src_ok {
+                    match g.router.rpf_check(&self.peer, src) {
+                        RpfVerdict::Deny(r) => IngressDeny::Rpf(r),
+                        RpfVerdict::Allow => IngressDeny::Rpf(super::router::RpfDeny::OtherPeer),
+                    }
+                } else if !dst_self {
+                    IngressDeny::OutOfScope
+                } else {
+                    IngressDeny::NotPermitted
+                };
+                (RpfVerdict::Allow, true, None, None, false, false, Some(deny))
             } else {
                 let rules = g.ingress_acls.get(&self.peer).cloned();
                 let preview_rules = if rules.is_none() {
@@ -1429,6 +1455,7 @@ impl Ingress {
                     preview_rules,
                     reply,
                     false,
+                    None,
                 )
             }
         };
@@ -1448,6 +1475,29 @@ impl Ingress {
                     %peer, %src, port = meshharbor_remote_control::p2pctl::P2P_CTL_PORT,
                     rx_denied = denied,
                     "overlay p2pctl: DROPPED inbound packet whose source is not the decrypting peer's exact /32 overlay IP"
+                );
+            }
+            return (false, false);
+        }
+        if let Some(reason) = reply_only_denied {
+            if matches!(reason, IngressDeny::Rpf(super::router::RpfDeny::NoRoute)) {
+                self.stats.rx_denied_noroute.fetch_add(1, Ordering::Relaxed);
+            }
+            let denied = self.stats.rx_denied.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = mono_ms_now();
+            let last = self.stats.rpf_logged_at.load(Ordering::Relaxed);
+            if (last == 0 || now.saturating_sub(last) >= RPF_LOG_THROTTLE_MS)
+                && self
+                    .stats
+                    .rpf_logged_at
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let peer = short_key(&self.peer);
+                let (dst, l4) = (dst_ip_of(packet), parse_l4(packet));
+                warn!(
+                    %src, ?dst, ?l4, ?reason, %peer, denied,
+                    "overlay containment: DROPPED unsolicited inbound packet from reply_only_peer"
                 );
             }
             return (false, false);
@@ -1782,6 +1832,13 @@ struct SendState {
     /// has no entry for that peer; never drops packets, only increments
     /// `PeerStats::rx_would_deny` and emits a throttled log line.
     ingress_acls_preview: HashMap<[u8; 32], Arc<CompiledRules>>,
+    /// External-Access Zero-Trust Containment: peers marked `reply_only_peer == true`
+    /// in the netmap. Enforced unconditionally regardless of `OverlayAclMode` and
+    /// `RpfMode`: only strict replies to locally-initiated outbound flows pass.
+    reply_only_peers: std::collections::HashSet<[u8; 32]>,
+    /// External-Access Zero-Trust Containment: last observed `origin_exposure_epoch`
+    /// per peer public key, used to invalidate stale `ReplyFlows` on epoch bump.
+    peer_exposure_epochs: HashMap<[u8; 32], u64>,
     /// #18 — the UDP flows and ICMP echoes this node sent toward peers in
     /// `ingress_acls` or `ingress_acls_preview`, so their replies pass those peers' rules.
     flows: super::ingress::ReplyFlows,
@@ -2084,6 +2141,8 @@ impl WgSender {
             scope: LocalScope::default(),
             ingress_acls: HashMap::new(),
             ingress_acls_preview: HashMap::new(),
+            reply_only_peers: std::collections::HashSet::new(),
+            peer_exposure_epochs: HashMap::new(),
             flows: Default::default(),
             peers: HashMap::new(),
             disco_authorized: None,
@@ -2217,12 +2276,18 @@ impl WgSender {
 
 impl SendState {
     /// #18 — remember a flow this node starts toward a peer whose ingress the
-    /// tenant's ACL governs, so that peer's replies pass its rules.
+    /// tenant's ACL or zero-trust containment governs, so that peer's replies pass.
     fn note_outbound(&self, peer: &[u8; 32], packet: &[u8]) {
-        if self.ingress_acls.is_empty() && self.ingress_acls_preview.is_empty() {
+        if self.reply_only_peers.is_empty()
+            && self.ingress_acls.is_empty()
+            && self.ingress_acls_preview.is_empty()
+        {
             return;
         }
-        if self.ingress_acls.contains_key(peer) || self.ingress_acls_preview.contains_key(peer) {
+        if self.reply_only_peers.contains(peer)
+            || self.ingress_acls.contains_key(peer)
+            || self.ingress_acls_preview.contains_key(peer)
+        {
             self.flows.note_outbound(packet, mono_ms_now());
         }
     }
@@ -6773,16 +6838,32 @@ impl WgDevice {
     ) {
         let mut table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
         let mut preview_table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
+        let mut reply_only_peers: std::collections::HashSet<[u8; 32]> =
+            std::collections::HashSet::new();
+        let mut peer_exposure_epochs: HashMap<[u8; 32], u64> = HashMap::new();
+        let mut peer_ips: HashMap<[u8; 32], Ipv4Addr> = HashMap::new();
         let mut disco_authorized: std::collections::HashSet<[u8; 32]> =
             std::collections::HashSet::new();
         for p in peers.values() {
             let Some(pk) = super::decode_public(&p.wg_public_key) else {
                 continue;
             };
+            if let Ok(ip) = p.overlay_ip.parse::<Ipv4Addr>() {
+                peer_ips.insert(pk, ip);
+            }
             if !p.backbone_only {
                 disco_authorized.insert(pk);
             }
-            if let Some(rules) = p.ingress_rules.as_ref() {
+            if let Some(ep) = p.origin_exposure_epoch {
+                peer_exposure_epochs.insert(pk, ep);
+            }
+            if p.reply_only_peer {
+                reply_only_peers.insert(pk);
+                // Force an empty rule set (`Some(&[])`) regardless of any
+                // tenant ACL posture so `note_outbound` and rule diagnostics
+                // always treat this peer as strictly reply-only.
+                table.insert(pk, Arc::new(CompiledRules::compile(&[])));
+            } else if let Some(rules) = p.ingress_rules.as_ref() {
                 table.insert(pk, Arc::new(CompiledRules::compile(rules)));
             } else if acl_warn_preview_enabled()
                 && let Some(preview) = p.ingress_rules_preview.as_ref()
@@ -6791,6 +6872,39 @@ impl WgDevice {
             }
         }
         let mut g = self.send.0.write().unwrap();
+        // Invalidate existing ReplyFlows entries for any peer that just entered
+        // `reply_only_peer == true` OR whose `origin_exposure_epoch` increased.
+        let mut invalidated_pks: Vec<[u8; 32]> = Vec::new();
+        let mut invalidated_ips: Vec<IpAddr> = Vec::new();
+        for &pk in reply_only_peers
+            .iter()
+            .chain(peer_exposure_epochs.keys())
+        {
+            let newly_reply_only =
+                reply_only_peers.contains(&pk) && !g.reply_only_peers.contains(&pk);
+            let prev_epoch = g.peer_exposure_epochs.get(&pk).copied().unwrap_or(0);
+            let next_epoch = peer_exposure_epochs.get(&pk).copied().unwrap_or(0);
+            if (newly_reply_only || next_epoch > prev_epoch) && !invalidated_pks.contains(&pk) {
+                invalidated_pks.push(pk);
+                if let Some(&v4) = peer_ips.get(&pk) {
+                    invalidated_ips.push(IpAddr::V4(v4));
+                    invalidated_ips.push(IpAddr::V6(super::router::derive_overlay_v6(v4)));
+                }
+            }
+        }
+        if !invalidated_pks.is_empty() {
+            let router = &g.router;
+            g.flows.clear_matching(|remote| {
+                invalidated_ips.contains(&remote)
+                    || invalidated_pks
+                        .iter()
+                        .any(|pk| router.rpf_check(pk, remote) == RpfVerdict::Allow)
+            });
+            tracing::info!(
+                invalidated_peers = invalidated_pks.len(),
+                "overlay containment: cleared ReplyFlows for newly contained or epoch-bumped peers"
+            );
+        }
         // Any change, not only a count change: a narrowed or widened grant
         // keeps the count, and is exactly what an operator needs to see land.
         let changed = table
@@ -6825,6 +6939,8 @@ impl WgDevice {
         }
         g.ingress_acls = table;
         g.ingress_acls_preview = preview_table;
+        g.reply_only_peers = reply_only_peers;
+        g.peer_exposure_epochs = peer_exposure_epochs;
         g.inbound_disco_pings
             .retain(|(pk, _)| disco_authorized.contains(pk));
         g.disco_authorized = Some(disco_authorized);
@@ -8778,6 +8894,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -8986,6 +9104,8 @@ mod tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         peers_map.insert(np.node_id, np);
         dev_b.sync_peer_ingress(&peers_map);
@@ -9704,6 +9824,265 @@ mod tests {
                 .is_ok(),
             "with no compiled rules only the coarse scope applies"
         );
+    }
+
+    /// Stage 2 External-Access Zero-Trust Containment:
+    /// A peer marked `reply_only_peer == true` is UNCONDITIONALLY enforced in
+    /// strict reply-only mode REGARDLESS of `RpfMode` (`Off`/`Warn`/`Enforce`)
+    /// and REGARDLESS of `OverlayAclMode` (no rules / warn preview / permissive
+    /// rules), across IPv4 and derived-ULA IPv6. Replies to X -> B outbound
+    /// flows (TCP bare SYN, UDP, ICMPv4/ICMPv6 echo) pass; all unsolicited
+    /// TCP SYN/ACK, UDP, ICMPv4/ICMPv6 echo requests, routed/forwarded traffic,
+    /// and spoofed sources are dropped; and an `origin_exposure_epoch` bump
+    /// immediately invalidates pre-bump `ReplyFlows`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reply_only_peer_drops_unsolicited_tcp_udp_icmp_even_with_acl_off_and_admits_replies() {
+        use super::super::router::derive_overlay_v6;
+        use meshharbor_remote_control::models::{OverlayRule, PortRange, ProtocolKind};
+
+        fn synthetic_icmp4(src: Ipv4Addr, dst: Ipv4Addr, ty: u8, id: u16) -> Vec<u8> {
+            let total = 28usize;
+            let mut p = vec![0u8; total];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            p[8] = 64;
+            p[9] = 1; // ICMPv4
+            p[12..16].copy_from_slice(&src.octets());
+            p[16..20].copy_from_slice(&dst.octets());
+            p[20] = ty;
+            p[24..26].copy_from_slice(&id.to_be_bytes());
+            p[26..28].copy_from_slice(&1u16.to_be_bytes());
+            p
+        }
+
+        fn synthetic_v6_l4(
+            src: std::net::Ipv6Addr,
+            dst: std::net::Ipv6Addr,
+            nh: u8,
+            l4: &[u8],
+        ) -> Vec<u8> {
+            let mut p = vec![0u8; 40 + l4.len()];
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&(l4.len() as u16).to_be_bytes());
+            p[6] = nh;
+            p[7] = 64;
+            p[8..24].copy_from_slice(&src.octets());
+            p[24..40].copy_from_slice(&dst.octets());
+            p[40..].copy_from_slice(l4);
+            p
+        }
+
+        fn tcp_hdr(sport: u16, dport: u16, flags: u8) -> Vec<u8> {
+            let mut h = vec![0u8; 20];
+            h[0..2].copy_from_slice(&sport.to_be_bytes());
+            h[2..4].copy_from_slice(&dport.to_be_bytes());
+            h[12] = 0x50;
+            h[13] = flags;
+            h
+        }
+
+        fn icmp6_hdr(ty: u8, id: u16) -> Vec<u8> {
+            let mut h = vec![0u8; 8];
+            h[0] = ty;
+            h[4..6].copy_from_slice(&id.to_be_bytes());
+            h[6..8].copy_from_slice(&1u16.to_be_bytes());
+            h
+        }
+
+        let ip_x = IP_A;
+        let ip_b = IP_B;
+        let ip6_x = derive_overlay_v6(ip_x);
+        let ip6_b = derive_overlay_v6(ip_b);
+
+        for (rpf_mode, acl_kind) in [
+            (RpfMode::Off, "acl_off"),
+            (RpfMode::Warn, "acl_warn"),
+            (RpfMode::Enforce, "acl_enforce_permissive"),
+        ] {
+            let x = WgKeypair::generate();
+            let b = WgKeypair::generate();
+            let sock_x = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let (addr_x, addr_b) = (sock_x.local_addr().unwrap(), sock_b.local_addr().unwrap());
+
+            let (mut dev_x, mut rx_x) = WgDevice::new(x.secret.clone());
+            let (mut dev_b, mut rx_b) = WgDevice::new(b.secret.clone());
+            dev_x.set_rpf_mode(rpf_mode);
+            // X advertises a LAN subnet — B MUST NOT be able to route to it.
+            dev_x.set_local_scope(Some(ip_x), &["10.66.0.0/16".to_string()]);
+            dev_b.set_local_scope(Some(ip_b), &[]);
+
+            let mut np_b_on_x = netmap_peer_for(&b, ip_b);
+            np_b_on_x.reply_only_peer = true;
+            np_b_on_x.origin_exposure_epoch = Some(1);
+            match acl_kind {
+                "acl_off" => {
+                    np_b_on_x.ingress_rules = None;
+                    np_b_on_x.ingress_rules_preview = None;
+                }
+                "acl_warn" => {
+                    np_b_on_x.ingress_rules = None;
+                    np_b_on_x.ingress_rules_preview = Some(vec![OverlayRule {
+                        expires_at_ms: None,
+                        cidr: "0.0.0.0/0".into(),
+                        port_range: PortRange { low: 1, high: 65535 },
+                        proto: ProtocolKind::Any,
+                    }]);
+                }
+                _ => {
+                    // Even if permissive rules were somehow present, reply_only_peer
+                    // MUST override them to empty (`Some(&[])`).
+                    np_b_on_x.ingress_rules = Some(vec![OverlayRule {
+                        expires_at_ms: None,
+                        cidr: "0.0.0.0/0".into(),
+                        port_range: PortRange { low: 1, high: 65535 },
+                        proto: ProtocolKind::Any,
+                    }]);
+                }
+            }
+            dev_x.sync_peer_ingress(&HashMap::from([(np_b_on_x.node_id, np_b_on_x.clone())]));
+
+            let (pk_x, pk_b) = (x.public.to_bytes(), b.public.to_bytes());
+            dev_x.add_peer(pk_b, ip_b, Carrier::direct(sock_x.clone(), addr_b), true);
+            dev_b.add_peer(pk_x, ip_x, Carrier::direct(sock_b.clone(), addr_x), false);
+            wait_connected(&dev_x, &pk_b).await;
+            wait_connected(&dev_b, &pk_x).await;
+
+            // 1. ALL unsolicited traffic from B -> X MUST be DROPPED across IPv4 & IPv6.
+            let unsolicited = vec![
+                // Unsolicited TCP SYN (v4)
+                synthetic_l4(ip_b, ip_x, false, (40001, 22), 0x02),
+                // Unsolicited TCP ACK without prior outbound SYN (v4)
+                synthetic_l4(ip_b, ip_x, false, (40002, 22), 0x10),
+                // Unsolicited UDP (v4)
+                synthetic_l4(ip_b, ip_x, true, (50001, 5353), 0),
+                // Unsolicited ICMPv4 echo request (type 8)
+                synthetic_icmp4(ip_b, ip_x, 8, 99),
+                // Forwarded/routed TCP SYN to LAN behind X
+                synthetic_l4(ip_b, Ipv4Addr::new(10, 66, 0, 5), false, (40003, 80), 0x02),
+                // Spoofed source IP even under RpfMode::Off
+                synthetic_l4(Ipv4Addr::new(100, 64, 9, 9), ip_x, false, (40004, 22), 0x02),
+                // Unsolicited TCP SYN (v6)
+                synthetic_v6_l4(ip6_b, ip6_x, 6, &tcp_hdr(41001, 22, 0x02)),
+                // Unsolicited ICMPv6 echo request (type 128)
+                synthetic_v6_l4(ip6_b, ip6_x, 58, &icmp6_hdr(128, 88)),
+            ];
+            let denied_before = dev_x.peer_rx_denied(&pk_b);
+            for pkt in &unsolicited {
+                send_until_ok(&dev_b, &pk_x, pkt).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(
+                rx_x.try_recv().is_err(),
+                "mode={rpf_mode:?} {acl_kind}: unsolicited packet from reply_only_peer leaked to X"
+            );
+            assert!(
+                dev_x.peer_rx_denied(&pk_b) >= denied_before + unsolicited.len() as u64,
+                "mode={rpf_mode:?} {acl_kind}: every unsolicited packet must be counted as denied"
+            );
+
+            // 2. Replies to locally-initiated X -> B outbound flows MUST PASS (v4 TCP, UDP, ICMP + v6 ICMP/TCP).
+            // 2a. IPv4 TCP (bare SYN from X -> SYN-ACK from B)
+            send_until_ok(&dev_x, &pk_b, &synthetic_l4(ip_x, ip_b, false, (51000, 22), 0x02)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+                    .await
+                    .is_ok()
+            );
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, false, (22, 51000), 0x12)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: TCP SYN-ACK reply to X->B SYN must pass"
+            );
+
+            // 2b. IPv4 UDP
+            send_until_ok(&dev_x, &pk_b, &synthetic_l4(ip_x, ip_b, true, (52000, 51820), 0)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, true, (51820, 52000), 0)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: UDP reply to X->B flow must pass"
+            );
+
+            // 2c. IPv4 ICMP Echo Reply
+            send_until_ok(&dev_x, &pk_b, &synthetic_icmp4(ip_x, ip_b, 8, 42)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+            send_until_ok(&dev_b, &pk_x, &synthetic_icmp4(ip_b, ip_x, 0, 42)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: ICMPv4 echo reply to X->B ping must pass"
+            );
+
+            // 2d. IPv6 ICMPv6 Echo Reply
+            send_until_ok(
+                &dev_x,
+                &pk_b,
+                &synthetic_v6_l4(ip6_x, ip6_b, 58, &icmp6_hdr(128, 77)),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+            send_until_ok(
+                &dev_b,
+                &pk_x,
+                &synthetic_v6_l4(ip6_b, ip6_x, 58, &icmp6_hdr(129, 77)),
+            )
+            .await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: ICMPv6 echo reply to X->B ping must pass"
+            );
+
+            // 2e. Idempotent netmap resync with UNCHANGED `origin_exposure_epoch`
+            //     MUST NOT clear active `ReplyFlows` (e.g. routine 10-minute invite sync).
+            dev_x.sync_peer_ingress(&HashMap::from([(np_b_on_x.node_id, np_b_on_x.clone())]));
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, false, (22, 51000), 0x10)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: unchanged origin_exposure_epoch must preserve active ReplyFlows"
+            );
+
+            // 3. Bumping `origin_exposure_epoch` MUST immediately invalidate pre-bump ReplyFlows!
+            let mut bumped = np_b_on_x.clone();
+            bumped.origin_exposure_epoch = Some(2);
+            dev_x.sync_peer_ingress(&HashMap::from([(bumped.node_id, bumped)]));
+
+            // Stale TCP ACK, UDP reply, and ICMPv4/ICMPv6 replies from pre-bump flows MUST DROP.
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, false, (22, 51000), 0x10)).await;
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, true, (51820, 52000), 0)).await;
+            send_until_ok(&dev_b, &pk_x, &synthetic_icmp4(ip_b, ip_x, 0, 42)).await;
+            send_until_ok(
+                &dev_b,
+                &pk_x,
+                &synthetic_v6_l4(ip6_b, ip6_x, 58, &icmp6_hdr(129, 77)),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                rx_x.try_recv().is_err(),
+                "mode={rpf_mode:?} {acl_kind}: pre-epoch-bump flows must be invalidated immediately"
+            );
+
+            // Fresh post-bump X -> B TCP SYN opens a new flow whose reply passes.
+            send_until_ok(&dev_x, &pk_b, &synthetic_l4(ip_x, ip_b, false, (51001, 22), 0x02)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx_b.recv()).await;
+            send_until_ok(&dev_b, &pk_x, &synthetic_l4(ip_b, ip_x, false, (22, 51001), 0x12)).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx_x.recv())
+                    .await
+                    .is_ok(),
+                "mode={rpf_mode:?} {acl_kind}: fresh post-bump X->B flow reply must pass"
+            );
+        }
     }
 
     /// `off` restores the pre-P4 behaviour exactly: delivered AND not counted.

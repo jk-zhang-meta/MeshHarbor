@@ -674,13 +674,28 @@ impl TenantServiceSnapshot {
         let Some(network_id) = network.id else {
             return Ok(None);
         };
-        let temporary_agent_ids =
+        let mut temporary_agent_ids =
             meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
                 &state.fleet,
                 tenant_id,
             )
             .await
             .map_err(|e| format!("temporary device check failed: {e:?}"))?;
+        // External-Access Zero-Trust Containment: treat externally contained
+        // (receive-only) devices identically to temporary devices — excluded
+        // from org service discovery, consumption, publishing, and gateways.
+        let containment = meshharbor_core::containment::contained_agents_in_tenant(
+            &state.core,
+            tenant_id,
+            now_ms_truncated(),
+        )
+        .await
+        .map_err(|e| format!("containment check failed: {e:?}"))?;
+        for (aid, fact) in containment {
+            if fact.contained {
+                temporary_agent_ids.insert(aid);
+            }
+        }
         let services = state
             .overlay_services
             .list_for_tenant(tenant_id)
@@ -932,11 +947,22 @@ pub async fn push_service_map_for_node(state: &NetworkState, node: &OverlayNode)
             return;
         }
     };
-    let Some(msg) = snapshot.compile_for_node(node) else {
-        return;
+    let msg = match snapshot.compile_for_node(node) {
+        Some(msg) => msg,
+        None if snapshot.is_node_temporary(node) && node.temporary.is_none() => {
+            // Permanent device transitioned into external containment: wipe any
+            // pre-containment cached service map on the agent.
+            ServerMsg::OverlayServiceMap {
+                revision: snapshot.revision,
+                services: Vec::new(),
+            }
+        }
+        None => return,
     };
     send_to_node(state, node, msg).await;
-    if let NodeRef::Agent { agent_id } = node.node_ref {
+    if !snapshot.is_node_temporary(node)
+        && let NodeRef::Agent { agent_id } = node.node_ref
+    {
         crate::public_ingress::push_public_ingress_map_on_connect(state, agent_id).await;
     }
 }
@@ -953,7 +979,7 @@ pub async fn broadcast_service_map_for_tenant_local(state: &NetworkState, tenant
         }
     };
     for node in &snapshot.active_nodes {
-        if snapshot.is_node_temporary(node) || !node.is_key_authorized_at(snapshot.now) {
+        if node.temporary.is_some() || !node.is_key_authorized_at(snapshot.now) {
             continue;
         }
         let has_local_socket = match &node.node_ref {
@@ -967,6 +993,18 @@ pub async fn broadcast_service_map_for_tenant_local(state: &NetworkState, tenant
         }
         if let Some(msg) = snapshot.compile_for_node(node) {
             send_to_node(state, node, msg).await;
+        } else if snapshot.is_node_temporary(node) {
+            // Permanent device is now externally contained: push an empty map
+            // to clear any stale cached tenant services on the daemon.
+            send_to_node(
+                state,
+                node,
+                ServerMsg::OverlayServiceMap {
+                    revision: snapshot.revision,
+                    services: Vec::new(),
+                },
+            )
+            .await;
         }
     }
     debug!(
@@ -2360,6 +2398,123 @@ mod tests {
                     services[0].allowed_source_ips,
                     vec!["100.65.72.10".to_string(), "100.65.72.11".to_string()],
                     "private ing-* service must retain ordinary overlay peer access"
+                );
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_contained_permanent_agent_is_excluded_from_service_maps_and_allowed_sources() {
+        let now = now_ms_truncated();
+        let tid = ObjectId::new();
+        let nid = ObjectId::new();
+        let alice = ObjectId::new();
+
+        let mut gw = mk_node("gw", "100.65.73.10", 0x31, None);
+        gw.tenant_id = tid;
+        gw.network_id = nid;
+
+        let mut trusted = mk_node("trusted", "100.65.73.11", 0x32, None);
+        trusted.tenant_id = tid;
+        trusted.network_id = nid;
+
+        // Permanent node (`temporary: None`) whose agent_id is externally contained.
+        let mut contained = mk_node("shared-box", "100.65.73.12", 0x33, None);
+        contained.tenant_id = tid;
+        contained.network_id = nid;
+
+        let svc = OverlayService {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            network_id: nid,
+            name: "internal-db".into(),
+            vip_v4: "100.65.73.55".into(),
+            listen_port: 5432,
+            proto: DbServiceProto::Tcp,
+            backends: vec![OverlayServiceBackend {
+                gateway_node_id: gw.id.unwrap(),
+                gateway_agent_id: agent_id_of(&gw),
+                target: ServiceTargetModel::Loopback {
+                    port: 5432,
+                    bind_ip: None,
+                },
+                enabled: true,
+                owner_user_id: Some(alice),
+            }],
+            revision: 1,
+            ingress_managed: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let active_nodes = vec![gw.clone(), trusted.clone(), contained.clone()];
+        let node_sources = HashMap::from([
+            (gw.id.unwrap(), mk_source(&gw, alice)),
+            (trusted.id.unwrap(), mk_source(&trusted, alice)),
+            (contained.id.unwrap(), mk_source(&contained, alice)),
+        ]);
+        let node_zones = HashMap::new();
+        let node_rides_lines = HashMap::new();
+        // Contained agent IDs are unioned into `temporary_agent_ids` by `TenantServiceSnapshot::load`.
+        let restricted_agent_ids = HashSet::from([agent_id_of(&contained)]);
+        let gateway_capable = HashSet::from([agent_id_of(&gw)]);
+        let empty_edges = HashMap::new();
+        let lines = business_isolation::Lines::default();
+
+        // 1. Contained node receives NO compiled service map (discovers ZERO tenant services).
+        let contained_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &contained,
+            recipient_src: node_sources.get(&contained.id.unwrap()).unwrap(),
+            recipient_zone: None,
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &restricted_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_edges,
+            revision: 15,
+            now,
+        });
+        assert!(
+            contained_msg.is_none(),
+            "externally contained node must receive NO compiled org service map"
+        );
+
+        // 2. Gateway's `allowed_source_ips` includes gw + trusted, NEVER contained.
+        let gw_msg = compile_service_map_for_node(&ServiceCompileContext {
+            recipient: &gw,
+            recipient_src: node_sources.get(&gw.id.unwrap()).unwrap(),
+            recipient_zone: None,
+            recipient_rides_lines: false,
+            services: std::slice::from_ref(&svc),
+            active_nodes: &active_nodes,
+            node_sources: &node_sources,
+            node_zones: &node_zones,
+            node_rides_lines: &node_rides_lines,
+            acl: &AclCtx::off(),
+            iso: business_isolation::Mode::Off,
+            lines: &lines,
+            temporary_agent_ids: &restricted_agent_ids,
+            gateway_capable_agent_ids: &gateway_capable,
+            public_ingress_edges: &empty_edges,
+            revision: 15,
+            now,
+        })
+        .unwrap();
+        match gw_msg {
+            ServerMsg::OverlayServiceMap { services, .. } => {
+                assert_eq!(services.len(), 1);
+                assert_eq!(
+                    services[0].allowed_source_ips,
+                    vec!["100.65.73.10".to_string(), "100.65.73.11".to_string()],
+                    "gateway must exclude externally contained node's overlay IP"
                 );
             }
             other => panic!("unexpected msg: {other:?}"),

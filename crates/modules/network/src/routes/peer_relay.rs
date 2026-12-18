@@ -308,6 +308,16 @@ pub async fn set_policy(
     // cross-tenant read — and LIVE: an org-relay approval is a gate on a
     // device that serves, and a removed one serves nothing (#1821).
     let agent = state.fleet.agents.find_live_in_tenant(tid, aid).await?;
+    if requested.serve
+        && meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ms_truncated())
+            .await?
+    {
+        return Err(ApiError::Conflict(
+            "Externally contained (receive-only) devices cannot serve as org or backbone relays; \
+             restore device trust after all external shares and invitations end"
+                .into(),
+        ));
+    }
     // Static endpoints are server-pushed probe targets that every device in
     // the tenant will dial as SYSTEM/root: public `ip:port` literals only
     // (spec §5, SSRF). Checked before the decision so a refused body never

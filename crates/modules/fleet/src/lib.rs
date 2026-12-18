@@ -805,7 +805,9 @@ impl Module for FleetState {
                 put(remote_config::set_desired_config),
             )
             // FR-139 — mark or unmark an agent (permanent or invited) as a GPU server.
-            .route("/{agent_id}/gpu-server", put(gpu::routes::set_gpu_server));
+            .route("/{agent_id}/gpu-server", put(gpu::routes::set_gpu_server))
+            // External-Access Zero-Trust Containment — explicit owner/admin trust restore.
+            .route("/{agent_id}/restore-trust", post(agent::restore_trust));
 
         // FR-139 — GPU fleet overview, history, per-user GPU·h, alert rules, and bot channels.
         let gpu_routes = Router::new()
@@ -1149,6 +1151,16 @@ impl Module for FleetState {
                         "deleted_at IS NULL",
                     ),
                     partial_index("idx_agents_tenant_live", &["tenant_id"], "deleted_at IS NULL"),
+                    partial_index(
+                        "idx_agents_external_contained",
+                        &["tenant_id"],
+                        "external_contained = TRUE AND deleted_at IS NULL",
+                    ),
+                    partial_index(
+                        "idx_agents_machine_id",
+                        &["machine_id"],
+                        "machine_id <> '' AND deleted_at IS NULL",
+                    ),
                 ],
                 retention: None,
             },

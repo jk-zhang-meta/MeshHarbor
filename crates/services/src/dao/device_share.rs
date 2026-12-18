@@ -29,6 +29,16 @@ impl DeviceShareDao {
     }
 
     pub async fn insert(&self, grant: &DeviceShareGrant) -> DaoResult<ObjectId> {
+        Self::insert_on(self.db.pool(), grant).await
+    }
+
+    /// Executor-generic variant of [`DeviceShareDao::insert`] so callers can
+    /// insert the grant inside a caller-managed PostgreSQL transaction holding
+    /// the host-family `FOR UPDATE` containment lock (R3-#5).
+    pub async fn insert_on<'e, E>(exec: E, grant: &DeviceShareGrant) -> DaoResult<ObjectId>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let id = grant.id.unwrap_or_else(ObjectId::new);
         let permissions_json = PgDaoHelpers::to_jsonb(&grant.permissions)?;
         let tcp_ports: Vec<i32> = grant.tcp_ports.iter().map(|&p| i32::from(p)).collect();
@@ -54,7 +64,7 @@ impl DeviceShareDao {
         .bind(grant.revoked_at)
         .bind(revision)
         .bind(grant.ssh_account.as_deref())
-        .execute(self.db.pool())
+        .execute(exec)
         .await
         .map_err(map_pg_err)?;
 
@@ -122,6 +132,73 @@ impl DeviceShareDao {
             .await
             .map_err(map_pg_err)?;
         rows.iter().map(row_to_grant).collect()
+    }
+
+    /// Return `true` iff `device_id` has at least one currently active
+    /// (unrevoked, unexpired) share grant at `now`.
+    pub async fn has_active_for_device(
+        &self,
+        device_id: ObjectId,
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM device_share_grants \
+                 WHERE device_id = $1 \
+                   AND revoked_at IS NULL \
+                   AND created_at <= $2 \
+                   AND expires_at > $2 \
+             )",
+        )
+        .bind(device_id)
+        .bind(now)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(exists)
+    }
+
+    /// Return `true` iff ANY device in `device_ids` has at least one currently
+    /// active (unrevoked, unexpired) share grant at `now`.
+    pub async fn has_active_for_devices(
+        &self,
+        device_ids: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool> {
+        Self::has_active_for_devices_on(self.db.pool(), device_ids, now).await
+    }
+
+    /// Executor-generic variant of [`DeviceShareDao::has_active_for_devices`]
+    /// so transactional containment checks evaluate active share grants under
+    /// the same PostgreSQL transaction lock.
+    pub async fn has_active_for_devices_on<'e, E>(
+        exec: E,
+        device_ids: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if device_ids.is_empty() {
+            return Ok(false);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM device_share_grants \
+                 WHERE device_id = ANY($1) \
+                   AND revoked_at IS NULL \
+                   AND created_at <= $2 \
+                   AND expires_at > $2 \
+             )",
+        )
+        .bind(device_ids)
+        .bind(now)
+        .fetch_one(exec)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(exists)
     }
 
     /// All currently active (unrevoked, unexpired) grants across a batch of devices.

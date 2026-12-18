@@ -1350,6 +1350,7 @@ pub async fn maybe_start(
         };
 
     let disk_sink = crate::overlay_cache::snapshot_sink(config_path, cfg, &keypair);
+    let dir_config_path = config_path.to_path_buf();
     let dir_key = org_key.clone();
     let dir_tenant = cfg.tenant_id.clone();
     let dir_agent = cfg.agent_id.clone();
@@ -1360,11 +1361,51 @@ pub async fn maybe_start(
     let kwg_runtime_gen = kwg_runtime_guard.as_ref().map(|g| g.runtime_gen());
     let snapshot_sink: Option<tunnel_core::overlay::runtime::NetmapSnapshotSink> =
         Some(Arc::new(move |snap| {
+            let mut containment_allowed = true;
+            if snap.authoritative {
+                if snap.network.self_receive_only {
+                    if crate::overlay_cache::accept_containment_revision(
+                        &dir_key,
+                        snap.auth_revision,
+                        true,
+                    ) {
+                        crate::p2pctl::set_org_receive_only(&dir_key, true);
+                        crate::p2pctl::purge_all_offline_caps();
+                        crate::overlay_cache::purge_and_suspend_receive_only(
+                            &dir_config_path,
+                            &dir_key,
+                            &dir_tenant,
+                        );
+                        crate::kwg_fastlane::engage_receive_only_containment();
+                    }
+                } else if crate::overlay_cache::accept_containment_revision(
+                    &dir_key,
+                    snap.auth_revision,
+                    false,
+                ) {
+                    crate::p2pctl::set_org_receive_only(&dir_key, false);
+                    crate::overlay_cache::clear_receive_only_for_org(&dir_config_path, &dir_key);
+                    crate::overlay_cache::reconcile_receive_only_markers_from_config(
+                        &dir_config_path,
+                    );
+                } else {
+                    containment_allowed = false;
+                }
+            }
+            if !containment_allowed {
+                warn!(
+                    org = %dir_key,
+                    auth_revision = snap.auth_revision,
+                    "overlay: ignoring stale authoritative snapshot that attempted to clear receive-only containment"
+                );
+                return;
+            }
             if let Some(rgen) = kwg_runtime_gen {
                 crate::kwg_fastlane::update_netmap_for_gen(
                     &dir_key,
                     rgen,
                     &snap.self_ip,
+                    snap.network.self_receive_only,
                     &snap.peers,
                 );
             }

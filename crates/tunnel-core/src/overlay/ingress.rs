@@ -427,8 +427,16 @@ const FLOWS_PER_SHARD: usize = 4096;
 /// How long a UDP flow or ICMP echo this node sent keeps admitting replies
 /// after its last outbound packet.
 pub const REPLY_FLOW_IDLE_MS: u64 = 120_000;
+/// How long an unacknowledged locally-initiated TCP SYN waits for SYN-ACK.
+pub const REPLY_FLOW_TCP_SYN_MS: u64 = 120_000;
+/// How long an established locally-initiated TCP flow keeps admitting replies
+/// (e.g. interactive SSH or slow HTTP/DB queries) across idle pauses.
+pub const REPLY_FLOW_TCP_ESTABLISHED_MS: u64 = 1_800_000;
+/// Short closing grace window once either side sends FIN so final FIN/ACK
+/// handshakes complete without allowing a peer to hold the tuple open forever.
+pub const REPLY_FLOW_TCP_CLOSING_MS: u64 = 30_000;
 
-/// One flow from this node's side: UDP ports, or an ICMP echo identifier
+/// One flow from this node's side: TCP/UDP ports, or an ICMP echo identifier
 /// (`remote_id` 0).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -439,22 +447,58 @@ struct FlowKey {
     remote_id: u16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowState {
+    /// UDP or ICMP echo request/reply (`REPLY_FLOW_IDLE_MS`).
+    Datagram,
+    /// Outbound TCP bare SYN awaiting peer SYN-ACK (`REPLY_FLOW_TCP_SYN_MS`).
+    TcpSynSent,
+    /// Established outbound TCP connection (`REPLY_FLOW_TCP_ESTABLISHED_MS`).
+    TcpEstablished,
+    /// Closing TCP connection after FIN from either side (`REPLY_FLOW_TCP_CLOSING_MS`).
+    TcpClosing,
+}
+
+#[derive(Clone, Copy)]
+struct FlowEntry {
+    last_seen_ms: u64,
+    state: FlowState,
+}
+
+impl FlowEntry {
+    fn ttl_ms(self) -> u64 {
+        match self.state {
+            FlowState::Datagram => REPLY_FLOW_IDLE_MS,
+            FlowState::TcpSynSent => REPLY_FLOW_TCP_SYN_MS,
+            FlowState::TcpEstablished => REPLY_FLOW_TCP_ESTABLISHED_MS,
+            FlowState::TcpClosing => REPLY_FLOW_TCP_CLOSING_MS,
+        }
+    }
+
+    fn is_live(self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_seen_ms) < self.ttl_ms()
+    }
+}
+
 fn u16_at(packet: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*packet.get(at)?, *packet.get(at + 1)?]))
 }
 
 /// The TCP/UDP flows and ICMP echoes this node sent toward peers whose ingress
-/// the tenant's ACL governs, so their replies are not judged as new traffic.
-/// Bounded: a full shard drops what has gone idle, and is emptied if that is
-/// not enough (a forgotten flow's replies are judged by the rules again, so
-/// the bound fails closed).
+/// the tenant's ACL or external containment governs, so their replies are not
+/// judged as new traffic. Bounded: a full shard drops what has gone idle, and
+/// is emptied if that is not enough (a forgotten flow's replies are judged by
+/// the rules again, so the bound fails closed).
 #[derive(Default)]
 pub struct ReplyFlows {
-    shards: [std::sync::Mutex<std::collections::HashMap<FlowKey, u64>>; FLOW_SHARDS],
+    shards: [std::sync::Mutex<std::collections::HashMap<FlowKey, FlowEntry>>; FLOW_SHARDS],
 }
 
 impl ReplyFlows {
-    fn shard(&self, key: &FlowKey) -> &std::sync::Mutex<std::collections::HashMap<FlowKey, u64>> {
+    fn shard(
+        &self,
+        key: &FlowKey,
+    ) -> &std::sync::Mutex<std::collections::HashMap<FlowKey, FlowEntry>> {
         use std::hash::{BuildHasher, BuildHasherDefault};
         let h = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
             .hash_one(key);
@@ -497,23 +541,77 @@ impl ReplyFlows {
         };
         let mut m = self.shard(&key).lock().unwrap();
         if m.len() >= FLOWS_PER_SHARD && !m.contains_key(&key) {
-            m.retain(|_, at| now_ms.saturating_sub(*at) < REPLY_FLOW_IDLE_MS);
+            m.retain(|_, entry| entry.is_live(now_ms));
             if m.len() >= FLOWS_PER_SHARD {
                 m.clear();
             }
         }
-        // Only this node's bare SYN may create a TCP reply admission. Its
-        // later outbound packets refresh it, but a SYN-ACK to an inbound
-        // invitation flow must never manufacture a bypass of that grant.
-        if nh == 6
-            && !m.contains_key(&key)
-            && packet
-                .get(off + 13)
-                .is_none_or(|flags| flags & 0x12 != 0x02)
-        {
+        if nh == 6 {
+            let Some(&flags) = packet.get(off + 13) else {
+                return;
+            };
+            // Outbound RST tears down the tracked TCP flow immediately.
+            if flags & 0x04 != 0 {
+                m.remove(&key);
+                return;
+            }
+            let existing = m.get(&key).copied().filter(|e| e.is_live(now_ms));
+            match existing {
+                None => {
+                    // Only this node's bare SYN (SYN=1, ACK=0) may create a TCP
+                    // reply admission. A SYN-ACK to an inbound invitation flow
+                    // must never manufacture a bypass of that grant.
+                    if flags & 0x12 != 0x02 {
+                        m.remove(&key);
+                        return;
+                    }
+                    m.insert(
+                        key,
+                        FlowEntry {
+                            last_seen_ms: now_ms,
+                            state: FlowState::TcpSynSent,
+                        },
+                    );
+                }
+                Some(prev) => {
+                    let next_state = if flags & 0x01 != 0 {
+                        FlowState::TcpClosing
+                    } else if flags & 0x12 == 0x02 {
+                        // Retransmitted bare SYN (or fresh SYN reusing an old closing tuple).
+                        FlowState::TcpSynSent
+                    } else if prev.state == FlowState::TcpClosing {
+                        // Never reopen a closing flow on trailing outbound ACKs.
+                        FlowState::TcpClosing
+                    } else if flags & 0x10 != 0 {
+                        FlowState::TcpEstablished
+                    } else {
+                        prev.state
+                    };
+                    let next_ts = if prev.state == FlowState::TcpClosing
+                        && next_state == FlowState::TcpClosing
+                    {
+                        prev.last_seen_ms
+                    } else {
+                        now_ms
+                    };
+                    m.insert(
+                        key,
+                        FlowEntry {
+                            last_seen_ms: next_ts,
+                            state: next_state,
+                        },
+                    );
+                }
+            }
             return;
         }
-        m.insert(key, now_ms);
+        m.insert(
+            key,
+            FlowEntry {
+                last_seen_ms: now_ms,
+                state: FlowState::Datagram,
+            },
+        );
     }
 
     fn admits(&self, key: FlowKey, now_ms: u64) -> bool {
@@ -521,7 +619,165 @@ impl ReplyFlows {
             .lock()
             .unwrap()
             .get(&key)
-            .is_some_and(|at| now_ms.saturating_sub(*at) < REPLY_FLOW_IDLE_MS)
+            .is_some_and(|entry| entry.is_live(now_ms))
+    }
+
+    /// Admit an inbound non-bare-SYN TCP segment for an already locally-initiated
+    /// flow, advancing `TcpSynSent -> TcpEstablished`, refreshing established
+    /// bidirectional idle TTL (`REPLY_FLOW_TCP_ESTABLISHED_MS`), shrinking TTL to
+    /// `REPLY_FLOW_TCP_CLOSING_MS` on FIN (without extending closing deadline on
+    /// subsequent inbound packets), and removing the entry immediately on RST.
+    fn admits_tcp_reply(&self, key: FlowKey, flags: u8, now_ms: u64) -> bool {
+        let mut m = self.shard(&key).lock().unwrap();
+        let Some(entry) = m.get_mut(&key) else {
+            return false;
+        };
+        if !entry.is_live(now_ms) {
+            m.remove(&key);
+            return false;
+        }
+        // Admit the peer's RST so the local TCP stack closes cleanly, then evict
+        // immediately so no further packets pass on the reset 4-tuple.
+        if flags & 0x04 != 0 {
+            m.remove(&key);
+            return true;
+        }
+        if flags & 0x01 != 0 {
+            if entry.state != FlowState::TcpClosing {
+                entry.state = FlowState::TcpClosing;
+                entry.last_seen_ms = now_ms;
+            }
+            return true;
+        }
+        match entry.state {
+            FlowState::TcpSynSent => {
+                entry.state = FlowState::TcpEstablished;
+                entry.last_seen_ms = now_ms;
+            }
+            FlowState::TcpEstablished => {
+                entry.last_seen_ms = now_ms;
+            }
+            FlowState::TcpClosing | FlowState::Datagram => {
+                // Never allow inbound packets to extend a closing flow past its
+                // short closing grace window.
+            }
+        }
+        true
+    }
+
+    /// Whether this node has any active (non-idle) outbound flow toward `remote`.
+    /// Used by [`strict_reply_admitted`] so PMTUD ICMP errors pass only for peers
+    /// we are actively communicating with.
+    pub fn has_any_for_remote(&self, remote: IpAddr, now_ms: u64) -> bool {
+        self.shards.iter().any(|shard| {
+            shard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(k, entry)| k.remote == remote && entry.is_live(now_ms))
+        })
+    }
+
+    /// Evict all tracked outbound flows whose remote address matches `pred`.
+    /// Called when a peer transitions to `reply_only_peer == true` or its
+    /// `origin_exposure_epoch` increases so pre-containment flows cannot linger.
+    pub fn clear_matching<F>(&self, mut pred: F)
+    where
+        F: FnMut(IpAddr) -> bool,
+    {
+        for shard in &self.shards {
+            shard.lock().unwrap().retain(|k, _| !pred(k.remote));
+        }
+    }
+}
+
+/// Strict reply-only admission for externally contained peers (`reply_only_peer == true`).
+///
+/// Unlike [`admitted_reply`], this:
+/// - Requires TCP replies (non-bare-SYN) to match an explicit outbound flow recorded
+///   in [`ReplyFlows`] (started by a bare SYN from this node), so pre-containment
+///   connections and unsolicited ACK/RST probes are unconditionally dropped once flows
+///   are cleared or absent.
+/// - Keeps established TCP connections alive across long idle pauses
+///   ([`REPLY_FLOW_TCP_ESTABLISHED_MS`]), shrinks to [`REPLY_FLOW_TCP_CLOSING_MS`] on
+///   FIN, and removes immediately on RST.
+/// - Drops ALL unsolicited ICMP/ICMPv6 echo requests (types 8 / 128).
+/// - Admits UDP and ICMP/ICMPv6 echo replies ONLY for fresh locally-initiated flows
+///   ([`REPLY_FLOW_IDLE_MS`]), and PMTUD ICMP errors ONLY when an active flow to
+///   `remote` exists.
+pub fn strict_reply_admitted(packet: &[u8], flows: &ReplyFlows, now_ms: u64) -> bool {
+    let Some((nh, Some(off))) = l4_header(packet) else {
+        return false;
+    };
+    let (Some(remote), Some(local)) = (src_ip_of(packet), dst_ip_of(packet)) else {
+        return false;
+    };
+    match nh {
+        6 => {
+            let Some(&flags) = packet.get(off + 13) else {
+                return false;
+            };
+            // Reject unsolicited bare SYN (SYN=1, ACK=0).
+            if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                return false;
+            }
+            match (u16_at(packet, off), u16_at(packet, off + 2)) {
+                (Some(remote_id), Some(local_id)) => flows.admits_tcp_reply(
+                    FlowKey {
+                        proto: 6,
+                        local,
+                        remote,
+                        local_id,
+                        remote_id,
+                    },
+                    flags,
+                    now_ms,
+                ),
+                _ => false,
+            }
+        }
+        17 => match (u16_at(packet, off), u16_at(packet, off + 2)) {
+            (Some(remote_id), Some(local_id)) => flows.admits(
+                FlowKey {
+                    proto: 17,
+                    local,
+                    remote,
+                    local_id,
+                    remote_id,
+                },
+                now_ms,
+            ),
+            _ => false,
+        },
+        1 | 58 => {
+            let Some(&ty) = packet.get(off) else {
+                return false;
+            };
+            let (request, reply, errors): (u8, u8, &[u8]) = if nh == 1 {
+                (8, 0, &[3, 11, 12])
+            } else {
+                (128, 129, &[1, 2, 3, 4])
+            };
+            if ty == request {
+                false
+            } else if ty == reply {
+                u16_at(packet, off + 4).is_some_and(|id| {
+                    flows.admits(
+                        FlowKey {
+                            proto: nh,
+                            local,
+                            remote,
+                            local_id: id,
+                            remote_id: 0,
+                        },
+                        now_ms,
+                    )
+                })
+            } else {
+                errors.contains(&ty) && flows.has_any_for_remote(remote, now_ms)
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1348,5 +1604,152 @@ mod tests {
         assert!(!compiled.permits_at(v4_in, Some(&https), 500));
         assert!(compiled.permits_at(v6_in, Some(&dns), 999));
         assert!(!compiled.permits_at(v6_in, Some(&dns), 1_000));
+    }
+
+    /// Regression test for Codex R2 P1-7:
+    /// Established locally-initiated TCP flows (`A -> B`) MUST keep admitting
+    /// replies across idle pauses > 120 s (up to `REPLY_FLOW_TCP_ESTABLISHED_MS`,
+    /// refreshed bidirectionally), shrink to `REPLY_FLOW_TCP_CLOSING_MS` on FIN
+    /// without inbound extension, evict immediately on RST, drop unsolicited
+    /// SYN/ACK/RST, keep UDP/ICMP at 120 s, and clear immediately on `clear_matching`.
+    #[test]
+    fn strict_reply_tcp_established_survives_past_120s_and_honors_fin_rst_and_epoch_clear() {
+        let flows = ReplyFlows::default();
+        let peer_ip = IpAddr::from(PEER);
+
+        // 1. Unsolicited inbound SYN, ACK, FIN, RST on unknown tuple MUST be dropped.
+        for flags in [0x02u8, 0x10, 0x11, 0x04, 0x12] {
+            let p = pkt4(6, PEER, ME, &tcp(22, 51000, flags));
+            assert!(
+                !strict_reply_admitted(&p, &flows, 1_000),
+                "unsolicited TCP flags=0x{flags:02x} must drop"
+            );
+        }
+
+        // 2. Non-SYN outbound (e.g. SYN-ACK) MUST NOT create a reply admission.
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51000, 22, 0x12)), 1_000);
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x10)),
+            &flows,
+            1_100
+        ));
+
+        // 3. Bare outbound SYN establishes flow upon inbound SYN-ACK and survives
+        //    quiet pauses well past 120 s (e.g. 180 s and 600 s).
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51000, 22, 0x02)), 1_000);
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x12)),
+            &flows,
+            1_050
+        ));
+        // Quiet for 180 s (> 120 s UDP/ICMP TTL) -> legitimate SSH/HTTP reply passes!
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x18)),
+            &flows,
+            181_050
+        ));
+        // Quiet for another 600 s (10 minutes) -> still passes and refreshes idle timer!
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x18)),
+            &flows,
+            781_050
+        ));
+        // Unsolicited bare SYN even on the same tuple is still unconditionally dropped.
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x02)),
+            &flows,
+            781_100
+        ));
+        // Exceeding `REPLY_FLOW_TCP_ESTABLISHED_MS` (1800 s) expires cleanly.
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51000, 0x10)),
+            &flows,
+            781_050 + REPLY_FLOW_TCP_ESTABLISHED_MS
+        ));
+
+        // 4. Inbound FIN shrinks TTL to 30 s and trailing inbound ACKs CANNOT extend it.
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51001, 22, 0x02)), 10_000);
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51001, 0x12)),
+            &flows,
+            10_050
+        ));
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51001, 0x11)), // FIN+ACK at t=20_000
+            &flows,
+            20_000
+        ));
+        // Inside 30 s closing window -> admitted, without extending deadline!
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51001, 0x10)),
+            &flows,
+            45_000
+        ));
+        // Past 20_000 + 30_000 = 50_000 -> dropped even though packet arrived at 45_000!
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51001, 0x10)),
+            &flows,
+            50_000
+        ));
+
+        // 5. Inbound RST admits the RST once to close local socket, then evicts immediately.
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51002, 22, 0x02)), 10_000);
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51002, 0x12)),
+            &flows,
+            10_050
+        ));
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51002, 0x04)),
+            &flows,
+            15_000
+        ));
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51002, 0x10)),
+            &flows,
+            15_001
+        ));
+
+        // 6. Outbound RST evicts immediately.
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51003, 22, 0x02)), 10_000);
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51003, 0x12)),
+            &flows,
+            10_050
+        ));
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51003, 22, 0x04)), 12_000);
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51003, 0x10)),
+            &flows,
+            12_001
+        ));
+
+        // 7. UDP remains strictly bounded to REPLY_FLOW_IDLE_MS (120 s).
+        flows.note_outbound(&pkt4(17, ME, PEER, &udp(52000, 5353)), 10_000);
+        assert!(strict_reply_admitted(
+            &pkt4(17, PEER, ME, &udp(5353, 52000)),
+            &flows,
+            10_000 + REPLY_FLOW_IDLE_MS - 1
+        ));
+        assert!(!strict_reply_admitted(
+            &pkt4(17, PEER, ME, &udp(5353, 52000)),
+            &flows,
+            10_000 + REPLY_FLOW_IDLE_MS
+        ));
+
+        // 8. `clear_matching` (containment activation / exposure epoch bump) immediately
+        //    evicts even fresh established TCP flows.
+        flows.note_outbound(&pkt4(6, ME, PEER, &tcp(51004, 22, 0x02)), 10_000);
+        assert!(strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51004, 0x12)),
+            &flows,
+            10_050
+        ));
+        flows.clear_matching(|ip| ip == peer_ip);
+        assert!(!strict_reply_admitted(
+            &pkt4(6, PEER, ME, &tcp(22, 51004, 0x10)),
+            &flows,
+            10_100
+        ));
     }
 }

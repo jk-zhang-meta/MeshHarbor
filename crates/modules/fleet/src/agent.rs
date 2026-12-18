@@ -309,6 +309,31 @@ pub async fn enroll_agent(
                 .to_string(),
         ));
     }
+    // External-Access Zero-Trust Containment: refuse enrolling an external
+    // device invitation on a physical machine whose existing host-family
+    // enrollment holds an active infrastructure role (relay, router, VPN,
+    // managed-forward ingress, public-ingress edge).
+    if invite.is_some() && !body.machine_id.trim().is_empty() {
+        let sibling_ids = state
+            .agents
+            .find_sibling_ids_by_machine_id(&body.machine_id)
+            .await?;
+        if !sibling_ids.is_empty() {
+            let mut family = Vec::new();
+            for sid in sibling_ids {
+                for fid in
+                    meshharbor_core::containment::collect_host_family_agent_ids(&state.core, sid)
+                        .await?
+                {
+                    if !family.contains(&fid) {
+                        family.push(fid);
+                    }
+                }
+            }
+            meshharbor_core::containment::check_infrastructure_role_conflict(&state.core, &family)
+                .await?;
+        }
+    }
     // Account authority cannot impersonate a physical host that holds an
     // invitation or a proof-linked host role, even through personal login.
     if let Some(a) = &existing {
@@ -620,6 +645,53 @@ pub async fn enroll_agent(
             .agents
             .set_public_ip_if_missing(tid, agent_id, &ip.to_string())
             .await;
+    }
+    // External-Access Zero-Trust Containment:
+    // - Every device-invite enrollment persistently places the ENTIRE physical
+    //   host family (the new invited enrollment AND any sibling enrollments
+    //   sharing `machine_id` or `device_invites.hosts`) into ReceiveOnly
+    //   containment (`external_contained = TRUE`, `can_originate = false`).
+    // - Any fresh enrollment on a host that already has a contained sibling
+    //   inherits containment immediately (overriding personal_device
+    //   `can_originate = true`).
+    let now_contain = now_ms_truncated();
+    let should_contain = invite.is_some()
+        || meshharbor_core::containment::is_agent_contained(&state.core, agent_id, now_contain)
+            .await?;
+    if should_contain {
+        let contained_pairs = if invite.is_some() {
+            meshharbor_core::containment::engage_host_family_containment(
+                &state.core,
+                agent_id,
+                "device_invite_enroll",
+                now_contain,
+            )
+            .await?
+        } else {
+            // Inheriting containment from an already-contained sibling only
+            // transitions newly uncontained enrollments so already-contained
+            // siblings keep their exposure epoch and active `A -> B` flows.
+            meshharbor_core::containment::ensure_host_family_containment(
+                &state.core,
+                agent_id,
+                "host_family_inherit",
+                now_contain,
+            )
+            .await?
+        };
+        for &(cid, ctid) in &contained_pairs {
+            crate::invalidate_agent_row_cluster(&state, ctid, cid).await;
+        }
+        for &(cid, ctid) in &contained_pairs {
+            if let Err(e) = state.hooks.agent_access_changed(ctid, cid).await {
+                tracing::warn!(
+                    agent = %cid,
+                    tenant = %ctid,
+                    error = %e,
+                    "enroll: host-family containment refresh failed"
+                );
+            }
+        }
     }
     // FR-104 — which token enrolled this device, so an `anchor: true` token
     // can anchor exactly this one afterwards. Best-effort: a failure here
@@ -1139,6 +1211,19 @@ pub struct AgentResponse {
     /// devices so the Devices page can hint "4x A100 detected — mark as GPU server").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
+    /// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_contained: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub external_exposure_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_contained_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_contained_reason: Option<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// FR-40 — one device's overlay-key rotation as the dashboard reads it:
@@ -1768,6 +1853,20 @@ pub async fn update_agent(
     }
     if let Some(routes) = body.routes {
         let normalized = normalize_routes(routes)?;
+        if !normalized.is_empty()
+            && meshharbor_core::containment::is_agent_contained(
+                &state.core,
+                aid,
+                now_ms_truncated(),
+            )
+            .await?
+        {
+            return Err(ApiError::Conflict(
+                "Externally contained (receive-only) devices cannot serve as subnet routers; \
+                 restore device trust after all external shares and invitations end"
+                    .into(),
+            ));
+        }
         state.agents.update_routes(tid, aid, &normalized).await?;
     }
     crate::invalidate_agent_row_cluster(&state, tid, aid).await;
@@ -2396,7 +2495,155 @@ fn to_agent_response(
         default_route_vpn,
         gpu_server: a.gpu_server,
         gpu_inventory: a.gpu_inventory,
+        external_contained: a.external_contained,
+        external_exposure_epoch: a.external_exposure_epoch,
+        external_contained_at: a.external_contained_at.map(fmt_dt),
+        external_contained_reason: a.external_contained_reason,
     }
+}
+
+/// `POST /api/tenant/{tenant_id}/agent/{agent_id}/restore-trust` — explicit
+/// owner-or-platform-admin trust restoration for a persistently contained
+/// (`DeviceTrust::ReceiveOnly`) device.
+///
+/// Security invariants:
+/// 1. Requires `AuthUser` (NEVER callable by an agent token!).
+/// 2. Requires either device ownership (`agent.owner_user_id == auth.user_id`
+///    plus active org membership) OR platform admin.
+/// 3. Refuses (`409 Conflict`) if ANY active `device_share_grants` OR ANY
+///    live/pending `device_invites` row still exists for this device or its
+///    physical `host_family`.
+/// 4. Clears `external_contained = FALSE`, bumps `external_exposure_epoch += 1`
+///    (invalidating pre-restoration offline caps), keeps `can_originate = false`
+///    until explicitly re-enabled, and triggers immediate network re-fanout.
+pub async fn restore_trust(
+    State(state): State<FleetState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tid = ObjectId::parse_str(&tenant_id)
+        .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
+    let aid = ObjectId::parse_str(&agent_id)
+        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
+
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let tenant = state.tenants.find_by_id(tid).await?;
+    if tenant.deleted_at.is_some() || tenant.is_archived {
+        return Err(ApiError::Forbidden("Organization is unavailable".into()));
+    }
+    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if !is_padmin {
+        if agent.owner_user_id != auth.user_id {
+            return Err(ApiError::Forbidden(
+                "Only the device owner or a platform administrator may restore device trust".into(),
+            ));
+        }
+        if !state.tenants.is_member(tid, auth.user_id).await? {
+            return Err(ApiError::Forbidden(
+                "Device owner no longer belongs to this organization".into(),
+            ));
+        }
+    }
+
+    let now = now_ms_truncated();
+    // Atomically lock the entire physical host family in sorted-id order,
+    // verify zero active shares/invites and sibling ownership under the lock,
+    // clear `external_contained = FALSE` across ALL eligible enrollments in ONE
+    // PostgreSQL transaction, and COMMIT before any cache invalidation or
+    // overlay authority refresh runs (P1-4 + P1-5).
+    let restore = meshharbor_core::containment::restore_host_family_trust(
+        &state.core,
+        aid,
+        tid,
+        auth.user_id,
+        is_padmin,
+        now,
+    )
+    .await?;
+
+    fanout_post_commit_host_family_refresh(
+        &restore.refresh_pairs,
+        |rtid, rid| {
+            let st = state.clone();
+            async move {
+                crate::invalidate_agent_row_cluster(&st, rtid, rid).await;
+            }
+        },
+        |rtid, rid| {
+            let st = state.clone();
+            async move { st.hooks.agent_access_changed(rtid, rid).await }
+        },
+    )
+    .await
+    .map_err(|(rid, rtid, e)| {
+        tracing::error!(
+            agent = %rid,
+            tenant = %rtid,
+            error = %e,
+            "restore-trust: network authority refresh failed"
+        );
+        ApiError::ServiceUnavailable(
+            "Device trust updated but network authority refresh failed; please retry".into(),
+        )
+    })?;
+
+    let restored_ids: Vec<String> = restore
+        .restored_pairs
+        .iter()
+        .map(|(rid, _)| rid.to_hex())
+        .collect();
+
+    let updated = state.agents.find_live_in_tenant(tid, aid).await?;
+    tracing::info!(
+        tenant = %tid,
+        agent = %aid,
+        actor = %auth.user_id,
+        epoch = updated.external_exposure_epoch,
+        restored = restored_ids.len(),
+        refreshed = restore.refresh_pairs.len(),
+        "containment: external trust restored atomically across host family (can_originate remains disabled)"
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "agent_id": aid.to_hex(),
+        "external_contained": updated.external_contained,
+        "external_exposure_epoch": updated.external_exposure_epoch,
+        "restored_agent_ids": restored_ids,
+    })))
+}
+
+/// Post-commit host-family fanout helper:
+/// 1. Deduplicates `(agent_id, tenant_id)` pairs while preserving order.
+/// 2. Invalidates cluster caches for EVERY affected pair BEFORE triggering ANY
+///    network authority refresh.
+/// 3. Refreshes EVERY deduplicated affected tenant/enrollment only after the
+///    entire host family has committed and invalidated caches.
+async fn fanout_post_commit_host_family_refresh<FInv, FInvFut, FRef, FRefFut, E>(
+    pairs: &[(ObjectId, ObjectId)],
+    mut invalidate: FInv,
+    mut refresh: FRef,
+) -> Result<Vec<(ObjectId, ObjectId)>, (ObjectId, ObjectId, E)>
+where
+    FInv: FnMut(ObjectId, ObjectId) -> FInvFut,
+    FInvFut: std::future::Future<Output = ()>,
+    FRef: FnMut(ObjectId, ObjectId) -> FRefFut,
+    FRefFut: std::future::Future<Output = Result<(), E>>,
+{
+    let mut seen: std::collections::HashSet<(ObjectId, ObjectId)> =
+        std::collections::HashSet::with_capacity(pairs.len());
+    let mut unique: Vec<(ObjectId, ObjectId)> = Vec::with_capacity(pairs.len());
+    for &pair in pairs {
+        if seen.insert(pair) {
+            unique.push(pair);
+        }
+    }
+    for &(rid, rtid) in &unique {
+        invalidate(rtid, rid).await;
+    }
+    for &(rid, rtid) in &unique {
+        refresh(rtid, rid).await.map_err(|e| (rid, rtid, e))?;
+    }
+    Ok(unique)
 }
 
 /// FR-94 — [`meshharbor_remote_control::models::ExecAnchor`] as the API shows
@@ -2971,6 +3218,10 @@ mod geo_serialization_tests {
             default_route_vpn: false,
             gpu_server: false,
             gpu_inventory: None,
+            external_contained: false,
+            external_exposure_epoch: 0,
+            external_contained_at: None,
+            external_contained_reason: None,
         }
     }
 
@@ -3042,5 +3293,67 @@ mod geo_serialization_tests {
         assert!(super::resolve_agent_list_scope(true, Some("all")).unwrap());
         assert!(!super::resolve_agent_list_scope(true, Some("tenant")).unwrap());
         assert!(super::resolve_agent_list_scope(true, Some("bogus")).is_err());
+    }
+
+    #[tokio::test]
+    async fn p1_4_restore_trust_invalidates_and_refreshes_all_tenants_post_commit_deduped() {
+        use meshharbor_id::ObjectId;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let t1 = ObjectId::new();
+        let t2 = ObjectId::new();
+        let a1 = ObjectId::new();
+        let a2 = ObjectId::new();
+
+        // Simulate committed DB state after single atomic batch restore tx:
+        // BOTH A1 and A2 are already `external_contained = false` before fanout starts.
+        let committed_contained = Arc::new(Mutex::new(HashMap::from([(a1, false), (a2, false)])));
+        let events: Arc<Mutex<Vec<(&'static str, ObjectId, ObjectId)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let input = vec![(a1, t1), (a2, t2), (a1, t1)];
+        let events_inv = Arc::clone(&events);
+        let events_ref = Arc::clone(&events);
+        let db_ref = Arc::clone(&committed_contained);
+
+        let unique = super::fanout_post_commit_host_family_refresh(
+            &input,
+            move |rtid, rid| {
+                let events_inv = Arc::clone(&events_inv);
+                async move {
+                    events_inv.lock().unwrap().push(("invalidate", rtid, rid));
+                }
+            },
+            move |rtid, rid| {
+                let events_ref = Arc::clone(&events_ref);
+                let db_ref = Arc::clone(&db_ref);
+                async move {
+                    // During EVERY tenant refresh (including the very first tenant T1),
+                    // ZERO host-family siblings may still observe `external_contained = true`.
+                    let any_contained = db_ref.lock().unwrap().values().any(|&c| c);
+                    assert!(
+                        !any_contained,
+                        "tenant refresh must never observe a stale contained sibling"
+                    );
+                    events_ref.lock().unwrap().push(("refresh", rtid, rid));
+                    Ok::<(), &'static str>(())
+                }
+            },
+        )
+        .await
+        .expect("post-commit fanout succeeds");
+
+        assert_eq!(unique, vec![(a1, t1), (a2, t2)]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("invalidate", t1, a1),
+                ("invalidate", t2, a2),
+                ("refresh", t1, a1),
+                ("refresh", t2, a2),
+            ],
+            "all cluster invalidations must complete before the first tenant refresh, deduplicated"
+        );
     }
 }

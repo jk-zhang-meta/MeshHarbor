@@ -4515,6 +4515,45 @@ async fn connect_once(
                                 crate::overlay::drop_runtime_slot(&org_key);
                             }
                             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                            if let ServerMsg::OverlayNetmap { network, .. } = &parsed {
+                                let org_key = cfg.org_runtime_key();
+                                if network.self_receive_only {
+                                    if crate::overlay_cache::accept_containment_revision(
+                                        &org_key,
+                                        network.auth_revision,
+                                        true,
+                                    ) {
+                                        crate::p2pctl::set_org_receive_only(&org_key, true);
+                                        crate::p2pctl::purge_all_offline_caps();
+                                        crate::overlay_cache::purge_and_suspend_receive_only(
+                                            remote_cfg.config_path(),
+                                            &org_key,
+                                            &cfg.tenant_id,
+                                        );
+                                        crate::kwg_fastlane::engage_receive_only_containment();
+                                    }
+                                } else if overlay_evt_tx.is_none()
+                                    && crate::overlay_cache::accept_containment_revision(
+                                        &org_key,
+                                        network.auth_revision,
+                                        false,
+                                    )
+                                {
+                                    // When `OverlayRuntime` IS running (`overlay_evt_tx.is_some()`),
+                                    // lifting containment happens ONLY after `OverlayRuntime` validates
+                                    // `accept_netmap_version`, identity, and ingress rules and emits
+                                    // its authoritative `NetmapSnapshot` in `overlay.rs` (R3-#7).
+                                    crate::p2pctl::set_org_receive_only(&org_key, false);
+                                    crate::overlay_cache::clear_receive_only_for_org(
+                                        remote_cfg.config_path(),
+                                        &org_key,
+                                    );
+                                    crate::overlay_cache::reconcile_receive_only_markers_from_config(
+                                        remote_cfg.config_path(),
+                                    );
+                                }
+                            }
+                            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
                             let parsed = match &overlay_evt_tx {
                                 Some(tx) => {
                                     if matches!(parsed, ServerMsg::OverlayNetmap { .. })
@@ -8122,7 +8161,9 @@ async fn handle_server_msg(
             // FR-141 — whether the target & grant permit persistent resumable SSH PTYs.
             resume,
         } => {
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if error.is_none()
+                && !crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
                 && let Some(cap) = offline_cap.as_deref()
             {
                 crate::p2pctl::store_offline_cap(
@@ -8131,6 +8172,8 @@ async fn handle_server_msg(
                     cap,
                 );
             }
+            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+            let _ = &offline_cap;
             // The key itself is never logged — only whether one arrived. It is
             // public, but a log line is the wrong place to start treating key
             // material as printable, and "did the server have one for this
@@ -8246,7 +8289,9 @@ async fn handle_server_msg(
             error,
             offline_cap,
         } => {
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if error.is_none()
+                && !crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
                 && let Some(cap) = offline_cap.as_deref()
             {
                 crate::p2pctl::store_offline_cap(
@@ -8255,6 +8300,8 @@ async fn handle_server_msg(
                     cap,
                 );
             }
+            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+            let _ = &offline_cap;
             let delivered = crate::exec::deliver_response(
                 &request_id,
                 crate::exec::ExecOutcome {

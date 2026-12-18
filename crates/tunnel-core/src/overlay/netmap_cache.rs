@@ -140,6 +140,8 @@ pub enum CacheError {
     StaleRevision { cached: u64, min_required: u64 },
     #[error("netmap cache contains invalid self_ip or network cidr")]
     InvalidNetworkState,
+    #[error("netmap cache refused: device is externally contained in receive-only mode")]
+    ReceiveOnlyContainment,
 }
 
 /// RFC 5869 HKDF-SHA256 (Extract + single-block Expand) binding the cache MAC
@@ -250,6 +252,9 @@ pub fn seal(
     if payload.self_ip.parse::<Ipv4Addr>().is_err() || payload.network.cidr.trim().is_empty() {
         return Err(CacheError::InvalidNetworkState);
     }
+    if payload.network.self_receive_only {
+        return Err(CacheError::ReceiveOnlyContainment);
+    }
     let mut normalized = payload.clone();
     normalized.learned_endpoints =
         bound_learned_endpoints(&normalized.peers, &normalized.learned_endpoints);
@@ -299,6 +304,9 @@ pub fn open_and_verify(
     }
     if payload.self_ip.parse::<Ipv4Addr>().is_err() || payload.network.cidr.trim().is_empty() {
         return Err(CacheError::InvalidNetworkState);
+    }
+    if payload.network.self_receive_only {
+        return Err(CacheError::ReceiveOnlyContainment);
     }
     let floor = payload
         .monotonic_clock_floor_ms
@@ -394,6 +402,12 @@ pub fn peer_authority_narrowed(old: &NetmapPeer, new: &NetmapPeer) -> bool {
     if !old.backbone_only && new.backbone_only {
         return true;
     }
+    if !old.reply_only_peer && new.reply_only_peer {
+        return true;
+    }
+    if new.origin_exposure_epoch.unwrap_or(0) > old.origin_exposure_epoch.unwrap_or(0) {
+        return true;
+    }
     // Any change to server-compiled ingress rules (including None -> Some([]),
     // Some(allow) -> Some([]), or rule edits) flushes immediately so a crash
     // cannot resurrect stale permissive rules.
@@ -420,6 +434,7 @@ pub fn is_authority_reducing(
 ) -> bool {
     if (!old_net.central_relay_denied && new_net.central_relay_denied)
         || (!old_net.strict_stun && new_net.strict_stun)
+        || (!old_net.self_receive_only && new_net.self_receive_only)
         || old_net.cidr != new_net.cidr
         || old_net.cidrs != new_net.cidrs
         || old_net
@@ -606,6 +621,7 @@ mod tests {
             offline_cap_keys: Vec::new(),
             offline_caps_not_before_ms: None,
             offline_max_age_s: None,
+            self_receive_only: false,
         }
     }
 
@@ -646,6 +662,8 @@ mod tests {
             kwg_pubkey: None,
             kwg_port: None,
             kwg_ip: None,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -918,6 +936,92 @@ mod tests {
             cands
                 .iter()
                 .any(|c| c.dst.port() == 43648 + SECOND_BAND_OFFSET)
+        );
+    }
+
+    #[test]
+    fn netmap_cache_treats_receive_only_transition_as_authority_reduction() {
+        let secret = [0x5Au8; 32];
+        let id = CacheIdentity {
+            tenant_id: "660000000000000000000001",
+            node_id: "660000000000000000000002",
+            self_wg_pubkey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        };
+        let net_normal = sample_network();
+        let peer_normal = sample_peer("100.64.0.2", None, false);
+        let old_map: HashMap<ObjectId, NetmapPeer> =
+            [(peer_normal.node_id, peer_normal.clone())].into_iter().collect();
+
+        // 1. Transitioning self_receive_only false -> true MUST be detected as authority reduction.
+        let mut net_contained = net_normal.clone();
+        net_contained.self_receive_only = true;
+        assert!(is_authority_reducing(
+            &net_normal,
+            &old_map,
+            &net_contained,
+            &old_map
+        ));
+        // Staying false -> false is not authority reduction.
+        assert!(!is_authority_reducing(
+            &net_normal,
+            &old_map,
+            &net_normal,
+            &old_map
+        ));
+
+        // 2. Peer transitioning reply_only_peer false -> true or bumping origin_exposure_epoch
+        //    MUST be treated as authority narrowing on both full and delta paths.
+        let mut peer_ro = peer_normal.clone();
+        peer_ro.reply_only_peer = true;
+        assert!(peer_authority_narrowed(&peer_normal, &peer_ro));
+        assert!(delta_is_authority_reducing(&old_map, &[peer_ro], &[]));
+
+        let mut peer_ep1 = peer_normal.clone();
+        peer_ep1.origin_exposure_epoch = Some(1);
+        assert!(peer_authority_narrowed(&peer_normal, &peer_ep1));
+        let mut peer_ep2 = peer_ep1.clone();
+        peer_ep2.origin_exposure_epoch = Some(2);
+        assert!(peer_authority_narrowed(&peer_ep1, &peer_ep2));
+        assert!(!peer_authority_narrowed(&peer_ep2, &peer_ep2));
+
+        // 3. Pure cryptographic seal() and open_and_verify() MUST both refuse
+        //    a self_receive_only == true payload with ReceiveOnlyContainment.
+        let contained_payload = NetmapCachePayload {
+            schema_version: CACHE_SCHEMA_VERSION,
+            tenant_id: id.tenant_id.into(),
+            node_id: id.node_id.into(),
+            self_wg_pubkey: id.self_wg_pubkey.into(),
+            self_ip: "100.64.0.1".into(),
+            network: net_contained,
+            peers: vec![peer_normal],
+            last_authoritative_revision: 5,
+            last_authoritative_at_ms: 1_700_000_000_000,
+            monotonic_clock_floor_ms: 1_700_000_000_000,
+            learned_endpoints: BTreeMap::new(),
+        };
+        assert_eq!(
+            seal(&secret, &id, &contained_payload),
+            Err(CacheError::ReceiveOnlyContainment)
+        );
+
+        // Even a hand-signed envelope carrying self_receive_only = true MUST be refused on open.
+        let payload_json = serde_json::to_string(&contained_payload).unwrap();
+        let mac = compute_envelope_mac(&derive_cache_mac_key(&secret, &id), &payload_json);
+        let forged_env = SignedNetmapCache {
+            version: CACHE_SCHEMA_VERSION,
+            payload_json,
+            mac_hex: hex::encode(mac),
+        };
+        assert_eq!(
+            open_and_verify(
+                &secret,
+                &id,
+                &forged_env,
+                1_700_000_010_000,
+                DEFAULT_MAX_CACHE_AGE_MS,
+                None,
+            ),
+            Err(CacheError::ReceiveOnlyContainment)
         );
     }
 }

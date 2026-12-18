@@ -37,6 +37,7 @@
 //! - **Revisions.** An update names the revision it read; a stale one is
 //!   refused (the route returns 409).
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
@@ -468,6 +469,49 @@ pub async fn plan(
     let mode = business_isolation::mode(state);
     let topo = business_isolation::lines(state, mode, tenant_id).await;
 
+    let contained_agents: HashSet<ObjectId> =
+        match meshharbor_core::containment::contained_agents_in_tenant(
+            &state.core,
+            tenant_id,
+            now_ms_truncated(),
+        )
+        .await
+        {
+            Ok(map) => map
+                .into_iter()
+                .filter_map(|(aid, f)| f.contained.then_some(aid))
+                .collect(),
+            Err(e) => {
+                check(
+                    &mut checks,
+                    "temporary",
+                    Verdict::Unknown,
+                    format!("external containment state unreadable: {e}"),
+                );
+                HashSet::new()
+            }
+        };
+    if let Some(id) = ingress
+        && contained_agents.contains(&id)
+    {
+        check(
+            &mut checks,
+            "temporary",
+            Verdict::Fail,
+            "externally contained (receive-only) devices may not act as ingress for managed forwards",
+        );
+    }
+    if let Some(dest_aid) = spec.dest_agent_id.as_deref().and_then(oid)
+        && contained_agents.contains(&dest_aid)
+    {
+        check(
+            &mut checks,
+            "temporary",
+            Verdict::Fail,
+            "externally contained (receive-only) devices may not be destinations of managed forwards",
+        );
+    }
+
     let ingress_overlay_node = match ingress.filter(|_| ingress_agent.is_some()) {
         Some(id) => match state.overlay_nodes.find_live_by_agent(tenant_id, id).await {
             Ok(n) => Some(n),
@@ -505,12 +549,15 @@ pub async fn plan(
     if let Some(msg) = temporary_endpoint_violation(
         ingress_overlay_node.as_ref().and_then(|o| o.as_ref()),
         dest_agent_overlay_node.as_ref().and_then(|o| o.as_ref()),
+        &contained_agents,
     ) {
         check(&mut checks, "temporary", Verdict::Fail, msg);
     }
 
     let path = match (ingress, ingress_agent.as_ref()) {
-        (Some(id), Some(_)) => overlay_path(state, tenant_id, id, spec, &topo, &mut checks).await,
+        (Some(id), Some(_)) => {
+            overlay_path(state, tenant_id, id, spec, &topo, &contained_agents, &mut checks).await
+        }
         _ => None,
     };
     if path.is_none()
@@ -534,6 +581,7 @@ pub async fn plan(
                         Some(ingress_node),
                         dest_agent_overlay_node.as_ref().and_then(|o| o.as_ref()),
                         &parsed_sources,
+                        &contained_agents,
                     );
                     if !guests.is_empty() {
                         check(
@@ -541,7 +589,7 @@ pub async fn plan(
                             "source principals",
                             Verdict::Fail,
                             format!(
-                                "{} may not traverse managed forwards (invited/guest device)",
+                                "{} may not traverse managed forwards (invited/guest or externally contained device)",
                                 guests.join(", ")
                             ),
                         );
@@ -684,37 +732,51 @@ pub fn rules_allow(
     })
 }
 
-/// Explicit guest/temporary isolation checks for managed forward endpoints.
-/// Temporary (`temporary.is_some()`) devices may NEVER act as ingress or
-/// destination regardless of `OverlayAclMode` (`Off`, `Warn`, or `Enforce`).
+fn is_node_restricted(
+    node: &meshharbor_remote_control::models::OverlayNode,
+    contained_agents: &HashSet<ObjectId>,
+) -> bool {
+    node.temporary.is_some()
+        || matches!(
+            node.node_ref,
+            meshharbor_remote_control::models::NodeRef::Agent { agent_id }
+                if contained_agents.contains(&agent_id)
+        )
+}
+
+/// Explicit guest/temporary and external-containment isolation checks for
+/// managed forward endpoints. Temporary or externally contained devices may
+/// NEVER act as ingress or destination regardless of `OverlayAclMode`.
 fn temporary_endpoint_violation(
     ingress: Option<&meshharbor_remote_control::models::OverlayNode>,
     dest_node: Option<&meshharbor_remote_control::models::OverlayNode>,
+    contained_agents: &HashSet<ObjectId>,
 ) -> Option<&'static str> {
-    if ingress.is_some_and(|n| n.temporary.is_some()) {
+    if ingress.is_some_and(|n| is_node_restricted(n, contained_agents)) {
         return Some(
-            "invited/guest (temporary) devices may not act as ingress for managed forwards",
+            "invited/guest or externally contained (receive-only) devices may not act as ingress for managed forwards",
         );
     }
-    if dest_node.is_some_and(|n| n.temporary.is_some()) {
+    if dest_node.is_some_and(|n| is_node_restricted(n, contained_agents)) {
         return Some(
-            "invited/guest (temporary) devices may not be destinations of managed forwards",
+            "invited/guest or externally contained (receive-only) devices may not be destinations of managed forwards",
         );
     }
     None
 }
 
-/// Find every active `temporary` overlay node (excluding `ingress` and `dest_node`)
-/// whose `overlay_ip` falls inside any of `sources`.
+/// Find every active `temporary` or externally contained overlay node
+/// (excluding `ingress` and `dest_node`) whose `overlay_ip` falls inside any of `sources`.
 fn temporary_admitted_sources(
     nodes: &[meshharbor_remote_control::models::OverlayNode],
     ingress: Option<&meshharbor_remote_control::models::OverlayNode>,
     dest_node: Option<&meshharbor_remote_control::models::OverlayNode>,
     sources: &[(IpAddr, u8)],
+    contained_agents: &HashSet<ObjectId>,
 ) -> Vec<String> {
     let mut guests = Vec::new();
     for n in nodes {
-        if n.temporary.is_none() {
+        if !is_node_restricted(n, contained_agents) {
             continue;
         }
         if ingress.is_some_and(|i| i.id == n.id) || dest_node.is_some_and(|d| d.id == n.id) {
@@ -733,28 +795,35 @@ fn temporary_admitted_sources(
     guests
 }
 
-/// Evaluate guest/temporary exclusion across overlay ingress, destination, and
-/// admitted source CIDRs — enforced BEFORE `OverlayAclMode::Off` checks.
+/// Evaluate guest/temporary and external-containment exclusion across overlay
+/// ingress, destination, and admitted source CIDRs — enforced BEFORE `OverlayAclMode::Off` checks.
 fn check_overlay_temporary_isolation(
     nodes: &[meshharbor_remote_control::models::OverlayNode],
     ingress: &meshharbor_remote_control::models::OverlayNode,
     dest_node: &meshharbor_remote_control::models::OverlayNode,
     sources: &[(IpAddr, u8)],
+    contained_agents: &HashSet<ObjectId>,
     checks: &mut Vec<Check>,
 ) -> bool {
     let mut violated = false;
-    if let Some(msg) = temporary_endpoint_violation(Some(ingress), Some(dest_node)) {
+    if let Some(msg) = temporary_endpoint_violation(Some(ingress), Some(dest_node), contained_agents) {
         check(checks, "temporary", Verdict::Fail, msg);
         violated = true;
     }
-    let guest_sources = temporary_admitted_sources(nodes, Some(ingress), Some(dest_node), sources);
+    let guest_sources = temporary_admitted_sources(
+        nodes,
+        Some(ingress),
+        Some(dest_node),
+        sources,
+        contained_agents,
+    );
     if !guest_sources.is_empty() {
         check(
             checks,
             "source principals",
             Verdict::Fail,
             format!(
-                "{} may not traverse managed forwards (invited/guest device)",
+                "{} may not traverse managed forwards (invited/guest or externally contained device)",
                 guest_sources.join(", ")
             ),
         );
@@ -770,12 +839,14 @@ fn check_overlay_temporary_isolation(
 /// own LAN). Records the path, ACL and source-principal checks, and returns
 /// the destination node; `None` for a destination that is not behind the
 /// overlay (no check is added then).
+#[allow(clippy::too_many_arguments)]
 async fn overlay_path(
     state: &NetworkState,
     tenant_id: ObjectId,
     ingress_agent: ObjectId,
     spec: &ForwardSpec,
     topo: &business_isolation::Lines,
+    contained_agents: &HashSet<ObjectId>,
     checks: &mut Vec<Check>,
 ) -> Option<meshharbor_remote_control::models::OverlayNode> {
     use meshharbor_remote_control::models::{OverlayAclMode, OverlayNode};
@@ -872,13 +943,20 @@ async fn overlay_path(
     .await;
 
     let parsed_sources: Vec<(IpAddr, u8)> = spec.sources.iter().filter_map(|s| parse_cidr(s)).collect();
-    let temp_violated =
-        check_overlay_temporary_isolation(&nodes, &ingress, &dest_node, &parsed_sources, checks);
+    let temp_violated = check_overlay_temporary_isolation(
+        &nodes,
+        &ingress,
+        &dest_node,
+        &parsed_sources,
+        contained_agents,
+        checks,
+    );
     let temp_guest_sources_failed = !temporary_admitted_sources(
         &nodes,
         Some(&ingress),
         Some(&dest_node),
         &parsed_sources,
+        contained_agents,
     )
     .is_empty();
 
@@ -2001,6 +2079,7 @@ mod tests {
         let perm_dst = mk_node("perm-dst", "100.64.0.2", None);
         let guest = mk_node("guest", "100.64.0.99", Some(mark));
         let nodes = vec![perm_in.clone(), perm_dst.clone(), guest.clone()];
+        let no_contained = HashSet::new();
 
         // 1. Guest ingress rejected.
         let mut checks = Vec::new();
@@ -2009,6 +2088,7 @@ mod tests {
             &guest,
             &perm_dst,
             &[parse_cidr("100.64.0.0/24").unwrap()],
+            &no_contained,
             &mut checks,
         ));
         assert!(checks
@@ -2022,6 +2102,7 @@ mod tests {
             &perm_in,
             &guest,
             &[parse_cidr("100.64.0.1/32").unwrap()],
+            &no_contained,
             &mut checks,
         ));
         assert!(checks
@@ -2035,6 +2116,7 @@ mod tests {
             &perm_in,
             &perm_dst,
             &[parse_cidr("100.64.0.0/10").unwrap()],
+            &no_contained,
             &mut checks,
         ));
         assert!(checks
@@ -2048,6 +2130,71 @@ mod tests {
             &perm_in,
             &perm_dst,
             &[parse_cidr("100.64.0.50/32").unwrap()],
+            &no_contained,
+            &mut checks,
+        ));
+        assert!(checks.is_empty());
+
+        // 5. Externally contained permanent node (`temporary: None`) is also excluded as
+        //    ingress, destination, and admitted source CIDR.
+        let contained_node = mk_node("shared-box", "100.64.0.88", None);
+        let contained_agent_id = match contained_node.node_ref {
+            NodeRef::Agent { agent_id } => agent_id,
+            _ => unreachable!(),
+        };
+        let contained_set = HashSet::from([contained_agent_id]);
+        let nodes_with_contained = vec![
+            perm_in.clone(),
+            perm_dst.clone(),
+            contained_node.clone(),
+        ];
+
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes_with_contained,
+            &contained_node,
+            &perm_dst,
+            &[parse_cidr("100.64.0.1/32").unwrap()],
+            &contained_set,
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "temporary" && c.verdict == Verdict::Fail));
+
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes_with_contained,
+            &perm_in,
+            &contained_node,
+            &[parse_cidr("100.64.0.1/32").unwrap()],
+            &contained_set,
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "temporary" && c.verdict == Verdict::Fail));
+
+        let mut checks = Vec::new();
+        assert!(check_overlay_temporary_isolation(
+            &nodes_with_contained,
+            &perm_in,
+            &perm_dst,
+            &[parse_cidr("100.64.0.0/24").unwrap()],
+            &contained_set,
+            &mut checks,
+        ));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "source principals" && c.verdict == Verdict::Fail));
+
+        let mut checks = Vec::new();
+        assert!(!check_overlay_temporary_isolation(
+            &nodes_with_contained,
+            &perm_in,
+            &perm_dst,
+            &[parse_cidr("100.64.0.50/32").unwrap()],
+            &contained_set,
             &mut checks,
         ));
         assert!(checks.is_empty());

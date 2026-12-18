@@ -2393,6 +2393,23 @@ async fn maybe_mint_exec_offline_cap(
         DEFAULT_OFFLINE_CAP_TTL_SECS, OFFLINE_CAP_AUDIENCE, OfflineCapClaims, VERB_EXEC,
     };
     let target_id = target_agent.id?;
+    // External-Access Zero-Trust Containment: NEVER mint offline capabilities
+    // for an externally contained (receive-only) origin agent (fail closed!).
+    let now_dt = meshharbor_id::now_ms_truncated();
+    match meshharbor_core::containment::is_agent_contained(&state.core, origin_agent_id, now_dt)
+        .await
+    {
+        Ok(false) => {}
+        _ => return None,
+    }
+    let origin_agent = state
+        .agents
+        .find_live_in_tenant(tenant_id, origin_agent_id)
+        .await
+        .ok()?;
+    if origin_agent.external_contained {
+        return None;
+    }
     let tenant = state.core.tenants.find_by_id(tenant_id).await.ok()?;
     if !tenant.settings.offline_access {
         return None;
@@ -2464,6 +2481,7 @@ async fn maybe_mint_exec_offline_cap(
         exec_run_as: Some(policy.run_as.wire().to_string()),
         exec_max_timeout_ms: Some(max_timeout_ms),
         consent_mode: Some(consent.to_string()),
+        origin_exposure_epoch: Some(origin_agent.external_exposure_epoch),
     };
     match state.core.offline_cap.mint(&claims) {
         Ok(tok) => Some(tok),

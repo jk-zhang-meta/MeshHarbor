@@ -3836,6 +3836,14 @@ pub struct OverlayView {
 /// the protocol unit-testable with a mock and free of daemon internals.
 #[async_trait]
 pub trait LocalApiState: Send + Sync {
+    /// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
+    /// when `true`, [`serve_connection_scoped`] intersects EVERY LocalAPI scope
+    /// (`Scope::Full` and `Scope::Person`, across Unix sockets, `person_socket`,
+    /// macOS halves, and Windows named pipes) with [`receive_only_may`] and
+    /// redacts discovery views on every request frame.
+    fn is_receive_only(&self) -> bool {
+        false
+    }
     fn status(&self) -> NodeStatus;
     fn peers(&self) -> Vec<PeerInfo>;
     fn flows(&self) -> Vec<FlowInfo>;
@@ -4691,6 +4699,156 @@ pub fn person_may(req: &Request) -> bool {
     }
 }
 
+/// Machine-readable error code returned whenever a LocalAPI request is blocked
+/// because this host is externally contained (`DeviceTrust::ReceiveOnly`).
+pub const RECEIVE_ONLY_ERROR_CODE: &str = "device_receive_only_contained";
+
+/// Standard refusal response returned for LocalAPI verbs blocked while this
+/// host is in external zero-trust containment (`DeviceTrust::ReceiveOnly`).
+pub fn receive_only_refused() -> Response {
+    Response::Error {
+        message: format!(
+            "{RECEIVE_ONLY_ERROR_CODE}: this device is externally contained in receive-only mode; \
+             outbound access, fleet discovery, VPN, profile/account changes, and configuration mutations are disabled"
+        ),
+    }
+}
+
+/// External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`) — may
+/// ANY LocalAPI client (`Scope::Full` OR `Scope::Person`, Unix socket,
+/// `person_socket`, macOS half, or Windows named pipe) execute `req` while this
+/// host is contained?
+///
+/// Exhaustive on purpose, with NO `_` arm: any newly added `Request` variant
+/// must be explicitly classified here so containment can never fail open.
+pub fn receive_only_may(req: &Request) -> bool {
+    match req {
+        // Minimal self-status, remote-session banner/consent/disconnect/keep-busy
+        // safety surface, local companion liveness, cached encoder caps,
+        // GPG-pinned daemon self-updates, redacted event subscription, and
+        // self-only/empty redacted discovery views so Desktop renders cleanly
+        // without crashing while revealing ZERO other machines.
+        Request::Status
+        | Request::RcSessions
+        | Request::RcDisconnect { .. }
+        | Request::ConsentPending
+        | Request::ConsentDecide { .. }
+        | Request::RecordStatus
+        | Request::KeepBusyStatus
+        | Request::KeepBusyOff
+        | Request::KeepBusyOn { .. }
+        | Request::CompanionHello { .. }
+        | Request::CompanionBye { .. }
+        | Request::EncoderCaps
+        | Request::UpdateStatus
+        | Request::CheckUpdate
+        | Request::ApplyUpdate
+        | Request::SubscribeEvents
+        // Active invitation safety surface: the local owner must still be able
+        // to inspect active invitations, narrow their features (widening is
+        // strictly disallowed while contained), or leave an invitation through
+        // Desktop / CLI. Leaving an invitation NEVER auto-restores trust.
+        | Request::InvitationsList
+        | Request::LeaveInvite { .. }
+        | Request::EditInviteFeatures { .. }
+        | Request::Devices { .. }
+        | Request::Mesh { .. }
+        | Request::Peers => true,
+        // Strictly refused while contained: outbound remote origination,
+        // network probing/forwarding, fleet/service/GPU discovery, VPN control,
+        // saved profile/account mutations, invitations, diagnostics, logs,
+        // recording mutations, and config/password mutations.
+        Request::SshSession { .. }
+        | Request::ExecRemote { .. }
+        | Request::Ping { .. }
+        | Request::Flows
+        | Request::CreateForward { .. }
+        | Request::CreateSocks5 { .. }
+        | Request::KillFlow { .. }
+        | Request::RouteList
+        | Request::RouteAdd { .. }
+        | Request::RouteRemove { .. }
+        | Request::RouteSetEnabled { .. }
+        | Request::RouteUpdate { .. }
+        | Request::SetDeviceName { .. }
+        | Request::ConfigCleanupStale
+        | Request::ConfigGet
+        | Request::ConfigSet { .. }
+        | Request::ExternalPasswordSet { .. }
+        | Request::ExternalPasswordClear
+        | Request::ExternalPasswordStatus
+        | Request::TailLog { .. }
+        | Request::RecordStart { .. }
+        | Request::RecordStop
+        | Request::RecordingsList
+        | Request::RecordingDelete { .. }
+        | Request::AccessReady { .. }
+        | Request::CloseAccess { .. }
+        | Request::RestartDaemon { .. }
+        | Request::GpuFleet { .. }
+        | Request::GpuUsers { .. }
+        | Request::GpuAlerts { .. }
+        | Request::JoinInvite { .. }
+        | Request::SignOutPersonal { .. }
+        | Request::ProfileList
+        | Request::ProfileSwitch { .. }
+        | Request::ProfileDelete { .. }
+        | Request::ServiceExpose { .. }
+        | Request::PublicIngressExpose(_)
+        | Request::ServiceList
+        | Request::ServiceStatus { .. }
+        | Request::ServiceRemove { .. }
+        | Request::WhyDiag { .. }
+        | Request::VpnStatus
+        | Request::VpnApply(_)
+        | Request::VpnSelectGroup { .. }
+        | Request::VpnProbe { .. }
+        | Request::VpnRefreshRuleProvider { .. }
+        | Request::VpnCloseConnections { .. }
+        | Request::VpnSyncCore => false,
+    }
+}
+
+/// Redact allowed discovery-shaped LocalAPI responses while the host is in
+/// `DeviceTrust::ReceiveOnly` containment so zero other devices, peers,
+/// routes, org names, or network topology details can leak.
+pub fn receive_only_view(resp: Response) -> Response {
+    match resp {
+        Response::Peers(_) => Response::Peers(Vec::new()),
+        Response::Devices(mut page) => {
+            page.items.retain(|r| r.is_self);
+            page.total = page.items.len() as u64;
+            page.total_pages = u64::from(!page.items.is_empty());
+            page.overlay = "receive_only".into();
+            page.org_name = None;
+            page.facets = None;
+            Response::Devices(page)
+        }
+        Response::Mesh(mut m) => {
+            m.enabled = false;
+            m.center = None;
+            m.nodes.clear();
+            m.agents.clear();
+            m.edges.clear();
+            m.overlay = "receive_only".into();
+            Response::Mesh(m)
+        }
+        Response::Status(mut st) => {
+            st.path_trials = None;
+            st.direct_socks.clear();
+            st.exit_node = None;
+            st.dns = None;
+            if let Some(ref mut rev) = st.revisions {
+                rev.status_rev = 0;
+                rev.vpn_rev = 0;
+                rev.config_rev = 0;
+            }
+            Response::Status(st)
+        }
+        other => other,
+    }
+}
+
 /// FR-97 P2h — an answer as the person socket serves it. `Peers` keeps what
 /// the companion draws (the link: online, direct or relayed and over what,
 /// round trip, last seen) and loses what only an administrator debugging a
@@ -4910,7 +5068,12 @@ where
                 continue;
             }
             let parsed = serde_json::from_str::<Request>(&line);
+            let receive_only = state.is_receive_only();
             if let Ok(Request::SubscribeEvents) = parsed {
+                if receive_only && !receive_only_may(&Request::SubscribeEvents) {
+                    write_response_line(&mut wr, &receive_only_refused()).await?;
+                    continue;
+                }
                 if scope == Scope::Person && !person_may(&Request::SubscribeEvents) {
                     write_response_line(&mut wr, &not_on_the_person_socket()).await?;
                     continue;
@@ -4918,7 +5081,7 @@ where
                 match state.subscribe_events() {
                     Ok(sub) => {
                         let rd = lines.into_inner();
-                        return serve_event_stream(rd, wr, sub, EVENT_WRITE_TIMEOUT).await;
+                        return serve_event_stream(rd, wr, sub, state, EVENT_WRITE_TIMEOUT).await;
                     }
                     Err(EventSubscribeError::Unsupported(message)) => {
                         write_response_line(&mut wr, &Response::Error { message }).await?;
@@ -4937,6 +5100,11 @@ where
                 }
             }
             let resp = match parsed {
+                // External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
+                // intersect BOTH `Scope::Full` and `Scope::Person` on every request
+                // frame so even already-open CLI/Desktop connections lock down
+                // immediately when containment activates.
+                Ok(ref req) if receive_only && !receive_only_may(req) => receive_only_refused(),
                 // FR-27 P11 — on the person-at-the-device socket, anything but the
                 // safety surface is refused before any handler runs.
                 Ok(ref req) if scope == Scope::Person && !person_may(req) => {
@@ -5293,8 +5461,11 @@ where
                     features,
                     expected_revision,
                 }) => {
-                    let allow_widen = peer
-                        .may_join_invitations_for(scope, state.require_elevated_windows_invites());
+                    let allow_widen = !state.is_receive_only()
+                        && peer.may_join_invitations_for(
+                            scope,
+                            state.require_elevated_windows_invites(),
+                        );
                     state
                         .edit_invite_features(&invite_id, &features, expected_revision, allow_widen)
                         .await
@@ -5372,6 +5543,11 @@ where
                 Err(e) => Response::Error {
                     message: format!("bad request: {e}"),
                 },
+            };
+            let resp = if receive_only {
+                receive_only_view(resp)
+            } else {
+                resp
             };
             // FR-97 P2h — what the person socket serves leaves out what only
             // an administrator needs (see `person_view`).
@@ -5463,6 +5639,7 @@ async fn serve_event_stream<R, W>(
     mut rd: R,
     mut wr: W,
     sub: EventSubscription,
+    state: &dyn LocalApiState,
     write_timeout: std::time::Duration,
 ) -> std::io::Result<()>
 where
@@ -5473,9 +5650,24 @@ where
         mut rx,
         permit: _permit,
     } = sub;
+    let redact_events = |ev: EventRevisions| -> EventRevisions {
+        if state.is_receive_only() {
+            // Suppress peer/fleet/VPN/config discovery churn while contained;
+            // keep active remote-session/consent (`sessions_rev`) and self-update (`update_rev`).
+            EventRevisions {
+                status_rev: 0,
+                vpn_rev: 0,
+                sessions_rev: ev.sessions_rev,
+                config_rev: 0,
+                update_rev: ev.update_rev,
+            }
+        } else {
+            ev
+        }
+    };
     // Immediately push the current snapshot and mark it seen before awaiting changes.
-    let initial = *rx.borrow_and_update();
-    write_event_frame(&mut wr, initial, write_timeout).await?;
+    let mut last_sent = redact_events(*rx.borrow_and_update());
+    write_event_frame(&mut wr, last_sent, write_timeout).await?;
 
     let mut discard = [0u8; 64];
     loop {
@@ -5494,7 +5686,11 @@ where
             },
             changed = rx.changed() => match changed {
                 Ok(()) => {
-                    let next = *rx.borrow_and_update();
+                    let next = redact_events(*rx.borrow_and_update());
+                    if next == last_sent {
+                        continue;
+                    }
+                    last_sent = next;
                     if let Err(e) = write_event_frame(&mut wr, next, write_timeout).await {
                         tracing::debug!(error = %e, "localapi: dropping slow/disconnected event subscriber");
                         return Ok(());
@@ -13717,8 +13913,16 @@ mod personal_system_status_tests {
         let sub = state.subscribe_events().unwrap();
         assert_eq!(state.admission.active(), 1);
         let (s_rd, s_wr) = tokio::io::split(s_io);
+        let state_srv = Arc::clone(&state);
         let srv = tokio::spawn(async move {
-            serve_event_stream(s_rd, s_wr, sub, std::time::Duration::from_millis(50)).await
+            serve_event_stream(
+                s_rd,
+                s_wr,
+                sub,
+                &*state_srv,
+                std::time::Duration::from_millis(50),
+            )
+            .await
         });
 
         // Deliberately do NOT read from `c_io`: initial frame > 16 bytes stalls and times out.
@@ -13729,5 +13933,510 @@ mod personal_system_status_tests {
         assert!(res.is_err() || state.admission.active() == 0);
         assert_eq!(state.admission.active(), 0);
         drop(c_io);
+    }
+
+    #[tokio::test]
+    async fn receive_only_intersects_both_full_and_person_scopes_blocking_ssh_exec_profiles_vpn_and_preserving_self_status_consent()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleReceiveOnlyMock {
+            receive_only: Arc<AtomicBool>,
+            rev_tx: watch::Sender<EventRevisions>,
+            admission: EventAdmission,
+        }
+
+        #[async_trait]
+        impl LocalApiState for ToggleReceiveOnlyMock {
+            fn is_receive_only(&self) -> bool {
+                self.receive_only.load(Ordering::SeqCst)
+            }
+            fn status(&self) -> NodeStatus {
+                let mut st = crate::tests::Mock.status();
+                st.dns = Some(DnsStatus {
+                    self_name: None,
+                    self_name_revision: None,
+                    magic_domain: "corp.mesh".into(),
+                    resolver_bound: true,
+                    os_steer_active: true,
+                    upstream: "1.1.1.1:53".into(),
+                    answer_aaaa: true,
+                    os_steer_bypassed: None,
+                });
+                st.revisions = Some(*self.rev_tx.borrow());
+                st
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                crate::tests::Mock.peers()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                crate::tests::Mock.flows()
+            }
+            fn consent_pending(&self) -> Vec<ConsentRequest> {
+                vec![ConsentRequest {
+                    session_id: "sess-1".into(),
+                    controller_name: "alice".into(),
+                    permissions: "view".into(),
+                    timeout_secs: 25,
+                    kind: "rc".into(),
+                    detail: String::new(),
+                    expires_at_ms: 0,
+                    surface: String::new(),
+                    org: String::new(),
+                }]
+            }
+            fn consent_decide(&self, _session_id: &str, _allow: bool) -> bool {
+                true
+            }
+            fn rc_sessions(&self) -> Vec<RcSessionInfo> {
+                vec![RcSessionInfo {
+                    session_id: "sess-live".into(),
+                    controller_name: "alice".into(),
+                    permissions: "view".into(),
+                    org: String::new(),
+                    started_at_ms: 1_700_000_000_000,
+                    recording: false,
+                    reconnecting: false,
+                    asking: false,
+                }]
+            }
+            fn rc_disconnect(&self, _session_id: &str) -> bool {
+                true
+            }
+            async fn invitations_list(&self) -> Response {
+                Response::Invitations(InvitationsInfo::default())
+            }
+            async fn leave_invite(&self, _invite_id: Option<&str>, _all: bool) -> Response {
+                Response::LeaveInviteResult {
+                    left: 1,
+                    signed_out: false,
+                    restart_triggered: false,
+                    restart_needed: false,
+                }
+            }
+            async fn edit_invite_features(
+                &self,
+                invite_id: &str,
+                _features: &serde_json::Value,
+                _expected_revision: Option<u32>,
+                allow_widen: bool,
+            ) -> Response {
+                // While contained, LocalAPI dispatch must never pass allow_widen=true.
+                if self.is_receive_only() && allow_widen {
+                    return Response::Error {
+                        message: "unexpected allow_widen while receive-only".into(),
+                    };
+                }
+                Response::InviteFeaturesResult(EditInviteFeaturesResult {
+                    invite_id: invite_id.to_string(),
+                    features: "none".into(),
+                    features_revision: 1,
+                    revocation_pending: false,
+                    enrollment_removed: false,
+                    cleanup_pending: false,
+                    restart_triggered: false,
+                    restart_needed: false,
+                    message: "narrowed".into(),
+                })
+            }
+            async fn devices(&self, org: &str, _q: &DevicesQuery) -> Response {
+                Response::Devices(Box::new(DevicesPage {
+                    org: org.into(),
+                    items: vec![
+                        DeviceRowLite {
+                            id: "self-id".into(),
+                            name: "host-b".into(),
+                            is_self: true,
+                            ..Default::default()
+                        },
+                        DeviceRowLite {
+                            id: "other-id".into(),
+                            name: "secret-prod-db".into(),
+                            is_self: false,
+                            ..Default::default()
+                        },
+                    ],
+                    total: 2,
+                    page: 1,
+                    per_page: 20,
+                    total_pages: 1,
+                    overlay: "ok".into(),
+                    org_name: Some("Secret Corp".into()),
+                    ..Default::default()
+                }))
+            }
+            async fn mesh(&self, org: &str) -> Response {
+                Response::Mesh(Box::new(MeshView {
+                    org: org.into(),
+                    enabled: true,
+                    nodes: vec![MeshNodeLite {
+                        id: "node-other".into(),
+                        name: "secret-prod-db".into(),
+                        ..Default::default()
+                    }],
+                    overlay: "ok".into(),
+                    ..Default::default()
+                }))
+            }
+            async fn ssh_session(
+                &self,
+                node: &str,
+                _pk: &str,
+                _secs: u64,
+                _tf: Option<&str>,
+            ) -> Response {
+                Response::SshSession {
+                    request_id: "r1".into(),
+                    node: node.into(),
+                    address: Some("100.64.0.9".into()),
+                    port: Some(22),
+                    host_pubkey: None,
+                    grant_id: Some("g1".into()),
+                    expires_at_ms: Some(123),
+                    error: None,
+                    two_factor: None,
+                    resume: false,
+                    kwg_ifname: None,
+                    kwg_local_ip: None,
+                    kwg_peer_ip: None,
+                }
+            }
+            async fn exec_remote(
+                &self,
+                node: &str,
+                _shell: &str,
+                _cmd: &str,
+                _t: u64,
+                _tf: Option<&str>,
+            ) -> Response {
+                Response::ExecResult {
+                    request_id: "e1".into(),
+                    node: node.into(),
+                    exit_code: Some(0),
+                    stdout: "ok".into(),
+                    stderr: String::new(),
+                    truncated: false,
+                    duration_ms: 1,
+                    error: None,
+                }
+            }
+            fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
+                let permit = self
+                    .admission
+                    .try_acquire()
+                    .ok_or(EventSubscribeError::Saturated {
+                        max: self.admission.capacity(),
+                    })?;
+                Ok(EventSubscription {
+                    rx: self.rev_tx.subscribe(),
+                    permit,
+                })
+            }
+        }
+
+        let ro_flag = Arc::new(AtomicBool::new(false));
+        let (rev_tx, _) = watch::channel(EventRevisions {
+            status_rev: 5,
+            vpn_rev: 3,
+            sessions_rev: 2,
+            config_rev: 4,
+            update_rev: 1,
+        });
+        let state = Arc::new(ToggleReceiveOnlyMock {
+            receive_only: ro_flag.clone(),
+            rev_tx: rev_tx.clone(),
+            admission: EventAdmission::new(4),
+        });
+
+        let blocked_requests: Vec<Request> = vec![
+            Request::SshSession {
+                node: "prod-1".into(),
+                public_key: "ssh-ed25519 AAAA".into(),
+                session_secs: 60,
+                two_factor_code: None,
+            },
+            Request::ExecRemote {
+                node: "prod-1".into(),
+                shell: "sh".into(),
+                command: "id".into(),
+                timeout_ms: 1000,
+                two_factor_code: None,
+            },
+            Request::ProfileList,
+            Request::ProfileSwitch {
+                profile_id: "p2".into(),
+                expected_generation: None,
+            },
+            Request::ProfileDelete {
+                profile_id: "p2".into(),
+            },
+            Request::SignOutPersonal {
+                expected_agent_id: None,
+                expected_server_url: None,
+                expected_generation: None,
+                clear_guest_invites: false,
+            },
+            Request::JoinInvite {
+                code: "12345678".into(),
+                device_name: None,
+                features: None,
+                server: None,
+            },
+            Request::VpnStatus,
+            Request::VpnApply(LocalVpnApplyReq::default()),
+            Request::VpnSelectGroup {
+                group: "Auto".into(),
+                member: "hk".into(),
+            },
+            Request::VpnProbe {
+                group: "Auto".into(),
+                proxy: None,
+                url: None,
+                timeout_ms: None,
+            },
+            Request::VpnRefreshRuleProvider { name: None },
+            Request::VpnCloseConnections {
+                connection_id: None,
+            },
+            Request::VpnSyncCore,
+            Request::ServiceList,
+            Request::ServiceStatus { name: "db".into() },
+            Request::ServiceRemove { name: "db".into() },
+            Request::WhyDiag {
+                target: "prod-1".into(),
+                mode: WhyMode::Auto,
+            },
+            Request::GpuFleet {
+                org: String::new(),
+                live: false,
+                wait_ms: 0,
+                hosts: vec![],
+                interval_ms: None,
+            },
+            Request::GpuUsers {
+                org: String::new(),
+                range: "24h".into(),
+            },
+            Request::GpuAlerts { after_seq: 0 },
+            Request::Ping {
+                target: "prod-1".into(),
+                timeout_ms: 500,
+                prefer_v6: false,
+            },
+            Request::Flows,
+            Request::ConfigGet,
+            Request::ConfigSet {
+                key: "ssh_enabled".into(),
+                value: Some("false".into()),
+            },
+        ];
+
+        // 1. Test BOTH Scope::Full AND Scope::Person, including activating containment
+        //    on an ALREADY-OPEN persistent connection!
+        for scope in [Scope::Full, Scope::Person] {
+            ro_flag.store(false, Ordering::SeqCst);
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let st_srv = state.clone();
+            let peer = ClientPeer {
+                uid: Some(0),
+                elevated: Some(true),
+                ..ClientPeer::UNKNOWN
+            };
+            let srv = tokio::spawn(async move {
+                serve_connection_scoped(s_io, &*st_srv, peer, scope).await
+            });
+            let mut client = Client::from_stream(c_io);
+
+            // Before containment: SshSession succeeds on both Full & Person!
+            match client
+                .request(&Request::SshSession {
+                    node: "prod-1".into(),
+                    public_key: "ssh-ed25519 AAAA".into(),
+                    session_secs: 60,
+                    two_factor_code: None,
+                })
+                .await
+                .unwrap()
+            {
+                Response::SshSession { grant_id, .. } => assert!(grant_id.is_some()),
+                other => panic!("scope={scope:?}: expected SshSession before containment, got {other:?}"),
+            }
+
+            // Flip containment ON while the exact same connection remains open!
+            ro_flag.store(true, Ordering::SeqCst);
+
+            // Every blocked verb MUST return `device_receive_only_contained`.
+            for req in &blocked_requests {
+                assert!(!receive_only_may(req), "receive_only_may must deny {req:?}");
+                match client.request(req).await.unwrap() {
+                    Response::Error { message } => {
+                        assert!(
+                            message.contains(RECEIVE_ONLY_ERROR_CODE),
+                            "scope={scope:?} req={req:?}: expected {RECEIVE_ONLY_ERROR_CODE}, got {message}"
+                        );
+                    }
+                    other => panic!(
+                        "scope={scope:?} req={req:?}: must be refused when contained, got {other:?}"
+                    ),
+                }
+            }
+
+            // Allowed safety & self-status verbs MUST still work cleanly and redact fleet info.
+            match client.request(&Request::Status).await.unwrap() {
+                Response::Status(st) => {
+                    assert!(st.dns.is_none(), "dns must be redacted when contained");
+                    assert!(st.exit_node.is_none());
+                    let rev = st.revisions.unwrap();
+                    assert_eq!((rev.status_rev, rev.vpn_rev, rev.config_rev), (0, 0, 0));
+                    assert_eq!((rev.sessions_rev, rev.update_rev), (2, 1));
+                }
+                other => panic!("expected redacted Status, got {other:?}"),
+            }
+            match client.request(&Request::Peers).await.unwrap() {
+                Response::Peers(p) => assert!(p.is_empty(), "Peers must be empty when contained"),
+                other => panic!("expected empty Peers, got {other:?}"),
+            }
+            match client
+                .request(&Request::Devices {
+                    org: String::new(),
+                    page: 1,
+                    per_page: 20,
+                    q: None,
+                    sort: None,
+                    dir: None,
+                    presence: None,
+                    access: None,
+                    os: None,
+                    role: None,
+                    tag: None,
+                })
+                .await
+                .unwrap()
+            {
+                Response::Devices(page) => {
+                    assert_eq!(page.items.len(), 1);
+                    assert!(page.items[0].is_self);
+                    assert_eq!(page.overlay, "receive_only");
+                    assert!(page.org_name.is_none());
+                }
+                other => panic!("expected self-only Devices, got {other:?}"),
+            }
+            match client
+                .request(&Request::Mesh { org: String::new() })
+                .await
+                .unwrap()
+            {
+                Response::Mesh(m) => {
+                    assert!(!m.enabled);
+                    assert!(m.nodes.is_empty());
+                    assert!(m.edges.is_empty());
+                    assert_eq!(m.overlay, "receive_only");
+                }
+                other => panic!("expected empty Mesh, got {other:?}"),
+            }
+            assert!(matches!(
+                client.request(&Request::RcSessions).await.unwrap(),
+                Response::RcSessions(v) if v.len() == 1
+            ));
+            assert!(matches!(
+                client
+                    .request(&Request::RcDisconnect {
+                        session_id: "sess-live".into()
+                    })
+                    .await
+                    .unwrap(),
+                Response::RcDisconnected { ok: true }
+            ));
+            assert!(matches!(
+                client.request(&Request::ConsentPending).await.unwrap(),
+                Response::ConsentPending(v) if v.len() == 1
+            ));
+            assert!(matches!(
+                client
+                    .request(&Request::ConsentDecide {
+                        session_id: "sess-1".into(),
+                        allow: false
+                    })
+                    .await
+                    .unwrap(),
+                Response::ConsentDecided { ok: true }
+            ));
+
+            // Active invitation lifecycle (list, narrow features, leave) MUST remain
+            // usable on receive-only hosts so Desktop owners can manage or leave invites,
+            // while widening and JoinInvite stay strictly blocked.
+            assert!(receive_only_may(&Request::InvitationsList));
+            assert!(matches!(
+                client.request(&Request::InvitationsList).await.unwrap(),
+                Response::Invitations(_)
+            ));
+            let edit_req = Request::EditInviteFeatures {
+                invite_id: "660000000000000000000001".into(),
+                features: serde_json::json!("none"),
+                expected_revision: None,
+            };
+            assert!(receive_only_may(&edit_req));
+            assert!(matches!(
+                client.request(&edit_req).await.unwrap(),
+                Response::InviteFeaturesResult(r) if r.message == "narrowed"
+            ));
+            let leave_req = Request::LeaveInvite {
+                invite_id: None,
+                all: true,
+            };
+            assert!(receive_only_may(&leave_req));
+            assert!(matches!(
+                client.request(&leave_req).await.unwrap(),
+                Response::LeaveInviteResult { left: 1, .. }
+            ));
+            // Leaving an invite MUST NOT auto-restore trust.
+            assert!(state.is_receive_only());
+
+            drop(client);
+            srv.await.unwrap().unwrap();
+        }
+
+        // 2. SubscribeEvents suppresses status/vpn/config bumps while passing sessions/update!
+        ro_flag.store(true, Ordering::SeqCst);
+        let (c_io, s_io) = tokio::io::duplex(4096);
+        let st_srv = state.clone();
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(s_io, &*st_srv, ClientPeer::UNKNOWN, Scope::Full).await
+        });
+        let mut ev_stream = Client::from_stream(c_io).into_event_stream().await.unwrap();
+        let first = ev_stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            first,
+            EventRevisions {
+                status_rev: 0,
+                vpn_rev: 0,
+                sessions_rev: 2,
+                config_rev: 0,
+                update_rev: 1,
+            }
+        );
+        // Fleet/peer/VPN/config bumps produce NO frame.
+        rev_tx.send_modify(|r| {
+            r.status_rev += 10;
+            r.vpn_rev += 5;
+            r.config_rev += 3;
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), ev_stream.next())
+                .await
+                .is_err(),
+            "status/vpn/config bumps must be suppressed while contained"
+        );
+        // Active session/consent bump DOES come through.
+        rev_tx.send_modify(|r| r.sessions_rev += 1);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), ev_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.sessions_rev, 3);
+        assert_eq!((second.status_rev, second.vpn_rev, second.config_rev), (0, 0, 0));
+        drop(ev_stream);
+        srv.await.unwrap().unwrap();
     }
 }

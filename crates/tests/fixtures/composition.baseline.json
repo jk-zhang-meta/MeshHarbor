@@ -557,6 +557,10 @@
       "methods": "PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/restore-trust",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/ssh",
       "methods": "POST"
     },
@@ -1270,6 +1274,22 @@
             "method": "btree",
             "name": "idx_agents_tenant_live",
             "partial_where": "deleted_at IS NULL"
+          },
+          {
+            "columns": [
+              "tenant_id"
+            ],
+            "method": "btree",
+            "name": "idx_agents_external_contained",
+            "partial_where": "external_contained = TRUE AND deleted_at IS NULL"
+          },
+          {
+            "columns": [
+              "machine_id"
+            ],
+            "method": "btree",
+            "name": "idx_agents_machine_id",
+            "partial_where": "machine_id <> '' AND deleted_at IS NULL"
           }
         ]
       },
@@ -3969,6 +3989,22 @@
             "method": "btree",
             "name": "idx_agents_tenant_live",
             "partial_where": "deleted_at IS NULL"
+          },
+          {
+            "columns": [
+              "tenant_id"
+            ],
+            "method": "btree",
+            "name": "idx_agents_external_contained",
+            "partial_where": "external_contained = TRUE AND deleted_at IS NULL"
+          },
+          {
+            "columns": [
+              "machine_id"
+            ],
+            "method": "btree",
+            "name": "idx_agents_machine_id",
+            "partial_where": "machine_id <> '' AND deleted_at IS NULL"
           }
         ]
       },

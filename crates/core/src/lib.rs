@@ -93,4 +93,5 @@ pub use module::Module;
 pub use state::Core;
 pub use ws::{Role, UpgradeSpec, WsCtx, WsHandler, WsHandlerSpec, WsRegistration};
 
+pub mod containment;
 pub mod device_share;

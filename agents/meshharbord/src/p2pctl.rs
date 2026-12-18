@@ -120,6 +120,11 @@ pub struct PeerEntry {
     pub supports_p2pctl: bool,
     pub backbone_only: bool,
     pub reachable: bool,
+    /// External-Access Zero-Trust Containment: this peer is in
+    /// `DeviceTrust::ReceiveOnly` and may NEVER exercise offline capabilities.
+    pub reply_only_peer: bool,
+    /// External-Access Zero-Trust Containment: monotonic exposure epoch of this peer.
+    pub origin_exposure_epoch: Option<u64>,
 }
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
@@ -159,6 +164,109 @@ type CapCacheMap = HashMap<(String, String, String), CachedCap>;
 fn cap_cache() -> &'static Mutex<CapCacheMap> {
     static CAPS: OnceLock<Mutex<CapCacheMap>> = OnceLock::new();
     CAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Org runtime keys currently latched in `DeviceTrust::ReceiveOnly`
+/// (`OverlayNetworkInfo::self_receive_only == true`), retained across transient
+/// WebSocket reconnects until an authoritative netmap clears containment.
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+fn receive_only_orgs() -> &'static Mutex<std::collections::HashSet<String>> {
+    static ORGS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    ORGS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record whether `org_key` is currently externally contained
+/// (`self_receive_only == true`). Enabling containment immediately purges all
+/// cached `offline_cap`s for that org.
+pub fn set_org_receive_only(org_key: &str, receive_only: bool) {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        let mut guard = receive_only_orgs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if receive_only {
+            guard.insert(org_key.to_string());
+            drop(guard);
+            purge_offline_caps_for_org(org_key);
+        } else {
+            guard.remove(org_key);
+        }
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = (org_key, receive_only);
+    }
+}
+
+/// Whether `org_key` is currently in `DeviceTrust::ReceiveOnly` containment
+/// (either latched in `receive_only_orgs` or reported by its live directory).
+pub fn is_org_receive_only(org_key: &str) -> bool {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        if receive_only_orgs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(org_key)
+        {
+            return true;
+        }
+        peer_directory()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(org_key)
+            .is_some_and(|d| d.network.self_receive_only)
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = org_key;
+        false
+    }
+}
+
+/// Purge all cached `offline_cap` JWTs belonging to `org_key`.
+pub fn purge_offline_caps_for_org(org_key: &str) {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        cap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _, _), _| k != org_key);
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = org_key;
+    }
+}
+
+/// Purge EVERY cached `offline_cap` JWT across all orgs on this host (invoked
+/// when host-wide external containment activates).
+pub fn purge_all_offline_caps() {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        cap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// Retain only in-memory receive-only containment entries belonging to
+/// currently configured enrollments (`active_org_keys`), pruning orphaned
+/// entries left behind by retired secondary invitations.
+pub fn retain_receive_only_orgs(active_org_keys: &[String]) {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        let active: std::collections::HashSet<&str> =
+            active_org_keys.iter().map(String::as_str).collect();
+        receive_only_orgs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| active.contains(k.as_str()));
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = active_org_keys;
+    }
 }
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
@@ -213,6 +321,10 @@ fn parse_unverified_cap_claims(token: &str) -> Option<OfflineCapClaims> {
 pub fn store_offline_cap(org_key: &str, expected_tid: &str, token: &str) {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
+        if is_org_receive_only(org_key) {
+            purge_offline_caps_for_org(org_key);
+            return;
+        }
         let Some(claims) = parse_unverified_cap_claims(token) else {
             return;
         };
@@ -248,6 +360,9 @@ pub fn store_offline_cap(org_key: &str, expected_tid: &str, token: &str) {
 
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 fn get_offline_cap(org_key: &str, target_agent_id: &str, verb: &str) -> Option<String> {
+    if is_org_receive_only(org_key) {
+        return None;
+    }
     let now = now_unix_secs();
     let mut guard = cap_cache().lock().unwrap_or_else(|e| e.into_inner());
     let key = (
@@ -743,6 +858,8 @@ pub fn update_tenant_directory(
             supports_p2pctl: p.supports_p2pctl,
             backbone_only: p.backbone_only,
             reachable: p.reachable,
+            reply_only_peer: p.reply_only_peer,
+            origin_exposure_epoch: p.origin_exposure_epoch,
         };
         by_ip.insert(ip, entry.clone());
         list.push(entry);
@@ -771,6 +888,8 @@ pub fn update_tenant_directory(
             info_cache,
         },
     );
+    drop(guard);
+    set_org_receive_only(org_key, network.self_receive_only);
 }
 
 /// Remove a tenant's in-memory `PeerDirectory` and cached offline capabilities
@@ -779,6 +898,10 @@ pub fn clear_tenant_directory(tenant_id: &str) {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         peer_directory()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tenant_id);
+        receive_only_orgs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(tenant_id);
@@ -962,6 +1085,64 @@ impl ServerCtx {
     fn now_secs(&self) -> u64 {
         self.now_secs_override.unwrap_or_else(now_unix_secs)
     }
+
+    /// Resolve the authoritative containment state `(origin_contained, min_origin_exposure_epoch)`
+    /// for an incoming `offline_cap` from `peer` by checking BOTH the live peer
+    /// entry for `peer.overlay_ip` AND any peer matching `claims.org`
+    /// (`origin_agent_id` / `node_id`), failing closed if either shows containment.
+    fn resolve_origin_containment(
+        &self,
+        peer: &PeerEntry,
+        offline_cap: &str,
+    ) -> (bool, Option<u64>) {
+        let mut contained = peer.reply_only_peer;
+        let mut min_epoch = peer.origin_exposure_epoch;
+        let claim_org = if offline_cap.is_empty() {
+            None
+        } else {
+            parse_unverified_cap_claims(offline_cap).map(|c| c.org)
+        };
+        let merge = |p: &PeerEntry, contained: &mut bool, min_epoch: &mut Option<u64>| {
+            if p.reply_only_peer {
+                *contained = true;
+            }
+            if let Some(ep) = p.origin_exposure_epoch {
+                *min_epoch = Some(min_epoch.map_or(ep, |cur| cur.max(ep)));
+            }
+        };
+        if let Some(ov) = &self.peer_override {
+            let map = ov.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(live) = map.get(&peer.overlay_ip) {
+                merge(live, &mut contained, &mut min_epoch);
+            }
+            if let Some(ref org_id) = claim_org {
+                for p in map.values() {
+                    if p.agent_id.as_deref() == Some(org_id.as_str())
+                        || p.node_id == org_id.as_str()
+                    {
+                        merge(p, &mut contained, &mut min_epoch);
+                    }
+                }
+            }
+        } else {
+            let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(dir) = guard.get(&self.org_key) {
+                if let Some(live) = dir.peers_by_ip.get(&peer.overlay_ip) {
+                    merge(live, &mut contained, &mut min_epoch);
+                }
+                if let Some(ref org_id) = claim_org {
+                    for p in &dir.peers {
+                        if p.agent_id.as_deref() == Some(org_id.as_str())
+                            || p.node_id == org_id.as_str()
+                        {
+                            merge(p, &mut contained, &mut min_epoch);
+                        }
+                    }
+                }
+            }
+        }
+        (contained, min_epoch)
+    }
 }
 
 /// Accept loop for intercepted TCP connections to `<overlay_ip>:41642`.
@@ -1115,6 +1296,8 @@ fn handle_offline_ssh_grant(
         );
     };
     let net_hex = net_id.to_hex();
+    let (origin_contained, min_origin_exposure_epoch) =
+        ctx.resolve_origin_containment(peer, offline_cap);
     let claims = match verify_offline_cap(
         offline_cap,
         &network.offline_cap_keys,
@@ -1126,6 +1309,8 @@ fn handle_offline_ssh_grant(
             expected_opk: &peer.wg_public_key,
             now_secs: ctx.now_secs(),
             not_before_ms: network.offline_caps_not_before_ms,
+            origin_contained,
+            min_origin_exposure_epoch,
         },
     ) {
         Ok(c) => c,
@@ -1295,6 +1480,8 @@ async fn handle_offline_exec(
         return err_resp("offline capabilities require network_id in netmap".into());
     };
     let net_hex = net_id.to_hex();
+    let (origin_contained, min_origin_exposure_epoch) =
+        ctx.resolve_origin_containment(peer, offline_cap);
     let claims = match verify_offline_cap(
         offline_cap,
         &network.offline_cap_keys,
@@ -1306,6 +1493,8 @@ async fn handle_offline_exec(
             expected_opk: &peer.wg_public_key,
             now_secs: ctx.now_secs(),
             not_before_ms: network.offline_caps_not_before_ms,
+            origin_contained,
+            min_origin_exposure_epoch,
         },
     ) {
         Ok(c) => c,
@@ -1682,7 +1871,16 @@ where
     }
 
     let resp = match req_env.req {
-        P2pReq::DeviceInfo => P2pResp::DeviceInfo(local_device_info(&ctx.cfg)),
+        P2pReq::DeviceInfo => {
+            if ctx.resolve_origin_containment(&peer, "").0 {
+                P2pResp::Error {
+                    code: "origin_contained".into(),
+                    message: "origin device is externally contained (receive-only)".into(),
+                }
+            } else {
+                P2pResp::DeviceInfo(local_device_info(&ctx.cfg))
+            }
+        }
         P2pReq::SshGrant {
             offline_cap,
             request_id,
@@ -1982,11 +2180,19 @@ pub async fn ssh_session_offline(
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
+        if is_org_receive_only(org_key) {
+            return Response::Error {
+                message: "device_receive_only_contained: outbound offline SSH is disabled while this device is externally contained".into(),
+            };
+        }
         let request_id = meshharbor_id::ObjectId::new().to_hex();
         let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
             let dir = guard.get(org_key);
             dir.and_then(|d| {
+                if d.network.self_receive_only {
+                    return None;
+                }
                 let q = node.trim();
                 let ip_q = q.parse::<Ipv4Addr>().ok();
                 let peer = d.peers.iter().find(|p| {
@@ -2125,11 +2331,19 @@ pub async fn exec_offline(
     }
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
+        if is_org_receive_only(org_key) {
+            return Response::Error {
+                message: "device_receive_only_contained: outbound offline exec is disabled while this device is externally contained".into(),
+            };
+        }
         let request_id = meshharbor_id::ObjectId::new().to_hex();
         let Some((tenant_id, self_secret, peer, socks_port)) = ({
             let guard = peer_directory().lock().unwrap_or_else(|e| e.into_inner());
             let dir = guard.get(org_key);
             dir.and_then(|d| {
+                if d.network.self_receive_only {
+                    return None;
+                }
                 let q = node.trim();
                 let ip_q = q.parse::<Ipv4Addr>().ok();
                 let peer = d.peers.iter().find(|p| {
@@ -2281,6 +2495,8 @@ mod tests {
             supports_p2pctl,
             backbone_only: false,
             reachable: true,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         }
     }
 
@@ -2311,6 +2527,7 @@ mod tests {
             offline_cap_keys: keys,
             offline_caps_not_before_ms: not_before_ms,
             offline_max_age_s: Some(14 * 86_400),
+            self_receive_only: false,
         }
     }
 
@@ -2346,6 +2563,7 @@ mod tests {
                 exec_run_as: (verb == VERB_EXEC).then(|| "system".into()),
                 exec_max_timeout_ms: (verb == VERB_EXEC).then_some(30_000),
                 consent_mode: Some("auto".into()),
+                origin_exposure_epoch: None,
             })
             .unwrap()
     }
@@ -2546,6 +2764,8 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             backbone_only: false,
+            reply_only_peer: false,
+            origin_exposure_epoch: None,
         };
         update_tenant_directory(
             &tid,
@@ -3016,5 +3236,231 @@ mod tests {
         let drained = drain_offline_audit_on_reconnect(&cfg_path, tid);
         assert_eq!(drained, 4);
         assert_eq!(drain_offline_audit_on_reconnect(&cfg_path, tid), 0);
+    }
+
+    #[tokio::test]
+    async fn offline_cap_rejected_for_reply_only_origin_and_stale_exposure_epoch_and_purged_on_receive_only()
+    {
+        let origin_kp = WgKeypair::generate();
+        let target_kp = WgKeypair::generate();
+        let origin_ip = Ipv4Addr::new(100, 64, 0, 55);
+        let net_id = meshharbor_id::ObjectId::new();
+        let tid = format!("tenant-containment-{}", meshharbor_id::ObjectId::new().to_hex());
+        let tgt = "660000000000000000000099";
+        let now_s = 1_750_000_000u64;
+
+        let signer = OfflineCapSigner::from_jwt_secrets("stage2-containment-cap-secret", &[]);
+
+        let mint_with_epoch = |verb: &str, epoch: Option<u64>| -> String {
+            signer
+                .mint(&OfflineCapClaims {
+                    aud: OFFLINE_CAP_AUDIENCE.into(),
+                    verb: verb.into(),
+                    net: net_id.to_hex(),
+                    tid: tid.clone(),
+                    tgt: tgt.into(),
+                    org: "660000000000000000000004".into(),
+                    opk: origin_kp.public_base64(),
+                    caller: "alice (via origin-b)".into(),
+                    jti: meshharbor_id::ObjectId::new().to_hex(),
+                    iat: now_s - 30,
+                    exp: now_s + 3600,
+                    ssh_account_mode: (verb == VERB_SSH).then(|| "daemon".into()),
+                    ssh_account: None,
+                    ssh_max_session_secs: (verb == VERB_SSH).then_some(3600),
+                    exec_shells: (verb == VERB_EXEC).then(|| vec!["sh".into()]),
+                    exec_run_as: (verb == VERB_EXEC).then(|| "system".into()),
+                    exec_max_timeout_ms: (verb == VERB_EXEC).then_some(30_000),
+                    consent_mode: Some("auto".into()),
+                    origin_exposure_epoch: epoch,
+                })
+                .unwrap()
+        };
+
+        let cap_ssh_ep1 = mint_with_epoch(VERB_SSH, Some(1));
+        let cap_exec_ep1 = mint_with_epoch(VERB_EXEC, Some(1));
+        let cap_ssh_ep2 = mint_with_epoch(VERB_SSH, Some(2));
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = tid.clone();
+        cfg.agent_id = tgt.into();
+        cfg.ssh_enabled = true;
+        cfg.exec_enabled = true;
+        cfg.protected = false;
+        let (_tmp, services, remote_cfg) = test_services_and_remote(&cfg);
+
+        // 1. Target X rejects BOTH SSH and Exec offline_cap (and DeviceInfo) when
+        //    origin peer has `reply_only_peer = true`!
+        let mut peer_contained = make_peer_entry(&origin_kp, origin_ip, true);
+        peer_contained.reply_only_peer = true;
+        peer_contained.origin_exposure_epoch = Some(1);
+
+        let peers_arc = Arc::new(Mutex::new(HashMap::from([(origin_ip, peer_contained)])));
+        let mut ctx = ServerCtx::new(&cfg, target_kp.clone(), services, remote_cfg);
+        ctx.peer_override = Some(peers_arc.clone());
+        ctx.net_override = Some((
+            "100.64.0.1".into(),
+            test_net(net_id, signer.public_keys_b64().to_vec(), None),
+        ));
+        ctx.now_secs_override = Some(now_s);
+
+        let contained_peer = peers_arc.lock().unwrap()[&origin_ip].clone();
+        #[cfg(feature = "ssh-server")]
+        let valid_ssh_pubkey = russh::keys::ssh_key::private::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[0x44u8; 32]),
+        )
+        .public_key()
+        .to_openssh()
+        .unwrap();
+        #[cfg(not(feature = "ssh-server"))]
+        let valid_ssh_pubkey =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                .to_string();
+
+        let ssh_resp = handle_offline_ssh_grant(
+            &ctx,
+            &contained_peer,
+            &cap_ssh_ep1,
+            "req-contained-ssh",
+            valid_ssh_pubkey.clone(),
+            600,
+            None,
+        );
+        match ssh_resp {
+            P2pResp::SshGrant { error, .. } => {
+                assert!(
+                    error.unwrap_or_default().contains("externally contained"),
+                    "contained origin SSH offline_cap must be rejected"
+                );
+            }
+            other => panic!("expected rejected SshGrant, got {other:?}"),
+        }
+
+        let exec_resp = handle_offline_exec(
+            &ctx,
+            &contained_peer,
+            &cap_exec_ep1,
+            "req-contained-exec".into(),
+            "sh".into(),
+            "echo nope".into(),
+            5_000,
+            None,
+        )
+        .await;
+        match exec_resp {
+            P2pResp::Exec { error, .. } => {
+                assert!(
+                    error.unwrap_or_default().contains("externally contained"),
+                    "contained origin Exec offline_cap must be rejected"
+                );
+            }
+            other => panic!("expected rejected Exec, got {other:?}"),
+        }
+
+        // 2. Origin restored (`reply_only_peer = false`) with bumped `origin_exposure_epoch = Some(2)`:
+        //    pre-exposure cap (epoch 1) MUST STILL BE REJECTED; fresh post-restoration cap (epoch 2)
+        //    passes verification!
+        {
+            let mut m = peers_arc.lock().unwrap();
+            let p = m.get_mut(&origin_ip).unwrap();
+            p.reply_only_peer = false;
+            p.origin_exposure_epoch = Some(2);
+        }
+        let restored_peer = peers_arc.lock().unwrap()[&origin_ip].clone();
+        let stale_resp = handle_offline_ssh_grant(
+            &ctx,
+            &restored_peer,
+            &cap_ssh_ep1,
+            "req-stale-ep1",
+            valid_ssh_pubkey.clone(),
+            600,
+            None,
+        );
+        match stale_resp {
+            P2pResp::SshGrant { error, .. } => {
+                assert!(
+                    error.unwrap_or_default().contains("origin exposure epoch"),
+                    "stale pre-restoration epoch-1 cap must be rejected"
+                );
+            }
+            other => panic!("expected epoch-rejected SshGrant, got {other:?}"),
+        }
+        let fresh_resp = handle_offline_ssh_grant(
+            &ctx,
+            &restored_peer,
+            &cap_ssh_ep2,
+            "req-fresh-ep2",
+            valid_ssh_pubkey,
+            600,
+            None,
+        );
+        #[cfg(feature = "ssh-server")]
+        match fresh_resp {
+            P2pResp::SshGrant { grant_id, error, .. } => {
+                assert!(error.is_none(), "post-restoration epoch-2 cap must pass: {error:?}");
+                assert!(grant_id.is_some());
+            }
+            other => panic!("expected admitted SshGrant for epoch 2, got {other:?}"),
+        }
+        #[cfg(not(feature = "ssh-server"))]
+        let _ = fresh_resp;
+
+        // 3. Origin B local cache purge + refusal to store/dial while `self_receive_only == true`.
+        let org_key = format!("org-ro-{}", meshharbor_id::ObjectId::new().to_hex());
+        let future_cap = signer
+            .mint(&OfflineCapClaims {
+                aud: OFFLINE_CAP_AUDIENCE.into(),
+                verb: VERB_SSH.into(),
+                net: net_id.to_hex(),
+                tid: tid.clone(),
+                tgt: tgt.into(),
+                org: "660000000000000000000004".into(),
+                opk: origin_kp.public_base64(),
+                caller: "alice".into(),
+                jti: meshharbor_id::ObjectId::new().to_hex(),
+                iat: now_unix_secs(),
+                exp: now_unix_secs() + 3600,
+                ssh_account_mode: Some("daemon".into()),
+                ssh_account: None,
+                ssh_max_session_secs: Some(3600),
+                exec_shells: None,
+                exec_run_as: None,
+                exec_max_timeout_ms: None,
+                consent_mode: Some("auto".into()),
+                origin_exposure_epoch: Some(1),
+            })
+            .unwrap();
+        store_offline_cap(&org_key, &tid, &future_cap);
+        assert!(get_offline_cap(&org_key, tgt, VERB_SSH).is_some());
+
+        // Flipping `self_receive_only = true` via `update_tenant_directory` purges cached caps
+        // and blocks storing any new cap or dialing offline SSH/Exec!
+        let mut net_ro = test_net(net_id, signer.public_keys_b64().to_vec(), None);
+        net_ro.self_receive_only = true;
+        update_tenant_directory(&org_key, &tid, "origin-b", &origin_kp, "100.64.0.55", &net_ro, &[], None);
+        assert!(
+            get_offline_cap(&org_key, tgt, VERB_SSH).is_none(),
+            "self_receive_only=true must purge cached offline_cap immediately"
+        );
+        store_offline_cap(&org_key, &tid, &future_cap);
+        assert!(
+            get_offline_cap(&org_key, tgt, VERB_SSH).is_none(),
+            "must refuse storing new offline_cap while self_receive_only=true"
+        );
+        match ssh_session_offline(&org_key, "target", "ssh-ed25519 AAAA", 60, None).await {
+            Response::Error { message } => {
+                assert!(message.contains("device_receive_only_contained"), "{message}");
+            }
+            other => panic!("expected receive_only error on ssh_session_offline, got {other:?}"),
+        }
+        match exec_offline(&org_key, "target", "sh", "id", 5_000, None).await {
+            Response::Error { message } => {
+                assert!(message.contains("device_receive_only_contained"), "{message}");
+            }
+            other => panic!("expected receive_only error on exec_offline, got {other:?}"),
+        }
+
+        // Cleanup test org key.
+        clear_tenant_directory(&org_key);
     }
 }
