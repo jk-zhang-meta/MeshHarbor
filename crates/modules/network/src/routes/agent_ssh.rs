@@ -76,11 +76,15 @@ use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
 use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::{
     models::{
-        Agent, ConsentMode, OsKind, RpcCap, SshAccountMode, SshActivityEvent, SshActivityKind,
-        SshAuditEvent, SshDenyReason, SshGates, SshGrantSpec, SshMode, SshPending, SshPolicy,
-        SshServiceCeiling, SshServiceEndpoint, ssh_limits,
+        Agent, AgentStatus, ConsentMode, OsKind, OverlayNode, RpcCap, SshAccountMode,
+        SshActivityEvent, SshActivityKind, SshAuditEvent, SshDenyReason, SshGates, SshGrantSpec,
+        SshMode, SshPending, SshPolicy, SshServiceCeiling, SshServiceEndpoint, ssh_limits,
     },
-    signaling::ServerMsg,
+    signaling::{
+        BULK_V3_DEFAULT_MAX_LANES, BULK_V3_MAX_CAPABILITY_TTL_SECS, BULK_V3_MAX_LANES,
+        BULK_V3_MAX_LEASE_TTL_SECS, BULK_V3_MIN_LANES, BULK_V3_SERVICE_TAG, BulkV3Grant,
+        ServerMsg,
+    },
 };
 use meshharbor_services::dao::base::PaginationParams;
 use serde::{Deserialize, Serialize};
@@ -118,17 +122,17 @@ pub struct SshRequestBody {
     pub account: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SshResponseBody {
     /// Where to dial. Absent on refusal.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// The device's MagicDNS name, for display.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<String>,
     /// P6 — the OpenSSH public half of the target's SSH host key, so the
     /// caller can verify what it dialled rather than trusting it on first
@@ -140,22 +144,32 @@ pub struct SshResponseBody {
     /// means the device cannot prove itself, and a client should say so rather
     /// than silently fall back to TOFU. ⚠️ Present does not imply SSH is on:
     /// the key outlives `ssh_enabled` going false.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_pubkey: Option<String>,
     /// Unix ms after which the grant is dead — dial before this.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     /// Set when the request was refused, naming which gate said no.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// FR-129 — set when the DEVICE refused on two-factor (`two_factor_required` /
     /// `two_factor_invalid` / `two_factor_locked`), so the caller can ask the person for a code.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub two_factor: Option<String>,
     /// FR-141 — `true` when this grant permits persistent resumable SSH PTY
     /// sessions (`meshharbor-pty-resume@meshharbor.io` subsystem).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume: bool,
+    /// v7.9.0 (§4.6) — explicit positive server authorization for Bulk V3
+    /// (`HarborFabric` authenticated split-TCP trunk). Absent defaults to
+    /// `false`; never infer positive authorization from absence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bulk_v3_allowed: bool,
+    /// v7.9.0 (§4.6) — explicit server-signed Bulk V3 capability bound to both
+    /// verified enrolled devices, tenant, policy epoch, lane cap, and `<=30s`
+    /// opening / `<=15s` active lease bounds. Absent defaults to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk_v3_grant: Option<BulkV3Grant>,
 }
 
 impl SshResponseBody {
@@ -170,6 +184,8 @@ impl SshResponseBody {
             error: Some(reason.message().to_string()),
             two_factor: reason.two_factor().map(str::to_string),
             resume: false,
+            bulk_v3_allowed: false,
+            bulk_v3_grant: None,
         }
     }
 }
@@ -453,6 +469,676 @@ struct Granted {
     ran_as: &'static str,
     /// FR-141 — whether the target + grant permit persistent resumable SSH PTYs.
     resume_allowed: bool,
+    /// v7.9.0 (§4.6) — explicit positive Bulk V3 authorization.
+    bulk_v3_allowed: bool,
+    /// v7.9.0 (§4.6) — signed Bulk V3 capability when `bulk_v3_allowed == true`.
+    bulk_v3_grant: Option<BulkV3Grant>,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// v7.9.0 (§4.6) — Strict Both-End Positive Bulk V3 Zero-Trust Gate
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Inputs to the strict both-end positive Bulk V3 authorization gate
+/// (`CODEX_SOTA_SPEC.md` §4.6).
+///
+/// Containment and temporary states are modeled as `Option<bool>` where `None`
+/// represents unknown/unreadable state and ALWAYS fails closed (`false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkV3GateInput {
+    pub source_enrollment_verified: bool,
+    pub destination_enrollment_verified: bool,
+    pub source_machine_trusted: bool,
+    pub destination_machine_trusted: bool,
+    /// `None` = unknown containment state (fails closed!).
+    pub source_receive_only: Option<bool>,
+    /// `None` = unknown containment state (fails closed!).
+    pub destination_receive_only: Option<bool>,
+    /// `None` = unknown temporary state (fails closed!).
+    pub source_temporary: Option<bool>,
+    /// `None` = unknown temporary state (fails closed!).
+    pub destination_temporary: Option<bool>,
+    pub tenant_matches: bool,
+    pub ssh_grant_valid: bool,
+    pub operation_authorized: bool,
+    pub policy_snapshot_fresh: bool,
+    pub fabric_path_authorized: bool,
+}
+
+/// Evaluate the exact §4.6 positive boolean gate for Bulk V3.
+///
+/// Unlike ordinary inbound SSH (which may allow a trusted device to SSH into an
+/// authorized `ReceiveOnly` target), Bulk V3 MUST be denied whenever EITHER the
+/// source OR the destination is `ReceiveOnly`, externally shared, temporary,
+/// cross-tenant, unverified, or has unknown containment/policy state.
+pub fn evaluate_bulk_v3_gate(input: &BulkV3GateInput) -> bool {
+    let source_receive_only = input.source_receive_only.unwrap_or(true);
+    let destination_receive_only = input.destination_receive_only.unwrap_or(true);
+    let source_temporary = input.source_temporary.unwrap_or(true);
+    let destination_temporary = input.destination_temporary.unwrap_or(true);
+
+    input.source_enrollment_verified
+        && input.destination_enrollment_verified
+        && input.source_machine_trusted
+        && input.destination_machine_trusted
+        && !source_receive_only
+        && !destination_receive_only
+        && !source_temporary
+        && !destination_temporary
+        && input.tenant_matches
+        && input.ssh_grant_valid
+        && input.operation_authorized
+        && input.policy_snapshot_fresh
+        && input.fabric_path_authorized
+}
+
+/// Metadata required to mint a server-signed [`BulkV3Grant`] once
+/// [`evaluate_bulk_v3_gate`] returns `true`.
+#[derive(Debug, Clone, Copy)]
+pub struct BulkV3IssueSpec<'a> {
+    pub ssh_grant_id: &'a str,
+    pub tenant_id: &'a str,
+    pub source_device_id: &'a str,
+    pub destination_device_id: &'a str,
+    pub source_node_id: Option<&'a str>,
+    pub destination_node_id: Option<&'a str>,
+    pub max_lanes: u8,
+    pub policy_epoch: u64,
+    pub issued_at_unix: i64,
+    /// Upper bound from the parent SSH grant (Unix seconds).
+    pub ssh_grant_expires_at_unix: i64,
+    pub lease_ttl_secs: u64,
+    pub signing_secret: &'a [u8],
+}
+
+/// Evaluate the §4.6 positive gate and, ONLY when strictly authorized, issue
+/// and HMAC-SHA256-sign a [`BulkV3Grant`] with `expires_at_unix <= issued + 30`
+/// and `lease_ttl_secs <= 15`.
+pub fn issue_bulk_v3_grant(
+    gate: &BulkV3GateInput,
+    spec: BulkV3IssueSpec<'_>,
+) -> (bool, Option<BulkV3Grant>) {
+    if !evaluate_bulk_v3_gate(gate) {
+        return (false, None);
+    }
+    if spec.signing_secret.is_empty() || spec.ssh_grant_id.trim().is_empty() {
+        return (false, None);
+    }
+    let max_expires = spec
+        .issued_at_unix
+        .saturating_add(BULK_V3_MAX_CAPABILITY_TTL_SECS);
+    let expires_at_unix = max_expires.min(spec.ssh_grant_expires_at_unix);
+    if expires_at_unix <= spec.issued_at_unix {
+        return (false, None);
+    }
+    let max_lanes = spec.max_lanes.clamp(BULK_V3_MIN_LANES, BULK_V3_MAX_LANES);
+    let lease_ttl_secs = spec.lease_ttl_secs.clamp(1, BULK_V3_MAX_LEASE_TTL_SECS);
+
+    let mut grant = BulkV3Grant {
+        tenant_id: spec.tenant_id.to_string(),
+        source_device_id: spec.source_device_id.to_string(),
+        destination_device_id: spec.destination_device_id.to_string(),
+        source_node_id: spec.source_node_id.map(str::to_string),
+        destination_node_id: spec.destination_node_id.map(str::to_string),
+        service_tag: BULK_V3_SERVICE_TAG.to_string(),
+        max_lanes,
+        policy_epoch: spec.policy_epoch,
+        issued_at_unix: spec.issued_at_unix,
+        expires_at_unix,
+        lease_ttl_secs,
+        grant_token: String::new(),
+    };
+    grant.sign_in_place(spec.signing_secret, spec.ssh_grant_id);
+    if grant.validate_bounds(spec.issued_at_unix).is_err() {
+        return (false, None);
+    }
+    (true, Some(grant))
+}
+
+/// Authoritative result of a `ClientMsg::BulkV3Revalidate` active lease renewal
+/// or resume check (§4.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkV3RevalidateOutcome {
+    pub allowed: bool,
+    pub policy_epoch: Option<u64>,
+    pub lease_ttl_secs: Option<u64>,
+    pub expires_at_unix: Option<i64>,
+    pub grant: Option<BulkV3Grant>,
+    pub reason: Option<String>,
+}
+
+impl BulkV3RevalidateOutcome {
+    pub fn denied(reason: impl Into<String>) -> Self {
+        Self {
+            allowed: false,
+            policy_epoch: None,
+            lease_ttl_secs: None,
+            expires_at_unix: None,
+            grant: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Pure authoritative evaluator for `ClientMsg::BulkV3Revalidate` (§4.6).
+///
+/// Enforces:
+/// 1. Caller endpoint binding: `authenticated_agent_id` MUST equal either
+///    `source_agent_id` or `dest_agent_id` (third-party callers fail closed).
+/// 2. Cryptographic HMAC-SHA256 verification of `presented_token` bound to
+///    `ssh_grant_id`, `tenant_id`, both device/node IDs, and `expected_policy_epoch`.
+/// 3. Active lease freshness (`!is_resume` requires `expires_at_unix > now_unix`)
+///    and bounded resume window (`is_resume` bounded by `MAX_SESSION_SECS`).
+/// 4. Strict `live_policy_epoch == expected_policy_epoch` match (any containment
+///    or ACL change forces immediate denial and fresh SSH authorization).
+/// 5. Full §4.6 13-clause positive gate (including both-end `ReceiveOnly` checks).
+/// 6. Freshly signed [`BulkV3Grant`] bounded to `<= 30s` opening expiry and
+///    `<= 15s` active lease TTL.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_bulk_v3_revalidation(
+    authenticated_agent_id: ObjectId,
+    source_agent_id: ObjectId,
+    dest_agent_id: ObjectId,
+    presented_token: &str,
+    expected_policy_epoch: u64,
+    live_policy_epoch: Option<u64>,
+    is_resume: bool,
+    now_unix: i64,
+    gate: &BulkV3GateInput,
+    ssh_grant_id: &str,
+    tenant_id: &str,
+    source_node_id: Option<&str>,
+    destination_node_id: Option<&str>,
+    primary_secret: &[u8],
+    previous_secrets: &[String],
+) -> BulkV3RevalidateOutcome {
+    if authenticated_agent_id != source_agent_id && authenticated_agent_id != dest_agent_id {
+        return BulkV3RevalidateOutcome::denied("caller_not_session_endpoint");
+    }
+    if ssh_grant_id.trim().is_empty() || presented_token.trim().is_empty() {
+        return BulkV3RevalidateOutcome::denied("invalid_grant_token");
+    }
+    let source_hex = source_agent_id.to_hex();
+    let dest_hex = dest_agent_id.to_hex();
+    let Some(verified) = BulkV3Grant::verify_presented_token(
+        presented_token,
+        primary_secret,
+        previous_secrets,
+        ssh_grant_id,
+        tenant_id,
+        &source_hex,
+        &dest_hex,
+        source_node_id,
+        destination_node_id,
+        expected_policy_epoch,
+    ) else {
+        return BulkV3RevalidateOutcome::denied("invalid_grant_token");
+    };
+    if !is_resume && verified.expires_at_unix <= now_unix {
+        return BulkV3RevalidateOutcome::denied("grant_expired");
+    }
+    if is_resume
+        && now_unix.saturating_sub(verified.issued_at_unix)
+            > i64::try_from(ssh_limits::MAX_SESSION_SECS).unwrap_or(i64::MAX)
+    {
+        return BulkV3RevalidateOutcome::denied("session_expired");
+    }
+    let Some(live_epoch) = live_policy_epoch else {
+        return BulkV3RevalidateOutcome::denied("policy_snapshot_unavailable");
+    };
+    if live_epoch != expected_policy_epoch {
+        return BulkV3RevalidateOutcome::denied("policy_epoch_changed");
+    }
+    if gate.source_receive_only != Some(false) || gate.destination_receive_only != Some(false) {
+        return BulkV3RevalidateOutcome::denied("receive_only_contained");
+    }
+    let fresh_expires_unix = now_unix.saturating_add(BULK_V3_MAX_CAPABILITY_TTL_SECS);
+    let (allowed, grant_opt) = issue_bulk_v3_grant(
+        gate,
+        BulkV3IssueSpec {
+            ssh_grant_id,
+            tenant_id,
+            source_device_id: &source_hex,
+            destination_device_id: &dest_hex,
+            source_node_id,
+            destination_node_id,
+            max_lanes: verified.max_lanes,
+            policy_epoch: live_epoch,
+            issued_at_unix: now_unix,
+            ssh_grant_expires_at_unix: fresh_expires_unix,
+            lease_ttl_secs: BULK_V3_MAX_LEASE_TTL_SECS,
+            signing_secret: primary_secret,
+        },
+    );
+    match (allowed, grant_opt) {
+        (true, Some(grant)) => BulkV3RevalidateOutcome {
+            allowed: true,
+            policy_epoch: Some(grant.policy_epoch),
+            lease_ttl_secs: Some(grant.lease_ttl_secs),
+            expires_at_unix: Some(grant.expires_at_unix),
+            grant: Some(grant),
+            reason: None,
+        },
+        _ => BulkV3RevalidateOutcome::denied("authorization_denied"),
+    }
+}
+
+struct LiveBulkV3Context {
+    gate: BulkV3GateInput,
+    live_policy_epoch: Option<u64>,
+    source_node_id: Option<String>,
+    destination_node_id: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_live_bulk_v3_context(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    source_id: ObjectId,
+    dest_agent: &Agent,
+    dest_node: &OverlayNode,
+    ssh_grant_id: &str,
+    expires_at_ms: u64,
+    via_service: bool,
+    one_command: bool,
+    authorization_started: DateTime<Utc>,
+    access_epoch: &str,
+    expected_policy_epoch: Option<u64>,
+    now: DateTime<Utc>,
+) -> Option<LiveBulkV3Context> {
+    let dest_id = dest_agent.id?;
+    let source_agent = state
+        .fleet
+        .agents
+        .find_live_in_tenant(tenant_id, source_id)
+        .await
+        .ok()?;
+    let source_node = state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, source_id)
+        .await
+        .ok()??;
+
+    let source_receive_only =
+        meshharbor_core::containment::is_agent_contained(&state.core, source_id, now)
+            .await
+            .ok()
+            .map(|c| c || source_agent.external_contained);
+    let destination_receive_only =
+        meshharbor_core::containment::is_agent_contained(&state.core, dest_id, now)
+            .await
+            .ok()
+            .map(|c| c || dest_agent.external_contained);
+
+    let source_temporary =
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, source_id)
+            .await
+            .ok()
+            .map(|g| g.is_some() || source_node.temporary.is_some());
+    let destination_temporary =
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, dest_id)
+            .await
+            .ok()
+            .map(|g| g.is_some() || dest_node.temporary.is_some());
+
+    let auth_rev = state
+        .overlay_networks
+        .current_auth_revision(tenant_id)
+        .await
+        .ok();
+    let dest_epoch_fresh =
+        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, dest_id)
+            .await
+            .ok()
+            .as_deref()
+            == Some(access_epoch);
+    let dest_req_fresh = meshharbor_mod_fleet::device_invite::service_request_is_current(
+        &state.fleet,
+        dest_id,
+        authorization_started,
+    )
+    .await
+    .unwrap_or(false);
+    let live_policy_epoch = auth_rev.map(|rev| {
+        rev.saturating_add(source_agent.external_exposure_epoch)
+            .saturating_add(dest_agent.external_exposure_epoch)
+    });
+    let policy_snapshot_fresh = live_policy_epoch.is_some()
+        && dest_epoch_fresh
+        && dest_req_fresh
+        && expected_policy_epoch.is_none_or(|exp| live_policy_epoch == Some(exp));
+
+    let keys_and_network_ok = !source_node.overlay_ip.trim().is_empty()
+        && !dest_node.overlay_ip.trim().is_empty()
+        && source_node.network_id == dest_node.network_id
+        && source_node.is_key_authorized_at(now)
+        && dest_node.is_key_authorized_at(now);
+    let acl_ok = if !keys_and_network_ok {
+        false
+    } else {
+        match crate::overlay::try_load_acl(state, tenant_id, crate::overlay::PolicyLoad::WhenGating)
+            .await
+        {
+            Ok(acl) if !acl.enforcing() => true,
+            Ok(acl) => {
+                let s_src = crate::overlay::try_overlay_source_of(state, &source_node).await;
+                let d_src = crate::overlay::try_overlay_source_of(state, dest_node).await;
+                match (s_src, d_src) {
+                    (Ok(s), Ok(d)) => crate::overlay::pair_any_direction_visible(
+                        &acl.policies,
+                        &source_node,
+                        &s,
+                        dest_node,
+                        &d,
+                    ),
+                    _ => false,
+                }
+            }
+            Err(_) => false,
+        }
+    };
+    let isolation_ok = if !acl_ok {
+        false
+    } else {
+        let iso = crate::business_isolation::mode(state);
+        let lines = crate::business_isolation::lines(state, iso, tenant_id).await;
+        if lines.restricted_read_failed {
+            false
+        } else if iso == crate::business_isolation::Mode::Off && !lines.has_network_zones() {
+            true
+        } else {
+            let pair_nodes = [source_node.clone(), dest_node.clone()];
+            let zones_map =
+                crate::business_isolation::zones_of_batch(state, iso, tenant_id, &pair_nodes).await;
+            let s_zone = source_node
+                .id
+                .and_then(|id| zones_map.get(&id).copied().flatten());
+            let d_zone = dest_node
+                .id
+                .and_then(|id| zones_map.get(&id).copied().flatten());
+            let rides_lines = crate::business_isolation::rides_lines(state, &source_node);
+            let zones = lines.zones_for(iso, &source_node, s_zone, dest_node, d_zone, rides_lines);
+            !zones.withholds()
+        }
+    };
+
+    let gate = BulkV3GateInput {
+        source_enrollment_verified: source_agent.id == Some(source_id)
+            && source_agent.deleted_at.is_none()
+            && !source_agent.machine_id.trim().is_empty()
+            && !source_agent.ephemeral,
+        destination_enrollment_verified: dest_agent.id == Some(dest_id)
+            && dest_agent.deleted_at.is_none()
+            && !dest_agent.machine_id.trim().is_empty()
+            && !dest_agent.ephemeral,
+        source_machine_trusted: !source_agent.external_contained
+            && !matches!(
+                source_agent.status,
+                AgentStatus::Unenrolled | AgentStatus::Quarantined
+            )
+            && source_agent.ssh_policy.can_originate
+            && source_node.is_key_authorized_at(now),
+        destination_machine_trusted: !dest_agent.external_contained
+            && !matches!(
+                dest_agent.status,
+                AgentStatus::Unenrolled | AgentStatus::Quarantined
+            )
+            && dest_node.is_key_authorized_at(now),
+        source_receive_only,
+        destination_receive_only,
+        source_temporary,
+        destination_temporary,
+        tenant_matches: source_agent.tenant_id == tenant_id
+            && dest_agent.tenant_id == tenant_id
+            && source_node.tenant_id == tenant_id
+            && dest_node.tenant_id == tenant_id
+            && source_node.network_id == dest_node.network_id,
+        ssh_grant_valid: !ssh_grant_id.trim().is_empty()
+            && expires_at_ms > u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0),
+        operation_authorized: !one_command && !via_service,
+        policy_snapshot_fresh,
+        fabric_path_authorized: keys_and_network_ok && acl_ok && isolation_ok,
+    };
+
+    Some(LiveBulkV3Context {
+        gate,
+        live_policy_epoch,
+        source_node_id: source_node.id.map(|id| id.to_hex()),
+        destination_node_id: dest_node.id.map(|id| id.to_hex()),
+    })
+}
+
+/// Evaluate live server-side Bulk V3 authorization for an SSH grant pair.
+///
+/// Fails closed (`(false, None)`) on ANY missing source device, cross-tenant
+/// mismatch, `ReceiveOnly` containment on EITHER endpoint, temporary status on
+/// EITHER endpoint, policy/ACL/isolation unreadability, or stale policy epoch.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_bulk_v3_authorization(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    dest_agent: &Agent,
+    dest_node: &OverlayNode,
+    origin_agent_id: Option<ObjectId>,
+    ssh_grant_id: &str,
+    expires_at_ms: u64,
+    via_service: bool,
+    one_command: bool,
+    authorization_started: DateTime<Utc>,
+    access_epoch: &str,
+    expected_policy_epoch: Option<u64>,
+) -> (bool, Option<BulkV3Grant>) {
+    let Some(source_id) = origin_agent_id else {
+        return (false, None);
+    };
+    let Some(dest_id) = dest_agent.id else {
+        return (false, None);
+    };
+    let now = now_ms_truncated();
+    let now_unix = now.timestamp();
+    let Some(ctx) = collect_live_bulk_v3_context(
+        state,
+        tenant_id,
+        source_id,
+        dest_agent,
+        dest_node,
+        ssh_grant_id,
+        expires_at_ms,
+        via_service,
+        one_command,
+        authorization_started,
+        access_epoch,
+        expected_policy_epoch,
+        now,
+    )
+    .await
+    else {
+        return (false, None);
+    };
+
+    let tenant_hex = tenant_id.to_hex();
+    let source_hex = source_id.to_hex();
+    let dest_hex = dest_id.to_hex();
+    let ssh_expires_unix = i64::try_from(expires_at_ms / 1000).unwrap_or(i64::MAX);
+
+    issue_bulk_v3_grant(
+        &ctx.gate,
+        BulkV3IssueSpec {
+            ssh_grant_id,
+            tenant_id: &tenant_hex,
+            source_device_id: &source_hex,
+            destination_device_id: &dest_hex,
+            source_node_id: ctx.source_node_id.as_deref(),
+            destination_node_id: ctx.destination_node_id.as_deref(),
+            max_lanes: BULK_V3_DEFAULT_MAX_LANES,
+            policy_epoch: ctx.live_policy_epoch.unwrap_or(0),
+            issued_at_unix: now_unix,
+            ssh_grant_expires_at_unix: ssh_expires_unix,
+            lease_ttl_secs: BULK_V3_MAX_LEASE_TTL_SECS,
+            signing_secret: state.core.settings.jwt.secret.as_bytes(),
+        },
+    )
+}
+
+/// Live server-side handler for `ClientMsg::BulkV3Revalidate` (§4.6).
+///
+/// Called from the authenticated agent WebSocket arm (`agent_arms.rs`).
+/// Binds caller identity strictly to `(authenticated_tenant_id, authenticated_agent_id)`,
+/// verifies `grant_token` HMAC + bounds, re-evaluates all live both-end gates
+/// and `expected_policy_epoch`, and returns a freshly signed `BulkV3Grant`
+/// (`expires <= now + 30s`, `lease <= 15s`) when authorized.
+#[allow(clippy::too_many_arguments)]
+pub async fn revalidate_bulk_v3_request(
+    state: &NetworkState,
+    authenticated_tenant_id: ObjectId,
+    authenticated_agent_id: ObjectId,
+    ssh_grant_id: &str,
+    grant_token: &str,
+    source_device_id: &str,
+    destination_device_id: &str,
+    expected_policy_epoch: u64,
+    is_resume: bool,
+) -> BulkV3RevalidateOutcome {
+    let Ok(source_id) = ObjectId::parse_str(source_device_id.trim()) else {
+        return BulkV3RevalidateOutcome::denied("invalid_device_id");
+    };
+    let Ok(dest_id) = ObjectId::parse_str(destination_device_id.trim()) else {
+        return BulkV3RevalidateOutcome::denied("invalid_device_id");
+    };
+    if authenticated_agent_id != source_id && authenticated_agent_id != dest_id {
+        return BulkV3RevalidateOutcome::denied("caller_not_session_endpoint");
+    }
+    if ssh_grant_id.trim().is_empty() || grant_token.trim().is_empty() {
+        return BulkV3RevalidateOutcome::denied("invalid_grant_token");
+    }
+
+    let Ok(dest_agent) = state
+        .fleet
+        .agents
+        .find_live_in_tenant(authenticated_tenant_id, dest_id)
+        .await
+    else {
+        return BulkV3RevalidateOutcome::denied("device_not_enrolled");
+    };
+    let Ok(Some(dest_node)) = state
+        .overlay_nodes
+        .find_live_by_agent(authenticated_tenant_id, dest_id)
+        .await
+    else {
+        return BulkV3RevalidateOutcome::denied("device_not_enrolled");
+    };
+    let Ok(access_epoch) =
+        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, dest_id).await
+    else {
+        return BulkV3RevalidateOutcome::denied("policy_snapshot_unavailable");
+    };
+
+    let now = now_ms_truncated();
+    let now_unix = now.timestamp();
+    let renew_expires_ms = u64::try_from(now.timestamp_millis().max(0))
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(BULK_V3_MAX_CAPABILITY_TTL_SECS).unwrap_or(30) * 1000);
+    let Some(ctx) = collect_live_bulk_v3_context(
+        state,
+        authenticated_tenant_id,
+        source_id,
+        &dest_agent,
+        &dest_node,
+        ssh_grant_id,
+        renew_expires_ms,
+        false,
+        false,
+        now,
+        &access_epoch,
+        Some(expected_policy_epoch),
+        now,
+    )
+    .await
+    else {
+        return BulkV3RevalidateOutcome::denied("device_not_enrolled");
+    };
+
+    let prev_secrets: Vec<String> = state
+        .core
+        .settings
+        .jwt
+        .previous_secrets
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let tenant_hex = authenticated_tenant_id.to_hex();
+
+    evaluate_bulk_v3_revalidation(
+        authenticated_agent_id,
+        source_id,
+        dest_id,
+        grant_token,
+        expected_policy_epoch,
+        ctx.live_policy_epoch,
+        is_resume,
+        now_unix,
+        &ctx.gate,
+        ssh_grant_id,
+        &tenant_hex,
+        ctx.source_node_id.as_deref(),
+        ctx.destination_node_id.as_deref(),
+        state.core.settings.jwt.secret.as_bytes(),
+        &prev_secrets,
+    )
+}
+
+/// Live server-side lease revalidation / renewal helper for an established
+/// Bulk V3 transfer (§4.6).
+pub async fn revalidate_bulk_v3_authorization(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    source_agent_id: ObjectId,
+    dest_agent_id: ObjectId,
+    ssh_grant_id: &str,
+    expected_policy_epoch: u64,
+) -> (bool, Option<BulkV3Grant>) {
+    let Ok(dest_agent) = state
+        .fleet
+        .agents
+        .find_live_in_tenant(tenant_id, dest_agent_id)
+        .await
+    else {
+        return (false, None);
+    };
+    let Ok(Some(dest_node)) = state
+        .overlay_nodes
+        .find_live_by_agent(tenant_id, dest_agent_id)
+        .await
+    else {
+        return (false, None);
+    };
+    let Ok(access_epoch) =
+        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, dest_agent_id).await
+    else {
+        return (false, None);
+    };
+    let now = now_ms_truncated();
+    let renew_expires_ms = u64::try_from(now.timestamp_millis().max(0))
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(BULK_V3_MAX_CAPABILITY_TTL_SECS).unwrap_or(30) * 1000);
+
+    resolve_bulk_v3_authorization(
+        state,
+        tenant_id,
+        &dest_agent,
+        &dest_node,
+        Some(source_agent_id),
+        ssh_grant_id,
+        renew_expires_ms,
+        false,
+        false,
+        now,
+        &access_epoch,
+        Some(expected_policy_epoch),
+    )
+    .await
 }
 
 /// Validate an explicit OS account request (`user@device`) against the target
@@ -630,6 +1316,8 @@ pub async fn dispatch_with_account(
                 error: None,
                 two_factor: None,
                 resume: g.resume_allowed,
+                bulk_v3_allowed: g.bulk_v3_allowed,
+                bulk_v3_grant: g.bulk_v3_grant,
             }
         }
         Err((reason, detail)) => {
@@ -798,6 +1486,21 @@ async fn decide_after_auth(
         Some(effective_wire_consent(Some(resolved)))
     };
     let resume_allowed = !via_service && agent.capabilities.has_rpc(RpcCap::SshResume);
+    let (bulk_v3_allowed, bulk_v3_grant) = resolve_bulk_v3_authorization(
+        state,
+        tenant_id,
+        agent,
+        &node,
+        caller.origin_agent_id,
+        &grant_id,
+        expires_at_ms,
+        via_service,
+        false,
+        authorization_started,
+        &access_epoch,
+        None,
+    )
+    .await;
     let msg = ServerMsg::SshGrant {
         two_factor_code: two_factor_code.cloned(),
         grant_id: grant_id.clone(),
@@ -812,6 +1515,8 @@ async fn decide_after_auth(
         one_command: false,
         resume_allowed,
         principal_id: Some(caller.user_id.to_hex()),
+        bulk_v3_allowed,
+        bulk_v3_grant: bulk_v3_grant.clone(),
     };
 
     // FR-105 — the service PULLS the grant with its own credential, so it is
@@ -1007,6 +1712,8 @@ async fn decide_after_auth(
         },
         ran_as: ran_as(via_service, account_mode),
         resume_allowed,
+        bulk_v3_allowed,
+        bulk_v3_grant,
     })
 }
 
@@ -2103,6 +2810,8 @@ mod audit_tests {
             port: DEFAULT_SSH_PORT,
             ran_as: "worker",
             resume_allowed: true,
+            bulk_v3_allowed: false,
+            bulk_v3_grant: None,
         }
     }
 
@@ -2847,5 +3556,344 @@ mod service_route_tests {
             authorize_origin_device(Some(false), false, false, true, true, true, true),
             Err(SshDenyReason::OriginNotAllowed)
         );
+    }
+
+    #[test]
+    fn bulk_v3_positive_gate_enforces_strict_both_end_containment_and_bounds() {
+        let now = 1_800_000_000i64;
+        let secret = b"v79-bulk-v3-unit-test-secret";
+
+        let base_gate = BulkV3GateInput {
+            source_enrollment_verified: true,
+            destination_enrollment_verified: true,
+            source_machine_trusted: true,
+            destination_machine_trusted: true,
+            source_receive_only: Some(false),
+            destination_receive_only: Some(false),
+            source_temporary: Some(false),
+            destination_temporary: Some(false),
+            tenant_matches: true,
+            ssh_grant_valid: true,
+            operation_authorized: true,
+            policy_snapshot_fresh: true,
+            fabric_path_authorized: true,
+        };
+        let base_spec = BulkV3IssueSpec {
+            ssh_grant_id: "grant-v3-01",
+            tenant_id: "660000000000000000000001",
+            source_device_id: "660000000000000000000002",
+            destination_device_id: "660000000000000000000003",
+            source_node_id: Some("660000000000000000000004"),
+            destination_node_id: Some("660000000000000000000005"),
+            max_lanes: 4,
+            policy_epoch: 12,
+            issued_at_unix: now,
+            ssh_grant_expires_at_unix: now + 120,
+            lease_ttl_secs: 15,
+            signing_secret: secret,
+        };
+
+        // 1. Positive case: both enrolled, trusted, same-tenant, non-ReceiveOnly,
+        //    non-temporary, fresh policy snapshot, authorized fabric path -> granted!
+        let (allowed, grant_opt) = issue_bulk_v3_grant(&base_gate, base_spec);
+        assert!(allowed);
+        let grant = grant_opt.expect("signed BulkV3Grant issued");
+        assert_eq!(grant.service_tag, BULK_V3_SERVICE_TAG);
+        assert_eq!(grant.max_lanes, 4);
+        assert_eq!(grant.policy_epoch, 12);
+        assert_eq!(grant.issued_at_unix, now);
+        assert!(grant.expires_at_unix - grant.issued_at_unix <= 30);
+        assert_eq!(grant.expires_at_unix, now + 30);
+        assert!(grant.lease_ttl_secs <= 15);
+        assert_eq!(grant.lease_ttl_secs, 15);
+        assert!(grant.verify_token(secret, "grant-v3-01"));
+        assert!(grant.validate_bounds(now).is_ok());
+
+        // Over-long requested lease or lanes are clamped strictly within §4.6 limits.
+        let mut clamped_spec = base_spec;
+        clamped_spec.max_lanes = 99;
+        clamped_spec.lease_ttl_secs = 60;
+        clamped_spec.ssh_grant_expires_at_unix = now + 20;
+        let (clamped_ok, clamped_grant) = issue_bulk_v3_grant(&base_gate, clamped_spec);
+        assert!(clamped_ok);
+        let clamped_grant = clamped_grant.unwrap();
+        assert_eq!(clamped_grant.max_lanes, BULK_V3_MAX_LANES);
+        assert_eq!(clamped_grant.lease_ttl_secs, BULK_V3_MAX_LEASE_TTL_SECS);
+        assert_eq!(clamped_grant.expires_at_unix, now + 20);
+
+        // 2. Source ReceiveOnly -> DENIED.
+        let mut src_ro = base_gate;
+        src_ro.source_receive_only = Some(true);
+        assert_eq!(issue_bulk_v3_grant(&src_ro, base_spec), (false, None));
+
+        // 3. Destination ReceiveOnly (even when ordinary inbound SSH grant IS allowed!) -> DENIED!
+        assert_eq!(
+            authorize_origin_device(Some(false), false, true, true, true, false, true),
+            Ok(()),
+            "ordinary inbound SSH from trusted A to ReceiveOnly target B remains allowed"
+        );
+        let mut dst_ro = base_gate;
+        dst_ro.destination_receive_only = Some(true);
+        assert_eq!(
+            issue_bulk_v3_grant(&dst_ro, base_spec),
+            (false, None),
+            "Bulk V3 MUST be denied whenever destination is ReceiveOnly"
+        );
+
+        // 4. Unknown containment or temporary state (None) fails closed -> DENIED.
+        for mutate in [
+            |g: &mut BulkV3GateInput| g.source_receive_only = None,
+            |g: &mut BulkV3GateInput| g.destination_receive_only = None,
+            |g: &mut BulkV3GateInput| g.source_temporary = None,
+            |g: &mut BulkV3GateInput| g.destination_temporary = None,
+            |g: &mut BulkV3GateInput| g.source_temporary = Some(true),
+            |g: &mut BulkV3GateInput| g.destination_temporary = Some(true),
+            |g: &mut BulkV3GateInput| g.source_enrollment_verified = false,
+            |g: &mut BulkV3GateInput| g.destination_enrollment_verified = false,
+            |g: &mut BulkV3GateInput| g.source_machine_trusted = false,
+            |g: &mut BulkV3GateInput| g.destination_machine_trusted = false,
+            |g: &mut BulkV3GateInput| g.tenant_matches = false,
+            |g: &mut BulkV3GateInput| g.ssh_grant_valid = false,
+            |g: &mut BulkV3GateInput| g.operation_authorized = false,
+            |g: &mut BulkV3GateInput| g.policy_snapshot_fresh = false,
+            |g: &mut BulkV3GateInput| g.fabric_path_authorized = false,
+        ] {
+            let mut g = base_gate;
+            mutate(&mut g);
+            assert!(!evaluate_bulk_v3_gate(&g));
+            assert_eq!(issue_bulk_v3_grant(&g, base_spec), (false, None));
+        }
+
+        // 5. Absent wire fields in SshResponseBody JSON deserialize to false / None.
+        let legacy_http: SshResponseBody = serde_json::from_value(serde_json::json!({
+            "address": "100.65.0.10",
+            "port": 2222,
+            "grant_id": "g-legacy"
+        }))
+        .unwrap();
+        assert!(!legacy_http.bulk_v3_allowed);
+        assert!(legacy_http.bulk_v3_grant.is_none());
+    }
+
+    #[test]
+    fn bulk_v3_revalidation_enforces_caller_binding_token_epoch_containment_and_resume() {
+        let now = 1_800_000_000i64;
+        let secret = b"v79-revalidate-unit-secret";
+        let tenant_id = ObjectId::new().to_hex();
+        let src_id = ObjectId::new();
+        let dst_id = ObjectId::new();
+        let third_party = ObjectId::new();
+        let src_node = ObjectId::new().to_hex();
+        let dst_node = ObjectId::new().to_hex();
+        let ssh_grant_id = "ssh-grant-v3-reval";
+
+        let base_gate = BulkV3GateInput {
+            source_enrollment_verified: true,
+            destination_enrollment_verified: true,
+            source_machine_trusted: true,
+            destination_machine_trusted: true,
+            source_receive_only: Some(false),
+            destination_receive_only: Some(false),
+            source_temporary: Some(false),
+            destination_temporary: Some(false),
+            tenant_matches: true,
+            ssh_grant_valid: true,
+            operation_authorized: true,
+            policy_snapshot_fresh: true,
+            fabric_path_authorized: true,
+        };
+
+        let (ok, initial_grant) = issue_bulk_v3_grant(
+            &base_gate,
+            BulkV3IssueSpec {
+                ssh_grant_id,
+                tenant_id: &tenant_id,
+                source_device_id: &src_id.to_hex(),
+                destination_device_id: &dst_id.to_hex(),
+                source_node_id: Some(&src_node),
+                destination_node_id: Some(&dst_node),
+                max_lanes: 6,
+                policy_epoch: 7,
+                issued_at_unix: now,
+                ssh_grant_expires_at_unix: now + 30,
+                lease_ttl_secs: 15,
+                signing_secret: secret,
+            },
+        );
+        assert!(ok);
+        let initial = initial_grant.unwrap();
+
+        // 1. Authorized source caller active lease renewal at t+10s -> allowed,
+        //    lease_ttl_secs <= 15, fresh signed grant valid for <=30s.
+        let renewed = evaluate_bulk_v3_revalidation(
+            src_id,
+            src_id,
+            dst_id,
+            &initial.grant_token,
+            7,
+            Some(7),
+            false,
+            now + 10,
+            &base_gate,
+            ssh_grant_id,
+            &tenant_id,
+            Some(&src_node),
+            Some(&dst_node),
+            secret,
+            &[],
+        );
+        assert!(renewed.allowed);
+        assert_eq!(renewed.policy_epoch, Some(7));
+        assert!(renewed.lease_ttl_secs.is_some_and(|l| (1..=15).contains(&l)));
+        let renewed_grant = renewed.grant.expect("freshly signed grant returned");
+        assert_eq!(renewed_grant.max_lanes, 6);
+        assert_eq!(renewed_grant.issued_at_unix, now + 10);
+        assert_eq!(renewed_grant.expires_at_unix, now + 40);
+        assert!(renewed_grant.verify_token(secret, ssh_grant_id));
+
+        // 2. Authorized destination caller on resume (`is_resume == true`) after
+        //    30s opening window elapsed -> fresh signed grant issued with <=30s / <=15s!
+        let resumed = evaluate_bulk_v3_revalidation(
+            dst_id,
+            src_id,
+            dst_id,
+            &initial.grant_token,
+            7,
+            Some(7),
+            true,
+            now + 60,
+            &base_gate,
+            ssh_grant_id,
+            &tenant_id,
+            Some(&src_node),
+            Some(&dst_node),
+            secret,
+            &[],
+        );
+        assert!(resumed.allowed);
+        assert!(resumed.lease_ttl_secs.is_some_and(|l| l <= 15));
+        let resumed_grant = resumed.grant.expect("fresh grant on resume");
+        assert_eq!(resumed_grant.issued_at_unix, now + 60);
+        assert!(resumed_grant.expires_at_unix <= now + 90);
+        assert!(resumed_grant.verify_token(secret, ssh_grant_id));
+
+        // Non-resume renewal with expired opening token (>30s) fails closed.
+        let expired_non_resume = evaluate_bulk_v3_revalidation(
+            src_id,
+            src_id,
+            dst_id,
+            &initial.grant_token,
+            7,
+            Some(7),
+            false,
+            now + 31,
+            &base_gate,
+            ssh_grant_id,
+            &tenant_id,
+            Some(&src_node),
+            Some(&dst_node),
+            secret,
+            &[],
+        );
+        assert!(!expired_non_resume.allowed);
+        assert_eq!(expired_non_resume.reason.as_deref(), Some("grant_expired"));
+
+        // 3. Unauthorized third-party agent_id fails closed (`allowed == false`).
+        let third = evaluate_bulk_v3_revalidation(
+            third_party,
+            src_id,
+            dst_id,
+            &initial.grant_token,
+            7,
+            Some(7),
+            false,
+            now + 5,
+            &base_gate,
+            ssh_grant_id,
+            &tenant_id,
+            Some(&src_node),
+            Some(&dst_node),
+            secret,
+            &[],
+        );
+        assert!(!third.allowed);
+        assert!(third.grant.is_none());
+        assert_eq!(third.reason.as_deref(), Some("caller_not_session_endpoint"));
+
+        // 4. Forged grant_token fails closed.
+        let forged = evaluate_bulk_v3_revalidation(
+            src_id,
+            src_id,
+            dst_id,
+            "v1.6.1800000000.1800000030.15.forged",
+            7,
+            Some(7),
+            false,
+            now + 5,
+            &base_gate,
+            ssh_grant_id,
+            &tenant_id,
+            Some(&src_node),
+            Some(&dst_node),
+            secret,
+            &[],
+        );
+        assert!(!forged.allowed);
+        assert_eq!(forged.reason.as_deref(), Some("invalid_grant_token"));
+
+        // 5. Policy epoch advancing fails closed (both renewal and resume).
+        for is_resume in [false, true] {
+            let epoch_moved = evaluate_bulk_v3_revalidation(
+                src_id,
+                src_id,
+                dst_id,
+                &initial.grant_token,
+                7,
+                Some(8),
+                is_resume,
+                now + 5,
+                &base_gate,
+                ssh_grant_id,
+                &tenant_id,
+                Some(&src_node),
+                Some(&dst_node),
+                secret,
+                &[],
+            );
+            assert!(!epoch_moved.allowed);
+            assert!(epoch_moved.grant.is_none());
+            assert_eq!(epoch_moved.reason.as_deref(), Some("policy_epoch_changed"));
+        }
+
+        // 6. Either source OR destination becoming ReceiveOnly (or unknown) fails closed.
+        for mutate in [
+            |g: &mut BulkV3GateInput| g.source_receive_only = Some(true),
+            |g: &mut BulkV3GateInput| g.destination_receive_only = Some(true),
+            |g: &mut BulkV3GateInput| g.source_receive_only = None,
+            |g: &mut BulkV3GateInput| g.destination_receive_only = None,
+        ] {
+            let mut g = base_gate;
+            mutate(&mut g);
+            let denied = evaluate_bulk_v3_revalidation(
+                src_id,
+                src_id,
+                dst_id,
+                &initial.grant_token,
+                7,
+                Some(7),
+                false,
+                now + 5,
+                &g,
+                ssh_grant_id,
+                &tenant_id,
+                Some(&src_node),
+                Some(&dst_node),
+                secret,
+                &[],
+            );
+            assert!(!denied.allowed);
+            assert!(denied.grant.is_none());
+            assert_eq!(denied.reason.as_deref(), Some("receive_only_contained"));
+        }
     }
 }

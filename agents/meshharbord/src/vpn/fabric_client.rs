@@ -34,6 +34,27 @@ pub const PROTOCOL_VERSION: &str = "v1";
 /// Default Linux Unix Domain Socket path exposed by `fabricd`.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/harbor-fabric/fabricd.sock";
 
+/// Default local Unix Domain Socket path for attaching established trunk data streams (§3.9).
+pub const DEFAULT_TRUNK_DATA_SOCKET_PATH: &str = "/run/harbor-fabric/trunk-data.sock";
+
+/// Default URI form of the local trunk data attachment socket (§3.9).
+pub const DEFAULT_TRUNK_DATA_SOCKET_URI: &str = "unix:///run/harbor-fabric/trunk-data.sock";
+
+/// Default TCP port for inter-node `fabric-trunk` admission (§3.2).
+pub const DEFAULT_TRUNK_PORT: u16 = 27443;
+
+/// Maximum number of parallel trunk TCP lanes in a bundle (§3.4).
+pub const MAX_TRUNK_LANES: u8 = 8;
+
+/// Maximum number of physical trunk edges (hops) in one path (§3.4).
+pub const MAX_TRUNK_HOPS: usize = 4;
+
+/// Maximum length of a canonical trunk `service_tag` (e.g. `"mh.cp.v3"`).
+pub const MAX_SERVICE_TAG_LEN: usize = 64;
+
+/// Maximum Unix Domain Socket path length accepted for local service targets / attach endpoints.
+const MAX_UNIX_SOCKET_PATH_LEN: usize = 104;
+
 /// Business identifier registered by `meshharbord` with `fabricd`.
 pub const DEFAULT_BUSINESS_ID: &str = "meshharbord";
 
@@ -82,6 +103,95 @@ pub fn is_valid_route_id(id: &str) -> bool {
 /// Matches `fabric_proto::is_valid_resource_id` byte-for-byte.
 pub fn is_valid_resource_id(id: &str) -> bool {
     is_valid_route_id(id)
+}
+
+/// Validates a canonical trunk `service_tag` (`1..=64` ASCII `[a-z0-9._-]`, starting and ending
+/// with `[a-z0-9]`, rejecting `..`, `:`, `/`, whitespace, wildcards, and arbitrary `host:port`).
+/// Matches `fabric_proto::trunk::is_valid_service_tag` byte-for-byte.
+pub fn is_valid_service_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SERVICE_TAG_LEN {
+        return false;
+    }
+    if tag.contains("..") {
+        return false;
+    }
+    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum_lower(bytes[0]) || !is_alnum_lower(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| is_alnum_lower(b) || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a 128-bit hex identifier (32 hex chars, e.g. `bundle_id`/`flow_id`).
+pub fn is_valid_hex_128(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a 256-bit hex digest (64 hex chars, e.g. `channel_binding_hex`/`manifest_hash_hex`).
+pub fn is_valid_hex_256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strictly validates a trunk `attach_endpoint` URI returned by `fabricd`.
+///
+/// Enforces:
+/// - `unix://` scheme only (NEVER remote `tcp://` or arbitrary hosts)
+/// - Clean absolute path without NUL/CR/LF or `.`/`..` traversal segments
+/// - Strictly contained under `/run/harbor-fabric` or the configured `fabricd` control socket directory
+pub fn validate_trunk_attach_endpoint(
+    attach_endpoint: &str,
+    configured_control_socket: &std::path::Path,
+) -> Result<PathBuf, FabricClientError> {
+    let Some(raw_path) = attach_endpoint.strip_prefix("unix://") else {
+        return Err(FabricClientError::InvalidRequest(format!(
+            "trunk attach_endpoint must use unix:// scheme: {attach_endpoint:?}"
+        )));
+    };
+    if !raw_path.starts_with('/')
+        || raw_path.len() < 2
+        || raw_path.len() > MAX_UNIX_SOCKET_PATH_LEN
+        || raw_path
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n')
+    {
+        return Err(FabricClientError::InvalidRequest(format!(
+            "invalid trunk attach_endpoint socket path: {raw_path:?}"
+        )));
+    }
+    let path = PathBuf::from(raw_path);
+    let mut saw_root = false;
+    let mut normal_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => saw_root = true,
+            std::path::Component::Normal(_) => normal_count += 1,
+            _ => {
+                return Err(FabricClientError::InvalidRequest(format!(
+                    "trunk attach_endpoint contains disallowed path component: {raw_path:?}"
+                )));
+            }
+        }
+    }
+    if !saw_root || normal_count < 2 {
+        return Err(FabricClientError::InvalidRequest(format!(
+            "trunk attach_endpoint must reside inside a dedicated socket directory: {raw_path:?}"
+        )));
+    }
+    let default_dir = std::path::Path::new("/run/harbor-fabric");
+    let configured_dir = configured_control_socket.parent();
+    let in_default_dir = path.starts_with(default_dir);
+    let in_configured_dir = configured_dir
+        .filter(|d| d.is_absolute() && *d != std::path::Path::new("/"))
+        .is_some_and(|d| path.starts_with(d));
+    if !in_default_dir && !in_configured_dir {
+        return Err(FabricClientError::InvalidRequest(format!(
+            "trunk attach_endpoint {raw_path:?} is outside approved HarborFabric socket directories"
+        )));
+    }
+    Ok(path)
 }
 
 fn sanitize_route_segment(raw: &str, max_len: usize, fallback: &str) -> String {
@@ -709,6 +819,7 @@ pub struct HealthResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
     pub code: String,
+    #[serde(alias = "message", default)]
     pub error: String,
 }
 
@@ -833,6 +944,691 @@ pub struct WgInterfaceStatusResponse {
     pub hard_stopped: bool,
     #[serde(default)]
     pub peers: Vec<WgPeerStatsView>,
+}
+
+// ============================================================================
+// Wire-exact HarborFabric `v1` Authenticated Split-TCP Trunk DTOs (§3.9)
+// ============================================================================
+
+/// Payload protection mode requested on local trunk API endpoints (§2.1, §3.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TrunkProtectionMode {
+    /// Mutually authenticated endpoint TLS 1.3 with intermediate ciphertext splicing.
+    #[default]
+    #[serde(rename = "e2e_tls13")]
+    E2eTls13,
+    /// Caller provides independent end-to-end authenticated encryption and channel binding `C`.
+    #[serde(rename = "passthrough_splice")]
+    PassthroughSplice,
+}
+
+/// Wire DTO for endpoint TLS 1.3 cipher preference / selection (§3.7, §3.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TrunkCipherDto {
+    /// Let `fabricd` choose from measured profiles and §3.7 capability seeds.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// AES-128-GCM (`"aes_128_gcm"`).
+    #[serde(rename = "aes_128_gcm")]
+    Aes128Gcm,
+    /// ChaCha20-Poly1305 (`"chacha20_poly1305"`).
+    #[serde(rename = "chacha20_poly1305")]
+    ChaCha20Poly1305,
+}
+
+/// Frozen machine-readable error classifications for `/v1/trunk/*` endpoints (§3.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrunkErrorCode {
+    /// Trunk transport is unavailable; caller may consider independently authorized legacy transport.
+    TrunkUnavailable,
+    /// Requested capability/cipher/mode is unsupported; select a compatible protected transport.
+    UnsupportedCapability,
+    /// Carrier routing/policy denied the request; hard deny (no silent bypass).
+    CarrierPolicyRejected,
+    /// Authorization or containment was revoked; hard deny and cancel immediately.
+    AuthorizationRevoked,
+    /// Duplicate or replayed flow/bundle lane identity; hard deny.
+    ReplayRejected,
+    /// Relevant carrier quota accounting domain exhausted; hard deny.
+    QuotaExhausted,
+    /// Route, FIB, manifest, or service-mapping generation is stale; refresh and reauthorize.
+    StaleGeneration,
+    /// Requested terminal service tag is absent or unavailable.
+    ServiceUnavailable,
+    /// Failure occurred after application bytes may have been delivered; application recovery required.
+    DeliveryUncertain,
+}
+
+impl TrunkErrorCode {
+    /// Returns the exact wire `snake_case` code string matching `ApiErrorResponse.code`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrunkUnavailable => "trunk_unavailable",
+            Self::UnsupportedCapability => "unsupported_capability",
+            Self::CarrierPolicyRejected => "carrier_policy_rejected",
+            Self::AuthorizationRevoked => "authorization_revoked",
+            Self::ReplayRejected => "replay_rejected",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::StaleGeneration => "stale_generation",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::DeliveryUncertain => "delivery_uncertain",
+        }
+    }
+
+    /// Parses an `ApiErrorResponse.code` string into a typed [`TrunkErrorCode`].
+    pub fn from_api_code(code: &str) -> Option<Self> {
+        match code {
+            "trunk_unavailable" => Some(Self::TrunkUnavailable),
+            "unsupported_capability" => Some(Self::UnsupportedCapability),
+            "carrier_policy_rejected" => Some(Self::CarrierPolicyRejected),
+            "authorization_revoked" => Some(Self::AuthorizationRevoked),
+            "replay_rejected" => Some(Self::ReplayRejected),
+            "quota_exhausted" => Some(Self::QuotaExhausted),
+            "stale_generation" => Some(Self::StaleGeneration),
+            "service_unavailable" => Some(Self::ServiceUnavailable),
+            "delivery_uncertain" => Some(Self::DeliveryUncertain),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for security/policy/quota hard denials that MUST NOT be transformed into
+    /// ordinary transport fallbacks (§3.9, §4.6).
+    pub const fn is_hard_deny(self) -> bool {
+        matches!(
+            self,
+            Self::CarrierPolicyRejected
+                | Self::AuthorizationRevoked
+                | Self::ReplayRejected
+                | Self::QuotaExhausted
+        )
+    }
+
+    /// Returns `true` when the caller may consider an independently authorized alternate transport.
+    pub const fn allows_authorized_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::TrunkUnavailable | Self::UnsupportedCapability | Self::ServiceUnavailable
+        )
+    }
+}
+
+/// Terminal-local target backing a registered trunk service (§3.9).
+///
+/// Strictly restricts targets to local loopback TCP (`127.0.0.1:<port>` / `[::1]:<port>`),
+/// an absolute local Unix Domain Socket path, or caller-pulled `POST /v1/trunk/accept`.
+/// Arbitrary remote `host:port` destinations are structurally unrepresentable and forbidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrunkLocalTarget {
+    /// Approved loopback TCP endpoint on the terminal host (`ip.is_loopback() && port > 0`).
+    LoopbackTcp { addr: SocketAddr },
+    /// Approved local Unix Domain Socket path (absolute, no `..`, no NUL).
+    UnixSocket { path: String },
+    /// Incoming flows are claimed directly by the terminal business via `POST /v1/trunk/accept`.
+    AcceptPull,
+}
+
+impl TrunkLocalTarget {
+    /// Validates that this local service target satisfies strict terminal-local safety rules.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::LoopbackTcp { addr } => {
+                let ip = match addr.ip() {
+                    std::net::IpAddr::V6(v6) => v6
+                        .to_ipv4_mapped()
+                        .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+                    v4 => v4,
+                };
+                if !ip.is_loopback() {
+                    return Err(format!(
+                        "trunk service local_target `{addr}` must be a loopback address (127.0.0.0/8 or ::1)"
+                    ));
+                }
+                if addr.port() == 0 {
+                    return Err("trunk service loopback TCP port must be non-zero".to_owned());
+                }
+                Ok(())
+            }
+            Self::UnixSocket { path } => {
+                if !path.starts_with('/')
+                    || path.len() < 2
+                    || path.len() > MAX_UNIX_SOCKET_PATH_LEN
+                    || path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                    || path.split('/').any(|seg| seg == "..")
+                {
+                    return Err(format!(
+                        "trunk service unix_socket path `{path}` must be a clean absolute socket path"
+                    ));
+                }
+                Ok(())
+            }
+            Self::AcceptPull => Ok(()),
+        }
+    }
+}
+
+/// Hardware/kernel capability report advertised inside [`TrunkCapabilityResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrunkCapability {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub kernel_release: String,
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub aes: bool,
+    #[serde(default)]
+    pub vaes: bool,
+    #[serde(default)]
+    pub avx512f: bool,
+    #[serde(default)]
+    pub sha_ni: bool,
+    #[serde(default)]
+    pub tx_checksum: bool,
+    #[serde(default)]
+    pub ktls_aes_tx_rx: bool,
+    #[serde(default)]
+    pub ktls_chacha_tx_rx: bool,
+    #[serde(default)]
+    pub ktls_rekey: bool,
+    #[serde(default)]
+    pub metered_ktls_qualified: bool,
+    #[serde(default)]
+    pub capability_generation: u64,
+}
+
+/// Response returned by `GET /v1/trunk/capabilities` (§3.7, §3.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkCapabilityResponse {
+    pub trunk_enabled: bool,
+    pub allow_transit: bool,
+    pub allow_passthrough: bool,
+    pub enable_ktls: bool,
+    pub enable_metered_ktls: bool,
+    pub trunk_port: u16,
+    pub data_attach_endpoint: String,
+    pub max_lanes: u8,
+    pub max_hops: usize,
+    pub snapshot_generation: u64,
+    pub snapshot_complete: bool,
+    pub local: TrunkCapability,
+    #[serde(default)]
+    pub supported_modes: Vec<TrunkProtectionMode>,
+    #[serde(default)]
+    pub supported_ciphers: Vec<TrunkCipherDto>,
+}
+
+const fn default_trunk_service_max_lanes() -> u8 {
+    MAX_TRUNK_LANES
+}
+
+const fn default_trunk_service_ttl_secs() -> u64 {
+    60
+}
+
+const fn default_trunk_one_lane() -> u8 {
+    1
+}
+
+const fn default_trunk_accept_wait_ms() -> u64 {
+    30_000
+}
+
+/// Request sent to `POST /v1/trunk/services/register` (§3.9).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterTrunkServiceRequest {
+    pub business_id: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    pub service_tag: String,
+    pub local_target: TrunkLocalTarget,
+    #[serde(default)]
+    pub permitted_modes: Vec<TrunkProtectionMode>,
+    #[serde(default = "default_trunk_service_max_lanes")]
+    pub max_lanes: u8,
+    #[serde(default)]
+    pub one_shot: bool,
+    #[serde(default = "default_trunk_service_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_ref: Option<String>,
+}
+
+impl fmt::Debug for RegisterTrunkServiceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterTrunkServiceRequest")
+            .field("business_id", &self.business_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("service_tag", &self.service_tag)
+            .field("local_target", &self.local_target)
+            .field("permitted_modes", &self.permitted_modes)
+            .field("max_lanes", &self.max_lanes)
+            .field("one_shot", &self.one_shot)
+            .field("ttl_secs", &self.ttl_secs)
+            .field(
+                "authorization_ref",
+                &self.authorization_ref.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl RegisterTrunkServiceRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.business_id) {
+            return Err(format!("invalid business_id `{}`", self.business_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        self.local_target.validate()?;
+        if self.max_lanes == 0 || self.max_lanes > MAX_TRUNK_LANES {
+            return Err(format!(
+                "max_lanes {} outside 1..={MAX_TRUNK_LANES}",
+                self.max_lanes
+            ));
+        }
+        if self.ttl_secs == 0 {
+            return Err("ttl_secs must be non-zero".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Response returned by `POST /v1/trunk/services/register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterTrunkServiceResponse {
+    pub service_id: String,
+    pub service_tag: String,
+    pub service_mapping_generation: u64,
+    pub one_shot: bool,
+    pub ttl_secs: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Lease renewal request sent to `POST /v1/trunk/services/heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkServiceHeartbeatRequest {
+    pub business_id: String,
+    pub service_id: String,
+    pub service_tag: String,
+    #[serde(default)]
+    pub service_mapping_generation: u64,
+}
+
+impl TrunkServiceHeartbeatRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.business_id) {
+            return Err(format!("invalid business_id `{}`", self.business_id));
+        }
+        if !is_valid_resource_id(&self.service_id) {
+            return Err(format!("invalid service_id `{}`", self.service_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        Ok(())
+    }
+}
+
+/// Response returned by `POST /v1/trunk/services/heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkServiceHeartbeatResponse {
+    pub service_id: String,
+    pub service_tag: String,
+    pub service_mapping_generation: u64,
+    pub ttl_secs: u64,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub active_flows: u32,
+}
+
+/// Path & cipher planning query sent to `POST /v1/trunk/plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTrunkRequest {
+    pub business_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub dst_node_id: String,
+    pub service_tag: String,
+    #[serde(default)]
+    pub mode: TrunkProtectionMode,
+    #[serde(default)]
+    pub preferred_cipher: TrunkCipherDto,
+    #[serde(default)]
+    pub traffic_class: TrafficClass,
+    #[serde(default = "default_trunk_one_lane")]
+    pub requested_lanes: u8,
+    #[serde(default)]
+    pub allow_backup_only: bool,
+}
+
+impl PlanTrunkRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.business_id) {
+            return Err(format!("invalid business_id `{}`", self.business_id));
+        }
+        if !is_valid_resource_id(&self.dst_node_id) {
+            return Err(format!("invalid dst_node_id `{}`", self.dst_node_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        if self.requested_lanes == 0 || self.requested_lanes > MAX_TRUNK_LANES {
+            return Err(format!(
+                "requested_lanes {} outside 1..={MAX_TRUNK_LANES}",
+                self.requested_lanes
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Single authorized candidate trunk path returned inside [`PlanTrunkResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrunkPlannedPath {
+    pub manifest_id: String,
+    pub manifest_hash_hex: String,
+    pub effective_chain: Vec<String>,
+    pub hop_count: usize,
+    pub recommended_cipher: TrunkCipherDto,
+    pub recommended_lanes: u8,
+    pub max_lanes: u8,
+    pub est_rtt_ms: f64,
+    pub backup_only: bool,
+    pub route_generation: u64,
+    pub graph_epoch: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Response returned by `POST /v1/trunk/plan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanTrunkResponse {
+    pub eligible: bool,
+    pub dst_node_id: String,
+    pub service_tag: String,
+    pub mode: TrunkProtectionMode,
+    pub selected: Option<TrunkPlannedPath>,
+    #[serde(default)]
+    pub alternates: Vec<TrunkPlannedPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<TrunkErrorCode>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Request sent to `POST /v1/trunk/dial` (§3.9).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialTrunkRequest {
+    pub business_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub dst_node_id: String,
+    pub service_tag: String,
+    #[serde(default)]
+    pub mode: TrunkProtectionMode,
+    #[serde(default)]
+    pub cipher: TrunkCipherDto,
+    #[serde(default)]
+    pub traffic_class: TrafficClass,
+    /// 128-bit bundle ID shared across all parallel lanes in one transfer bundle.
+    pub bundle_id: String,
+    /// Zero-based lane index (`0 <= lane_index < lane_count <= MAX_TRUNK_LANES`).
+    #[serde(default)]
+    pub lane_index: u8,
+    /// Total immutable lane count for this bundle (`1..=MAX_TRUNK_LANES`).
+    #[serde(default = "default_trunk_one_lane")]
+    pub lane_count: u8,
+    /// Session-scoped business authorization reference (redacted in `Debug`).
+    pub authorization_ref: String,
+    /// Optional explicit manifest hash selected via `POST /v1/trunk/plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_hash_hex: Option<String>,
+    /// Optional explicit opt-in for backup-only carrier paths.
+    #[serde(default)]
+    pub allow_backup_only: bool,
+    /// Optional bounded transfer-epoch byte cap (`<= 16 GiB`) qualifying the lane for Linux `kTLS` offload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounded_transfer_bytes: Option<u64>,
+}
+
+impl fmt::Debug for DialTrunkRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DialTrunkRequest")
+            .field("business_id", &self.business_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("dst_node_id", &self.dst_node_id)
+            .field("service_tag", &self.service_tag)
+            .field("mode", &self.mode)
+            .field("cipher", &self.cipher)
+            .field("traffic_class", &self.traffic_class)
+            .field("bundle_id", &self.bundle_id)
+            .field("lane_index", &self.lane_index)
+            .field("lane_count", &self.lane_count)
+            .field("authorization_ref", &"[REDACTED]")
+            .field("manifest_hash_hex", &self.manifest_hash_hex)
+            .field("allow_backup_only", &self.allow_backup_only)
+            .field("bounded_transfer_bytes", &self.bounded_transfer_bytes)
+            .finish()
+    }
+}
+
+impl DialTrunkRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.business_id) {
+            return Err(format!("invalid business_id `{}`", self.business_id));
+        }
+        if !is_valid_resource_id(&self.dst_node_id) {
+            return Err(format!("invalid dst_node_id `{}`", self.dst_node_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        if self.bundle_id.trim().is_empty() {
+            return Err("bundle_id must not be empty".to_owned());
+        }
+        if self.lane_count == 0
+            || self.lane_count > MAX_TRUNK_LANES
+            || self.lane_index >= self.lane_count
+        {
+            return Err(format!(
+                "invalid lane bounds: lane_index={} lane_count={} (max={MAX_TRUNK_LANES})",
+                self.lane_index, self.lane_count
+            ));
+        }
+        if self.authorization_ref.trim().is_empty() {
+            return Err("authorization_ref must not be empty".to_owned());
+        }
+        if let Some(ref mh) = self.manifest_hash_hex
+            && !is_valid_hex_256(mh)
+        {
+            return Err(format!("invalid manifest_hash_hex `{mh}`"));
+        }
+        Ok(())
+    }
+}
+
+/// Response returned by `POST /v1/trunk/dial` (§3.9).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialTrunkResponse {
+    pub flow_id: String,
+    pub attach_endpoint: String,
+    /// Single-use local attachment ticket presented on `trunk-data.sock` (redacted in `Debug`).
+    pub attach_ticket: String,
+    pub route_generation: u64,
+    pub effective_chain: Vec<String>,
+    pub mode: TrunkProtectionMode,
+    pub cipher: TrunkCipherDto,
+    /// Lowercase hex-encoded 32-byte endpoint channel binding `C = SHA256(immutable_signed_request || terminal_ROUTED)`.
+    #[serde(default)]
+    pub channel_binding_hex: String,
+    pub attach_timeout_ms: u64,
+}
+
+impl fmt::Debug for DialTrunkResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DialTrunkResponse")
+            .field("flow_id", &self.flow_id)
+            .field("attach_endpoint", &self.attach_endpoint)
+            .field("attach_ticket", &"[REDACTED]")
+            .field("route_generation", &self.route_generation)
+            .field("effective_chain", &self.effective_chain)
+            .field("mode", &self.mode)
+            .field("cipher", &self.cipher)
+            .field("channel_binding_hex", &self.channel_binding_hex)
+            .field("attach_timeout_ms", &self.attach_timeout_ms)
+            .finish()
+    }
+}
+
+/// Request sent to `POST /v1/trunk/accept` by a terminal business claiming an incoming trunk flow (§3.9).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptTrunkRequest {
+    pub business_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub service_id: String,
+    pub service_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    #[serde(default = "default_trunk_accept_wait_ms")]
+    pub wait_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_ref: Option<String>,
+}
+
+impl fmt::Debug for AcceptTrunkRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptTrunkRequest")
+            .field("business_id", &self.business_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("service_id", &self.service_id)
+            .field("service_tag", &self.service_tag)
+            .field("flow_id", &self.flow_id)
+            .field("wait_timeout_ms", &self.wait_timeout_ms)
+            .field(
+                "authorization_ref",
+                &self.authorization_ref.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl AcceptTrunkRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.business_id) {
+            return Err(format!("invalid business_id `{}`", self.business_id));
+        }
+        if !is_valid_resource_id(&self.service_id) {
+            return Err(format!("invalid service_id `{}`", self.service_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        if let Some(ref fid) = self.flow_id
+            && !is_valid_resource_id(fid)
+        {
+            return Err(format!("invalid flow_id `{fid}`"));
+        }
+        Ok(())
+    }
+}
+
+/// Response returned by `POST /v1/trunk/accept` with the local attachment ticket and channel binding `C`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptTrunkResponse {
+    pub flow_id: String,
+    pub bundle_id: String,
+    pub lane_index: u8,
+    pub lane_count: u8,
+    pub origin_node_id: String,
+    pub service_tag: String,
+    pub mode: TrunkProtectionMode,
+    pub cipher: TrunkCipherDto,
+    pub channel_binding_hex: String,
+    pub attach_endpoint: String,
+    pub attach_ticket: String,
+    pub attach_timeout_ms: u64,
+    pub route_generation: u64,
+}
+
+impl fmt::Debug for AcceptTrunkResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptTrunkResponse")
+            .field("flow_id", &self.flow_id)
+            .field("bundle_id", &self.bundle_id)
+            .field("lane_index", &self.lane_index)
+            .field("lane_count", &self.lane_count)
+            .field("origin_node_id", &self.origin_node_id)
+            .field("service_tag", &self.service_tag)
+            .field("mode", &self.mode)
+            .field("cipher", &self.cipher)
+            .field("channel_binding_hex", &self.channel_binding_hex)
+            .field("attach_endpoint", &self.attach_endpoint)
+            .field("attach_ticket", &"[REDACTED]")
+            .field("attach_timeout_ms", &self.attach_timeout_ms)
+            .field("route_generation", &self.route_generation)
+            .finish()
+    }
+}
+
+/// Sanitized registered trunk service summary inside [`TrunkStatusResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkServiceSummary {
+    pub service_id: String,
+    pub business_id: String,
+    pub service_tag: String,
+    pub service_mapping_generation: u64,
+    pub one_shot: bool,
+    pub active_flows: u32,
+    pub expires_at_ms: u64,
+}
+
+/// Sanitized active trunk flow telemetry inside [`TrunkStatusResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkFlowSummary {
+    pub flow_id: String,
+    pub bundle_id: String,
+    pub business_id: String,
+    pub service_tag: String,
+    pub role: String,
+    pub mode: TrunkProtectionMode,
+    pub cipher: TrunkCipherDto,
+    pub effective_chain: Vec<String>,
+    pub lane_index: u8,
+    pub lane_count: u8,
+    pub route_generation: u64,
+    pub ktls_active: bool,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+/// Live trunk subsystem status snapshot returned by `GET /v1/trunk/status` (§3.9).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrunkStatusResponse {
+    pub node_id: String,
+    pub trunk_enabled: bool,
+    pub allow_transit: bool,
+    pub allow_passthrough: bool,
+    pub trunk_port: u16,
+    #[serde(default)]
+    pub listen_addrs: Vec<String>,
+    pub snapshot_generation: u64,
+    pub snapshot_complete: bool,
+    pub active_origin_flows: u32,
+    pub active_transit_flows: u32,
+    pub active_terminal_flows: u32,
+    pub pending_admissions: u32,
+    pub replay_cache_entries: u64,
+    pub admissions_accepted_total: u64,
+    pub admissions_rejected_total: u64,
+    #[serde(default)]
+    pub services: Vec<TrunkServiceSummary>,
+    #[serde(default)]
+    pub flows: Vec<TrunkFlowSummary>,
 }
 
 // ============================================================================
@@ -1010,6 +1806,36 @@ impl FabricClientError {
 
     pub fn is_generation_conflict(&self) -> bool {
         matches!(self, Self::Api { status: 409, code, .. } if code == "generation_conflict")
+    }
+
+    /// Parses a typed [`TrunkErrorCode`] if `fabricd` returned a structured `/v1/trunk/*` error.
+    pub fn trunk_error_code(&self) -> Option<TrunkErrorCode> {
+        match self {
+            Self::Api { code, .. } => TrunkErrorCode::from_api_code(code),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this error is a hard security/policy/quota denial from `fabric-trunk`.
+    pub fn is_trunk_hard_deny(&self) -> bool {
+        self.trunk_error_code()
+            .is_some_and(TrunkErrorCode::is_hard_deny)
+    }
+
+    /// Returns `true` if this error authorizes falling back from Bulk V3 to V2/V1/SFTP.
+    pub fn allows_trunk_authorized_fallback(&self) -> bool {
+        if self.is_trunk_hard_deny() {
+            return false;
+        }
+        match self {
+            Self::UnsupportedPlatform => true,
+            Self::Api { status: 404 | 405 | 501, .. } => true,
+            Self::Api { .. } => self
+                .trunk_error_code()
+                .is_some_and(TrunkErrorCode::allows_authorized_fallback),
+            Self::Io(_) | Self::Timeout(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -3284,6 +4110,265 @@ mod unix_impl {
         inner.request_empty("GET", &path).await
     }
 
+    pub(super) fn socket_path_unix(inner: &FabricClientInner) -> &std::path::Path {
+        &inner.config.socket_path
+    }
+
+    pub(super) async fn trunk_capabilities_unix(
+        inner: &FabricClientInner,
+    ) -> Result<TrunkCapabilityResponse, FabricClientError> {
+        inner.request_empty("GET", "/v1/trunk/capabilities").await
+    }
+
+    pub(super) async fn trunk_status_unix(
+        inner: &FabricClientInner,
+    ) -> Result<TrunkStatusResponse, FabricClientError> {
+        inner.request_empty("GET", "/v1/trunk/status").await
+    }
+
+    pub(super) async fn register_trunk_service_unix(
+        inner: &FabricClientInner,
+        mut req: RegisterTrunkServiceRequest,
+    ) -> Result<RegisterTrunkServiceResponse, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        let _op = inner.op_lock.lock().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        inner.ensure_registered_locked().await?;
+        match inner
+            .request_json::<_, RegisterTrunkServiceResponse>(
+                "POST",
+                "/v1/trunk/services/register",
+                &req,
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+                let _ = inner.register_business_locked(true).await?;
+                inner
+                    .request_json::<_, RegisterTrunkServiceResponse>(
+                        "POST",
+                        "/v1/trunk/services/register",
+                        &req,
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn heartbeat_trunk_service_unix(
+        inner: &FabricClientInner,
+        mut req: TrunkServiceHeartbeatRequest,
+    ) -> Result<TrunkServiceHeartbeatResponse, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        inner
+            .request_json("POST", "/v1/trunk/services/heartbeat", &req)
+            .await
+    }
+
+    pub(super) async fn plan_trunk_unix(
+        inner: &FabricClientInner,
+        mut req: PlanTrunkRequest,
+    ) -> Result<PlanTrunkResponse, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        // Ensure business lease exists without holding op_lock across the RPC.
+        let needs_reg = inner.lease.lock().await.lease_id.is_none();
+        if needs_reg {
+            inner.ensure_registered_inner().await?;
+        }
+        match inner
+            .request_json::<_, PlanTrunkResponse>("POST", "/v1/trunk/plan", &req)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+                let _op = inner.op_lock.lock().await;
+                let _ = inner.register_business_locked(true).await?;
+                drop(_op);
+                inner
+                    .request_json::<_, PlanTrunkResponse>("POST", "/v1/trunk/plan", &req)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn dial_trunk_unix(
+        inner: &FabricClientInner,
+        mut req: DialTrunkRequest,
+        timeout: Duration,
+    ) -> Result<DialTrunkResponse, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        // Do NOT hold `op_lock` across `POST /v1/trunk/dial` so parallel lanes dial concurrently.
+        let needs_reg = inner.lease.lock().await.lease_id.is_none();
+        if needs_reg {
+            inner.ensure_registered_inner().await?;
+        }
+        match inner
+            .request_json_with_timeout::<_, DialTrunkResponse>(
+                "POST",
+                "/v1/trunk/dial",
+                &req,
+                timeout,
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+                let _op = inner.op_lock.lock().await;
+                let _ = inner.register_business_locked(true).await?;
+                drop(_op);
+                inner
+                    .request_json_with_timeout::<_, DialTrunkResponse>(
+                        "POST",
+                        "/v1/trunk/dial",
+                        &req,
+                        timeout,
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn accept_trunk_unix(
+        inner: &FabricClientInner,
+        mut req: AcceptTrunkRequest,
+    ) -> Result<AcceptTrunkResponse, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if req.business_id.trim().is_empty() {
+            req.business_id = inner.config.business_id.clone();
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        let rpc_timeout = Duration::from_millis(req.wait_timeout_ms.saturating_add(3_000))
+            .max(inner.config.io_timeout);
+        inner
+            .request_json_with_timeout("POST", "/v1/trunk/accept", &req, rpc_timeout)
+            .await
+    }
+
+    pub(super) async fn delete_trunk_flow_unix(
+        inner: &FabricClientInner,
+        flow_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        if !is_valid_resource_id(flow_id) {
+            return Err(FabricClientError::InvalidRouteId(flow_id.to_owned()));
+        }
+        // Never block revocation behind `op_lock`.
+        let path = format!("/v1/trunk/flows/{flow_id}");
+        inner.request_empty("DELETE", &path).await
+    }
+
+    pub(super) async fn attach_uds_trunk_stream_unix(
+        socket_path: &std::path::Path,
+        attach_ticket: &str,
+        timeout: Duration,
+    ) -> Result<UnixStream, FabricClientError> {
+        if attach_ticket.is_empty()
+            || attach_ticket.len() > 128
+            || !attach_ticket
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        {
+            return Err(FabricClientError::InvalidRequest(
+                "invalid trunk attach_ticket".into(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut stream = tokio::time::timeout(timeout, UnixStream::connect(socket_path))
+            .await
+            .map_err(|_| FabricClientError::Timeout(timeout))??;
+
+        let line = format!("HFT1-ATTACH {attach_ticket}\n");
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(FabricClientError::Timeout(timeout));
+        }
+        tokio::time::timeout(rem, async {
+            stream.write_all(line.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| FabricClientError::Timeout(timeout))??;
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(FabricClientError::Timeout(timeout));
+        }
+        let mut ack = [0u8; 3];
+        tokio::time::timeout(rem, stream.read_exact(&mut ack))
+            .await
+            .map_err(|_| FabricClientError::Timeout(timeout))??;
+
+        if &ack != b"OK\n" {
+            let mut extra = vec![0u8; 128];
+            let extra_len = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut extra))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            let mut msg = Vec::with_capacity(3 + extra_len);
+            msg.extend_from_slice(&ack);
+            msg.extend_from_slice(&extra[..extra_len]);
+            let detail = String::from_utf8_lossy(&msg).trim().to_owned();
+            return Err(FabricClientError::Http(format!(
+                "trunk-data.sock rejected HFT1-ATTACH: {detail}"
+            )));
+        }
+        Ok(stream)
+    }
+
     pub(super) fn health_unix(inner: &FabricClientInner) -> &HealthResponse {
         &inner.health
     }
@@ -3731,6 +4816,97 @@ impl FabricClientHandle {
         unix_impl::get_wg_interface_stats_unix(&self.inner, interface_id).await
     }
 
+    /// Configured local `fabricd` Unix Domain Socket path.
+    pub fn socket_path(&self) -> &std::path::Path {
+        unix_impl::socket_path_unix(&self.inner)
+    }
+
+    /// Validate a `fabricd`-supplied trunk `attach_endpoint` URI against approved local directories.
+    pub fn validate_trunk_attach_endpoint(
+        &self,
+        attach_endpoint: &str,
+    ) -> Result<PathBuf, FabricClientError> {
+        validate_trunk_attach_endpoint(attach_endpoint, self.socket_path())
+    }
+
+    /// Query `fabricd` split-TCP trunk hardware/policy capabilities (`GET /v1/trunk/capabilities`).
+    pub async fn trunk_capabilities(&self) -> Result<TrunkCapabilityResponse, FabricClientError> {
+        unix_impl::trunk_capabilities_unix(&self.inner).await
+    }
+
+    /// Query live trunk subsystem status (`GET /v1/trunk/status`).
+    pub async fn trunk_status(&self) -> Result<TrunkStatusResponse, FabricClientError> {
+        unix_impl::trunk_status_unix(&self.inner).await
+    }
+
+    /// Register a terminal-local trunk service (`POST /v1/trunk/services/register`).
+    pub async fn register_trunk_service(
+        &self,
+        req: RegisterTrunkServiceRequest,
+    ) -> Result<RegisterTrunkServiceResponse, FabricClientError> {
+        unix_impl::register_trunk_service_unix(&self.inner, req).await
+    }
+
+    /// Renew a registered terminal-local trunk service lease (`POST /v1/trunk/services/heartbeat`).
+    pub async fn heartbeat_trunk_service(
+        &self,
+        req: TrunkServiceHeartbeatRequest,
+    ) -> Result<TrunkServiceHeartbeatResponse, FabricClientError> {
+        unix_impl::heartbeat_trunk_service_unix(&self.inner, req).await
+    }
+
+    /// Plan an authorized split-TCP trunk path & cipher (`POST /v1/trunk/plan`).
+    pub async fn plan_trunk(
+        &self,
+        req: PlanTrunkRequest,
+    ) -> Result<PlanTrunkResponse, FabricClientError> {
+        unix_impl::plan_trunk_unix(&self.inner, req).await
+    }
+
+    /// Dial a single split-TCP trunk lane (`POST /v1/trunk/dial`).
+    pub async fn dial_trunk(
+        &self,
+        req: DialTrunkRequest,
+    ) -> Result<DialTrunkResponse, FabricClientError> {
+        self.dial_trunk_with_timeout(req, Duration::from_secs(8))
+            .await
+    }
+
+    /// Dial a single split-TCP trunk lane with an explicit RPC timeout.
+    pub async fn dial_trunk_with_timeout(
+        &self,
+        req: DialTrunkRequest,
+        timeout: Duration,
+    ) -> Result<DialTrunkResponse, FabricClientError> {
+        unix_impl::dial_trunk_unix(&self.inner, req, timeout).await
+    }
+
+    /// Claim an incoming terminal trunk flow (`POST /v1/trunk/accept`).
+    pub async fn accept_trunk(
+        &self,
+        req: AcceptTrunkRequest,
+    ) -> Result<AcceptTrunkResponse, FabricClientError> {
+        unix_impl::accept_trunk_unix(&self.inner, req).await
+    }
+
+    /// Immediately cancel and tear down an active trunk flow (`DELETE /v1/trunk/flows/{flow_id}`).
+    pub async fn delete_trunk_flow(
+        &self,
+        flow_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        unix_impl::delete_trunk_flow_unix(&self.inner, flow_id).await
+    }
+
+    /// Attach a local Unix Domain Socket data stream on `trunk-data.sock` using the exact
+    /// HarborFabric `HFT1-ATTACH <ticket>\n` -> `OK\n` handshake.
+    pub async fn attach_uds_trunk_stream(
+        socket_path: &std::path::Path,
+        attach_ticket: &str,
+        timeout: Duration,
+    ) -> Result<tokio::net::UnixStream, FabricClientError> {
+        unix_impl::attach_uds_trunk_stream_unix(socket_path, attach_ticket, timeout).await
+    }
+
     /// Fast lock-free check of the latest observed `fabricd` `hard_exhausted` circuit breaker state.
     pub fn is_hard_exhausted(&self) -> bool {
         unix_impl::is_hard_exhausted_unix(&self.inner)
@@ -3977,6 +5153,75 @@ impl FabricClientHandle {
         match self._never {}
     }
 
+    pub fn socket_path(&self) -> &std::path::Path {
+        match self._never {}
+    }
+
+    pub fn validate_trunk_attach_endpoint(
+        &self,
+        _attach_endpoint: &str,
+    ) -> Result<PathBuf, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn trunk_capabilities(&self) -> Result<TrunkCapabilityResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn trunk_status(&self) -> Result<TrunkStatusResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn register_trunk_service(
+        &self,
+        _req: RegisterTrunkServiceRequest,
+    ) -> Result<RegisterTrunkServiceResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn heartbeat_trunk_service(
+        &self,
+        _req: TrunkServiceHeartbeatRequest,
+    ) -> Result<TrunkServiceHeartbeatResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn plan_trunk(
+        &self,
+        _req: PlanTrunkRequest,
+    ) -> Result<PlanTrunkResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn dial_trunk(
+        &self,
+        _req: DialTrunkRequest,
+    ) -> Result<DialTrunkResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn dial_trunk_with_timeout(
+        &self,
+        _req: DialTrunkRequest,
+        _timeout: Duration,
+    ) -> Result<DialTrunkResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn accept_trunk(
+        &self,
+        _req: AcceptTrunkRequest,
+    ) -> Result<AcceptTrunkResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn delete_trunk_flow(
+        &self,
+        _flow_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        match self._never {}
+    }
+
     pub fn is_hard_exhausted(&self) -> bool {
         match self._never {}
     }
@@ -4159,6 +5404,139 @@ mod tests {
         );
         assert_eq!(heartbeat_interval_for_ttl(60), Duration::from_secs(20));
         assert_eq!(heartbeat_interval_for_ttl(2), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn trunk_golden_json_vectors_match_harbor_fabric_and_redact_secrets() {
+        // 1. Golden DialTrunkRequest matching HarborFabric/crates/fabric-proto/src/trunk.rs
+        let spec_dial_req_json = r#"{
+            "business_id": "meshharbord",
+            "dst_node_id": "hyonix-la",
+            "service_tag": "mh.cp.v3",
+            "mode": "e2e_tls13",
+            "traffic_class": "bulk",
+            "bundle_id": "0123456789abcdef0123456789abcdef",
+            "lane_index": 0,
+            "lane_count": 8,
+            "authorization_ref": "cap-secret-token-xyz",
+            "bounded_transfer_bytes": 17179869184
+        }"#;
+        let dial_req: DialTrunkRequest = serde_json::from_str(spec_dial_req_json).unwrap();
+        assert_eq!(dial_req.business_id, "meshharbord");
+        assert_eq!(dial_req.dst_node_id, "hyonix-la");
+        assert_eq!(dial_req.service_tag, "mh.cp.v3");
+        assert_eq!(dial_req.mode, TrunkProtectionMode::E2eTls13);
+        assert_eq!(dial_req.cipher, TrunkCipherDto::Auto);
+        assert_eq!(dial_req.traffic_class, TrafficClass::Bulk);
+        assert_eq!(dial_req.lane_index, 0);
+        assert_eq!(dial_req.lane_count, 8);
+        assert_eq!(dial_req.bounded_transfer_bytes, Some(16 * 1024 * 1024 * 1024));
+        assert!(dial_req.validate().is_ok());
+
+        let dbg_req = format!("{dial_req:?}");
+        assert!(!dbg_req.contains("cap-secret-token-xyz"));
+        assert!(dbg_req.contains("[REDACTED]"));
+
+        // Optional bounded_transfer_bytes omitted cleanly when None for wire parity.
+        let mut no_bound = dial_req.clone();
+        no_bound.bounded_transfer_bytes = None;
+        let no_bound_json = serde_json::to_string(&no_bound).unwrap();
+        assert!(!no_bound_json.contains("bounded_transfer_bytes"));
+
+        // 2. Golden DialTrunkResponse + secret redaction
+        let spec_dial_resp_json = r#"{
+            "flow_id": "fedcba9876543210fedcba9876543210",
+            "attach_endpoint": "unix:///run/harbor-fabric/trunk-data.sock",
+            "attach_ticket": "one-time-attach-secret",
+            "route_generation": 42,
+            "effective_chain": ["hyonix-hk", "hyonix-la"],
+            "mode": "e2e_tls13",
+            "cipher": "aes_128_gcm",
+            "attach_timeout_ms": 3000
+        }"#;
+        let resp: DialTrunkResponse = serde_json::from_str(spec_dial_resp_json).unwrap();
+        assert_eq!(resp.cipher, TrunkCipherDto::Aes128Gcm);
+        assert_eq!(resp.mode, TrunkProtectionMode::E2eTls13);
+        assert_eq!(resp.route_generation, 42);
+        assert_eq!(resp.effective_chain, ["hyonix-hk", "hyonix-la"]);
+        let dbg_resp = format!("{resp:?}");
+        assert!(!dbg_resp.contains("one-time-attach-secret"));
+        assert!(dbg_resp.contains("[REDACTED]"));
+
+        // 3. Golden TrunkErrorCode strings + hard-deny vs authorized-fallback invariants
+        let matrix = [
+            (TrunkErrorCode::TrunkUnavailable, "trunk_unavailable", false, true),
+            (TrunkErrorCode::UnsupportedCapability, "unsupported_capability", false, true),
+            (TrunkErrorCode::CarrierPolicyRejected, "carrier_policy_rejected", true, false),
+            (TrunkErrorCode::AuthorizationRevoked, "authorization_revoked", true, false),
+            (TrunkErrorCode::ReplayRejected, "replay_rejected", true, false),
+            (TrunkErrorCode::QuotaExhausted, "quota_exhausted", true, false),
+            (TrunkErrorCode::StaleGeneration, "stale_generation", false, false),
+            (TrunkErrorCode::ServiceUnavailable, "service_unavailable", false, true),
+            (TrunkErrorCode::DeliveryUncertain, "delivery_uncertain", false, false),
+        ];
+        for (code, wire, hard_deny, fallback) in matrix {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(TrunkErrorCode::from_api_code(wire), Some(code));
+            assert_eq!(code.is_hard_deny(), hard_deny);
+            assert_eq!(code.allows_authorized_fallback(), fallback);
+            let err = FabricClientError::Api {
+                status: 403,
+                code: wire.into(),
+                message: "test".into(),
+            };
+            assert_eq!(err.trunk_error_code(), Some(code));
+            assert_eq!(err.is_trunk_hard_deny(), hard_deny);
+            assert_eq!(err.allows_trunk_authorized_fallback(), fallback);
+        }
+
+        // 4. TrunkLocalTarget zero-SSRF validation & AcceptPull serialization
+        assert_eq!(
+            serde_json::to_string(&TrunkLocalTarget::AcceptPull).unwrap(),
+            r#"{"kind":"accept_pull"}"#
+        );
+        assert!(TrunkLocalTarget::AcceptPull.validate().is_ok());
+        assert!(TrunkLocalTarget::LoopbackTcp {
+            addr: "127.0.0.1:19443".parse().unwrap(),
+        }
+        .validate()
+        .is_ok());
+        assert!(TrunkLocalTarget::LoopbackTcp {
+            addr: "8.8.8.8:443".parse().unwrap(),
+        }
+        .validate()
+        .is_err());
+        assert!(TrunkLocalTarget::UnixSocket {
+            path: "/run/../etc/passwd".into(),
+        }
+        .validate()
+        .is_err());
+
+        // 5. attach_endpoint confinement check
+        let default_ctrl = std::path::Path::new(DEFAULT_SOCKET_PATH);
+        assert_eq!(
+            validate_trunk_attach_endpoint(DEFAULT_TRUNK_DATA_SOCKET_URI, default_ctrl).unwrap(),
+            PathBuf::from(DEFAULT_TRUNK_DATA_SOCKET_PATH)
+        );
+        let custom_ctrl = std::path::Path::new("/tmp/test-fabric/fabricd.sock");
+        assert_eq!(
+            validate_trunk_attach_endpoint("unix:///tmp/test-fabric/trunk-data.sock", custom_ctrl)
+                .unwrap(),
+            PathBuf::from("/tmp/test-fabric/trunk-data.sock")
+        );
+        for bad in [
+            "tcp://127.0.0.1:27443",
+            "unix:///etc/passwd",
+            "unix:///run/harbor-fabric-evil/trunk-data.sock",
+            "unix:///run/harbor-fabric/../other/trunk-data.sock",
+            "unix:///trunk-data.sock",
+            "unix://relative.sock",
+        ] {
+            assert!(
+                validate_trunk_attach_endpoint(bad, default_ctrl).is_err(),
+                "expected attach_endpoint rejection: {bad}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -7374,6 +8752,424 @@ mod tests {
 
             client.shutdown().await;
             srv.abort();
+        }
+
+        #[tokio::test]
+        async fn trunk_control_rpcs_and_uds_hft1_attach_roundtrip() {
+            use tokio::io::AsyncBufReadExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "mh-fabric-trunk-test-{}",
+                std::process::id() ^ 0x5a5a_1234
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctrl_sock = dir.join("fabricd.sock");
+            let data_sock = dir.join("trunk-data.sock");
+            let data_uri = format!("unix://{}", data_sock.display());
+
+            let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+            let data_uri_srv = data_uri.clone();
+            let ctrl_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = ctrl_listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let parts: Vec<&str> = first_line.split_whitespace().collect();
+                    let (method, path) = (
+                        parts.first().copied().unwrap_or(""),
+                        parts.get(1).copied().unwrap_or(""),
+                    );
+                    let body = raw
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.as_bytes())
+                        .unwrap_or(&[]);
+
+                    let (status, payload) = match (method, path) {
+                        ("GET", "/v1/health") => (
+                            200u16,
+                            serde_json::json!({
+                                "status": "ok",
+                                "protocol": "v1",
+                                "node_id": "hyonix-hk",
+                                "version": "1.2.0",
+                                "dataplane_name": "splice",
+                                "kernel_fastpath": true,
+                                "active_businesses": 0,
+                                "active_routes": 0
+                            }),
+                        ),
+                        ("POST", "/v1/businesses/register") => (
+                            200,
+                            serde_json::json!({
+                                "lease_id": "lease-trunk-1",
+                                "ttl_secs": 60
+                            }),
+                        ),
+                        ("GET", "/v1/trunk/capabilities") => (
+                            200,
+                            serde_json::to_value(TrunkCapabilityResponse {
+                                trunk_enabled: true,
+                                allow_transit: true,
+                                allow_passthrough: false,
+                                enable_ktls: true,
+                                enable_metered_ktls: false,
+                                trunk_port: DEFAULT_TRUNK_PORT,
+                                data_attach_endpoint: data_uri_srv.clone(),
+                                max_lanes: MAX_TRUNK_LANES,
+                                max_hops: MAX_TRUNK_HOPS,
+                                snapshot_generation: 9,
+                                snapshot_complete: true,
+                                local: TrunkCapability {
+                                    node_id: "hyonix-hk".into(),
+                                    kernel_release: "6.12.0".into(),
+                                    cpu_model: "AMD EPYC".into(),
+                                    aes: true,
+                                    vaes: true,
+                                    avx512f: false,
+                                    sha_ni: true,
+                                    tx_checksum: true,
+                                    ktls_aes_tx_rx: true,
+                                    ktls_chacha_tx_rx: true,
+                                    ktls_rekey: false,
+                                    metered_ktls_qualified: true,
+                                    capability_generation: 3,
+                                },
+                                supported_modes: vec![TrunkProtectionMode::E2eTls13],
+                                supported_ciphers: vec![
+                                    TrunkCipherDto::Aes128Gcm,
+                                    TrunkCipherDto::ChaCha20Poly1305,
+                                ],
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", "/v1/trunk/services/register") => {
+                            let req: RegisterTrunkServiceRequest =
+                                serde_json::from_slice(body).unwrap();
+                            assert_eq!(req.local_target, TrunkLocalTarget::AcceptPull);
+                            (
+                                200,
+                                serde_json::to_value(RegisterTrunkServiceResponse {
+                                    service_id: "svc-mh-v3".into(),
+                                    service_tag: req.service_tag,
+                                    service_mapping_generation: 1,
+                                    one_shot: req.one_shot,
+                                    ttl_secs: req.ttl_secs,
+                                    expires_at_ms: 1_750_000_060_000,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("POST", "/v1/trunk/services/heartbeat") => {
+                            let req: TrunkServiceHeartbeatRequest =
+                                serde_json::from_slice(body).unwrap();
+                            (
+                                200,
+                                serde_json::to_value(TrunkServiceHeartbeatResponse {
+                                    service_id: req.service_id,
+                                    service_tag: req.service_tag,
+                                    service_mapping_generation: req.service_mapping_generation,
+                                    ttl_secs: 60,
+                                    expires_at_ms: 1_750_000_120_000,
+                                    active_flows: 1,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("POST", "/v1/trunk/plan") => {
+                            let req: PlanTrunkRequest = serde_json::from_slice(body).unwrap();
+                            (
+                                200,
+                                serde_json::to_value(PlanTrunkResponse {
+                                    eligible: true,
+                                    dst_node_id: req.dst_node_id,
+                                    service_tag: req.service_tag,
+                                    mode: req.mode,
+                                    selected: Some(TrunkPlannedPath {
+                                        manifest_id: "m:mh:hk-la".into(),
+                                        manifest_hash_hex: "c".repeat(64),
+                                        effective_chain: vec![
+                                            "hyonix-hk".into(),
+                                            "hyonix-la".into(),
+                                        ],
+                                        hop_count: 1,
+                                        recommended_cipher: TrunkCipherDto::Aes128Gcm,
+                                        recommended_lanes: 8,
+                                        max_lanes: 8,
+                                        est_rtt_ms: 143.5,
+                                        backup_only: false,
+                                        route_generation: 42,
+                                        graph_epoch: 11,
+                                        expires_at_ms: 1_750_003_600_000,
+                                    }),
+                                    alternates: vec![],
+                                    error_code: None,
+                                    reason: "ok".into(),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("POST", "/v1/trunk/dial") => {
+                            let req: DialTrunkRequest = serde_json::from_slice(body).unwrap();
+                            if req.dst_node_id == "denied-node" {
+                                (
+                                    403,
+                                    serde_json::json!({
+                                        "code": "carrier_policy_rejected",
+                                        "error": "denied by carrier policy"
+                                    }),
+                                )
+                            } else {
+                                assert_eq!(
+                                    req.bounded_transfer_bytes,
+                                    Some(16 * 1024 * 1024 * 1024)
+                                );
+                                (
+                                    200,
+                                    serde_json::to_value(DialTrunkResponse {
+                                        flow_id: "0123456789abcdef0123456789abcdef".into(),
+                                        attach_endpoint: data_uri_srv.clone(),
+                                        attach_ticket: "a".repeat(64),
+                                        route_generation: 42,
+                                        effective_chain: vec![
+                                            "hyonix-hk".into(),
+                                            req.dst_node_id,
+                                        ],
+                                        mode: req.mode,
+                                        cipher: TrunkCipherDto::Aes128Gcm,
+                                        channel_binding_hex: "d".repeat(64),
+                                        attach_timeout_ms: 3000,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                        }
+                        ("POST", "/v1/trunk/accept") => {
+                            let req: AcceptTrunkRequest = serde_json::from_slice(body).unwrap();
+                            (
+                                200,
+                                serde_json::to_value(AcceptTrunkResponse {
+                                    flow_id: "0123456789abcdef0123456789abcdef".into(),
+                                    bundle_id: "fedcba9876543210fedcba9876543210".into(),
+                                    lane_index: 0,
+                                    lane_count: 4,
+                                    origin_node_id: "hyonix-hk".into(),
+                                    service_tag: req.service_tag,
+                                    mode: TrunkProtectionMode::E2eTls13,
+                                    cipher: TrunkCipherDto::Aes128Gcm,
+                                    channel_binding_hex: "d".repeat(64),
+                                    attach_endpoint: data_uri_srv.clone(),
+                                    attach_ticket: "a".repeat(64),
+                                    attach_timeout_ms: 3000,
+                                    route_generation: 42,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        ("DELETE", "/v1/trunk/flows/0123456789abcdef0123456789abcdef") => (
+                            200,
+                            serde_json::to_value(DeleteResourceResponse {
+                                resource_id: "0123456789abcdef0123456789abcdef".into(),
+                                removed: true,
+                            })
+                            .unwrap(),
+                        ),
+                        _ => (
+                            404,
+                            serde_json::json!({
+                                "code": "not_found",
+                                "error": format!("unhandled {method} {path}")
+                            }),
+                        ),
+                    };
+                    let body_bytes = serde_json::to_vec(&payload).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_bytes.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body_bytes).await;
+                }
+            });
+
+            // Mock trunk-data.sock server testing exact HFT1-ATTACH <ticket>\n -> OK\n handshake
+            let data_listener = UnixListener::bind(&data_sock).unwrap();
+            let expected_ticket = "a".repeat(64);
+            let data_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (stream, _) = data_listener.accept().await.unwrap();
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let mut inner = reader.into_inner();
+                    if line == format!("HFT1-ATTACH {expected_ticket}\n") {
+                        inner.write_all(b"OK\n").await.unwrap();
+                        let mut ping = [0u8; 4];
+                        inner.read_exact(&mut ping).await.unwrap();
+                        assert_eq!(&ping, b"PING");
+                        inner.write_all(b"PONG").await.unwrap();
+                    } else {
+                        inner.write_all(b"ERR unknown_ticket\n").await.unwrap();
+                    }
+                }
+            });
+
+            let client = FabricClientHandle::detect_and_connect_with_config(
+                FabricClientConfig::for_socket(&ctrl_sock),
+            )
+            .await
+            .expect("mock fabricd connected");
+
+            let caps = client.trunk_capabilities().await.unwrap();
+            assert!(caps.trunk_enabled);
+            assert!(caps.local.ktls_aes_tx_rx);
+
+            let svc = client
+                .register_trunk_service(RegisterTrunkServiceRequest {
+                    business_id: String::new(),
+                    tenant_id: "org-1".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    local_target: TrunkLocalTarget::AcceptPull,
+                    permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+                    max_lanes: 8,
+                    one_shot: false,
+                    ttl_secs: 30,
+                    authorization_ref: Some("grant-tok".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(svc.service_id, "svc-mh-v3");
+
+            let hb = client
+                .heartbeat_trunk_service(TrunkServiceHeartbeatRequest {
+                    business_id: String::new(),
+                    service_id: svc.service_id.clone(),
+                    service_tag: "mh.cp.v3".into(),
+                    service_mapping_generation: svc.service_mapping_generation,
+                })
+                .await
+                .unwrap();
+            assert_eq!(hb.active_flows, 1);
+
+            let plan = client
+                .plan_trunk(PlanTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    dst_node_id: "hyonix-la".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    preferred_cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    requested_lanes: 8,
+                    allow_backup_only: false,
+                })
+                .await
+                .unwrap();
+            assert!(plan.eligible);
+            assert_eq!(plan.selected.as_ref().unwrap().recommended_lanes, 8);
+
+            let dial = client
+                .dial_trunk(DialTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    dst_node_id: "hyonix-la".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    bundle_id: "fedcba9876543210fedcba9876543210".into(),
+                    lane_index: 0,
+                    lane_count: 4,
+                    authorization_ref: "grant-tok".into(),
+                    manifest_hash_hex: Some("c".repeat(64)),
+                    allow_backup_only: false,
+                    bounded_transfer_bytes: Some(16 * 1024 * 1024 * 1024),
+                })
+                .await
+                .unwrap();
+            let validated_path = client
+                .validate_trunk_attach_endpoint(&dial.attach_endpoint)
+                .unwrap();
+            assert_eq!(validated_path, data_sock);
+
+            // Hard-deny policy error classification on dial
+            let denied = client
+                .dial_trunk(DialTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: None,
+                    dst_node_id: "denied-node".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    bundle_id: "fedcba9876543210fedcba9876543210".into(),
+                    lane_index: 0,
+                    lane_count: 1,
+                    authorization_ref: "grant-tok".into(),
+                    manifest_hash_hex: None,
+                    allow_backup_only: false,
+                    bounded_transfer_bytes: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                denied.trunk_error_code(),
+                Some(TrunkErrorCode::CarrierPolicyRejected)
+            );
+            assert!(denied.is_trunk_hard_deny());
+            assert!(!denied.allows_trunk_authorized_fallback());
+
+            // Valid HFT1-ATTACH handshake + bidirectional stream I/O
+            let mut attached = FabricClientHandle::attach_uds_trunk_stream(
+                &validated_path,
+                &dial.attach_ticket,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            attached.write_all(b"PING").await.unwrap();
+            let mut pong = [0u8; 4];
+            attached.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"PONG");
+
+            // Rejected ticket must return error
+            let bad_attach = FabricClientHandle::attach_uds_trunk_stream(
+                &validated_path,
+                &"b".repeat(64),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(bad_attach.to_string().contains("HFT1-ATTACH"));
+
+            let acc = client
+                .accept_trunk(AcceptTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    service_id: svc.service_id,
+                    service_tag: "mh.cp.v3".into(),
+                    flow_id: None,
+                    wait_timeout_ms: 1000,
+                    authorization_ref: Some("grant-tok".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(acc.flow_id, dial.flow_id);
+
+            let del = client.delete_trunk_flow(&dial.flow_id).await.unwrap();
+            assert!(del.removed);
+
+            client.shutdown().await;
+            ctrl_task.abort();
+            let _ = data_task.await;
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

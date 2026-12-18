@@ -823,29 +823,54 @@ pub fn effective_pipeline_window(concurrency: usize, chunk_size: usize) -> usize
 /// `meshharbord::sftp_builtin` and avoiding pure-Rust `sha2` CPU bottlenecks on
 /// bulk transfers).
 #[derive(Clone)]
-pub(crate) struct FastSha256(ring::digest::Context);
+pub enum FastSha256 {
+    Streaming(ring::digest::Context),
+    Precomputed([u8; 32]),
+}
 
+#[allow(clippy::new_without_default)]
 impl FastSha256 {
     #[inline]
-    pub(crate) fn new() -> Self {
-        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    pub fn new() -> Self {
+        Self::Streaming(ring::digest::Context::new(&ring::digest::SHA256))
     }
 
     #[inline]
-    pub(crate) fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
+    pub fn from_precomputed(digest: [u8; 32]) -> Self {
+        Self::Precomputed(digest)
     }
 
     #[inline]
-    pub(crate) fn finalize(self) -> [u8; 32] {
-        let digest = self.0.finish();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(digest.as_ref());
-        out
+    pub fn into_ring_context(self) -> ring::digest::Context {
+        match self {
+            Self::Streaming(ctx) => ctx,
+            Self::Precomputed(_) => ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        if let Self::Streaming(ctx) = self {
+            ctx.update(data);
+        }
+    }
+
+    #[inline]
+    pub fn finalize(self) -> [u8; 32] {
+        match self {
+            Self::Streaming(ctx) => {
+                let digest = ctx.finish();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(digest.as_ref());
+                out
+            }
+            Self::Precomputed(out) => out,
+        }
     }
 }
 
 /// Outcome of attempting a direct kernel-overlay bulk TCP transfer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum BulkAttemptOutcome<T> {
     /// Bulk TCP transfer ran (succeeded or encountered an in-transfer / fatal error).
     Ran(T),
@@ -856,6 +881,8 @@ pub(crate) enum BulkAttemptOutcome<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BulkProtocol {
+    #[allow(dead_code)]
+    V3,
     V2,
     V1,
 }
@@ -1038,6 +1065,7 @@ async fn open_and_auth_bulk_stream(
     TransferAttemptErr,
 > {
     let disabled_flag = match proto {
+        BulkProtocol::V3 => &sftp.bulk_v3_disabled,
         BulkProtocol::V2 => &sftp.bulk_v2_disabled,
         BulkProtocol::V1 => &sftp.bulk_disabled,
     };
@@ -1068,6 +1096,7 @@ async fn open_and_auth_bulk_stream(
     };
 
     let open_res = match proto {
+        BulkProtocol::V3 => return Ok(None),
         BulkProtocol::V2 => sftp.open_bulk_channel_v2(op, handle, offset, len).await,
         BulkProtocol::V1 => sftp.open_bulk_channel(op, handle, offset, len).await,
     };
@@ -1105,6 +1134,7 @@ async fn open_and_auth_bulk_stream(
         return Ok(None);
     }
     let connect_ip = match proto {
+        BulkProtocol::V3 => return Ok(None),
         BulkProtocol::V2 => match offer.connect_ip {
             Some(ip) => ip,
             None => {
@@ -1116,6 +1146,7 @@ async fn open_and_auth_bulk_stream(
     };
 
     let mut stream = match proto {
+        BulkProtocol::V3 => return Ok(None),
         BulkProtocol::V2 => {
             let sock = prebound_v2_sock.expect("prebound v2 socket");
             match tokio::time::timeout(
@@ -1175,6 +1206,7 @@ async fn bulk_upload_slice(
 ) -> BulkSliceOutcome {
     for &proto in protocols {
         let disabled_flag = match proto {
+            BulkProtocol::V3 => &sftp.bulk_v3_disabled,
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };
@@ -1684,6 +1716,7 @@ async fn bulk_download_slice(
 ) -> BulkSliceOutcome {
     for &proto in protocols {
         let disabled_flag = match proto {
+            BulkProtocol::V3 => &sftp.bulk_v3_disabled,
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };
@@ -2243,6 +2276,9 @@ pub(crate) async fn bulk_upload_range<F, Fut>(
     streams: StreamsSpec,
     use_compress: bool,
     bw: Option<&Arc<BandwidthLimiter>>,
+    v3_commit_target: Option<super::bulk_v3_client::V3UploadCommitTarget>,
+    v3_pre_end_verify: Option<super::bulk_v3_client::PreEndSourceVerifyFn>,
+    v3_committed: &mut bool,
     progress: Option<(&ProgressTracker, usize)>,
     on_checkpoint: &mut F,
 ) -> BulkAttemptOutcome<(FastSha256, u64, std::result::Result<(), TransferAttemptErr>)>
@@ -2250,6 +2286,34 @@ where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    *v3_committed = false;
+    // MeshHarbor v7.9.0 — try BulkProtocol::V3 (HarborFabric split-TCP trunk) FIRST.
+    // Strict fallback boundary: ONLY falls through to V2 -> V1 -> SFTP when V3 returns
+    // `AuthorizedFallback` (never on hard security/policy/quota/containment denials!).
+    let initial_hasher = match super::bulk_v3_client::try_bulk_v3_upload(
+        sftp,
+        handle,
+        local_file,
+        start_offset,
+        total_size,
+        initial_hasher,
+        streams,
+        use_compress,
+        bw.is_some(),
+        v3_commit_target,
+        v3_pre_end_verify,
+        progress,
+        on_checkpoint,
+    )
+    .await
+    {
+        super::bulk_v3_client::BulkV3AttemptOutcome::Ran((h, off, committed, res)) => {
+            *v3_committed = committed;
+            return BulkAttemptOutcome::Ran((h, off, res));
+        }
+        super::bulk_v3_client::BulkV3AttemptOutcome::AuthorizedFallback(h) => h,
+    };
+
     let remaining = total_size.saturating_sub(start_offset);
     let Some(peer_overlay_ip) = sftp.peer_overlay_ip else {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
@@ -2257,7 +2321,7 @@ where
     if use_compress
         || bw.is_some()
         || remaining < BULK_MIN_BYTES
-        || !sftp.can_use_bulk_channel()
+        || !(sftp.can_use_bulk_channel_v2() || sftp.can_use_bulk_channel_v1())
     {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
     }
@@ -2303,6 +2367,7 @@ where
 
     for &proto in &protocols {
         let disabled_flag = match proto {
+            BulkProtocol::V3 => &sftp.bulk_v3_disabled,
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };
@@ -2653,6 +2718,31 @@ where
     F: FnMut(u64, String) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    // MeshHarbor v7.9.0 — try BulkProtocol::V3 (HarborFabric split-TCP trunk) FIRST.
+    // Strict fallback boundary: ONLY falls through to V2 -> V1 -> SFTP when V3 returns
+    // `AuthorizedFallback` (never on hard security/policy/quota/containment denials!).
+    let initial_hasher = match super::bulk_v3_client::try_bulk_v3_download(
+        sftp,
+        remote_handle,
+        local_file,
+        start_offset,
+        total_size,
+        initial_hasher,
+        streams,
+        use_compress,
+        bw.is_some(),
+        progress,
+        cancel,
+        on_checkpoint,
+    )
+    .await
+    {
+        super::bulk_v3_client::BulkV3AttemptOutcome::Ran(res) => {
+            return BulkAttemptOutcome::Ran(res);
+        }
+        super::bulk_v3_client::BulkV3AttemptOutcome::AuthorizedFallback(h) => h,
+    };
+
     let remaining = total_size.saturating_sub(start_offset);
     let Some(peer_overlay_ip) = sftp.peer_overlay_ip else {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
@@ -2660,7 +2750,7 @@ where
     if use_compress
         || bw.is_some()
         || remaining < BULK_MIN_BYTES
-        || !sftp.can_use_bulk_channel()
+        || !(sftp.can_use_bulk_channel_v2() || sftp.can_use_bulk_channel_v1())
     {
         return BulkAttemptOutcome::FallbackToSftp(initial_hasher);
     }
@@ -2708,6 +2798,7 @@ where
 
     for &proto in &protocols {
         let disabled_flag = match proto {
+            BulkProtocol::V3 => &sftp.bulk_v3_disabled,
             BulkProtocol::V2 => &sftp.bulk_v2_disabled,
             BulkProtocol::V1 => &sftp.bulk_disabled,
         };

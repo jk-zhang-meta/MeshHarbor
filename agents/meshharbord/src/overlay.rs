@@ -1377,6 +1377,7 @@ pub async fn maybe_start(
                             &dir_tenant,
                         );
                         crate::kwg_fastlane::engage_receive_only_containment();
+                        crate::bulk_v3_broker::engage_receive_only_containment();
                     }
                 } else if crate::overlay_cache::accept_containment_revision(
                     &dir_key,
@@ -1388,6 +1389,9 @@ pub async fn maybe_start(
                     crate::overlay_cache::reconcile_receive_only_markers_from_config(
                         &dir_config_path,
                     );
+                    if !crate::overlay_cache::is_any_receive_only(&dir_config_path) {
+                        crate::bulk_v3_broker::clear_receive_only_containment();
+                    }
                 } else {
                     containment_allowed = false;
                 }

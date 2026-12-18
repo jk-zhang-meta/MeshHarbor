@@ -31,8 +31,9 @@ use tracing::debug;
 
 use crate::NetworkState;
 use crate::agent_arms::{
-    handle_agent_ssh_request, handle_derp_ticket_request, handle_relay_probe_report,
-    record_key_rotation_report, record_ssh_activity, relay_tunnel_msg_from_agent,
+    handle_agent_bulk_v3_revalidate, handle_agent_ssh_request, handle_derp_ticket_request,
+    handle_relay_probe_report, record_key_rotation_report, record_ssh_activity,
+    relay_tunnel_msg_from_agent,
 };
 use crate::overlay::NodeIdentity;
 use crate::tunnel::{
@@ -298,6 +299,38 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         "ssh: grant ack with no waiter — late, or not this device's grant"
                     );
                 }
+                None
+            }
+            // v7.9.0 (§4.6) — active Bulk V3 lease renewal (<= 15s) or resume
+            // re-authorization. Caller identity is strictly `ctx.tenant_id` /
+            // `ctx.agent_id` from the authenticated WS session.
+            ClientMsg::BulkV3Revalidate {
+                request_id,
+                ssh_grant_id,
+                grant_token,
+                source_device_id,
+                destination_device_id,
+                expected_policy_epoch,
+                is_resume,
+            } => {
+                let state = state.clone();
+                let (tenant_id, agent_id, reply_tx) = (ctx.tenant_id, ctx.agent_id, ctx.tx.clone());
+                tokio::spawn(async move {
+                    handle_agent_bulk_v3_revalidate(
+                        &state,
+                        tenant_id,
+                        agent_id,
+                        request_id,
+                        ssh_grant_id,
+                        grant_token,
+                        source_device_id,
+                        destination_device_id,
+                        expected_policy_epoch,
+                        is_resume,
+                        reply_tx,
+                    )
+                    .await;
+                });
                 None
             }
             ClientMsg::SshActivity {

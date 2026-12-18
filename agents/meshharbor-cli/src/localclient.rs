@@ -1379,6 +1379,253 @@ pub struct SshGrant {
     pub kwg_ifname: Option<String>,
     pub kwg_local_ip: Option<String>,
     pub kwg_peer_ip: Option<String>,
+    /// MeshHarbor v7.9.0 — server- and daemon-authorized `BulkProtocol::V3` metadata
+    /// (opaque session ref; NEVER contains `grant_token` or `fabricd` credentials).
+    pub bulk_v3_allowed: bool,
+    pub bulk_v3_max_lanes: Option<u8>,
+    pub bulk_v3_session_ref: Option<String>,
+}
+
+/// Typed `BulkProtocol::V3` plan returned by the local daemon's origin broker.
+#[derive(Debug, Clone)]
+pub struct BulkV3PlanInfo {
+    pub recommended_lanes: u8,
+    pub max_lanes: u8,
+    pub effective_chain: Vec<String>,
+    pub manifest_hash_hex: Option<String>,
+}
+
+/// Typed `BulkProtocol::V3` opened trunk lane returned by the local daemon's origin broker.
+#[derive(Clone)]
+pub struct BulkV3LaneInfo {
+    pub flow_id: String,
+    pub connect_kind: String,
+    pub endpoint: String,
+    pub attach_ticket: String,
+    pub channel_binding_hex: String,
+    pub attach_timeout_ms: u64,
+    pub route_generation: u64,
+    pub effective_chain: Vec<String>,
+}
+
+impl std::fmt::Debug for BulkV3LaneInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkV3LaneInfo")
+            .field("flow_id", &self.flow_id)
+            .field("connect_kind", &self.connect_kind)
+            .field("endpoint", &self.endpoint)
+            .field("attach_ticket", &"[REDACTED]")
+            .field("channel_binding_hex", &self.channel_binding_hex)
+            .field("attach_timeout_ms", &self.attach_timeout_ms)
+            .field("route_generation", &self.route_generation)
+            .field("effective_chain", &self.effective_chain)
+            .finish()
+    }
+}
+
+/// Structured error from origin daemon LocalAPI `BulkV3*` calls preserving the exact
+/// hard-deny vs authorized-fallback boundary (§4.6).
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("bulk v3 ({code}): {message}")]
+pub struct BulkV3LocalError {
+    pub code: String,
+    pub hard_deny: bool,
+    pub allows_fallback: bool,
+    pub message: String,
+}
+
+impl BulkV3LocalError {
+    pub fn from_error_message(message: String) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let is_containment = lower.contains("receive-only")
+            || lower.contains("receive_only")
+            || lower.contains("receiveonly")
+            || lower.contains("contained")
+            || lower.contains("revoked");
+        if is_containment {
+            Self {
+                code: "authorization_revoked".into(),
+                hard_deny: true,
+                allows_fallback: false,
+                message,
+            }
+        } else {
+            Self {
+                code: "trunk_unavailable".into(),
+                hard_deny: false,
+                allows_fallback: true,
+                message,
+            }
+        }
+    }
+}
+
+/// Ask local `meshharbord` to plan a `BulkProtocol::V3` trunk path for `session_ref`.
+pub async fn bulk_v3_plan(
+    session_ref: &str,
+    requested_lanes: u8,
+) -> std::result::Result<BulkV3PlanInfo, BulkV3LocalError> {
+    let mut client = localapi::connect().await.map_err(|e| BulkV3LocalError {
+        code: "trunk_unavailable".into(),
+        hard_deny: false,
+        allows_fallback: true,
+        message: format!("local daemon connect failed: {e}"),
+    })?;
+    let req = localapi::Request::BulkV3Plan {
+        session_ref: session_ref.to_owned(),
+        requested_lanes,
+    };
+    match client.request(&req).await {
+        Ok(localapi::Response::BulkV3Plan {
+            eligible: true,
+            recommended_lanes,
+            max_lanes,
+            effective_chain,
+            manifest_hash_hex,
+            ..
+        }) => Ok(BulkV3PlanInfo {
+            recommended_lanes,
+            max_lanes,
+            effective_chain,
+            manifest_hash_hex,
+        }),
+        Ok(localapi::Response::BulkV3Plan {
+            eligible: false,
+            error_code,
+            reason,
+            ..
+        }) => {
+            let code = error_code.unwrap_or_else(|| "trunk_unavailable".into());
+            let hard_deny = matches!(
+                code.as_str(),
+                "carrier_policy_rejected"
+                    | "authorization_revoked"
+                    | "replay_rejected"
+                    | "quota_exhausted"
+            );
+            let allows_fallback = !hard_deny
+                && matches!(
+                    code.as_str(),
+                    "trunk_unavailable" | "unsupported_capability" | "service_unavailable"
+                );
+            Err(BulkV3LocalError {
+                code,
+                hard_deny,
+                allows_fallback,
+                message: reason.unwrap_or_else(|| "trunk path not eligible".into()),
+            })
+        }
+        Ok(localapi::Response::BulkV3Error {
+            code,
+            hard_deny,
+            allows_fallback,
+            message,
+        }) => Err(BulkV3LocalError {
+            code,
+            hard_deny,
+            allows_fallback,
+            message,
+        }),
+        Ok(localapi::Response::Error { message }) => {
+            Err(BulkV3LocalError::from_error_message(message))
+        }
+        Ok(other) => Err(BulkV3LocalError {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: format!("unexpected daemon response to BulkV3Plan: {other:?}"),
+        }),
+        Err(e) => Err(BulkV3LocalError {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: format!("localapi BulkV3Plan failed: {e}"),
+        }),
+    }
+}
+
+/// Ask local `meshharbord` to open a single caller-initiated `BulkProtocol::V3` trunk lane.
+pub async fn bulk_v3_open_lane(
+    session_ref: &str,
+    bundle_id: &str,
+    lane_index: u8,
+    lane_count: u8,
+    manifest_hash_hex: Option<&str>,
+    bounded_transfer_bytes: Option<u64>,
+) -> std::result::Result<BulkV3LaneInfo, BulkV3LocalError> {
+    let mut client = localapi::connect().await.map_err(|e| BulkV3LocalError {
+        code: "trunk_unavailable".into(),
+        hard_deny: false,
+        allows_fallback: true,
+        message: format!("local daemon connect failed: {e}"),
+    })?;
+    let req = localapi::Request::BulkV3OpenLane {
+        session_ref: session_ref.to_owned(),
+        bundle_id: bundle_id.to_owned(),
+        lane_index,
+        lane_count,
+        manifest_hash_hex: manifest_hash_hex.map(str::to_owned),
+        bounded_transfer_bytes,
+    };
+    match client.request(&req).await {
+        Ok(localapi::Response::BulkV3Lane {
+            flow_id,
+            connect_kind,
+            endpoint,
+            attach_ticket,
+            channel_binding_hex,
+            attach_timeout_ms,
+            route_generation,
+            effective_chain,
+        }) => Ok(BulkV3LaneInfo {
+            flow_id,
+            connect_kind,
+            endpoint,
+            attach_ticket,
+            channel_binding_hex,
+            attach_timeout_ms,
+            route_generation,
+            effective_chain,
+        }),
+        Ok(localapi::Response::BulkV3Error {
+            code,
+            hard_deny,
+            allows_fallback,
+            message,
+        }) => Err(BulkV3LocalError {
+            code,
+            hard_deny,
+            allows_fallback,
+            message,
+        }),
+        Ok(localapi::Response::Error { message }) => {
+            Err(BulkV3LocalError::from_error_message(message))
+        }
+        Ok(other) => Err(BulkV3LocalError {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: format!("unexpected daemon response to BulkV3OpenLane: {other:?}"),
+        }),
+        Err(e) => Err(BulkV3LocalError {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: format!("localapi BulkV3OpenLane failed: {e}"),
+        }),
+    }
+}
+
+/// Ask local `meshharbord` to tear down an active `BulkProtocol::V3` trunk flow.
+pub async fn bulk_v3_close_flow(session_ref: &str, flow_id: &str) {
+    if let Ok(mut client) = localapi::connect().await {
+        let _ = client
+            .request(&localapi::Request::BulkV3CloseFlow {
+                session_ref: session_ref.to_owned(),
+                flow_id: flow_id.to_owned(),
+            })
+            .await;
+    }
 }
 
 /// Ask the local daemon for a single-use SSH grant on `node`.
@@ -1424,6 +1671,9 @@ async fn ssh_session_once(
             kwg_ifname,
             kwg_local_ip,
             kwg_peer_ip,
+            bulk_v3_allowed,
+            bulk_v3_max_lanes,
+            bulk_v3_session_ref,
             ..
         } => Ok((
             SshGrant {
@@ -1436,6 +1686,9 @@ async fn ssh_session_once(
                 kwg_ifname,
                 kwg_local_ip,
                 kwg_peer_ip,
+                bulk_v3_allowed,
+                bulk_v3_max_lanes,
+                bulk_v3_session_ref,
             },
             two_factor,
         )),

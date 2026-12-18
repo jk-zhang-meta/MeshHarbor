@@ -2333,7 +2333,9 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
                                                 ent.remote_stage_part = Some(part);
                                                 ent.remote_stage_uid = uid;
                                             }
-                                            let _ = dj.flush_async().await;
+                                            dj.flush_async().await.map_err(|e| {
+                                                anyhow!("flush upload checkpoint journal: {e}")
+                                            })?;
                                         }
                                         Ok(())
                                     }

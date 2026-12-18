@@ -4,6 +4,8 @@
 //! stdin/stdout streaming, persistent resume, and remote FS operations).
 
 pub mod args;
+pub mod bulk_v3_client;
+pub mod bulk_v3_wire;
 pub mod endpoint;
 pub mod filters;
 pub mod journal;

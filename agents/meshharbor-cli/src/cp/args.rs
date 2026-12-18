@@ -174,6 +174,53 @@ impl StreamsSpec {
             }
         }
     }
+
+    /// Resolve the automatic or explicit parallel lane count for `BulkProtocol::V3`
+    /// over HarborFabric split-TCP trunk (§4.3):
+    /// - `< 8 MiB`: returns `0` (use existing small-transfer path)
+    /// - Constrained/router host: `1` lane (`64 KiB` blocks)
+    /// - `--streams auto`:
+    ///   - `8..32 MiB`: `1` lane
+    ///   - `32..128 MiB`: `2` lanes
+    ///   - `128..512 MiB`: `4` lanes (even on 1-vCPU VPSes — 4 independent TCP congestion windows
+    ///     with a single ordered `ring` hash thread!)
+    ///   - `>= 512 MiB`: `4` lanes default, or `8` lanes when `path_recommended_lanes >= 8`
+    /// - Explicit `--streams N`: `N` lanes clamped to `1..=grant_max_lanes.min(8)`
+    pub fn resolve_bulk_v3_lanes(
+        self,
+        remaining_bytes: u64,
+        constrained: bool,
+        path_recommended_lanes: u8,
+        grant_max_lanes: u8,
+    ) -> usize {
+        const BULK_V3_MIN_BYTES: u64 = 8 * 1024 * 1024;
+        const BULK_V3_2_LANES_THRESHOLD: u64 = 32 * 1024 * 1024;
+        const BULK_V3_4_LANES_THRESHOLD: u64 = 128 * 1024 * 1024;
+        const BULK_V3_8_LANES_THRESHOLD: u64 = 512 * 1024 * 1024;
+
+        if remaining_bytes < BULK_V3_MIN_BYTES {
+            return 0;
+        }
+        let auth_cap = usize::from(grant_max_lanes.clamp(1, 8));
+        if constrained {
+            return 1;
+        }
+        let desired = match self {
+            Self::Auto => {
+                if remaining_bytes >= BULK_V3_8_LANES_THRESHOLD && path_recommended_lanes >= 8 {
+                    8
+                } else if remaining_bytes >= BULK_V3_4_LANES_THRESHOLD {
+                    4
+                } else if remaining_bytes >= BULK_V3_2_LANES_THRESHOLD {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Fixed(n) => n.clamp(1, 8),
+        };
+        desired.min(auth_cap).max(1)
+    }
 }
 
 impl fmt::Display for StreamsSpec {

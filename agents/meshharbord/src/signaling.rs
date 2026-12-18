@@ -3019,6 +3019,12 @@ async fn connect_once(
             .gpu()
             .register_org_guard(&cfg.tenant_id, outbound_tx.clone())
     });
+    // MeshHarbor v7.9.0 (P0-3) — bind this control WS connection's outbound channel
+    // so both Origin and Destination Bulk V3 brokers can execute authoritative
+    // `rc:bulk_v3.revalidate` lease renewals (`<= 15s`) and resume checks, and auto-clear
+    // (failing closed) when this control WS disconnects!
+    let _bulk_v3_ws_guard = (!ctx.unenrolled)
+        .then(|| crate::bulk_v3_broker::register_signaling_sink(&cfg.tenant_id, outbound_tx.clone()));
     // FR-43 P2b — point the delegation channel at THIS connection's outbound
     // queue, so a worker's `SdpAnswer` / `Ice` reach the server.
     //
@@ -4531,6 +4537,7 @@ async fn connect_once(
                                             &cfg.tenant_id,
                                         );
                                         crate::kwg_fastlane::engage_receive_only_containment();
+                                        crate::bulk_v3_broker::engage_receive_only_containment();
                                     }
                                 } else if overlay_evt_tx.is_none()
                                     && crate::overlay_cache::accept_containment_revision(
@@ -4548,6 +4555,11 @@ async fn connect_once(
                                         remote_cfg.config_path(),
                                         &org_key,
                                     );
+                                    if !crate::overlay_cache::is_any_receive_only(
+                                        remote_cfg.config_path(),
+                                    ) {
+                                        crate::bulk_v3_broker::clear_receive_only_containment();
+                                    }
                                     crate::overlay_cache::reconcile_receive_only_markers_from_config(
                                         remote_cfg.config_path(),
                                     );
@@ -8073,7 +8085,20 @@ async fn handle_server_msg(
             two_factor_code,
             resume_allowed,
             principal_id,
+            bulk_v3_allowed,
+            bulk_v3_grant,
         } => {
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            let local_contained = crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
+                || crate::bulk_v3_broker::is_bulk_v3_contained();
+            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+            let local_contained = crate::bulk_v3_broker::is_bulk_v3_contained();
+            let (effective_v3_allowed, effective_v3_grant) = if local_contained || !bulk_v3_allowed
+            {
+                (false, None)
+            } else {
+                (true, bulk_v3_grant)
+            };
             use crate::ssh::{SshGrantAdmitInput, SshGrantAdmitOutcome};
             match crate::ssh::admit_grant(
                 agent_cfg,
@@ -8093,6 +8118,8 @@ async fn handle_server_msg(
                     org_id: Some(agent_cfg.org_runtime_key()),
                     principal_id,
                     resume_allowed: Some(resume_allowed),
+                    bulk_v3_allowed: effective_v3_allowed,
+                    bulk_v3_grant: effective_v3_grant,
                 },
             ) {
                 SshGrantAdmitOutcome::Recorded => {
@@ -8160,10 +8187,19 @@ async fn handle_server_msg(
             offline_cap,
             // FR-141 — whether the target & grant permit persistent resumable SSH PTYs.
             resume,
+            // MeshHarbor v7.9.0 — whether both ends & server grant authorize BulkProtocol::V3.
+            bulk_v3_allowed,
+            bulk_v3_grant,
         } => {
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            let origin_contained =
+                crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
+                    || crate::bulk_v3_broker::is_bulk_v3_contained();
+            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+            let origin_contained = crate::bulk_v3_broker::is_bulk_v3_contained();
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if error.is_none()
-                && !crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
+                && !origin_contained
                 && let Some(cap) = offline_cap.as_deref()
             {
                 crate::p2pctl::store_offline_cap(
@@ -8174,6 +8210,12 @@ async fn handle_server_msg(
             }
             #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
             let _ = &offline_cap;
+            let (effective_v3_allowed, effective_v3_grant) =
+                if error.is_none() && !origin_contained && bulk_v3_allowed {
+                    (true, bulk_v3_grant)
+                } else {
+                    (false, None)
+                };
             // The key itself is never logged — only whether one arrived. It is
             // public, but a log line is the wrong place to start treating key
             // material as printable, and "did the server have one for this
@@ -8183,6 +8225,7 @@ async fn handle_server_msg(
                 address = ?address, port = ?port, grant_id = ?grant_id,
                 verifiable = host_pubkey.is_some(), error = ?error,
                 resume,
+                bulk_v3_allowed = effective_v3_allowed,
                 "rc:ssh.response"
             );
             crate::ssh_origin::deliver(
@@ -8196,6 +8239,32 @@ async fn handle_server_msg(
                     error,
                     two_factor,
                     resume,
+                    bulk_v3_allowed: effective_v3_allowed,
+                    bulk_v3_grant: effective_v3_grant,
+                },
+            );
+        }
+
+        // MeshHarbor v7.9.0 (P0-3) — authoritative server answer to `rc:bulk_v3.revalidate`
+        // for `<= 15s` active lease renewal or fresh resume revalidation.
+        ServerMsg::BulkV3RevalidateResult {
+            request_id,
+            allowed,
+            policy_epoch,
+            lease_ttl_secs,
+            expires_at_unix,
+            grant,
+            reason,
+        } => {
+            crate::bulk_v3_broker::deliver_revalidate_result(
+                &request_id,
+                crate::bulk_v3_broker::BulkV3RevalidateReply {
+                    allowed,
+                    policy_epoch,
+                    lease_ttl_secs,
+                    expires_at_unix,
+                    grant,
+                    reason,
                 },
             );
         }

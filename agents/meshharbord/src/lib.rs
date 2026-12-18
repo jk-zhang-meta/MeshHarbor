@@ -22,6 +22,9 @@ pub mod apps;
 /// FR-97 P0d — the machine's native CPU architecture, for the hello.
 pub(crate) mod arch;
 pub mod artifact_version;
+/// MeshHarbor v7.9.0 — Origin LocalAPI broker and Destination revocable SSH parent broker
+/// for `BulkProtocol::V3` over HarborFabric split-TCP trunk lanes.
+pub mod bulk_v3_broker;
 #[cfg(feature = "audio")]
 pub mod audio;
 /// FR-97 P3c — what "computer audio" may open, and why it opened nothing.
@@ -219,6 +222,8 @@ pub mod session_telemetry;
 /// account). With the SSH server, which is its only caller.
 #[cfg(feature = "ssh-server")]
 pub mod sftp_builtin;
+#[cfg(feature = "ssh-server")]
+pub mod sftp_bulk_v3;
 /// MeshHarbor — who a shared session's file operations run as (never
 /// root/SYSTEM).
 pub mod share_files;

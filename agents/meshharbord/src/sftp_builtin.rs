@@ -87,6 +87,10 @@ const BULK_CHANNEL_EXT: &str = "bulk-channel@meshharbor.net";
 /// MeshHarbor v7.6 kernel WireGuard fast-lane (`mh-kwg0`, `100.126.x.y`) bulk data
 /// channel extension. Reply carries explicit `(ip_ver, ip_bytes)` after `transfer_len`.
 const BULK_CHANNEL_V2_EXT: &str = "bulk-channel-v2@meshharbor.net";
+/// MeshHarbor v7.9.0 HarborFabric split-TCP trunk bulk data channel extension.
+/// Advertised ONLY while the revocable SSH parent broker authorizes V3 for this session.
+const BULK_CHANNEL_V3_EXT: &str =
+    meshharbor_cli::cpcmd::cp::bulk_v3_wire::BULK_CHANNEL_V3_EXT;
 
 const BULK_OP_DOWNLOAD: u8 = 0;
 const BULK_OP_UPLOAD: u8 = 1;
@@ -355,6 +359,9 @@ pub struct ServeOptions {
     pub bulk_kwg_ifname: Option<String>,
     pub bulk_kwg_bind_ip: Option<IpAddr>,
     pub bulk_kwg_peer_ip: Option<IpAddr>,
+    /// MeshHarbor v7.9.0 — optional `(broker_loopback_addr, ephemeral_secret, max_lanes)`
+    /// provided exclusively by the revocable SSH parent broker (NEVER `fabricd` credentials).
+    pub bulk_v3_broker: Option<(SocketAddr, String, u8)>,
 }
 
 /// Parse `<exe> sftp-server [--read-only]` from argv. Returns `None` for any
@@ -383,6 +390,7 @@ where
         bulk_kwg_ifname: None,
         bulk_kwg_bind_ip: None,
         bulk_kwg_peer_ip: None,
+        bulk_v3_broker: None,
     })
 }
 
@@ -407,6 +415,9 @@ pub fn exit_if_requested() {
         opts.bulk_kwg_ifname = kwg_ifname;
         opts.bulk_kwg_bind_ip = Some(kwg_bind_ip);
         opts.bulk_kwg_peer_ip = Some(kwg_peer_ip);
+    }
+    if let Some(broker_client) = crate::bulk_v3_broker::DestBrokerClient::from_env() {
+        opts.bulk_v3_broker = Some(broker_client.into_tuple());
     }
     let max_blocking = sftp_max_blocking_threads(is_constrained_host());
     let code = match tokio::runtime::Builder::new_current_thread()
@@ -778,6 +789,13 @@ where
 {
     let bulk_pair = validated_bulk_pair(&opts);
     let bulk_kwg_endpoint = validated_kwg_bulk_endpoint(&opts);
+    let bulk_v3_broker = opts
+        .bulk_v3_broker
+        .clone()
+        .map(|(addr, secret, max_lanes)| {
+            crate::bulk_v3_broker::DestBrokerClient::new(addr, secret, max_lanes)
+        });
+    let v3_registry = Arc::new(crate::sftp_bulk_v3::BulkV3OwnerRegistry::new());
     let session_cancel = tokio_util::sync::CancellationToken::new();
     let bulk_sem = Arc::new(tokio::sync::Semaphore::new(BULK_MAX_CONCURRENT_CHANNELS));
     let table = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
@@ -829,10 +847,21 @@ where
         };
 
         if matches!(packet, Packet::Init(_)) {
+            let has_bulk_v3 = if let Some(ref broker) = bulk_v3_broker
+                && broker.max_lanes > 0
+                && meshharbor_cli::cpcmd::cp::bulk_v3_wire::bulk_v3_enabled()
+            {
+                crate::sftp_bulk_v3::check_broker_authorized(broker)
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
             let reply = Packet::Version(build_version(
                 opts.read_only,
                 bulk_pair.is_some(),
                 bulk_kwg_endpoint.is_some(),
+                has_bulk_v3,
             ));
             if send_packet(&reply_tx, reply).await.is_err() {
                 break;
@@ -904,6 +933,22 @@ where
                 };
                 match entry_res {
                     Ok(file_entry) => {
+                        if is_file_entry_v3_write_owned(
+                            &file_entry,
+                            &v3_registry,
+                            bulk_v3_broker.as_ref(),
+                        )
+                        .await
+                        {
+                            drop(permit);
+                            if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         file_entry.cancel_pending_bulk_accepts();
                         let kind = if file_entry.append_only {
                             OpKind::Barrier
@@ -914,12 +959,24 @@ where
                             }
                         };
                         let op_guard = file_entry.io_sync.reserve(kind);
+                        let reg_w = Arc::clone(&v3_registry);
+                        let broker_w = bulk_v3_broker.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             op_guard.wait_turn().await;
-                            let resp = match pwrite_file(&file_entry, req.id, req.offset, req.data).await {
-                                Ok(st) => st.into(),
-                                Err(code) => Packet::error(req.id, code),
+                            let resp = if is_file_entry_v3_write_owned(
+                                &file_entry,
+                                &reg_w,
+                                broker_w.as_ref(),
+                            )
+                            .await
+                            {
+                                Packet::error(req.id, StatusCode::PermissionDenied)
+                            } else {
+                                match pwrite_file(&file_entry, req.id, req.offset, req.data).await {
+                                    Ok(st) => st.into(),
+                                    Err(code) => Packet::error(req.id, code),
+                                }
                             };
                             let _ = send_packet(&tx, resp).await;
                         });
@@ -975,13 +1032,41 @@ where
                 };
                 match entry_res {
                     Ok(file_entry) => {
+                        if is_file_entry_v3_write_owned(
+                            &file_entry,
+                            &v3_registry,
+                            bulk_v3_broker.as_ref(),
+                        )
+                        .await
+                        {
+                            drop(permit);
+                            if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
+                        let reg_fs = Arc::clone(&v3_registry);
+                        let broker_fs = bulk_v3_broker.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             op_guard.wait_turn().await;
-                            let resp = match fsetstat_file(&file_entry, req.attrs).await {
-                                Ok(()) => ok(req.id).into(),
-                                Err(code) => Packet::error(req.id, code),
+                            let resp = if is_file_entry_v3_write_owned(
+                                &file_entry,
+                                &reg_fs,
+                                broker_fs.as_ref(),
+                            )
+                            .await
+                            {
+                                Packet::error(req.id, StatusCode::PermissionDenied)
+                            } else {
+                                match fsetstat_file(&file_entry, req.attrs).await {
+                                    Ok(()) => ok(req.id).into(),
+                                    Err(code) => Packet::error(req.id, code),
+                                }
                             };
                             let _ = send_packet(&tx, resp).await;
                         });
@@ -1158,20 +1243,51 @@ where
                         };
                         match entry_res {
                             Ok(file_entry) => {
+                                if is_file_entry_v3_write_owned(
+                                    &file_entry,
+                                    &v3_registry,
+                                    bulk_v3_broker.as_ref(),
+                                )
+                                .await
+                                {
+                                    drop(permit);
+                                    if send_packet(
+                                        &tx,
+                                        Packet::error(id, StatusCode::PermissionDenied),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let op_guard = file_entry.io_sync.reserve(OpKind::Barrier);
                                 let meta_guard = meta_c.reserve();
+                                let reg_cm = Arc::clone(&v3_registry);
+                                let broker_cm = bulk_v3_broker.clone();
                                 tasks.spawn(async move {
                                     let _permit = permit;
                                     meta_guard.wait_turn().await;
                                     op_guard.wait_turn().await;
-                                    let res = commit_open_entry(&file_entry, &dest_path).await;
-                                    let resp = match res {
-                                        Ok(()) => {
-                                            let mut guard = table_c.lock().await;
-                                            guard.handles.remove(&handle);
-                                            ok(id).into()
+                                    let resp = if is_file_entry_v3_write_owned(
+                                        &file_entry,
+                                        &reg_cm,
+                                        broker_cm.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Packet::error(id, StatusCode::PermissionDenied)
+                                    } else {
+                                        let res = commit_open_entry(&file_entry, &dest_path).await;
+                                        match res {
+                                            Ok(()) => {
+                                                let mut guard = table_c.lock().await;
+                                                guard.handles.remove(&handle);
+                                                ok(id).into()
+                                            }
+                                            Err(code) => Packet::error(id, code),
                                         }
-                                        Err(code) => Packet::error(id, code),
                                     };
                                     let _ = send_packet(&tx, resp).await;
                                 });
@@ -1216,6 +1332,25 @@ where
                         };
                         match entry_res {
                             Ok(file_entry) => {
+                                if is_file_entry_v3_write_owned(
+                                    &file_entry,
+                                    &v3_registry,
+                                    bulk_v3_broker.as_ref(),
+                                )
+                                .await
+                                {
+                                    drop(permit);
+                                    if send_packet(
+                                        &tx,
+                                        Packet::error(id, StatusCode::PermissionDenied),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if !file_entry.append_only
                                     && offset.checked_add(u64::from(raw_len)).is_none()
                                 {
@@ -1239,6 +1374,8 @@ where
                                 file_entry.cancel_pending_bulk_accepts();
                                 let op_guard = file_entry.io_sync.reserve(kind);
                                 let compressed = compressed.to_vec();
+                                let reg_wd = Arc::clone(&v3_registry);
+                                let broker_wd = bulk_v3_broker.clone();
                                 tasks.spawn(async move {
                                     let _permit = permit;
                                     let raw = match tokio::task::spawn_blocking(move || {
@@ -1263,11 +1400,20 @@ where
                                         }
                                     };
                                     op_guard.wait_turn().await;
-                                    let resp =
+                                    let resp = if is_file_entry_v3_write_owned(
+                                        &file_entry,
+                                        &reg_wd,
+                                        broker_wd.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Packet::error(id, StatusCode::PermissionDenied)
+                                    } else {
                                         match pwrite_file(&file_entry, id, offset, raw).await {
                                             Ok(st) => st.into(),
                                             Err(code) => Packet::error(id, code),
-                                        };
+                                        }
+                                    };
                                     let _ = send_packet(&tx, resp).await;
                                 });
                             }
@@ -1349,6 +1495,141 @@ where
                     }
                 }
             }
+            Packet::Extended(ref ext) if ext.request == BULK_CHANNEL_V3_EXT => {
+                use meshharbor_cli::cpcmd::cp::bulk_v3_wire::{
+                    BULK_V3_OP_DOWNLOAD, BULK_V3_OP_UPLOAD, BulkV3ArmRequest,
+                    bulk_v3_enabled, decode_bulk_v3_cancel_req,
+                };
+                let Some(broker) = bulk_v3_broker.as_ref().filter(|b| b.max_lanes > 0) else {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::OpUnsupported))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                if !bulk_v3_enabled() {
+                    drop(permit);
+                    if send_packet(&tx, Packet::error(id, StatusCode::OpUnsupported))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(cancel_gen) = decode_bulk_v3_cancel_req(&ext.data) {
+                    let reg_c = Arc::clone(&v3_registry);
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let resp = match reg_c.cancel_generation_and_wait(cancel_gen).await {
+                            Ok(_) => ok(id).into(),
+                            Err(code) => Packet::error(id, code),
+                        };
+                        let _ = send_packet(&tx, resp).await;
+                    });
+                    continue;
+                }
+                match BulkV3ArmRequest::decode(&ext.data) {
+                    Some(arm_req) => {
+                        if arm_req.op == BULK_V3_OP_UPLOAD && opts.read_only {
+                            drop(permit);
+                            if send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        let entry_res = {
+                            let guard = table_c.lock().await;
+                            guard.get_file(&arm_req.handle)
+                        };
+                        match entry_res {
+                            Ok(file_entry) => {
+                                if arm_req.op == BULK_V3_OP_UPLOAD
+                                    && (!file_entry.writable || file_entry.append_only)
+                                {
+                                    drop(permit);
+                                    if send_packet(
+                                        &tx,
+                                        Packet::error(id, StatusCode::PermissionDenied),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if arm_req.op == BULK_V3_OP_DOWNLOAD && !file_entry.readable {
+                                    drop(permit);
+                                    if send_packet(
+                                        &tx,
+                                        Packet::error(id, StatusCode::PermissionDenied),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let broker_c = broker.clone();
+                                let reg_c = Arc::clone(&v3_registry);
+                                let cancel_c = session_cancel.clone();
+                                let constrained = is_constrained_host();
+                                let std_file = Arc::clone(&file_entry.std_file);
+                                let file_path = file_entry.path.clone();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    let resp = match crate::sftp_bulk_v3::arm_bulk_v3_transfer(
+                                        crate::sftp_bulk_v3::ArmTransferContext {
+                                            req: arm_req,
+                                            std_file,
+                                            file_path,
+                                            broker: broker_c,
+                                            registry: reg_c,
+                                            session_cancel: cancel_c,
+                                            constrained,
+                                            commit_fn: Arc::new(commit_open_handle_atomic_v3),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(reply) => Packet::ExtendedReply(
+                                            russh_sftp::protocol::ExtendedReply {
+                                                id,
+                                                data: reply.encode(),
+                                            },
+                                        ),
+                                        Err(code) => Packet::error(id, code),
+                                    };
+                                    let _ = send_packet(&tx, resp).await;
+                                });
+                            }
+                            Err(code) => {
+                                drop(permit);
+                                if send_packet(&tx, Packet::error(id, code)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        if send_packet(&tx, Packet::error(id, StatusCode::BadMessage))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
             Packet::Extended(ref ext)
                 if ext.request == BULK_CHANNEL_EXT || ext.request == BULK_CHANNEL_V2_EXT =>
             {
@@ -1393,7 +1674,14 @@ where
                         match entry_res {
                             Ok(file_entry) => {
                                 if op == BULK_OP_UPLOAD
-                                    && (!file_entry.writable || file_entry.append_only)
+                                    && (!file_entry.writable
+                                        || file_entry.append_only
+                                        || is_file_entry_v3_write_owned(
+                                            &file_entry,
+                                            &v3_registry,
+                                            bulk_v3_broker.as_ref(),
+                                        )
+                                        .await)
                                 {
                                     drop(permit);
                                     if send_packet(
@@ -1449,6 +1737,8 @@ where
                                 let accept_guard =
                                     file_entry.register_pending_bulk_accept(kind, &session_cancel);
                                 let cancel = session_cancel.clone();
+                                let reg_bk = Arc::clone(&v3_registry);
+                                let broker_bk = bulk_v3_broker.clone();
                                 tasks.spawn(async move {
                                     run_bulk_channel_task(
                                         id,
@@ -1465,6 +1755,8 @@ where
                                         permit,
                                         bulk_permit,
                                         cancel,
+                                        reg_bk,
+                                        broker_bk,
                                         tx,
                                     )
                                     .await;
@@ -1491,10 +1783,19 @@ where
             }
             other => {
                 let meta_guard = meta_c.reserve();
+                let reg_m = Arc::clone(&v3_registry);
+                let broker_m = bulk_v3_broker.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     meta_guard.wait_turn().await;
-                    let resp = process_meta_packet(&table_c, opts.read_only, other).await;
+                    let resp = process_meta_packet(
+                        &table_c,
+                        &reg_m,
+                        broker_m.as_ref(),
+                        opts.read_only,
+                        other,
+                    )
+                    .await;
                     let _ = send_packet(&tx, resp).await;
                 });
             }
@@ -1502,6 +1803,7 @@ where
     }
 
     session_cancel.cancel();
+    v3_registry.cancel_all_and_wait().await;
     while tasks.join_next().await.is_some() {}
     drop(reply_tx);
     let _ = writer.await;
@@ -1538,7 +1840,12 @@ async fn send_packet(
     tx.send(bytes).await.map_err(|_| ())
 }
 
-fn build_version(read_only: bool, has_bulk_channel: bool, has_bulk_channel_v2: bool) -> Version {
+fn build_version(
+    read_only: bool,
+    has_bulk_channel: bool,
+    has_bulk_channel_v2: bool,
+    has_bulk_channel_v3: bool,
+) -> Version {
     let mut v = Version::new();
     v.extensions
         .insert(EXPAND_PATH.to_string(), "1".to_string());
@@ -1557,6 +1864,10 @@ fn build_version(read_only: bool, has_bulk_channel: bool, has_bulk_channel_v2: b
     if has_bulk_channel_v2 {
         v.extensions
             .insert(BULK_CHANNEL_V2_EXT.to_string(), "1".to_string());
+    }
+    if has_bulk_channel_v3 {
+        v.extensions
+            .insert(BULK_CHANNEL_V3_EXT.to_string(), "1".to_string());
     }
     v.extensions
         .insert(HASH_FILE_EXT.to_string(), "1".to_string());
@@ -2042,8 +2353,59 @@ async fn commit_open_entry(entry: &OpenFile, dest_path: &str) -> Result<(), Stat
     .map_err(|_| StatusCode::Failure)?
 }
 
+async fn is_identity_v3_write_owned(
+    id: &crate::sftp_bulk_v3::ActualFileIdentity,
+    reg: &crate::sftp_bulk_v3::BulkV3OwnerRegistry,
+    broker: Option<&crate::bulk_v3_broker::DestBrokerClient>,
+) -> bool {
+    if reg.is_write_owned(id) {
+        return true;
+    }
+    let Some(broker) = broker else {
+        return false;
+    };
+    match broker
+        .call(crate::bulk_v3_broker::DestBrokerCmd::IsFileWriteOwned {
+            file_key: id.broker_key(),
+        })
+        .await
+    {
+        Ok(crate::bulk_v3_broker::DestBrokerResponse::FileWriteOwned { owned }) => owned,
+        // Fail closed when parent file-guard broker is configured but unreachable so
+        // cross-session ordinary SFTP writes can never race past an active V3 owner (P0-2).
+        Ok(_) | Err(_) => true,
+    }
+}
+
+async fn is_file_entry_v3_write_owned(
+    entry: &OpenFile,
+    reg: &crate::sftp_bulk_v3::BulkV3OwnerRegistry,
+    broker: Option<&crate::bulk_v3_broker::DestBrokerClient>,
+) -> bool {
+    match crate::sftp_bulk_v3::ActualFileIdentity::from_handle(&entry.std_file, &entry.path) {
+        Ok(id) => is_identity_v3_write_owned(&id, reg, broker).await,
+        Err(_) => false,
+    }
+}
+
+async fn is_path_v3_write_owned(
+    raw_path: &str,
+    reg: &crate::sftp_bulk_v3::BulkV3OwnerRegistry,
+    broker: Option<&crate::bulk_v3_broker::DestBrokerClient>,
+) -> bool {
+    let Some(id) = path_of(raw_path)
+        .ok()
+        .and_then(|p| crate::sftp_bulk_v3::ActualFileIdentity::from_path_no_follow(&p))
+    else {
+        return false;
+    };
+    is_identity_v3_write_owned(&id, reg, broker).await
+}
+
 async fn process_meta_packet(
     table: &Arc<tokio::sync::Mutex<HandleTable>>,
+    v3_registry: &Arc<crate::sftp_bulk_v3::BulkV3OwnerRegistry>,
+    v3_broker: Option<&crate::bulk_v3_broker::DestBrokerClient>,
     read_only: bool,
     packet: Packet,
 ) -> Packet {
@@ -2056,6 +2418,11 @@ async fn process_meta_packet(
                     if guard.handles.len() >= MAX_HANDLES {
                         return Err(StatusCode::Failure);
                     }
+                }
+                if req.pflags.intersects(OpenFlags::WRITE | OpenFlags::TRUNCATE)
+                    && is_path_v3_write_owned(&req.filename, v3_registry, v3_broker).await
+                {
+                    return Err(StatusCode::PermissionDenied);
                 }
                 let entry = open_file_entry(req.filename, req.pflags, req.attrs, read_only).await?;
                 let handle = table.lock().await.insert(Entry::File(entry))?;
@@ -2071,6 +2438,9 @@ async fn process_meta_packet(
             }
             Packet::SetStat(req) => {
                 if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                if is_path_v3_write_owned(&req.path, v3_registry, v3_broker).await {
                     return Err(StatusCode::PermissionDenied);
                 }
                 let p = path_of(&req.path)?;
@@ -2099,6 +2469,9 @@ async fn process_meta_packet(
             }
             Packet::Remove(req) => {
                 if read_only {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                if is_path_v3_write_owned(&req.filename, v3_registry, v3_broker).await {
                     return Err(StatusCode::PermissionDenied);
                 }
                 tokio::fs::remove_file(path_of(&req.filename)?)
@@ -2133,6 +2506,11 @@ async fn process_meta_packet(
                 if read_only {
                     return Err(StatusCode::PermissionDenied);
                 }
+                if is_path_v3_write_owned(&req.oldpath, v3_registry, v3_broker).await
+                    || is_path_v3_write_owned(&req.newpath, v3_registry, v3_broker).await
+                {
+                    return Err(StatusCode::PermissionDenied);
+                }
                 rename_noreplace_impl(&req.oldpath, &req.newpath).await?;
                 Ok(ok(req.id).into())
             }
@@ -2162,6 +2540,11 @@ async fn process_meta_packet(
                     }
                     let (oldpath, newpath) =
                         two_strings(&req.data).ok_or(StatusCode::BadMessage)?;
+                    if is_path_v3_write_owned(&oldpath, v3_registry, v3_broker).await
+                        || is_path_v3_write_owned(&newpath, v3_registry, v3_broker).await
+                    {
+                        return Err(StatusCode::PermissionDenied);
+                    }
                     posix_rename_impl(&oldpath, &newpath).await?;
                     Ok(Packet::Status(ok(req.id)))
                 }
@@ -2911,6 +3294,8 @@ async fn run_bulk_channel_task(
     permit: tokio::sync::OwnedSemaphorePermit,
     _bulk_permit: tokio::sync::OwnedSemaphorePermit,
     cancel: tokio_util::sync::CancellationToken,
+    v3_registry: Arc<crate::sftp_bulk_v3::BulkV3OwnerRegistry>,
+    v3_broker: Option<crate::bulk_v3_broker::DestBrokerClient>,
     tx: tokio::sync::mpsc::Sender<Bytes>,
 ) {
     tokio::select! {
@@ -2930,6 +3315,14 @@ async fn run_bulk_channel_task(
         if !cancel.is_cancelled() {
             let _ = send_packet(&tx, Packet::error(id, StatusCode::Failure)).await;
         }
+        return;
+    }
+
+    if op == BULK_OP_UPLOAD
+        && is_file_entry_v3_write_owned(&file_entry, &v3_registry, v3_broker.as_ref()).await
+    {
+        drop(permit);
+        let _ = send_packet(&tx, Packet::error(id, StatusCode::PermissionDenied)).await;
         return;
     }
 
@@ -3474,30 +3867,56 @@ fn commit_open_handle_atomic(
     src_path: &Path,
     dst: &Path,
 ) -> Result<(), StatusCode> {
+    commit_open_handle_atomic_v3(file, src_path, dst, &|| Ok(())).map_err(|e| match e {
+        crate::sftp_bulk_v3::CommitError::RevokedBeforeRename => StatusCode::PermissionDenied,
+        crate::sftp_bulk_v3::CommitError::RenameFailed(c)
+        | crate::sftp_bulk_v3::CommitError::ParentSyncFailed(c) => c,
+    })
+}
+
+/// Handle-bound atomic commit distinguishing pre-rename revocation fence refusal,
+/// rename errors, and post-rename destination parent-directory `fsync` failures so V3
+/// never reports `COMMITTED` after a failed parent-directory sync and enforces a synchronous
+/// revocation/deadline fence on the exact line before rename (P0-1 / P0-3).
+fn commit_open_handle_atomic_v3(
+    file: std::fs::File,
+    src_path: &Path,
+    dst: &Path,
+    pre_rename_fence: &crate::sftp_bulk_v3::PreRenameSyncFence,
+) -> Result<(), crate::sftp_bulk_v3::CommitError> {
+    use crate::sftp_bulk_v3::CommitError;
     #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().map_err(status_of)?;
+        let meta = file.metadata().map_err(|e| CommitError::RenameFailed(status_of(e)))?;
         if !meta.is_file() || meta.nlink() != 1 {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
         let expected_id = (meta.dev(), meta.ino());
         let stage_dir = src_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .ok_or(StatusCode::Failure)?;
-        let src_leaf = src_path.file_name().ok_or(StatusCode::Failure)?;
+            .ok_or(CommitError::RenameFailed(StatusCode::Failure))?;
+        let src_leaf = src_path
+            .file_name()
+            .ok_or(CommitError::RenameFailed(StatusCode::Failure))?;
         let dst_parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let dst_leaf = dst.file_name().ok_or(StatusCode::Failure)?;
-        let c_stage = CString::new(stage_dir.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
-        let c_src = CString::new(src_leaf.as_bytes()).map_err(|_| StatusCode::BadMessage)?;
-        let c_dst_parent = CString::new(dst_parent.as_os_str().as_bytes()).map_err(|_| StatusCode::BadMessage)?;
-        let c_dst = CString::new(dst_leaf.as_bytes()).map_err(|_| StatusCode::BadMessage)?;
+        let dst_leaf = dst
+            .file_name()
+            .ok_or(CommitError::RenameFailed(StatusCode::Failure))?;
+        let c_stage = CString::new(stage_dir.as_os_str().as_bytes())
+            .map_err(|_| CommitError::RenameFailed(StatusCode::BadMessage))?;
+        let c_src = CString::new(src_leaf.as_bytes())
+            .map_err(|_| CommitError::RenameFailed(StatusCode::BadMessage))?;
+        let c_dst_parent = CString::new(dst_parent.as_os_str().as_bytes())
+            .map_err(|_| CommitError::RenameFailed(StatusCode::BadMessage))?;
+        let c_dst = CString::new(dst_leaf.as_bytes())
+            .map_err(|_| CommitError::RenameFailed(StatusCode::BadMessage))?;
 
         struct FdGuard(libc::c_int);
         impl Drop for FdGuard {
@@ -3515,16 +3934,20 @@ fn commit_open_handle_atomic(
             )
         };
         if stage_fd < 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         let _stage_guard = FdGuard(stage_fd);
         let mut stage_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(stage_fd, &mut stage_st) } != 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         let my_uid = unsafe { libc::geteuid() };
         if stage_st.st_uid != my_uid || (stage_st.st_mode & 0o077) != 0 {
-            return Err(StatusCode::PermissionDenied);
+            return Err(CommitError::RenameFailed(StatusCode::PermissionDenied));
         }
 
         // Pin the destination directory strictly as `stage_fd`'s own parent (`..`)
@@ -3540,12 +3963,16 @@ fn commit_open_handle_atomic(
             )
         };
         if stage_parent_fd < 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         let _stage_parent_guard = FdGuard(stage_parent_fd);
         let mut stage_parent_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(stage_parent_fd, &mut stage_parent_st) } != 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         let dst_check_fd = unsafe {
@@ -3555,17 +3982,21 @@ fn commit_open_handle_atomic(
             )
         };
         if dst_check_fd < 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         let _dst_check_guard = FdGuard(dst_check_fd);
         let mut dst_check_st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(dst_check_fd, &mut dst_check_st) } != 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         if (dst_check_st.st_dev, dst_check_st.st_ino)
             != (stage_parent_st.st_dev, stage_parent_st.st_ino)
         {
-            return Err(StatusCode::PermissionDenied);
+            return Err(CommitError::RenameFailed(StatusCode::PermissionDenied));
         }
         let dst_fd = stage_parent_fd;
 
@@ -3581,7 +4012,7 @@ fn commit_open_handle_atomic(
         } == 0
             && (dst_existing.st_mode & libc::S_IFMT) == libc::S_IFDIR
         {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
 
         // Verify the entry inside our pinned 0700 stage_fd is the EXACT open inode.
@@ -3595,15 +4026,23 @@ fn commit_open_handle_atomic(
             )
         } != 0
         {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         #[allow(clippy::unnecessary_cast)]
         if (st_before.st_dev as u64, st_before.st_ino as u64) != expected_id {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
 
+        // P0-3: Synchronous revocation + containment + monotonic lease-deadline fence
+        // inside the blocking thread IMMEDIATELY before `renameat`!
+        pre_rename_fence().map_err(|_| CommitError::RevokedBeforeRename)?;
+
         if unsafe { libc::renameat(stage_fd, c_src.as_ptr(), dst_fd, c_dst.as_ptr()) } != 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
@@ -3616,16 +4055,29 @@ fn commit_open_handle_atomic(
             )
         } != 0
         {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         #[allow(clippy::unnecessary_cast)]
         if (st_after.st_dev as u64, st_after.st_ino as u64) != expected_id {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
-        // Best-effort parent directory fsync so the atomic rename entry is durable
-        // alongside the file's own `sync_all()` above (ignoring filesystems that do
-        // not support directory fsync such as EINVAL/EROFS).
-        let _ = unsafe { libc::fsync(dst_fd) };
+        // Parent directory fsync so the atomic rename entry is durable alongside
+        // the file's own `sync_all()`. Tolerate only non-fsyncable filesystems
+        // (EINVAL / EROFS / EOPNOTSUPP / ENOSYS); propagate real I/O errors as
+        // `ParentSyncFailed` so V3 NEVER misclassifies this as `COMMITTED`!
+        if unsafe { libc::fsync(dst_fd) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw != libc::EINVAL
+                && raw != libc::EROFS
+                && raw != libc::EOPNOTSUPP
+                && raw != libc::ENOSYS
+            {
+                return Err(CommitError::ParentSyncFailed(status_of(err)));
+            }
+        }
         drop(file);
         Ok(())
     }
@@ -3672,25 +4124,30 @@ fn commit_open_handle_atomic(
         }
         let mut info = ByHandleFileInformation::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         if (info.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
             || info.number_of_links != 1
         {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
         if !windows_handle_owned_by_current_user(&file) {
-            return Err(StatusCode::PermissionDenied);
+            return Err(CommitError::RenameFailed(StatusCode::PermissionDenied));
         }
         if std::fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
-            return Err(StatusCode::Failure);
+            return Err(CommitError::RenameFailed(StatusCode::Failure));
         }
-        let dst_name = dst.file_name().ok_or(StatusCode::BadMessage)?;
+        let dst_name = dst
+            .file_name()
+            .ok_or(CommitError::RenameFailed(StatusCode::BadMessage))?;
         let dst_parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let canon_dst_parent = std::fs::canonicalize(dst_parent).map_err(status_of)?;
+        let canon_dst_parent = std::fs::canonicalize(dst_parent)
+            .map_err(|e| CommitError::RenameFailed(status_of(e)))?;
         // Verify the open handle's grandparent directory (parent of its private
         // stage directory) matches `canon_dst_parent` case-sensitively so a
         // retargeted ancestor cannot redirect commit into a different directory.
@@ -3713,7 +4170,9 @@ fn commit_open_handle_atomic(
             )
         };
         if hlen == 0 || (hlen as usize) >= hbuf.len() {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         use std::os::windows::ffi::OsStringExt;
         let handle_final = PathBuf::from(std::ffi::OsString::from_wide(
@@ -3722,13 +4181,16 @@ fn commit_open_handle_atomic(
         let stage_parent = handle_final
             .parent()
             .and_then(|p| p.parent())
-            .ok_or(StatusCode::PermissionDenied)?;
+            .ok_or(CommitError::RenameFailed(StatusCode::PermissionDenied))?;
         if stage_parent.as_os_str() != canon_dst_parent.as_os_str() {
-            return Err(StatusCode::PermissionDenied);
+            return Err(CommitError::RenameFailed(StatusCode::PermissionDenied));
         }
         let dst_abs = stage_parent.join(dst_name);
         let dst_w: Vec<u16> = dst_abs.as_os_str().encode_wide().collect();
-        let name_bytes = dst_w.len().checked_mul(2).ok_or(StatusCode::BadMessage)?;
+        let name_bytes = dst_w
+            .len()
+            .checked_mul(2)
+            .ok_or(CommitError::RenameFailed(StatusCode::BadMessage))?;
         #[repr(C)]
         struct FileRenameInfo {
             replace_if_exists: u8,
@@ -3751,6 +4213,10 @@ fn commit_open_handle_atomic(
                 name_bytes,
             );
         }
+        // P0-3: Synchronous revocation + containment + monotonic lease-deadline fence
+        // inside the blocking thread IMMEDIATELY before `SetFileInformationByHandle`!
+        pre_rename_fence().map_err(|_| CommitError::RevokedBeforeRename)?;
+
         let ok = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
@@ -3761,14 +4227,16 @@ fn commit_open_handle_atomic(
         };
         drop(file);
         if ok == 0 {
-            return Err(status_of(std::io::Error::last_os_error()));
+            return Err(CommitError::RenameFailed(status_of(
+                std::io::Error::last_os_error(),
+            )));
         }
         Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (file, src_path, dst);
-        Err(StatusCode::OpUnsupported)
+        let _ = (file, src_path, dst, pre_rename_fence);
+        Err(CommitError::RenameFailed(StatusCode::OpUnsupported))
     }
 }
 
@@ -6342,6 +6810,7 @@ mod tests {
                 bulk_kwg_ifname: kwg_ifname,
                 bulk_kwg_bind_ip: Some(loop_ip),
                 bulk_kwg_peer_ip: Some(loop_ip),
+                ..Default::default()
             },
         ));
         let raw = russh_sftp::client::RawSftpSession::new(a);
@@ -6550,6 +7019,7 @@ mod tests {
                     bulk_kwg_ifname: None,
                     bulk_kwg_bind_ip: Some(loop_ip),
                     bulk_kwg_peer_ip: Some(loop_ip),
+                    ..Default::default()
                 },
             ));
             let raw_no_if = russh_sftp::client::RawSftpSession::new(an);
@@ -6577,6 +7047,7 @@ mod tests {
                     bulk_kwg_ifname: Some("mh-kwg-noexist0".into()),
                     bulk_kwg_bind_ip: Some(loop_ip),
                     bulk_kwg_peer_ip: Some(loop_ip),
+                    ..Default::default()
                 },
             ));
             let raw_bad_if = russh_sftp::client::RawSftpSession::new(ab);
@@ -6603,5 +7074,468 @@ mod tests {
         }
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_v3_extension_advertised_only_when_parent_broker_authorized_and_not_contained() {
+        use crate::bulk_v3_broker::{
+            DestTrunkAcceptorHub, clear_receive_only_containment, engage_receive_only_containment,
+            lock_test_containment, spawn_dest_parent_broker,
+        };
+        use meshharbor_remote_control::signaling::{BULK_V3_MAX_LEASE_TTL_SECS, BulkV3Grant};
+
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let grant = BulkV3Grant {
+            tenant_id: "org-sftp-v3".into(),
+            source_device_id: "src".into(),
+            destination_device_id: "dst".into(),
+            source_node_id: Some("hyonix-hk".into()),
+            destination_node_id: Some("hyonix-la".into()),
+            service_tag: "mh.cp.v3".into(),
+            max_lanes: 4,
+            policy_epoch: 1,
+            issued_at_unix: now - 1,
+            expires_at_unix: now + 25,
+            lease_ttl_secs: BULK_V3_MAX_LEASE_TTL_SECS,
+            grant_token: "grant-tok".into(),
+        };
+
+        let hub = Arc::new(DestTrunkAcceptorHub::new_default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = spawn_dest_parent_broker(
+            hub,
+            "ssh-grant-sftp-v3".into(),
+            grant,
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("broker started");
+
+        // 1. Authorized parent broker -> SFTP advertises bulk-channel-v3@meshharbor.net
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(b);
+            let srv = tokio::spawn(serve_with_options(
+                r,
+                w,
+                ServeOptions {
+                    bulk_v3_broker: Some((handle.addr, handle.secret.clone(), handle.max_lanes)),
+                    ..Default::default()
+                },
+            ));
+            let raw = russh_sftp::client::RawSftpSession::new(a);
+            let ver = raw.init().await.unwrap();
+            assert_eq!(
+                ver.extensions.get(BULK_CHANNEL_V3_EXT).map(String::as_str),
+                Some("1")
+            );
+            drop(raw);
+            let _ = srv.await;
+        }
+
+        // 2. ReceiveOnly containment active -> SFTP MUST NOT advertise bulk-channel-v3@meshharbor.net!
+        engage_receive_only_containment();
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(b);
+            let srv = tokio::spawn(serve_with_options(
+                r,
+                w,
+                ServeOptions {
+                    bulk_v3_broker: Some((handle.addr, handle.secret.clone(), handle.max_lanes)),
+                    ..Default::default()
+                },
+            ));
+            let raw = russh_sftp::client::RawSftpSession::new(a);
+            let ver = raw.init().await.unwrap();
+            assert!(
+                !ver.extensions.contains_key(BULK_CHANNEL_V3_EXT),
+                "contained host must NEVER advertise bulk-channel-v3@meshharbor.net"
+            );
+            drop(raw);
+            let _ = srv.await;
+        }
+        clear_receive_only_containment();
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn v3_active_write_owner_blocks_ordinary_sftp_mutations_until_released() {
+        use crate::sftp_bulk_v3::{ActualFileIdentity, BulkV3OwnerRegistry};
+        use russh_sftp::protocol::{FileAttributes, Open, Remove, Rename, SetStat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stage_path = dir.path().join("v3-owned.part");
+        let rename_dst = dir.path().join("should-not-rename.bin");
+        std::fs::write(&stage_path, b"initial-staging-bytes").unwrap();
+        let std_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&stage_path)
+                .unwrap(),
+        );
+        let id = ActualFileIdentity::from_handle(&std_file, &stage_path).unwrap();
+        let reg = Arc::new(BulkV3OwnerRegistry::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // Claim exclusive V3 write ownership on `stage_path`!
+        let guard = reg.try_claim_write(id.clone(), 42, cancel).unwrap();
+        assert!(reg.is_write_owned(&id));
+
+        let table = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
+        let path_str = client_path(&stage_path);
+        let dst_str = client_path(&rename_dst);
+
+        // Open(WRITE) on active V3-owned staging inode -> PermissionDenied
+        let open_resp = process_meta_packet(
+            &table,
+            &reg,
+            None,
+            false,
+            Packet::Open(Open {
+                id: 1,
+                filename: path_str.clone(),
+                pflags: OpenFlags::WRITE,
+                attrs: FileAttributes::empty(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            open_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        // SetStat on active V3-owned staging inode -> PermissionDenied
+        let setstat_resp = process_meta_packet(
+            &table,
+            &reg,
+            None,
+            false,
+            Packet::SetStat(SetStat {
+                id: 2,
+                path: path_str.clone(),
+                attrs: FileAttributes {
+                    size: Some(0),
+                    ..FileAttributes::empty()
+                },
+            }),
+        )
+        .await;
+        assert!(matches!(
+            setstat_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        // Remove on active V3-owned staging inode -> PermissionDenied
+        let remove_resp = process_meta_packet(
+            &table,
+            &reg,
+            None,
+            false,
+            Packet::Remove(Remove {
+                id: 3,
+                filename: path_str.clone(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            remove_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        // Rename on active V3-owned staging inode -> PermissionDenied
+        let rename_resp = process_meta_packet(
+            &table,
+            &reg,
+            None,
+            false,
+            Packet::Rename(Rename {
+                id: 4,
+                oldpath: path_str.clone(),
+                newpath: dst_str,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            rename_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        // Handle-based guard helper matches active V3 write ownership (blocking Write/FSetStat/CommitHandle/V2)
+        let open_entry = OpenFile {
+            std_file: Arc::clone(&std_file),
+            path: stage_path.clone(),
+            readable: true,
+            writable: true,
+            append_only: false,
+            io_sync: Arc::new(HandleIoSync::new()),
+            #[cfg(windows)]
+            win_io_lock: tokio::sync::Mutex::new(()),
+            pending_bulk_accepts: std::sync::Mutex::new(Vec::new()),
+            next_bulk_accept_id: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert!(is_file_entry_v3_write_owned(&open_entry, &reg, None).await);
+        assert_eq!(std::fs::read(&stage_path).unwrap(), b"initial-staging-bytes");
+
+        // Releasing V3 write ownership restores normal SFTP operations cleanly!
+        drop(guard);
+        assert!(!is_file_entry_v3_write_owned(&open_entry, &reg, None).await);
+        let ok_setstat = process_meta_packet(
+            &table,
+            &reg,
+            None,
+            false,
+            Packet::SetStat(SetStat {
+                id: 5,
+                path: path_str,
+                attrs: FileAttributes {
+                    size: Some(7),
+                    ..FileAttributes::empty()
+                },
+            }),
+        )
+        .await;
+        assert!(matches!(ok_setstat, Packet::Status(s) if s.status_code == StatusCode::Ok));
+        assert_eq!(std::fs::read(&stage_path).unwrap(), b"initial");
+    }
+
+    #[tokio::test]
+    async fn cross_session_v3_write_owner_blocks_ordinary_sftp_mutations_via_daemon_file_guard() {
+        use crate::bulk_v3_broker::{
+            DestBrokerClient, DestBrokerCmd, DestBrokerResponse, DestTrunkAcceptorHub,
+            clear_receive_only_containment, lock_test_containment, spawn_dest_file_guard_broker,
+            spawn_dest_parent_broker,
+        };
+        use crate::sftp_bulk_v3::{ActualFileIdentity, BulkV3OwnerRegistry};
+        use meshharbor_remote_control::signaling::{BULK_V3_MAX_LEASE_TTL_SECS, BulkV3Grant};
+        use russh_sftp::protocol::{FileAttributes, Open, Remove, Rename, SetStat};
+
+        // P0-2: Session A claims daemon-wide V3 write ownership on `stage_path` via its parent
+        // broker; an INDEPENDENT non-V3 SFTP Session B (with empty local `BulkV3OwnerRegistry`
+        // and a read-only file-guard broker `max_lanes = 0`) MUST be blocked from mutating
+        // `stage_path` until Session A releases ownership, AND MUST NOT advertise V3!
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+
+        let dir = tempfile::tempdir().unwrap();
+        let stage_path = dir.path().join("cross-session.part");
+        let rename_dst = dir.path().join("cross-session-renamed.bin");
+        std::fs::write(&stage_path, b"session-a-v3-staging").unwrap();
+        let std_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&stage_path)
+                .unwrap(),
+        );
+        let id = ActualFileIdentity::from_handle(&std_file, &stage_path).unwrap();
+        let file_key = id.broker_key();
+
+        let hub = Arc::new(DestTrunkAcceptorHub::new_default());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let grant_a = BulkV3Grant {
+            tenant_id: "org-p02".into(),
+            source_device_id: "dev-a".into(),
+            destination_device_id: "dev-dst".into(),
+            source_node_id: Some("hyonix-hk".into()),
+            destination_node_id: Some("hyonix-la".into()),
+            service_tag: "mh.cp.v3".into(),
+            max_lanes: 4,
+            policy_epoch: 1,
+            issued_at_unix: now - 1,
+            expires_at_unix: now + 25,
+            lease_ttl_secs: BULK_V3_MAX_LEASE_TTL_SECS,
+            grant_token: "grant-a-tok".into(),
+        };
+        let cancel_a = tokio_util::sync::CancellationToken::new();
+        let broker_a = spawn_dest_parent_broker(
+            Arc::clone(&hub),
+            "ssh-p02-a".into(),
+            grant_a,
+            cancel_a.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("session A broker spawned");
+        let cli_a = DestBrokerClient::new(broker_a.addr, broker_a.secret.clone(), broker_a.max_lanes);
+
+        // Session B is a non-V3 built-in SFTP session using the read-only file-guard broker!
+        let cancel_b = tokio_util::sync::CancellationToken::new();
+        let guard_b = spawn_dest_file_guard_broker(Arc::clone(&hub), cancel_b.clone())
+            .await
+            .unwrap();
+        assert_eq!(guard_b.max_lanes, 0);
+        let cli_b = DestBrokerClient::new(guard_b.addr, guard_b.secret.clone(), guard_b.max_lanes);
+
+        // Confirm Session B does NOT advertise `bulk-channel-v3@meshharbor.net`.
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(b);
+            let srv = tokio::spawn(serve_with_options(
+                r,
+                w,
+                ServeOptions {
+                    bulk_v3_broker: Some((guard_b.addr, guard_b.secret.clone(), guard_b.max_lanes)),
+                    ..Default::default()
+                },
+            ));
+            let raw = russh_sftp::client::RawSftpSession::new(a);
+            let ver = raw.init().await.unwrap();
+            assert!(!ver.extensions.contains_key(BULK_CHANNEL_V3_EXT));
+            drop(raw);
+            let _ = srv.await;
+        }
+
+        // Session A acquires exclusive daemon-wide write ownership on `stage_path`!
+        let gen_a = match cli_a
+            .call(DestBrokerCmd::AcquireFileOwner {
+                file_key: file_key.clone(),
+                write: true,
+            })
+            .await
+            .unwrap()
+        {
+            DestBrokerResponse::FileOwnerAcquired {
+                ok: true,
+                generation,
+                ..
+            } => generation,
+            other => panic!("expected Session A acquire ok, got {other:?}"),
+        };
+
+        // Session B has an EMPTY local `BulkV3OwnerRegistry` — cross-session guard MUST reject!
+        let reg_b = Arc::new(BulkV3OwnerRegistry::new());
+        let table_b = Arc::new(tokio::sync::Mutex::new(HandleTable::new()));
+        let path_str = client_path(&stage_path);
+        let dst_str = client_path(&rename_dst);
+
+        let open_resp = process_meta_packet(
+            &table_b,
+            &reg_b,
+            Some(&cli_b),
+            false,
+            Packet::Open(Open {
+                id: 11,
+                filename: path_str.clone(),
+                pflags: OpenFlags::WRITE,
+                attrs: FileAttributes::empty(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            open_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        let setstat_resp = process_meta_packet(
+            &table_b,
+            &reg_b,
+            Some(&cli_b),
+            false,
+            Packet::SetStat(SetStat {
+                id: 12,
+                path: path_str.clone(),
+                attrs: FileAttributes {
+                    size: Some(0),
+                    ..FileAttributes::empty()
+                },
+            }),
+        )
+        .await;
+        assert!(matches!(
+            setstat_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        let remove_resp = process_meta_packet(
+            &table_b,
+            &reg_b,
+            Some(&cli_b),
+            false,
+            Packet::Remove(Remove {
+                id: 13,
+                filename: path_str.clone(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            remove_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        let rename_resp = process_meta_packet(
+            &table_b,
+            &reg_b,
+            Some(&cli_b),
+            false,
+            Packet::Rename(Rename {
+                id: 14,
+                oldpath: path_str.clone(),
+                newpath: dst_str,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            rename_resp,
+            Packet::Status(s) if s.status_code == StatusCode::PermissionDenied
+        ));
+
+        let open_entry_b = OpenFile {
+            std_file: Arc::clone(&std_file),
+            path: stage_path.clone(),
+            readable: true,
+            writable: true,
+            append_only: false,
+            io_sync: Arc::new(HandleIoSync::new()),
+            #[cfg(windows)]
+            win_io_lock: tokio::sync::Mutex::new(()),
+            pending_bulk_accepts: std::sync::Mutex::new(Vec::new()),
+            next_bulk_accept_id: std::sync::atomic::AtomicU64::new(0),
+        };
+        assert!(is_file_entry_v3_write_owned(&open_entry_b, &reg_b, Some(&cli_b)).await);
+
+        // Once Session A releases daemon write ownership, Session B can mutate normally again!
+        cli_a
+            .call(DestBrokerCmd::ReleaseFileOwner {
+                file_key,
+                generation: gen_a,
+            })
+            .await
+            .unwrap();
+        assert!(!is_file_entry_v3_write_owned(&open_entry_b, &reg_b, Some(&cli_b)).await);
+        let ok_resp = process_meta_packet(
+            &table_b,
+            &reg_b,
+            Some(&cli_b),
+            false,
+            Packet::SetStat(SetStat {
+                id: 15,
+                path: path_str,
+                attrs: FileAttributes {
+                    size: Some(9),
+                    ..FileAttributes::empty()
+                },
+            }),
+        )
+        .await;
+        assert!(matches!(ok_resp, Packet::Status(s) if s.status_code == StatusCode::Ok));
+        assert_eq!(std::fs::read(&stage_path).unwrap(), b"session-a");
+
+        broker_a.mark_child_exited();
+        guard_b.mark_child_exited();
+        cancel_a.cancel();
+        cancel_b.cancel();
     }
 }

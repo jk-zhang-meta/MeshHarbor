@@ -1354,7 +1354,30 @@ impl RunAs {
 /// than growing a second identity model for interactive sessions. Every
 /// refusal here — `console_user` with nobody at the screen, `named` on
 /// Windows — is a refusal there too, in the same words.
+/// Daemon-only credential / socket env vars that MUST NEVER leak into any
+/// SSH, exec, built-in SFTP, or OS `sftp-server` child process (P0-4).
+pub(crate) const SENSITIVE_DAEMON_ENV_VARS: &[&str] = &[
+    "MESHHARBOR_FABRIC_TOKEN",
+    "MESHHARBOR_FABRIC_SOCKET",
+    "MESHHARBOR_API_KEY",
+    "MESHHARBOR_AUTH_TOKEN",
+    "MESHHARBOR_DAEMON_TOKEN",
+    "MESHHARBOR_JWT_SECRET",
+    "MESHHARBOR_AGENT_TOKEN",
+    "MESHHARBOR_BOOTSTRAP_TOKEN",
+];
+
+/// Strip all long-lived daemon / HarborFabric credentials from a child command's
+/// inherited environment (applies to Daemon, Named, ConsoleUser, built-in SFTP,
+/// and OS `sftp-server` subprocesses alike — P0-4).
+pub(crate) fn sanitize_subprocess_credentials(cmd: &mut tokio::process::Command) {
+    for var in SENSITIVE_DAEMON_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 pub(crate) fn apply_run_as(cmd: &mut tokio::process::Command, who: &RunAs) -> Result<(), String> {
+    sanitize_subprocess_credentials(cmd);
     // Only the Unix drop path configures the command. On Windows every
     // non-daemon mode is currently a refusal, so nothing is set — which is the
     // point: refusing configures nothing and spawns nothing.
@@ -1419,6 +1442,7 @@ pub(crate) fn apply_run_as_at_home(
     cmd: &mut tokio::process::Command,
     who: &RunAs,
 ) -> Result<(), String> {
+    sanitize_subprocess_credentials(cmd);
     #[cfg(unix)]
     if ssh_starts_in_home() {
         return match who {
@@ -1820,6 +1844,7 @@ mod unix_priv {
         at_home: bool,
     ) -> Result<(), String> {
         let acct = resolve_named(account)?;
+        super::sanitize_subprocess_credentials(cmd);
         cmd.env("HOME", &acct.home)
             .env("USER", &acct.name)
             .env("LOGNAME", &acct.name);
@@ -1849,6 +1874,7 @@ mod unix_priv {
         let acct = resolve(account)?;
         // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
         let must_drop = console_drop(unsafe { libc::geteuid() }, &acct)?;
+        super::sanitize_subprocess_credentials(cmd);
         cmd.env("HOME", &acct.home)
             .env("USER", &acct.name)
             .env("LOGNAME", &acct.name);
@@ -2995,6 +3021,82 @@ mod tests {
         assert!(!RunAs::Named("nobody".into()).is_privileged());
         assert!(!RunAs::ConsoleUser.is_privileged());
         assert_eq!(RunAs::Named("goran".into()).label(), "named:goran");
+    }
+
+    /// P0-4 — Configured daemon/Fabric credentials (`MESHHARBOR_FABRIC_TOKEN`, etc.) MUST
+    /// NEVER leak into SFTP subprocess environments (neither built-in nor OS `sftp-server`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sanitize_subprocess_credentials_strips_fabric_token_from_child_env() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+
+        struct EnvRestore {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    // SAFETY: serialized by `ENV_LOCK` within test.
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let keys = [
+            "MESHHARBOR_FABRIC_TOKEN",
+            "MESHHARBOR_FABRIC_SOCKET",
+            "MESHHARBOR_API_KEY",
+            "MESHHARBOR_DAEMON_TOKEN",
+        ];
+        let _restore = EnvRestore {
+            saved: keys.iter().map(|&k| (k, std::env::var_os(k))).collect(),
+        };
+        // SAFETY: serialized by `ENV_LOCK` within test.
+        unsafe {
+            std::env::set_var("MESHHARBOR_FABRIC_TOKEN", "dummy-super-secret-fabric-token");
+            std::env::set_var("MESHHARBOR_FABRIC_SOCKET", "/run/harbor-fabric/fabricd.sock");
+            std::env::set_var("MESHHARBOR_API_KEY", "dummy-api-key");
+            std::env::set_var("MESHHARBOR_DAEMON_TOKEN", "dummy-daemon-token");
+        }
+
+        // 1. Direct `sanitize_subprocess_credentials` (used on built-in & OS `sftp-server` in ssh.rs)
+        let mut cmd_direct = tokio::process::Command::new("/bin/sh");
+        cmd_direct
+            .arg("-c")
+            .arg(r#"printf "%s|%s|%s|%s" "$MESHHARBOR_FABRIC_TOKEN" "$MESHHARBOR_FABRIC_SOCKET" "$MESHHARBOR_API_KEY" "$MESHHARBOR_DAEMON_TOKEN""#);
+        sanitize_subprocess_credentials(&mut cmd_direct);
+        let out_direct = cmd_direct
+            .output()
+            .await
+            .expect("spawn sanitized direct child");
+        assert!(out_direct.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_direct.stdout),
+            "|||",
+            "direct SFTP subprocess must NOT inherit MESHHARBOR_FABRIC_TOKEN or daemon secrets"
+        );
+
+        // 2. Through `apply_run_as(RunAs::Daemon)` (used by OS `sftp-server` & built-in SFTP launch)
+        let mut cmd_runas = tokio::process::Command::new("/bin/sh");
+        cmd_runas
+            .arg("-c")
+            .arg(r#"printf "%s|%s" "$MESHHARBOR_FABRIC_TOKEN" "$MESHHARBOR_API_KEY""#);
+        apply_run_as(&mut cmd_runas, &RunAs::Daemon).expect("apply_run_as(Daemon)");
+        let out_runas = cmd_runas
+            .output()
+            .await
+            .expect("spawn apply_run_as child");
+        assert!(out_runas.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_runas.stdout),
+            "|",
+            "apply_run_as subprocess must NOT inherit MESHHARBOR_FABRIC_TOKEN or daemon secrets"
+        );
     }
 
     /// A command that cannot be run as the requested identity must FAIL, and

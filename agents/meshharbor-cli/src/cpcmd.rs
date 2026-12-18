@@ -58,6 +58,7 @@ const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
 pub(crate) const BULK_CHANNEL_EXT: &str = "bulk-channel@meshharbor.net";
 pub(crate) const BULK_CHANNEL_V2_EXT: &str = "bulk-channel-v2@meshharbor.net";
+pub(crate) const BULK_CHANNEL_V3_EXT: &str = cp::bulk_v3_wire::BULK_CHANNEL_V3_EXT;
 
 /// Ephemeral direct kernel-overlay bulk TCP offer returned by
 /// `bulk-channel@meshharbor.net` (v1) or `bulk-channel-v2@meshharbor.net` (v2).
@@ -382,12 +383,16 @@ pub struct SftpClient {
     pub(crate) has_read_deflate: bool,
     pub(crate) has_bulk_channel: bool,
     pub(crate) has_bulk_channel_v2: bool,
+    pub(crate) has_bulk_channel_v3: bool,
     pub(crate) peer_overlay_ip: Option<std::net::IpAddr>,
     pub(crate) local_kwg_ifname: Option<String>,
     pub(crate) local_kwg_ip: Option<std::net::IpAddr>,
     pub(crate) expected_peer_kwg_ip: Option<std::net::IpAddr>,
+    pub(crate) bulk_v3_max_lanes: Option<u8>,
+    pub(crate) bulk_v3_session_ref: Option<String>,
     pub(crate) bulk_disabled: Arc<AtomicBool>,
     pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
+    pub(crate) bulk_v3_disabled: Arc<AtomicBool>,
     pub(crate) max_read_len: usize,
     pub(crate) max_write_len: usize,
     pub(crate) max_open_handles: Option<u64>,
@@ -443,6 +448,10 @@ impl SftpClient {
             .extensions
             .get(BULK_CHANNEL_V2_EXT)
             .is_some_and(|v| v == "1");
+        let has_bulk_channel_v3 = version
+            .extensions
+            .get(BULK_CHANNEL_V3_EXT)
+            .is_some_and(|v| v == "1");
         let mut max_read_len = CHUNK_SIZE;
         let mut max_write_len = CHUNK_SIZE;
         let mut max_open_handles = None;
@@ -480,12 +489,16 @@ impl SftpClient {
             has_read_deflate,
             has_bulk_channel,
             has_bulk_channel_v2,
+            has_bulk_channel_v3,
             peer_overlay_ip: None,
             local_kwg_ifname: None,
             local_kwg_ip: None,
             expected_peer_kwg_ip: None,
+            bulk_v3_max_lanes: None,
+            bulk_v3_session_ref: None,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
             bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
             max_read_len,
             max_write_len,
             max_open_handles,
@@ -949,6 +962,13 @@ impl SftpClient {
             .map(|_| ())
     }
 
+    pub(crate) fn can_use_bulk_channel_v3(&self) -> bool {
+        self.has_bulk_channel_v3
+            && self.bulk_v3_session_ref.is_some()
+            && cp::bulk_v3_wire::bulk_v3_enabled()
+            && !self.bulk_v3_disabled.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn can_use_bulk_channel_v2(&self) -> bool {
         self.has_bulk_channel_v2
             && self.peer_overlay_ip.is_some()
@@ -965,7 +985,69 @@ impl SftpClient {
     }
 
     pub(crate) fn can_use_bulk_channel(&self) -> bool {
-        self.can_use_bulk_channel_v2() || self.can_use_bulk_channel_v1()
+        self.can_use_bulk_channel_v3()
+            || self.can_use_bulk_channel_v2()
+            || self.can_use_bulk_channel_v1()
+    }
+
+    pub(crate) async fn arm_bulk_channel_v3(
+        &self,
+        req: &cp::bulk_v3_wire::BulkV3ArmRequest,
+    ) -> std::result::Result<cp::bulk_v3_wire::BulkV3ArmReply, SftpError> {
+        if !self.has_bulk_channel_v3 {
+            return Err(SftpError::Status(russh_sftp::protocol::Status {
+                id: 0,
+                status_code: StatusCode::OpUnsupported,
+                error_message: "bulk-channel-v3 not advertised".into(),
+                language_tag: "en-US".into(),
+            }));
+        }
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(BULK_CHANNEL_V3_EXT, req.encode()),
+            )
+            .await?
+        {
+            Packet::ExtendedReply(reply) => {
+                cp::bulk_v3_wire::BulkV3ArmReply::decode(&reply.data).ok_or_else(|| {
+                    SftpError::UnexpectedBehavior(format!(
+                        "invalid {BULK_CHANNEL_V3_EXT} ARM reply ({} bytes)",
+                        reply.data.len()
+                    ))
+                })
+            }
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {BULK_CHANNEL_V3_EXT}: {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) async fn cancel_bulk_channel_v3(
+        &self,
+        transfer_generation: u64,
+    ) -> std::result::Result<(), SftpError> {
+        if !self.has_bulk_channel_v3 {
+            return Ok(());
+        }
+        let payload = cp::bulk_v3_wire::encode_bulk_v3_cancel_req(transfer_generation).to_vec();
+        // P1-2: Validate the returned SFTP `Packet::Status` — `russh-sftp` returns
+        // application-level failures (e.g. `StatusCode::Failure` on undrained writes)
+        // as `Ok(Packet::Status(s))`, so NEVER silently discard non-Ok statuses!
+        match self
+            .run_with_timeout(
+                self.op_timeout_secs,
+                self.raw.extended(BULK_CHANNEL_V3_EXT, payload),
+            )
+            .await?
+        {
+            Packet::Status(s) if s.status_code == StatusCode::Ok => Ok(()),
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {BULK_CHANNEL_V3_EXT} CANCEL: {other:?}"
+            ))),
+        }
     }
 
     pub(crate) async fn open_bulk_channel(
@@ -1174,6 +1256,24 @@ impl ConnectedSftp {
         self.sftp.bulk_v2_disabled = flag;
         self
     }
+
+    pub(crate) fn with_bulk_v3_grant(
+        mut self,
+        allowed: bool,
+        max_lanes: Option<u8>,
+        session_ref: Option<String>,
+        disabled_flag: Arc<AtomicBool>,
+    ) -> Self {
+        if allowed && session_ref.is_some() {
+            self.sftp.bulk_v3_max_lanes = max_lanes;
+            self.sftp.bulk_v3_session_ref = session_ref;
+        } else {
+            self.sftp.bulk_v3_max_lanes = None;
+            self.sftp.bulk_v3_session_ref = None;
+        }
+        self.sftp.bulk_v3_disabled = disabled_flag;
+        self
+    }
 }
 
 /// Seam abstracting SFTP session establishment so real-transport fault-injection
@@ -1282,6 +1382,9 @@ pub(crate) struct MeshHarborSftpConnector {
     /// Independent circuit breaker for kernel WireGuard fast-lane (`bulk-channel-v2`,
     /// `100.126.x.y`) so a v2 failure falls back cleanly to v1 (`100.65.x.y`).
     bulk_v2_disabled: Arc<AtomicBool>,
+    /// Independent circuit breaker for HarborFabric split-TCP trunk (`bulk-channel-v3`)
+    /// toggled ONLY on authorized transport-unavailability errors.
+    bulk_v3_disabled: Arc<AtomicBool>,
 }
 
 impl MeshHarborSftpConnector {
@@ -1293,6 +1396,7 @@ impl MeshHarborSftpConnector {
             pinned_host_key: None,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
             bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1316,6 +1420,7 @@ impl MeshHarborSftpConnector {
             pinned_host_key,
             bulk_disabled: Arc::new(AtomicBool::new(false)),
             bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1325,10 +1430,12 @@ impl MeshHarborSftpConnector {
         port: u16,
         socks_port: Option<u16>,
         grant_kwg: (Option<String>, Option<String>, Option<String>),
+        grant_bulk_v3: (bool, Option<u8>, Option<String>),
         key: PrivateKey,
         expected_host_key: PublicKey,
         bulk_disabled: Arc<AtomicBool>,
         bulk_v2_disabled: Arc<AtomicBool>,
+        bulk_v3_disabled: Arc<AtomicBool>,
     ) -> std::result::Result<ConnectedSftp, ConnectFailure> {
         let mismatch = Arc::new(AtomicBool::new(false));
         let peer_overlay_ip = if socks_port.is_none() {
@@ -1438,7 +1545,13 @@ impl MeshHarborSftpConnector {
                 .with_peer_overlay_ip(peer_overlay_ip)
                 .with_local_kwg_endpoint(local_kwg_endpoint)
                 .with_bulk_disabled(bulk_disabled)
-                .with_bulk_v2_disabled(bulk_v2_disabled))
+                .with_bulk_v2_disabled(bulk_v2_disabled)
+                .with_bulk_v3_grant(
+                    grant_bulk_v3.0,
+                    grant_bulk_v3.1,
+                    grant_bulk_v3.2,
+                    bulk_v3_disabled,
+                ))
         };
 
         match tokio::time::timeout(CONNECT_TIMEOUT, setup_fut).await {
@@ -1582,10 +1695,16 @@ impl SftpConnector for MeshHarborSftpConnector {
             port,
             socks_port,
             (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
+            (
+                grant.bulk_v3_allowed,
+                grant.bulk_v3_max_lanes,
+                grant.bulk_v3_session_ref,
+            ),
             key,
             expected_host_key,
             self.bulk_disabled.clone(),
             self.bulk_v2_disabled.clone(),
+            self.bulk_v3_disabled.clone(),
         )
         .await
     }
@@ -1662,10 +1781,16 @@ impl SftpConnector for MeshHarborSftpConnector {
             port,
             socks_port,
             (grant.kwg_ifname, grant.kwg_local_ip, grant.kwg_peer_ip),
+            (
+                grant.bulk_v3_allowed,
+                grant.bulk_v3_max_lanes,
+                grant.bulk_v3_session_ref,
+            ),
             key,
             expected_host_key,
             self.bulk_disabled.clone(),
             self.bulk_v2_disabled.clone(),
+            self.bulk_v3_disabled.clone(),
         )
         .await
     }
@@ -2901,22 +3026,78 @@ fn read_bounded_meta_in_stage(stage: &PinnedStageDir, leaf: &str) -> Option<Down
     serde_json::from_slice::<DownloadMeta>(&buf).ok()
 }
 
+/// Atomically write + `sync_all()` + rename a private metadata/intent file inside
+/// `stage` and `fsync` the stage directory so crashes never leave a truncated sidecar
+/// (P1-1 / P1-7).
+pub(crate) fn write_private_atomic_in_stage(
+    stage: &PinnedStageDir,
+    leaf: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let tmp_leaf = format!(".{leaf}.tmp.{:016x}", rand::random::<u64>());
+    let mut f = stage.open_private_file(&tmp_leaf, false, true, true)?;
+    let write_res = (|| -> Result<()> {
+        f.write_all(bytes)
+            .with_context(|| format!("writing {}", stage.path.join(&tmp_leaf).display()))?;
+        f.sync_all()
+            .with_context(|| format!("fsync {}", stage.path.join(&tmp_leaf).display()))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        stage.unlink_leaf(&tmp_leaf);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let c_tmp = CString::new(tmp_leaf.as_bytes()).map_err(|_| anyhow!("NUL in tmp leaf"))?;
+        let c_dst = CString::new(leaf.as_bytes()).map_err(|_| anyhow!("NUL in target leaf"))?;
+        if unsafe { libc::renameat(stage.fd, c_tmp.as_ptr(), stage.fd, c_dst.as_ptr()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            stage.unlink_leaf(&tmp_leaf);
+            return Err(err).with_context(|| {
+                format!(
+                    "atomic renameat {} -> {}",
+                    stage.path.join(&tmp_leaf).display(),
+                    stage.path.join(leaf).display()
+                )
+            });
+        }
+        if unsafe { libc::fsync(stage.fd) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw != libc::EINVAL
+                && raw != libc::EROFS
+                && raw != libc::EOPNOTSUPP
+                && raw != libc::ENOSYS
+            {
+                return Err(err)
+                    .with_context(|| format!("fsync stage dir {}", stage.path.display()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let tmp_path = stage.path.join(&tmp_leaf);
+        let final_path = stage.path.join(leaf);
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            stage.unlink_leaf(&tmp_leaf);
+            return Err(e).with_context(|| {
+                format!("atomic rename {} -> {}", tmp_path.display(), final_path.display())
+            });
+        }
+    }
+    Ok(())
+}
+
 fn write_private_meta_in_stage(
     stage: &PinnedStageDir,
     leaf: &str,
     meta: &DownloadMeta,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(meta).context("serializing download meta")?;
-    let mut f = stage.open_private_file(leaf, false, true, true)?;
-    f.set_len(0)
-        .with_context(|| format!("truncating {}", stage.path.join(leaf).display()))?;
-    f.seek(SeekFrom::Start(0))
-        .with_context(|| format!("seeking {}", stage.path.join(leaf).display()))?;
-    f.write_all(&bytes)
-        .with_context(|| format!("writing {}", stage.path.join(leaf).display()))?;
-    f.sync_all()
-        .with_context(|| format!("fsync {}", stage.path.join(leaf).display()))?;
-    Ok(())
+    write_private_atomic_in_stage(stage, leaf, &bytes)
 }
 
 /// Offload synchronous metadata file write + `sync_all()` onto Tokio's blocking
@@ -2973,18 +3154,44 @@ pub(crate) fn hash_file_sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Stream-hash `[0, prefix_len)` of a local file, returning `(hex_digest, running_hasher)`.
-fn hash_local_prefix(
+/// Pinned local source file identity (`dev`/`ino`/`len`/`mtime`) used to guarantee
+/// prefix hashing, streaming, and pre-commit verification operate on the exact same
+/// unmodified inode (P1-9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedLocalIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl PinnedLocalIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0u64, 0u64);
+        Self {
+            dev,
+            ino,
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+/// Stream-hash `[0, prefix_len)` directly from an already-open pinned local file handle,
+/// returning `(hex_digest, running_hasher)` with zero path-reopen TOCTOU (P1-9).
+fn hash_open_file_prefix(
+    f: &mut std::fs::File,
     path: &Path,
     prefix_len: u64,
-    private_no_follow: bool,
 ) -> Result<(String, FastSha256)> {
-    let mut f = if private_no_follow {
-        open_local_private_no_follow(path, true, false, false)?
-    } else {
-        std::fs::File::open(path)
-            .with_context(|| format!("opening {} for prefix hash", path.display()))?
-    };
+    f.seek(SeekFrom::Start(0))
+        .with_context(|| format!("seeking pinned local file {} to 0", path.display()))?;
     let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut remaining = prefix_len;
@@ -3695,6 +3902,32 @@ where
         )));
     }
 
+    // P1-9: Open the local source file ONCE before prefix verification and streaming,
+    // pinning its `(dev, ino, len, mtime)` handle identity so prefix hashing, streaming,
+    // and pre-commit verification operate strictly on the exact same unmodified inode!
+    let mut local_file = tokio::fs::File::open(&state.local_src)
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("open local source: {e}")))?;
+    let opened_local_meta = local_file
+        .metadata()
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("fstat local source: {e}")))?;
+    if !opened_local_meta.is_file() {
+        return Err(TransferAttemptErr::Fatal(anyhow!(
+            "local source {} is no longer a regular file",
+            state.local_src.display()
+        )));
+    }
+    let pinned_local_id = PinnedLocalIdentity::from_metadata(&opened_local_meta);
+    if pinned_local_id.len != total_size
+        || (state.initial_mtime.is_some() && pinned_local_id.mtime != state.initial_mtime)
+    {
+        return Err(TransferAttemptErr::Fatal(anyhow!(
+            "local source file {} changed before upload started — aborted",
+            state.local_src.display()
+        )));
+    }
+
     let mut resume_offset: u64 = 0;
     let mut stream_hasher = FastSha256::new();
     let handle = match sftp
@@ -3822,9 +4055,21 @@ where
                         return Err(classify_sftp(e, "re-fstat resumed remote partial"));
                     }
                 };
-                let (local_prefix_sha, local_prefix_hasher) =
-                    hash_local_prefix(&state.local_src, rlen, false)
-                        .map_err(TransferAttemptErr::Fatal)?;
+                // P1-9: Hash `[0..rlen)` directly from the pinned open `local_file` handle
+                // (never reopening `state.local_src` by mutable pathname!).
+                let mut prefix_std = local_file
+                    .try_clone()
+                    .await
+                    .map_err(|e| TransferAttemptErr::Fatal(anyhow!("clone pinned local source: {e}")))?
+                    .into_std()
+                    .await;
+                let local_src_display = state.local_src.clone();
+                let (local_prefix_sha, local_prefix_hasher) = tokio::task::spawn_blocking(move || {
+                    hash_open_file_prefix(&mut prefix_std, &local_src_display, rlen)
+                })
+                .await
+                .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join local prefix hash: {e}")))?
+                .map_err(TransferAttemptErr::Fatal)?;
                 if fmeta2.size == Some(rlen)
                     && (state.active_remote_uid.is_none() || fmeta2.uid == state.active_remote_uid)
                     && remote_prefix_sha == local_prefix_sha
@@ -3885,63 +4130,8 @@ where
         prog.advance_worker(slot, 0, resume_offset);
     }
 
-    // 3. Stream remaining bytes from local_src starting at resume_offset via
-    //    pipelined async SFTP writes (single local disk read on fresh uploads!).
-    let mut local_file = tokio::fs::File::open(&state.local_src)
-        .await
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("open local source: {e}")))?;
-    if resume_offset > 0 {
-        local_file
-            .seek(SeekFrom::Start(resume_offset))
-            .await
-            .map_err(|e| TransferAttemptErr::Fatal(anyhow!("seek local source: {e}")))?;
-    }
-
-    let use_compress = state.compress
-        && !cp::filters::is_already_compressed_path(&state.local_src.to_string_lossy());
-    let cp_part = remote_part.clone();
-    let cp_uid = state.active_remote_uid;
-    let mut bulk_upload_cp = |acked: u64| on_checkpoint(cp_part.clone(), cp_uid, acked);
-    let (stream_hasher, contiguous_acked, pipe_res) = match cp::pipeline::bulk_upload_range(
-        sftp,
-        &handle,
-        &mut local_file,
-        resume_offset,
-        total_size,
-        stream_hasher,
-        state.streams,
-        use_compress,
-        state.bw.as_ref(),
-        progress,
-        &mut bulk_upload_cp,
-    )
-    .await
-    {
-        cp::pipeline::BulkAttemptOutcome::Ran(res) => res,
-        cp::pipeline::BulkAttemptOutcome::FallbackToSftp(returned_hasher) => {
-            cp::pipeline::pipelined_upload_range(
-                sftp,
-                &handle,
-                &mut local_file,
-                resume_offset,
-                total_size,
-                returned_hasher,
-                state.concurrency,
-                use_compress,
-                state.bw.as_ref(),
-                progress,
-            )
-            .await
-        }
-    };
-    state.known_contiguous_offset = Some(contiguous_acked);
-    if let Err(err) = pipe_res {
-        let _ = sftp.close_handle(&handle).await;
-        return Err(err);
-    }
-
-    // 4. Set permissions (and `-p` timestamps) BEFORE closing via handle-bound
-    //    `fsetstat` (never chmod/utime by mutable pathname!), then fsync.
+    // 3. Resolve target attributes BEFORE streaming so V3 receives the real destination
+    //    path & attributes for §4.5 Step 6–12 commit-intent + atomic rename (P0-1)!
     let target_perms = if state.preserve {
         state.local_mode.or(Some(0o644))
     } else {
@@ -3974,6 +4164,135 @@ where
     } else {
         (None, None)
     };
+
+    // Seek our pinned `local_file` FD to `resume_offset` and stream remaining bytes!
+    local_file
+        .seek(SeekFrom::Start(resume_offset))
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("seek pinned local source: {e}")))?;
+
+    let use_compress = state.compress
+        && !cp::filters::is_already_compressed_path(&state.local_src.to_string_lossy());
+    let cp_part = remote_part.clone();
+    let cp_uid = state.active_remote_uid;
+    let mut bulk_upload_cp = |acked: u64| on_checkpoint(cp_part.clone(), cp_uid, acked);
+
+    // P0-1 + P1-9: Pass real commit target + pre-END pinned-handle identity verifier to V3!
+    let v3_commit_target = Some(cp::bulk_v3_client::V3UploadCommitTarget {
+        dest_path: remote_dst.clone(),
+        mode: target_perms.unwrap_or(0),
+        mtime_secs: preserve_mtime.map(u64::from).unwrap_or(0),
+    });
+    let verify_fd = local_file
+        .try_clone()
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("clone pinned local source for verify: {e}")))?
+        .into_std()
+        .await;
+    let verify_src_path = state.local_src.clone();
+    let verify_expected_id = pinned_local_id.clone();
+    let v3_pre_end_verify: cp::bulk_v3_client::PreEndSourceVerifyFn = Arc::new(move || {
+        let fd_meta = verify_fd
+            .metadata()
+            .map_err(|e| format!("re-fstat pinned local source failed: {e}"))?;
+        let fd_id = PinnedLocalIdentity::from_metadata(&fd_meta);
+        if fd_id != verify_expected_id {
+            return Err(format!(
+                "pinned local source file {} changed during upload — aborted before END",
+                verify_src_path.display()
+            ));
+        }
+        let path_meta = std::fs::metadata(&verify_src_path)
+            .map_err(|e| format!("re-stat local source path failed: {e}"))?;
+        let path_id = PinnedLocalIdentity::from_metadata(&path_meta);
+        if path_id != verify_expected_id {
+            return Err(format!(
+                "local source file {} was replaced or modified during upload — aborted before END",
+                verify_src_path.display()
+            ));
+        }
+        Ok(())
+    });
+
+    let mut v3_committed = false;
+    let (stream_hasher, contiguous_acked, pipe_res) = match cp::pipeline::bulk_upload_range(
+        sftp,
+        &handle,
+        &mut local_file,
+        resume_offset,
+        total_size,
+        stream_hasher,
+        state.streams,
+        use_compress,
+        state.bw.as_ref(),
+        v3_commit_target,
+        Some(v3_pre_end_verify),
+        &mut v3_committed,
+        progress,
+        &mut bulk_upload_cp,
+    )
+    .await
+    {
+        cp::pipeline::BulkAttemptOutcome::Ran(res) => res,
+        cp::pipeline::BulkAttemptOutcome::FallbackToSftp(returned_hasher) => {
+            cp::pipeline::pipelined_upload_range(
+                sftp,
+                &handle,
+                &mut local_file,
+                resume_offset,
+                total_size,
+                returned_hasher,
+                state.concurrency,
+                use_compress,
+                state.bw.as_ref(),
+                progress,
+            )
+            .await
+        }
+    };
+    state.known_contiguous_offset = Some(contiguous_acked);
+    if let Err(err) = pipe_res {
+        let _ = sftp.close_handle(&handle).await;
+        return Err(err);
+    }
+
+    let combined_sha = hex::encode(stream_hasher.finalize());
+    if let Some(ref prev_sha) = state.computed_sha256
+        && *prev_sha != combined_sha
+    {
+        let _ = sftp.close_handle(&handle).await;
+        return Err(TransferAttemptErr::Fatal(anyhow!(
+            "local source file {} changed across upload retries — aborted without committing",
+            state.local_src.display()
+        )));
+    }
+    state.computed_sha256 = Some(combined_sha.clone());
+
+    if v3_committed {
+        // Destination Upload Transfer Owner already executed §4.5 Steps 6–12 (fchmod/futimens,
+        // complete synchronized commit-intent record, staging `sync_all`, pinned-FD atomic
+        // rename + parent-dir fsync, and durable `"committed"` intent update) after verifying
+        // pinned staging FD size & whole-file SHA-256 against `END`. Now that `DURABLE(COMMITTED)`
+        // has reached the client, close handle, remove committed intent sidecar, and remove stage dir.
+        let _ = sftp.close_handle(&handle).await;
+        let _ = sftp
+            .remove(&format!("{remote_stage_dir}/.mh-v3-commit.intent"))
+            .await;
+        let _ = sftp.rmdir(&remote_stage_dir).await;
+        if state.verify {
+            let post_sha = hash_remote_range(sftp, &remote_dst, 0, total_size)
+                .await
+                .map_err(|e| classify_sftp(e, "post-commit --verify on remote destination"))?;
+            if post_sha != combined_sha {
+                return Err(TransferAttemptErr::Fatal(anyhow!(
+                    "post-commit --verify SHA-256 mismatch on {remote_dst}: expected {combined_sha}, got {post_sha}"
+                )));
+            }
+        }
+        return Ok((total_size, combined_sha));
+    }
+
+    // 4. Non-V3 paths (V2/V1/SFTP): set handle-bound permissions/timestamps and fsync.
     if target_perms.is_some() || preserve_atime.is_some() || preserve_mtime.is_some() {
         match sftp
             .fsetstat(
@@ -4005,65 +4324,75 @@ where
         return Err(classify_sftp(e, "fsync remote partial"));
     }
 
-    // 5. Verify source immutability + exact whole-file remote staged SHA-256
-    //    BEFORE closing/committing the handle.
-    let combined_sha = hex::encode(stream_hasher.finalize());
-    if let Some(ref prev_sha) = state.computed_sha256
-        && *prev_sha != combined_sha
-    {
-        let _ = sftp.close_handle(&handle).await;
-        return Err(TransferAttemptErr::Fatal(anyhow!(
-            "local source file {} changed across upload retries — aborted without committing",
-            state.local_src.display()
-        )));
-    }
-    let after_local = tokio::fs::metadata(&state.local_src)
+    // 5. P1-9 + Perf #2: Overlap independent remote staged SHA-256 verification CONCURRENTLY
+    //    with pinned local handle identity (`dev`/`ino`/`len`/`mtime`) + whole-file SHA-256
+    //    revalidation via `tokio::try_join!` BEFORE committing!
+    let verify_local_fd = local_file
+        .try_clone()
         .await
-        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("re-stat local source: {e}")))?;
-    if after_local.len() != total_size
-        || (state.initial_mtime.is_some() && after_local.modified().ok() != state.initial_mtime)
-    {
-        let _ = sftp.close_handle(&handle).await;
-        return Err(TransferAttemptErr::Fatal(anyhow!(
-            "local source file {} changed during upload — aborted without committing partial data",
-            state.local_src.display()
-        )));
-    }
-    state.computed_sha256 = Some(combined_sha.clone());
-
-    let handle_meta = match sftp.fstat(&handle).await {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = sftp.close_handle(&handle).await;
-            return Err(classify_sftp(e, "fstat completed remote partial"));
-        }
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("clone local source for pre-commit verify: {e}")))?
+        .into_std()
+        .await;
+    let verify_local_path = state.local_src.clone();
+    let expected_pinned_id = pinned_local_id.clone();
+    let expected_combined_sha = combined_sha.clone();
+    let local_verify_fut = async move {
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), TransferAttemptErr> {
+            let mut f = verify_local_fd;
+            let fd_meta = f
+                .metadata()
+                .map_err(|e| TransferAttemptErr::Fatal(anyhow!("re-fstat pinned local source: {e}")))?;
+            let path_meta = std::fs::metadata(&verify_local_path)
+                .map_err(|e| TransferAttemptErr::Fatal(anyhow!("re-stat local source: {e}")))?;
+            if PinnedLocalIdentity::from_metadata(&fd_meta) != expected_pinned_id
+                || PinnedLocalIdentity::from_metadata(&path_meta) != expected_pinned_id
+            {
+                return Err(TransferAttemptErr::Fatal(anyhow!(
+                    "local source file {} changed during upload — aborted without committing partial data",
+                    verify_local_path.display()
+                )));
+            }
+            let (fd_len, fd_sha) = hash_handle_sha256(&mut f).map_err(TransferAttemptErr::Fatal)?;
+            if fd_len != total_size || fd_sha != expected_combined_sha {
+                return Err(TransferAttemptErr::Fatal(anyhow!(
+                    "pinned local source {} contents changed during upload — aborted without committing",
+                    verify_local_path.display()
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join local pre-commit verify: {e}")))?
     };
-    if !is_remote_regular(&handle_meta)
-        || handle_meta.size != Some(total_size)
-        || (state.active_remote_uid.is_some() && handle_meta.uid != state.active_remote_uid)
-    {
-        let _ = sftp.close_handle(&handle).await;
-        state.active_remote_part = None;
-        state.active_remote_uid = None;
-        return Err(TransferAttemptErr::Fatal(anyhow!(
-            "remote partial handle metadata mismatch after upload: expected size={total_size}, got {:?}",
-            handle_meta.size
-        )));
-    }
-    // ALWAYS verify the actual on-disk remote staged `.part` SHA-256 against our
-    // local source digest before committing/renaming into place, so a same-length
-    // staged mutation after wire hashing can NEVER replace the destination.
-    let remote_staged_sha = match hash_verified_remote_handle_or_path(
-        sftp,
-        &handle,
-        &remote_part,
-        parent_swap_safe,
-        total_size,
-        "verify remote staged whole-file SHA-256",
-    )
-    .await
-    {
-        Ok(s) => s,
+
+    let remote_verify_fut = async {
+        let handle_meta = sftp
+            .fstat(&handle)
+            .await
+            .map_err(|e| classify_sftp(e, "fstat completed remote partial"))?;
+        if !is_remote_regular(&handle_meta)
+            || handle_meta.size != Some(total_size)
+            || (state.active_remote_uid.is_some() && handle_meta.uid != state.active_remote_uid)
+        {
+            return Err(TransferAttemptErr::Fatal(anyhow!(
+                "remote partial handle metadata mismatch after upload: expected size={total_size}, got {:?}",
+                handle_meta.size
+            )));
+        }
+        let remote_staged_sha = hash_verified_remote_handle_or_path(
+            sftp,
+            &handle,
+            &remote_part,
+            parent_swap_safe,
+            total_size,
+            "verify remote staged whole-file SHA-256",
+        )
+        .await?;
+        Ok::<String, TransferAttemptErr>(remote_staged_sha)
+    };
+
+    let ((), remote_staged_sha) = match tokio::try_join!(local_verify_fut, remote_verify_fut) {
+        Ok(pair) => pair,
         Err(e) => {
             let _ = sftp.close_handle(&handle).await;
             return Err(e);
@@ -4173,10 +4502,233 @@ fn hash_handle_sha256(f: &mut std::fs::File) -> Result<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
+const LOCAL_COMMIT_INTENT_LEAF: &str = ".mh-local-commit.intent";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LocalCommitIntentRecord {
+    status: String,
+    staging_path: String,
+    destination_path: String,
+    file_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole_sha256: Option<String>,
+    staging_dev: u64,
+    staging_ino: u64,
+    orig_dest_existed: bool,
+    orig_dest_dev: u64,
+    orig_dest_ino: u64,
+    orig_dest_size: u64,
+    #[serde(default)]
+    orig_dest_mtime_secs: i64,
+    #[serde(default)]
+    orig_dest_mtime_nanos: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalIntentReconcileOutcome {
+    /// Destination already matches the staged `(dev, ino, file_length, whole_sha256)`.
+    /// Destination parent directory was `fsync`'d and the stale intent record was cleaned up.
+    AlreadyCommitted { size: u64, sha256: String },
+    /// Destination still matches the exact original pre-commit state, so retrying is safe.
+    SafeToRetry,
+    /// Destination diverged concurrently or intent is corrupt/mismatched: fail closed and
+    /// preserve `.mh-local-commit.intent` without overwriting the destination!
+    OutcomeUnknown(String),
+}
+
+fn metadata_mtime_parts(meta: &std::fs::Metadata) -> (i64, u32) {
+    match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    }
+}
+
+fn fsync_local_dest_parent(local_dst: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dst_parent = local_dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let c_parent = CString::new(dst_parent.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("NUL in destination parent path"))?;
+        let dir_fd = unsafe {
+            libc::open(
+                c_parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("pinning destination dir {}", dst_parent.display()));
+        }
+        let rc = unsafe { libc::fsync(dir_fd) };
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(dir_fd);
+        }
+        if rc != 0 {
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw != libc::EINVAL
+                && raw != libc::EROFS
+                && raw != libc::EOPNOTSUPP
+                && raw != libc::ENOSYS
+            {
+                return Err(err).with_context(|| {
+                    format!(
+                        "fsync destination parent directory {} during intent reconciliation",
+                        dst_parent.display()
+                    )
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = local_dst;
+    }
+    Ok(())
+}
+
+/// Inspect and reconcile any pre-existing `.mh-local-commit.intent` inside `stage` BEFORE
+/// creating/overwriting staging files or retrying an atomic local commit (P1-7).
+pub(crate) fn reconcile_local_commit_intent(
+    stage: &PinnedStageDir,
+    expected_dst: &Path,
+) -> Result<Option<LocalIntentReconcileOutcome>> {
+    let f = match stage.open_private_file(LOCAL_COMMIT_INTENT_LEAF, true, false, false) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+    };
+    let mut buf = Vec::new();
+    f.take(MAX_META_BYTES + 1)
+        .read_to_end(&mut buf)
+        .context("reading local commit-intent record")?;
+    if buf.len() as u64 > MAX_META_BYTES {
+        return Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(
+            "local commit-intent record exceeds size limit".into(),
+        )));
+    }
+    let intent: LocalCommitIntentRecord = match serde_json::from_slice(&buf) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(format!(
+                "corrupt local commit-intent record: {e}"
+            ))));
+        }
+    };
+    let expected_dst_str = expected_dst.to_string_lossy();
+    if intent.destination_path != expected_dst_str {
+        return Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(format!(
+            "commit-intent destination mismatch (intent={}, expected={expected_dst_str})",
+            intent.destination_path
+        ))));
+    }
+
+    match std::fs::symlink_metadata(expected_dst) {
+        Ok(m) => {
+            #[cfg(unix)]
+            let (dest_dev, dest_ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            };
+            #[cfg(not(unix))]
+            let (dest_dev, dest_ino) = (0u64, 0u64);
+            let (dest_mtime_secs, dest_mtime_nanos) = metadata_mtime_parts(&m);
+
+            // Strict `(dev, ino, file_length, whole_sha256)` check for already-committed rename!
+            #[cfg(unix)]
+            let inode_matches =
+                dest_dev == intent.staging_dev && dest_ino == intent.staging_ino;
+            #[cfg(not(unix))]
+            let inode_matches = true;
+            if !m.file_type().is_symlink()
+                && m.is_file()
+                && inode_matches
+                && m.len() == intent.file_length
+                && let Some(ref expected_sha) = intent.whole_sha256
+                && !expected_sha.is_empty()
+                && hash_file_sha256(expected_dst)
+                    .is_ok_and(|actual_sha| actual_sha == *expected_sha)
+            {
+                fsync_local_dest_parent(expected_dst)?;
+                stage.unlink_leaf(LOCAL_COMMIT_INTENT_LEAF);
+                #[cfg(unix)]
+                {
+                    let _ = unsafe { libc::fsync(stage.fd) };
+                }
+                return Ok(Some(LocalIntentReconcileOutcome::AlreadyCommitted {
+                    size: intent.file_length,
+                    sha256: expected_sha.clone(),
+                }));
+            }
+
+            if intent.status == "committed" {
+                return Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(
+                    "destination changed after prior local commit; refusing silent overwrite"
+                        .into(),
+                )));
+            }
+
+            // Still matches exact pre-commit destination -> rename never landed; safe to retry!
+            let orig_matches = intent.orig_dest_existed
+                && dest_dev == intent.orig_dest_dev
+                && dest_ino == intent.orig_dest_ino
+                && m.len() == intent.orig_dest_size
+                && dest_mtime_secs == intent.orig_dest_mtime_secs
+                && dest_mtime_nanos == intent.orig_dest_mtime_nanos;
+            if orig_matches {
+                return Ok(Some(LocalIntentReconcileOutcome::SafeToRetry));
+            }
+            Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(
+                "destination was modified concurrently during uncertain local commit; refusing overwrite"
+                    .into(),
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if intent.status == "committed" {
+                return Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(
+                    "destination was removed after prior local commit; refusing silent overwrite"
+                        .into(),
+                )));
+            }
+            if !intent.orig_dest_existed {
+                Ok(Some(LocalIntentReconcileOutcome::SafeToRetry))
+            } else {
+                Ok(Some(LocalIntentReconcileOutcome::OutcomeUnknown(
+                    "pre-existing destination disappeared during uncertain local commit".into(),
+                )))
+            }
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "inspecting destination {} during commit-intent reconciliation",
+                expected_dst.display()
+            )
+        }),
+    }
+}
+
 /// Commit `part_leaf` inside `pinned_stage` -> `local_dst` atomically in ONE OS
 /// operation using the already-pinned stage directory handle (ZERO reopen of
-/// `stage_dir`!) and the already-open verified `part_file` handle, optionally
-/// preserving mode and `(atime, mtime)` before atomic rename.
+/// `stage_dir`!) and the already-open verified `part_file` handle, enforcing §4.5
+/// durability: handle-bound attributes -> `sync_all()` -> atomic commit-intent ->
+/// pinned-FD atomic rename -> destination parent-directory `fsync` -> intent cleanup.
 pub(crate) fn commit_local_atomic_with_opts(
     part_file: std::fs::File,
     pinned_stage: &PinnedStageDir,
@@ -4186,13 +4738,51 @@ pub(crate) fn commit_local_atomic_with_opts(
     preserve_mode: bool,
     preserve_times: Option<(Option<SystemTime>, Option<SystemTime>)>,
 ) -> Result<()> {
+    commit_local_atomic_with_intent(
+        part_file,
+        pinned_stage,
+        part_leaf,
+        local_dst,
+        remote_perms,
+        preserve_mode,
+        preserve_times,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_local_atomic_with_intent(
+    part_file: std::fs::File,
+    pinned_stage: &PinnedStageDir,
+    part_leaf: &str,
+    local_dst: &Path,
+    remote_perms: Option<u32>,
+    preserve_mode: bool,
+    preserve_times: Option<(Option<SystemTime>, Option<SystemTime>)>,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
     let local_part = pinned_stage.path.join(part_leaf);
+    // P1-7: Reconcile any pre-existing commit-intent BEFORE overwriting it!
+    match reconcile_local_commit_intent(pinned_stage, local_dst)? {
+        Some(LocalIntentReconcileOutcome::AlreadyCommitted { .. }) => {
+            drop(part_file);
+            return Ok(());
+        }
+        Some(LocalIntentReconcileOutcome::OutcomeUnknown(why)) => {
+            bail!(
+                "uncertain prior local commit for {}: {why}",
+                local_dst.display()
+            );
+        }
+        Some(LocalIntentReconcileOutcome::SafeToRetry) | None => {}
+    }
     if let Ok(dst_meta) = std::fs::symlink_metadata(local_dst)
         && dst_meta.is_dir()
     {
         bail!("local destination {} is a directory", local_dst.display());
     }
 
+    // §4.5 Step 6: Apply handle-bound final attributes (mode + timestamps) BEFORE final `sync_all()`!
     if let Some((atime, mtime)) = preserve_times
         && (atime.is_some() || mtime.is_some())
     {
@@ -4212,9 +4802,7 @@ pub(crate) fn commit_local_atomic_with_opts(
     }
 
     #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
+    let (expected_id, part_len) = {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let final_mode = if preserve_mode && let Some(rp) = remote_perms {
             rp & 0o777
@@ -4238,7 +4826,6 @@ pub(crate) fn commit_local_atomic_with_opts(
         let part_meta = part_file
             .metadata()
             .with_context(|| format!("fstat {}", local_part.display()))?;
-        let expected_id = (part_meta.dev(), part_meta.ino());
         part_file
             .set_permissions(std::fs::Permissions::from_mode(final_mode))
             .with_context(|| {
@@ -4248,7 +4835,67 @@ pub(crate) fn commit_local_atomic_with_opts(
                     local_part.display()
                 )
             })?;
-        // Keep `part_file` OPEN across `renameat` + post-rename `fstatat` so the
+        ((part_meta.dev(), part_meta.ino()), part_meta.len())
+    };
+    #[cfg(not(unix))]
+    let (expected_id, part_len) = {
+        let part_meta = part_file
+            .metadata()
+            .with_context(|| format!("fstat {}", local_part.display()))?;
+        ((0u64, 0u64), part_meta.len())
+    };
+
+    // §4.5 Step 7: Persist complete `sync_all()`-flushed commit-intent record BEFORE rename (P1-7).
+    let (
+        orig_dest_existed,
+        orig_dest_dev,
+        orig_dest_ino,
+        orig_dest_size,
+        orig_dest_mtime_secs,
+        orig_dest_mtime_nanos,
+    ) = match std::fs::symlink_metadata(local_dst) {
+        Ok(m) => {
+            #[cfg(unix)]
+            let (d, i) = {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            };
+            #[cfg(not(unix))]
+            let (d, i) = (0u64, 0u64);
+            let (ms, mn) = metadata_mtime_parts(&m);
+            (true, d, i, m.len(), ms, mn)
+        }
+        Err(_) => (false, 0, 0, 0, 0, 0),
+    };
+    let intent_rec = LocalCommitIntentRecord {
+        status: "pending".to_owned(),
+        staging_path: local_part.to_string_lossy().into_owned(),
+        destination_path: local_dst.to_string_lossy().into_owned(),
+        file_length: part_len,
+        whole_sha256: expected_sha256.map(str::to_owned),
+        staging_dev: expected_id.0,
+        staging_ino: expected_id.1,
+        orig_dest_existed,
+        orig_dest_dev,
+        orig_dest_ino,
+        orig_dest_size,
+        orig_dest_mtime_secs,
+        orig_dest_mtime_nanos,
+    };
+    let intent_bytes =
+        serde_json::to_vec(&intent_rec).context("serializing local commit-intent record")?;
+    write_private_atomic_in_stage(pinned_stage, LOCAL_COMMIT_INTENT_LEAF, &intent_bytes)?;
+
+    // §4.5 Step 8: Synchronize pinned staging file AFTER applying final attributes & writing intent!
+    part_file
+        .sync_all()
+        .with_context(|| format!("post-attribute sync_all {}", local_part.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // Keep `part_file` OPEN across `renameat` + post-rename `fstatat` + parent `fsync` so the
         // kernel cannot recycle `expected_id` (`(dev, ino)`), and operate
         // directly on the SAME pinned `0700` `pinned_stage.fd` (zero reopen!).
         let dst_parent = local_dst
@@ -4326,7 +4973,29 @@ pub(crate) fn commit_local_atomic_with_opts(
                 local_dst.display()
             );
         }
+        // §4.5 Step 10: Synchronize destination parent directory BEFORE removing commit-intent!
+        // Tolerate only non-fsyncable filesystems (EINVAL/EROFS/EOPNOTSUPP/ENOSYS); propagate real
+        // I/O errors while preserving `.mh-local-commit.intent`!
+        if unsafe { libc::fsync(dir_fd) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw != libc::EINVAL
+                && raw != libc::EROFS
+                && raw != libc::EOPNOTSUPP
+                && raw != libc::ENOSYS
+            {
+                return Err(err).with_context(|| {
+                    format!(
+                        "fsync destination parent directory {} after rename",
+                        dst_parent.display()
+                    )
+                });
+            }
+        }
         drop(part_file);
+        // §4.5 Step 11: Clean up commit-intent ONLY AFTER atomic rename + parent-dir fsync succeed!
+        pinned_stage.unlink_leaf(LOCAL_COMMIT_INTENT_LEAF);
+        let _ = unsafe { libc::fsync(stage_fd) };
     }
 
     #[cfg(windows)]
@@ -4416,6 +5085,7 @@ pub(crate) fn commit_local_atomic_with_opts(
                 )
             });
         }
+        pinned_stage.unlink_leaf(LOCAL_COMMIT_INTENT_LEAF);
     }
 
     Ok(())
@@ -4686,6 +5356,53 @@ pub(crate) async fn download_file_over_sessions(
     let total_size = rmeta
         .size
         .ok_or_else(|| TransferAttemptErr::Fatal(anyhow!("remote source size unknown")))?;
+
+    // P1-7: Reconcile any pre-existing `.mh-local-commit.intent` BEFORE opening/modifying
+    // `data.part` or overwriting destination!
+    let stage_for_intent = pinned_stage.clone();
+    let dst_for_intent = state.local_dst.clone();
+    let prior_intent = tokio::task::spawn_blocking(move || {
+        reconcile_local_commit_intent(&stage_for_intent, &dst_for_intent)
+    })
+    .await
+    .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join local commit-intent reconcile: {e}")))?
+    .map_err(TransferAttemptErr::Fatal)?;
+    match prior_intent {
+        Some(LocalIntentReconcileOutcome::AlreadyCommitted { size, sha256 }) => {
+            if size != total_size {
+                return Err(TransferAttemptErr::Fatal(anyhow!(
+                    "prior local commit-intent already committed {} bytes for {}, but remote source is now {} bytes; refusing silent overwrite",
+                    size,
+                    state.local_dst.display(),
+                    total_size
+                )));
+            }
+            if primary.has_hash_file {
+                let remote_whole = hash_remote_range(primary, remote_src, 0, total_size)
+                    .await
+                    .map_err(|e| {
+                        classify_sftp(e, "verify remote SHA-256 against reconciled local commit")
+                    })?;
+                if remote_whole != sha256 {
+                    return Err(TransferAttemptErr::Fatal(anyhow!(
+                        "prior local commit-intent committed SHA-256 {sha256} for {}, but remote source is now {remote_whole}; refusing silent overwrite",
+                        state.local_dst.display()
+                    )));
+                }
+            }
+            pinned_stage.unlink_leaf(PART_LEAF);
+            pinned_stage.unlink_leaf(META_LEAF);
+            state.durable_offset = size;
+            return Ok((size, sha256));
+        }
+        Some(LocalIntentReconcileOutcome::OutcomeUnknown(why)) => {
+            return Err(TransferAttemptErr::Fatal(anyhow!(
+                "uncertain prior local commit for {}: {why}",
+                state.local_dst.display()
+            )));
+        }
+        Some(LocalIntentReconcileOutcome::SafeToRetry) | None => {}
+    }
 
     // Open `data.part` ONCE strictly inside the pinned private stage directory
     // WITHOUT pre-validation truncation. Inspect, hash any existing prefix on
@@ -4994,18 +5711,39 @@ pub(crate) async fn download_file_over_sessions(
 
     let streamed_sha = hex::encode(running_hasher.finalize());
 
-    // ALWAYS fetch an independent remote whole-file SHA-256 of the pathname BEFORE
-    // committing so a same-size in-place rewrite within one SFTP timestamp second
-    // can NEVER commit mixed old+new bytes even when per-slice bulk trailers matched.
+    // Perf #2: Overlap independent remote whole-file SHA-256 verification CONCURRENTLY with
+    // pinned on-disk `.part` SHA-256 verification (`tokio::try_join!`) so local disk hashing
+    // adds zero wall-clock latency while rejecting both same-second remote rewrites AND
+    // post-wire staged-file mutations fail-closed!
     let _ = live_sftp.close_handle(live_handle).await;
-    let remote_whole_sha = hash_remote_range(live_sftp, remote_src, 0, total_size)
+    let remote_verify_fut = async {
+        let remote_whole_sha = hash_remote_range(live_sftp, remote_src, 0, total_size)
+            .await
+            .map_err(|e| classify_sftp(e, "verify remote whole-file SHA-256 before commit"))?;
+        let after_remote_meta = live_sftp
+            .stat(remote_src)
+            .await
+            .map_err(|e| classify_sftp(e, "re-stat remote source after whole-file hash"))?;
+        Ok::<(String, FileAttributes), TransferAttemptErr>((remote_whole_sha, after_remote_meta))
+    };
+    let local_hash_fut = async move {
+        tokio::task::spawn_blocking(
+            move || -> std::result::Result<(std::fs::File, u64, String), TransferAttemptErr> {
+                let mut std_part = std_part;
+                let (final_local_len, disk_sha) =
+                    hash_handle_sha256(&mut std_part).map_err(TransferAttemptErr::Fatal)?;
+                Ok((std_part, final_local_len, disk_sha))
+            },
+        )
         .await
-        .map_err(|e| classify_sftp(e, "verify remote whole-file SHA-256 before commit"))?;
+        .map_err(|e| {
+            TransferAttemptErr::Fatal(anyhow!("join pre-commit local partial SHA-256: {e}"))
+        })?
+    };
 
-    let after_remote_meta = live_sftp
-        .stat(remote_src)
-        .await
-        .map_err(|e| classify_sftp(e, "re-stat remote source after whole-file hash"))?;
+    let ((remote_whole_sha, after_remote_meta), (std_part, final_local_len, disk_sha)) =
+        tokio::try_join!(remote_verify_fut, local_hash_fut)?;
+
     if remote_whole_sha != streamed_sha
         || after_remote_meta.size != Some(total_size)
         || after_remote_meta.mtime != rmeta.mtime
@@ -5019,6 +5757,26 @@ pub(crate) async fn download_file_over_sessions(
         )));
     }
 
+    let verified_offset = offsets.verified_contiguous_offset;
+    if final_local_len != total_size {
+        drop(std_part);
+        pinned_stage.unlink_leaf(PART_LEAF);
+        pinned_stage.unlink_leaf(META_LEAF);
+        state.durable_offset = 0;
+        return Err(TransferAttemptErr::Transient(anyhow!(
+            "local partial size mismatch: expected {total_size}, got len={final_local_len}, verified={verified_offset}"
+        )));
+    }
+    if disk_sha != remote_whole_sha || disk_sha != streamed_sha {
+        drop(std_part);
+        pinned_stage.unlink_leaf(PART_LEAF);
+        pinned_stage.unlink_leaf(META_LEAF);
+        state.durable_offset = 0;
+        return Err(TransferAttemptErr::Transient(anyhow!(
+            "local partial SHA-256 verification failed before commit; restarting cleanly"
+        )));
+    }
+
     let preserve_times = if state.preserve {
         let to_sys = |secs: u32| Some(UNIX_EPOCH + Duration::from_secs(u64::from(secs)));
         Some((rmeta.atime.and_then(to_sys), rmeta.mtime.and_then(to_sys)))
@@ -5026,36 +5784,13 @@ pub(crate) async fn download_file_over_sessions(
         None
     };
 
-    // ALWAYS re-hash the actual pinned on-disk `.part` file (`std_part`) BEFORE
-    // atomic commit so any same-length staged mutation after wire hashing is
-    // rejected fail-closed without replacing the destination.
     let stage_for_commit = pinned_stage.clone();
     let dst_for_commit = state.local_dst.clone();
     let preserve = state.preserve;
     let rmeta_perms = rmeta.permissions;
-    let verified_offset = offsets.verified_contiguous_offset;
     let disk_sha = match tokio::task::spawn_blocking(
         move || -> std::result::Result<String, TransferAttemptErr> {
-            let mut std_part = std_part;
-            let (final_local_len, disk_sha) =
-                hash_handle_sha256(&mut std_part).map_err(TransferAttemptErr::Fatal)?;
-            if final_local_len != total_size {
-                drop(std_part);
-                stage_for_commit.unlink_leaf(PART_LEAF);
-                stage_for_commit.unlink_leaf(META_LEAF);
-                return Err(TransferAttemptErr::Transient(anyhow!(
-                    "local partial size mismatch: expected {total_size}, got len={final_local_len}, verified={verified_offset}"
-                )));
-            }
-            if disk_sha != remote_whole_sha || disk_sha != streamed_sha {
-                drop(std_part);
-                stage_for_commit.unlink_leaf(PART_LEAF);
-                stage_for_commit.unlink_leaf(META_LEAF);
-                return Err(TransferAttemptErr::Transient(anyhow!(
-                    "local partial SHA-256 verification failed before commit; restarting cleanly"
-                )));
-            }
-            commit_local_atomic_with_opts(
+            commit_local_atomic_with_intent(
                 std_part,
                 &stage_for_commit,
                 PART_LEAF,
@@ -5063,15 +5798,14 @@ pub(crate) async fn download_file_over_sessions(
                 rmeta_perms,
                 preserve,
                 preserve_times,
+                Some(disk_sha.as_str()),
             )
             .map_err(TransferAttemptErr::Fatal)?;
             Ok(disk_sha)
         },
     )
     .await
-    .map_err(|e| {
-        TransferAttemptErr::Fatal(anyhow!("join pre-commit verify and atomic local commit: {e}"))
-    })? {
+    .map_err(|e| TransferAttemptErr::Fatal(anyhow!("join atomic local commit: {e}")))? {
         Ok(sha) => sha,
         Err(TransferAttemptErr::Transient(e)) => {
             state.durable_offset = 0;
@@ -5188,6 +5922,8 @@ pub(crate) mod tests {
         on_bulk_open: Option<Arc<dyn Fn(u8, u64, u64, &Path) + Send + Sync>>,
         on_bulk_done: Option<Arc<dyn Fn(u8, u64, u64, &Path) + Send + Sync>>,
         on_hash_file: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+        #[allow(clippy::type_complexity)]
+        on_fstat: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
         limits_override: Option<(u64, u64)>,
         statvfs_override: Option<(u64, u64, u64)>,
         read_cap_per_call: Option<usize>,
@@ -5579,6 +6315,9 @@ pub(crate) mod tests {
             handle: String,
         ) -> std::result::Result<Attrs, Self::Error> {
             let (f, full) = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
+            if let Some(ref hook) = self.opts.on_fstat {
+                hook(full);
+            }
             let meta = f.metadata().await.map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
@@ -6270,6 +7009,8 @@ pub(crate) mod tests {
         pub(crate) on_bulk_open: Option<Arc<dyn Fn(u8, u64, u64, &Path) + Send + Sync>>,
         pub(crate) on_bulk_done: Option<Arc<dyn Fn(u8, u64, u64, &Path) + Send + Sync>>,
         pub(crate) on_hash_file: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+        #[allow(clippy::type_complexity)]
+        pub(crate) on_fstat: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
         pub(crate) bulk_disabled: Arc<AtomicBool>,
         pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
         pub(crate) connect_delay_ms: u64,
@@ -6319,6 +7060,7 @@ pub(crate) mod tests {
                 on_bulk_open: None,
                 on_bulk_done: None,
                 on_hash_file: None,
+                on_fstat: None,
                 bulk_disabled: Arc::new(AtomicBool::new(false)),
                 bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
                 connect_delay_ms: 0,
@@ -6384,6 +7126,7 @@ pub(crate) mod tests {
                 on_bulk_open: self.on_bulk_open.clone(),
                 on_bulk_done: self.on_bulk_done.clone(),
                 on_hash_file: self.on_hash_file.clone(),
+                on_fstat: self.on_fstat.clone(),
                 limits_override: self.limits_override,
                 statvfs_override: self.statvfs_override,
                 read_cap_per_call: self.read_cap_per_call,
@@ -10322,7 +11065,9 @@ pub(crate) mod tests {
         let mutated_dl = Arc::new(AtomicBool::new(false));
         let mutated_dl_c = mutated_dl.clone();
         let part_path_c = part_path.clone();
-        dl_conn.on_hash_file = Some(Arc::new(move |_| {
+        // Mutate local staged `.part` right after wire transfer + sync completes (`on_fstat`),
+        // strictly BEFORE overlapped `tokio::try_join!(remote_verify_fut, local_hash_fut)` starts!
+        dl_conn.on_fstat = Some(Arc::new(move |_| {
             if !mutated_dl_c.swap(true, Ordering::SeqCst) {
                 let mut data = std::fs::read(&part_path_c).unwrap();
                 data[123] ^= 0xFF;
@@ -10908,5 +11653,292 @@ pub(crate) mod tests {
             "multi-stream bulk download must persist EOF checkpoint before returning, got {:?}",
             *cps
         );
+    }
+
+    #[test]
+    fn write_private_meta_atomic_and_commit_local_intent_durability() {
+        const META_LEAF: &str = "data.part.meta";
+        const PART_LEAF: &str = "data.part";
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("final-local.bin");
+        let stage_dir = dir.path().join(".mh-stage-p17");
+        let pinned = open_local_private_stage_dir_pinned(&stage_dir).unwrap();
+
+        // 1. P1-1: Atomic metadata write + overwrite leaves zero leftover `.tmp.*` files!
+        let m1 = DownloadMeta {
+            remote_size: 4096,
+            remote_mtime: Some(1_700_000_000),
+            prefix_bytes: 1024,
+            prefix_sha256: "aa".repeat(32),
+        };
+        write_private_meta_in_stage(&pinned, META_LEAF, &m1).unwrap();
+        assert_eq!(read_bounded_meta_in_stage(&pinned, META_LEAF), Some(m1));
+        let m2 = DownloadMeta {
+            remote_size: 4096,
+            remote_mtime: Some(1_700_000_000),
+            prefix_bytes: 4096,
+            prefix_sha256: "bb".repeat(32),
+        };
+        write_private_meta_in_stage(&pinned, META_LEAF, &m2).unwrap();
+        assert_eq!(read_bounded_meta_in_stage(&pinned, META_LEAF), Some(m2));
+        for entry in std::fs::read_dir(&stage_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "atomic meta write leaked temp file: {name}");
+        }
+
+        // 2. P1-7: Local download commit applies final mode + mtime BEFORE sync_all,
+        //    persists commit-intent, renames atomically, fsyncs parent dir, and cleans intent!
+        let mut part = pinned.open_private_file(PART_LEAF, true, true, true).unwrap();
+        let data = b"durable local download payload v7.9.0";
+        part.write_all(data).unwrap();
+        let expected_sha = hex::encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+        let want_mtime = UNIX_EPOCH + Duration::from_secs(1_720_000_000);
+
+        commit_local_atomic_with_intent(
+            part,
+            &pinned,
+            PART_LEAF,
+            &dst,
+            Some(0o640),
+            true,
+            Some((None, Some(want_mtime))),
+            Some(&expected_sha),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+        let meta = std::fs::metadata(&dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        }
+        assert_eq!(
+            meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_720_000_000
+        );
+        assert!(
+            !stage_dir.join(LOCAL_COMMIT_INTENT_LEAF).exists(),
+            "local commit-intent must be cleaned up after atomic rename + parent dir fsync"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_bulk_channel_v3_returns_err_on_non_ok_sftp_status() {
+        use russh_sftp::protocol::{Packet, Status, StatusCode, Version};
+
+        // P1-2: Verify `cancel_bulk_channel_v3` inspects the returned `Packet::Status` and
+        // returns `Err(SftpError::Status(Failure))` when the server fails to drain writes!
+        let (cli_io, mut srv_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let init = test_read_sftp_packet(&mut srv_io).await.unwrap();
+            assert!(matches!(init, Packet::Init(_)));
+            let mut exts = std::collections::HashMap::new();
+            exts.insert(BULK_CHANNEL_V3_EXT.to_owned(), "1".to_owned());
+            assert!(
+                test_write_sftp_packet(
+                    &mut srv_io,
+                    Packet::Version(Version {
+                        version: 3,
+                        extensions: exts,
+                    }),
+                )
+                .await
+            );
+
+            // First CANCEL -> server replies StatusCode::Failure (e.g. write drain timeout)
+            let p1 = test_read_sftp_packet(&mut srv_io).await.unwrap();
+            let id1 = p1.get_request_id();
+            assert!(
+                test_write_sftp_packet(
+                    &mut srv_io,
+                    Packet::Status(Status {
+                        id: id1,
+                        status_code: StatusCode::Failure,
+                        error_message: "write drain timeout".into(),
+                        language_tag: "en-US".into(),
+                    }),
+                )
+                .await
+            );
+
+            // Second CANCEL -> server replies StatusCode::Ok
+            let p2 = test_read_sftp_packet(&mut srv_io).await.unwrap();
+            let id2 = p2.get_request_id();
+            assert!(
+                test_write_sftp_packet(
+                    &mut srv_io,
+                    Packet::Status(Status {
+                        id: id2,
+                        status_code: StatusCode::Ok,
+                        error_message: String::new(),
+                        language_tag: "en-US".into(),
+                    }),
+                )
+                .await
+            );
+        });
+
+        let client = SftpClient::init(cli_io, Some(10)).await.unwrap();
+        assert!(client.has_bulk_channel_v3);
+        let err = client
+            .cancel_bulk_channel_v3(77)
+            .await
+            .expect_err("non-Ok SFTP status on V3 CANCEL MUST return Err");
+        assert!(
+            matches!(err, SftpError::Status(ref s) if s.status_code == StatusCode::Failure),
+            "expected SftpError::Status(Failure), got {err:?}"
+        );
+        client
+            .cancel_bulk_channel_v3(77)
+            .await
+            .expect("Ok SFTP status on V3 CANCEL must succeed");
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn reconcile_local_commit_intent_handles_idempotent_recovery_and_modified_dest_fail_closed() {
+        const PART_LEAF: &str = "data.part";
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("target-reconcile.bin");
+        let stage_dir = dir.path().join(".mh-stage-p17-rec");
+        let pinned = open_local_private_stage_dir_pinned(&stage_dir).unwrap();
+
+        // Case 1: Crash AFTER atomic rename, BEFORE `.mh-local-commit.intent` cleanup ->
+        // `reconcile_local_commit_intent` verifies exact `(dev, ino, len, whole_sha256)`,
+        // fsyncs parent dir, cleans intent, and returns `AlreadyCommitted`!
+        let payload = b"already-committed-v79-payload";
+        let sha = hex::encode(ring::digest::digest(&ring::digest::SHA256, payload).as_ref());
+        let mut part = pinned.open_private_file(PART_LEAF, true, true, true).unwrap();
+        part.write_all(payload).unwrap();
+        part.sync_all().unwrap();
+        #[cfg(unix)]
+        let (s_dev, s_ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let m = part.metadata().unwrap();
+            (m.dev(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let (s_dev, s_ino) = (0u64, 0u64);
+        drop(part);
+        let intent1 = LocalCommitIntentRecord {
+            status: "pending".into(),
+            staging_path: stage_dir.join(PART_LEAF).to_string_lossy().into_owned(),
+            destination_path: dst.to_string_lossy().into_owned(),
+            file_length: payload.len() as u64,
+            whole_sha256: Some(sha.clone()),
+            staging_dev: s_dev,
+            staging_ino: s_ino,
+            orig_dest_existed: false,
+            orig_dest_dev: 0,
+            orig_dest_ino: 0,
+            orig_dest_size: 0,
+            orig_dest_mtime_secs: 0,
+            orig_dest_mtime_nanos: 0,
+        };
+        write_private_atomic_in_stage(
+            &pinned,
+            LOCAL_COMMIT_INTENT_LEAF,
+            &serde_json::to_vec(&intent1).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(stage_dir.join(PART_LEAF), &dst).unwrap();
+
+        let rec1 = reconcile_local_commit_intent(&pinned, &dst).unwrap().unwrap();
+        assert_eq!(
+            rec1,
+            LocalIntentReconcileOutcome::AlreadyCommitted {
+                size: payload.len() as u64,
+                sha256: sha.clone(),
+            }
+        );
+        assert!(
+            !stage_dir.join(LOCAL_COMMIT_INTENT_LEAF).exists(),
+            "reconciled AlreadyCommitted must clean up intent"
+        );
+
+        // Case 2: Pending intent where destination is replaced concurrently by another writer ->
+        // MUST fail closed with `OutcomeUnknown`, preserve intent, AND refuse overwrite!
+        let orig_meta = std::fs::symlink_metadata(&dst).unwrap();
+        #[cfg(unix)]
+        let (o_dev, o_ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (orig_meta.dev(), orig_meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (o_dev, o_ino) = (0u64, 0u64);
+        let (o_ms, o_mn) = metadata_mtime_parts(&orig_meta);
+
+        let mut part2 = pinned.open_private_file(PART_LEAF, true, true, true).unwrap();
+        part2.write_all(b"retry-new-version").unwrap();
+        part2.sync_all().unwrap();
+        #[cfg(unix)]
+        let (s2_dev, s2_ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let m = part2.metadata().unwrap();
+            (m.dev(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let (s2_dev, s2_ino) = (0u64, 0u64);
+        let intent2 = LocalCommitIntentRecord {
+            status: "pending".into(),
+            staging_path: stage_dir.join(PART_LEAF).to_string_lossy().into_owned(),
+            destination_path: dst.to_string_lossy().into_owned(),
+            file_length: 17,
+            whole_sha256: Some(hex::encode(
+                ring::digest::digest(&ring::digest::SHA256, b"retry-new-version").as_ref(),
+            )),
+            staging_dev: s2_dev,
+            staging_ino: s2_ino,
+            orig_dest_existed: true,
+            orig_dest_dev: o_dev,
+            orig_dest_ino: o_ino,
+            orig_dest_size: orig_meta.len(),
+            orig_dest_mtime_secs: o_ms,
+            orig_dest_mtime_nanos: o_mn,
+        };
+        write_private_atomic_in_stage(
+            &pinned,
+            LOCAL_COMMIT_INTENT_LEAF,
+            &serde_json::to_vec(&intent2).unwrap(),
+        )
+        .unwrap();
+
+        // While destination still matches exact original pre-commit state -> SafeToRetry!
+        assert_eq!(
+            reconcile_local_commit_intent(&pinned, &dst).unwrap(),
+            Some(LocalIntentReconcileOutcome::SafeToRetry)
+        );
+
+        // Now another writer replaces `dst` concurrently!
+        let concurrent_tmp = dir.path().join("concurrent.tmp");
+        std::fs::write(&concurrent_tmp, b"concurrent-third-party-write").unwrap();
+        std::fs::rename(&concurrent_tmp, &dst).unwrap();
+
+        let rec_unknown = reconcile_local_commit_intent(&pinned, &dst).unwrap().unwrap();
+        assert!(
+            matches!(rec_unknown, LocalIntentReconcileOutcome::OutcomeUnknown(_)),
+            "concurrently modified destination MUST fail closed with OutcomeUnknown, got {rec_unknown:?}"
+        );
+        assert!(
+            stage_dir.join(LOCAL_COMMIT_INTENT_LEAF).exists(),
+            "OutcomeUnknown MUST preserve .mh-local-commit.intent"
+        );
+        // Attempting `commit_local_atomic_with_intent` MUST refuse to overwrite!
+        let commit_err = commit_local_atomic_with_intent(
+            part2,
+            &pinned,
+            PART_LEAF,
+            &dst,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert!(
+            commit_err.is_err(),
+            "commit_local_atomic_with_intent MUST refuse to overwrite concurrently modified destination"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"concurrent-third-party-write");
     }
 }

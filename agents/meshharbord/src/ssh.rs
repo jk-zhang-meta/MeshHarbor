@@ -1177,6 +1177,11 @@ pub(crate) mod sshd {
         pub session_secs: u64,
         pub resume_allowed: Option<bool>,
         pub key_list_auth: bool,
+        /// MeshHarbor v7.9.0 — whether this redeemed server grant authorizes `BulkProtocol::V3`
+        /// over HarborFabric split-TCP trunk via a revocable parent broker.
+        pub bulk_v3_allowed: bool,
+        /// Bounded server-issued `BulkV3Grant` (kept strictly in parent; NEVER exposed to child).
+        pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
     }
 
     impl ResolvedSessionPolicy {
@@ -1207,6 +1212,8 @@ pub(crate) mod sshd {
                 org_id,
                 principal_id,
                 resume_allowed,
+                bulk_v3_allowed,
+                bulk_v3_grant,
                 deadline,
             } = grant;
             // Three fields were spent BEFORE resolution, and that is their
@@ -1257,6 +1264,12 @@ pub(crate) mod sshd {
                 session_secs: clamped_secs,
                 resume_allowed,
                 key_list_auth: false,
+                bulk_v3_allowed: bulk_v3_allowed && bulk_v3_grant.is_some() && !one_command,
+                bulk_v3_grant: if bulk_v3_allowed && !one_command {
+                    bulk_v3_grant
+                } else {
+                    None
+                },
             }
         }
 
@@ -1292,6 +1305,8 @@ pub(crate) mod sshd {
                 session_secs: meshharbor_remote_control::models::ssh_limits::MAX_SESSION_SECS,
                 resume_allowed: None,
                 key_list_auth: true,
+                bulk_v3_allowed: false,
+                bulk_v3_grant: None,
             }
         }
 
@@ -2047,15 +2062,19 @@ pub(crate) mod sshd {
                 return Ok(());
             }
 
-            // Always sanitize bulk-channel env vars so daemon environment never
-            // leaks into sftp-server; populate ONLY for built-in `meshharbord
-            // sftp-server` when OS-TUN (v1) or kernel WG fast-lane `mh-kwg0` (v2)
-            // is active and both endpoints are valid same-family overlay IPs.
+            // Always sanitize daemon credentials AND bulk-channel env vars so
+            // long-lived tokens (`MESHHARBOR_FABRIC_TOKEN`, etc.) and broker env
+            // NEVER leak into built-in or OS `sftp-server` subprocesses (P0-4);
+            // populate bulk env ONLY for built-in `meshharbord sftp-server`!
+            crate::exec::sanitize_subprocess_credentials(&mut cmd);
             cmd.env_remove(crate::sftp_builtin::ENV_BULK_BIND_IP)
                 .env_remove(crate::sftp_builtin::ENV_BULK_PEER_IP)
                 .env_remove(crate::sftp_builtin::ENV_BULK_KWG_IFNAME)
                 .env_remove(crate::sftp_builtin::ENV_BULK_KWG_BIND_IP)
-                .env_remove(crate::sftp_builtin::ENV_BULK_KWG_PEER_IP);
+                .env_remove(crate::sftp_builtin::ENV_BULK_KWG_PEER_IP)
+                .env_remove(crate::bulk_v3_broker::ENV_BULK_V3_BROKER_ADDR)
+                .env_remove(crate::bulk_v3_broker::ENV_BULK_V3_BROKER_SECRET)
+                .env_remove(crate::bulk_v3_broker::ENV_BULK_V3_MAX_LANES);
             if builtin
                 && let Some((bind_ip, peer_ip)) =
                     super::resolve_sftp_bulk_ips(self.local_os_tun_ip, self.peer.ip())
@@ -2081,6 +2100,71 @@ pub(crate) mod sshd {
                         kwg_peer_ip.to_string(),
                     );
             }
+            // MeshHarbor v7.9.0 — spawn revocable parent authorization broker for built-in
+            // `meshharbord sftp-server` when the redeemed grant authorizes V3, local device is
+            // NOT contained, and `bulk_v3_enabled()` is on. When V3 is NOT authorized for a
+            // built-in session, spawn a minimal read-only file-guard broker (`max_lanes = 0`)
+            // so ordinary SFTP sessions STILL enforce daemon-wide cross-session V3 staging
+            // write exclusion (`IsFileWriteOwned`) while never advertising or enabling V3!
+            let v3_broker_handle = if builtin {
+                let authorized_broker = if policy.bulk_v3_allowed
+                    && !policy.one_command
+                    && !crate::bulk_v3_broker::is_bulk_v3_contained()
+                    && let Some(ref ssh_grant_id) = policy.grant_id
+                    && !ssh_grant_id.trim().is_empty()
+                    && let Some(ref v3_grant) = policy.bulk_v3_grant
+                {
+                    match crate::bulk_v3_broker::spawn_dest_parent_broker(
+                        crate::bulk_v3_broker::dest_acceptor_hub(),
+                        ssh_grant_id.clone(),
+                        v3_grant.clone(),
+                        self.cancellation(),
+                        policy.deadline,
+                    )
+                    .await
+                    {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            warn!(%e, "ssh: failed to spawn Bulk V3 destination parent broker; withholding V3");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let handle = match authorized_broker {
+                    Some(h) => Some(h),
+                    None => match crate::bulk_v3_broker::spawn_dest_file_guard_broker(
+                        crate::bulk_v3_broker::dest_acceptor_hub(),
+                        self.cancellation(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(e) => {
+                            warn!(%e, "ssh: failed to spawn read-only Bulk V3 file-guard broker");
+                            None
+                        }
+                    },
+                };
+                if let Some(ref h) = handle {
+                    cmd.env(
+                        crate::bulk_v3_broker::ENV_BULK_V3_BROKER_ADDR,
+                        h.addr.to_string(),
+                    )
+                    .env(
+                        crate::bulk_v3_broker::ENV_BULK_V3_BROKER_SECRET,
+                        &h.secret,
+                    )
+                    .env(
+                        crate::bulk_v3_broker::ENV_BULK_V3_MAX_LANES,
+                        h.max_lanes.to_string(),
+                    );
+                }
+                handle
+            } else {
+                None
+            };
 
             if self.cancellation().is_cancelled() {
                 return Ok(());
@@ -2152,6 +2236,9 @@ pub(crate) mod sshd {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    if let Some(ref b) = v3_broker_handle {
+                        b.mark_child_exited();
+                    }
                     let _ = handle
                         .extended_data(
                             channel,
@@ -2171,6 +2258,9 @@ pub(crate) mod sshd {
                 Err(error) => {
                     let kill = child.kill().await;
                     let reap = child.wait().await;
+                    if let Some(ref b) = v3_broker_handle {
+                        b.mark_child_exited();
+                    }
                     if kill.is_err() || reap.is_err() {
                         self.cleanup_errors
                             .lock()
@@ -2224,6 +2314,7 @@ pub(crate) mod sshd {
                 observed: false,
             };
             self.tasks.spawn(async move {
+                let _v3_broker = v3_broker_handle;
                 use tokio::io::AsyncReadExt;
                 let read = async {
                     let chunk_size = sftp_read_buf_size();
@@ -2287,6 +2378,9 @@ pub(crate) mod sshd {
                     }
                 };
                 evidence.mark_observed();
+                if let Some(ref b) = _v3_broker {
+                    b.mark_child_exited();
+                }
                 let _ = handle.exit_status_request(channel, status).await;
                 let _ = handle.eof(channel).await;
                 let _ = handle.close(channel).await;
@@ -5405,6 +5499,10 @@ pub struct Grant {
     pub principal_id: Option<String>,
     /// FR-141 — optional server policy override for persistent resumable SSH.
     pub resume_allowed: Option<bool>,
+    /// MeshHarbor v7.9.0 — whether this grant authorizes `BulkProtocol::V3`.
+    pub bulk_v3_allowed: bool,
+    /// MeshHarbor v7.9.0 — bounded server-issued Bulk V3 capability grant.
+    pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
     /// LOCAL deadline after which this grant is dead.
     ///
     /// Deliberately an `Instant` derived from arrival rather than the server's
@@ -5440,6 +5538,8 @@ impl Grant {
             org_id: None,
             principal_id: None,
             resume_allowed: Some(false),
+            bulk_v3_allowed: false,
+            bulk_v3_grant: None,
             deadline,
         }
     }
@@ -5805,6 +5905,10 @@ pub struct SshGrantAdmitInput {
     /// FR-141 — whether the server grant permits persistent resumable SSH PTYs.
     /// Must be `Some(true)` to open a grant-backed persistent PTY session.
     pub resume_allowed: Option<bool>,
+    /// MeshHarbor v7.9.0 — whether both ends & server grant authorize `BulkProtocol::V3`.
+    pub bulk_v3_allowed: bool,
+    /// MeshHarbor v7.9.0 — server-issued bounded Bulk V3 capability grant.
+    pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
 }
 
 /// Result of [`admit_grant`].
@@ -5843,6 +5947,8 @@ pub fn admit_grant(
         org_id,
         principal_id,
         resume_allowed,
+        bulk_v3_allowed,
+        bulk_v3_grant,
     } = input;
 
     // FR-129 — two-factor, checked before the grant is recorded or handed to
@@ -5894,6 +6000,8 @@ pub fn admit_grant(
                 org_id,
                 principal_id,
                 resume_allowed,
+                bulk_v3_allowed,
+                bulk_v3_grant,
             );
             match refusal {
                 Some((refused, why)) => {
@@ -5910,7 +6018,7 @@ pub fn admit_grant(
                 );
                 return SshGrantAdmitOutcome::Refused(SshGrantRefusal::SshDisabled);
             }
-            match record_grant_ex(
+            match record_grant_v3(
                 grant_id.clone(),
                 public_key,
                 caller.clone(),
@@ -5923,6 +6031,8 @@ pub fn admit_grant(
                 org_id,
                 principal_id,
                 resume_allowed,
+                bulk_v3_allowed,
+                bulk_v3_grant,
             ) {
                 Ok(()) => SshGrantAdmitOutcome::Recorded,
                 Err(e) => {
@@ -5948,6 +6058,8 @@ pub fn admit_grant(
             org_id,
             principal_id,
             resume_allowed,
+            bulk_v3_allowed,
+            bulk_v3_grant,
         );
         tracing::warn!(
             %grant_id, %caller,
@@ -5992,6 +6104,8 @@ mod fr139_ssh_admit_tests {
             org_id: None,
             principal_id: None,
             resume_allowed: Some(true),
+            bulk_v3_allowed: false,
+            bulk_v3_grant: None,
         };
 
         // 1. ssh_enabled=false -> SshDisabled.
@@ -6067,6 +6181,43 @@ pub fn record_grant_ex(
     principal_id: Option<String>,
     resume_allowed: Option<bool>,
 ) -> Result<(), GrantRejected> {
+    record_grant_v3(
+        grant_id,
+        public_key,
+        caller,
+        account_mode,
+        account,
+        consent_mode,
+        expires_at_ms,
+        session_secs,
+        one_command,
+        org_id,
+        principal_id,
+        resume_allowed,
+        false,
+        None,
+    )
+}
+
+/// Record an `rc:ssh.grant` with org/principal binding, FR-141 `resume_allowed`, and v7.9.0 `BulkV3Grant`.
+#[cfg(feature = "ssh-server")]
+#[allow(clippy::too_many_arguments)]
+pub fn record_grant_v3(
+    grant_id: String,
+    public_key: String,
+    caller: String,
+    account_mode: String,
+    account: Option<String>,
+    consent_mode: Option<meshharbor_remote_control::models::ConsentMode>,
+    expires_at_ms: u64,
+    session_secs: u64,
+    one_command: bool,
+    org_id: Option<String>,
+    principal_id: Option<String>,
+    resume_allowed: Option<bool>,
+    bulk_v3_allowed: bool,
+    bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
+) -> Result<(), GrantRejected> {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use meshharbor_remote_control::models::ssh_limits;
@@ -6101,6 +6252,8 @@ pub fn record_grant_ex(
         org_id,
         principal_id,
         resume_allowed,
+        bulk_v3_allowed,
+        bulk_v3_grant,
         deadline: Instant::now() + window,
     };
 
@@ -7331,6 +7484,8 @@ mod tests {
             org_id: None,
             principal_id: None,
             resume_allowed: None,
+            bulk_v3_allowed: false,
+            bulk_v3_grant: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
         }
     }

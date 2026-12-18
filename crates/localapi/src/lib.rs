@@ -1372,6 +1372,10 @@ pub struct ExternalPasswordState {
     pub max_permissions: Option<String>,
 }
 
+const fn default_bulk_v3_lanes() -> u8 {
+    1
+}
+
 /// A LocalAPI request. P1 exposed read-only verbs; P2b adds the (mutating)
 /// consent verbs. Adjacently tagged on `t`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1612,6 +1616,33 @@ pub enum Request {
         /// FR-129 — the person's two-factor code for a target that asks for one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         two_factor_code: Option<Secret>,
+    },
+    /// MeshHarbor v7.9.0 — plan a `BulkProtocol::V3` HarborFabric split-TCP trunk path
+    /// for an already-authorized origin SSH session (`session_ref`). Never carries `fabricd`
+    /// tokens or `grant_token`; re-verified against live containment on every call.
+    BulkV3Plan {
+        session_ref: String,
+        #[serde(default = "default_bulk_v3_lanes")]
+        requested_lanes: u8,
+    },
+    /// MeshHarbor v7.9.0 — dial and attach a single caller-initiated `BulkProtocol::V3`
+    /// trunk lane scoped to `session_ref`. Returns direct `unix_attach` when caller UID
+    /// matches daemon EUID, or an authenticated daemon-bridged `loopback_proxy` otherwise.
+    BulkV3OpenLane {
+        session_ref: String,
+        bundle_id: String,
+        lane_index: u8,
+        lane_count: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_hash_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounded_transfer_bytes: Option<u64>,
+    },
+    /// MeshHarbor v7.9.0 — explicitly tear down an active `BulkProtocol::V3` trunk flow
+    /// (`DELETE /v1/trunk/flows/{flow_id}`) owned by `session_ref`.
+    BulkV3CloseFlow {
+        session_ref: String,
+        flow_id: String,
     },
     /// FR-85 — start a LOCAL screen recording (the daemon spawns
     /// `meshharbord record`). Mutating, and the endpoint ACL is NOT the whole
@@ -2837,6 +2868,60 @@ pub enum Response {
         /// Target peer `100.126.x.y` fast-lane address installed on `kwg_ifname`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kwg_peer_ip: Option<String>,
+        /// MeshHarbor v7.9.0 — `true` when both ends and the server grant authorize
+        /// `BulkProtocol::V3` over HarborFabric split-TCP trunk.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bulk_v3_allowed: bool,
+        /// MeshHarbor v7.9.0 — server-authorized maximum parallel V3 lanes (`1..=8`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bulk_v3_max_lanes: Option<u8>,
+        /// MeshHarbor v7.9.0 — opaque daemon-local origin broker session reference
+        /// for `Request::BulkV3*` calls (never exposes `grant_token` or `fabricd` secrets).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bulk_v3_session_ref: Option<String>,
+    },
+    /// Answer to [`Request::BulkV3Plan`].
+    BulkV3Plan {
+        eligible: bool,
+        recommended_lanes: u8,
+        max_lanes: u8,
+        #[serde(default)]
+        effective_chain: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_hash_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Answer to [`Request::BulkV3OpenLane`].
+    BulkV3Lane {
+        flow_id: String,
+        /// `"unix_attach"` (same-UID direct UDS) or `"loopback_proxy"` (daemon-bridged `127.0.0.1:port`).
+        connect_kind: String,
+        /// Validated UDS path or loopback `127.0.0.1:<port>` address.
+        endpoint: String,
+        /// Single-use `HFT1-ATTACH` ticket for this lane (short-lived, scoped to `flow_id`).
+        attach_ticket: String,
+        /// Lowercase 64-hex endpoint channel binding `C` verified inside `BIND`.
+        channel_binding_hex: String,
+        attach_timeout_ms: u64,
+        route_generation: u64,
+        #[serde(default)]
+        effective_chain: Vec<String>,
+    },
+    /// Answer to [`Request::BulkV3CloseFlow`].
+    BulkV3Closed {
+        ok: bool,
+    },
+    /// Typed machine-readable error for [`Request::BulkV3Plan`] / [`Request::BulkV3OpenLane`],
+    /// preserving the exact distinction between hard security/policy/quota denial and
+    /// authorized fallback to V2/V1/SFTP.
+    BulkV3Error {
+        code: String,
+        hard_deny: bool,
+        allows_fallback: bool,
+        message: String,
     },
     /// FR-84 D4 — answer to [`Request::EncoderCaps`].
     EncoderCaps(EncoderCapsSummary),
@@ -4042,6 +4127,38 @@ pub trait LocalApiState: Send + Sync {
             message: "this node cannot originate SSH sessions (no server connection)".into(),
         }
     }
+    /// MeshHarbor v7.9.0 — plan an authorized `BulkProtocol::V3` trunk path.
+    async fn bulk_v3_plan(&self, _session_ref: &str, _requested_lanes: u8) -> Response {
+        Response::BulkV3Error {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: "bulk v3 trunk is not supported on this node".into(),
+        }
+    }
+    /// MeshHarbor v7.9.0 — open a caller-initiated `BulkProtocol::V3` trunk lane.
+    #[allow(clippy::too_many_arguments)]
+    async fn bulk_v3_open_lane(
+        &self,
+        _peer_uid: Option<u32>,
+        _session_ref: &str,
+        _bundle_id: &str,
+        _lane_index: u8,
+        _lane_count: u8,
+        _manifest_hash_hex: Option<&str>,
+        _bounded_transfer_bytes: Option<u64>,
+    ) -> Response {
+        Response::BulkV3Error {
+            code: "trunk_unavailable".into(),
+            hard_deny: false,
+            allows_fallback: true,
+            message: "bulk v3 trunk is not supported on this node".into(),
+        }
+    }
+    /// MeshHarbor v7.9.0 — close/revoke an active `BulkProtocol::V3` trunk flow.
+    async fn bulk_v3_close_flow(&self, _session_ref: &str, _flow_id: &str) -> Response {
+        Response::BulkV3Closed { ok: false }
+    }
     /// FR-85 — start a local recording. The console-user check has already
     /// passed when this is called ([`serve_connection_as`] enforces it).
     /// Default: this build has no recorder.
@@ -4611,6 +4728,9 @@ pub fn person_may(req: &Request) -> bool {
         // screen reaches the devices the machine's owner may reach by SSH —
         // the same seat this socket already trusts with consent answers.
         | Request::SshSession { .. }
+        | Request::BulkV3Plan { .. }
+        | Request::BulkV3OpenLane { .. }
+        | Request::BulkV3CloseFlow { .. }
         // Desktop companion liveness hello/bye: the companion on a Linux
         // system install or macOS root half connects to the person socket.
         | Request::CompanionHello { .. }
@@ -4753,12 +4873,16 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::EditInviteFeatures { .. }
         | Request::Devices { .. }
         | Request::Mesh { .. }
-        | Request::Peers => true,
+        | Request::Peers
+        // Tearing down an active Bulk V3 flow is always safe during containment.
+        | Request::BulkV3CloseFlow { .. } => true,
         // Strictly refused while contained: outbound remote origination,
         // network probing/forwarding, fleet/service/GPU discovery, VPN control,
         // saved profile/account mutations, invitations, diagnostics, logs,
         // recording mutations, and config/password mutations.
         Request::SshSession { .. }
+        | Request::BulkV3Plan { .. }
+        | Request::BulkV3OpenLane { .. }
         | Request::ExecRemote { .. }
         | Request::Ping { .. }
         | Request::Flows
@@ -4970,6 +5094,9 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
         | Request::SshSession { .. }
+        | Request::BulkV3Plan { .. }
+        | Request::BulkV3OpenLane { .. }
+        | Request::BulkV3CloseFlow { .. }
         | Request::RecordStart { .. }
         | Request::RecordStop
         | Request::RecordStatus
@@ -5323,6 +5450,34 @@ where
                         )
                         .await
                 }
+                Ok(Request::BulkV3Plan {
+                    session_ref,
+                    requested_lanes,
+                }) => state.bulk_v3_plan(&session_ref, requested_lanes).await,
+                Ok(Request::BulkV3OpenLane {
+                    session_ref,
+                    bundle_id,
+                    lane_index,
+                    lane_count,
+                    manifest_hash_hex,
+                    bounded_transfer_bytes,
+                }) => {
+                    state
+                        .bulk_v3_open_lane(
+                            peer.uid,
+                            &session_ref,
+                            &bundle_id,
+                            lane_index,
+                            lane_count,
+                            manifest_hash_hex.as_deref(),
+                            bounded_transfer_bytes,
+                        )
+                        .await
+                }
+                Ok(Request::BulkV3CloseFlow {
+                    session_ref,
+                    flow_id,
+                }) => state.bulk_v3_close_flow(&session_ref, &flow_id).await,
                 // FR-85 — recording. Reading state is open to every local client;
                 // starting, stopping and deleting are the console user's alone.
                 Ok(Request::RecordStatus) => state.record_status().await,
@@ -14099,6 +14254,9 @@ mod personal_system_status_tests {
                     kwg_ifname: None,
                     kwg_local_ip: None,
                     kwg_peer_ip: None,
+                    bulk_v3_allowed: false,
+                    bulk_v3_max_lanes: None,
+                    bulk_v3_session_ref: None,
                 }
             }
             async fn exec_remote(
@@ -14154,6 +14312,18 @@ mod personal_system_status_tests {
                 public_key: "ssh-ed25519 AAAA".into(),
                 session_secs: 60,
                 two_factor_code: None,
+            },
+            Request::BulkV3Plan {
+                session_ref: "sess-1".into(),
+                requested_lanes: 4,
+            },
+            Request::BulkV3OpenLane {
+                session_ref: "sess-1".into(),
+                bundle_id: "0123456789abcdef0123456789abcdef".into(),
+                lane_index: 0,
+                lane_count: 4,
+                manifest_hash_hex: None,
+                bounded_transfer_bytes: None,
             },
             Request::ExecRemote {
                 node: "prod-1".into(),

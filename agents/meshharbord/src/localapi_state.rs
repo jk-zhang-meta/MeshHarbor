@@ -1787,6 +1787,31 @@ impl DaemonState {
     }
 }
 
+/// Returns `true` ONLY when `(tenant_id, source_device_id)` matches an enabled, non-retired
+/// active enrollment on this daemon (P0-3).
+fn is_bulk_v3_enrollment_active(
+    state: &DaemonState,
+    tenant_id: &str,
+    source_device_id: &str,
+) -> bool {
+    if state.is_primary_retired() {
+        return false;
+    }
+    (state
+        .current_tenant_id()
+        .is_some_and(|tid| tid == tenant_id)
+        && state.current_node_id() == source_device_id)
+        || state
+            .orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r.enabled && r.tenant_id == tenant_id && r.agent_id == source_device_id
+                })
+            })
+}
+
 #[async_trait]
 impl LocalApiState for DaemonState {
     fn is_receive_only(&self) -> bool {
@@ -3639,6 +3664,35 @@ impl LocalApiState for DaemonState {
             (None, None, None)
         };
 
+        let current_config_rev = self.revisions_tx.borrow().config_rev;
+        let (bulk_v3_allowed, bulk_v3_max_lanes, bulk_v3_session_ref) = if answer.error.is_none()
+            && answer.bulk_v3_allowed
+            && !self.is_receive_only()
+            && !self.is_primary_retired()
+            && let Some(ref ssh_grant_id) = answer.grant_id
+            && !ssh_grant_id.trim().is_empty()
+            && let Some(grant) = answer.bulk_v3_grant
+        {
+            // P0-3: Verify grant matches a live, non-retired enrollment on this daemon
+            // before registering the origin session!
+            if !is_bulk_v3_enrollment_active(self, &grant.tenant_id, &grant.source_device_id) {
+                (false, None, None)
+            } else {
+                match crate::bulk_v3_broker::origin_broker().register_session(
+                    ssh_grant_id.clone(),
+                    grant,
+                    node,
+                    self.is_receive_only(),
+                    current_config_rev,
+                ) {
+                    Some((sess_ref, max_lanes)) => (true, Some(max_lanes), Some(sess_ref)),
+                    None => (false, None, None),
+                }
+            }
+        } else {
+            (false, None, None)
+        };
+
         Response::SshSession {
             request_id,
             node: node.to_string(),
@@ -3653,7 +3707,87 @@ impl LocalApiState for DaemonState {
             kwg_ifname,
             kwg_local_ip,
             kwg_peer_ip,
+            bulk_v3_allowed,
+            bulk_v3_max_lanes,
+            bulk_v3_session_ref,
         }
+    }
+
+    async fn bulk_v3_plan(&self, session_ref: &str, requested_lanes: u8) -> Response {
+        let broker = crate::bulk_v3_broker::origin_broker();
+        if let Some((tid, dev_id)) = broker.session_enrollment_identity(session_ref)
+            && !is_bulk_v3_enrollment_active(self, &tid, &dev_id)
+        {
+            broker
+                .revoke_session(session_ref, "active_enrollment_mismatch_or_retired")
+                .await;
+            return Response::BulkV3Error {
+                code: "authorization_revoked".to_owned(),
+                hard_deny: true,
+                allows_fallback: false,
+                message: "bulk v3 plan refused: daemon active enrollment changed or retired"
+                    .to_owned(),
+            };
+        }
+        let current_config_rev = self.revisions_tx.borrow().config_rev;
+        broker
+            .plan(
+                session_ref,
+                requested_lanes,
+                self.is_receive_only(),
+                self.is_primary_retired(),
+                current_config_rev,
+            )
+            .await
+    }
+
+    async fn bulk_v3_open_lane(
+        &self,
+        peer_uid: Option<u32>,
+        session_ref: &str,
+        bundle_id: &str,
+        lane_index: u8,
+        lane_count: u8,
+        manifest_hash_hex: Option<&str>,
+        bounded_transfer_bytes: Option<u64>,
+    ) -> Response {
+        let broker = crate::bulk_v3_broker::origin_broker();
+        if let Some((tid, dev_id)) = broker.session_enrollment_identity(session_ref)
+            && !is_bulk_v3_enrollment_active(self, &tid, &dev_id)
+        {
+            broker
+                .revoke_session(session_ref, "active_enrollment_mismatch_or_retired")
+                .await;
+            return Response::BulkV3Error {
+                code: "authorization_revoked".to_owned(),
+                hard_deny: true,
+                allows_fallback: false,
+                message: "bulk v3 lane open refused: daemon active enrollment changed or retired"
+                    .to_owned(),
+            };
+        }
+        let current_config_rev = self.revisions_tx.borrow().config_rev;
+        broker
+            .open_lane(
+                peer_uid,
+                session_ref,
+                bundle_id,
+                lane_index,
+                lane_count,
+                manifest_hash_hex,
+                bounded_transfer_bytes,
+                self.is_receive_only(),
+                self.is_primary_retired(),
+                current_config_rev,
+            )
+            .await
+    }
+
+    async fn bulk_v3_close_flow(&self, session_ref: &str, flow_id: &str) -> Response {
+        let ok = crate::bulk_v3_broker::origin_broker()
+            .close_flow(session_ref, flow_id)
+            .await;
+        Response::BulkV3Closed { ok }
     }
 
     /// FR-84 D5b — the devices this device may see, asked of the org's

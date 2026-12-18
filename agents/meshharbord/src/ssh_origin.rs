@@ -35,6 +35,11 @@ pub struct SshGrantAnswer {
     pub two_factor: Option<String>,
     /// FR-141 — whether the grant allows persistent resumable SSH PTYs.
     pub resume: bool,
+    /// MeshHarbor v7.9.0 — whether both ends & server grant authorize `BulkProtocol::V3`.
+    pub bulk_v3_allowed: bool,
+    /// MeshHarbor v7.9.0 — server-issued bounded Bulk V3 capability grant (kept daemon-internal;
+    /// NEVER forwarded verbatim over LocalAPI).
+    pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
 }
 
 type Pending = HashMap<String, oneshot::Sender<SshGrantAnswer>>;

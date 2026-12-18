@@ -165,6 +165,8 @@ pub async fn handle_agent_ssh_request(
         error: Some(msg),
         offline_cap: None,
         resume: false,
+        bulk_v3_allowed: false,
+        bulk_v3_grant: None,
     };
 
     // The origin's owner is the person whose permissions this runs under. A
@@ -240,6 +242,8 @@ pub async fn handle_agent_ssh_request(
         error,
         two_factor,
         resume,
+        bulk_v3_allowed,
+        bulk_v3_grant,
     } = res;
     // FR-139 — mint an offline SSH capability ONLY when:
     //   1. the online SSH grant succeeded (`error.is_none()`),
@@ -249,6 +253,11 @@ pub async fn handle_agent_ssh_request(
         maybe_mint_ssh_offline_cap(state, tenant_id, origin_agent_id, &agent, &caller.display).await
     } else {
         None
+    };
+
+    let (bulk_v3_allowed, bulk_v3_grant) = match (error.is_none(), bulk_v3_allowed, bulk_v3_grant) {
+        (true, true, Some(grant)) => (true, Some(grant)),
+        _ => (false, None),
     };
 
     let msg = ServerMsg::SshResponse {
@@ -262,9 +271,61 @@ pub async fn handle_agent_ssh_request(
         two_factor,
         offline_cap,
         resume,
+        bulk_v3_allowed,
+        bulk_v3_grant,
     };
     if reply_tx.try_send(msg).is_err() {
         warn!(%origin_agent_id, %request_id, "rc:ssh.response undeliverable — origin WS gone");
+    }
+}
+
+/// v7.9.0 (§4.6) — handle an authenticated agent's `rc:bulk_v3.revalidate`
+/// request for active lease renewal (`<= 15s`) or resume re-authorization.
+///
+/// The caller's `(tenant_id, caller_agent_id)` comes strictly from the
+/// authenticated WebSocket session (never from the wire payload). Replies
+/// immediately with [`ServerMsg::BulkV3RevalidateResult`].
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_agent_bulk_v3_revalidate(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    caller_agent_id: ObjectId,
+    request_id: String,
+    ssh_grant_id: String,
+    grant_token: String,
+    source_device_id: String,
+    destination_device_id: String,
+    expected_policy_epoch: u64,
+    is_resume: bool,
+    reply_tx: meshharbor_remote_control::session::ClientTx,
+) {
+    let outcome = crate::routes::agent_ssh::revalidate_bulk_v3_request(
+        state,
+        tenant_id,
+        caller_agent_id,
+        &ssh_grant_id,
+        &grant_token,
+        &source_device_id,
+        &destination_device_id,
+        expected_policy_epoch,
+        is_resume,
+    )
+    .await;
+    let msg = ServerMsg::BulkV3RevalidateResult {
+        request_id: request_id.clone(),
+        allowed: outcome.allowed,
+        policy_epoch: outcome.policy_epoch,
+        lease_ttl_secs: outcome.lease_ttl_secs,
+        expires_at_unix: outcome.expires_at_unix,
+        grant: outcome.grant,
+        reason: outcome.reason,
+    };
+    if reply_tx.try_send(msg).is_err() {
+        warn!(
+            %caller_agent_id,
+            %request_id,
+            "rc:bulk_v3.revalidate_result undeliverable — agent WS gone"
+        );
     }
 }
 
