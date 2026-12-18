@@ -47,7 +47,7 @@ flowchart LR
 | Source switch | `crates/modules/fleet/src/releases.rs` `cached()` | the one branch every release route goes through |
 | Scan | `crates/modules/fleet/src/local_releases.rs` | `<dir>/<tag>/<file>` → the same `AgentRelease` list GitHub produced; symlinks skipped, dot-entries skipped, tag/name token rules shared with the GitHub path |
 | Delivery | `crates/modules/fleet/src/release_delivery.rs` `Source::Local` + `local_response` | streams from disk under the GitHub path's bounds: the `.asc` must be paired, the scanned size must still hold, and a symlink swapped in after the scan is refused |
-| Anchor | `crates/tunnel-core/src/pgp_verify.rs` `PINNED_RELEASE_SIGNING_KEY` | replacement release signing subkey `8DA83F223C23F4EE02B86FF30CB5688FB46980E8`, certified by primary `B7CD4106EC3BE560C4B023E857ADA6182E5684DA` (2026-11-14) |
+| Anchor | `crates/tunnel-core/src/pgp_verify.rs` `PINNED_RELEASE_SIGNING_KEY` | replacement release signing subkey `C1C8755E7D7FAB495FEA70D59E801C82C6280A46`, certified by primary `01E81A1DA8FE2322671B4C9CA2B62EF3F63E8667` (2026-12-18) |
 | Updater | `agents/meshharbord/src/updater.rs` `download_asset` | the pinned `.asc` check on **every** platform (Windows previously used Authenticode) |
 | Publish | `scripts/release-local.sh` | signs, verifies against `scripts/signing/gpg/meshharbor-release-pubkey.asc`, then makes the tag visible in one atomic rename |
 
@@ -85,13 +85,14 @@ scripts/release-local.sh publish /srv/meshharbor-releases agent-v0.4.152 \
 On the server, mount the directory read-only into the container and set
 `MESHHARBOR__RELEASES__LOCAL_DIR` to the mount point.
 
-## The authorized one-time key move (2026-11-14)
+## The authorized key rotation (2026-12-18)
 
-The previous signing subkey `A323047747FA652D8D74BB709482E0B7193780A1`
-was unavailable. The user explicitly authorized a replacement key and a one-time
-controlled bootstrap. The new certify-only primary is
-`B7CD4106EC3BE560C4B023E857ADA6182E5684DA`; its signing subkey is
-`8DA83F223C23F4EE02B86FF30CB5688FB46980E8`. Only the public certificate and
+The 2026-11-14 signing subkey `8DA83F223C23F4EE02B86FF30CB5688FB46980E8`
+(primary `B7CD4106EC3BE560C4B023E857ADA6182E5684DA`) was lost during a WSL
+`AgentWork.vhdx` workspace reset. The user explicitly authorized a replacement
+key and a one-time controlled bootstrap. The new certify-only primary is
+`01E81A1DA8FE2322671B4C9CA2B62EF3F63E8667`; its signing subkey is
+`C1C8755E7D7FAB495FEA70D59E801C82C6280A46`. Only the public certificate and
 public proof signatures are committed. There is no overlap, trust-on-first-use,
 old-pin fallback, or disabled verification.
 
@@ -102,9 +103,10 @@ scope. Bootstrap alone does not prove built-in updates: a subsequent genuine
 next-version update must verify the new signature and pass its normal operational
 acceptance. Publishing new signatures cannot update old clients by itself.
 
-The secret key and passphrase stay in private, nonsynchronized signing storage,
-with a separately protected recovery backup, never in the repository, OneDrive
-or logs. No private-key locator or secret is part of these release documents.
+The secret key and passphrase stay in private, nonsynchronized signing storage
+with an independent off-host encrypted recovery backup, never in the repository,
+OneDrive or logs. No private-key locator or secret is part of these release
+documents.
 
 ## Verification record
 

@@ -31,20 +31,21 @@
 //!
 //! Key rotation requires a new binary: the pin is compiled in. Normally a
 //! release containing the new pin is signed by the still-held old key first.
-//! On 2026-11-14 the user explicitly authorized replacing the unavailable key
-//! and a one-time controlled bootstrap. There is NO overlap or disabled check:
-//! old-pin clients refuse new-key signatures until externally upgraded once.
+//! On 2026-12-18 the user explicitly authorized replacing the unavailable
+//! 2026-11-14 key and a one-time controlled bootstrap. There is NO overlap or
+//! disabled check: old-pin clients refuse new-key signatures until externally
+//! upgraded once.
 
 use anyhow::{Context, Result, bail};
 
 /// The ed25519 public point of the release SIGNING subkey, pinned.
 ///
-/// User-authorized replacement generated 2026-11-14. Signing subkey
-/// `8DA83F223C23F4EE02B86FF30CB5688FB46980E8` (key id `0CB5688FB46980E8`),
+/// User-authorized replacement generated 2026-12-18. Signing subkey
+/// `C1C8755E7D7FAB495FEA70D59E801C82C6280A46` (key id `9E801C82C6280A46`),
 /// certified by the certify-only primary
-/// `B7CD4106EC3BE560C4B023E857ADA6182E5684DA`. Secret material never enters
-/// this repository. This replaces the unavailable 2026-11-11 signing subkey
-/// `A323047747FA652D8D74BB709482E0B7193780A1`; no old-key overlap is possible.
+/// `01E81A1DA8FE2322671B4C9CA2B62EF3F63E8667`. Secret material never enters
+/// this repository. This replaces the unavailable 2026-11-14 signing subkey
+/// `8DA83F223C23F4EE02B86FF30CB5688FB46980E8`; no old-key overlap is possible.
 /// Existing clients require the explicitly authorized one-time controlled
 /// bootstrap, retaining their configuration, identity and installation scope.
 /// Subsequent built-in updates must pass this new pin normally.
@@ -54,8 +55,8 @@ use anyhow::{Context, Result, bail};
 /// `pinned_key_matches_committed_pubkey` re-derives this constant from that
 /// file so the two can never drift silently.
 pub const PINNED_RELEASE_SIGNING_KEY: [u8; 32] = [
-    0xd7, 0x4a, 0xba, 0xf1, 0x3e, 0xc3, 0x2b, 0x85, 0x2e, 0x6c, 0x56, 0x50, 0xcd, 0xf8, 0x36, 0x8d,
-    0xf9, 0x81, 0x00, 0x8c, 0x38, 0xd9, 0x9a, 0x62, 0x4f, 0x88, 0x43, 0xe7, 0x77, 0xc1, 0xa0, 0xd2,
+    0xfe, 0xdf, 0x04, 0x14, 0x78, 0x01, 0x96, 0x85, 0x3e, 0xd9, 0x4c, 0x28, 0xe1, 0xf7, 0x53, 0x1c,
+    0xdc, 0x55, 0xe8, 0x29, 0xb0, 0x4f, 0x1a, 0x98, 0xbb, 0x99, 0xb6, 0xdc, 0x54, 0xcd, 0x01, 0x8a,
 ];
 
 /// Verify `artifact` against the armored detached signature `asc`, using
@@ -363,17 +364,27 @@ LSPRvB0G9xGjssS7PG6iG4Tedn3r8g4=\n\
 =lGyI\n\
 -----END PGP SIGNATURE-----\n";
 
-    /// Public proof signed by the replacement subkey on 2026-11-14. Only
+    /// Public proof signed by the replacement subkey on 2026-12-18. Only
     /// message/signature bytes are fixtures; no secret material is embedded.
-    const PINNED_KEY_VECTOR_MSG: &[u8] = b"MeshHarbor authorized signing-key rotation 2026-11-14\n";
-    const PINNED_KEY_VECTOR_ASC: &str = "-----BEGIN PGP SIGNATURE-----\n\niHUEABYKAB0WIQSNqD8iPCP07gK4b/MMtWiPtGmA6AUCaviAewAKCRAMtWiPtGmA\n6HcyAQDHAnYiXcmTKwzct4XX+SMd2p7ZyPHoCanBoqK7DTqV1gEAjLKYQ0KrQuus\n8qSYQw7lxMhxnxkfssnmKSCkJ2vPyw4=\n=O6ux\n-----END PGP SIGNATURE-----\n";
-    const RESTORED_KEY_VECTOR_ASC: &str = "-----BEGIN PGP SIGNATURE-----\n\niHUEABYKAB0WIQSNqD8iPCP07gK4b/MMtWiPtGmA6AUCaviAfAAKCRAMtWiPtGmA\n6KLpAP0clocwdnWxhSUv7v6t1jdPmvzmMH2XSxYpr+tZGCkjeAD+KlZPZqzcY1Og\n3DIOGWop6adfpcURzze1+nu4PuVeigo=\n=pisj\n-----END PGP SIGNATURE-----\n";
-    const PREVIOUS_KEY_VECTOR_MSG: &[u8] = b"meshharbor release key vector v1\n";
+    const PINNED_KEY_VECTOR_MSG: &[u8] = b"MeshHarbor authorized signing-key rotation 2026-12-18\n";
+    const PINNED_KEY_VECTOR_ASC: &str = "-----BEGIN PGP SIGNATURE-----\n\n\
+iHUEABYKAB0WIQTByHVefX+rSV/qcNWegByCxigKRgUCayVYrAAKCRCegByCxigK\n\
+RlLiAQCXJyR7h7vJlr4yImW6wUK0IjvL1wX5GhUW1rdtfm45/wD/YaxTxpLJdtLr\n\
+a2dIt3Vyav4FRmXV95SMtj+FNOh/Zws=\n\
+=Nsbo\n\
+-----END PGP SIGNATURE-----\n";
+    const RESTORED_KEY_VECTOR_ASC: &str = "-----BEGIN PGP SIGNATURE-----\n\n\
+iHUEABYKAB0WIQTByHVefX+rSV/qcNWegByCxigKRgUCayVYrQAKCRCegByCxigK\n\
+RmOvAP9Q758B0ajD9q+uAEe4e6hbG2ZJ1gO54tAlzdsO4iCTHwEA4cpdPVIl0Caf\n\
+rUO2UQ4RMGtAELcRuuVJaFOp3nOLaAI=\n\
+=C+Du\n\
+-----END PGP SIGNATURE-----\n";
+    const PREVIOUS_KEY_VECTOR_MSG: &[u8] = b"MeshHarbor authorized signing-key rotation 2026-11-14\n";
     const PREVIOUS_KEY_VECTOR_ASC: &str = "-----BEGIN PGP SIGNATURE-----\n\n\
-iHUEABYKAB0WIQSjIwR3R/plLY10u3CUguC3GTeAoQUCavQ+kAAKCRCUguC3GTeA\n\
-oTanAQCgipHTlHg2sSt5z8ttM8+eZ+6GiMU0KhgqUaOB9MlZrAEAsISNQ1OBJTi/\n\
-aHdMs4RDcgWllsRLyXIIbRmg7WHb+AM=\n\
-=rEb1\n\
+iHUEABYKAB0WIQSNqD8iPCP07gK4b/MMtWiPtGmA6AUCaviAewAKCRAMtWiPtGmA\n\
+6HcyAQDHAnYiXcmTKwzct4XX+SMd2p7ZyPHoCanBoqK7DTqV1gEAjLKYQ0KrQuus\n\
+8qSYQw7lxMhxnxkfssnmKSCkJ2vPyw4=\n\
+=O6ux\n\
 -----END PGP SIGNATURE-----\n";
 
     #[test]
@@ -392,9 +403,9 @@ aHdMs4RDcgWllsRLyXIIbRmg7WHb+AM=\n\
     #[test]
     fn replacement_key_has_no_implicit_old_key_overlap() {
         let previous_key: [u8; 32] = [
-            0x64, 0x75, 0xda, 0xa9, 0x5a, 0xfc, 0xfa, 0x07, 0x2b, 0x53, 0x2e, 0x3b, 0xc9, 0x0f,
-            0xd3, 0x5e, 0xe1, 0x8e, 0x34, 0xab, 0xf8, 0x4d, 0xe8, 0xfe, 0x27, 0x87, 0x72, 0x3a,
-            0xe7, 0x80, 0x6d, 0xb1,
+            0xd7, 0x4a, 0xba, 0xf1, 0x3e, 0xc3, 0x2b, 0x85, 0x2e, 0x6c, 0x56, 0x50, 0xcd, 0xf8,
+            0x36, 0x8d, 0xf9, 0x81, 0x00, 0x8c, 0x38, 0xd9, 0x9a, 0x62, 0x4f, 0x88, 0x43, 0xe7,
+            0x77, 0xc1, 0xa0, 0xd2,
         ];
         verify_detached(PINNED_KEY_VECTOR_MSG, PINNED_KEY_VECTOR_ASC, &previous_key)
             .expect_err("old pin must refuse the replacement signature before bootstrap");
