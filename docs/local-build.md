@@ -236,6 +236,14 @@ build revision into evidence for those binaries. The patch-matching revision
 database during this migration’s verification and is **not established as the
 vendor build commit**. Patch matching alone does not establish the full build or release provenance.
 
+For the Windows archive ending in `-h264dec-aac.zip`, the SHA-256
+`0fae8efb11ca6be4e6b3d0ac55f2d980b1e4a5475671cb500fd17da55ec91f30`
+matches the upstream release. The [Windows run](https://github.com/roomler/roomler-ai/actions/runs/36323053988)
+used `084235c78f45f28267f1fc2f19a4dda5e800b6c1`. Its `build` job and NVENC
+patch match the [source archive](lgpl-relink.md#1-get-the-ffmpeg-corresponding-source)
+byte for byte. The archive adds a Linux arm64 option and job, and changes
+the Linux x64 NVENC headers from `n13.1.15.0` to `n12.1.14.0`.
+
 The offline assembler requires Python **3.11+** and supports the historical
 **n9.0.1** recipe family. Provide
 an explicit complete local **build repository** and the **actual vendor build

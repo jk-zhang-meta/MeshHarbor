@@ -27,7 +27,7 @@ Both halves are satisfied by publication, not by request:
 
 | §6(a) requires | Where it is |
 |---|---|
-| Complete source of **the Library** | [`vendored-ffmpeg-9.0.1`](https://github.com/jk-zhang-meta/MeshHarbor/releases/tag/vendored-ffmpeg-9.0.1) → `ffmpeg-<version>-corresponding-source.tar.xz` (upstream + every patch our builds apply + the full build recipe) |
+| Complete source of **the Library** | [`vendored-ffmpeg-9.0.1`](https://github.com/roomler/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1) → `ffmpeg-n9.0.1-corresponding-source.tar.xz` (upstream, project and vcpkg patches, Windows build recipe) |
 | The **"work that uses the Library"**, as **source code** | This repository. The agent is MPL-2.0; `agents/meshharbord` and every crate it depends on are public. |
 | Terms permitting modification and debugging | MPL-2.0 for our code; upstream licences for vendored crates |
 
@@ -70,16 +70,18 @@ tarball.
 ### 1. Get the FFmpeg corresponding source
 
 ```bash
-gh release download vendored-ffmpeg-9.0.1 --repo jk-zhang-meta/MeshHarbor \
-  --pattern 'ffmpeg-*-corresponding-source.tar.xz*'
+gh release download vendored-ffmpeg-9.0.1 --repo roomler/roomler-ai \
+  --pattern 'ffmpeg-n9.0.1-corresponding-source.tar.xz*' \
+  --pattern 'ffmpeg-n9.0.1-corresponding-source.inputs.txt'
+echo 'a0db60403b4d1a0e4532ad6f7698138dbc7cb4141e54eaa689c4fb657ba77db8  ffmpeg-n9.0.1-corresponding-source.tar.xz' | sha256sum -c -
 sha256sum -c ffmpeg-n9.0.1-corresponding-source.tar.xz.sha256
 tar xf ffmpeg-n9.0.1-corresponding-source.tar.xz
 ```
 
-You now have the upstream tarball, `patches/` (ours), `vcpkg-port-ffmpeg/` (the
-port the Windows build starts from) and `recipe/`, which contains the exact
-workflows that produced our binaries. To start from exactly the library we
-shipped on Linux, apply `patches/` first:
+The archive includes the upstream tarball, `patches/`, `vcpkg-port-ffmpeg/`
+and `recipe/`. Its Windows job matches the [verified Windows build](local-build.md#offline-lgpl-source-offer).
+Check the Linux recipe against the specific Linux binary before relinking.
+To apply the project patch on Linux, run
 
 ```bash
 tar xf ffmpeg-n9.0.1.tar.gz && cd FFmpeg-n9.0.1

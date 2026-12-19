@@ -48,13 +48,12 @@ the build if one appears.
 
 Item **(1)** is published in advance and needs no request:
 
-**<https://github.com/jk-zhang-meta/MeshHarbor/releases/tag/vendored-ffmpeg-9.0.1>**
-— asset `ffmpeg-<version>-corresponding-source.tar.xz`, containing the upstream
-tarball, every change our builds make to it, and the complete build recipe, with
-a SHA-256 sidecar. The changes are our own patches from
-[`.github/ffmpeg-patches/`](.github/ffmpeg-patches/) and the vcpkg `ffmpeg` port
-the Windows build starts from, with that port's own patches.
-Prepared offline with the [local corresponding-source procedure](docs/local-build.md#offline-lgpl-source-offer).
+**<https://github.com/roomler/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1>**
+— asset `ffmpeg-n9.0.1-corresponding-source.tar.xz`, with its `.sha256` sidecar
+and `ffmpeg-n9.0.1-corresponding-source.inputs.txt`. The archive includes
+the upstream tarball, the original NVENC patch, the vcpkg port and its
+patches, and the Windows build recipe. See the
+[verified Windows inputs](docs/local-build.md#offline-lgpl-source-offer).
 Existing published offers and their original build recipes remain available; local
 assembly alone does not establish binary provenance or publish a replacement.
 
