@@ -1804,6 +1804,29 @@ impl FabricClientError {
         self.is_business_not_found() || self.is_invalid_lease()
     }
 
+    /// Trunk endpoints also use authorization_revoked for an expired business.
+    /// Match the complete fabricd message for our business. A device, token or
+    /// policy revocation must never trigger recovery or an authorized fallback.
+    pub(crate) fn needs_trunk_re_register(&self, business_id: &str) -> bool {
+        let Self::Api {
+            status,
+            code,
+            message,
+        } = self
+        else {
+            return false;
+        };
+        match (*status, code.as_str()) {
+            (401, "invalid_lease") => true,
+            (404, "business_not_found") | (401, "authorization_revoked") => {
+                message == &format!("business `{business_id}` is not registered")
+                    || (*status == 401
+                        && message == &format!("business `{business_id}` lease has expired"))
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_generation_conflict(&self) -> bool {
         matches!(self, Self::Api { status: 409, code, .. } if code == "generation_conflict")
     }
@@ -2512,6 +2535,46 @@ mod unix_impl {
                 &body,
             )
             .await
+        }
+
+        /// Keep parallel lane RPCs outside op_lock. When they all report the
+        /// same stale lease, only the first caller should replace it.
+        async fn request_trunk<Req: Serialize, Resp: DeserializeOwned>(
+            &self,
+            path: &str,
+            business_id: &str,
+            payload: &Req,
+            timeout: Duration,
+        ) -> Result<Resp, FabricClientError> {
+            let lease = self.lease.lock().await.lease_id.clone();
+            let sent_lease = match lease {
+                Some(id) => id,
+                None => self.ensure_registered_inner().await?.lease_id,
+            };
+            let err = match self
+                .request_json_with_timeout("POST", path, payload, timeout)
+                .await
+            {
+                Err(err)
+                    if business_id == self.config.business_id
+                        && err.needs_trunk_re_register(business_id) =>
+                {
+                    err
+                }
+                other => return other,
+            };
+            {
+                let _op = self.op_lock.lock().await;
+                if self.shutting_down.load(Ordering::Acquire) {
+                    return Err(err);
+                }
+                let current = self.lease.lock().await.lease_id.clone();
+                if current.is_none_or(|id| id == sent_lease) {
+                    self.register_business_locked(true).await?;
+                }
+            }
+            self.request_json_with_timeout("POST", path, payload, timeout)
+                .await
         }
 
         async fn register_business_locked(
@@ -4157,7 +4220,11 @@ mod unix_impl {
             .await
         {
             Ok(resp) => Ok(resp),
-            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
+            Err(err)
+                if req.business_id == inner.config.business_id
+                    && err.needs_trunk_re_register(&req.business_id)
+                    && !inner.shutting_down.load(Ordering::Acquire) =>
+            {
                 let _ = inner.register_business_locked(true).await?;
                 inner
                     .request_json::<_, RegisterTrunkServiceResponse>(
@@ -4187,7 +4254,12 @@ mod unix_impl {
             return Err(FabricClientError::InvalidRequest(msg));
         }
         inner
-            .request_json("POST", "/v1/trunk/services/heartbeat", &req)
+            .request_trunk(
+                "/v1/trunk/services/heartbeat",
+                &req.business_id,
+                &req,
+                inner.config.io_timeout,
+            )
             .await
     }
 
@@ -4206,26 +4278,14 @@ mod unix_impl {
         if let Err(msg) = req.validate() {
             return Err(FabricClientError::InvalidRequest(msg));
         }
-        // Ensure business lease exists without holding op_lock across the RPC.
-        let needs_reg = inner.lease.lock().await.lease_id.is_none();
-        if needs_reg {
-            inner.ensure_registered_inner().await?;
-        }
-        match inner
-            .request_json::<_, PlanTrunkResponse>("POST", "/v1/trunk/plan", &req)
+        inner
+            .request_trunk(
+                "/v1/trunk/plan",
+                &req.business_id,
+                &req,
+                inner.config.io_timeout,
+            )
             .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
-                let _op = inner.op_lock.lock().await;
-                let _ = inner.register_business_locked(true).await?;
-                drop(_op);
-                inner
-                    .request_json::<_, PlanTrunkResponse>("POST", "/v1/trunk/plan", &req)
-                    .await
-            }
-            Err(err) => Err(err),
-        }
     }
 
     pub(super) async fn dial_trunk_unix(
@@ -4244,36 +4304,9 @@ mod unix_impl {
         if let Err(msg) = req.validate() {
             return Err(FabricClientError::InvalidRequest(msg));
         }
-        // Do NOT hold `op_lock` across `POST /v1/trunk/dial` so parallel lanes dial concurrently.
-        let needs_reg = inner.lease.lock().await.lease_id.is_none();
-        if needs_reg {
-            inner.ensure_registered_inner().await?;
-        }
-        match inner
-            .request_json_with_timeout::<_, DialTrunkResponse>(
-                "POST",
-                "/v1/trunk/dial",
-                &req,
-                timeout,
-            )
+        inner
+            .request_trunk("/v1/trunk/dial", &req.business_id, &req, timeout)
             .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(err) if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) => {
-                let _op = inner.op_lock.lock().await;
-                let _ = inner.register_business_locked(true).await?;
-                drop(_op);
-                inner
-                    .request_json_with_timeout::<_, DialTrunkResponse>(
-                        "POST",
-                        "/v1/trunk/dial",
-                        &req,
-                        timeout,
-                    )
-                    .await
-            }
-            Err(err) => Err(err),
-        }
     }
 
     pub(super) async fn accept_trunk_unix(
@@ -4294,7 +4327,7 @@ mod unix_impl {
         let rpc_timeout = Duration::from_millis(req.wait_timeout_ms.saturating_add(3_000))
             .max(inner.config.io_timeout);
         inner
-            .request_json_with_timeout("POST", "/v1/trunk/accept", &req, rpc_timeout)
+            .request_trunk("/v1/trunk/accept", &req.business_id, &req, rpc_timeout)
             .await
     }
 
@@ -9169,6 +9202,382 @@ mod tests {
             client.shutdown().await;
             ctrl_task.abort();
             let _ = data_task.await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn trunk_rpcs_auto_reregister_expired_business_but_hard_deny_real_auth_revocation() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::net::UnixListener;
+
+            let business_id = "meshharbor-bulk-v3";
+            let expired_unreg = FabricClientError::Api {
+                status: 401,
+                code: "authorization_revoked".into(),
+                message: "business `meshharbor-bulk-v3` is not registered".into(),
+            };
+            assert!(expired_unreg.needs_trunk_re_register(business_id));
+            assert!(!expired_unreg.needs_re_register());
+
+            let expired_lease = FabricClientError::Api {
+                status: 401,
+                code: "authorization_revoked".into(),
+                message: "business `meshharbor-bulk-v3` lease has expired".into(),
+            };
+            assert!(expired_lease.needs_trunk_re_register(business_id));
+            assert!(!expired_lease.needs_trunk_re_register("another-service"));
+            let missing = FabricClientError::Api {
+                status: 404,
+                code: "business_not_found".into(),
+                message: format!("business `{business_id}` is not registered"),
+            };
+            assert!(missing.needs_trunk_re_register(business_id));
+            assert!(!missing.needs_trunk_re_register("another-service"));
+
+            for real_deny_msg in [
+                "device is not registered",
+                "authorization lease has expired",
+                "business `another-service` is not registered",
+                "business `meshharbor-bulk-v3` lease has expired, policy denied",
+                "invalid auth token",
+                "missing_business_token",
+                "device is in receive-only containment",
+                "carrier policy denied",
+            ] {
+                let err = FabricClientError::Api {
+                    status: 401,
+                    code: "authorization_revoked".into(),
+                    message: real_deny_msg.into(),
+                };
+                assert!(
+                    !err.needs_trunk_re_register(business_id),
+                    "real auth denial `{real_deny_msg}` must NEVER be treated as unregistered business"
+                );
+                assert!(!err.needs_re_register());
+                assert!(err.is_trunk_hard_deny());
+                assert!(!err.allows_trunk_authorized_fallback());
+            }
+
+            // 2. Live UDS mock server simulating 60s business lease expiry on EVERY trunk RPC
+            //    (`plan_trunk`, `dial_trunk`, `register_trunk_service`, `accept_trunk`) followed
+            //    by automatic re-registration and success, PLUS verifying real `invalid auth token`
+            //    401 does NOT retry and returns hard-deny!
+            let dir = std::env::temp_dir().join(format!(
+                "mh-fabric-rereg-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctrl_sock = dir.join("fabricd.sock");
+            let data_sock = dir.join("trunk-data.sock");
+            let data_ep = format!("unix://{}", data_sock.display());
+
+            let reg_count = Arc::new(AtomicUsize::new(0));
+            let plan_hits = Arc::new(AtomicUsize::new(0));
+            let dial_hits = Arc::new(AtomicUsize::new(0));
+            let svc_hits = Arc::new(AtomicUsize::new(0));
+            let svc_hb_hits = Arc::new(AtomicUsize::new(0));
+            let acc_hits = Arc::new(AtomicUsize::new(0));
+            let bad_tok_hits = Arc::new(AtomicUsize::new(0));
+
+            let reg_c = Arc::clone(&reg_count);
+            let plan_c = Arc::clone(&plan_hits);
+            let dial_c = Arc::clone(&dial_hits);
+            let svc_c = Arc::clone(&svc_hits);
+            let svc_hb_c = Arc::clone(&svc_hb_hits);
+            let acc_c = Arc::clone(&acc_hits);
+            let bad_c = Arc::clone(&bad_tok_hits);
+            let data_ep_c = data_ep.clone();
+
+            let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+            let ctrl_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = ctrl_listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let expired_401 = (
+                        "401 Unauthorized",
+                        r#"{"code":"authorization_revoked","error":"business `meshharbor-bulk-v3` is not registered"}"#.to_owned(),
+                    );
+                    let (status, body) = if req.starts_with("GET /v1/health") {
+                        (
+                            "200 OK",
+                            r#"{"status":"ok","node_id":"hyonix-hk","version":"1.0.0","protocol":"v1","kernel_fastpath":true,"active_businesses":1,"active_routes":0}"#.to_owned(),
+                        )
+                    } else if req.starts_with("POST /v1/businesses/register") {
+                        let k = reg_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            format!(r#"{{"lease_id":"lease-{k}","ttl_secs":60}}"#),
+                        )
+                    } else if req.starts_with("POST /v1/trunk/plan") {
+                        if req.contains("\"dst_node_id\":\"real-auth-fail\"") {
+                            bad_c.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "401 Unauthorized",
+                                r#"{"code":"authorization_revoked","error":"invalid auth token"}"#
+                                    .to_owned(),
+                            )
+                        } else if plan_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            expired_401
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&PlanTrunkResponse {
+                                    eligible: true,
+                                    dst_node_id: "hyonix-sg".into(),
+                                    service_tag: "mh.cp.v3".into(),
+                                    mode: TrunkProtectionMode::E2eTls13,
+                                    selected: Some(TrunkPlannedPath {
+                                        manifest_id: "m:mh:hk-sg".into(),
+                                        manifest_hash_hex: "c".repeat(64),
+                                        effective_chain: vec![
+                                            "hyonix-hk".into(),
+                                            "hyonix-sg".into(),
+                                        ],
+                                        hop_count: 1,
+                                        recommended_cipher: TrunkCipherDto::Aes128Gcm,
+                                        recommended_lanes: 4,
+                                        max_lanes: 8,
+                                        est_rtt_ms: 35.0,
+                                        backup_only: false,
+                                        route_generation: 1,
+                                        graph_epoch: 1,
+                                        expires_at_ms: 4_102_444_800_000,
+                                    }),
+                                    alternates: vec![],
+                                    error_code: None,
+                                    reason: "ok".into(),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    } else if req.starts_with("POST /v1/trunk/dial") {
+                        if dial_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            expired_401
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&DialTrunkResponse {
+                                    flow_id: "flow-rereg-1".into(),
+                                    attach_endpoint: data_ep_c.clone(),
+                                    attach_ticket: "a".repeat(64),
+                                    route_generation: 1,
+                                    effective_chain: vec!["hyonix-hk".into(), "hyonix-sg".into()],
+                                    mode: TrunkProtectionMode::E2eTls13,
+                                    cipher: TrunkCipherDto::Aes128Gcm,
+                                    channel_binding_hex: "c".repeat(64),
+                                    attach_timeout_ms: 5000,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    } else if req.starts_with("POST /v1/trunk/services/register") {
+                        if svc_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            expired_401
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&RegisterTrunkServiceResponse {
+                                    service_id: "svc-rereg-1".into(),
+                                    service_tag: "mh.cp.v3".into(),
+                                    service_mapping_generation: 2,
+                                    one_shot: false,
+                                    ttl_secs: 30,
+                                    expires_at_ms: 4_102_444_800_000,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    } else if req.starts_with("POST /v1/trunk/services/heartbeat") {
+                        if svc_hb_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                "401 Unauthorized",
+                                r#"{"code":"authorization_revoked","error":"business `meshharbor-bulk-v3` lease has expired"}"#.to_owned(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&TrunkServiceHeartbeatResponse {
+                                    service_id: "svc-rereg-1".into(),
+                                    service_tag: "mh.cp.v3".into(),
+                                    service_mapping_generation: 2,
+                                    ttl_secs: 30,
+                                    expires_at_ms: 4_102_444_800_000,
+                                    active_flows: 0,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    } else if req.starts_with("POST /v1/trunk/accept") {
+                        if acc_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            expired_401
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&AcceptTrunkResponse {
+                                    flow_id: "flow-rereg-1".into(),
+                                    bundle_id: "11".repeat(16),
+                                    lane_index: 0,
+                                    lane_count: 1,
+                                    origin_node_id: "hyonix-hk".into(),
+                                    service_tag: "mh.cp.v3".into(),
+                                    mode: TrunkProtectionMode::E2eTls13,
+                                    cipher: TrunkCipherDto::Aes128Gcm,
+                                    channel_binding_hex: "c".repeat(64),
+                                    attach_endpoint: data_ep_c.clone(),
+                                    attach_ticket: "a".repeat(64),
+                                    attach_timeout_ms: 5000,
+                                    route_generation: 1,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    } else {
+                        ("200 OK", r#"{"ok":true}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+
+            let mut cfg = FabricClientConfig::for_socket(&ctrl_sock);
+            cfg.business_id = "meshharbor-bulk-v3".into();
+            let client = FabricClientHandle::detect_and_connect_with_config(cfg)
+                .await
+                .expect("connect to mock fabricd");
+            client
+                .ensure_registered()
+                .await
+                .expect("initial business registration");
+            assert_eq!(reg_count.load(Ordering::SeqCst), 1);
+
+            // Each trunk RPC hits 401 unregistered-business once, auto-re-registers, and succeeds!
+            let plan = client
+                .plan_trunk(PlanTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    dst_node_id: "hyonix-sg".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    preferred_cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    requested_lanes: 4,
+                    allow_backup_only: false,
+                })
+                .await
+                .expect("plan_trunk must recover after business lease expiry");
+            assert!(plan.eligible);
+            assert_eq!(plan_hits.load(Ordering::SeqCst), 2);
+
+            let dial = client
+                .dial_trunk(DialTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    dst_node_id: "hyonix-sg".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    bundle_id: "11".repeat(16),
+                    lane_index: 0,
+                    lane_count: 1,
+                    authorization_ref: "tok".into(),
+                    manifest_hash_hex: None,
+                    bounded_transfer_bytes: Some(1024),
+                    allow_backup_only: false,
+                })
+                .await
+                .expect("dial_trunk must recover after business lease expiry");
+            assert_eq!(dial.flow_id, "flow-rereg-1");
+            assert_eq!(dial_hits.load(Ordering::SeqCst), 2);
+
+            let svc = client
+                .register_trunk_service(RegisterTrunkServiceRequest {
+                    business_id: String::new(),
+                    tenant_id: "org-1".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    local_target: TrunkLocalTarget::AcceptPull,
+                    permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+                    max_lanes: 8,
+                    one_shot: false,
+                    ttl_secs: 30,
+                    authorization_ref: Some("tok".into()),
+                })
+                .await
+                .expect("register_trunk_service must recover after business lease expiry");
+            assert_eq!(svc.service_id, "svc-rereg-1");
+            assert_eq!(svc_hits.load(Ordering::SeqCst), 2);
+
+            let svc_hb = client
+                .heartbeat_trunk_service(TrunkServiceHeartbeatRequest {
+                    business_id: String::new(),
+                    service_id: svc.service_id.clone(),
+                    service_tag: "mh.cp.v3".into(),
+                    service_mapping_generation: 2,
+                })
+                .await
+                .expect("heartbeat_trunk_service must recover after business lease expiry");
+            assert_eq!(svc_hb.service_id, "svc-rereg-1");
+            assert_eq!(svc_hb_hits.load(Ordering::SeqCst), 2);
+
+            let acc = client
+                .accept_trunk(AcceptTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    service_id: svc.service_id,
+                    service_tag: "mh.cp.v3".into(),
+                    flow_id: None,
+                    wait_timeout_ms: 1000,
+                    authorization_ref: Some("tok".into()),
+                })
+                .await
+                .expect("accept_trunk must recover after business lease expiry");
+            assert_eq!(acc.flow_id, "flow-rereg-1");
+            assert_eq!(acc_hits.load(Ordering::SeqCst), 2);
+            // 1 initial + 5 automatic re-registrations!
+            assert_eq!(reg_count.load(Ordering::SeqCst), 6);
+
+            // Real `401 authorization_revoked: invalid auth token` MUST NOT retry or re-register!
+            let denied = client
+                .plan_trunk(PlanTrunkRequest {
+                    business_id: String::new(),
+                    tenant_id: Some("org-1".into()),
+                    dst_node_id: "real-auth-fail".into(),
+                    service_tag: "mh.cp.v3".into(),
+                    mode: TrunkProtectionMode::E2eTls13,
+                    preferred_cipher: TrunkCipherDto::Auto,
+                    traffic_class: TrafficClass::Bulk,
+                    requested_lanes: 4,
+                    allow_backup_only: false,
+                })
+                .await
+                .expect_err("real invalid auth token MUST fail closed");
+            assert!(denied.is_trunk_hard_deny());
+            assert!(!denied.allows_trunk_authorized_fallback());
+            assert!(!denied.needs_re_register());
+            assert_eq!(
+                bad_tok_hits.load(Ordering::SeqCst),
+                1,
+                "must NOT retry real auth denial"
+            );
+            assert_eq!(
+                reg_count.load(Ordering::SeqCst),
+                6,
+                "must NOT re-register on real auth denial"
+            );
+
+            client.shutdown().await;
+            ctrl_task.abort();
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

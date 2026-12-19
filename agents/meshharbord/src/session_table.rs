@@ -2372,19 +2372,34 @@ mod tests {
     /// how late its tick came (M2), so it names no exit itself.
     #[test]
     fn every_arm_of_the_connection_ends_through_the_table() {
-        let src = include_str!("signaling.rs");
-        let code = src.split("\nmod tests {").next().unwrap();
+        let code = signaling_code();
+        // Retirement can also end the connection on either side of the
+        // overlay start. Check those exits separately from the main loop.
+        let setup = connection_setup(&code);
+        let (before_start, after_start) = setup
+            .split_once("letstart=crate::overlay::maybe_start(")
+            .expect("overlay start during setup");
+        let shutdown = "peers.end_connection(ConnExit::Shutdown).await;";
+        for stage in [before_start, after_start] {
+            assert_eq!(stage.matches(shutdown).count(), 1);
+        }
+        let (_, after_setup) = code.split_once("drop(setup_stage);").unwrap();
+        assert_eq!(after_setup.matches(shutdown).count(), 1);
         for exit in ConnExit::ALL {
             let call = format!("end_connection(ConnExit::{exit:?})");
-            let arms = usize::from(exit != ConnExit::RxDeadline);
+            let arms = match exit {
+                ConnExit::RxDeadline => 0,
+                ConnExit::Shutdown => 3,
+                _ => 1,
+            };
             assert_eq!(
                 code.matches(&call).count(),
                 arms,
-                "{call} must be the arm's one call"
+                "{call} must run once in each matching arm"
             );
         }
         assert_eq!(
-            signaling_code()
+            code
                 .matches("end_connection(ConnExit::after_rx_deadline(Some(late)))")
                 .count(),
             1,
@@ -3211,12 +3226,17 @@ mod tests {
         );
         assert!(
             setup.contains("letstart=crate::overlay::maybe_start(")
-                && setup
-                    .contains("serving_kept(start,peers,side,kill_rx,idle_rx,&indicator).await"),
+                && setup.contains(
+                    "serving_kept(start,peers,side,kill_rx,idle_rx,&indicator)=>Some(tx),\
+                     _=wait_shutdown(&mutsetup_shutdown)=>None"
+                ),
             "the overlay starts while the kept sessions are served"
         );
         assert!(
-            setup.contains("serving_kept(dial,peers,side,kill_rx,idle_rx,&indicator).await"),
+            setup.contains(
+                "serving_kept(dial,peers,side,kill_rx,idle_rx,&indicator)=>Some(res),\
+                 _=wait_shutdown(&mutdial_shutdown)=>None"
+            ),
             "and so does the dial, whichever path to the centre it takes"
         );
     }

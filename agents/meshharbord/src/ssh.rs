@@ -2054,13 +2054,16 @@ pub(crate) mod sshd {
                 .stderr(std::process::Stdio::piped());
             // FR-97 P5b — in the person's home, where sshd starts `sftp-server`:
             // a client resolves every relative path against it.
-            if let Err(why) = crate::exec::apply_run_as_at_home(&mut cmd, &run_as) {
-                let _ = handle
-                    .extended_data(channel, 1, format!("meshharbor: {why}\r\n").into_bytes())
-                    .await;
-                let _ = handle.close(channel).await;
-                return Ok(());
-            }
+            let same_uid_child = match crate::exec::prepare_ssh_child(&mut cmd, &run_as) {
+                Ok(unchanged) => unchanged,
+                Err(why) => {
+                    let _ = handle
+                        .extended_data(channel, 1, format!("meshharbor: {why}\r\n").into_bytes())
+                        .await;
+                    let _ = handle.close(channel).await;
+                    return Ok(());
+                }
+            };
 
             // Always sanitize daemon credentials AND bulk-channel env vars so
             // long-lived tokens (`MESHHARBOR_FABRIC_TOKEN`, etc.) and broker env
@@ -2114,12 +2117,13 @@ pub(crate) mod sshd {
                     && !ssh_grant_id.trim().is_empty()
                     && let Some(ref v3_grant) = policy.bulk_v3_grant
                 {
-                    match crate::bulk_v3_broker::spawn_dest_parent_broker(
+                    match crate::bulk_v3_broker::spawn_dest_parent_broker_with_uid_mode(
                         crate::bulk_v3_broker::dest_acceptor_hub(),
                         ssh_grant_id.clone(),
                         v3_grant.clone(),
                         self.cancellation(),
                         policy.deadline,
+                        same_uid_child,
                     )
                     .await
                     {

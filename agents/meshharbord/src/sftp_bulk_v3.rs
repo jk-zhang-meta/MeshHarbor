@@ -21,20 +21,21 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use meshharbor_cli::cpcmd::cp::bulk_v3_wire::{
-    AbortCode, AbortPayload, BIND_FLAG_ACK, BULK_V3_CONSTRAINED_BLOCK_SIZE,
-    BULK_V3_CONSTRAINED_REORDER_RAM_BYTES, BULK_V3_ESTABLISH_DEADLINE,
-    BULK_V3_FIRST_PAYLOAD_DEADLINE, BULK_V3_IDLE_DEADLINE, BULK_V3_MAX_LANES,
-    BULK_V3_MAX_REORDER_RAM_BYTES, BULK_V3_NORMAL_BLOCK_SIZE, BULK_V3_OP_DOWNLOAD,
-    BULK_V3_OP_UPLOAD, BindPayload, BulkV3ArmReply, BulkV3ArmRequest, BulkV3ReorderWindow,
-    BulkV3TransferState, DATA_FLAG_FINAL_BLOCK, DRAIN_FLAG_ACK, DURABLE_FLAG_COMMITTED,
-    DURABLE_FLAG_VERIFIED, DrainPayload, DurablePayload, END_FLAG_HAS_WHOLE_SHA256, EndPayload,
-    FrameHeader, FrameType, HashSnapshotTracker, SenderWindowTracker, WrittenPayload,
+    AbortCode, AbortPayload, BIND_FLAG_ACK, BULK_V3_CHECKPOINT_INTERVAL,
+    BULK_V3_CONSTRAINED_BLOCK_SIZE, BULK_V3_CONSTRAINED_REORDER_RAM_BYTES,
+    BULK_V3_ESTABLISH_DEADLINE, BULK_V3_FIRST_PAYLOAD_DEADLINE, BULK_V3_IDLE_DEADLINE,
+    BULK_V3_MAX_LANES, BULK_V3_MAX_REORDER_RAM_BYTES, BULK_V3_NORMAL_BLOCK_SIZE,
+    BULK_V3_OP_DOWNLOAD, BULK_V3_OP_UPLOAD, BindPayload, BulkV3ArmReply, BulkV3ArmRequest,
+    BulkV3ReorderWindow, BulkV3TransferState, DATA_FLAG_FINAL_BLOCK, DRAIN_FLAG_ACK,
+    DURABLE_FLAG_COMMITTED, DURABLE_FLAG_VERIFIED, DrainPayload, DurablePayload,
+    END_FLAG_HAS_WHOLE_SHA256, EndPayload, FrameHeader, FrameType, HashSnapshotTracker,
+    SenderWindowTracker, SplittableLaneStream, WrittenPayload, bulk_v3_buffer_pool_capacity,
     checkpoint_bytes_for_window, ct_eq_32, decode_hex_32, read_frame_into, window_bytes_for_lanes,
     write_frame,
 };
 use rand::RngCore;
 use russh_sftp::protocol::StatusCode;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -375,12 +376,13 @@ pub(crate) async fn check_broker_authorized(broker: &DestBrokerClient) -> Result
         .map(|(max_lanes, _)| max_lanes)
 }
 
-/// Check live authorization and return `(max_lanes, remaining_monotonic_lease)` for
+/// Check live authorization and return `(max_lanes, monotonic_deadline)` for
 /// synchronous pre-rename deadline fencing inside the blocking commit thread (P0-3).
 pub(crate) async fn check_broker_authorized_with_lease(
     broker: &DestBrokerClient,
-) -> Result<(u8, Duration), (AbortCode, String)> {
-    interpret_broker_auth_reply(broker.call(DestBrokerCmd::CheckAuth).await)
+) -> Result<(u8, Instant), (AbortCode, String)> {
+    let requested_at = Instant::now();
+    interpret_broker_auth_reply(broker.call(DestBrokerCmd::CheckAuth).await, requested_at)
 }
 
 /// Execute an authoritative server-side `rc:bulk_v3.revalidate` round-trip via the revocable
@@ -389,13 +391,20 @@ pub(crate) async fn revalidate_broker_authorized(
     broker: &DestBrokerClient,
     is_resume: bool,
 ) -> Result<u8, (AbortCode, String)> {
-    interpret_broker_auth_reply(broker.call(DestBrokerCmd::RevalidateAuth { is_resume }).await)
-        .map(|(max_lanes, _)| max_lanes)
+    let requested_at = Instant::now();
+    interpret_broker_auth_reply(
+        broker
+            .call(DestBrokerCmd::RevalidateAuth { is_resume })
+            .await,
+        requested_at,
+    )
+    .map(|(max_lanes, _)| max_lanes)
 }
 
 fn interpret_broker_auth_reply(
     res: std::io::Result<DestBrokerResponse>,
-) -> Result<(u8, Duration), (AbortCode, String)> {
+    requested_at: Instant,
+) -> Result<(u8, Instant), (AbortCode, String)> {
     match res {
         Ok(DestBrokerResponse::Auth {
             authorized: true,
@@ -403,12 +412,16 @@ fn interpret_broker_auth_reply(
             remaining_lease_ms,
             ..
         }) => {
-            let rem = if remaining_lease_ms == 0 {
-                Duration::from_secs(15)
-            } else {
-                Duration::from_millis(remaining_lease_ms.min(15_000))
-            };
-            Ok((max_lanes.clamp(1, BULK_V3_MAX_LANES), rem))
+            // A relative lease cannot account for delayed delivery. Charge the entire
+            // round trip and keep one absolute deadline through the blocking rename.
+            let deadline = requested_at + Duration::from_millis(remaining_lease_ms.min(15_000));
+            if deadline <= Instant::now() {
+                return Err((
+                    AbortCode::AuthorizationRevoked,
+                    "broker lease exhausted before reply".into(),
+                ));
+            }
+            Ok((max_lanes.clamp(1, BULK_V3_MAX_LANES), deadline))
         }
         Ok(DestBrokerResponse::Auth {
             authorized: false,
@@ -746,6 +759,7 @@ pub(crate) async fn arm_bulk_v3_transfer(ctx: ArmTransferContext) -> Result<Bulk
                     lane_index,
                     lane_count,
                     channel_binding_hex,
+                    bridge_kind,
                     bridge_addr,
                     bridge_ticket,
                     attach_timeout_ms,
@@ -758,6 +772,7 @@ pub(crate) async fn arm_bulk_v3_transfer(ctx: ArmTransferContext) -> Result<Bulk
                     let conn_timeout =
                         Duration::from_millis(attach_timeout_ms.clamp(500, 10_000));
                     match DestBrokerClient::connect_bridge_lane(
+                        &bridge_kind,
                         &bridge_addr,
                         &bridge_ticket,
                         conn_timeout,
@@ -795,7 +810,7 @@ pub(crate) async fn arm_bulk_v3_transfer(ctx: ArmTransferContext) -> Result<Bulk
                     Box::pin(async move {
                         check_broker_authorized_with_lease(&b)
                             .await
-                            .map(|(_, rem)| rem)
+                            .map(|(_, deadline)| deadline)
                     })
                 });
                 let _ = run_upload_owner_on_streams(
@@ -831,7 +846,7 @@ pub(crate) async fn arm_bulk_v3_transfer(ctx: ArmTransferContext) -> Result<Bulk
                     Box::pin(async move {
                         check_broker_authorized_with_lease(&b)
                             .await
-                            .map(|(_, rem)| rem)
+                            .map(|(_, deadline)| deadline)
                     })
                 });
                 let _ = run_download_owner_on_streams(
@@ -891,7 +906,7 @@ pub(crate) struct BoundLaneTransport<S> {
 }
 
 pub(crate) type AuthRevalidateFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Duration, (AbortCode, String)>> + Send>,
+    Box<dyn std::future::Future<Output = Result<Instant, (AbortCode, String)>> + Send>,
 >;
 pub(crate) type AuthRevalidateFn = Arc<dyn Fn() -> AuthRevalidateFuture + Send + Sync>;
 
@@ -1134,7 +1149,7 @@ fn default_intent_status() -> String {
 }
 
 /// Complete durable commit-intent record persisted and `sync_all()`-flushed inside the
-/// private staging directory BEFORE atomic rename (§4.5 step 7 / P0-1), and atomically
+/// private staging directory BEFORE atomic rename (§4.5 step 8 / P0-1), and atomically
 /// transitioned to `status = "committed"` AFTER rename + destination parent-dir `fsync`
 /// succeed (protecting against lost-ACK retries overwriting a subsequently updated destination).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1342,7 +1357,7 @@ fn sha256_file_blocking(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Persist complete durable commit-intent record BEFORE rename (§4.5 step 7 / P0-1).
+/// Persist complete durable commit-intent record BEFORE rename (§4.5 step 8 / P0-1).
 pub(crate) fn persist_commit_intent(
     staging_file: &std::fs::File,
     staging_path: &Path,
@@ -1522,15 +1537,80 @@ async fn send_abort_frame<W: AsyncWrite + Unpin>(
     .await;
 }
 
+/// Bounded lock-free-friendly reusable block buffer pool eliminating per-block `mmap`/`munmap`
+/// and kernel page faults on 1-vCPU receivers while keeping peak RAM strictly bounded.
+struct ReusableBufPool {
+    free: StdMutex<Vec<Vec<u8>>>,
+    cap: usize,
+    block_size: usize,
+}
+
+impl ReusableBufPool {
+    fn new(cap: usize, block_size: usize) -> Self {
+        let mut v = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            v.push(vec![0u8; block_size]);
+        }
+        Self {
+            free: StdMutex::new(v),
+            cap,
+            block_size,
+        }
+    }
+
+    fn acquire(&self) -> Vec<u8> {
+        if let Ok(mut g) = self.free.lock()
+            && let Some(buf) = g.pop()
+        {
+            return buf;
+        }
+        vec![0u8; self.block_size]
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if buf.capacity() >= self.block_size
+            && buf.capacity() <= self.block_size.saturating_mul(2)
+            && let Ok(mut g) = self.free.lock()
+            && g.len() < self.cap
+        {
+            g.push(buf);
+        }
+    }
+}
+
+enum ReceivedUploadFrame {
+    Data {
+        offset: u64,
+        len: u32,
+        buf: Vec<u8>,
+    },
+    End {
+        flags: u8,
+        payload: Vec<u8>,
+    },
+    Drain {
+        payload: Vec<u8>,
+    },
+    Abort {
+        payload: Vec<u8>,
+    },
+    Fatal {
+        code: AbortCode,
+        reason: String,
+        send_abort: bool,
+    },
+}
+
 /// Execute the Upload Transfer Owner across caller-initiated lanes, including out-of-order
-/// block acceptance, ordered `ring` SHA-256 hashing, durable checkpoints, blocking-write
-/// join on freeze/cancel, and the exact §4.5 12-step atomic final commit sequence.
+/// block acceptance, ordered `ring` SHA-256 hashing, pipelined socket-read + `pwrite`,
+/// dedicated non-blocking async durable checkpoints, blocking-write join on freeze/cancel,
+/// and the exact §4.5 12-step atomic final commit sequence.
 pub(crate) async fn run_upload_owner_on_streams<S>(
     cfg: UploadOwnerConfig,
     lanes: Vec<BoundLaneTransport<S>>,
 ) -> Result<UploadOwnerOutcome, (AbortCode, String)>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableLaneStream,
 {
     if lanes.is_empty() {
         return Err((AbortCode::ProtocolError, "no upload lanes supplied".into()));
@@ -1557,51 +1637,199 @@ where
     let checkpoint_bytes = checkpoint_bytes_for_window(cfg.window_bytes, cfg.block_size);
     // Strict lock hierarchy (P1-1 / P1-4):
     //   `hash_coord` -> `window` (leaf lock, NEVER awaited while held)
-    //   `checkpoint_coord` -> `window` (leaf lock, released BEFORE `sync_data` + disk persist)
+    //   dedicated `cp_task` -> `window` (leaf lock, released BEFORE `sync_data` + disk persist)
     let hash_coord = Arc::new(Mutex::new(()));
-    let checkpoint_coord = Arc::new(Mutex::new(Instant::now()));
+    let cp_notify = Arc::new(Notify::new());
     let sender_end_sha = Arc::new(Mutex::new(None::<[u8; 32]>));
     let seen_lane_indices = Arc::new(Mutex::new(HashSet::<u8>::new()));
     let confirmed_end_lanes = Arc::new(Mutex::new(HashSet::<u8>::new()));
     let abort_reason: Arc<Mutex<Option<(AbortCode, String)>>> = Arc::new(Mutex::new(None));
     let owner_cancel = cfg.cancel.child_token();
+    let owner_drop_guard = owner_cancel.clone().drop_guard();
+    let cp_stop = owner_cancel.child_token();
     let staging_path_shared = Arc::new(cfg.staging_path.clone());
 
-    // Shared writer handles so the coordinator can broadcast the final COMMITTED DURABLE frame
-    // to ALL bound lanes after all lanes finished `END` and the 12-step atomic commit succeeded!
-    type SharedLaneWriters<S> = Arc<Mutex<Vec<Arc<Mutex<tokio::io::WriteHalf<S>>>>>>;
-    let lane_writers: SharedLaneWriters<S> = Arc::new(Mutex::new(Vec::with_capacity(lanes.len())));
+    let expected_lanes = lanes.len();
+    let constrained = cfg.block_size <= BULK_V3_CONSTRAINED_BLOCK_SIZE;
+    let buf_pool = Arc::new(ReusableBufPool::new(
+        bulk_v3_buffer_pool_capacity(expected_lanes, constrained),
+        cfg.block_size as usize,
+    ));
+
+    // Shared writer handles so the coordinator can emit periodic & final DURABLE / ABORT frames!
+    type SharedLaneWriters<S> = Arc<Mutex<Vec<Arc<Mutex<<S as SplittableLaneStream>::WriteHalf>>>>>;
+    let lane_writers: SharedLaneWriters<S> =
+        Arc::new(Mutex::new(Vec::with_capacity(expected_lanes)));
+    // Writers registered strictly AFTER `BIND_ACK` so periodic `DURABLE` never races `BIND_ACK`.
+    let bound_writers: SharedLaneWriters<S> =
+        Arc::new(Mutex::new(Vec::with_capacity(expected_lanes)));
+
+    // Dedicated non-blocking async checkpoint coordinator: runs `sync_data` + atomic sidecar
+    // persist + `DURABLE` emit completely off the receiver lanes' data path, and is cancelled
+    // and JOINED cleanly before Step 3 Freeze / Step 5 verification / Step 7 `sync_all()`!
+    let cp_task = {
+        let cp_win = Arc::clone(&window);
+        let cp_file = Arc::clone(&cfg.std_file);
+        let cp_stage = Arc::clone(&staging_path_shared);
+        let cp_writers = Arc::clone(&bound_writers);
+        let cp_abort = Arc::clone(&abort_reason);
+        let cp_owner_cancel = owner_cancel.clone();
+        let cp_stop_c = cp_stop.clone();
+        let cp_wake = Arc::clone(&cp_notify);
+        let cp_gen = cfg.transfer_generation;
+        let cp_total = cfg.total_size;
+        tokio::spawn(async move {
+            let mut last_cp = Instant::now();
+            loop {
+                if cp_stop_c.is_cancelled() {
+                    return;
+                }
+                let notified = cp_wake.notified();
+                tokio::select! {
+                    biased;
+                    _ = cp_stop_c.cancelled() => return,
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if cp_stop_c.is_cancelled() {
+                    return;
+                }
+                let frozen_snap = {
+                    let w_guard = cp_win.lock().await;
+                    let h_end = w_guard.hashed_end();
+                    let d_end = w_guard.durable_offset();
+                    let adv_bytes = h_end.saturating_sub(d_end);
+                    if h_end > d_end
+                        && h_end < cp_total
+                        && w_guard.is_legal_checkpoint_offset(h_end)
+                        && (adv_bytes >= checkpoint_bytes
+                            || last_cp.elapsed() >= BULK_V3_CHECKPOINT_INTERVAL)
+                    {
+                        Some(w_guard.current_sha256_snapshot())
+                    } else {
+                        None
+                    }
+                };
+                let Some((snap_off, snap_sha)) = frozen_snap else {
+                    continue;
+                };
+                let f_sync = Arc::clone(&cp_file);
+                let sp = Arc::clone(&cp_stage);
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    f_sync.sync_data()?;
+                    persist_receiver_checkpoint_atomic(&sp, cp_gen, snap_off, &snap_sha)?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+                match persist_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        record_abort(
+                            &cp_abort,
+                            &cp_owner_cancel,
+                            AbortCode::IoError,
+                            &format!("durable checkpoint sync/persist failed: {e}"),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(e) => {
+                        record_abort(
+                            &cp_abort,
+                            &cp_owner_cancel,
+                            AbortCode::IoError,
+                            &format!("durable checkpoint task join failed: {e}"),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                let dp_res = cp_win
+                    .lock()
+                    .await
+                    .mark_durable_snapshot(snap_off, snap_sha);
+                last_cp = Instant::now();
+                match dp_res {
+                    Ok(dp) => {
+                        if cp_stop_c.is_cancelled() || cp_owner_cancel.is_cancelled() {
+                            return;
+                        }
+                        let maybe_wr = cp_writers.lock().await.first().cloned();
+                        if let Some(wr) = maybe_wr {
+                            let dp_bytes = dp.encode();
+                            let dh = FrameHeader::new(
+                                FrameType::Durable,
+                                0,
+                                dp_bytes.len() as u32,
+                                cp_gen,
+                                dp.verified_offset,
+                            );
+                            let mut w = wr.lock().await;
+                            // Never interrupt an in-progress `write_frame` on normal `cp_stop_c`
+                            // (that would leave a partial frame before final `DURABLE`); only
+                            // abort mid-write on global `cp_owner_cancel`!
+                            let write_ok = tokio::select! {
+                                biased;
+                                _ = cp_owner_cancel.cancelled() => true,
+                                res = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, async {
+                                    write_frame(&mut *w, &dh, &dp_bytes).await?;
+                                    w.flush()
+                                        .await
+                                        .map_err(meshharbor_cli::cpcmd::cp::bulk_v3_wire::BulkV3FrameError::Io)
+                                }) => matches!(res, Ok(Ok(()))),
+                            };
+                            if !write_ok && !cp_owner_cancel.is_cancelled() {
+                                record_abort(
+                                    &cp_abort,
+                                    &cp_owner_cancel,
+                                    AbortCode::IoError,
+                                    "failed sending DURABLE",
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        record_abort(&cp_abort, &cp_owner_cancel, AbortCode::ProtocolError, &e)
+                            .await;
+                        return;
+                    }
+                }
+            }
+        })
+    };
 
     // Track all blocking disk writes across all lanes so freeze/abort ALWAYS joins them!
     let blocking_writes = Arc::new(Mutex::new(JoinSet::<Result<(), (AbortCode, String)>>::new()));
 
     let mut lane_tasks = JoinSet::new();
-    let expected_lanes = lanes.len();
 
     for lane in lanes {
         let win = Arc::clone(&window);
         let h_coord = Arc::clone(&hash_coord);
-        let cp_coord = Arc::clone(&checkpoint_coord);
+        let cp_wake = Arc::clone(&cp_notify);
         let end_sha = Arc::clone(&sender_end_sha);
         let seen_idx = Arc::clone(&seen_lane_indices);
         let ended_idx = Arc::clone(&confirmed_end_lanes);
         let abort_slot = Arc::clone(&abort_reason);
         let cancel = owner_cancel.clone();
         let file = Arc::clone(&cfg.std_file);
-        let stage_path = Arc::clone(&staging_path_shared);
         let writers_ref = Arc::clone(&lane_writers);
+        let bound_writers_ref = Arc::clone(&bound_writers);
         let writes_set = Arc::clone(&blocking_writes);
+        let pool = Arc::clone(&buf_pool);
         let generation = cfg.transfer_generation;
         let block_size = cfg.block_size;
-        let total_size = cfg.total_size;
         let bind_token = cfg.bind_token;
 
         lane_tasks.spawn(async move {
-            let (mut rd, wr_raw) = tokio::io::split(lane.stream);
+            // Lock-free split eliminating `BiLock` contention on Unix/TCP sockets!
+            let (mut rd, wr_raw) = lane.stream.into_split_halves();
             let wr = Arc::new(Mutex::new(wr_raw));
             writers_ref.lock().await.push(Arc::clone(&wr));
 
-            let mut buf = Vec::with_capacity(block_size as usize);
+            let mut bind_buf = Vec::with_capacity(256);
 
             // 1. Authenticate `BIND` frame within establish deadline.
             let bind_hdr = match tokio::select! {
@@ -1609,7 +1837,7 @@ where
                 _ = cancel.cancelled() => return,
                 res = tokio::time::timeout(
                     BULK_V3_ESTABLISH_DEADLINE,
-                    read_frame_into(&mut rd, block_size, &mut buf),
+                    read_frame_into(&mut rd, block_size, &mut bind_buf),
                 ) => res,
             } {
                 Ok(Ok(h)) => h,
@@ -1626,7 +1854,7 @@ where
                 record_abort(&abort_slot, &cancel, AbortCode::ProtocolError, "invalid BIND header").await;
                 return;
             }
-            let bind = match BindPayload::decode(&buf) {
+            let bind = match BindPayload::decode(&bind_buf) {
                 Ok(b) => b,
                 Err(e) => {
                     let mut w = wr.lock().await;
@@ -1674,89 +1902,192 @@ where
                     return;
                 }
             }
+            bound_writers_ref.lock().await.push(Arc::clone(&wr));
 
-            // 2. Receive framed `DATA` / `DRAIN` / `END` / `ABORT` loop.
-            let mut saw_first_frame = false;
-            loop {
-                let timeout = if saw_first_frame {
-                    BULK_V3_IDLE_DEADLINE
-                } else {
-                    BULK_V3_FIRST_PAYLOAD_DEADLINE
-                };
-                let frame_hdr = match tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    res = tokio::time::timeout(
-                        timeout,
-                        read_frame_into(&mut rd, block_size, &mut buf),
-                    ) => res,
-                } {
-                    Ok(Ok(h)) => h,
-                    Ok(Err(e)) => {
-                        let mut w = wr.lock().await;
-                        send_abort_frame(&mut *w, generation, AbortCode::ProtocolError, &e.to_string()).await;
-                        record_abort(&abort_slot, &cancel, AbortCode::ProtocolError, &e.to_string()).await;
+            // 2. Cancel-safe 2-slot pipelined socket reader -> disk pwrite + hash + WRITTEN consumer!
+            //    Reader exclusively owns `rd` (never cancelled mid-frame except on global cancel),
+            //    reading ahead 1–2 pooled 512 KiB blocks concurrently while `pwrite` runs on disk.
+            let (frame_tx, mut frame_rx) = mpsc::channel::<ReceivedUploadFrame>(2);
+            let rd_cancel = cancel.clone();
+            let rd_pool = Arc::clone(&pool);
+            let reader_handle = tokio::spawn(async move {
+                let mut saw_first_frame = false;
+                loop {
+                    let timeout = if saw_first_frame {
+                        BULK_V3_IDLE_DEADLINE
+                    } else {
+                        BULK_V3_FIRST_PAYLOAD_DEADLINE
+                    };
+                    let mut buf = rd_pool.acquire();
+                    let frame_hdr = match tokio::select! {
+                        biased;
+                        _ = rd_cancel.cancelled() => {
+                            rd_pool.recycle(buf);
+                            return;
+                        }
+                        res = tokio::time::timeout(
+                            timeout,
+                            read_frame_into(&mut rd, block_size, &mut buf),
+                        ) => res,
+                    } {
+                        Ok(Ok(h)) => h,
+                        Ok(Err(e)) => {
+                            rd_pool.recycle(buf);
+                            tokio::select! {
+                                biased;
+                                _ = rd_cancel.cancelled() => {}
+                                _ = frame_tx.send(ReceivedUploadFrame::Fatal {
+                                    code: AbortCode::ProtocolError,
+                                    reason: e.to_string(),
+                                    send_abort: true,
+                                }) => {}
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            rd_pool.recycle(buf);
+                            tokio::select! {
+                                biased;
+                                _ = rd_cancel.cancelled() => {}
+                                _ = frame_tx.send(ReceivedUploadFrame::Fatal {
+                                    code: AbortCode::IoError,
+                                    reason: "upload lane idle timeout".into(),
+                                    send_abort: false,
+                                }) => {}
+                            }
+                            return;
+                        }
+                    };
+                    saw_first_frame = true;
+
+                    if frame_hdr.transfer_generation != generation {
+                        rd_pool.recycle(buf);
+                        tokio::select! {
+                            biased;
+                            _ = rd_cancel.cancelled() => {}
+                            _ = frame_tx.send(ReceivedUploadFrame::Fatal {
+                                code: AbortCode::StaleGeneration,
+                                reason: "generation mismatch".into(),
+                                send_abort: true,
+                            }) => {}
+                        }
                         return;
                     }
-                    Err(_) => {
-                        record_abort(&abort_slot, &cancel, AbortCode::IoError, "upload lane idle timeout").await;
+
+                    let (msg, stop_after) = match frame_hdr.frame_type {
+                        FrameType::Data => (
+                            ReceivedUploadFrame::Data {
+                                offset: frame_hdr.file_offset,
+                                len: frame_hdr.payload_length,
+                                buf,
+                            },
+                            false,
+                        ),
+                        FrameType::End => (
+                            ReceivedUploadFrame::End {
+                                flags: frame_hdr.flags,
+                                payload: buf,
+                            },
+                            true,
+                        ),
+                        FrameType::Drain => (ReceivedUploadFrame::Drain { payload: buf }, true),
+                        FrameType::Abort => (ReceivedUploadFrame::Abort { payload: buf }, true),
+                        _ => {
+                            rd_pool.recycle(buf);
+                            (
+                                ReceivedUploadFrame::Fatal {
+                                    code: AbortCode::ProtocolError,
+                                    reason: "unexpected frame on upload lane".into(),
+                                    send_abort: true,
+                                },
+                                true,
+                            )
+                        }
+                    };
+                    let sent = tokio::select! {
+                        biased;
+                        _ = rd_cancel.cancelled() => false,
+                        res = frame_tx.send(msg) => res.is_ok(),
+                    };
+                    if !sent || stop_after {
                         return;
                     }
-                };
-                saw_first_frame = true;
-
-                if frame_hdr.transfer_generation != generation {
-                    let mut w = wr.lock().await;
-                    send_abort_frame(&mut *w, generation, AbortCode::StaleGeneration, "generation mismatch").await;
-                    record_abort(&abort_slot, &cancel, AbortCode::StaleGeneration, "generation mismatch").await;
-                    return;
                 }
+            });
 
-                match frame_hdr.frame_type {
-                    FrameType::Data => {
-                        let off = frame_hdr.file_offset;
-                        let payload_len = frame_hdr.payload_length;
+            let mut recycled_scratch: Vec<Vec<u8>> = Vec::with_capacity(8);
+            loop {
+                let maybe_frame = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    item = frame_rx.recv() => item,
+                };
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                match frame {
+                    ReceivedUploadFrame::Data {
+                        offset: off,
+                        len: payload_len,
+                        buf: data_owned,
+                    } => {
                         if let Err(rej) = win
                             .lock()
                             .await
                             .validate_and_reserve_block(generation, off, payload_len)
                         {
+                            pool.recycle(data_owned);
                             let msg = rej.to_string();
                             let mut w = wr.lock().await;
                             send_abort_frame(&mut *w, generation, AbortCode::ProtocolError, &msg).await;
                             record_abort(&abort_slot, &cancel, AbortCode::ProtocolError, &msg).await;
-                            return;
+                            break;
                         }
 
-                        // Move data into tracked blocking `pwrite` task.
-                        let data_owned = std::mem::take(&mut buf);
+                        // Tracked blocking `pwrite` overlaps with `reader_handle` reading next blocks!
+                        // Continuously reap completed `JoinSet` entries (P1-8) so bookkeeping stays
+                        // O(lane_count) even on multi-TiB transfers while preserving final drainage!
                         let file_w = Arc::clone(&file);
                         let write_res = {
                             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                             let handle_file = Arc::clone(&file_w);
-                            writes_set.lock().await.spawn(async move {
-                                let res = tokio::task::spawn_blocking(move || {
-                                    pwrite_all_blocking(&handle_file, off, &data_owned)?;
-                                    Ok::<Vec<u8>, std::io::Error>(data_owned)
-                                })
-                                .await;
-                                match res {
-                                    Ok(Ok(ret_buf)) => {
-                                        let _ = done_tx.send(Ok(ret_buf));
-                                        Ok(())
-                                    }
-                                    Ok(Err(e)) => {
-                                        let msg = format!("staging pwrite failed at {off}: {e}");
-                                        let _ = done_tx.send(Err((AbortCode::IoError, msg.clone())));
-                                        Err((AbortCode::IoError, msg))
-                                    }
-                                    Err(e) => {
-                                        let msg = format!("staging pwrite task panicked: {e}");
-                                        let _ = done_tx.send(Err((AbortCode::IoError, msg.clone())));
-                                        Err((AbortCode::IoError, msg))
+                            let mut reaped_err: Option<(AbortCode, String)> = None;
+                            {
+                                let mut ws = writes_set.lock().await;
+                                while let Some(done) = ws.try_join_next() {
+                                    if let Ok(Err(e)) = done
+                                        && reaped_err.is_none()
+                                    {
+                                        reaped_err = Some(e);
                                     }
                                 }
-                            });
+                                ws.spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        pwrite_all_blocking(&handle_file, off, &data_owned)?;
+                                        Ok::<Vec<u8>, std::io::Error>(data_owned)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(ret_buf)) => {
+                                            let _ = done_tx.send(Ok(ret_buf));
+                                            Ok(())
+                                        }
+                                        Ok(Err(e)) => {
+                                            let msg = format!("staging pwrite failed at {off}: {e}");
+                                            let _ = done_tx.send(Err((AbortCode::IoError, msg.clone())));
+                                            Err((AbortCode::IoError, msg))
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("staging pwrite task panicked: {e}");
+                                            let _ = done_tx.send(Err((AbortCode::IoError, msg.clone())));
+                                            Err((AbortCode::IoError, msg))
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some((code, msg)) = reaped_err {
+                                record_abort(&abort_slot, &cancel, code, &msg).await;
+                            }
                             done_rx.await
                         };
 
@@ -1767,29 +2098,38 @@ where
                                 let mut w = wr.lock().await;
                                 send_abort_frame(&mut *w, generation, code, &msg).await;
                                 record_abort(&abort_slot, &cancel, code, &msg).await;
-                                return;
+                                break;
                             }
                             Err(_) => {
                                 win.lock().await.release_failed_block(off);
                                 record_abort(&abort_slot, &cancel, AbortCode::Cancelled, "write cancelled").await;
-                                return;
+                                break;
                             }
                         };
 
-                        // Record written block & advance ordered `ring` SHA-256.
-                        // P1-4: Evicted out-of-order ranges stay inside `window` and are drained
-                        // exclusively by `drain_evicted_disk_rehash(&h_coord, ...)` in strict order!
-                        let advance = win.lock().await.record_written_block(off, written_buf);
+                        // Record written block, advance ordered `ring` SHA-256, & recycle resident buffers!
+                        recycled_scratch.clear();
+                        let advance = win.lock().await.record_written_block_with_recycle(
+                            off,
+                            written_buf,
+                            &mut recycled_scratch,
+                        );
+                        for rb in recycled_scratch.drain(..) {
+                            pool.recycle(rb);
+                        }
                         if advance.pending_disk_rehash_count > 0
                             && let Err(e) = drain_evicted_disk_rehash(&h_coord, &win, &file).await
                         {
                             record_abort(&abort_slot, &cancel, AbortCode::IoError, &e).await;
-                            return;
+                            break;
                         }
 
-                        // Send `WRITTEN` window credit release (P1-5: cancel-aware + deadline-bounded).
+                        // Send `WRITTEN` window credit release immediately (P1-5: cancel-aware + bounded).
                         {
-                            let wp = WrittenPayload { block_len: payload_len }.encode();
+                            let wp = WrittenPayload {
+                                block_len: payload_len,
+                            }
+                            .encode();
                             let wh = FrameHeader::new(
                                 FrameType::Written,
                                 0,
@@ -1812,128 +2152,18 @@ where
                                 if !cancel.is_cancelled() {
                                     record_abort(&abort_slot, &cancel, AbortCode::IoError, "failed sending WRITTEN").await;
                                 }
-                                return;
+                                break;
                             }
                         }
 
-                        // Periodic durable checkpoint (P1-1 + P1-2):
-                        // - Non-blocking `try_lock()` on `cp_coord` prevents both AB/BA lock
-                        //   inversion deadlock AND multi-lane stalls during `sync_data()`.
-                        // - Exact `(snap_off, snap_sha)` is frozen BEFORE `sync_data()` and
-                        //   `window` mutex is completely released before any I/O.
-                        // - Durable receiver checkpoint sidecar is persisted atomically BEFORE
-                        //   marking durable or sending `DURABLE(snap_off, snap_sha)`!
-                        if let Ok(mut cp_time) = cp_coord.try_lock() {
-                            let frozen_snap = {
-                                let w_guard = win.lock().await;
-                                let h_end = w_guard.hashed_end();
-                                let d_end = w_guard.durable_offset();
-                                let adv_bytes = h_end.saturating_sub(d_end);
-                                if h_end > d_end
-                                    && h_end < total_size
-                                    && w_guard.is_legal_checkpoint_offset(h_end)
-                                    && (adv_bytes >= checkpoint_bytes
-                                        || cp_time.elapsed() >= Duration::from_secs(1))
-                                {
-                                    Some(w_guard.current_sha256_snapshot())
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((snap_off, snap_sha)) = frozen_snap {
-                                let f_sync = Arc::clone(&file);
-                                let sp = Arc::clone(&stage_path);
-                                let persist_res = tokio::task::spawn_blocking(move || {
-                                    f_sync.sync_data()?;
-                                    persist_receiver_checkpoint_atomic(
-                                        &sp, generation, snap_off, &snap_sha,
-                                    )?;
-                                    Ok::<(), std::io::Error>(())
-                                })
-                                .await;
-                                match persist_res {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => {
-                                        record_abort(
-                                            &abort_slot,
-                                            &cancel,
-                                            AbortCode::IoError,
-                                            &format!("durable checkpoint sync/persist failed: {e}"),
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                    Err(e) => {
-                                        record_abort(
-                                            &abort_slot,
-                                            &cancel,
-                                            AbortCode::IoError,
-                                            &format!("durable checkpoint task join failed: {e}"),
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                }
-                                let dp_res = win
-                                    .lock()
-                                    .await
-                                    .mark_durable_snapshot(snap_off, snap_sha);
-                                *cp_time = Instant::now();
-                                drop(cp_time);
-                                match dp_res {
-                                    Ok(dp) => {
-                                        let dp_bytes = dp.encode();
-                                        let dh = FrameHeader::new(
-                                            FrameType::Durable,
-                                            0,
-                                            dp_bytes.len() as u32,
-                                            generation,
-                                            dp.verified_offset,
-                                        );
-                                        let mut w = wr.lock().await;
-                                        let write_ok = tokio::select! {
-                                            biased;
-                                            _ = cancel.cancelled() => false,
-                                            res = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, async {
-                                                write_frame(&mut *w, &dh, &dp_bytes).await?;
-                                                w.flush()
-                                                    .await
-                                                    .map_err(meshharbor_cli::cpcmd::cp::bulk_v3_wire::BulkV3FrameError::Io)
-                                            }) => matches!(res, Ok(Ok(()))),
-                                        };
-                                        if !write_ok {
-                                            if !cancel.is_cancelled() {
-                                                record_abort(
-                                                    &abort_slot,
-                                                    &cancel,
-                                                    AbortCode::IoError,
-                                                    "failed sending DURABLE",
-                                                )
-                                                .await;
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        record_abort(
-                                            &abort_slot,
-                                            &cancel,
-                                            AbortCode::ProtocolError,
-                                            &e,
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-
-                        buf = Vec::with_capacity(block_size as usize);
+                        // Wake background async checkpoint coordinator (ZERO blocking `fdatasync` on lane!).
+                        cp_wake.notify_one();
                     }
-                    FrameType::Drain => {
-                        let dp = DrainPayload::decode(&buf).unwrap_or(DrainPayload {
+                    ReceivedUploadFrame::Drain { payload } => {
+                        let dp = DrainPayload::decode(&payload).unwrap_or(DrainPayload {
                             reason_code: DrainPayload::REASON_KTLS_EPOCH,
                         });
+                        pool.recycle(payload);
                         let ack_bytes = dp.encode();
                         let ack_hdr = FrameHeader::new(
                             FrameType::Drain,
@@ -1950,15 +2180,16 @@ where
                                 .map_err(meshharbor_cli::cpcmd::cp::bulk_v3_wire::BulkV3FrameError::Io)
                         })
                         .await;
-                        return;
+                        break;
                     }
-                    FrameType::End => {
-                        if (frame_hdr.flags & END_FLAG_HAS_WHOLE_SHA256) != 0 {
-                            match EndPayload::decode(&buf) {
+                    ReceivedUploadFrame::End { flags, payload } => {
+                        if (flags & END_FLAG_HAS_WHOLE_SHA256) != 0 {
+                            match EndPayload::decode(&payload) {
                                 Ok(ep) => {
                                     let mut slot = end_sha.lock().await;
                                     if let Some(prev) = *slot {
                                         if !ct_eq_32(&prev, &ep.whole_sha256) {
+                                            pool.recycle(payload);
                                             record_abort(
                                                 &abort_slot,
                                                 &cancel,
@@ -1966,42 +2197,67 @@ where
                                                 "conflicting END SHA-256 across lanes",
                                             )
                                             .await;
-                                            return;
+                                            break;
                                         }
                                     } else {
                                         *slot = Some(ep.whole_sha256);
                                     }
                                 }
                                 Err(e) => {
+                                    pool.recycle(payload);
                                     record_abort(&abort_slot, &cancel, AbortCode::ProtocolError, &e.to_string()).await;
-                                    return;
+                                    break;
                                 }
                             }
                         }
+                        pool.recycle(payload);
                         ended_idx.lock().await.insert(bind.lane_index);
-                        return;
+                        break;
                     }
-                    FrameType::Abort => {
-                        let ap = AbortPayload::decode(&buf).unwrap_or(AbortPayload {
+                    ReceivedUploadFrame::Abort { payload } => {
+                        let ap = AbortPayload::decode(&payload).unwrap_or(AbortPayload {
                             code: AbortCode::Cancelled,
                             reason: "peer aborted".into(),
                         });
+                        pool.recycle(payload);
                         record_abort(&abort_slot, &cancel, ap.code, &ap.reason).await;
-                        return;
+                        break;
                     }
-                    _ => {
-                        let mut w = wr.lock().await;
-                        send_abort_frame(&mut *w, generation, AbortCode::ProtocolError, "unexpected frame on upload lane").await;
-                        record_abort(&abort_slot, &cancel, AbortCode::ProtocolError, "unexpected frame on upload lane").await;
-                        return;
+                    ReceivedUploadFrame::Fatal {
+                        code,
+                        reason,
+                        send_abort,
+                    } => {
+                        if send_abort {
+                            let mut w = wr.lock().await;
+                            send_abort_frame(&mut *w, generation, code, &reason).await;
+                        }
+                        record_abort(&abort_slot, &cancel, code, &reason).await;
+                        break;
                     }
                 }
             }
+            drop(frame_rx);
+            let _ = reader_handle.await;
         });
     }
 
     // Step 1: Wait for all lanes to receive END (or abort/cancel).
     while lane_tasks.join_next().await.is_some() {}
+
+    // Stop & JOIN background checkpoint task completely BEFORE draining blocking writes,
+    // Step 3 Freeze, Step 5 verification, and Step 7 `sync_all()`! Propagate any coordinator panic
+    // as a mandatory durability failure (P1-4).
+    cp_stop.cancel();
+    if let Err(e) = cp_task.await {
+        record_abort(
+            &abort_reason,
+            &owner_cancel,
+            AbortCode::IoError,
+            &format!("upload checkpoint coordinator failed: {e}"),
+        )
+        .await;
+    }
 
     // Step 2: ALWAYS drain and join ALL in-flight blocking writes before freezing or aborting!
     {
@@ -2013,7 +2269,8 @@ where
         }
     }
 
-    if let Some((code, msg)) = abort_reason.lock().await.clone() {
+    let recorded_abort = { abort_reason.lock().await.clone() };
+    if let Some((code, msg)) = recorded_abort {
         let _ = window.lock().await.transition_state(BulkV3TransferState::Aborted);
         return Err((code, msg));
     }
@@ -2116,8 +2373,8 @@ where
         let _ = w.transition_state(BulkV3TransferState::Verified);
     }
 
-    // Steps 6–12: Handle-bound attrs, complete synchronized commit-intent record (P0-1),
-    // staging `sync_all()`, FINAL PRE-RENAME REVOCATION FENCE (P0-3), pinned-FD atomic rename +
+    // Steps 6–12: Handle-bound attrs, staging `sync_all()`, durable commit intent,
+    // FINAL PRE-RENAME REVOCATION FENCE (P0-3), pinned-FD atomic rename +
     // parent-dir `fsync` (NEVER converting `ParentSyncFailed` to `COMMITTED`!), and durable
     // `status = "committed"` persistence!
     let mut committed_atomic = false;
@@ -2159,28 +2416,43 @@ where
                 }
             }
 
-            // Step 6: Apply handle-bound attributes directly on pinned staging FD.
-            apply_handle_bound_attrs(&f_prep, mode, mtime)
-                .map_err(|e| (AbortCode::IoError, format!("apply handle attrs failed: {e}")))?;
-            // Step 7: Persist complete `sync_all()`-flushed `"pending"` commit-intent BEFORE rename.
-            let (intent_path, intent_rec) = persist_commit_intent(
-                &f_prep,
-                &stage_p,
-                &tx_id,
-                tx_gen,
-                &dest_p,
-                total_len,
-                &whole_sha256,
-            )
-            .map_err(|e| (AbortCode::IoError, format!("commit intent write failed: {e}")))?;
-            // Step 8: `sync_all()` on pinned staging FD.
-            f_prep
-                .sync_all()
-                .map_err(|e| (AbortCode::IoError, format!("staging sync_all failed: {e}")))?;
-            Ok(PreRenamePrep::Ready(Box::new((intent_path, intent_rec))))
-        })
-        .await
-        .map_err(|e| (AbortCode::DeliveryUncertain, format!("commit prep join error: {e}")))?;
+                // Step 6: Apply handle-bound attributes directly on pinned staging FD.
+                apply_handle_bound_attrs(&f_prep, mode, mtime).map_err(|e| {
+                    (
+                        AbortCode::IoError,
+                        format!("apply handle attrs failed: {e}"),
+                    )
+                })?;
+                // Step 7: `sync_all()` on pinned staging FD BEFORE creating the pending commit-intent
+                // record so a failed staging sync NEVER leaves an intent for unsynced bytes (§4.5 / P1-9).
+                f_prep
+                    .sync_all()
+                    .map_err(|e| (AbortCode::IoError, format!("staging sync_all failed: {e}")))?;
+                // Step 8: Persist complete `sync_all()`-flushed `"pending"` commit-intent BEFORE rename.
+                let (intent_path, intent_rec) = persist_commit_intent(
+                    &f_prep,
+                    &stage_p,
+                    &tx_id,
+                    tx_gen,
+                    &dest_p,
+                    total_len,
+                    &whole_sha256,
+                )
+                .map_err(|e| {
+                    (
+                        AbortCode::IoError,
+                        format!("commit intent write failed: {e}"),
+                    )
+                })?;
+                Ok(PreRenamePrep::Ready(Box::new((intent_path, intent_rec))))
+            })
+            .await
+            .map_err(|e| {
+                (
+                    AbortCode::DeliveryUncertain,
+                    format!("commit prep join error: {e}"),
+                )
+            })?;
 
         match prep_res {
             Err((code, msg)) => {
@@ -2216,8 +2488,8 @@ where
                 } else {
                     (cfg.revalidate_auth)().await
                 };
-                let remaining_lease = match fence_res {
-                    Ok(rem) if !rem.is_zero() => rem.min(Duration::from_secs(15)),
+                let sync_deadline = match fence_res {
+                    Ok(deadline) if deadline > Instant::now() => deadline,
                     Ok(_) => {
                         let ip = intent_path.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -2256,7 +2528,6 @@ where
                 let dest_p2 = dest_path.clone();
                 let commit_fn = Arc::clone(&cfg.commit_fn);
                 let sync_cancel = owner_cancel.clone();
-                let sync_deadline = Instant::now() + remaining_lease;
                 let commit_res = tokio::task::spawn_blocking(move || -> Result<(), (AbortCode, String)> {
                     let sync_fence = move || -> Result<(), StatusCode> {
                         if crate::bulk_v3_broker::is_bulk_v3_contained()
@@ -2432,6 +2703,7 @@ where
         .await;
     }
 
+    owner_drop_guard.disarm();
     Ok(UploadOwnerOutcome {
         state: BulkV3TransferState::Committed,
         whole_sha256,
@@ -2453,8 +2725,8 @@ async fn record_abort(
     cancel.cancel();
 }
 
-async fn broadcast_abort<S: AsyncWrite + Unpin>(
-    writers: &Mutex<Vec<Arc<Mutex<tokio::io::WriteHalf<S>>>>>,
+async fn broadcast_abort<W: AsyncWrite + Unpin>(
+    writers: &Mutex<Vec<Arc<Mutex<W>>>>,
     generation: u64,
     code: AbortCode,
     reason: &str,
@@ -2497,21 +2769,58 @@ struct ScheduledBlock {
     is_final: bool,
 }
 
+struct ReadAheadDownloadBlock {
+    offset: u64,
+    end_off: u64,
+    data: Vec<u8>,
+    snap_digest: [u8; 32],
+    is_final: bool,
+}
+
 /// Execute the Download Transfer Owner over caller-initiated lanes:
-/// single ordered source reader -> single ordered `ring::digest::Context` whole-file SHA-256 ->
-/// bounded `2 * P` reusable buffers -> dynamic ready-lane scheduler -> `DATA` frames -> `END`.
+/// dedicated blocking source reader + ordered `ring::digest::Context` whole-file SHA-256 ->
+/// bounded reusable buffers -> dynamic ready-lane scheduler -> vectored `DATA` frames -> `END`.
 pub(crate) async fn run_download_owner_on_streams<S>(
     cfg: DownloadOwnerConfig,
     lanes: Vec<BoundLaneTransport<S>>,
 ) -> Result<DownloadOwnerOutcome, (AbortCode, String)>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableLaneStream,
 {
+    run_download_owner_with_reader(cfg, lanes, pread_exact_blocking).await
+}
+
+async fn send_download_bind_ack(
+    wr: &mut (impl AsyncWrite + Unpin),
+    generation: u64,
+    payload: &[u8],
+) -> Result<(), (AbortCode, String)> {
+    let header = FrameHeader::new(
+        FrameType::Bind,
+        BIND_FLAG_ACK,
+        payload.len() as u32,
+        generation,
+        0,
+    );
+    write_frame(wr, &header, payload)
+        .await
+        .map_err(|e| (AbortCode::IoError, e.to_string()))?;
+    wr.flush()
+        .await
+        .map_err(|e| (AbortCode::IoError, e.to_string()))
+}
+
+async fn run_download_owner_with_reader<S: SplittableLaneStream>(
+    cfg: DownloadOwnerConfig,
+    lanes: Vec<BoundLaneTransport<S>>,
+    read_source: impl Fn(&std::fs::File, u64, &mut [u8]) -> std::io::Result<()> + Send + 'static,
+) -> Result<DownloadOwnerOutcome, (AbortCode, String)> {
     if lanes.is_empty() {
         return Err((AbortCode::ProtocolError, "no download lanes supplied".into()));
     }
     let lane_count = lanes.len();
     let owner_cancel = cfg.cancel.child_token();
+    let owner_drop_guard = owner_cancel.clone().drop_guard();
     let abort_reason: Arc<Mutex<Option<(AbortCode, String)>>> = Arc::new(Mutex::new(None));
 
     // Authenticate all caller-initiated lanes via `BIND(DOWNLOAD)` in PARALLEL!
@@ -2520,17 +2829,19 @@ where
     let tx_gen = cfg.transfer_generation;
     let blk_sz = cfg.block_size;
     let bind_tok = cfg.bind_token;
+    let resumed = cfg.start_offset > 0;
+    let bind_deadline = tokio::time::Instant::now() + BULK_V3_ESTABLISH_DEADLINE;
     for lane in lanes {
         let cancel = owner_cancel.clone();
         let seen = Arc::clone(&seen_indices);
         bind_tasks.spawn(async move {
-            let (mut rd, mut wr) = tokio::io::split(lane.stream);
+            let (mut rd, mut wr) = lane.stream.into_split_halves();
             let mut buf = Vec::with_capacity(256);
             let hdr = match tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
-                res = tokio::time::timeout(
-                    BULK_V3_ESTABLISH_DEADLINE,
+                res = tokio::time::timeout_at(
+                    bind_deadline,
                     read_frame_into(&mut rd, blk_sz, &mut buf),
                 ) => res,
             } {
@@ -2556,26 +2867,16 @@ where
                 return Err((AbortCode::AuthorizationRevoked, "download BIND auth mismatch".into()));
             }
             let ack_payload = bind.encode();
-            let ack_hdr = FrameHeader::new(
-                FrameType::Bind,
-                BIND_FLAG_ACK,
-                ack_payload.len() as u32,
-                tx_gen,
-                0,
-            );
-            write_frame(&mut wr, &ack_hdr, &ack_payload)
-                .await
-                .map_err(|e| (AbortCode::IoError, e.to_string()))?;
-            wr.flush()
-                .await
-                .map_err(|e| (AbortCode::IoError, e.to_string()))?;
-            Ok((bind.lane_index, rd, wr))
+            if !resumed {
+                send_download_bind_ack(&mut wr, tx_gen, &ack_payload).await?;
+            }
+            Ok((bind.lane_index, rd, wr, ack_payload))
         });
     }
     let mut bound_streams = Vec::with_capacity(lane_count);
     while let Some(res) = bind_tasks.join_next().await {
         match res {
-            Ok(Ok(triple)) => bound_streams.push(triple),
+            Ok(Ok(lane)) => bound_streams.push(lane),
             Ok(Err(e)) => {
                 owner_cancel.cancel();
                 bind_tasks.abort_all();
@@ -2605,8 +2906,10 @@ where
     let dl_progress_path = cfg.durable_progress_path.clone().map(Arc::new);
     let dl_progress_lock = Arc::new(Mutex::new(0u64));
 
-    // Bounded reusable buffer pool (`2 * P` buffers) + dynamic ready-lane pull channel.
-    let pool_cap = (lane_count * 2).max(2);
+    // Bounded reusable buffer pool (`(P*4).clamp(4, 24)` normal, `(P*2).max(2)` constrained)
+    // + dynamic ready-lane pull channel.
+    let constrained = cfg.block_size <= BULK_V3_CONSTRAINED_BLOCK_SIZE;
+    let pool_cap = bulk_v3_buffer_pool_capacity(lane_count, constrained);
     let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_cap);
     for _ in 0..pool_cap {
         let _ = free_tx.try_send(vec![0u8; cfg.block_size as usize]);
@@ -2614,8 +2917,129 @@ where
     let (work_tx, work_rx) = mpsc::channel::<ScheduledBlock>(pool_cap);
     let shared_work_rx = Arc::new(Mutex::new(work_rx));
 
-    // Single ordered source reader + single ordered `ring::digest::Context` whole-file SHA-256.
-    let reader_file = Arc::clone(&cfg.std_file);
+    // Dedicated OS source reader thread (NOT Tokio's bounded 4-thread blocking pool! — P0-1):
+    // performs `pread` + ordered `ring` SHA-256 + snapshot hashing without ever starving
+    // Tokio `spawn_blocking` checkpoint/journal persistence across concurrent transfers!
+    let read_ahead_cap = (pool_cap / 2).clamp(2, 8);
+    let (read_tx, mut read_rx) =
+        mpsc::channel::<Result<ReadAheadDownloadBlock, (AbortCode, String)>>(read_ahead_cap);
+    let (prefix_ready, prefix_rx) = tokio::sync::oneshot::channel();
+    let (reader_done_tx, mut reader_done_rx) =
+        tokio::sync::oneshot::channel::<Result<[u8; 32], (AbortCode, String)>>();
+    let start_offset = cfg.start_offset;
+    let total_size = cfg.total_size;
+    let block_size = cfg.block_size;
+    let blk_reader_file = Arc::clone(&cfg.std_file);
+    let blk_reader_cancel = owner_cancel.clone();
+    std::thread::Builder::new()
+        .name("mh-v3-dl-rd".to_owned())
+        .spawn(move || {
+            let outcome = (|| -> Result<[u8; 32], (AbortCode, String)> {
+                let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+                if start_offset > 0 {
+                    let mut rem = start_offset;
+                    let mut off = 0u64;
+                    let mut scratch = vec![0u8; 256 * 1024];
+                    while rem > 0 {
+                        if blk_reader_cancel.is_cancelled() {
+                            return Err((
+                                AbortCode::Cancelled,
+                                "download prefix hash cancelled".into(),
+                            ));
+                        }
+                        let take = rem.min(scratch.len() as u64) as usize;
+                        read_source(&blk_reader_file, off, &mut scratch[..take]).map_err(|e| {
+                            (
+                                AbortCode::IoError,
+                                format!("download prefix hash failed: {e}"),
+                            )
+                        })?;
+                        hasher.update(&scratch[..take]);
+                        off += take as u64;
+                        rem -= take as u64;
+                    }
+                }
+                let _ = prefix_ready.send(());
+                let mut offset = start_offset;
+                while offset < total_size {
+                    if blk_reader_cancel.is_cancelled() {
+                        return Err((AbortCode::Cancelled, "download reader cancelled".into()));
+                    }
+                    let Some(mut buf) = free_rx.blocking_recv() else {
+                        return Err((AbortCode::Cancelled, "buffer pool closed".into()));
+                    };
+                    if blk_reader_cancel.is_cancelled() {
+                        return Err((AbortCode::Cancelled, "download reader cancelled".into()));
+                    }
+                    let want = (total_size - offset).min(u64::from(block_size)) as usize;
+                    if buf.len() >= want {
+                        buf.truncate(want);
+                    } else {
+                        buf.resize(want, 0);
+                    }
+                    if let Err(e) = read_source(&blk_reader_file, offset, &mut buf) {
+                        let err = (AbortCode::IoError, format!("download pread failed: {e}"));
+                        let _ = read_tx.blocking_send(Err(err.clone()));
+                        return Err(err);
+                    }
+                    hasher.update(&buf);
+                    let end_off = offset + want as u64;
+                    let snap_d = hasher.clone().finish();
+                    let mut snap_digest = [0u8; 32];
+                    snap_digest.copy_from_slice(snap_d.as_ref());
+                    let is_final = end_off == total_size;
+                    if read_tx
+                        .blocking_send(Ok(ReadAheadDownloadBlock {
+                            offset,
+                            end_off,
+                            data: buf,
+                            snap_digest,
+                            is_final,
+                        }))
+                        .is_err()
+                    {
+                        return Err((AbortCode::Cancelled, "download dispatcher closed".into()));
+                    }
+                    offset = end_off;
+                }
+                let final_d = hasher.finish();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(final_d.as_ref());
+                Ok(out)
+            })();
+            let _ = reader_done_tx.send(outcome);
+        })
+        .map_err(|e| {
+            owner_cancel.cancel();
+            (
+                AbortCode::IoError,
+                format!("failed to spawn download reader thread: {e}"),
+            )
+        })?;
+
+    if resumed {
+        // A BIND ACK starts the peer's 5s first-payload timer. Charge the
+        // authenticated prefix scan to the original 8s BIND deadline instead.
+        tokio::select! {
+            biased;
+            _ = owner_cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
+            _ = tokio::time::sleep_until(bind_deadline) => return Err((AbortCode::IoError, "download resume BIND deadline exceeded".into())),
+            result = async {
+                if prefix_rx.await.is_err() {
+                    return match (&mut reader_done_rx).await {
+                        Ok(Err(error)) => Err(error),
+                        _ => Err((AbortCode::IoError, "download prefix hash task stopped".into())),
+                    };
+                }
+                for (_, _, wr, payload) in &mut bound_streams {
+                    send_download_bind_ack(wr, tx_gen, payload).await?;
+                }
+                Ok(())
+            } => result?,
+        }
+    }
+
+    // Async window-enforcing dispatcher feeding dynamic ready-lane senders.
     let reader_cancel = owner_cancel.clone();
     let reader_abort = Arc::clone(&abort_reason);
     let reader_snaps = Arc::clone(&snapshots);
@@ -2623,115 +3047,83 @@ where
     let reader_win = Arc::clone(&window_tracker);
     let reader_credit_notify = Arc::clone(&credit_notify);
     let reader_auth = Arc::clone(&cfg.revalidate_auth);
-    let start_offset = cfg.start_offset;
-    let total_size = cfg.total_size;
-    let block_size = cfg.block_size;
 
-    let reader_task: tokio::task::JoinHandle<Result<[u8; 32], (AbortCode, String)>> =
-        tokio::spawn(async move {
-        let mut hasher = if start_offset > 0 {
-            hash_resumed_prefix(Arc::clone(&reader_file), start_offset)
-                .await
-                .map_err(|e| (AbortCode::IoError, format!("download prefix hash failed: {e}")))?
-        } else {
-            ring::digest::Context::new(&ring::digest::SHA256)
-        };
-        let mut offset = start_offset;
-        let mut last_auth_check = Instant::now();
-
-        while offset < total_size {
-            if reader_cancel.is_cancelled() {
-                return Err((AbortCode::Cancelled, "download reader cancelled".into()));
-            }
-            if last_auth_check.elapsed() >= Duration::from_secs(10) {
-                (reader_auth)().await?;
-                last_auth_check = Instant::now();
-            }
-
-            let want = (total_size - offset).min(u64::from(block_size)) as usize;
-            // P1-3: Enforce BOTH outstanding in-flight credit `<= W` AND receiver reorder frontier
-            // (`offset + want <= contiguous_acked_end + W`) + 512-snapshot cap!
-            loop {
-                if reader_cancel.is_cancelled() {
-                    return Err((AbortCode::Cancelled, "download reader cancelled".into()));
+    let reader_task: tokio::task::JoinHandle<Result<(), (AbortCode, String)>> = tokio::spawn(
+        async move {
+            let mut last_auth_check = Instant::now();
+            while let Some(item) = tokio::select! {
+                biased;
+                _ = reader_cancel.cancelled() => None,
+                it = read_rx.recv() => it,
+            } {
+                let blk = item?;
+                if last_auth_check.elapsed() >= Duration::from_secs(10) {
+                    (reader_auth)().await?;
+                    last_auth_check = Instant::now();
                 }
-                let credit_wait = reader_credit_notify.notified();
-                let snap_wait = reader_snap_notify.notified();
-                let can_send = reader_win.lock().await.can_dispatch(offset, want as u64);
-                let snaps_full = reader_snaps.lock().await.is_full();
-                if can_send && !snaps_full {
-                    break;
+                let want = blk.data.len() as u64;
+                // P1-3: Enforce BOTH outstanding in-flight credit `<= W` AND receiver reorder frontier
+                // (`offset + want <= contiguous_acked_end + W`) + 512-snapshot cap!
+                loop {
+                    if reader_cancel.is_cancelled() {
+                        return Err((AbortCode::Cancelled, "download reader cancelled".into()));
+                    }
+                    let credit_wait = reader_credit_notify.notified();
+                    let snap_wait = reader_snap_notify.notified();
+                    let can_send = reader_win.lock().await.can_dispatch(blk.offset, want);
+                    let snaps_full = reader_snaps.lock().await.is_full();
+                    if can_send && !snaps_full {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = reader_cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
+                        _ = credit_wait => {}
+                        _ = snap_wait => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
-                tokio::select! {
+                reader_snaps
+                    .lock()
+                    .await
+                    .record_boundary(blk.end_off, blk.snap_digest)
+                    .map_err(|e| (AbortCode::ProtocolError, e))?;
+                reader_win.lock().await.on_dispatch(want);
+                let enq_res = tokio::select! {
                     biased;
                     _ = reader_cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
-                    _ = credit_wait => {}
-                    _ = snap_wait => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    res = work_tx.send(ScheduledBlock {
+                        offset: blk.offset,
+                        data: blk.data,
+                        is_final: blk.is_final,
+                    }) => res,
+                };
+                if enq_res.is_err() {
+                    record_abort(
+                        &reader_abort,
+                        &reader_cancel,
+                        AbortCode::IoError,
+                        "all download lanes closed",
+                    )
+                    .await;
+                    return Err((AbortCode::IoError, "all download lanes closed".into()));
                 }
             }
-
-            let mut buf = tokio::select! {
-                biased;
-                _ = reader_cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
-                b = free_rx.recv() => match b {
-                    Some(b) => b,
-                    None => return Err((AbortCode::Cancelled, "buffer pool closed".into())),
-                }
-            };
-            buf.resize(want, 0);
-            let f_read = Arc::clone(&reader_file);
-            let read_off = offset;
-            let filled = tokio::task::spawn_blocking(move || {
-                pread_exact_blocking(&f_read, read_off, &mut buf)?;
-                Ok::<Vec<u8>, std::io::Error>(buf)
-            })
-            .await
-            .map_err(|e| (AbortCode::IoError, format!("download pread join error: {e}")))?
-            .map_err(|e| (AbortCode::IoError, format!("download pread failed: {e}")))?;
-
-            hasher.update(&filled);
-            let end_off = offset + want as u64;
-            let snap_digest = hasher.clone().finish();
-            let mut snap_arr = [0u8; 32];
-            snap_arr.copy_from_slice(snap_digest.as_ref());
-            reader_snaps
-                .lock()
-                .await
-                .record_boundary(end_off, snap_arr)
-                .map_err(|e| (AbortCode::ProtocolError, e))?;
-
-            reader_win.lock().await.on_dispatch(want as u64);
-            let is_final = end_off == total_size;
-            let enq_res = tokio::select! {
-                biased;
-                _ = reader_cancel.cancelled() => return Err((AbortCode::Cancelled, "download cancelled".into())),
-                res = work_tx.send(ScheduledBlock {
-                    offset,
-                    data: filled,
-                    is_final,
-                }) => res,
-            };
-            if enq_res.is_err() {
-                record_abort(&reader_abort, &reader_cancel, AbortCode::IoError, "all download lanes closed").await;
-                return Err((AbortCode::IoError, "all download lanes closed".into()));
+            drop(work_tx);
+            if reader_cancel.is_cancelled() {
+                return Err((AbortCode::Cancelled, "download cancelled".into()));
             }
-            offset = end_off;
-        }
-        drop(work_tx);
-        let final_d = hasher.finish();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(final_d.as_ref());
-        Ok(out)
-    });
+            Ok(())
+        },
+    );
 
     // Spawn dynamic ready-lane sender + feedback reader pairs.
     let mut lane_send_tasks = JoinSet::new();
     let mut lane_fb_tasks = JoinSet::new();
-    let end_writers: Arc<Mutex<Vec<tokio::io::WriteHalf<S>>>> =
+    let end_writers: Arc<Mutex<Vec<S::WriteHalf>>> =
         Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
 
-    for (lane_idx, mut rd, mut wr) in bound_streams {
+    for (lane_idx, mut rd, mut wr, _) in bound_streams {
         // Feedback reader (receives `WRITTEN`, `DURABLE`, `ABORT` from origin client).
         let fb_win = Arc::clone(&window_tracker);
         let fb_credit = Arc::clone(&credit_notify);
@@ -2986,7 +3378,9 @@ where
                 };
                 let _ = pool_return.try_send(blk.data);
                 if let Err(e) = send_res {
-                    record_abort(&send_abort, &send_cancel, AbortCode::IoError, &format!("lane write failed: {e}")).await;
+                    if !send_cancel.is_cancelled() {
+                        record_abort(&send_abort, &send_cancel, AbortCode::IoError, &format!("lane write failed: {e}")).await;
+                    }
                     return;
                 }
             }
@@ -2994,26 +3388,53 @@ where
         });
     }
 
-    let whole_sha256 = match reader_task.await {
-        Ok(Ok(sha)) => sha,
-        Ok(Err((code, msg))) => {
-            owner_cancel.cancel();
-            while lane_send_tasks.join_next().await.is_some() {}
-            while lane_fb_tasks.join_next().await.is_some() {}
-            return Err((code, msg));
-        }
-        Err(e) => {
-            owner_cancel.cancel();
-            return Err((AbortCode::IoError, format!("reader task panicked: {e}")));
-        }
-    };
+    // Drop main `free_tx` clone so `blocking_reader`'s `free_rx.blocking_recv()` wakes
+    // immediately once `lane_send_tasks` exit!
+    drop(free_tx);
 
+    let dispatch_res = reader_task.await;
+    if !matches!(dispatch_res, Ok(Ok(()))) {
+        owner_cancel.cancel();
+    }
     while lane_send_tasks.join_next().await.is_some() {}
-    if let Some((code, msg)) = abort_reason.lock().await.clone() {
+    let blocking_res = reader_done_rx.await;
+
+    // P0-2 + P1-7: NEVER hold `abort_reason` mutex across `lane_fb_tasks.join_next().await`,
+    // and ALWAYS prefer the originating recorded `abort_reason` (e.g. durable-progress I/O
+    // failure) over a cascade `AbortCode::Cancelled` returned by the cancelled dispatcher/reader!
+    let has_recorded_abort = { abort_reason.lock().await.is_some() };
+    if !matches!(dispatch_res, Ok(Ok(())))
+        || !matches!(blocking_res, Ok(Ok(_)))
+        || has_recorded_abort
+    {
         owner_cancel.cancel();
         while lane_fb_tasks.join_next().await.is_some() {}
-        return Err((code, msg));
+        let recorded_abort = { abort_reason.lock().await.clone() };
+        if let Some((code, msg)) = recorded_abort {
+            return Err((code, msg));
+        }
+        if let Err(e) = dispatch_res {
+            return Err((AbortCode::IoError, format!("dispatcher task panicked: {e}")));
+        }
+        if let Ok(Err((code, msg))) = dispatch_res {
+            return Err((code, msg));
+        }
+        match blocking_res {
+            Ok(Ok(_)) => {
+                return Err((AbortCode::Cancelled, "download transfer cancelled".into()));
+            }
+            Ok(Err((code, msg))) => return Err((code, msg)),
+            Err(_) => {
+                return Err((
+                    AbortCode::IoError,
+                    "reader thread exited unexpectedly".into(),
+                ));
+            }
+        }
     }
+    let whole_sha256 = blocking_res
+        .expect("checked Ok above")
+        .expect("checked Ok above");
 
     // Send `END(END_FLAG_HAS_WHOLE_SHA256)` on EVERY lane so origin verifies EOF + SHA-256.
     let end_payload = EndPayload {
@@ -3048,7 +3469,8 @@ where
     .await;
     lane_fb_tasks.abort_all();
 
-    if let Some((code, msg)) = abort_reason.lock().await.clone() {
+    let final_abort = { abort_reason.lock().await.clone() };
+    if let Some((code, msg)) = final_abort {
         return Err((code, msg));
     }
     if !final_durable_ok.load(Ordering::Acquire) {
@@ -3065,6 +3487,7 @@ where
         .await;
     }
 
+    owner_drop_guard.disarm();
     Ok(DownloadOwnerOutcome {
         whole_sha256,
         bytes_sent: total_size.saturating_sub(start_offset),
@@ -3124,7 +3547,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(
             |f: std::fs::File, src: &Path, dst: &Path, fence: &PreRenameSyncFence| -> Result<(), CommitError> {
                 fence().map_err(|_| CommitError::RevokedBeforeRename)?;
@@ -3373,7 +3796,7 @@ mod tests {
         let (mut cli0, srv0) = tokio::io::duplex(256 * 1024);
         let (mut cli1, srv1) = tokio::io::duplex(256 * 1024);
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
 
         let owner_task = tokio::spawn(run_download_owner_on_streams(
             DownloadOwnerConfig {
@@ -3504,7 +3927,7 @@ mod tests {
         let (mut cli0, srv0) = tokio::io::duplex(256 * 1024);
         let cancel = CancellationToken::new();
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(
             |f: std::fs::File, src: &Path, dst: &Path, fence: &PreRenameSyncFence| -> Result<(), CommitError> {
                 fence().map_err(|_| CommitError::RevokedBeforeRename)?;
@@ -3634,7 +4057,7 @@ mod tests {
                 .unwrap(),
         );
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(
             |f: std::fs::File, src: &Path, dst: &Path, fence: &PreRenameSyncFence| -> Result<(), CommitError> {
                 fence().map_err(|_| CommitError::RevokedBeforeRename)?;
@@ -3718,7 +4141,9 @@ mod tests {
             });
         }
 
-        let dl_owner = tokio::spawn(run_download_owner_on_streams(
+        // A slow prefix scan still fits within BIND, but would exhaust the
+        // first-payload deadline if the receiver started that timer too early.
+        let dl_owner = tokio::spawn(run_download_owner_with_reader(
             DownloadOwnerConfig {
                 transfer_generation: 202,
                 start_offset: resume_at,
@@ -3732,6 +4157,12 @@ mod tests {
                 revalidate_auth: auth_ok,
             },
             dsrv_lanes,
+            |file, off, buf| {
+                if off == 0 {
+                    std::thread::sleep(BULK_V3_FIRST_PAYLOAD_DEADLINE + Duration::from_millis(300));
+                }
+                pread_exact_blocking(file, off, buf)
+            },
         ));
 
         let mut dl_prefix_hasher = FastSha256::new();
@@ -3770,6 +4201,147 @@ mod tests {
         assert_eq!(std::fs::read(&local_dl).unwrap(), payload);
     }
 
+    #[test]
+    fn four_download_owners_keep_the_blocking_pool_available_for_checkpoint_io() {
+        use meshharbor_cli::cpcmd::cp::bulk_v3_client::{
+            DownloadCheckpointMsg, OpenedV3Lane, V3DownloadParams, run_v3_download_on_lanes,
+        };
+        use meshharbor_cli::cpcmd::cp::pipeline::FastSha256;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let block = BULK_V3_CONSTRAINED_BLOCK_SIZE;
+            let total = u64::from(block) * 64;
+            let window = u64::from(block) * 4;
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let mut transfers = JoinSet::new();
+            for generation in 1..=4 {
+                let barrier = Arc::clone(&barrier);
+                transfers.spawn(async move {
+                    let dir = tempfile::tempdir().unwrap();
+                    let payload = vec![generation as u8; total as usize];
+                    let expected = sha256(&payload);
+                    let source = dir.path().join("source");
+                    let progress = dir.path().join("durable.json");
+                    std::fs::write(&source, &payload).unwrap();
+                    let (rx, tx) = tokio::io::duplex(block as usize * 2);
+                    let sidecar = progress.clone();
+                    let owner = tokio::spawn(run_download_owner_with_reader(
+                        DownloadOwnerConfig {
+                            transfer_generation: generation,
+                            start_offset: 0,
+                            total_size: total,
+                            block_size: block,
+                            window_bytes: window,
+                            bind_token: [1; 32],
+                            std_file: Arc::new(std::fs::File::open(&source).unwrap()),
+                            durable_progress_path: Some(progress.clone()),
+                            cancel: CancellationToken::new(),
+                            revalidate_auth: Arc::new(|| {
+                                Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) })
+                            }),
+                        },
+                        vec![BoundLaneTransport {
+                            expected_lane_index: 0,
+                            expected_lane_count: 1,
+                            expected_channel_binding: [2; 32],
+                            stream: tx,
+                        }],
+                        move |file, off, buf| {
+                            // Require two distinct persisted checkpoints before EOF.
+                            // Without backpressure the fastest reader can finish while
+                            // its first callback is still waiting on the four-way barrier.
+                            if off == window || off == window * 2 {
+                                let limit = Instant::now() + Duration::from_secs(5);
+                                loop {
+                                    let durable = std::fs::read(&sidecar)
+                                        .ok()
+                                        .and_then(|b| {
+                                            serde_json::from_slice::<serde_json::Value>(&b).ok()
+                                        })
+                                        .and_then(|v| v["verified_offset"].as_u64())
+                                        .unwrap_or(0);
+                                    if durable >= off - window / 2 {
+                                        break;
+                                    }
+                                    if Instant::now() >= limit {
+                                        return Err(std::io::Error::other(
+                                            "no durable progress while reading",
+                                        ));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                            pread_exact_blocking(file, off, buf)
+                        },
+                    ));
+                    let (cp_tx, mut cp_rx) = mpsc::channel::<DownloadCheckpointMsg>(2);
+                    let target = Arc::new(tempfile::tempfile().unwrap());
+                    let client = tokio::spawn(run_v3_download_on_lanes(
+                        V3DownloadParams {
+                            transfer_generation: generation,
+                            start_offset: 0,
+                            total_size: total,
+                            block_size: block,
+                            window_bytes: window,
+                            max_reorder_ram_bytes: window as usize,
+                            bind_token: [1; 32],
+                            std_file: Arc::clone(&target),
+                            hasher: FastSha256::new(),
+                            progress_bytes: None,
+                            cancel: None,
+                            checkpoint_tx: Some(cp_tx),
+                        },
+                        vec![OpenedV3Lane {
+                            flow_id: generation.to_string(),
+                            lane_index: 0,
+                            lane_count: 1,
+                            channel_binding: [2; 32],
+                            stream: rx,
+                        }],
+                    ));
+                    let mut last = 0;
+                    let mut intermediate = 0;
+                    while let Some((off, digest, ack)) = cp_rx.recv().await {
+                        if last == 0 {
+                            barrier.wait().await;
+                        }
+                        assert!(off > last);
+                        assert_eq!(digest, hex::encode(sha256(&payload[..off as usize])));
+                        if off < total {
+                            intermediate += 1;
+                        }
+                        last = off;
+                        ack.send(Ok(())).unwrap();
+                    }
+                    assert!(intermediate >= 2);
+                    assert_eq!(last, total);
+                    let (offsets, hash) = client.await.unwrap().ok().unwrap();
+                    assert_eq!(offsets.durable_offset, total);
+                    assert_eq!(hash.finalize(), expected);
+                    assert_eq!(
+                        hash_file_handle_exact_blocking(&target, total).unwrap(),
+                        expected
+                    );
+                    assert_eq!(owner.await.unwrap().unwrap().whole_sha256, expected);
+                    assert!(!progress.exists());
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(res) = transfers.join_next().await {
+                    res.unwrap();
+                }
+            })
+            .await
+            .expect("four source readers must leave capacity for disk writes and durable progress");
+        });
+    }
+
     #[tokio::test]
     async fn commit_intent_uncertain_rename_preserves_intent_refuses_modified_dest_and_recovers_idempotently()
     {
@@ -3801,7 +4373,7 @@ mod tests {
         let cb0 = [0x22u8; 32];
         let (mut cli0, srv0) = tokio::io::duplex(64 * 1024);
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
 
         // Case 1: Rename fails WITHOUT moving file -> intent MUST be preserved & return DeliveryUncertain!
         let failing_commit: CommitAtomicFn =
@@ -4080,7 +4652,7 @@ mod tests {
             });
         }
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(|f, src, dst, fence| {
             fence().map_err(|_| CommitError::RevokedBeforeRename)?;
             drop(f);
@@ -4174,7 +4746,7 @@ mod tests {
             });
         }
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(|f, src, dst, fence| {
             fence().map_err(|_| CommitError::RevokedBeforeRename)?;
             drop(f);
@@ -4292,7 +4864,7 @@ mod tests {
         let cb0 = [0x55u8; 32];
         let (mut cli0, srv0) = tokio::io::duplex(128 * 1024);
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
 
         let owner_task = tokio::spawn(run_download_owner_on_streams(
             DownloadOwnerConfig {
@@ -4424,7 +4996,7 @@ mod tests {
 
         let (cli1, srv1) = tokio::io::duplex(256 * 1024);
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
         let commit_fn: CommitAtomicFn = Arc::new(|f, src, dst, fence| {
             fence().map_err(|_| CommitError::RevokedBeforeRename)?;
             drop(f);
@@ -4548,7 +5120,7 @@ mod tests {
                 f.seek(SeekFrom::Start(128)).unwrap();
                 f.write_all(&[0xEEu8; 16]).unwrap();
                 f.sync_all().unwrap();
-                Ok(Duration::from_secs(15))
+                Ok(Instant::now() + Duration::from_secs(15))
             })
         });
         let commit_called = Arc::new(AtomicBool::new(false));
@@ -4670,7 +5242,7 @@ mod tests {
             let n = auth_calls_c.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
                 if n == 0 {
-                    Ok(Duration::from_secs(15))
+                    Ok(Instant::now() + Duration::from_secs(15))
                 } else {
                     Err((
                         AbortCode::AuthorizationRevoked,
@@ -4806,7 +5378,7 @@ mod tests {
         let cb0 = [0x7Au8; 32];
         let (mut cli0, srv0) = tokio::io::duplex(128 * 1024);
         let auth_ok: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_secs(15)) }));
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
 
         let owner_task = tokio::spawn(run_download_owner_on_streams(
             DownloadOwnerConfig {
@@ -4924,6 +5496,54 @@ mod tests {
 
     #[tokio::test]
     async fn upload_owner_blocking_sync_fence_tripped_immediately_before_rename_blocks_commit() {
+        assert_commit_lease_fence(false).await;
+    }
+
+    #[tokio::test]
+    async fn upload_owner_expired_broker_reply_never_renames() {
+        assert_commit_lease_fence(true).await;
+    }
+
+    #[tokio::test]
+    async fn zero_lease_reply_is_never_an_authorization() {
+        let (broker, reply) = delayed_auth_broker(0, Duration::ZERO).await;
+        assert!(matches!(
+            check_broker_authorized_with_lease(&broker).await,
+            Err((AbortCode::AuthorizationRevoked, _))
+        ));
+        reply.await.unwrap();
+    }
+
+    async fn delayed_auth_broker(
+        remaining_lease_ms: u64,
+        delay: Duration,
+    ) -> (DestBrokerClient, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DestBrokerClient::new(listener.local_addr().unwrap(), "test".into(), 1);
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            BufReader::new(&mut stream)
+                .read_line(&mut String::new())
+                .await
+                .unwrap();
+            let mut response = serde_json::to_vec(&DestBrokerResponse::Auth {
+                authorized: true,
+                max_lanes: 1,
+                service_tag: "mh.cp.v3".into(),
+                remaining_lease_ms,
+                code: None,
+                reason: None,
+            })
+            .unwrap();
+            response.push(b'\n');
+            tokio::time::sleep(delay).await;
+            stream.write_all(&response).await.unwrap();
+        });
+        (client, task)
+    }
+
+    async fn assert_commit_lease_fence(slow_reply: bool) {
         // P0-3: Simulate the async-to-blocking scheduling gap where Step 4 async revalidation
         // succeeds with 60ms remaining on the monotonic lease, then the blocking thread runs
         // 90ms later and checks the synchronous `PreRenameSyncFence` right before `renameat`!
@@ -4953,14 +5573,36 @@ mod tests {
         let cb0 = [0x62u8; 32];
         let (mut cli0, srv0) = tokio::io::duplex(64 * 1024);
 
-        // Async revalidation succeeds both times with a tight 60ms remaining monotonic lease!
-        let auth_short_lease: AuthRevalidateFn =
-            Arc::new(|| Box::pin(async { Ok(Duration::from_millis(60)) }));
+        let (auth_short_lease, reply): (AuthRevalidateFn, _) = if slow_reply {
+            let (broker, reply) = delayed_auth_broker(60, Duration::from_millis(90)).await;
+            let first = AtomicBool::new(true);
+            (
+                Arc::new(move || {
+                    if first.swap(false, Ordering::AcqRel) {
+                        return Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) });
+                    }
+                    let broker = broker.clone();
+                    Box::pin(async move {
+                        check_broker_authorized_with_lease(&broker)
+                            .await
+                            .map(|(_, deadline)| deadline)
+                    })
+                }),
+                Some(reply),
+            )
+        } else {
+            (
+                Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_millis(60)) })),
+                None,
+            )
+        };
         let rename_called = Arc::new(AtomicBool::new(false));
         let rename_called_c = Arc::clone(&rename_called);
         let commit_fn: CommitAtomicFn = Arc::new(move |f, src, dst, fence| {
             // Simulate scheduling delay past the 60ms monotonic lease before rename syscall!
-            std::thread::sleep(Duration::from_millis(90));
+            if !slow_reply {
+                std::thread::sleep(Duration::from_millis(90));
+            }
             fence().map_err(|_| CommitError::RevokedBeforeRename)?;
             rename_called_c.store(true, Ordering::Release);
             drop(f);
@@ -5034,6 +5676,9 @@ mod tests {
             .await
             .unwrap()
             .expect_err("expired monotonic lease inside blocking commit fence MUST block rename!");
+        if let Some(reply) = reply {
+            reply.await.unwrap();
+        }
         assert_eq!(err.0, AbortCode::AuthorizationRevoked);
         assert!(
             !rename_called.load(Ordering::Acquire),
@@ -5043,6 +5688,333 @@ mod tests {
         assert!(
             !commit_intent_path(&stage_path).unwrap().exists(),
             "intent written for unattempted rename must be cleaned up on synchronous fence abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_owner_external_drop_stops_checkpoint_coordinator_and_releases_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage_path = dir.path().join("drop-stage.part");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&stage_path)
+                .unwrap(),
+        );
+        let weak_file = Arc::downgrade(&file);
+        let (mut cli0, srv0) = tokio::io::duplex(256 * 1024);
+        let bind_token = [0x61u8; 32];
+        let cb0 = [0x62u8; 32];
+        let blk = 64 * 1024u32;
+
+        // Run owner inside a short timeout so the owner future is DROPPED externally mid-transfer!
+        let noop_commit: CommitAtomicFn = Arc::new(|_f, _s, _d, _fence| Ok(()));
+        let ok_auth: AuthRevalidateFn =
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
+        let owner_fut = run_upload_owner_on_streams(
+            UploadOwnerConfig {
+                transfer_id: "tx-drop-1".into(),
+                transfer_generation: 960,
+                start_offset: 0,
+                total_size: u64::from(blk) * 4,
+                block_size: blk,
+                window_bytes: u64::from(blk) * 4,
+                max_reorder_ram_bytes: 1024 * 1024,
+                bind_token,
+                std_file: file,
+                staging_path: stage_path.clone(),
+                commit_dest_path: None,
+                commit_mode: 0o644,
+                commit_mtime_secs: 0,
+                commit_fn: noop_commit,
+                revalidate_auth: ok_auth,
+                cancel: CancellationToken::new(),
+            },
+            vec![BoundLaneTransport {
+                expected_lane_index: 0,
+                expected_lane_count: 1,
+                expected_channel_binding: cb0,
+                stream: srv0,
+            }],
+        );
+        let bind_task = tokio::spawn(async move {
+            let bp = BindPayload {
+                op: BULK_V3_OP_UPLOAD,
+                lane_index: 0,
+                lane_count: 1,
+                block_size: blk,
+                bind_token,
+                channel_binding: cb0,
+            }
+            .encode();
+            let _ = write_frame(
+                &mut cli0,
+                &FrameHeader::new(FrameType::Bind, 0, bp.len() as u32, 960, 0),
+                &bp,
+            )
+            .await;
+            let _ = cli0.flush().await;
+            let mut rbuf = Vec::new();
+            let _ = read_frame_into(&mut cli0, blk, &mut rbuf).await;
+            // Keep cli0 open until dropped.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let res = tokio::time::timeout(Duration::from_millis(120), owner_fut).await;
+        assert!(res.is_err(), "owner future should be dropped by timeout");
+
+        // Owner's Drop guard MUST stop cp_task & lane tasks immediately, releasing the Arc<File>!
+        let mut released = false;
+        for _ in 0..40 {
+            if weak_file.strong_count() == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            released,
+            "dropping upload owner future MUST cancel checkpoint coordinator and release file handle (strong_count={})",
+            weak_file.strong_count()
+        );
+        bind_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_owner_commit_intent_failure_after_sync_all_blocks_rename_and_preserves_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage_path = dir.path().join("intent-fail.part");
+        let dest_path = dir.path().join("final.bin");
+        std::fs::write(&dest_path, b"original-intact").unwrap();
+        // The pinned file remains writable, but its original directory is gone.
+        // Recovery sees no old intent. Creating the new one will fail after sync_all.
+        let missing_path = dir.path().join("removed").join("intent-fail.part");
+        let intent_p = commit_intent_path(&missing_path).unwrap();
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(&payload);
+        let mut expected_sha = [0u8; 32];
+        expected_sha.copy_from_slice(ctx.finish().as_ref());
+
+        let stage_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&stage_path)
+                .unwrap(),
+        );
+        let rename_called = Arc::new(AtomicBool::new(false));
+        let rename_called_cb = Arc::clone(&rename_called);
+        let (mut cli0, srv0) = tokio::io::duplex(256 * 1024);
+        let bind_token = [0x71u8; 32];
+        let cb0 = [0x72u8; 32];
+        let blk = 64 * 1024u32;
+
+        let commit_cb: CommitAtomicFn = Arc::new(move |_f, _s, _d, _fence| {
+            rename_called_cb.store(true, Ordering::Release);
+            Ok(())
+        });
+        let ok_auth: AuthRevalidateFn =
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
+        let owner_task = tokio::spawn(run_upload_owner_on_streams(
+            UploadOwnerConfig {
+                transfer_id: "tx-intent-fault".into(),
+                transfer_generation: 961,
+                start_offset: 0,
+                total_size: payload.len() as u64,
+                block_size: blk,
+                window_bytes: u64::from(blk) * 4,
+                max_reorder_ram_bytes: 1024 * 1024,
+                bind_token,
+                std_file: stage_file,
+                staging_path: missing_path,
+                commit_dest_path: Some(dest_path.clone()),
+                commit_mode: 0o644,
+                commit_mtime_secs: 0,
+                commit_fn: commit_cb,
+                revalidate_auth: ok_auth,
+                cancel: CancellationToken::new(),
+            },
+            vec![BoundLaneTransport {
+                expected_lane_index: 0,
+                expected_lane_count: 1,
+                expected_channel_binding: cb0,
+                stream: srv0,
+            }],
+        ));
+
+        let bp = BindPayload {
+            op: BULK_V3_OP_UPLOAD,
+            lane_index: 0,
+            lane_count: 1,
+            block_size: blk,
+            bind_token,
+            channel_binding: cb0,
+        }
+        .encode();
+        write_frame(
+            &mut cli0,
+            &FrameHeader::new(FrameType::Bind, 0, bp.len() as u32, 961, 0),
+            &bp,
+        )
+        .await
+        .unwrap();
+        let mut rbuf = Vec::new();
+        let _ = read_frame_into(&mut cli0, blk, &mut rbuf).await.unwrap();
+        write_frame(
+            &mut cli0,
+            &FrameHeader::new(
+                FrameType::Data,
+                DATA_FLAG_FINAL_BLOCK,
+                payload.len() as u32,
+                961,
+                0,
+            ),
+            &payload,
+        )
+        .await
+        .unwrap();
+        let _ = read_frame_into(&mut cli0, blk, &mut rbuf).await.unwrap();
+        let ep = EndPayload {
+            total_lanes: 1,
+            whole_sha256: expected_sha,
+        }
+        .encode();
+        write_frame(
+            &mut cli0,
+            &FrameHeader::new(
+                FrameType::End,
+                END_FLAG_HAS_WHOLE_SHA256,
+                ep.len() as u32,
+                961,
+                payload.len() as u64,
+            ),
+            &ep,
+        )
+        .await
+        .unwrap();
+        cli0.flush().await.unwrap();
+
+        let err = owner_task
+            .await
+            .unwrap()
+            .expect_err("intent write fault after sync_all MUST fail commit cleanly");
+        assert_eq!(err.0, AbortCode::IoError);
+        assert!(err.1.starts_with("commit intent write failed:"), "{err:?}");
+        assert!(!intent_p.exists());
+        assert_eq!(std::fs::read(&stage_path).unwrap(), payload);
+        assert!(!rename_called.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&dest_path).unwrap(), b"original-intact");
+    }
+
+    #[tokio::test]
+    async fn download_owner_preserves_originating_checkpoint_io_error_over_dispatcher_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.bin");
+        let blk = 64 * 1024usize;
+        let total = blk * 16; // 1 MiB
+        let mut data = vec![0u8; total];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xff) as u8;
+        }
+        std::fs::write(&src_path, &data).unwrap();
+        let src_file = Arc::new(std::fs::File::open(&src_path).unwrap());
+
+        // Point `durable_progress_path` at a non-existent directory so feedback DURABLE persistence
+        // fails with `AbortCode::IoError` while the dispatcher is still paused on window credit!
+        let bad_prog_path = dir
+            .path()
+            .join("missing-dir-no-parent")
+            .join("progress.json");
+
+        let (mut cli0, srv0) = tokio::io::duplex(256 * 1024);
+        let bind_token = [0x81u8; 32];
+        let cb0 = [0x82u8; 32];
+
+        let ok_auth: AuthRevalidateFn =
+            Arc::new(|| Box::pin(async { Ok(Instant::now() + Duration::from_secs(15)) }));
+        let owner_task = tokio::spawn(run_download_owner_on_streams(
+            DownloadOwnerConfig {
+                transfer_generation: 962,
+                start_offset: 0,
+                total_size: total as u64,
+                block_size: blk as u32,
+                window_bytes: (blk * 2) as u64, // tight window so dispatcher pauses waiting for WRITTEN
+                bind_token,
+                std_file: src_file,
+                durable_progress_path: Some(bad_prog_path),
+                revalidate_auth: ok_auth,
+                cancel: CancellationToken::new(),
+            },
+            vec![BoundLaneTransport {
+                expected_lane_index: 0,
+                expected_lane_count: 1,
+                expected_channel_binding: cb0,
+                stream: srv0,
+            }],
+        ));
+
+        let bp = BindPayload {
+            op: BULK_V3_OP_DOWNLOAD,
+            lane_index: 0,
+            lane_count: 1,
+            block_size: blk as u32,
+            bind_token,
+            channel_binding: cb0,
+        }
+        .encode();
+        write_frame(
+            &mut cli0,
+            &FrameHeader::new(FrameType::Bind, 0, bp.len() as u32, 962, 0),
+            &bp,
+        )
+        .await
+        .unwrap();
+        cli0.flush().await.unwrap();
+        let mut rbuf = Vec::new();
+        let _ = read_frame_into(&mut cli0, blk as u32, &mut rbuf)
+            .await
+            .unwrap();
+
+        // Read first block, compute valid SHA-256 snapshot for offset = blk, and send DURABLE
+        // WITHOUT sending WRITTEN so the dispatcher stays suspended in the credit wait!
+        let h1 = read_frame_into(&mut cli0, blk as u32, &mut rbuf)
+            .await
+            .unwrap();
+        assert_eq!(h1.frame_type, FrameType::Data);
+        assert_eq!(h1.file_offset, 0);
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(&rbuf);
+        let mut sha1 = [0u8; 32];
+        sha1.copy_from_slice(ctx.finish().as_ref());
+        let dp = DurablePayload {
+            verified_offset: blk as u64,
+            sha256: sha1,
+        }
+        .encode();
+        write_frame(
+            &mut cli0,
+            &FrameHeader::new(FrameType::Durable, 0, dp.len() as u32, 962, blk as u64),
+            &dp,
+        )
+        .await
+        .unwrap();
+        cli0.flush().await.unwrap();
+
+        let err = owner_task
+            .await
+            .unwrap()
+            .expect_err("durable progress persistence failure MUST fail download owner");
+        assert_eq!(
+            err.0,
+            AbortCode::IoError,
+            "originating checkpoint persistence IoError MUST NOT be masked by dispatcher Cancelled (got {err:?})"
         );
     }
 }

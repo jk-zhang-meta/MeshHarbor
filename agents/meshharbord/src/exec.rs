@@ -1413,7 +1413,9 @@ pub(crate) fn apply_run_as(cmd: &mut tokio::process::Command, who: &RunAs) -> Re
         // there, when that person is root, and by a daemon that is neither
         // root nor them.
         #[cfg(unix)]
-        RunAs::ConsoleUser => unix_priv::drop_to_console(cmd, &console_account()?, false),
+        RunAs::ConsoleUser => {
+            unix_priv::drop_to_console(cmd, &console_account()?, false).map(|_| ())
+        }
         #[cfg(not(any(windows, unix)))]
         RunAs::ConsoleUser => {
             Err("account_mode `console_user` has no console to read on this platform".into())
@@ -1442,23 +1444,40 @@ pub(crate) fn apply_run_as_at_home(
     cmd: &mut tokio::process::Command,
     who: &RunAs,
 ) -> Result<(), String> {
+    prepare_ssh_child(cmd, who).map(|_| ())
+}
+
+/// Return whether the child inherits the daemon's Linux credentials. Use the
+/// same account resolution that configured pre_exec. A second console/NSS
+/// lookup could identify a different user before the child starts.
+pub(crate) fn prepare_ssh_child(
+    cmd: &mut tokio::process::Command,
+    who: &RunAs,
+) -> Result<bool, String> {
     sanitize_subprocess_credentials(cmd);
     #[cfg(unix)]
-    if ssh_starts_in_home() {
-        return match who {
+    {
+        let at_home = ssh_starts_in_home();
+        let unchanged = match who {
             RunAs::Daemon => {
-                unix_priv::start_daemon_in_home(cmd);
-                Ok(())
+                if at_home {
+                    unix_priv::start_daemon_in_home(cmd);
+                }
+                true
             }
-            RunAs::Named(account) => unix_priv::drop_to_in(cmd, account, true),
-            RunAs::ConsoleUser => unix_priv::drop_to_console(cmd, &console_account()?, true),
+            RunAs::Named(account) => unix_priv::drop_to_in(cmd, account, at_home)?,
+            RunAs::ConsoleUser => unix_priv::drop_to_console(cmd, &console_account()?, at_home)?,
         };
+        Ok(cfg!(target_os = "linux") && unchanged)
     }
-    #[cfg(windows)]
-    if ssh_starts_in_home() && matches!(who, RunAs::Daemon) {
-        start_daemon_in_profile(cmd);
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        if ssh_starts_in_home() && matches!(who, RunAs::Daemon) {
+            start_daemon_in_profile(cmd);
+        }
+        apply_run_as(cmd, who).map(|_| false)
     }
-    apply_run_as(cmd, who)
 }
 
 /// MeshHarbor — a Windows `daemon` SSH session starts in the account's own
@@ -1833,7 +1852,7 @@ mod unix_priv {
     /// `CommandExt` import that `drop_to_std` needs does not affect it,
     /// because an inherent method wins over a trait method.
     pub(super) fn drop_to(cmd: &mut tokio::process::Command, account: &str) -> Result<(), String> {
-        drop_to_in(cmd, account, false)
+        drop_to_in(cmd, account, false).map(|_| ())
     }
 
     /// [`drop_to`], and with `at_home` (FR-97 P5b) the child starts in the
@@ -1842,7 +1861,7 @@ mod unix_priv {
         cmd: &mut tokio::process::Command,
         account: &str,
         at_home: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let acct = resolve_named(account)?;
         super::sanitize_subprocess_credentials(cmd);
         cmd.env("HOME", &acct.home)
@@ -1855,7 +1874,7 @@ mod unix_priv {
         if at_home {
             start_in_home(cmd, &acct);
         }
-        Ok(())
+        Ok(acct.uid == 0)
     }
 
     /// FR-97 P5a — [`drop_to`] for `console_user`: `account` is the person at
@@ -1870,7 +1889,7 @@ mod unix_priv {
         cmd: &mut tokio::process::Command,
         account: &str,
         at_home: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let acct = resolve(account)?;
         // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
         let must_drop = console_drop(unsafe { libc::geteuid() }, &acct)?;
@@ -1885,7 +1904,7 @@ mod unix_priv {
         if at_home {
             start_in_home(cmd, &acct);
         }
-        Ok(())
+        Ok(!must_drop)
     }
 
     /// FR-97 P5b — the child starts in `acct`'s home, as sshd starts a
@@ -2136,6 +2155,22 @@ mod unix_priv {
                     assert_ne!(euid, 0, "unexpected refusal as root: {e}");
                     assert!(e.contains("not running as root"), "unexpected error: {e}");
                 }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn direct_sftp_requires_the_credentials_prepared_for_the_child() {
+            use super::super::{RunAs, prepare_ssh_child};
+
+            let prepare = |who| prepare_ssh_child(&mut tokio::process::Command::new("true"), &who);
+            assert!(prepare(RunAs::Daemon).unwrap());
+            assert!(prepare(RunAs::Named("missing-user-mh-001".into())).is_err());
+            if resolve_named("root").is_ok() {
+                assert!(prepare(RunAs::Named("root".into())).unwrap());
+            }
+            if resolve("nobody").is_ok() {
+                assert!(!prepare(RunAs::Named("nobody".into())).unwrap());
             }
         }
 

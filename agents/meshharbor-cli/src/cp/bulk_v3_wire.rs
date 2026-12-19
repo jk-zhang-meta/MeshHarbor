@@ -45,8 +45,8 @@ pub const BULK_V3_PER_LANE_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 pub const BULK_V3_CONSTRAINED_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum in-memory out-of-order buffer budget on normal hosts before falling
-/// back to positioned reads from the pinned staging handle (16 MiB).
-pub const BULK_V3_MAX_REORDER_RAM_BYTES: usize = 16 * 1024 * 1024;
+/// back to positioned reads from the pinned staging handle (32 MiB).
+pub const BULK_V3_MAX_REORDER_RAM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum in-memory out-of-order buffer budget on constrained hosts (1 MiB).
 pub const BULK_V3_CONSTRAINED_REORDER_RAM_BYTES: usize = 1024 * 1024;
@@ -57,11 +57,11 @@ pub const BULK_V3_KTLS_EPOCH_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Proactive lane rotation threshold before hitting the 16 GiB `kTLS` epoch (15 GiB).
 pub const BULK_V3_KTLS_ROTATE_THRESHOLD: u64 = 15 * 1024 * 1024 * 1024;
 
-/// Durable checkpoint byte trigger ceiling (64 MiB).
-pub const BULK_V3_CHECKPOINT_INTERVAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Durable checkpoint byte trigger ceiling (128 MiB <= 256 MiB / 2 snapshot lead).
+pub const BULK_V3_CHECKPOINT_INTERVAL_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Durable checkpoint wall-clock interval (1 second).
-pub const BULK_V3_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+/// Durable checkpoint wall-clock interval (2 seconds).
+pub const BULK_V3_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Maximum outstanding sender legal-boundary SHA-256 snapshots (512 * 512 KiB = 256 MiB lead).
 pub const BULK_V3_MAX_HASH_SNAPSHOTS: usize = 512;
@@ -136,11 +136,62 @@ pub fn window_bytes_for_lanes(lanes: u8, constrained: bool) -> u64 {
     }
 }
 
-/// Compute durable checkpoint byte threshold `min(64 MiB, W / 2)`.
+/// Compute durable checkpoint byte threshold (`min(128 MiB, W)` on multi-lane normal
+/// windows >= 64 MiB so checkpoints trigger at most once per 128 MiB while staying strictly
+/// <= half of the 256 MiB snapshot lead; `W / 2` on 1-lane, constrained, and small windows).
 pub fn checkpoint_bytes_for_window(window_bytes: u64, block_size: u32) -> u64 {
-    (window_bytes / 2)
-        .min(BULK_V3_CHECKPOINT_INTERVAL_BYTES)
-        .max(u64::from(block_size))
+    let target = if window_bytes >= 64 * 1024 * 1024 {
+        window_bytes.min(BULK_V3_CHECKPOINT_INTERVAL_BYTES)
+    } else {
+        window_bytes / 2
+    };
+    target.max(u64::from(block_size))
+}
+
+/// Compute bounded reusable block buffer pool capacity for normal vs constrained hosts.
+pub fn bulk_v3_buffer_pool_capacity(lane_count: usize, constrained: bool) -> usize {
+    if constrained {
+        (lane_count.saturating_mul(2)).max(2)
+    } else {
+        (lane_count.saturating_mul(4)).clamp(4, 24)
+    }
+}
+
+/// Lock-free split into independent read and write halves (eliminating `tokio::io::split`'s
+/// `BiLock` contention on high-throughput Unix/TCP sockets while keeping `#![forbid(unsafe_code)]`).
+pub trait SplittableLaneStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type ReadHalf: AsyncRead + Unpin + Send + 'static;
+    type WriteHalf: AsyncWrite + Unpin + Send + 'static;
+
+    fn into_split_halves(self) -> (Self::ReadHalf, Self::WriteHalf);
+}
+
+impl SplittableLaneStream for tokio::net::TcpStream {
+    type ReadHalf = tokio::net::tcp::OwnedReadHalf;
+    type WriteHalf = tokio::net::tcp::OwnedWriteHalf;
+
+    fn into_split_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        self.into_split()
+    }
+}
+
+#[cfg(unix)]
+impl SplittableLaneStream for tokio::net::UnixStream {
+    type ReadHalf = tokio::net::unix::OwnedReadHalf;
+    type WriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+    fn into_split_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        self.into_split()
+    }
+}
+
+impl SplittableLaneStream for tokio::io::DuplexStream {
+    type ReadHalf = tokio::io::ReadHalf<tokio::io::DuplexStream>;
+    type WriteHalf = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+    fn into_split_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        tokio::io::split(self)
+    }
 }
 
 /// Constant-time 32-byte equality check (zero warnings, zero unsafe).
@@ -746,7 +797,8 @@ pub async fn read_frame_header<R: AsyncRead + Unpin>(
     FrameHeader::decode_and_validate(&raw, max_block_size)
 }
 
-/// Read a full frame (validated header + exact payload) into a caller-supplied reusable buffer.
+/// Read a full frame (validated header + exact payload) into a caller-supplied reusable buffer,
+/// avoiding redundant zero-fill / `mmap` reallocation when `buf` already holds resident pages.
 pub async fn read_frame_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_block_size: u32,
@@ -754,7 +806,11 @@ pub async fn read_frame_into<R: AsyncRead + Unpin>(
 ) -> Result<FrameHeader, BulkV3FrameError> {
     let hdr = read_frame_header(reader, max_block_size).await?;
     let len = hdr.payload_length as usize;
-    buf.resize(len, 0);
+    if buf.len() >= len {
+        buf.truncate(len);
+    } else {
+        buf.resize(len, 0);
+    }
     if len > 0 {
         reader.read_exact(&mut buf[..len]).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -767,7 +823,8 @@ pub async fn read_frame_into<R: AsyncRead + Unpin>(
     Ok(hdr)
 }
 
-/// Write a framed V3 header + payload atomically and flush.
+/// Write a framed V3 header + payload using a single vectored `writev` syscall when supported
+/// (handling arbitrary partial writes cleanly across the header + payload `IoSlice` boundary).
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &FrameHeader,
@@ -775,9 +832,35 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), BulkV3FrameError> {
     debug_assert_eq!(header.payload_length as usize, payload.len());
     let hdr_bytes = header.encode();
-    writer.write_all(&hdr_bytes).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
+    if payload.is_empty() {
+        writer.write_all(&hdr_bytes).await?;
+        return Ok(());
+    }
+    let mut hdr_pos = 0usize;
+    let mut pay_pos = 0usize;
+    while hdr_pos < hdr_bytes.len() {
+        let bufs = [
+            std::io::IoSlice::new(&hdr_bytes[hdr_pos..]),
+            std::io::IoSlice::new(&payload[pay_pos..]),
+        ];
+        let n = writer.write_vectored(&bufs).await?;
+        if n == 0 {
+            return Err(BulkV3FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write_vectored returned 0 bytes",
+            )));
+        }
+        let hdr_rem = hdr_bytes.len() - hdr_pos;
+        if n <= hdr_rem {
+            hdr_pos += n;
+        } else {
+            let pay_adv = n - hdr_rem;
+            hdr_pos = hdr_bytes.len();
+            pay_pos = pay_pos.saturating_add(pay_adv).min(payload.len());
+        }
+    }
+    if pay_pos < payload.len() {
+        writer.write_all(&payload[pay_pos..]).await?;
     }
     Ok(())
 }
@@ -1306,10 +1389,20 @@ impl BulkV3ReorderWindow {
     /// range stays queued inside `pending_disk_rehash` in strict ascending offset order so an
     /// exclusive ordered hash coordinator drains it via [`Self::next_pending_rehash_range`] and
     /// [`Self::complete_pending_rehash_range`] without cross-lane races.
-    pub fn record_written_block(
+    pub fn record_written_block(&mut self, file_offset: u64, data: Vec<u8>) -> ReorderAdvance {
+        let mut discarded = Vec::new();
+        self.record_written_block_with_recycle(file_offset, data, &mut discarded)
+    }
+
+    /// Zero-`mmap` recycling variant of [`Self::record_written_block`]: returns `data` (when
+    /// immediately hashed or evicted on RAM cap) and every drained `buffered_above` buffer into
+    /// `recycled` so callers can return resident `512 KiB` buffers to their bounded pool instead
+    /// of unmapping and refaulting pages on every block!
+    pub fn record_written_block_with_recycle(
         &mut self,
         file_offset: u64,
         data: Vec<u8>,
+        recycled: &mut Vec<Vec<u8>>,
     ) -> ReorderAdvance {
         self.in_flight.remove(&file_offset);
         let len = data.len() as u32;
@@ -1325,6 +1418,7 @@ impl BulkV3ReorderWindow {
                 // Pending evicted ranges exist ahead of hasher; queue this range to keep strict order.
                 self.pending_disk_rehash.push_back((file_offset, len));
             }
+            recycled.push(data);
             self.contiguous_written_end += u64::from(len);
 
             // Drain any consecutive out-of-order blocks now contiguous!
@@ -1338,6 +1432,7 @@ impl BulkV3ReorderWindow {
                     } else {
                         self.pending_disk_rehash.push_back((off, next_len));
                     }
+                    recycled.push(buf);
                 } else {
                     self.pending_disk_rehash.push_back((off, next_len));
                 }
@@ -1350,6 +1445,8 @@ impl BulkV3ReorderWindow {
             if self.buffered_bytes.saturating_add(data.len()) <= self.max_buffered_bytes {
                 self.buffered_bytes += data.len();
                 self.buffered_above.insert(file_offset, data);
+            } else {
+                recycled.push(data);
             }
         }
 
@@ -2060,5 +2157,118 @@ mod tests {
         tracker.commit_durable(524_288);
         assert_eq!(tracker.verified_durable_offset(), 524_288);
         assert_eq!(tracker.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vectored_write_frame_handles_7byte_partial_writes_across_header_and_payload() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ChunkedWriter {
+            out: Vec<u8>,
+            max_per_call: usize,
+            vectored_calls: usize,
+        }
+
+        impl AsyncWrite for ChunkedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let n = buf.len().min(self.max_per_call);
+                self.out.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[std::io::IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                self.vectored_calls += 1;
+                let mut rem = self.max_per_call;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(rem);
+                    self.out.extend_from_slice(&slice[..take]);
+                    written += take;
+                    rem -= take;
+                }
+                Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let payload: Vec<u8> = (0..103u8).map(|i| i.wrapping_mul(13) ^ 0x5A).collect();
+        let hdr = FrameHeader::new(FrameType::Data, 0, payload.len() as u32, 99, 1024);
+        let mut w = ChunkedWriter {
+            out: Vec::new(),
+            max_per_call: 7,
+            vectored_calls: 0,
+        };
+        write_frame(&mut w, &hdr, &payload).await.unwrap();
+        assert!(
+            w.vectored_calls >= 4,
+            "must exercise partial vectored writes across 24B header boundary"
+        );
+        let mut expected = hdr.encode().to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(w.out, expected);
+    }
+
+    #[test]
+    fn reorder_window_recycles_all_buffers_on_contiguous_eviction_and_drain() {
+        let blk = 64 * 1024u32;
+        let total = u64::from(blk) * 4;
+        // RAM cap = 1 block -> block 1 buffered, block 2 evicted immediately to `recycled`,
+        // then block 0 drains block 1 so BOTH block 0 & block 1 return in `recycled`!
+        let mut win =
+            BulkV3ReorderWindow::new(1, 0, total, blk, u64::from(blk) * 4, blk as usize, None);
+        let mut rec = Vec::new();
+
+        // Out-of-order block 1 -> kept in RAM cache
+        win.validate_and_reserve_block(1, u64::from(blk), blk)
+            .unwrap();
+        win.record_written_block_with_recycle(u64::from(blk), vec![1u8; blk as usize], &mut rec);
+        assert_eq!(rec.len(), 0);
+
+        // Out-of-order block 2 -> exceeds 1-block RAM cap -> immediately recycled!
+        win.validate_and_reserve_block(1, u64::from(blk) * 2, blk)
+            .unwrap();
+        win.record_written_block_with_recycle(
+            u64::from(blk) * 2,
+            vec![2u8; blk as usize],
+            &mut rec,
+        );
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].capacity() >= blk as usize);
+        rec.clear();
+
+        // Contiguous block 0 -> hashes block 0 + drains buffered block 1 -> BOTH recycled!
+        win.validate_and_reserve_block(1, 0, blk).unwrap();
+        win.record_written_block_with_recycle(0, vec![0u8; blk as usize], &mut rec);
+        assert_eq!(rec.len(), 2);
+        assert!(rec.iter().all(|b| b.capacity() >= blk as usize));
     }
 }

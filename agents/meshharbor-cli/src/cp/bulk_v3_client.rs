@@ -42,14 +42,16 @@ use tokio::task::JoinSet;
 
 use super::args::{StreamsSpec, is_constrained_host};
 use super::bulk_v3_wire::{
-    AbortCode, AbortPayload, BIND_FLAG_ACK, BULK_V3_CONSTRAINED_REORDER_RAM_BYTES,
+    AbortCode, AbortPayload, BIND_FLAG_ACK, BULK_V3_CHECKPOINT_INTERVAL,
+    BULK_V3_CONSTRAINED_BLOCK_SIZE, BULK_V3_CONSTRAINED_REORDER_RAM_BYTES,
     BULK_V3_ESTABLISH_DEADLINE, BULK_V3_FIRST_PAYLOAD_DEADLINE, BULK_V3_IDLE_DEADLINE,
     BULK_V3_MAX_REORDER_RAM_BYTES, BULK_V3_OP_DOWNLOAD, BULK_V3_OP_UPLOAD, BindPayload,
     BulkV3ArmRequest, BulkV3FrameError, BulkV3ReorderWindow, DATA_FLAG_FINAL_BLOCK,
     DURABLE_FLAG_COMMITTED, DURABLE_FLAG_VERIFIED, DurablePayload, END_FLAG_HAS_WHOLE_SHA256,
-    EndPayload, FrameHeader, FrameType, HashSnapshotTracker, SenderWindowTracker, WrittenPayload,
-    bulk_v3_enabled, checkpoint_bytes_for_window, compute_ktls_epoch_budget, ct_eq_32,
-    decode_hex_32, read_frame_into, write_frame,
+    EndPayload, FrameHeader, FrameType, HashSnapshotTracker, SenderWindowTracker,
+    SplittableLaneStream, WrittenPayload, bulk_v3_buffer_pool_capacity, bulk_v3_enabled,
+    checkpoint_bytes_for_window, compute_ktls_epoch_budget, ct_eq_32, decode_hex_32,
+    read_frame_into, write_frame,
 };
 use super::pipeline::{DownloadOffsets, FastSha256};
 use super::progress::ProgressTracker;
@@ -97,6 +99,30 @@ impl AsyncWrite for BulkV3LaneStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
+            Self::Tcp(s) => s.is_write_vectored(),
+            #[cfg(test)]
+            Self::Duplex(s) => s.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             #[cfg(unix)]
@@ -114,6 +140,127 @@ impl AsyncWrite for BulkV3LaneStream {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Lock-free read half of [`BulkV3LaneStream`] (zero `BiLock` contention on Unix/TCP).
+pub enum BulkV3LaneReadHalf {
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedReadHalf),
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(test)]
+    Duplex(tokio::io::ReadHalf<tokio::io::DuplexStream>),
+}
+
+impl AsyncRead for BulkV3LaneReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Lock-free write half of [`BulkV3LaneStream`] preserving kernel `writev(2)` vectored writes.
+pub enum BulkV3LaneWriteHalf {
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedWriteHalf),
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+    #[cfg(test)]
+    Duplex(tokio::io::WriteHalf<tokio::io::DuplexStream>),
+}
+
+impl AsyncWrite for BulkV3LaneWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
+            Self::Tcp(s) => s.is_write_vectored(),
+            #[cfg(test)]
+            Self::Duplex(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl SplittableLaneStream for BulkV3LaneStream {
+    type ReadHalf = BulkV3LaneReadHalf;
+    type WriteHalf = BulkV3LaneWriteHalf;
+
+    fn into_split_halves(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let (r, w) = s.into_split();
+                (BulkV3LaneReadHalf::Unix(r), BulkV3LaneWriteHalf::Unix(w))
+            }
+            Self::Tcp(s) => {
+                let (r, w) = s.into_split();
+                (BulkV3LaneReadHalf::Tcp(r), BulkV3LaneWriteHalf::Tcp(w))
+            }
+            #[cfg(test)]
+            Self::Duplex(s) => {
+                let (r, w) = tokio::io::split(s);
+                (
+                    BulkV3LaneReadHalf::Duplex(r),
+                    BulkV3LaneWriteHalf::Duplex(w),
+                )
+            }
         }
     }
 }
@@ -850,6 +997,47 @@ pub struct V3UploadParams<'a> {
     pub checkpoint_tx: Option<mpsc::Sender<UploadCheckpointMsg>>,
 }
 
+/// Owner-scoped drop guard cancelling background coordinators, lane tasks, and dedicated
+/// source reader threads immediately if an owner future is dropped or aborted externally (P1-3).
+struct AtomicCancelDropGuard {
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    cp_stop: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    armed: bool,
+}
+
+impl AtomicCancelDropGuard {
+    fn new(
+        cancel_flag: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+        cp_stop: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    ) -> Self {
+        Self {
+            cancel_flag,
+            cancel_notify,
+            cp_stop,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AtomicCancelDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some((ref f, ref n)) = self.cp_stop {
+                f.store(true, Ordering::Release);
+                n.notify_waiters();
+            }
+            self.cancel_flag.store(true, Ordering::Release);
+            self.cancel_notify.notify_waiters();
+        }
+    }
+}
+
 /// Core persistent multi-lane V3 upload engine (runs over real trunk streams or test duplexes).
 /// Returns `Ok((final_hasher, durable_offset, committed_atomic))`.
 pub async fn run_v3_upload_on_lanes<S>(
@@ -857,7 +1045,7 @@ pub async fn run_v3_upload_on_lanes<S>(
     lanes: Vec<OpenedV3Lane<S>>,
 ) -> Result<(FastSha256, u64, bool), (FastSha256, u64, V3RunError)>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableLaneStream,
 {
     let lane_count = lanes.len();
     if lane_count == 0 {
@@ -970,7 +1158,8 @@ where
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(Notify::new());
 
-    let pool_cap = (lane_count * 2).max(2);
+    let constrained = params.block_size <= BULK_V3_CONSTRAINED_BLOCK_SIZE;
+    let pool_cap = bulk_v3_buffer_pool_capacity(lane_count, constrained);
     let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_cap);
     for _ in 0..pool_cap {
         let _ = free_tx.try_send(vec![0u8; params.block_size as usize]);
@@ -978,15 +1167,16 @@ where
     let (work_tx, work_rx) = mpsc::channel::<ScheduledUploadBlock>(pool_cap);
     let shared_work_rx = Arc::new(Mutex::new(work_rx));
 
-    // Spawn lane sender + feedback receiver tasks for each persistent lane.
+    // Spawn lane sender + feedback receiver tasks for each persistent lane using lock-free
+    // owned split halves (no `BiLock` contention between data write and feedback read!).
     let mut send_tasks = JoinSet::new();
     let mut fb_tasks = JoinSet::new();
-    let end_writers: Arc<Mutex<Vec<tokio::io::WriteHalf<S>>>> =
+    let end_writers: Arc<Mutex<Vec<S::WriteHalf>>> =
         Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
     let bytes_acked_counter = Arc::new(AtomicU64::new(0));
 
     for (lane_idx, stream) in bound {
-        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (mut rd, mut wr) = stream.into_split_halves();
 
         // Feedback receiver (`WRITTEN`, `DURABLE`, `ABORT`).
         let fb_win = Arc::clone(&window_tracker);
@@ -1008,12 +1198,13 @@ where
         fb_tasks.spawn(async move {
             let mut fbuf = Vec::with_capacity(256);
             loop {
+                let cancelled = fb_cnotify.notified();
                 if fb_cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let hdr = match tokio::select! {
                     biased;
-                    _ = fb_cnotify.notified() => return,
+                    _ = cancelled => return,
                     res = tokio::time::timeout(
                         BULK_V3_IDLE_DEADLINE,
                         read_frame_into(&mut rd, fb_blk, &mut fbuf),
@@ -1328,8 +1519,92 @@ where
         });
     }
 
-    // 3. Single ordered reader + single ordered `FastSha256` (`ring::digest::Context`) loop!
-    let mut hasher = params.hasher;
+    // 3. Dedicated OS source reader + ordered `FastSha256` (`ring::digest::Context`) thread
+    //    (NOT Tokio's bounded 4-thread blocking pool! — P0-1): executes `pread` + ordered SHA-256
+    //    + snapshot digests completely off Tokio's blocking pool so concurrent uploads NEVER
+    //    starve `journal::flush_async()` / `spawn_blocking` checkpoints!
+    struct ReadAheadUploadBlock {
+        offset: u64,
+        end_off: u64,
+        data: Vec<u8>,
+        snap_digest: [u8; 32],
+        is_final: bool,
+    }
+
+    let mut owner_drop_guard =
+        AtomicCancelDropGuard::new(Arc::clone(&cancel_flag), Arc::clone(&cancel_notify), None);
+    let initial_hasher = params.hasher.clone();
+    let read_ahead_cap = (pool_cap / 2).clamp(2, 8);
+    let (read_tx, mut read_rx) =
+        mpsc::channel::<Result<ReadAheadUploadBlock, V3RunError>>(read_ahead_cap);
+    let (reader_done_tx, reader_done_rx) = oneshot::channel::<FastSha256>();
+    let reader_file = Arc::clone(&params.std_file);
+    let reader_cancel = Arc::clone(&cancel_flag);
+    let reader_start = params.start_offset;
+    let reader_total = params.total_size;
+    let reader_block_size = params.block_size;
+    let reader_hasher = params.hasher;
+    if let Err(e) = std::thread::Builder::new()
+        .name("mh-v3-ul-rd".to_owned())
+        .spawn(move || {
+            let mut hasher = reader_hasher;
+            let mut offset = reader_start;
+            while offset < reader_total {
+                if reader_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let want = (reader_total - offset).min(u64::from(reader_block_size)) as usize;
+                let Some(mut buf) = free_rx.blocking_recv() else {
+                    break;
+                };
+                if reader_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if buf.len() >= want {
+                    buf.truncate(want);
+                } else {
+                    buf.resize(want, 0);
+                }
+                if let Err(e) = pread_exact_blocking(&reader_file, offset, &mut buf) {
+                    let _ = read_tx
+                        .blocking_send(Err(V3RunError::HardDeny(format!("local read error: {e}"))));
+                    break;
+                }
+                hasher.update(&buf);
+                let end_off = offset + want as u64;
+                let snap_digest = hasher.clone().finalize();
+                let is_final = end_off == reader_total;
+                if read_tx
+                    .blocking_send(Ok(ReadAheadUploadBlock {
+                        offset,
+                        end_off,
+                        data: buf,
+                        snap_digest,
+                        is_final,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+                offset = end_off;
+            }
+            let _ = reader_done_tx.send(hasher);
+        })
+    {
+        drop(read_rx);
+        drop(work_tx);
+        drop(free_tx);
+        cancel_flag.store(true, Ordering::Release);
+        cancel_notify.notify_waiters();
+        while send_tasks.join_next().await.is_some() {}
+        while fb_tasks.join_next().await.is_some() {}
+        return Err((
+            initial_hasher,
+            durable_offset.load(Ordering::Acquire),
+            V3RunError::Transient(format!("failed to spawn upload reader thread: {e}")),
+        ));
+    }
+
     let mut offset = params.start_offset;
     let mut last_reported_acked = 0u64;
 
@@ -1375,73 +1650,88 @@ where
         if cancel_flag.load(Ordering::Acquire) {
             break;
         }
-        let mut buf = tokio::select! {
+        let blk = match tokio::select! {
             biased;
             _ = cancel_wait => break,
-            b = free_rx.recv() => match b {
-                Some(b) => b,
-                None => break,
-            }
-        };
-        buf.resize(want, 0);
-        let f_read = Arc::clone(&params.std_file);
-        let read_off = offset;
-        let filled = match tokio::task::spawn_blocking(move || {
-            pread_exact_blocking(&f_read, read_off, &mut buf)?;
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        })
-        .await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => {
-                set_v3_err(&abort_err, &cancel_flag, &cancel_notify, V3RunError::HardDeny(format!("local read error: {e}"))).await;
+            item = read_rx.recv() => item,
+        } {
+            Some(Ok(b)) => b,
+            Some(Err(err)) => {
+                set_v3_err(&abort_err, &cancel_flag, &cancel_notify, err).await;
                 break;
             }
-            Err(e) => {
-                set_v3_err(&abort_err, &cancel_flag, &cancel_notify, V3RunError::Transient(format!("local read task error: {e}"))).await;
-                break;
-            }
+            None => break,
         };
 
-        hasher.update(&filled);
-        let end_off = offset + want as u64;
-        let snap_digest = hasher.clone().finalize();
-        if let Err(e) = snapshots.lock().await.record_boundary(end_off, snap_digest) {
+        if let Err(e) = snapshots
+            .lock()
+            .await
+            .record_boundary(blk.end_off, blk.snap_digest)
+        {
             set_v3_err(&abort_err, &cancel_flag, &cancel_notify, V3RunError::Transient(e)).await;
+            let _ = free_tx.try_send(blk.data);
             break;
         }
-        window_tracker.lock().await.on_dispatch(want as u64);
-        let is_final = end_off == params.total_size;
+        window_tracker
+            .lock()
+            .await
+            .on_dispatch(blk.data.len() as u64);
+        let next_offset = blk.end_off;
         let send_cancel_wait = cancel_notify.notified();
         if cancel_flag.load(Ordering::Acquire) {
+            let _ = free_tx.try_send(blk.data);
             break;
         }
         let enq_ok = tokio::select! {
             biased;
             _ = send_cancel_wait => false,
             res = work_tx.send(ScheduledUploadBlock {
-                offset,
-                data: filled,
-                is_final,
+                offset: blk.offset,
+                data: blk.data,
+                is_final: blk.is_final,
             }) => res.is_ok(),
         };
         if !enq_ok {
             break;
         }
-        offset = end_off;
+        offset = next_offset;
     }
+    // Clean, deadlock-free shutdown order:
+    // 1. Drop `read_rx` so `blocking_reader` exits immediately if blocked on `read_tx.blocking_send`.
+    // 2. Drop `work_tx` and main `free_tx` and join `send_tasks` so ALL `free_tx` clones drop,
+    //    unblocking `blocking_reader` immediately if blocked on `free_rx.blocking_recv`.
+    // 3. Join `blocking_reader` to recover the ordered `FastSha256`.
+    drop(read_rx);
     drop(work_tx);
+    drop(free_tx);
 
     if cancel_flag.load(Ordering::Acquire) {
         cancel_notify.notify_waiters();
     }
     while send_tasks.join_next().await.is_some() {}
 
-    if let Some(err) = abort_err.lock().await.take() {
+    let hasher = match reader_done_rx.await {
+        Ok(h) => h,
+        Err(_) => {
+            set_v3_err(
+                &abort_err,
+                &cancel_flag,
+                &cancel_notify,
+                V3RunError::Transient("local reader thread exited unexpectedly".into()),
+            )
+            .await;
+            initial_hasher.clone()
+        }
+    };
+
+    // P0-2: Drop `abort_err` mutex guard BEFORE joining `fb_tasks` (avoiding self-deadlock
+    // if a feedback task concurrently reports an error via `set_v3_err()`!).
+    let maybe_abort_err = { abort_err.lock().await.take() };
+    if let Some(err) = maybe_abort_err {
         cancel_flag.store(true, Ordering::Release);
         cancel_notify.notify_waiters();
         while fb_tasks.join_next().await.is_some() {}
-        return Err((hasher, durable_offset.load(Ordering::Acquire), err));
+        return Err((initial_hasher, durable_offset.load(Ordering::Acquire), err));
     }
 
     // P1-9: Revalidate pinned source handle identity BEFORE sending `END` so a mutated
@@ -1475,7 +1765,7 @@ where
         cancel_notify.notify_waiters();
         while fb_tasks.join_next().await.is_some() {}
         return Err((
-            hasher,
+            initial_hasher,
             durable_offset.load(Ordering::Acquire),
             V3RunError::HardDeny(reason),
         ));
@@ -1499,11 +1789,12 @@ where
     {
         let mut writers = end_writers.lock().await;
         if writers.len() != lane_count {
+            drop(writers);
             cancel_flag.store(true, Ordering::Release);
             cancel_notify.notify_waiters();
             while fb_tasks.join_next().await.is_some() {}
             return Err((
-                hasher,
+                initial_hasher,
                 durable_offset.load(Ordering::Acquire),
                 V3RunError::Transient("one or more upload lanes closed before END".into()),
             ));
@@ -1550,16 +1841,18 @@ where
         }
     }
 
-    if let Some(err) = abort_err.lock().await.take() {
-        return Err((hasher, durable_offset.load(Ordering::Acquire), err));
+    let final_abort_err = { abort_err.lock().await.take() };
+    if let Some(err) = final_abort_err {
+        return Err((initial_hasher, durable_offset.load(Ordering::Acquire), err));
     }
     if !final_verified.load(Ordering::Acquire) {
         return Err((
-            hasher,
+            initial_hasher,
             durable_offset.load(Ordering::Acquire),
             V3RunError::Transient("destination closed before final VERIFIED DURABLE".into()),
         ));
     }
+    owner_drop_guard.disarm();
     Ok((
         hasher,
         params.total_size,
@@ -1850,8 +2143,7 @@ where
         }
     };
 
-    let (cp_tx, mut cp_rx) = mpsc::channel::<DownloadCheckpointMsg>(32);
-    let dl_fut = run_v3_download_on_lanes(
+    let outcome = drive_v3_download(
         V3DownloadParams {
             transfer_generation: arm_reply.transfer_generation,
             start_offset,
@@ -1868,76 +2160,19 @@ where
             hasher,
             progress_bytes: progress,
             cancel,
-            checkpoint_tx: Some(cp_tx),
+            checkpoint_tx: None,
         },
         opened_lanes,
-    );
-    tokio::pin!(dl_fut);
-
-    let mut latest_durable = start_offset;
-    let mut latest_sha_hex = String::new();
-    let outcome = loop {
-        tokio::select! {
-            res = &mut dl_fut => break res,
-            Some((cp_off, cp_sha, ack_tx)) = cp_rx.recv() => {
-                if cp_off > latest_durable {
-                    match on_checkpoint(cp_off, cp_sha.clone()).await {
-                        Ok(()) => {
-                            latest_durable = cp_off;
-                            latest_sha_hex = cp_sha;
-                            let _ = ack_tx.send(Ok(()));
-                        }
-                        Err(e) => {
-                            let _ = ack_tx.send(Err(format!("download checkpoint persist failed: {e}")));
-                        }
-                    }
-                } else {
-                    let _ = ack_tx.send(Ok(()));
-                }
-            }
-        }
-    };
-    while let Ok((cp_off, cp_sha, ack_tx)) = cp_rx.try_recv() {
-        if cp_off > latest_durable {
-            match on_checkpoint(cp_off, cp_sha.clone()).await {
-                Ok(()) => {
-                    latest_durable = cp_off;
-                    latest_sha_hex = cp_sha;
-                    let _ = ack_tx.send(Ok(()));
-                }
-                Err(e) => {
-                    let _ = ack_tx.send(Err(format!("download checkpoint persist failed: {e}")));
-                }
-            }
-        } else {
-            let _ = ack_tx.send(Ok(()));
-        }
-    }
+        on_checkpoint,
+    )
+    .await;
 
     for fid in &opened_flow_ids {
         dialer.close_flow(session_ref, fid).await;
     }
 
     match outcome {
-        Ok((offsets, final_hasher)) => {
-            if offsets.durable_offset > latest_durable {
-                let final_hex = if latest_sha_hex.is_empty() {
-                    hex::encode(final_hasher.clone().finalize())
-                } else {
-                    latest_sha_hex
-                };
-                if let Err(e) = on_checkpoint(offsets.durable_offset, final_hex).await {
-                    return BulkV3AttemptOutcome::Ran((
-                        offsets,
-                        final_hasher,
-                        Err(TransferAttemptErr::Fatal(anyhow!(
-                            "final download checkpoint persist failed: {e}"
-                        ))),
-                    ));
-                }
-            }
-            BulkV3AttemptOutcome::Ran((offsets, final_hasher, Ok(())))
-        }
+        Ok((offsets, final_hasher)) => BulkV3AttemptOutcome::Ran((offsets, final_hasher, Ok(()))),
         Err((offsets, returned_hasher, err_kind)) => {
             let cancel_res = sftp
                 .cancel_bulk_channel_v3(arm_reply.transfer_generation)
@@ -1983,6 +2218,51 @@ where
     }
 }
 
+async fn drive_v3_download<S, F, Fut>(
+    mut params: V3DownloadParams<'_>,
+    lanes: Vec<OpenedV3Lane<S>>,
+    on_checkpoint: &mut F,
+) -> Result<(DownloadOffsets, FastSha256), (DownloadOffsets, FastSha256, V3RunError)>
+where
+    S: SplittableLaneStream,
+    F: FnMut(u64, String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let start_offset = params.start_offset;
+    let (cp_tx, mut cp_rx) = mpsc::channel::<DownloadCheckpointMsg>(32);
+    params.checkpoint_tx = Some(cp_tx);
+    let dl_fut = run_v3_download_on_lanes(params, lanes);
+    tokio::pin!(dl_fut);
+
+    // Keep the receiver polling its cancellation and ACK deadlines while metadata
+    // is being written. Even EOF waits for the ACK, so a completed receiver cannot
+    // have outstanding work to persist or drain.
+    let checkpoints = async {
+        let mut latest_durable = start_offset;
+        while let Some((off, sha, mut ack)) = cp_rx.recv().await {
+            if off <= latest_durable {
+                let _ = ack.send(Ok(()));
+                continue;
+            }
+            let result = tokio::select! {
+                biased;
+                _ = ack.closed() => break,
+                result = on_checkpoint(off, sha) => result,
+            };
+            if result.is_ok() {
+                latest_durable = off;
+            }
+            let _ =
+                ack.send(result.map_err(|e| format!("download checkpoint persist failed: {e}")));
+        }
+    };
+    tokio::select! {
+        biased;
+        result = &mut dl_fut => result,
+        _ = checkpoints => dl_fut.await,
+    }
+}
+
 /// Exclusive serialized ordered hash worker draining any backpressure-evicted ranges in strict
 /// ascending offset order (P1-4). Lock hierarchy: `hash_coord` -> `win` (leaf lock, dropped
 /// before blocking `pread`).
@@ -2012,6 +2292,36 @@ async fn drain_evicted_disk_rehash_client(
     }
 }
 
+/// Periodic and EOF checkpoints both require a journal acknowledgement before DURABLE.
+async fn persist_download_checkpoint(
+    tx: &mpsc::Sender<DownloadCheckpointMsg>,
+    offset: u64,
+    sha: [u8; 32],
+) -> Result<(), V3RunError> {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    tokio::time::timeout(
+        BULK_V3_IDLE_DEADLINE,
+        tx.send((offset, hex::encode(sha), ack_tx)),
+    )
+    .await
+    .map_err(|_| V3RunError::Transient("download checkpoint send timed out".into()))?
+    .map_err(|_| V3RunError::HardDeny("download checkpoint channel closed".into()))?;
+    tokio::time::timeout(BULK_V3_IDLE_DEADLINE, ack_rx)
+        .await
+        .map_err(|_| V3RunError::Transient("download checkpoint persistence timed out".into()))?
+        .map_err(|_| V3RunError::HardDeny("download checkpoint persistence cancelled".into()))?
+        .map_err(V3RunError::HardDeny)
+}
+
+async fn wait_for_download_cancel(cancel: Option<&AtomicBool>) {
+    let Some(flag) = cancel else {
+        return std::future::pending().await;
+    };
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 pub struct V3DownloadParams<'a> {
     pub transfer_generation: u64,
     pub start_offset: u64,
@@ -2027,13 +2337,63 @@ pub struct V3DownloadParams<'a> {
     pub checkpoint_tx: Option<mpsc::Sender<DownloadCheckpointMsg>>,
 }
 
+/// Bounded reusable receiver block buffer pool eliminating per-block 512 KiB `mmap`/`munmap`
+/// page faults and zero-fill page clearing on hot receiver lanes.
+struct ClientReusableBufPool {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: std::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    block_size: usize,
+}
+
+impl ClientReusableBufPool {
+    fn new(capacity: usize, block_size: usize) -> Self {
+        let cap = capacity.max(2);
+        let (tx, rx) = mpsc::channel(cap);
+        for _ in 0..cap {
+            let _ = tx.try_send(vec![0u8; block_size]);
+        }
+        Self {
+            tx,
+            rx: std::sync::Mutex::new(rx),
+            block_size,
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(buf) => buf,
+            Err(_) => vec![0u8; self.block_size],
+        }
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() >= self.block_size && buf.capacity() <= self.block_size.saturating_mul(2)
+        {
+            if buf.len() < self.block_size {
+                buf.resize(self.block_size, 0);
+            } else if buf.len() > self.block_size {
+                buf.truncate(self.block_size);
+            }
+            let _ = self.tx.try_send(buf);
+        }
+    }
+}
+
+enum DownloadLaneFrame {
+    Data { offset: u64, payload: Vec<u8> },
+    End { flags: u8, payload: Vec<u8> },
+    Abort { payload: Vec<u8> },
+    Fatal(V3RunError),
+}
+
 /// Core persistent multi-lane V3 download receiver engine (runs over real trunk streams or test duplexes).
 pub async fn run_v3_download_on_lanes<S>(
     params: V3DownloadParams<'_>,
     lanes: Vec<OpenedV3Lane<S>>,
 ) -> Result<(DownloadOffsets, FastSha256), (DownloadOffsets, FastSha256, V3RunError)>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: SplittableLaneStream,
 {
     let base_offsets = DownloadOffsets {
         received_offset: params.start_offset,
@@ -2147,31 +2507,193 @@ where
     let checkpoint_bytes = checkpoint_bytes_for_window(params.window_bytes, params.block_size);
     // Strict lock hierarchy (P1-1 / P1-4):
     //   `hash_coord` -> `window` (leaf)
-    //   `checkpoint_coord` -> `window` (leaf, released BEFORE `sync_data` + `on_checkpoint`!)
+    //   dedicated `cp_task` -> `window` (leaf, released BEFORE `sync_data` + `on_checkpoint`!)
     let hash_coord = Arc::new(Mutex::new(()));
-    let checkpoint_coord = Arc::new(Mutex::new(Instant::now()));
+    let cp_notify = Arc::new(Notify::new());
+    let cp_stop_flag = Arc::new(AtomicBool::new(false));
+    let cp_stop_notify = Arc::new(Notify::new());
     let remote_end_sha: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
     let confirmed_end_lanes: Arc<Mutex<HashSet<u8>>> = Arc::new(Mutex::new(HashSet::new()));
     let bound_lane_indices: HashSet<u8> = bound.iter().map(|(idx, _)| *idx).collect();
     let abort_err: Arc<Mutex<Option<V3RunError>>> = Arc::new(Mutex::new(None));
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(Notify::new());
+    let mut owner_drop_guard = AtomicCancelDropGuard::new(
+        Arc::clone(&cancel_flag),
+        Arc::clone(&cancel_notify),
+        Some((Arc::clone(&cp_stop_flag), Arc::clone(&cp_stop_notify))),
+    );
     let any_payload_received = Arc::new(AtomicBool::new(false));
     let bytes_received_counter = Arc::new(AtomicU64::new(0));
     let blocking_writes = Arc::new(Mutex::new(JoinSet::<Result<(), String>>::new()));
 
+    let constrained = params.block_size <= BULK_V3_CONSTRAINED_BLOCK_SIZE;
+    let buf_pool = Arc::new(ClientReusableBufPool::new(
+        bulk_v3_buffer_pool_capacity(lane_count, constrained),
+        params.block_size as usize,
+    ));
+
     let mut lane_tasks = JoinSet::new();
-    type SharedLaneWriters<S> = Arc<Mutex<Vec<Arc<Mutex<tokio::io::WriteHalf<S>>>>>>;
+    type SharedLaneWriters<S> = Arc<Mutex<Vec<Arc<Mutex<<S as SplittableLaneStream>::WriteHalf>>>>>;
     let lane_writers: SharedLaneWriters<S> = Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
 
+    // Split all bound lanes lock-free and register writers BEFORE starting the dedicated async
+    // checkpoint task so periodic `DURABLE` frames always have an active bound writer!
+    let mut split_lanes = Vec::with_capacity(lane_count);
     for (lane_idx, stream) in bound {
-        let (mut rd, wr_raw) = tokio::io::split(stream);
+        let (rd, wr_raw) = stream.into_split_halves();
         let wr = Arc::new(Mutex::new(wr_raw));
         lane_writers.lock().await.push(Arc::clone(&wr));
+        split_lanes.push((lane_idx, rd, wr));
+    }
 
+    // Dedicated non-blocking async checkpoint coordinator (P1-1 + P1-2 + P1-5):
+    // Runs `sync_data` + `checkpoint_tx` persistence + `DURABLE` emit completely off the
+    // receiver lanes' hot data path, and is cancelled + JOINED before EOF finalization!
+    let cp_task = {
+        let cp_win = Arc::clone(&window);
+        let cp_file = Arc::clone(&params.std_file);
+        let cp_tx = params.checkpoint_tx.clone();
+        let cp_writers = Arc::clone(&lane_writers);
+        let cp_abort = Arc::clone(&abort_err);
+        let cp_cflag = Arc::clone(&cancel_flag);
+        let cp_cnotify = Arc::clone(&cancel_notify);
+        let cp_stop = Arc::clone(&cp_stop_flag);
+        let cp_stop_n = Arc::clone(&cp_stop_notify);
+        let cp_wake = Arc::clone(&cp_notify);
+        let cp_gen = params.transfer_generation;
+        let cp_total = params.total_size;
+        tokio::spawn(async move {
+            let mut last_cp = Instant::now();
+            loop {
+                if cp_stop.load(Ordering::Acquire) || cp_cflag.load(Ordering::Acquire) {
+                    return;
+                }
+                let wake_fut = cp_wake.notified();
+                let stop_fut = cp_stop_n.notified();
+                let cancel_fut = cp_cnotify.notified();
+                if cp_stop.load(Ordering::Acquire) || cp_cflag.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop_fut => return,
+                    _ = cancel_fut => return,
+                    _ = wake_fut => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if cp_stop.load(Ordering::Acquire) || cp_cflag.load(Ordering::Acquire) {
+                    return;
+                }
+                let frozen_snap = {
+                    let wg = cp_win.lock().await;
+                    let h_end = wg.hashed_end();
+                    let d_end = wg.durable_offset();
+                    let adv_bytes = h_end.saturating_sub(d_end);
+                    if h_end > d_end
+                        && h_end < cp_total
+                        && wg.is_legal_checkpoint_offset(h_end)
+                        && (adv_bytes >= checkpoint_bytes
+                            || last_cp.elapsed() >= BULK_V3_CHECKPOINT_INTERVAL)
+                    {
+                        Some(wg.current_sha256_snapshot())
+                    } else {
+                        None
+                    }
+                };
+                let Some((snap_off, snap_sha)) = frozen_snap else {
+                    continue;
+                };
+                let f_sync = Arc::clone(&cp_file);
+                let sync_ok = tokio::task::spawn_blocking(move || f_sync.sync_data())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some();
+                if !sync_ok {
+                    set_v3_err(
+                        &cp_abort,
+                        &cp_cflag,
+                        &cp_cnotify,
+                        V3RunError::HardDeny("local sync_data failed".into()),
+                    )
+                    .await;
+                    return;
+                }
+                if let Some(ref tx) = cp_tx {
+                    let cancelled = cp_cnotify.notified();
+                    if cp_cflag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancelled => return,
+                        result = persist_download_checkpoint(tx, snap_off, snap_sha) => result,
+                    };
+                    if let Err(e) = result {
+                        set_v3_err(&cp_abort, &cp_cflag, &cp_cnotify, e).await;
+                        return;
+                    }
+                }
+                let dp_res = cp_win
+                    .lock()
+                    .await
+                    .mark_durable_snapshot(snap_off, snap_sha);
+                last_cp = Instant::now();
+                match dp_res {
+                    Ok(dp) => {
+                        if cp_stop.load(Ordering::Acquire) || cp_cflag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let dp_bytes = dp.encode();
+                        let dh = FrameHeader::new(
+                            FrameType::Durable,
+                            0,
+                            dp_bytes.len() as u32,
+                            cp_gen,
+                            dp.verified_offset,
+                        );
+                        let target_wr = cp_writers.lock().await.first().cloned();
+                        if let Some(wr_handle) = target_wr {
+                            let mut w = wr_handle.lock().await;
+                            let cancel_wait = cp_cnotify.notified();
+                            if cp_stop.load(Ordering::Acquire) || cp_cflag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let dr_res = tokio::select! {
+                                biased;
+                                _ = cancel_wait => return,
+                                r = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, async {
+                                    write_frame(&mut *w, &dh, &dp_bytes).await?;
+                                    w.flush().await.map_err(BulkV3FrameError::Io)
+                                }) => r,
+                            };
+                            if !matches!(dr_res, Ok(Ok(()))) {
+                                set_v3_err(
+                                    &cp_abort,
+                                    &cp_cflag,
+                                    &cp_cnotify,
+                                    V3RunError::Transient("failed writing DURABLE ack".into()),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        set_v3_err(&cp_abort, &cp_cflag, &cp_cnotify, V3RunError::Transient(e))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        })
+    };
+
+    for (lane_idx, mut rd, wr) in split_lanes {
         let win = Arc::clone(&window);
         let h_coord = Arc::clone(&hash_coord);
-        let cp_coord = Arc::clone(&checkpoint_coord);
+        let cp_wake = Arc::clone(&cp_notify);
         let end_sha = Arc::clone(&remote_end_sha);
         let ended_lanes = Arc::clone(&confirmed_end_lanes);
         let abort_slot = Arc::clone(&abort_err);
@@ -2180,265 +2702,301 @@ where
         let any_rx = Arc::clone(&any_payload_received);
         let rx_counter = Arc::clone(&bytes_received_counter);
         let writes_set = Arc::clone(&blocking_writes);
+        let pool = Arc::clone(&buf_pool);
         let file = Arc::clone(&params.std_file);
-        let cp_tx = params.checkpoint_tx.clone();
         let gen_id = params.transfer_generation;
         let blk_size = params.block_size;
-        let total = params.total_size;
 
         lane_tasks.spawn(async move {
-            let mut buf = Vec::with_capacity(blk_size as usize);
-            let mut saw_first = false;
-            loop {
-                if c_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                let timeout = if saw_first {
-                    BULK_V3_IDLE_DEADLINE
-                } else {
-                    BULK_V3_FIRST_PAYLOAD_DEADLINE
-                };
-                let hdr = match tokio::select! {
-                    biased;
-                    _ = c_notify.notified() => return,
-                    res = tokio::time::timeout(
-                        timeout,
-                        read_frame_into(&mut rd, blk_size, &mut buf),
-                    ) => res,
-                } {
-                    Ok(Ok(h)) => h,
-                    Ok(Err(e)) => {
-                        let err = if !any_rx.load(Ordering::Acquire) {
-                            V3RunError::PrePayloadFallback
-                        } else {
-                            V3RunError::Transient(format!("download lane read error: {e}"))
-                        };
-                        set_v3_err(&abort_slot, &c_flag, &c_notify, err).await;
+            // Cancel-safe 2-slot pipelined socket reader -> disk pwrite + hash + WRITTEN consumer!
+            let (frame_tx, mut frame_rx) = mpsc::channel::<DownloadLaneFrame>(2);
+            let r_cflag = Arc::clone(&c_flag);
+            let r_cnotify = Arc::clone(&c_notify);
+            let r_any_rx = Arc::clone(&any_rx);
+            let r_pool = Arc::clone(&pool);
+            let reader_handle = tokio::spawn(async move {
+                let mut saw_first = false;
+                loop {
+                    if r_cflag.load(Ordering::Acquire) {
                         return;
                     }
-                    Err(_) => {
-                        let err = if !any_rx.load(Ordering::Acquire) {
-                            V3RunError::PrePayloadFallback
-                        } else {
-                            V3RunError::Transient("download lane idle timeout".into())
-                        };
-                        set_v3_err(&abort_slot, &c_flag, &c_notify, err).await;
+                    let mut buf = r_pool.take();
+                    let timeout = if saw_first {
+                        BULK_V3_IDLE_DEADLINE
+                    } else {
+                        BULK_V3_FIRST_PAYLOAD_DEADLINE
+                    };
+                    let cancel_wait = r_cnotify.notified();
+                    if r_cflag.load(Ordering::Acquire) {
+                        r_pool.recycle(buf);
                         return;
                     }
-                };
-                saw_first = true;
-                if hdr.transfer_generation != gen_id {
-                    set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("download generation mismatch".into())).await;
-                    return;
-                }
-                match hdr.frame_type {
-                    FrameType::Data => {
-                        any_rx.store(true, Ordering::Release);
-                        let off = hdr.file_offset;
-                        let len = hdr.payload_length;
-                        if let Err(rej) = win.lock().await.validate_and_reserve_block(gen_id, off, len) {
-                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient(rej.to_string())).await;
+                    let hdr = match tokio::select! {
+                        biased;
+                        _ = cancel_wait => {
+                            r_pool.recycle(buf);
                             return;
                         }
-                        let data_owned = std::mem::take(&mut buf);
-                        let f_w = Arc::clone(&file);
-                        let (done_tx, done_rx) = oneshot::channel();
-                        writes_set.lock().await.spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                pwrite_all_blocking(&f_w, off, &data_owned)?;
-                                Ok::<Vec<u8>, std::io::Error>(data_owned)
-                            })
-                            .await;
-                            match res {
-                                Ok(Ok(b)) => {
-                                    let _ = done_tx.send(Ok(b));
-                                    Ok(())
-                                }
-                                Ok(Err(e)) => {
-                                    let m = format!("local staging pwrite failed: {e}");
-                                    let _ = done_tx.send(Err(m.clone()));
-                                    Err(m)
-                                }
-                                Err(e) => {
-                                    let m = format!("local pwrite join error: {e}");
-                                    let _ = done_tx.send(Err(m.clone()));
-                                    Err(m)
+                        res = tokio::time::timeout(
+                            timeout,
+                            read_frame_into(&mut rd, blk_size, &mut buf),
+                        ) => res,
+                    } {
+                        Ok(Ok(h)) => h,
+                        Ok(Err(e)) => {
+                            r_pool.recycle(buf);
+                            let err = if !r_any_rx.load(Ordering::Acquire) {
+                                V3RunError::PrePayloadFallback
+                            } else {
+                                V3RunError::Transient(format!("download lane read error: {e}"))
+                            };
+                            let send_cancel = r_cnotify.notified();
+                            if !r_cflag.load(Ordering::Acquire) {
+                                tokio::select! {
+                                    biased;
+                                    _ = send_cancel => {}
+                                    _ = frame_tx.send(DownloadLaneFrame::Fatal(err)) => {}
                                 }
                             }
-                        });
+                            return;
+                        }
+                        Err(_) => {
+                            r_pool.recycle(buf);
+                            let err = if !r_any_rx.load(Ordering::Acquire) {
+                                V3RunError::PrePayloadFallback
+                            } else {
+                                V3RunError::Transient("download lane idle timeout".into())
+                            };
+                            let send_cancel = r_cnotify.notified();
+                            if !r_cflag.load(Ordering::Acquire) {
+                                tokio::select! {
+                                    biased;
+                                    _ = send_cancel => {}
+                                    _ = frame_tx.send(DownloadLaneFrame::Fatal(err)) => {}
+                                }
+                            }
+                            return;
+                        }
+                    };
+                    saw_first = true;
+                    if hdr.transfer_generation != gen_id {
+                        r_pool.recycle(buf);
+                        let send_cancel = r_cnotify.notified();
+                        if !r_cflag.load(Ordering::Acquire) {
+                            tokio::select! {
+                                biased;
+                                _ = send_cancel => {}
+                                _ = frame_tx.send(DownloadLaneFrame::Fatal(V3RunError::Transient(
+                                    "download generation mismatch".into(),
+                                ))) => {}
+                            }
+                        }
+                        return;
+                    }
+                    let (msg, is_terminal) = match hdr.frame_type {
+                        FrameType::Data => {
+                            r_any_rx.store(true, Ordering::Release);
+                            (
+                                DownloadLaneFrame::Data {
+                                    offset: hdr.file_offset,
+                                    payload: buf,
+                                },
+                                false,
+                            )
+                        }
+                        FrameType::End => (
+                            DownloadLaneFrame::End {
+                                flags: hdr.flags,
+                                payload: buf,
+                            },
+                            true,
+                        ),
+                        FrameType::Abort => (DownloadLaneFrame::Abort { payload: buf }, true),
+                        _ => {
+                            r_pool.recycle(buf);
+                            (
+                                DownloadLaneFrame::Fatal(V3RunError::Transient(
+                                    "unexpected frame on download lane".into(),
+                                )),
+                                true,
+                            )
+                        }
+                    };
+                    let send_cancel = r_cnotify.notified();
+                    if r_cflag.load(Ordering::Acquire) {
+                        match msg {
+                            DownloadLaneFrame::Data { payload, .. }
+                            | DownloadLaneFrame::End { payload, .. }
+                            | DownloadLaneFrame::Abort { payload } => r_pool.recycle(payload),
+                            DownloadLaneFrame::Fatal(_) => {}
+                        }
+                        return;
+                    }
+                    let sent = tokio::select! {
+                        biased;
+                        _ = send_cancel => false,
+                        r = frame_tx.send(msg) => r.is_ok(),
+                    };
+                    if !sent || is_terminal {
+                        return;
+                    }
+                }
+            });
+
+            loop {
+                if c_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let cancel_wait = c_notify.notified();
+                if c_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(frame) = (tokio::select! {
+                    biased;
+                    _ = cancel_wait => None,
+                    f = frame_rx.recv() => f,
+                }) else {
+                    break;
+                };
+                match frame {
+                    DownloadLaneFrame::Data {
+                        offset: off,
+                        payload,
+                    } => {
+                        let len = payload.len() as u32;
+                        if let Err(rej) = win
+                            .lock()
+                            .await
+                            .validate_and_reserve_block(gen_id, off, len)
+                        {
+                            pool.recycle(payload);
+                            set_v3_err(
+                                &abort_slot,
+                                &c_flag,
+                                &c_notify,
+                                V3RunError::Transient(rej.to_string()),
+                            )
+                            .await;
+                            break;
+                        }
+                        let f_w = Arc::clone(&file);
+                        let (done_tx, done_rx) = oneshot::channel();
+                        // P1-8: Continuously reap completed `JoinSet` entries so write-task
+                        // bookkeeping stays O(lane_count) even on multi-TiB transfers while
+                        // retaining the final drainage barrier!
+                        {
+                            let mut ws = writes_set.lock().await;
+                            while ws.try_join_next().is_some() {}
+                            ws.spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    pwrite_all_blocking(&f_w, off, &payload)?;
+                                    Ok::<Vec<u8>, std::io::Error>(payload)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(b)) => {
+                                        let _ = done_tx.send(Ok(b));
+                                        Ok(())
+                                    }
+                                    Ok(Err(e)) => {
+                                        let m = format!("local staging pwrite failed: {e}");
+                                        let _ = done_tx.send(Err(m.clone()));
+                                        Err(m)
+                                    }
+                                    Err(e) => {
+                                        let m = format!("local pwrite join error: {e}");
+                                        let _ = done_tx.send(Err(m.clone()));
+                                        Err(m)
+                                    }
+                                }
+                            });
+                        }
                         let written_buf = match done_rx.await {
                             Ok(Ok(b)) => b,
                             Ok(Err(m)) => {
                                 win.lock().await.release_failed_block(off);
-                                set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny(m)).await;
-                                return;
+                                set_v3_err(
+                                    &abort_slot,
+                                    &c_flag,
+                                    &c_notify,
+                                    V3RunError::HardDeny(m),
+                                )
+                                .await;
+                                break;
                             }
                             Err(_) => {
                                 win.lock().await.release_failed_block(off);
-                                return;
+                                break;
                             }
                         };
                         rx_counter.fetch_add(u64::from(len), Ordering::Relaxed);
-                        // P1-4: Exclusive serialized ordered hash coordinator for evicted blocks!
-                        let adv = win.lock().await.record_written_block(off, written_buf);
+                        // P1-4 + zero-mmap pool recycling: record block & immediately recycle
+                        // drained/evicted 512 KiB buffers back into the bounded pool!
+                        let mut recycled = Vec::with_capacity(4);
+                        let adv = win.lock().await.record_written_block_with_recycle(
+                            off,
+                            written_buf,
+                            &mut recycled,
+                        );
+                        for b in recycled {
+                            pool.recycle(b);
+                        }
                         if adv.pending_disk_rehash_count > 0
-                            && let Err(e) = drain_evicted_disk_rehash_client(&h_coord, &win, &file).await
+                            && let Err(e) =
+                                drain_evicted_disk_rehash_client(&h_coord, &win, &file).await
                         {
-                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny(e)).await;
-                            return;
+                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny(e))
+                                .await;
+                            break;
                         }
 
-                        // Send `WRITTEN` window credit ack (P1-5: cancel-aware & deadline-bounded).
+                        // Send `WRITTEN` window credit ack immediately (zero deadlock on lockstep!).
                         {
                             let wp = WrittenPayload { block_len: len }.encode();
-                            let wh = FrameHeader::new(FrameType::Written, 0, wp.len() as u32, gen_id, off);
+                            let wh = FrameHeader::new(
+                                FrameType::Written,
+                                0,
+                                wp.len() as u32,
+                                gen_id,
+                                off,
+                            );
                             let mut w = wr.lock().await;
                             let cancel_wait = c_notify.notified();
                             if c_flag.load(Ordering::Acquire) {
-                                return;
+                                break;
                             }
                             let wr_res = tokio::select! {
                                 biased;
-                                _ = cancel_wait => return,
+                                _ = cancel_wait => break,
                                 r = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, async {
                                     write_frame(&mut *w, &wh, &wp).await?;
                                     w.flush().await.map_err(BulkV3FrameError::Io)
                                 }) => r,
                             };
                             if !matches!(wr_res, Ok(Ok(()))) {
-                                set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("failed writing WRITTEN ack".into())).await;
-                                return;
+                                set_v3_err(
+                                    &abort_slot,
+                                    &c_flag,
+                                    &c_notify,
+                                    V3RunError::Transient("failed writing WRITTEN ack".into()),
+                                )
+                                .await;
+                                break;
                             }
                         }
 
-                        // Periodic durable checkpoint (P1-1 + P1-2 + P1-5):
-                        // - Non-blocking `try_lock()` on `cp_coord` eliminates lock inversion deadlock
-                        //   and avoids stalling sibling lanes during `sync_data()`.
-                        // - Freeze exact `(snap_off, snap_sha)` BEFORE `sync_data()`, release `window`
-                        //   mutex completely, run `sync_data()` + cancel-bounded `on_checkpoint`,
-                        //   propagate ANY persistence error, then mark exact frozen snapshot durable
-                        //   & emit `DURABLE` with cancel-aware deadline!
-                        if let Ok(mut cp_t) = cp_coord.try_lock() {
-                            let frozen_snap = {
-                                let wg = win.lock().await;
-                                let h_end = wg.hashed_end();
-                                let d_end = wg.durable_offset();
-                                let adv_bytes = h_end.saturating_sub(d_end);
-                                if h_end > d_end
-                                    && h_end < total
-                                    && wg.is_legal_checkpoint_offset(h_end)
-                                    && (adv_bytes >= checkpoint_bytes
-                                        || cp_t.elapsed() >= Duration::from_secs(1))
-                                {
-                                    Some(wg.current_sha256_snapshot())
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((snap_off, snap_sha)) = frozen_snap {
-                                let f_sync = Arc::clone(&file);
-                                let sync_ok = tokio::task::spawn_blocking(move || f_sync.sync_data())
-                                    .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .is_some();
-                                if !sync_ok {
-                                    set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny("local sync_data failed".into())).await;
-                                    return;
-                                }
-                                if let Some(ref tx) = cp_tx {
-                                    let (ack_tx, ack_rx) = oneshot::channel();
-                                    let send_cancel = c_notify.notified();
-                                    if c_flag.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    let sent = tokio::select! {
-                                        biased;
-                                        _ = send_cancel => return,
-                                        r = tokio::time::timeout(
-                                            BULK_V3_IDLE_DEADLINE,
-                                            tx.send((snap_off, hex::encode(snap_sha), ack_tx)),
-                                        ) => r,
-                                    };
-                                    match sent {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(_)) => {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny("download checkpoint channel closed".into())).await;
-                                            return;
-                                        }
-                                        Err(_) => {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("download checkpoint send timed out".into())).await;
-                                            return;
-                                        }
-                                    }
-                                    let ack_cancel = c_notify.notified();
-                                    if c_flag.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    let acked = tokio::select! {
-                                        biased;
-                                        _ = ack_cancel => return,
-                                        r = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, ack_rx) => r,
-                                    };
-                                    match acked {
-                                        Ok(Ok(Ok(()))) => {}
-                                        Ok(Ok(Err(msg))) => {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny(msg)).await;
-                                            return;
-                                        }
-                                        Ok(Err(_)) => {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::HardDeny("download checkpoint persistence cancelled".into())).await;
-                                            return;
-                                        }
-                                        Err(_) => {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("download checkpoint persistence timed out".into())).await;
-                                            return;
-                                        }
-                                    }
-                                }
-                                let dp_res = win.lock().await.mark_durable_snapshot(snap_off, snap_sha);
-                                *cp_t = Instant::now();
-                                drop(cp_t);
-                                match dp_res {
-                                    Ok(dp) => {
-                                        let dp_bytes = dp.encode();
-                                        let dh = FrameHeader::new(
-                                            FrameType::Durable,
-                                            0,
-                                            dp_bytes.len() as u32,
-                                            gen_id,
-                                            dp.verified_offset,
-                                        );
-                                        let mut w = wr.lock().await;
-                                        let cancel_wait = c_notify.notified();
-                                        if c_flag.load(Ordering::Acquire) {
-                                            return;
-                                        }
-                                        let dr_res = tokio::select! {
-                                            biased;
-                                            _ = cancel_wait => return,
-                                            r = tokio::time::timeout(BULK_V3_IDLE_DEADLINE, async {
-                                                write_frame(&mut *w, &dh, &dp_bytes).await?;
-                                                w.flush().await.map_err(BulkV3FrameError::Io)
-                                            }) => r,
-                                        };
-                                        if !matches!(dr_res, Ok(Ok(()))) {
-                                            set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("failed writing DURABLE ack".into())).await;
-                                            return;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient(e)).await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        buf = Vec::with_capacity(blk_size as usize);
+                        // Wake the dedicated non-blocking async checkpoint coordinator!
+                        cp_wake.notify_one();
                     }
-                    FrameType::End => {
-                        if (hdr.flags & END_FLAG_HAS_WHOLE_SHA256) != 0 {
-                            match EndPayload::decode(&buf) {
+                    DownloadLaneFrame::End { flags, payload } => {
+                        let decode_res = if (flags & END_FLAG_HAS_WHOLE_SHA256) != 0 {
+                            Some(EndPayload::decode(&payload))
+                        } else {
+                            None
+                        };
+                        pool.recycle(payload);
+                        if let Some(res) = decode_res {
+                            match res {
                                 Ok(ep) => {
                                     let mut slot = end_sha.lock().await;
                                     if let Some(prev) = *slot {
@@ -2447,43 +3005,61 @@ where
                                                 &abort_slot,
                                                 &c_flag,
                                                 &c_notify,
-                                                V3RunError::Transient("conflicting download END SHA-256 across lanes".into()),
+                                                V3RunError::Transient(
+                                                    "conflicting download END SHA-256 across lanes"
+                                                        .into(),
+                                                ),
                                             )
                                             .await;
-                                            return;
+                                            break;
                                         }
                                     } else {
                                         *slot = Some(ep.whole_sha256);
                                     }
                                 }
                                 Err(e) => {
-                                    set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient(e.to_string())).await;
-                                    return;
+                                    set_v3_err(
+                                        &abort_slot,
+                                        &c_flag,
+                                        &c_notify,
+                                        V3RunError::Transient(e.to_string()),
+                                    )
+                                    .await;
+                                    break;
                                 }
                             }
                         }
                         ended_lanes.lock().await.insert(lane_idx);
-                        return;
+                        break;
                     }
-                    FrameType::Abort => {
-                        let ap = AbortPayload::decode(&buf).unwrap_or(AbortPayload {
+                    DownloadLaneFrame::Abort { payload } => {
+                        let ap = AbortPayload::decode(&payload).unwrap_or(AbortPayload {
                             code: AbortCode::Cancelled,
                             reason: "destination aborted download".into(),
                         });
+                        pool.recycle(payload);
                         let err = if ap.code.is_hard_deny() {
-                            V3RunError::HardDeny(format!("bulk v3 denied ({:?}): {}", ap.code, ap.reason))
+                            V3RunError::HardDeny(format!(
+                                "bulk v3 denied ({:?}): {}",
+                                ap.code, ap.reason
+                            ))
                         } else {
-                            V3RunError::Transient(format!("bulk v3 aborted ({:?}): {}", ap.code, ap.reason))
+                            V3RunError::Transient(format!(
+                                "bulk v3 aborted ({:?}): {}",
+                                ap.code, ap.reason
+                            ))
                         };
                         set_v3_err(&abort_slot, &c_flag, &c_notify, err).await;
-                        return;
+                        break;
                     }
-                    _ => {
-                        set_v3_err(&abort_slot, &c_flag, &c_notify, V3RunError::Transient("unexpected frame on download lane".into())).await;
-                        return;
+                    DownloadLaneFrame::Fatal(err) => {
+                        set_v3_err(&abort_slot, &c_flag, &c_notify, err).await;
+                        break;
                     }
                 }
             }
+            drop(frame_rx);
+            let _ = reader_handle.await;
         });
     }
 
@@ -2515,6 +3091,47 @@ where
         let mut writes = blocking_writes.lock().await;
         while writes.join_next().await.is_some() {}
     }
+    // Stop & JOIN the dedicated periodic checkpoint task BEFORE EOF rehash, `sync_data`,
+    // final checkpoint persistence, and final `DURABLE` broadcast!
+    // P1-4 + P1-5: Continue polling external `params.cancel` while awaiting coordinator
+    // shutdown AND propagate any coordinator `JoinError` / panic as a hard transfer failure!
+    cp_stop_flag.store(true, Ordering::Release);
+    cp_stop_notify.notify_waiters();
+    let mut cp_task = cp_task;
+    let cp_join_res = tokio::select! {
+        biased;
+        _ = wait_for_download_cancel(params.cancel) => {
+            set_v3_err(
+                &abort_err,
+                &cancel_flag,
+                &cancel_notify,
+                V3RunError::HardDeny("download cancelled".into()),
+            )
+            .await;
+            cp_task.await
+        }
+        res = &mut cp_task => res,
+    };
+    if let Err(e) = cp_join_res {
+        set_v3_err(
+            &abort_err,
+            &cancel_flag,
+            &cancel_notify,
+            V3RunError::HardDeny(format!("download checkpoint coordinator failed: {e}")),
+        )
+        .await;
+    }
+    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        && !cancel_flag.load(Ordering::Acquire)
+    {
+        set_v3_err(
+            &abort_err,
+            &cancel_flag,
+            &cancel_notify,
+            V3RunError::HardDeny("download cancelled".into()),
+        )
+        .await;
+    }
 
     if let Some((prog, slot)) = params.progress_bytes {
         let cur = bytes_received_counter.load(Ordering::Relaxed);
@@ -2539,7 +3156,8 @@ where
         )
     };
 
-    if let Some(err) = abort_err.lock().await.take() {
+    let maybe_dl_err = { abort_err.lock().await.take() };
+    if let Some(err) = maybe_dl_err {
         let offs = DownloadOffsets {
             received_offset: contig_end,
             written_offset: contig_end,
@@ -2618,79 +3236,33 @@ where
             V3RunError::HardDeny("final local sync_data failed".into()),
         ));
     }
+    let before_final = DownloadOffsets {
+        received_offset: contig_end,
+        written_offset: contig_end,
+        verified_contiguous_offset: contig_end,
+        durable_offset: durable_end,
+    };
     if let Some(ref tx) = params.checkpoint_tx {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            BULK_V3_IDLE_DEADLINE,
-            tx.send((params.total_size, hex::encode(final_sha), ack_tx)),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                return Err((
-                    DownloadOffsets {
-                        received_offset: contig_end,
-                        written_offset: contig_end,
-                        verified_contiguous_offset: contig_end,
-                        durable_offset: durable_end,
-                    },
-                    params.hasher,
-                    V3RunError::HardDeny("final download checkpoint channel closed".into()),
-                ));
+        let persisted = tokio::select! {
+            biased;
+            _ = wait_for_download_cancel(params.cancel) => {
+                Err(V3RunError::HardDeny("download cancelled".into()))
             }
-            Err(_) => {
-                return Err((
-                    DownloadOffsets {
-                        received_offset: contig_end,
-                        written_offset: contig_end,
-                        verified_contiguous_offset: contig_end,
-                        durable_offset: durable_end,
-                    },
-                    params.hasher,
-                    V3RunError::Transient("final download checkpoint send timed out".into()),
-                ));
-            }
+            res = persist_download_checkpoint(tx, params.total_size, final_sha) => res,
+        };
+        if let Err(e) = persisted {
+            return Err((before_final, params.hasher, e));
         }
-        match tokio::time::timeout(BULK_V3_IDLE_DEADLINE, ack_rx).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(msg))) => {
-                return Err((
-                    DownloadOffsets {
-                        received_offset: contig_end,
-                        written_offset: contig_end,
-                        verified_contiguous_offset: contig_end,
-                        durable_offset: durable_end,
-                    },
-                    params.hasher,
-                    V3RunError::HardDeny(msg),
-                ));
-            }
-            Ok(Err(_)) => {
-                return Err((
-                    DownloadOffsets {
-                        received_offset: contig_end,
-                        written_offset: contig_end,
-                        verified_contiguous_offset: contig_end,
-                        durable_offset: durable_end,
-                    },
-                    params.hasher,
-                    V3RunError::HardDeny("final download checkpoint persistence cancelled".into()),
-                ));
-            }
-            Err(_) => {
-                return Err((
-                    DownloadOffsets {
-                        received_offset: contig_end,
-                        written_offset: contig_end,
-                        verified_contiguous_offset: contig_end,
-                        durable_offset: durable_end,
-                    },
-                    params.hasher,
-                    V3RunError::Transient("final download checkpoint persistence timed out".into()),
-                ));
-            }
-        }
+    }
+    if params
+        .cancel
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err((
+            before_final,
+            params.hasher,
+            V3RunError::HardDeny("download cancelled".into()),
+        ));
     }
     let final_dp = window
         .lock()
@@ -2728,6 +3300,7 @@ where
     }
 
     // Return a `FastSha256` whose `finalize()` yields the exact verified `final_sha`!
+    owner_drop_guard.disarm();
     let final_hasher = FastSha256::from_precomputed(final_sha);
     Ok((
         DownloadOffsets {
@@ -3878,5 +4451,497 @@ mod tests {
         srv.abort();
         let inner = res.expect("cancelled download MUST NOT stall on blocked checkpoint channel");
         assert!(inner.is_err(), "cancelled download must return Err");
+    }
+
+    #[test]
+    fn four_concurrent_v3_uploads_on_4_blocking_thread_runtime_with_checkpoints_never_deadlock() {
+        run_four_uploads(false);
+    }
+
+    #[test]
+    fn four_uploads_cancel_promptly_when_the_journal_fails() {
+        run_four_uploads(true);
+    }
+
+    fn run_four_uploads(fail_checkpoint: bool) {
+        use super::super::bulk_v3_wire::BULK_V3_CONSTRAINED_BLOCK_SIZE;
+
+        // P0-1 regression test: construct a Tokio runtime with EXACTLY 4 blocking threads
+        // (matching `mh` CLI's production runtime cap!) and run 4 simultaneous V3 uploads
+        // with mandatory `tokio::task::spawn_blocking`-backed intermediate checkpoint
+        // persistence — verifying multiple intermediate checkpoints, exact EOF SHA-256,
+        // and zero blocking-pool starvation deadlock!
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let blk = BULK_V3_CONSTRAINED_BLOCK_SIZE; // 64 KiB
+            let blocks_per_file = 12usize;
+            let total = (blk as usize * blocks_per_file) as u64;
+            let shared_journal_lock = Arc::new(Mutex::new(()));
+            let first_checkpoint = Arc::new(tokio::sync::Barrier::new(4));
+
+            let mut upload_tasks = JoinSet::new();
+            for job_idx in 0..4u64 {
+                let src_path = dir.path().join(format!("upload-{job_idx}.bin"));
+                let journal_path = dir.path().join(format!("journal-{job_idx}.tmp"));
+                let mut data = vec![0u8; total as usize];
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = ((i * 31 + job_idx as usize * 17 + 3) & 0xff) as u8;
+                }
+                std::fs::write(&src_path, &data).unwrap();
+                let mut exp_h = FastSha256::new();
+                exp_h.update(&data);
+                let expected_sha = exp_h.finalize();
+
+                let jlock = Arc::clone(&shared_journal_lock);
+                let first_checkpoint = Arc::clone(&first_checkpoint);
+                upload_tasks.spawn(async move {
+                    let (c0, mut s0) = tokio::io::duplex(256 * 1024);
+                    let tx_gen = 500 + job_idx;
+                    let bind_tok = [0x41u8 + job_idx as u8; 32];
+                    let cb0 = [0x51u8 + job_idx as u8; 32];
+                    let srv_data = data;
+
+                    // Mock receiver issuing WRITTEN after every block and intermediate DURABLE
+                    // every 3 blocks (3 intermediate checkpoints + final VERIFIED|COMMITTED)!
+                    let srv = tokio::spawn(async move {
+                        let mut rbuf = Vec::new();
+                        let bh = read_frame_into(&mut s0, blk, &mut rbuf).await.unwrap();
+                        assert_eq!(bh.frame_type, FrameType::Bind);
+                        write_frame(
+                            &mut s0,
+                            &FrameHeader::new(
+                                FrameType::Bind,
+                                BIND_FLAG_ACK,
+                                rbuf.len() as u32,
+                                tx_gen,
+                                0,
+                            ),
+                            &rbuf,
+                        )
+                        .await
+                        .unwrap();
+                        s0.flush().await.unwrap();
+
+                        let mut h = FastSha256::new();
+                        let mut received = 0u64;
+                        let mut block_count = 0usize;
+                        loop {
+                            let hdr = read_frame_into(&mut s0, blk, &mut rbuf).await.unwrap();
+                            match hdr.frame_type {
+                                FrameType::Data => {
+                                    assert_eq!(hdr.file_offset, received);
+                                    assert_eq!(
+                                        &rbuf[..],
+                                        &srv_data[received as usize..(received as usize + rbuf.len())]
+                                    );
+                                    h.update(&rbuf);
+                                    received += rbuf.len() as u64;
+                                    block_count += 1;
+                                    let wp = WrittenPayload {
+                                        block_len: rbuf.len() as u32,
+                                    }
+                                    .encode();
+                                    write_frame(
+                                        &mut s0,
+                                        &FrameHeader::new(
+                                            FrameType::Written,
+                                            0,
+                                            wp.len() as u32,
+                                            tx_gen,
+                                            hdr.file_offset,
+                                        ),
+                                        &wp,
+                                    )
+                                    .await
+                                    .unwrap();
+                                    if block_count.is_multiple_of(3) && received < total {
+                                        let dp = DurablePayload {
+                                            verified_offset: received,
+                                            sha256: h.clone().finalize(),
+                                        }
+                                        .encode();
+                                        write_frame(
+                                            &mut s0,
+                                            &FrameHeader::new(
+                                                FrameType::Durable,
+                                                0,
+                                                dp.len() as u32,
+                                                tx_gen,
+                                                received,
+                                            ),
+                                            &dp,
+                                        )
+                                        .await
+                                        .unwrap();
+                                        if fail_checkpoint {
+                                            tokio::io::copy(&mut s0, &mut tokio::io::sink()).await.unwrap();
+                                            break;
+                                        }
+                                    }
+                                    s0.flush().await.unwrap();
+                                }
+                                FrameType::End => {
+                                    let ep = EndPayload::decode(&rbuf).unwrap();
+                                    assert_eq!(ep.whole_sha256, expected_sha);
+                                    let dp = DurablePayload {
+                                        verified_offset: total,
+                                        sha256: expected_sha,
+                                    }
+                                    .encode();
+                                    write_frame(
+                                        &mut s0,
+                                        &FrameHeader::new(
+                                            FrameType::Durable,
+                                            DURABLE_FLAG_VERIFIED | DURABLE_FLAG_COMMITTED,
+                                            dp.len() as u32,
+                                            tx_gen,
+                                            total,
+                                        ),
+                                        &dp,
+                                    )
+                                    .await
+                                    .unwrap();
+                                    s0.flush().await.unwrap();
+                                    break;
+                                }
+                                other => panic!("unexpected frame {other:?}"),
+                            }
+                        }
+                    });
+
+                    let (cp_tx, mut cp_rx) = mpsc::channel::<UploadCheckpointMsg>(8);
+                    let cp_count = Arc::new(AtomicU64::new(0));
+                    let cp_count_c = Arc::clone(&cp_count);
+                    let cp_driver = tokio::spawn(async move {
+                        while let Some((off, ack_tx)) = cp_rx.recv().await {
+                            if off == 3 * u64::from(blk) {
+                                first_checkpoint.wait().await;
+                            }
+                            let _g = jlock.lock().await;
+                            let jp = journal_path.clone();
+                            // Mandatory `spawn_blocking` journal write just like `flush_async()`!
+                            let res = tokio::task::spawn_blocking(move || {
+                                if fail_checkpoint {
+                                    return Err(std::io::Error::other("journal unavailable"));
+                                }
+                                let mut journal = std::fs::File::create(jp)?;
+                                std::io::Write::write_all(&mut journal, &off.to_le_bytes())?;
+                                journal.sync_all()
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()));
+                            if res.is_ok() {
+                                cp_count_c.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = ack_tx.send(res);
+                        }
+                    });
+
+                    let result = run_v3_upload_on_lanes(
+                        V3UploadParams {
+                            transfer_generation: tx_gen,
+                            start_offset: 0,
+                            total_size: total,
+                            block_size: blk,
+                            window_bytes: u64::from(blk) * 4,
+                            bind_token: bind_tok,
+                            std_file: Arc::new(std::fs::File::open(&src_path).unwrap()),
+                            hasher: FastSha256::new(),
+                            pre_end_verify: None,
+                            progress_bytes: None,
+                            checkpoint_tx: Some(cp_tx),
+                        },
+                        vec![OpenedV3Lane {
+                            flow_id: format!("job-{job_idx}"),
+                            lane_index: 0,
+                            lane_count: 1,
+                            channel_binding: cb0,
+                            stream: BulkV3LaneStream::Duplex(c0),
+                        }],
+                    )
+                    .await;
+
+                    srv.await.unwrap();
+                    cp_driver.await.unwrap();
+                    if fail_checkpoint {
+                        assert!(matches!(result, Err((_, 0, V3RunError::HardDeny(message))) if message == "journal unavailable"));
+                        return;
+                    }
+                    let (final_h, durable_off, committed) = result.unwrap_or_else(|(_, _, e)| {
+                        panic!("concurrent upload on 4-blocking-thread runtime must succeed: {e:?}")
+                    });
+                    assert_eq!(final_h.finalize(), expected_sha);
+                    assert_eq!(durable_off, total);
+                    assert!(committed);
+                    assert_eq!(cp_count.load(Ordering::SeqCst), 4, "three checkpoints plus EOF");
+                });
+            }
+
+            let joined = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(res) = upload_tasks.join_next().await {
+                    res.unwrap();
+                }
+            })
+            .await;
+            assert!(
+                joined.is_ok(),
+                "4 concurrent V3 uploads on 4-blocking-thread runtime MUST NOT deadlock!"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn download_owner_external_drop_stops_checkpoint_coordinator_and_releases_file() {
+        use super::super::bulk_v3_wire::BULK_V3_CONSTRAINED_BLOCK_SIZE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst_path = dir.path().join("dl-drop.part");
+        let dst_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&dst_path)
+                .unwrap(),
+        );
+        let weak_file = Arc::downgrade(&dst_file);
+        let blk = BULK_V3_CONSTRAINED_BLOCK_SIZE;
+        let (c0, mut s0) = tokio::io::duplex(256 * 1024);
+
+        let srv = tokio::spawn(async move {
+            let mut rbuf = Vec::new();
+            let bh = read_frame_into(&mut s0, blk, &mut rbuf).await.unwrap();
+            assert_eq!(bh.frame_type, FrameType::Bind);
+            write_frame(
+                &mut s0,
+                &FrameHeader::new(FrameType::Bind, BIND_FLAG_ACK, rbuf.len() as u32, 97, 0),
+                &rbuf,
+            )
+            .await
+            .unwrap();
+            s0.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let fut = run_v3_download_on_lanes(
+            V3DownloadParams {
+                transfer_generation: 97,
+                start_offset: 0,
+                total_size: u64::from(blk) * 4,
+                block_size: blk,
+                window_bytes: u64::from(blk) * 4,
+                max_reorder_ram_bytes: blk as usize * 2,
+                bind_token: [0x97u8; 32],
+                std_file: dst_file,
+                hasher: FastSha256::new(),
+                progress_bytes: None,
+                cancel: None,
+                checkpoint_tx: None,
+            },
+            vec![OpenedV3Lane {
+                flow_id: "dl-drop-0".into(),
+                lane_index: 0,
+                lane_count: 1,
+                channel_binding: [0x98u8; 32],
+                stream: BulkV3LaneStream::Duplex(c0),
+            }],
+        );
+        let res = tokio::time::timeout(Duration::from_millis(120), fut).await;
+        assert!(
+            res.is_err(),
+            "download owner future should be dropped by timeout"
+        );
+
+        let mut released = false;
+        for _ in 0..40 {
+            if weak_file.strong_count() == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        srv.abort();
+        assert!(
+            released,
+            "dropping download owner future MUST cancel checkpoint coordinator and release file handle (strong_count={})",
+            weak_file.strong_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_cancel_after_all_ends_unblocks_in_flight_checkpoint_coordinator_promptly() {
+        cancel_download_after_end(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn download_cancel_while_waiting_for_final_checkpoint_never_sends_durable() {
+        cancel_download_after_end(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn download_stalled_final_checkpoint_times_out_without_cancel_flag() {
+        cancel_download_after_end(false, true).await;
+    }
+
+    async fn cancel_download_after_end(periodic: bool, timeout: bool) {
+        use super::super::bulk_v3_wire::BULK_V3_CONSTRAINED_BLOCK_SIZE;
+
+        // Withhold either the periodic or final journal acknowledgement until the
+        // owner observes cancellation after END and releases the channel.
+        let dir = tempfile::tempdir().unwrap();
+        let dst_path = dir.path().join("dl-post-end-cancel.part");
+        let dst_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&dst_path)
+                .unwrap(),
+        );
+        let blk = BULK_V3_CONSTRAINED_BLOCK_SIZE;
+        let total = u64::from(blk) * 4;
+        let block_bytes = vec![0x3Du8; blk as usize];
+        let mut h = FastSha256::new();
+        for _ in 0..4 {
+            h.update(&block_bytes);
+        }
+        let whole_sha = h.finalize();
+
+        let (checkpoint_started, mut wait_checkpoint) = oneshot::channel();
+        let (end_sent, wait_end) = oneshot::channel();
+        let (c0, mut s0) = tokio::io::duplex(512 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut rbuf = Vec::new();
+            let bh = read_frame_into(&mut s0, blk, &mut rbuf).await.unwrap();
+            assert_eq!(bh.frame_type, FrameType::Bind);
+            write_frame(
+                &mut s0,
+                &FrameHeader::new(FrameType::Bind, BIND_FLAG_ACK, rbuf.len() as u32, 98, 0),
+                &rbuf,
+            )
+            .await
+            .unwrap();
+            s0.flush().await.unwrap();
+            for idx in 0..4u64 {
+                let flags = if idx == 3 { DATA_FLAG_FINAL_BLOCK } else { 0 };
+                write_frame(
+                    &mut s0,
+                    &FrameHeader::new(FrameType::Data, flags, blk, 98, idx * u64::from(blk)),
+                    &block_bytes,
+                )
+                .await
+                .unwrap();
+                s0.flush().await.unwrap();
+                let ack = read_frame_into(&mut s0, blk, &mut rbuf).await.unwrap();
+                assert_eq!(ack.frame_type, FrameType::Written);
+                if periodic && idx == 1 {
+                    (&mut wait_checkpoint).await.unwrap();
+                }
+            }
+            let ep = EndPayload {
+                total_lanes: 1,
+                whole_sha256: whole_sha,
+            }
+            .encode();
+            write_frame(
+                &mut s0,
+                &FrameHeader::new(
+                    FrameType::End,
+                    END_FLAG_HAS_WHOLE_SHA256,
+                    ep.len() as u32,
+                    98,
+                    total,
+                ),
+                &ep,
+            )
+            .await
+            .unwrap();
+            s0.flush().await.unwrap();
+            end_sent.send(()).unwrap();
+            assert!(read_frame_into(&mut s0, blk, &mut rbuf).await.is_err());
+        });
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let mut signals = Some((checkpoint_started, wait_end, cancel_trigger));
+        let mut stalled_checkpoint = |off: u64, _: String| {
+            let (started, end, cancel) = signals.take().expect("single checkpoint in flight");
+            async move {
+                assert_eq!(off, if periodic { total / 2 } else { total });
+                if periodic {
+                    started.send(()).unwrap();
+                }
+                end.await.unwrap();
+                tokio::task::yield_now().await;
+                if timeout {
+                    tokio::time::pause();
+                    tokio::time::advance(BULK_V3_IDLE_DEADLINE + Duration::from_secs(1)).await;
+                } else {
+                    cancel.store(true, Ordering::Release);
+                }
+                std::future::pending::<anyhow::Result<()>>().await
+            }
+        };
+
+        let res = tokio::time::timeout(
+            if timeout {
+                BULK_V3_IDLE_DEADLINE + Duration::from_secs(3)
+            } else {
+                Duration::from_secs(2)
+            },
+            drive_v3_download(
+                V3DownloadParams {
+                    transfer_generation: 98,
+                    start_offset: 0,
+                    total_size: total,
+                    block_size: blk,
+                    window_bytes: if periodic { total } else { total * 2 },
+                    max_reorder_ram_bytes: blk as usize * 4,
+                    bind_token: [0x98u8; 32],
+                    std_file: dst_file,
+                    hasher: FastSha256::new(),
+                    progress_bytes: None,
+                    cancel: (!timeout).then_some(cancel_flag.as_ref()),
+                    checkpoint_tx: None,
+                },
+                vec![OpenedV3Lane {
+                    flow_id: "dl-post-end-cancel".into(),
+                    lane_index: 0,
+                    lane_count: 1,
+                    channel_binding: [0x99u8; 32],
+                    stream: BulkV3LaneStream::Duplex(c0),
+                }],
+                &mut stalled_checkpoint,
+            ),
+        )
+        .await;
+        let inner = res.expect("stalled callback blocked post-END cancellation or timeout");
+        srv.await.unwrap();
+        match inner {
+            Err((offs, _, V3RunError::HardDeny(ref m))) if !timeout && m.contains("cancelled") => {
+                assert_eq!(offs.durable_offset, 0)
+            }
+            Err((offs, _, V3RunError::Transient(ref m)))
+                if timeout && m.contains("persistence timed out") =>
+            {
+                assert_eq!(offs.durable_offset, 0)
+            }
+            Err((_, _, other_err)) => {
+                panic!("expected HardDeny(cancelled), got {other_err:?}");
+            }
+            Ok((offs, _)) => {
+                panic!("expected HardDeny(cancelled), got Ok({offs:?})");
+            }
+        }
     }
 }

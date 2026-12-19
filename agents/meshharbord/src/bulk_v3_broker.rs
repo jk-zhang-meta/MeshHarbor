@@ -101,13 +101,17 @@ async fn connect_shared_bulk_v3_fabric() -> Option<FabricClientHandle> {
     let connected =
         FabricClientHandle::detect_and_connect_with_config(bulk_v3_fabric_client_config()).await;
     if let Some(ref handle) = connected {
+        handle.spawn_heartbeat_loop();
         *slot = Some(handle.clone());
     }
     connected
 }
 
 async fn drop_shared_bulk_v3_fabric() {
-    *shared_bulk_v3_fabric_slot().lock().await = None;
+    let old = shared_bulk_v3_fabric_slot().lock().await.take();
+    if let Some(handle) = old {
+        handle.stop_heartbeat().await;
+    }
 }
 type SignalingSinkMap = std::sync::Mutex<HashMap<String, (u64, mpsc::Sender<ClientMsg>)>>;
 static SIGNALING_SINKS: OnceLock<SignalingSinkMap> = OnceLock::new();
@@ -115,6 +119,20 @@ static NEXT_SINK_GEN: AtomicU64 = AtomicU64::new(1);
 static REVALIDATE_WAITERS: OnceLock<
     std::sync::Mutex<HashMap<String, oneshot::Sender<BulkV3RevalidateReply>>>,
 > = OnceLock::new();
+
+// Cancellation can interrupt both a full outbound queue and the reply wait.
+struct RevalidationWaiter<'a>(&'a str);
+
+impl Drop for RevalidationWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some(waiters) = REVALIDATE_WAITERS.get() {
+            waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(self.0);
+        }
+    }
+}
 
 /// Decoded payload from `ServerMsg::BulkV3RevalidateResult` delivered by `signaling.rs` (P0-3).
 #[derive(Debug, Clone)]
@@ -211,7 +229,8 @@ pub async fn revalidate_grant_over_signaling(
         .unwrap_or_else(|e| e.into_inner())
         .insert(request_id.clone(), tx);
 
-    let send_res = outbound_tx
+    let _waiter = RevalidationWaiter(&request_id);
+    outbound_tx
         .send(ClientMsg::BulkV3Revalidate {
             request_id: request_id.clone(),
             ssh_grant_id,
@@ -221,32 +240,12 @@ pub async fn revalidate_grant_over_signaling(
             expected_policy_epoch: grant.policy_epoch,
             is_resume,
         })
-        .await;
-    if send_res.is_err() {
-        waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&request_id);
-        return Err("control signaling WebSocket closed during Bulk V3 revalidation".into());
-    }
-
-    let reply = match tokio::time::timeout(REVALIDATE_RPC_TIMEOUT, rx).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => {
-            waiters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&request_id);
-            return Err("Bulk V3 revalidation channel dropped".into());
-        }
-        Err(_) => {
-            waiters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&request_id);
-            return Err("Bulk V3 authoritative lease renewal timed out".into());
-        }
-    };
+        .await
+        .map_err(|_| "control signaling WebSocket closed during Bulk V3 revalidation")?;
+    let reply = tokio::time::timeout(REVALIDATE_RPC_TIMEOUT, rx)
+        .await
+        .map_err(|_| "Bulk V3 authoritative lease renewal timed out")?
+        .map_err(|_| "Bulk V3 revalidation channel dropped")?;
 
     if !reply.allowed {
         return Err(reply
@@ -292,6 +291,14 @@ fn default_revalidator() -> RevalidateFn {
 
 fn compute_lease_deadline(lease_ttl_secs: u64) -> Instant {
     Instant::now() + Duration::from_secs(lease_ttl_secs.clamp(1, 15))
+}
+
+fn dest_auth_deadline(
+    lease: Instant,
+    session: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let lease = tokio::time::Instant::from_std(lease);
+    session.map_or(lease, |deadline| deadline.min(lease))
 }
 
 fn compute_renewal_interval(lease_ttl_secs: u64) -> Duration {
@@ -373,7 +380,7 @@ pub fn dest_acceptor_hub() -> Arc<DestTrunkAcceptorHub> {
     Arc::clone(DEST_HUB.get_or_init(|| Arc::new(DestTrunkAcceptorHub::new_default())))
 }
 
-/// Determine whether a LocalAPI caller UID matches this daemon's effective UID safely
+/// Determine whether a caller/child UID matches this daemon's effective UID safely
 /// without `unsafe` FFI (uses `/proc/self` metadata on Linux; defaults to `false` on
 /// other platforms so authenticated loopback proxying is always used safely).
 fn same_uid_as_daemon(peer_uid: Option<u32>) -> bool {
@@ -435,14 +442,53 @@ fn fallback_response(code: TrunkErrorCode, message: impl Into<String>) -> tunnel
     }
 }
 
+/// The session, bridge and containment watchdog share ownership of one flow.
+/// Closing wakes the transport immediately. Only one successful DELETE is needed,
+/// and a cancelled or failed RPC can be retried by another owner.
+struct BrokerFlow {
+    id: String,
+    fabric: FabricClientHandle,
+    cancel: CancellationToken,
+    deleted: tokio::sync::OnceCell<()>,
+}
+
+impl BrokerFlow {
+    fn new(id: &str, fabric: &FabricClientHandle, session: &CancellationToken) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            fabric: fabric.clone(),
+            cancel: session.child_token(),
+            deleted: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    async fn close(&self) {
+        self.cancel.cancel();
+        let _ = self
+            .deleted
+            .get_or_try_init(|| async { self.fabric.delete_trunk_flow(&self.id).await.map(|_| ()) })
+            .await;
+    }
+
+    #[cfg(unix)]
+    fn watch_direct_attach(self: &Arc<Self>) {
+        let flow = Arc::clone(self);
+        tokio::spawn(async move {
+            flow.cancel.cancelled().await;
+            flow.close().await;
+        });
+    }
+}
+
+type BrokerFlows = HashMap<String, Arc<BrokerFlow>>;
+
 /// Spawn a single-accept `127.0.0.1:0` authenticated `HFT1-ATTACH` loopback proxy bridging
 /// an already-attached `fabricd` Unix Domain Socket stream to a local non-root process.
 #[cfg(unix)]
 async fn spawn_uds_loopback_proxy(
     mut uds: tokio::net::UnixStream,
     accept_timeout: Duration,
-    flow_cancel: CancellationToken,
-    on_close: Option<(FabricClientHandle, String)>,
+    flow: Arc<BrokerFlow>,
 ) -> std::io::Result<(SocketAddr, String)> {
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
     let addr = listener.local_addr()?;
@@ -452,16 +498,14 @@ async fn spawn_uds_loopback_proxy(
     tokio::spawn(async move {
         let accepted = tokio::select! {
             biased;
-            _ = flow_cancel.cancelled() => None,
+            _ = flow.cancel.cancelled() => None,
             res = tokio::time::timeout(accept_timeout, listener.accept()) => {
                 res.ok().and_then(|r| r.ok()).map(|(s, _)| s)
             }
         };
         drop(listener);
         let Some(tcp) = accepted else {
-            if let Some((fabric, flow_id)) = on_close {
-                let _ = fabric.delete_trunk_flow(&flow_id).await;
-            }
+            flow.close().await;
             return;
         };
         let _ = tcp.set_nodelay(true);
@@ -469,7 +513,7 @@ async fn spawn_uds_loopback_proxy(
         let mut line = String::new();
         let read_ok = tokio::select! {
             biased;
-            _ = flow_cancel.cancelled() => false,
+            _ = flow.cancel.cancelled() => false,
             res = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)) => {
                 matches!(res, Ok(Ok(n)) if n > 0 && n <= 200)
             }
@@ -483,20 +527,16 @@ async fn spawn_uds_loopback_proxy(
                 .is_some_and(|got| ct_eq_32(&got, &ticket_bytes));
         if !authenticated {
             let _ = tcp.write_all(b"ERR unauthorized\n").await;
-            if let Some((fabric, flow_id)) = on_close {
-                let _ = fabric.delete_trunk_flow(&flow_id).await;
-            }
+            flow.close().await;
             return;
         }
         if tcp.write_all(b"OK\n").await.is_err() || tcp.flush().await.is_err() {
-            if let Some((fabric, flow_id)) = on_close {
-                let _ = fabric.delete_trunk_flow(&flow_id).await;
-            }
+            flow.close().await;
             return;
         }
         let cancelled = tokio::select! {
             biased;
-            _ = flow_cancel.cancelled() => true,
+            _ = flow.cancel.cancelled() => true,
             _ = tokio::io::copy_bidirectional_with_sizes(
                 &mut tcp,
                 &mut uds,
@@ -504,8 +544,8 @@ async fn spawn_uds_loopback_proxy(
                 BRIDGE_BUF_SIZE,
             ) => false,
         };
-        if cancelled && let Some((fabric, flow_id)) = on_close {
-            let _ = fabric.delete_trunk_flow(&flow_id).await;
+        if cancelled {
+            flow.close().await;
         }
     });
 
@@ -526,7 +566,7 @@ struct OriginSessionEntry {
     enrollment_config_rev: u64,
     renewal_watchdog_started: bool,
     active_bundles: HashSet<String>,
-    active_flows: HashMap<String, CancellationToken>,
+    active_flows: BrokerFlows,
     cancel: CancellationToken,
 }
 
@@ -582,6 +622,7 @@ impl BulkV3OriginBroker {
         }
         let connected = FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await;
         if let Some(ref handle) = connected {
+            handle.spawn_heartbeat_loop();
             *slot = Some(handle.clone());
         }
         connected
@@ -589,7 +630,10 @@ impl BulkV3OriginBroker {
 
     async fn drop_cached_fabric(&self) {
         if self.fabric_cfg_override.is_some() {
-            *self.fabric.lock().await = None;
+            let old = self.fabric.lock().await.take();
+            if let Some(handle) = old {
+                handle.stop_heartbeat().await;
+            }
         } else {
             drop_shared_bulk_v3_fabric().await;
         }
@@ -778,30 +822,23 @@ impl BulkV3OriginBroker {
     }
 
     pub async fn revoke_session(&self, session_ref: &str, reason: &str) {
-        let flow_ids: Vec<String> = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = sessions.remove(session_ref) {
-                entry.cancel.cancel();
-                let ids: Vec<String> = entry.active_flows.keys().cloned().collect();
-                for (_, fc) in entry.active_flows {
-                    fc.cancel();
-                }
-                ids
-            } else {
-                Vec::new()
-            }
-        };
-        if !flow_ids.is_empty() {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_ref);
+        let Some(entry) = entry else { return };
+        entry.cancel.cancel();
+        let flows = entry.active_flows;
+        if !flows.is_empty() {
             tracing::warn!(
                 session = %session_ref,
                 reason,
-                flows = flow_ids.len(),
+                flows = flows.len(),
                 "bulk_v3_broker: revoking origin session trunk flows"
             );
-            if let Some(fabric) = self.connect_fabric().await {
-                for fid in flow_ids {
-                    let _ = fabric.delete_trunk_flow(&fid).await;
-                }
+            for flow in flows.into_values() {
+                flow.close().await;
             }
         }
     }
@@ -1132,7 +1169,7 @@ impl BulkV3OriginBroker {
             }
         };
 
-        let flow_cancel = session_cancel.child_token();
+        let flow = BrokerFlow::new(&dial_resp.flow_id, &fabric, &session_cancel);
         let insert_err: Option<&'static str> = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = sessions.get_mut(session_ref) {
@@ -1141,7 +1178,7 @@ impl BulkV3OriginBroker {
                 } else {
                     entry
                         .active_flows
-                        .insert(dial_resp.flow_id.clone(), flow_cancel.clone());
+                        .insert(dial_resp.flow_id.clone(), Arc::clone(&flow));
                     None
                 }
             } else {
@@ -1162,13 +1199,7 @@ impl BulkV3OriginBroker {
         if same_uid_as_daemon(peer_uid) {
             // Same-UID direct attach (e.g. root CLI on VPS): zero proxy hop, while daemon
             // still tears down the flow in `fabricd` immediately if revoked!
-            let fabric_rev = fabric.clone();
-            let flow_id_rev = dial_resp.flow_id.clone();
-            let cancel_rev = flow_cancel.clone();
-            tokio::spawn(async move {
-                cancel_rev.cancelled().await;
-                let _ = fabric_rev.delete_trunk_flow(&flow_id_rev).await;
-            });
+            flow.watch_direct_attach();
             return tunnel_core::localapi::Response::BulkV3Lane {
                 flow_id: dial_resp.flow_id,
                 connect_kind: "unix_attach".into(),
@@ -1194,15 +1225,14 @@ impl BulkV3OriginBroker {
             {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = fabric.delete_trunk_flow(&dial_resp.flow_id).await;
+                    self.close_flow(session_ref, &dial_resp.flow_id).await;
                     return fabric_err_to_localapi_response(&err);
                 }
             };
             match spawn_uds_loopback_proxy(
                 uds,
                 attach_timeout.max(Duration::from_millis(BRIDGE_ACCEPT_FALLBACK_MS)),
-                flow_cancel,
-                Some((fabric.clone(), dial_resp.flow_id.clone())),
+                Arc::clone(&flow),
             )
             .await
             {
@@ -1217,7 +1247,7 @@ impl BulkV3OriginBroker {
                     effective_chain: dial_resp.effective_chain,
                 },
                 Err(io_err) => {
-                    let _ = fabric.delete_trunk_flow(&dial_resp.flow_id).await;
+                    self.close_flow(session_ref, &dial_resp.flow_id).await;
                     fallback_response(
                         TrunkErrorCode::TrunkUnavailable,
                         format!("failed to bind origin bulk v3 proxy: {io_err}"),
@@ -1237,17 +1267,14 @@ impl BulkV3OriginBroker {
 
     /// Close/delete a specific active trunk flow for `session_ref`.
     pub async fn close_flow(&self, session_ref: &str, flow_id: &str) -> bool {
-        let removed_cancel = {
+        let removed_flow = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             sessions
                 .get_mut(session_ref)
                 .and_then(|entry| entry.active_flows.remove(flow_id))
         };
-        if let Some(cancel) = removed_cancel {
-            cancel.cancel();
-            if let Some(fabric) = self.connect_fabric().await {
-                let _ = fabric.delete_trunk_flow(flow_id).await;
-            }
+        if let Some(flow) = removed_flow {
+            flow.close().await;
             true
         } else {
             false
@@ -1258,9 +1285,6 @@ impl BulkV3OriginBroker {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in sessions.drain() {
             entry.cancel.cancel();
-            for (_, fc) in entry.active_flows {
-                fc.cancel();
-            }
         }
     }
 
@@ -1275,28 +1299,23 @@ impl BulkV3OriginBroker {
 
     /// Immediately cancel all origin sessions/proxies and issue `DELETE /v1/trunk/flows/{id}`.
     pub async fn revoke_all(&self, reason: &str) {
-        let flow_ids: Vec<String> = {
+        let flows = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids = Vec::new();
+            let mut flows = Vec::new();
             for (_, entry) in sessions.drain() {
                 entry.cancel.cancel();
-                for (fid, fc) in entry.active_flows {
-                    fc.cancel();
-                    ids.push(fid);
-                }
+                flows.extend(entry.active_flows.into_values());
             }
-            ids
+            flows
         };
-        if !flow_ids.is_empty() {
+        if !flows.is_empty() {
             tracing::warn!(
                 reason,
-                flows = flow_ids.len(),
+                flows = flows.len(),
                 "bulk_v3_broker: revoking active origin trunk flows"
             );
-            if let Some(fabric) = self.connect_fabric().await {
-                for fid in flow_ids {
-                    let _ = fabric.delete_trunk_flow(&fid).await;
-                }
+            for flow in flows {
+                flow.close().await;
             }
         }
     }
@@ -1365,6 +1384,10 @@ pub enum DestBrokerCmd {
     },
 }
 
+fn default_bridge_kind() -> String {
+    "loopback_proxy".to_owned()
+}
+
 /// Wire responses from `ssh.rs` parent broker to `sftp_builtin` child.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1395,6 +1418,8 @@ pub enum DestBrokerResponse {
         lane_index: u8,
         lane_count: u8,
         channel_binding_hex: String,
+        #[serde(default = "default_bridge_kind")]
+        bridge_kind: String,
         bridge_addr: String,
         bridge_ticket: String,
         attach_timeout_ms: u64,
@@ -1429,8 +1454,11 @@ enum BundleDelivery {
     },
 }
 
+type DestBundles = HashMap<String, Arc<RegisteredDestBundle>>;
+
 struct RegisteredDestBundle {
     tx: mpsc::Sender<BundleDelivery>,
+    rx: Mutex<mpsc::Receiver<BundleDelivery>>,
     cancel: CancellationToken,
     /// Expected service tag from session's signed `BulkV3Grant` (P1-4).
     service_tag: String,
@@ -1441,9 +1469,7 @@ struct RegisteredDestBundle {
     max_lanes: u8,
     /// Per-bundle session authorization reference (`grant_token`) (P1-4).
     authorization_ref: String,
-    #[allow(dead_code)]
     tenant_id: String,
-    #[allow(dead_code)]
     policy_epoch: u64,
     #[allow(dead_code)]
     transfer_generation: u64,
@@ -1497,9 +1523,9 @@ impl RegisteredDestBundle {
 pub struct DestTrunkAcceptorHub {
     fabric_cfg_override: Option<FabricClientConfig>,
     fabric: Mutex<Option<FabricClientHandle>>,
-    bundles: Arc<std::sync::Mutex<HashMap<String, RegisteredDestBundle>>>,
+    bundles: Arc<std::sync::Mutex<DestBundles>>,
     active_brokers: Arc<std::sync::Mutex<Vec<CancellationToken>>>,
-    active_flows: Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>,
+    active_flows: Arc<std::sync::Mutex<BrokerFlows>>,
     /// Daemon-wide monotonic transfer generation counter across ALL SFTP sessions (P1-5).
     next_transfer_generation: AtomicU64,
     /// Daemon-wide exclusive staging file owner table keyed by canonical inode/path key (P1-5).
@@ -1588,6 +1614,37 @@ impl DestTrunkAcceptorHub {
     pub fn with_test_trunk_capable(mut self, capable: bool) -> Self {
         self.trunk_capable_override = Some(capable);
         self
+    }
+
+    async fn disarm_bundle(&self, id: &str, bundle: Arc<RegisteredDestBundle>) {
+        {
+            let mut registry = self.bundles.lock().unwrap_or_else(|e| e.into_inner());
+            if registry
+                .get(id)
+                .is_some_and(|active| Arc::ptr_eq(active, &bundle))
+            {
+                registry.remove(id);
+            }
+        }
+        bundle.cancel.cancel();
+        // Close before draining. Concurrent dispatch either lands here or
+        // observes a failed send and closes its own flow.
+        let mut rx = bundle.rx.lock().await;
+        rx.close();
+        let mut unclaimed = Vec::new();
+        while let Ok(delivery) = rx.try_recv() {
+            if let BundleDelivery::Lane(lane) = delivery {
+                unclaimed.push(lane.flow_id);
+            }
+        }
+        drop(rx);
+        if !unclaimed.is_empty()
+            && let Some(fabric) = self.connect_fabric().await
+        {
+            for id in unclaimed {
+                let _ = fabric.delete_trunk_flow(&id).await;
+            }
+        }
     }
 
     fn set_session_auth_ref(&self, session_id: &str, token: &str) {
@@ -1701,6 +1758,7 @@ impl DestTrunkAcceptorHub {
         }
         let connected = FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await;
         if let Some(ref handle) = connected {
+            handle.spawn_heartbeat_loop();
             *slot = Some(handle.clone());
         }
         connected
@@ -1708,7 +1766,10 @@ impl DestTrunkAcceptorHub {
 
     async fn drop_cached_fabric(&self) {
         if self.fabric_cfg_override.is_some() {
-            *self.fabric.lock().await = None;
+            let old = self.fabric.lock().await.take();
+            if let Some(handle) = old {
+                handle.stop_heartbeat().await;
+            }
         } else {
             drop_shared_bulk_v3_fabric().await;
         }
@@ -1787,7 +1848,7 @@ impl DestTrunkAcceptorHub {
                             .trunk_error_code()
                             .unwrap_or(TrunkErrorCode::TrunkUnavailable);
                         let msg = format!("register mh.cp.v3 failed: {e}");
-                        if code.is_hard_deny() {
+                        if code.is_hard_deny() && !e.needs_trunk_re_register(fabric.business_id()) {
                             self.broadcast_hard_deny(code, msg.clone());
                         }
                         return Err((code, msg));
@@ -1821,7 +1882,7 @@ impl DestTrunkAcceptorHub {
                     .trunk_error_code()
                     .unwrap_or(TrunkErrorCode::TrunkUnavailable);
                 let msg = format!("register mh.cp.v3 failed: {e}");
-                if code.is_hard_deny() {
+                if code.is_hard_deny() && !e.needs_trunk_re_register(fabric.business_id()) {
                     self.broadcast_hard_deny(code, msg.clone());
                 }
                 return Err((code, msg));
@@ -1835,12 +1896,15 @@ impl DestTrunkAcceptorHub {
             let mut service_id = reg.service_id;
             let mut service_gen = reg.service_mapping_generation;
             let mut last_hb = Instant::now();
+            let mut force_reregister_service = false;
             loop {
                 if is_bulk_v3_contained() || !bulk_v3_enabled() {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
-                if last_hb.elapsed() >= Duration::from_secs(DEST_SERVICE_TTL_SECS / 3) {
+                if !force_reregister_service
+                    && last_hb.elapsed() >= Duration::from_secs(DEST_SERVICE_TTL_SECS / 3)
+                {
                     match fabric_loop
                         .heartbeat_trunk_service(TrunkServiceHeartbeatRequest {
                             business_id: String::new(),
@@ -1854,42 +1918,56 @@ impl DestTrunkAcceptorHub {
                             service_gen = hb.service_mapping_generation;
                             last_hb = Instant::now();
                         }
-                        Err(_) => {
-                            match fabric_loop
-                                .register_trunk_service(RegisterTrunkServiceRequest {
-                                    business_id: String::new(),
-                                    tenant_id: tenant_owned.clone(),
-                                    service_tag: BULK_V3_SERVICE_TAG.to_owned(),
-                                    local_target: TrunkLocalTarget::AcceptPull,
-                                    permitted_modes: vec![TrunkProtectionMode::E2eTls13],
-                                    max_lanes: BULK_V3_MAX_LANES,
-                                    one_shot: false,
-                                    ttl_secs: DEST_SERVICE_TTL_SECS,
-                                    authorization_ref: hub.pick_active_auth_ref(),
-                                })
-                                .await
-                            {
-                                Ok(r) => {
-                                    hub.clear_hard_deny();
-                                    service_id = r.service_id;
-                                    service_gen = r.service_mapping_generation;
-                                    last_hb = Instant::now();
-                                }
-                                Err(e) => {
-                                    // P1-3: Preserve typed hard denials during background
-                                    // re-registration and broadcast to waiting bundles!
-                                    if let Some(code) = e.trunk_error_code()
-                                        && code.is_hard_deny()
-                                    {
-                                        hub.broadcast_hard_deny(
-                                            code,
-                                            format!("re-register mh.cp.v3 denied: {e}"),
-                                        );
-                                    }
-                                    tokio::time::sleep(Duration::from_secs(1)).await;
-                                    continue;
-                                }
+                        Err(e)
+                            if e.is_trunk_hard_deny()
+                                && !e.needs_trunk_re_register(fabric_loop.business_id()) =>
+                        {
+                            if let Some(code) = e.trunk_error_code() {
+                                hub.broadcast_hard_deny(
+                                    code,
+                                    format!("mh.cp.v3 heartbeat denied: {e}"),
+                                );
                             }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        Err(_) => force_reregister_service = true,
+                    }
+                }
+                if force_reregister_service {
+                    match fabric_loop
+                        .register_trunk_service(RegisterTrunkServiceRequest {
+                            business_id: String::new(),
+                            tenant_id: tenant_owned.clone(),
+                            service_tag: BULK_V3_SERVICE_TAG.to_owned(),
+                            local_target: TrunkLocalTarget::AcceptPull,
+                            permitted_modes: vec![TrunkProtectionMode::E2eTls13],
+                            max_lanes: BULK_V3_MAX_LANES,
+                            one_shot: false,
+                            ttl_secs: DEST_SERVICE_TTL_SECS,
+                            authorization_ref: hub.pick_active_auth_ref(),
+                        })
+                        .await
+                    {
+                        Ok(r) => {
+                            hub.clear_hard_deny();
+                            force_reregister_service = false;
+                            service_id = r.service_id;
+                            service_gen = r.service_mapping_generation;
+                            last_hb = Instant::now();
+                        }
+                        Err(e) => {
+                            if !e.needs_trunk_re_register(fabric_loop.business_id())
+                                && let Some(code) = e.trunk_error_code()
+                                && code.is_hard_deny()
+                            {
+                                hub.broadcast_hard_deny(
+                                    code,
+                                    format!("re-register mh.cp.v3 denied: {e}"),
+                                );
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
                         }
                     }
                 }
@@ -1957,12 +2035,29 @@ impl DestTrunkAcceptorHub {
                         }
                     }
                     Err(FabricClientError::Timeout(_)) => {}
-                    Err(FabricClientError::Api { status: 408 | 404, .. }) => {
+                    Err(FabricClientError::Api { status: 408, .. }) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
+                    Err(e) if e.needs_trunk_re_register(fabric_loop.business_id()) => {
+                        // Expired/evicted business lease (`401 unregistered` or
+                        // `404 business_not_found`) MUST trigger immediate `mh.cp.v3`
+                        // service re-registration BEFORE the generic 404 arm and
+                        // WITHOUT poisoning `last_hard_deny`!
+                        force_reregister_service = true;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(FabricClientError::Api {
+                        status: 404,
+                        ref code,
+                        ..
+                    }) => {
+                        if code == "service_unavailable" || code == "service_not_found" {
+                            force_reregister_service = true;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
                     Err(e) => {
-                        // P1-3: Preserve typed hard denials from `accept_trunk` and wake waiting
-                        // bundles immediately with `HardDeny` instead of timing out as fallback!
                         if let Some(code) = e.trunk_error_code()
                             && code.is_hard_deny()
                         {
@@ -1985,14 +2080,14 @@ impl DestTrunkAcceptorHub {
         brokers.push(cancel);
     }
 
-    fn track_flow(&self, flow_id: String, cancel: CancellationToken) {
+    fn track_flow(&self, flow: &Arc<BrokerFlow>) {
         self.active_flows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(flow_id, cancel);
+            .insert(flow.id.clone(), Arc::clone(flow));
     }
 
-    fn untrack_flow(&self, flow_id: &str) -> Option<CancellationToken> {
+    fn untrack_flow(&self, flow_id: &str) -> Option<Arc<BrokerFlow>> {
         self.active_flows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2022,7 +2117,7 @@ impl DestTrunkAcceptorHub {
             .unwrap_or_else(|e| e.into_inner())
             .drain()
         {
-            fc.cancel();
+            fc.cancel.cancel();
         }
     }
 
@@ -2043,24 +2138,21 @@ impl DestTrunkAcceptorHub {
         {
             b.cancel.cancel();
         }
-        let flow_ids: Vec<String> = {
-            let mut flows = self.active_flows.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = flows.keys().cloned().collect();
-            for (_, fc) in flows.drain() {
-                fc.cancel();
-            }
-            ids
-        };
-        if !flow_ids.is_empty() {
+        let flows: Vec<_> = self
+            .active_flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, flow)| flow)
+            .collect();
+        if !flows.is_empty() {
             tracing::warn!(
                 reason,
-                flows = flow_ids.len(),
+                flows = flows.len(),
                 "bulk_v3_broker: revoking active destination trunk flows"
             );
-            if let Some(fabric) = self.connect_fabric().await {
-                for fid in flow_ids {
-                    let _ = fabric.delete_trunk_flow(&fid).await;
-                }
+            for flow in flows {
+                flow.close().await;
             }
         }
     }
@@ -2104,7 +2196,8 @@ impl DestParentBrokerHandle {
 }
 
 /// Spawn a revocable per-session destination parent broker for an authenticated SSH
-/// session whose redeemed grant explicitly authorizes `BulkProtocol::V3`.
+/// session whose redeemed grant explicitly authorizes `BulkProtocol::V3` (defaults to
+/// loopback proxy bridge mode `same_uid_child = false`).
 ///
 /// Returns `Ok(None)` if V3 is disabled, not authorized by grant, or local host is contained.
 pub async fn spawn_dest_parent_broker(
@@ -2113,6 +2206,29 @@ pub async fn spawn_dest_parent_broker(
     grant: BulkV3Grant,
     session_cancel: CancellationToken,
     session_deadline: Option<tokio::time::Instant>,
+) -> std::io::Result<Option<DestParentBrokerHandle>> {
+    spawn_dest_parent_broker_with_uid_mode(
+        hub,
+        ssh_grant_id,
+        grant,
+        session_cancel,
+        session_deadline,
+        false,
+    )
+    .await
+}
+
+/// Spawn a revocable per-session destination parent broker with authoritative parent-side
+/// `same_uid_child` mode (`true` ONLY when `ssh.rs` confirms the SFTP child runs under the
+/// exact same Unix UID as `meshharbord`, allowing zero-copy direct `unix_attach` to
+/// `fabricd`'s `trunk-data.sock` without a loopback TCP middleman).
+pub(crate) async fn spawn_dest_parent_broker_with_uid_mode(
+    hub: Arc<DestTrunkAcceptorHub>,
+    ssh_grant_id: String,
+    grant: BulkV3Grant,
+    session_cancel: CancellationToken,
+    session_deadline: Option<tokio::time::Instant>,
+    same_uid_child: bool,
 ) -> std::io::Result<Option<DestParentBrokerHandle>> {
     if !bulk_v3_enabled() || is_bulk_v3_contained() || ssh_grant_id.trim().is_empty() {
         return Ok(None);
@@ -2141,10 +2257,8 @@ pub async fn spawn_dest_parent_broker(
     let teardown_done = CancellationToken::new();
     hub.track_broker(broker_cancel.clone());
 
-    let owned_flows: Arc<Mutex<HashMap<String, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let owned_bundles: Arc<Mutex<HashMap<String, mpsc::Receiver<BundleDelivery>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let owned_flows: Arc<Mutex<BrokerFlows>> = Arc::new(Mutex::new(HashMap::new()));
+    let owned_bundles: Arc<Mutex<DestBundles>> = Arc::new(Mutex::new(HashMap::new()));
     let owned_files: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let child_exited = Arc::new(AtomicBool::new(false));
     let handle_dropped = Arc::new(AtomicBool::new(false));
@@ -2172,23 +2286,28 @@ pub async fn spawn_dest_parent_broker(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // skip immediate tick at t=0
             loop {
+                let deadline = dest_auth_deadline(wd_grant.lock().await.1, session_deadline);
                 tokio::select! {
                     biased;
                     _ = wd_cancel.cancelled() => break,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // A concurrent resume may have renewed the lease meanwhile.
+                        if tokio::time::Instant::now() >= dest_auth_deadline(wd_grant.lock().await.1, session_deadline) {
+                            wd_cancel.cancel();
+                            break;
+                        }
+                    }
                     _ = ticker.tick() => {
-                        let deadline_hit = session_deadline
-                            .is_some_and(|dl| tokio::time::Instant::now() >= dl);
                         let (cur_grant, lease_dl) = {
                             let g = wd_grant.lock().await;
                             (g.0.clone(), g.1)
                         };
                         let now_unix = now_unix_secs();
-                        let rem_lease = lease_dl.saturating_duration_since(Instant::now());
+                        let deadline = dest_auth_deadline(lease_dl, session_deadline);
                         let cap_expired = now_unix >= cur_grant.expires_at_unix;
                         if is_bulk_v3_contained()
                             || !bulk_v3_enabled()
-                            || deadline_hit
-                            || rem_lease.is_zero()
+                            || tokio::time::Instant::now() >= deadline
                         {
                             wd_cancel.cancel();
                             break;
@@ -2199,14 +2318,22 @@ pub async fn spawn_dest_parent_broker(
                         if has_active_work {
                             // P0-3: Bound renewal RPC strictly by remaining monotonic lease
                             // deadline and reject any reply arriving at or after `lease_dl`!
-                            let renew_res = tokio::time::timeout(
-                                rem_lease,
-                                (wd_hub.revalidator)((*wd_ssh_gid).clone(), cur_grant, false),
-                            )
-                            .await;
+                            if tokio::time::Instant::now() >= deadline {
+                                wd_cancel.cancel();
+                                break;
+                            }
+                            let renew_res = tokio::select! {
+                                biased;
+                                _ = wd_cancel.cancelled() => break,
+                                res = tokio::time::timeout_at(
+                                    deadline,
+                                    (wd_hub.revalidator)((*wd_ssh_gid).clone(), cur_grant, false),
+                                ) => res,
+                            };
                             match renew_res {
                                 Ok(Ok(fresh_grant)) => {
-                                    if Instant::now() >= lease_dl {
+                                    let mut g = wd_grant.lock().await;
+                                    if wd_cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
                                         tracing::warn!("bulk_v3_broker: destination lease renewal arrived past monotonic deadline — revoking session");
                                         wd_cancel.cancel();
                                         break;
@@ -2216,7 +2343,6 @@ pub async fn spawn_dest_parent_broker(
                                         &wd_session_id,
                                         &fresh_grant.grant_token,
                                     );
-                                    let mut g = wd_grant.lock().await;
                                     g.0 = fresh_grant;
                                     g.1 = new_dl;
                                 }
@@ -2241,30 +2367,14 @@ pub async fn spawn_dest_parent_broker(
             }
             // Active teardown: immediately disarm bundles + cancel bridges + DELETE flows in fabricd!
             wd_hub.remove_session_auth_ref(&wd_session_id);
-            let bundle_ids: Vec<String> = wd_bundles.lock().await.drain().map(|(k, _)| k).collect();
-            {
-                let mut reg = wd_hub.bundles.lock().unwrap_or_else(|e| e.into_inner());
-                for bid in bundle_ids {
-                    if let Some(b) = reg.remove(&bid) {
-                        b.cancel.cancel();
-                    }
-                }
+            let bundles = std::mem::take(&mut *wd_bundles.lock().await);
+            for (id, bundle) in bundles {
+                wd_hub.disarm_bundle(&id, bundle).await;
             }
-            let flow_ids: Vec<String> = {
-                let mut f = wd_flows.lock().await;
-                let ids: Vec<String> = f.keys().cloned().collect();
-                for (_, fc) in f.drain() {
-                    fc.cancel();
-                }
-                ids
-            };
-            if !flow_ids.is_empty()
-                && let Some(fabric) = wd_hub.connect_fabric().await
-            {
-                for fid in flow_ids {
-                    wd_hub.untrack_flow(&fid);
-                    let _ = fabric.delete_trunk_flow(&fid).await;
-                }
+            let flows = std::mem::take(&mut *wd_flows.lock().await);
+            for (id, flow) in flows {
+                wd_hub.untrack_flow(&id);
+                flow.close().await;
             }
             // P1-2: NEVER release daemon-level `active_file_owners` before child drainage is
             // confirmed! Wait until EITHER the child explicitly releases every owned file via
@@ -2346,6 +2456,7 @@ pub async fn spawn_dest_parent_broker(
                         conn_grant,
                         max_lanes,
                         session_deadline,
+                        same_uid_child,
                         conn_cancel,
                         conn_teardown,
                         conn_flows,
@@ -2508,10 +2619,11 @@ async fn serve_dest_broker_conn(
     live_grant: Arc<Mutex<(BulkV3Grant, Instant)>>,
     max_lanes: u8,
     session_deadline: Option<tokio::time::Instant>,
+    same_uid_child: bool,
     broker_cancel: CancellationToken,
     teardown_done: CancellationToken,
-    owned_flows: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    owned_bundles: Arc<Mutex<HashMap<String, mpsc::Receiver<BundleDelivery>>>>,
+    owned_flows: Arc<Mutex<BrokerFlows>>,
+    owned_bundles: Arc<Mutex<DestBundles>>,
     owned_files: Arc<Mutex<HashMap<String, u64>>>,
     child_exit_notify: Arc<Notify>,
 ) {
@@ -2556,6 +2668,7 @@ async fn serve_dest_broker_conn(
                         &live_grant,
                         max_lanes,
                         session_deadline,
+                        same_uid_child,
                         &broker_cancel,
                         &owned_flows,
                         &owned_bundles,
@@ -2585,9 +2698,10 @@ async fn handle_dest_broker_cmd(
     live_grant: &Arc<Mutex<(BulkV3Grant, Instant)>>,
     max_lanes: u8,
     session_deadline: Option<tokio::time::Instant>,
+    same_uid_child: bool,
     broker_cancel: &CancellationToken,
-    owned_flows: &Arc<Mutex<HashMap<String, CancellationToken>>>,
-    owned_bundles: &Arc<Mutex<HashMap<String, mpsc::Receiver<BundleDelivery>>>>,
+    owned_flows: &Arc<Mutex<BrokerFlows>>,
+    owned_bundles: &Arc<Mutex<DestBundles>>,
     owned_files: &Arc<Mutex<HashMap<String, u64>>>,
     child_exit_notify: &Arc<Notify>,
 ) -> DestBrokerResponse {
@@ -2595,74 +2709,86 @@ async fn handle_dest_broker_cmd(
         let g = live_grant.lock().await;
         (g.0.clone(), g.1)
     };
-    let check_live_auth = || -> Result<u64, (&'static str, String)> {
-        if broker_cancel.is_cancelled() {
-            return Err(("authorization_revoked", "SSH session cancelled or revoked".into()));
-        }
-        if is_bulk_v3_contained() {
-            return Err((
-                "authorization_revoked",
-                "destination device is in receive-only containment".into(),
-            ));
-        }
-        if !bulk_v3_enabled() {
-            return Err(("trunk_unavailable", "bulk v3 disabled".into()));
-        }
-        if session_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-            return Err(("authorization_revoked", "SSH session deadline reached".into()));
-        }
-        if now_unix_secs() >= cur_grant.expires_at_unix {
-            return Err((
-                "authorization_revoked",
-                "bulk v3 capability grant expired (<= 30s)".into(),
-            ));
-        }
-        let rem_ms = lease_deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(15_000) as u64;
-        if rem_ms == 0 {
-            return Err((
-                "authorization_revoked",
-                "bulk v3 active lease expired (<= 15s monotonic deadline)".into(),
-            ));
-        }
-        Ok(rem_ms)
-    };
+    let deadline = dest_auth_deadline(lease_deadline, session_deadline);
+    let check_grant =
+        |grant: &BulkV3Grant, valid_until: Instant| -> Result<u64, (&'static str, String)> {
+            if broker_cancel.is_cancelled() {
+                return Err((
+                    "authorization_revoked",
+                    "SSH session cancelled or revoked".into(),
+                ));
+            }
+            if is_bulk_v3_contained() {
+                return Err((
+                    "authorization_revoked",
+                    "destination device is in receive-only containment".into(),
+                ));
+            }
+            if !bulk_v3_enabled() {
+                return Err(("trunk_unavailable", "bulk v3 disabled".into()));
+            }
+            if session_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                return Err((
+                    "authorization_revoked",
+                    "SSH session deadline reached".into(),
+                ));
+            }
+            if now_unix_secs() >= grant.expires_at_unix {
+                return Err((
+                    "authorization_revoked",
+                    "bulk v3 capability grant expired (<= 30s)".into(),
+                ));
+            }
+            let rem_ms = dest_auth_deadline(valid_until, session_deadline)
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .min(15_000) as u64;
+            if rem_ms == 0 {
+                return Err((
+                    "authorization_revoked",
+                    "bulk v3 active lease expired (<= 15s monotonic deadline)".into(),
+                ));
+            }
+            Ok(rem_ms)
+        };
+
+    let check_live_auth = || check_grant(&cur_grant, lease_deadline);
 
     match cmd {
-        DestBrokerCmd::CheckAuth => match check_live_auth() {
-            Ok(remaining_lease_ms) => {
-                if !hub.is_trunk_capable().await {
-                    return DestBrokerResponse::Auth {
-                        authorized: false,
-                        max_lanes: 0,
-                        service_tag: cur_grant.service_tag.clone(),
-                        remaining_lease_ms: 0,
-                        code: Some("trunk_unavailable".into()),
-                        reason: Some(
-                            "local HarborFabric daemon is unavailable or trunk is disabled".into(),
-                        ),
-                    };
+        DestBrokerCmd::CheckAuth => {
+            let auth = async {
+                check_live_auth()?;
+                let capable = tokio::select! {
+                    biased;
+                    _ = broker_cancel.cancelled() => return Err(("authorization_revoked", "SSH session revoked".into())),
+                    res = tokio::time::timeout_at(deadline, hub.is_trunk_capable()) =>
+                        res.map_err(|_| ("authorization_revoked", "authorization expired during capability check".into()))?,
+                };
+                let remaining = check_live_auth()?;
+                if !capable {
+                    return Err(("trunk_unavailable", "local HarborFabric daemon is unavailable or trunk is disabled".into()));
                 }
-                DestBrokerResponse::Auth {
+                Ok(remaining)
+            }.await;
+            match auth {
+                Ok(remaining_lease_ms) => DestBrokerResponse::Auth {
                     authorized: true,
                     max_lanes,
                     service_tag: cur_grant.service_tag.clone(),
                     remaining_lease_ms,
                     code: None,
                     reason: None,
-                }
+                },
+                Err((code, reason)) => DestBrokerResponse::Auth {
+                    authorized: false,
+                    max_lanes: 0,
+                    service_tag: cur_grant.service_tag.clone(),
+                    remaining_lease_ms: 0,
+                    code: Some(code.into()),
+                    reason: Some(reason),
+                },
             }
-            Err((code, reason)) => DestBrokerResponse::Auth {
-                authorized: false,
-                max_lanes: 0,
-                service_tag: cur_grant.service_tag.clone(),
-                remaining_lease_ms: 0,
-                code: Some(code.into()),
-                reason: Some(reason),
-            },
-        },
+        }
         DestBrokerCmd::RevalidateAuth { is_resume } => {
             if let Err((code, reason)) = check_live_auth() {
                 return DestBrokerResponse::Auth {
@@ -2674,27 +2800,15 @@ async fn handle_dest_broker_cmd(
                     reason: Some(reason),
                 };
             }
-            // P0-3: Bound authoritative revalidation strictly by existing monotonic `lease_deadline`!
-            let rem_lease = lease_deadline.saturating_duration_since(Instant::now());
-            if rem_lease.is_zero() {
-                broker_cancel.cancel();
-                return DestBrokerResponse::Auth {
-                    authorized: false,
-                    max_lanes: 0,
-                    service_tag: cur_grant.service_tag.clone(),
-                    remaining_lease_ms: 0,
-                    code: Some("authorization_revoked".into()),
-                    reason: Some("active lease expired before revalidation".into()),
-                };
-            }
-            let reval_res = tokio::time::timeout(
-                rem_lease,
+            let reval_res = tokio::time::timeout_at(
+                deadline,
                 (hub.revalidator)(ssh_grant_id.to_owned(), cur_grant.clone(), is_resume),
             )
             .await;
             match reval_res {
                 Ok(Ok(fresh_grant)) => {
-                    if Instant::now() >= lease_deadline {
+                    let mut g = live_grant.lock().await;
+                    if broker_cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
                         broker_cancel.cancel();
                         return DestBrokerResponse::Auth {
                             authorized: false,
@@ -2708,18 +2822,15 @@ async fn handle_dest_broker_cmd(
                         };
                     }
                     let new_dl = compute_lease_deadline(fresh_grant.lease_ttl_secs);
-                    let remaining_lease_ms = new_dl
-                        .saturating_duration_since(Instant::now())
+                    let remaining_lease_ms = dest_auth_deadline(new_dl, session_deadline)
+                        .saturating_duration_since(tokio::time::Instant::now())
                         .as_millis()
                         .min(15_000) as u64;
                     let new_max = fresh_grant.max_lanes.clamp(1, max_lanes);
                     let svc_tag = fresh_grant.service_tag.clone();
                     hub.set_session_auth_ref(broker_session_id, &fresh_grant.grant_token);
-                    {
-                        let mut g = live_grant.lock().await;
-                        g.0 = fresh_grant;
-                        g.1 = new_dl;
-                    }
+                    g.0 = fresh_grant;
+                    g.1 = new_dl;
                     DestBrokerResponse::Auth {
                         authorized: true,
                         max_lanes: new_max,
@@ -2811,34 +2922,39 @@ async fn handle_dest_broker_cmd(
                 };
             }
             let (tx, rx) = mpsc::channel(usize::from(max_lanes).saturating_mul(2).max(8));
-            let bundle_cancel = broker_cancel.child_token();
-            {
-                let mut reg = hub.bundles.lock().unwrap_or_else(|e| e.into_inner());
-                if reg.contains_key(&bundle_id) {
-                    return DestBrokerResponse::Armed {
-                        ok: false,
-                        service_tag: cur_grant.service_tag.clone(),
-                        code: Some("replay_rejected".into()),
-                        reason: Some("duplicate active bundle_id".into()),
-                    };
-                }
-                reg.insert(
-                    bundle_id.clone(),
-                    RegisteredDestBundle {
-                        tx,
-                        cancel: bundle_cancel,
-                        service_tag: cur_grant.service_tag.clone(),
-                        expected_source_node_id,
-                        expected_lanes,
-                        max_lanes,
-                        authorization_ref: cur_grant.grant_token.clone(),
-                        tenant_id: cur_grant.tenant_id.clone(),
-                        policy_epoch: cur_grant.policy_epoch,
-                        transfer_generation,
-                    },
-                );
+            let mut owned = owned_bundles.lock().await;
+            if let Err((code, reason)) = check_live_auth() {
+                return DestBrokerResponse::Armed {
+                    ok: false,
+                    service_tag: cur_grant.service_tag.clone(),
+                    code: Some(code.into()),
+                    reason: Some(reason),
+                };
             }
-            owned_bundles.lock().await.insert(bundle_id, rx);
+            let mut reg = hub.bundles.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.contains_key(&bundle_id) {
+                return DestBrokerResponse::Armed {
+                    ok: false,
+                    service_tag: cur_grant.service_tag.clone(),
+                    code: Some("replay_rejected".into()),
+                    reason: Some("duplicate active bundle_id".into()),
+                };
+            }
+            let bundle = Arc::new(RegisteredDestBundle {
+                tx,
+                rx: Mutex::new(rx),
+                cancel: broker_cancel.child_token(),
+                service_tag: cur_grant.service_tag.clone(),
+                expected_source_node_id,
+                expected_lanes,
+                max_lanes,
+                authorization_ref: cur_grant.grant_token.clone(),
+                tenant_id: cur_grant.tenant_id.clone(),
+                policy_epoch: cur_grant.policy_epoch,
+                transfer_generation,
+            });
+            reg.insert(bundle_id.clone(), Arc::clone(&bundle));
+            owned.insert(bundle_id, bundle);
             DestBrokerResponse::Armed {
                 ok: true,
                 service_tag: cur_grant.service_tag.clone(),
@@ -2858,20 +2974,48 @@ async fn handle_dest_broker_cmd(
                 };
             }
             let wait = Duration::from_millis(wait_timeout_ms.clamp(250, 30_000));
-            let received = {
-                let mut guard = owned_bundles.lock().await;
-                let Some(rx) = guard.get_mut(&bundle_id) else {
-                    return DestBrokerResponse::Error {
-                        code: "stale_generation".into(),
-                        hard_deny: false,
-                        message: "bundle_id is not armed on this broker".into(),
-                    };
+            let Some(bundle) = owned_bundles.lock().await.get(&bundle_id).cloned() else {
+                return DestBrokerResponse::Error {
+                    code: "stale_generation".into(),
+                    hard_deny: false,
+                    message: "bundle_id is not armed on this broker".into(),
                 };
-                tokio::select! {
-                    biased;
-                    _ = broker_cancel.cancelled() => None,
-                    res = tokio::time::timeout(wait, rx.recv()) => res.ok().flatten(),
+            };
+            // Authorization can renew while this command is parked. Validate
+            // the latest grant against the original bundle before transferring
+            // ownership of any accepted flow to the child.
+            let check_bundle_auth = async || {
+                let live = live_grant.lock().await;
+                let grant = &live.0;
+                check_grant(grant, live.1)?;
+                if bundle.cancel.is_cancelled() {
+                    return Err((
+                        "stale_generation",
+                        "bundle was disarmed during accept".into(),
+                    ));
                 }
+                if grant.tenant_id != bundle.tenant_id
+                    || grant.policy_epoch != bundle.policy_epoch
+                    || grant.service_tag != bundle.service_tag
+                    || grant.max_lanes < bundle.expected_lanes
+                    || !grant.source_node_id.as_deref().is_some_and(|id| {
+                        id.trim()
+                            .eq_ignore_ascii_case(&bundle.expected_source_node_id)
+                    })
+                {
+                    return Err((
+                        "authorization_revoked",
+                        "renewed grant no longer permits this bundle".into(),
+                    ));
+                }
+                Ok(())
+            };
+            // Serialize receives only within this bundle. A long accept must not
+            // delay renewal, disarming, or other transfers on the same session.
+            let received = tokio::select! {
+                biased;
+                _ = bundle.cancel.cancelled() => None,
+                res = tokio::time::timeout(wait, async { bundle.rx.lock().await.recv().await }) => res.ok().flatten(),
             };
             let acc = match received {
                 Some(BundleDelivery::Lane(acc)) => acc,
@@ -2883,7 +3027,7 @@ async fn handle_dest_broker_cmd(
                     };
                 }
                 None => {
-                    if let Err((code, reason)) = check_live_auth() {
+                    if let Err((code, reason)) = check_bundle_auth().await {
                         return DestBrokerResponse::Error {
                             code: code.into(),
                             hard_deny: code == "authorization_revoked",
@@ -2914,7 +3058,7 @@ async fn handle_dest_broker_cmd(
                     message: "fabricd disconnected".into(),
                 };
             };
-            if let Err((code, reason)) = check_live_auth() {
+            if let Err((code, reason)) = check_bundle_auth().await {
                 let _ = fabric.delete_trunk_flow(&acc.flow_id).await;
                 return DestBrokerResponse::Error {
                     code: code.into(),
@@ -2936,6 +3080,35 @@ async fn handle_dest_broker_cmd(
             let attach_timeout = Duration::from_millis(acc.attach_timeout_ms.clamp(500, 15_000));
             #[cfg(unix)]
             {
+                let flow = BrokerFlow::new(&acc.flow_id, &fabric, broker_cancel);
+                {
+                    let mut owned = owned_flows.lock().await;
+                    if let Err((code, reason)) = check_bundle_auth().await {
+                        drop(owned);
+                        flow.close().await;
+                        return DestBrokerResponse::Error {
+                            code: code.into(),
+                            hard_deny: code == "authorization_revoked",
+                            message: reason,
+                        };
+                    }
+                    owned.insert(acc.flow_id.clone(), Arc::clone(&flow));
+                    hub.track_flow(&flow);
+                }
+                if same_uid_child {
+                    flow.watch_direct_attach();
+                    return DestBrokerResponse::Lane {
+                        flow_id: acc.flow_id,
+                        lane_index: acc.lane_index,
+                        lane_count: acc.lane_count,
+                        channel_binding_hex: acc.channel_binding_hex,
+                        bridge_kind: "unix_attach".to_owned(),
+                        bridge_addr: validated_sock.to_string_lossy().into_owned(),
+                        bridge_ticket: acc.attach_ticket,
+                        attach_timeout_ms: acc.attach_timeout_ms,
+                    };
+                }
+
                 let uds = match FabricClientHandle::attach_uds_trunk_stream(
                     &validated_sock,
                     &acc.attach_ticket,
@@ -2945,7 +3118,9 @@ async fn handle_dest_broker_cmd(
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = fabric.delete_trunk_flow(&acc.flow_id).await;
+                        owned_flows.lock().await.remove(&acc.flow_id);
+                        hub.untrack_flow(&acc.flow_id);
+                        flow.close().await;
                         return DestBrokerResponse::Error {
                             code: "trunk_unavailable".into(),
                             hard_deny: false,
@@ -2953,31 +3128,39 @@ async fn handle_dest_broker_cmd(
                         };
                     }
                 };
-                let flow_cancel = broker_cancel.child_token();
-                owned_flows
-                    .lock()
-                    .await
-                    .insert(acc.flow_id.clone(), flow_cancel.clone());
-                hub.track_flow(acc.flow_id.clone(), flow_cancel.clone());
                 match spawn_uds_loopback_proxy(
                     uds,
                     attach_timeout.max(Duration::from_millis(BRIDGE_ACCEPT_FALLBACK_MS)),
-                    flow_cancel,
-                    Some((fabric.clone(), acc.flow_id.clone())),
+                    Arc::clone(&flow),
                 )
                 .await
                 {
-                    Ok((bridge_addr, bridge_ticket)) => DestBrokerResponse::Lane {
-                        flow_id: acc.flow_id,
-                        lane_index: acc.lane_index,
-                        lane_count: acc.lane_count,
-                        channel_binding_hex: acc.channel_binding_hex,
-                        bridge_addr: bridge_addr.to_string(),
-                        bridge_ticket,
-                        attach_timeout_ms: acc.attach_timeout_ms,
-                    },
+                    Ok((bridge_addr, bridge_ticket)) => {
+                        if let Err((code, message)) = check_bundle_auth().await {
+                            owned_flows.lock().await.remove(&acc.flow_id);
+                            hub.untrack_flow(&acc.flow_id);
+                            flow.close().await;
+                            return DestBrokerResponse::Error {
+                                code: code.into(),
+                                hard_deny: code == "authorization_revoked",
+                                message,
+                            };
+                        }
+                        DestBrokerResponse::Lane {
+                            flow_id: acc.flow_id,
+                            lane_index: acc.lane_index,
+                            lane_count: acc.lane_count,
+                            channel_binding_hex: acc.channel_binding_hex,
+                            bridge_kind: "loopback_proxy".to_owned(),
+                            bridge_addr: bridge_addr.to_string(),
+                            bridge_ticket,
+                            attach_timeout_ms: acc.attach_timeout_ms,
+                        }
+                    }
                     Err(e) => {
-                        let _ = fabric.delete_trunk_flow(&acc.flow_id).await;
+                        owned_flows.lock().await.remove(&acc.flow_id);
+                        hub.untrack_flow(&acc.flow_id);
+                        flow.close().await;
                         DestBrokerResponse::Error {
                             code: "trunk_unavailable".into(),
                             hard_deny: false,
@@ -2988,7 +3171,7 @@ async fn handle_dest_broker_cmd(
             }
             #[cfg(not(unix))]
             {
-                let _ = (validated_sock, attach_timeout);
+                let _ = (validated_sock, attach_timeout, same_uid_child);
                 DestBrokerResponse::Error {
                     code: "trunk_unavailable".into(),
                     hard_deny: false,
@@ -2997,12 +3180,10 @@ async fn handle_dest_broker_cmd(
             }
         }
         DestBrokerCmd::CloseFlow { flow_id } => {
-            if let Some(fc) = owned_flows.lock().await.remove(&flow_id) {
-                fc.cancel();
-            }
-            hub.untrack_flow(&flow_id);
-            if let Some(fabric) = hub.connect_fabric().await {
-                let _ = fabric.delete_trunk_flow(&flow_id).await;
+            let owned = owned_flows.lock().await.remove(&flow_id);
+            if let Some(flow) = owned {
+                hub.untrack_flow(&flow_id);
+                flow.close().await;
             }
             DestBrokerResponse::Ok { ok: true }
         }
@@ -3053,14 +3234,9 @@ async fn handle_dest_broker_cmd(
             owned: hub.is_file_write_owned(&file_key),
         },
         DestBrokerCmd::DisarmBundle { bundle_id } => {
-            owned_bundles.lock().await.remove(&bundle_id);
-            if let Some(b) = hub
-                .bundles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&bundle_id)
-            {
-                b.cancel.cancel();
+            let bundle = owned_bundles.lock().await.remove(&bundle_id);
+            if let Some(bundle) = bundle {
+                hub.disarm_bundle(&bundle_id, bundle).await;
             }
             DestBrokerResponse::Ok { ok: true }
         }
@@ -3146,39 +3322,138 @@ impl DestBrokerClient {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
-    /// Connect to a one-shot parent-brokered loopback trunk lane bridge (`HFT1-ATTACH`).
+    /// Connect to a one-shot parent-brokered trunk lane (`"unix_attach"` for same-UID direct
+    /// UDS attachment to `fabricd`, or `"loopback_proxy"` for authenticated loopback TCP).
     pub async fn connect_bridge_lane(
+        bridge_kind: &str,
         bridge_addr: &str,
         bridge_ticket: &str,
         timeout: Duration,
-    ) -> std::io::Result<TcpStream> {
-        let addr: SocketAddr = bridge_addr
-            .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        if !addr.ip().is_loopback() {
+    ) -> std::io::Result<meshharbor_cli::cpcmd::cp::bulk_v3_client::BulkV3LaneStream> {
+        use meshharbor_cli::cpcmd::cp::bulk_v3_client::BulkV3LaneStream;
+        if bridge_ticket.is_empty()
+            || bridge_ticket.len() > 128
+            || !bridge_ticket
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing non-loopback bulk v3 bridge address",
+                std::io::ErrorKind::InvalidInput,
+                "invalid HFT1-ATTACH bridge ticket",
             ));
         }
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "bridge connect timeout"))??;
-        let _ = stream.set_nodelay(true);
         let line = format!("HFT1-ATTACH {bridge_ticket}\n");
-        stream.write_all(line.as_bytes()).await?;
-        stream.flush().await?;
-        let mut ack = [0u8; 3];
-        tokio::time::timeout(timeout, tokio::io::AsyncReadExt::read_exact(&mut stream, &mut ack))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "bridge ack timeout"))??;
-        if &ack != b"OK\n" {
-            return Err(std::io::Error::new(
+        match bridge_kind {
+            #[cfg(unix)]
+            "unix_attach" => {
+                if bridge_addr.is_empty()
+                    || bridge_addr
+                        .bytes()
+                        .any(|b| b == 0 || b == b'\r' || b == b'\n')
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing malformed unix_attach socket path",
+                    ));
+                }
+                let path = std::path::PathBuf::from(bridge_addr);
+                if bridge_addr
+                    .split('/')
+                    .skip(1)
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing non-canonical unix_attach path",
+                    ));
+                }
+                let mut normal_count = 0usize;
+                let mut saw_root = false;
+                for comp in path.components() {
+                    match comp {
+                        std::path::Component::RootDir => saw_root = true,
+                        std::path::Component::Normal(_) => normal_count += 1,
+                        _ => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing non-canonical unix_attach path",
+                            ));
+                        }
+                    }
+                }
+                if !saw_root || normal_count < 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing non-canonical unix_attach path",
+                    ));
+                }
+                let mut uds = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(&path))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "unix_attach connect timeout",
+                        )
+                    })??;
+                tokio::time::timeout(timeout, async {
+                    uds.write_all(line.as_bytes()).await?;
+                    uds.flush().await?;
+                    let mut ack = [0u8; 3];
+                    tokio::io::AsyncReadExt::read_exact(&mut uds, &mut ack).await?;
+                    if &ack != b"OK\n" {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "fabricd rejected unix_attach ticket",
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "unix_attach ack timeout")
+                })??;
+                Ok(BulkV3LaneStream::Unix(uds))
+            }
+            "loopback_proxy" => {
+                let addr: SocketAddr = bridge_addr
+                    .parse()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                if !addr.ip().is_loopback() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing non-loopback bulk v3 bridge address",
+                    ));
+                }
+                let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "bridge connect timeout")
+                    })??;
+                let _ = stream.set_nodelay(true);
+                tokio::time::timeout(timeout, async {
+                    stream.write_all(line.as_bytes()).await?;
+                    stream.flush().await?;
+                    let mut ack = [0u8; 3];
+                    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut ack).await?;
+                    if &ack != b"OK\n" {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "parent broker rejected bridge attach ticket",
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "bridge ack timeout")
+                })??;
+                Ok(BulkV3LaneStream::Tcp(stream))
+            }
+            other => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "parent broker rejected bridge attach ticket",
-            ));
+                format!("unsupported bulk v3 bridge_kind: {other:?}"),
+            )),
         }
-        Ok(stream)
     }
 }
 
@@ -3769,9 +4044,10 @@ mod tests {
 
         // 2. Validate `RegisteredDestBundle::matches_accept` strictly enforces origin_node_id,
         //    service_tag, E2eTls13 mode, and lane geometry (P1-4)!
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, rx) = mpsc::channel(4);
         let bundle = RegisteredDestBundle {
             tx,
+            rx: Mutex::new(rx),
             cancel: CancellationToken::new(),
             service_tag: BULK_V3_SERVICE_TAG.into(),
             expected_source_node_id: "hyonix-hk".into(),
@@ -4095,5 +4371,689 @@ mod tests {
             cfg.socket_path,
             std::path::PathBuf::from("/run/harbor-fabric/custom.sock")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_fabric_keeps_business_lease_alive_via_background_heartbeat() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-fabric-hb.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let hb_hits = Arc::new(AtomicUsize::new(0));
+        let hb_c = Arc::clone(&hb_hits);
+        let mock_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/health") {
+                    r#"{"status":"ok","node_id":"hyonix-hk","version":"1.0.0","protocol":"v1","kernel_fastpath":true,"active_businesses":1,"active_routes":0}"#
+                } else if req.starts_with("POST /v1/businesses/register") {
+                    r#"{"lease_id":"lease-hb-1","ttl_secs":3}"#
+                } else if req.starts_with("POST /v1/businesses/heartbeat") {
+                    hb_c.fetch_add(1, Ordering::SeqCst);
+                    r#"{"lease_id":"lease-hb-1","ttl_secs":3}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let mut cfg = FabricClientConfig::for_socket(&sock);
+        cfg.business_id = BULK_V3_FABRIC_BUSINESS_ID.to_owned();
+        cfg.heartbeat_interval_override = Some(Duration::from_millis(60));
+        let origin = BulkV3OriginBroker::with_fabric_config(cfg);
+        let _handle = origin
+            .connect_fabric()
+            .await
+            .expect("connected to mock fabricd");
+
+        // Wait up to 800ms for at least 2 background business lease heartbeats!
+        let mut saw_two = false;
+        for _ in 0..20 {
+            if hb_hits.load(Ordering::SeqCst) >= 2 {
+                saw_two = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            saw_two,
+            "connect_fabric() MUST spawn background lease heartbeat loop (got {} heartbeats)",
+            hb_hits.load(Ordering::SeqCst)
+        );
+        // Dropping cached fabric stops the heartbeat loop cleanly without leaking!
+        origin.drop_cached_fabric().await;
+        let count_after_drop = hb_hits.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            hb_hits.load(Ordering::SeqCst) <= count_after_drop + 1,
+            "drop_cached_fabric() MUST stop background heartbeat loop cleanly"
+        );
+        mock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_bridge_lane_validates_unix_attach_paths_and_loopback_proxy_ips() {
+        let ticket = "a".repeat(64);
+        let t = Duration::from_secs(1);
+
+        // `unix_attach` MUST reject relative paths, `..` traversal, and shallow root paths!
+        #[cfg(unix)]
+        for bad_path in [
+            "relative/trunk.sock",
+            "/run/harbor-fabric/../etc/passwd",
+            "/run/./trunk.sock",
+            "/trunk.sock",
+            "",
+        ] {
+            let err = DestBrokerClient::connect_bridge_lane("unix_attach", bad_path, &ticket, t)
+                .await
+                .err()
+                .expect("bad unix_attach path must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {bad_path:?}, got {err:?}"
+            );
+        }
+
+        // `loopback_proxy` MUST reject non-loopback IP addresses!
+        for bad_ip in ["192.0.2.10:51823", "10.0.0.1:443", "8.8.8.8:80"] {
+            let err = DestBrokerClient::connect_bridge_lane("loopback_proxy", bad_ip, &ticket, t)
+                .await
+                .err()
+                .expect("non-loopback IP must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {bad_ip:?}, got {err:?}"
+            );
+        }
+
+        // Unknown bridge_kind MUST be rejected!
+        let err = DestBrokerClient::connect_bridge_lane("remote_tcp", "127.0.0.1:1234", &ticket, t)
+            .await
+            .err()
+            .expect("unknown bridge_kind must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn cancelled_revalidation_on_full_signaling_queue_removes_waiter() {
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+        let mut grant = sample_grant();
+        grant.tenant_id = random_hex_16();
+        let (queue, _receiver) = mpsc::channel(1);
+        let _sink = register_signaling_sink(&grant.tenant_id, queue.clone());
+        let _full = queue.reserve().await.unwrap();
+        let waiters = REVALIDATE_WAITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let id = {
+            let before = waiters.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+            let mut request = std::pin::pin!(revalidate_grant_over_signaling(
+                "ssh-blocked".into(),
+                grant,
+                false
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            waiters
+                .lock()
+                .unwrap()
+                .keys()
+                .find(|k| !before.contains(k))
+                .cloned()
+                .unwrap()
+        };
+        let leaked = waiters.lock().unwrap().remove(&id).is_some();
+        assert!(!leaked, "cancelled send leaked a revalidation waiter");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_accept_uses_renewed_destination_lease() {
+        verify_destination_bridge(true, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dest_accept_lane_same_uid_returns_unix_attach_and_deletes_flow_on_revoke() {
+        verify_destination_bridge(true, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dest_accept_lane_different_uid_uses_authenticated_proxy_and_closes_once() {
+        verify_destination_bridge(false, false).await;
+    }
+
+    #[cfg(unix)]
+    fn spawn_bridge_control(
+        ctrl_sock: &std::path::Path,
+        bundle: Option<String>,
+        delay: Duration,
+        data_ep_c: String,
+        ticket_c: String,
+        del_c: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::AsyncReadExt;
+        let mut acc_served = bundle.is_none();
+        let mut first_accept = None;
+        let bundle_c = bundle.unwrap_or_default();
+        let ctrl_listener = tokio::net::UnixListener::bind(ctrl_sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = ctrl_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /v1/health") {
+                    (
+                        "200 OK",
+                        r#"{"status":"ok","node_id":"hyonix-la","version":"1.0.0","protocol":"v1","kernel_fastpath":true,"active_businesses":1,"active_routes":0}"#.to_owned(),
+                    )
+                } else if req.starts_with("POST /v1/businesses/register") {
+                    (
+                        "200 OK",
+                        r#"{"lease_id":"lease-uid","ttl_secs":60}"#.to_owned(),
+                    )
+                } else if req.starts_with("POST /v1/trunk/services/register") {
+                    (
+                        "200 OK",
+                        r#"{"service_id":"svc-uid","service_tag":"mh.cp.v3","service_mapping_generation":1,"one_shot":false,"ttl_secs":30,"expires_at_ms":4102444800000}"#.to_owned(),
+                    )
+                } else if req.starts_with("POST /v1/trunk/accept") {
+                    if !acc_served
+                        && first_accept.get_or_insert_with(Instant::now).elapsed() >= delay
+                    {
+                        acc_served = true;
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"flow_id":"flow-uid-1","bundle_id":"{bundle_c}","lane_index":0,"lane_count":1,"origin_node_id":"hyonix-hk","service_tag":"mh.cp.v3","mode":"e2e_tls13","cipher":"aes_128_gcm","route_generation":1,"attach_endpoint":"{data_ep_c}","attach_ticket":"{ticket_c}","channel_binding_hex":"{}","attach_timeout_ms":5000}}"#,
+                                "e".repeat(64)
+                            ),
+                        )
+                    } else {
+                        (
+                            "408 Request Timeout",
+                            r#"{"code":"timeout","error":"none"}"#.to_owned(),
+                        )
+                    }
+                } else if req.starts_with("DELETE /v1/trunk/flows/") {
+                    del_c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        r#"{"resource_id":"flow-uid-1","removed":true}"#.to_owned(),
+                    )
+                } else {
+                    ("200 OK", r#"{"ok":true}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_accept_does_not_block_renewal_or_another_bundle() {
+        use std::sync::atomic::AtomicUsize;
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fabric-ctrl.sock");
+        let ctrl = spawn_bridge_control(
+            &sock,
+            None,
+            Duration::ZERO,
+            String::new(),
+            String::new(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let renew = Arc::new(Notify::new());
+        let notify = Arc::clone(&renew);
+        let hub = Arc::new(
+            DestTrunkAcceptorHub::with_revalidator(
+                Some(FabricClientConfig::for_socket(&sock)),
+                Arc::new(move |_, g, _| {
+                    notify.notify_one();
+                    Box::pin(async move { Ok(g) })
+                }),
+            )
+            .with_test_trunk_capable(true),
+        );
+        let mut grant = sample_grant();
+        grant.lease_ttl_secs = 2;
+        let cancel = CancellationToken::new();
+        let dest = spawn_dest_parent_broker(
+            Arc::clone(&hub),
+            "ssh-wait".into(),
+            grant,
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let client = DestBrokerClient::new(dest.addr, dest.secret.clone(), dest.max_lanes);
+        let arm = |bundle_id| DestBrokerCmd::ArmBundle {
+            bundle_id,
+            expected_lanes: 1,
+            transfer_generation: 1,
+        };
+        let first = "11".repeat(16);
+        let second = "22".repeat(16);
+        assert!(matches!(
+            client.call(arm(first.clone())).await.unwrap(),
+            DestBrokerResponse::Armed { ok: true, .. }
+        ));
+        let mut waiting = std::pin::pin!(client.call(DestBrokerCmd::AcceptLane {
+            bundle_id: first.clone(),
+            wait_timeout_ms: 8_000
+        }));
+        tokio::select! {
+            early = &mut waiting => panic!("unexpected delivery {early:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        tokio::time::timeout(Duration::from_millis(1500), renew.notified())
+            .await
+            .expect("pending accept blocked active lease renewal");
+        tokio::time::timeout(Duration::from_millis(500), async {
+            assert!(matches!(
+                client.call(arm(second.clone())).await.unwrap(),
+                DestBrokerResponse::Armed { ok: true, .. }
+            ));
+            for bundle_id in [second, first] {
+                assert!(matches!(
+                    client
+                        .call(DestBrokerCmd::DisarmBundle { bundle_id })
+                        .await
+                        .unwrap(),
+                    DestBrokerResponse::Ok { ok: true }
+                ));
+            }
+            assert!(matches!(
+                waiting.await.unwrap(),
+                DestBrokerResponse::Error { .. }
+            ));
+        })
+        .await
+        .expect("independent arm or disarm blocked by pending accept");
+        cancel.cancel();
+        dest.mark_child_exited();
+        hub.drop_cached_fabric().await;
+        ctrl.abort();
+    }
+
+    #[tokio::test]
+    async fn delayed_capability_cannot_authorize_past_session_deadline() {
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+        let hub = Arc::new(DestTrunkAcceptorHub::new_default());
+        let mut cache = hub.trunk_capable_cache.lock().await;
+        let cancel = CancellationToken::new();
+        let dest = spawn_dest_parent_broker(
+            Arc::clone(&hub),
+            "ssh-slow".into(),
+            sample_grant(),
+            cancel.clone(),
+            Some(tokio::time::Instant::now() + Duration::from_millis(120)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let client = DestBrokerClient::new(dest.addr, dest.secret.clone(), dest.max_lanes);
+        let (result, ()) = tokio::join!(client.call(DestBrokerCmd::CheckAuth), async {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            *cache = Some((Instant::now(), true));
+            drop(cache);
+        });
+        assert!(
+            matches!(result.unwrap(), DestBrokerResponse::Auth { authorized: false, remaining_lease_ms: 0, code: Some(code), .. } if code == "authorization_revoked")
+        );
+        cancel.cancel();
+        dest.mark_child_exited();
+    }
+
+    #[cfg(unix)]
+    async fn verify_destination_bridge(same_uid: bool, late: bool) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_sock = dir.path().join("fabric-ctrl.sock");
+        let data_sock = dir.path().join("trunk-data.sock");
+        let data_ep = format!("unix://{}", data_sock.display());
+        let bundle_id = "cc".repeat(16);
+        let expected_ticket = "d".repeat(64);
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let ctrl_srv = spawn_bridge_control(
+            &ctrl_sock,
+            Some(bundle_id.clone()),
+            if late {
+                Duration::from_millis(2200)
+            } else {
+                Duration::ZERO
+            },
+            data_ep,
+            expected_ticket.clone(),
+            Arc::clone(&delete_hits),
+        );
+
+        let data_listener = UnixListener::bind(&data_sock).unwrap();
+        let ticket_d = expected_ticket.clone();
+        let data_srv = tokio::spawn(async move {
+            let (mut s, _) = data_listener.accept().await.unwrap();
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            while s.read_exact(&mut b).await.is_ok() {
+                line.push(b[0]);
+                if b[0] == b'\n' {
+                    break;
+                }
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&line),
+                format!("HFT1-ATTACH {ticket_d}\n")
+            );
+            s.write_all(b"OK\n").await.unwrap();
+            s.flush().await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let mut grant = sample_grant();
+        let config = FabricClientConfig::for_socket(&ctrl_sock);
+        let hub = if late {
+            grant.lease_ttl_secs = 2;
+            DestTrunkAcceptorHub::with_revalidator(
+                Some(config),
+                Arc::new(|_, grant, _| Box::pin(async move { Ok(grant) })),
+            )
+        } else {
+            DestTrunkAcceptorHub::with_fabric_config(config)
+        };
+        let hub = Arc::new(hub.with_test_trunk_capable(true));
+        let cancel = CancellationToken::new();
+        let dest = spawn_dest_parent_broker_with_uid_mode(
+            Arc::clone(&hub),
+            "ssh-uid-1".into(),
+            grant,
+            cancel.clone(),
+            None,
+            same_uid,
+        )
+        .await
+        .unwrap()
+        .expect("same-UID dest broker spawned");
+        let client = DestBrokerClient::new(dest.addr, dest.secret.clone(), dest.max_lanes);
+
+        let armed = client
+            .call(DestBrokerCmd::ArmBundle {
+                bundle_id: bundle_id.clone(),
+                expected_lanes: 1,
+                transfer_generation: 1,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(armed, DestBrokerResponse::Armed { ok: true, .. }));
+
+        let lane = client
+            .call(DestBrokerCmd::AcceptLane {
+                bundle_id,
+                wait_timeout_ms: 4_000,
+            })
+            .await
+            .unwrap();
+        let (bridge_kind, bridge_addr, bridge_ticket) = match lane {
+            DestBrokerResponse::Lane {
+                bridge_kind,
+                bridge_addr,
+                bridge_ticket,
+                ..
+            } => (bridge_kind, bridge_addr, bridge_ticket),
+            other => panic!("expected DestBrokerResponse::Lane, got {other:?}"),
+        };
+        if same_uid {
+            assert_eq!(bridge_kind, "unix_attach");
+            assert_eq!(bridge_addr, data_sock.to_string_lossy());
+            assert_eq!(bridge_ticket, expected_ticket);
+        } else {
+            assert_eq!(bridge_kind, "loopback_proxy");
+            assert!(
+                bridge_addr
+                    .parse::<SocketAddr>()
+                    .unwrap()
+                    .ip()
+                    .is_loopback()
+            );
+            assert_ne!(bridge_ticket, expected_ticket);
+        }
+
+        let mut stream = DestBrokerClient::connect_bridge_lane(
+            &bridge_kind,
+            &bridge_addr,
+            &bridge_ticket,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("destination lane connected");
+        stream.write_all(b"PING").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut pong)
+            .await
+            .unwrap();
+        assert_eq!(&pong, b"PONG");
+        data_srv.await.unwrap();
+
+        client
+            .call(DestBrokerCmd::CloseFlow {
+                flow_id: "not-owned-by-this-session".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+        // Containment races the per-session watchdog. Ordinary close can be
+        // repeated by the child. Both must delete the flow exactly once.
+        if same_uid {
+            hub.revoke_all("test").await;
+        } else {
+            for _ in 0..2 {
+                let _ = client
+                    .call(DestBrokerCmd::CloseFlow {
+                        flow_id: "flow-uid-1".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        cancel.cancel();
+        let mut saw_del = false;
+        for _ in 0..20 {
+            if delete_hits.load(Ordering::SeqCst) >= 1 {
+                saw_del = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_del, "destination cleanup must delete the trunk flow");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            delete_hits.load(Ordering::SeqCst),
+            1,
+            "flow deletion MUST be deduplicated across watcher and teardown"
+        );
+        dest.mark_child_exited();
+        hub.drop_cached_fabric().await;
+        ctrl_srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_trunk_404_business_not_found_forces_immediate_service_reregistration() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_sock = dir.path().join("fabricd.sock");
+        let data_sock = dir.path().join("trunk-data.sock");
+        let data_ep = format!("unix://{}", data_sock.display());
+        let expected_bundle = "22".repeat(16);
+
+        let svc_reg_hits = Arc::new(AtomicUsize::new(0));
+        let accept_hits = Arc::new(AtomicUsize::new(0));
+        let svc_c = Arc::clone(&svc_reg_hits);
+        let acc_c = Arc::clone(&accept_hits);
+        let data_ep_c = data_ep.clone();
+        let bundle_c = expected_bundle.clone();
+
+        let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+        let ctrl_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ctrl_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if req.starts_with("GET /v1/health") {
+                    (
+                        "200 OK",
+                        r#"{"status":"ok","node_id":"hyonix-sg","version":"1.0.0","protocol":"v1","kernel_fastpath":true,"active_businesses":1,"active_routes":0}"#.to_owned(),
+                    )
+                } else if req.starts_with("POST /v1/businesses/register") {
+                    (
+                        "200 OK",
+                        r#"{"lease_id":"lease-bnf","ttl_secs":60}"#.to_owned(),
+                    )
+                } else if req.starts_with("POST /v1/trunk/services/register") {
+                    let k = svc_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"service_id":"svc-bnf-{k}","service_tag":"mh.cp.v3","service_mapping_generation":{k},"one_shot":false,"ttl_secs":30,"expires_at_ms":4102444800000}}"#
+                        ),
+                    )
+                } else if req.starts_with("POST /v1/trunk/accept") {
+                    let n = acc_c.fetch_add(1, Ordering::SeqCst);
+                    // Fail BOTH the first accept AND the client's 1 automatic retry with
+                    // `404 business_not_found`, so the acceptor loop receives `404 business_not_found`
+                    // directly and MUST force immediate `POST /v1/trunk/services/register`
+                    // BEFORE the next accept (well under the 10s heartbeat interval)!
+                    if n < 2 {
+                        (
+                            "404 Not Found",
+                            r#"{"code":"business_not_found","error":"business `meshharbor-bulk-v3` is not registered"}"#.to_owned(),
+                        )
+                    } else if svc_c.load(Ordering::SeqCst) >= 2 {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"flow_id":"flow-bnf-ok","bundle_id":"{bundle_c}","lane_index":0,"lane_count":1,"origin_node_id":"hyonix-hk","service_tag":"mh.cp.v3","mode":"e2e_tls13","cipher":"aes_128_gcm","route_generation":1,"attach_endpoint":"{data_ep_c}","attach_ticket":"{}","channel_binding_hex":"{}","attach_timeout_ms":5000}}"#,
+                                "b".repeat(64),
+                                "c".repeat(64),
+                            ),
+                        )
+                    } else {
+                        (
+                            "408 Request Timeout",
+                            r#"{"code":"timeout","error":"service not re-registered yet"}"#
+                                .to_owned(),
+                        )
+                    }
+                } else {
+                    ("200 OK", r#"{"ok":true}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let mut cfg = FabricClientConfig::for_socket(&ctrl_sock);
+        cfg.business_id = BULK_V3_FABRIC_BUSINESS_ID.to_owned();
+        let hub =
+            Arc::new(DestTrunkAcceptorHub::with_fabric_config(cfg).with_test_trunk_capable(true));
+        let cancel = CancellationToken::new();
+        let dest = spawn_dest_parent_broker_with_uid_mode(
+            Arc::clone(&hub),
+            "ssh-grant-bnf".into(),
+            sample_grant(),
+            cancel.clone(),
+            None,
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("broker spawned");
+
+        let client = DestBrokerClient::new(dest.addr, dest.secret.clone(), dest.max_lanes);
+        assert!(matches!(
+            client
+                .call(DestBrokerCmd::ArmBundle {
+                    bundle_id: expected_bundle.clone(),
+                    expected_lanes: 1,
+                    transfer_generation: 1,
+                })
+                .await
+                .unwrap(),
+            DestBrokerResponse::Armed { ok: true, .. }
+        ));
+        let start = Instant::now();
+        let lane = client
+            .call(DestBrokerCmd::AcceptLane {
+                bundle_id: expected_bundle,
+                wait_timeout_ms: 2_500,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(lane, DestBrokerResponse::Lane { ref flow_id, .. } if flow_id == "flow-bnf-ok"),
+            "expected immediate service re-registration & accepted lane after 404 business_not_found, got {lane:?}"
+        );
+        assert!(
+            svc_reg_hits.load(Ordering::SeqCst) >= 2,
+            "404 business_not_found MUST force immediate mh.cp.v3 re-registration"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "service re-registration must NOT wait for 10s heartbeat cadence"
+        );
+        cancel.cancel();
+        dest.mark_child_exited();
+        hub.drop_cached_fabric().await;
+        ctrl_srv.abort();
     }
 }

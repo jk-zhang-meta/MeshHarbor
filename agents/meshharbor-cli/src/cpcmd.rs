@@ -2984,15 +2984,26 @@ fn process_umask() -> u32 {
 /// concurrent `mh cp` processes targeting the same destination.
 /// Intentionally keeps the lock inode intact on drop to eliminate the classic
 /// Unix `flock` unlink/inode race.
+#[derive(Clone)]
 pub(crate) struct LocalLockGuard {
-    _file: std::fs::File,
+    file: Arc<tokio::sync::Mutex<std::fs::File>>,
 }
 
 impl LocalLockGuard {
+    // A running spawn_blocking cannot be cancelled. Hold the destination lock
+    // until the write finishes and refuse a retry that could race its rename.
+    fn begin_checkpoint(&self) -> Result<tokio::sync::OwnedMutexGuard<std::fs::File>> {
+        Arc::clone(&self.file)
+            .try_lock_owned()
+            .map_err(|_| anyhow!("previous download checkpoint is still writing"))
+    }
+
     pub(crate) fn acquire(lock_path: &Path) -> Result<Self> {
         let file = open_local_private_no_follow(lock_path, true, true, true)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                file: Arc::new(tokio::sync::Mutex::new(file)),
+            }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!(
                     "another `mh cp` process is already transferring to this destination (lock: {})",
@@ -3103,11 +3114,16 @@ fn write_private_meta_in_stage(
 /// Offload synchronous metadata file write + `sync_all()` onto Tokio's blocking
 /// pool so async worker threads are never blocked by disk fsync latency.
 pub(crate) async fn write_private_meta_in_stage_async(
+    lock: &LocalLockGuard,
     stage: Arc<PinnedStageDir>,
     leaf: &'static str,
     meta: DownloadMeta,
 ) -> Result<()> {
-    tokio::task::spawn_blocking(move || write_private_meta_in_stage(&stage, leaf, &meta))
+    let checkpoint = lock.begin_checkpoint()?;
+    tokio::task::spawn_blocking(move || {
+        let _checkpoint = checkpoint;
+        write_private_meta_in_stage(&stage, leaf, &meta)
+    })
         .await
         .map_err(|e| anyhow!("join download meta checkpoint task: {e}"))?
 }
@@ -5340,6 +5356,13 @@ pub(crate) async fn download_file_over_sessions(
     let primary = *sftps
         .first()
         .ok_or_else(|| TransferAttemptErr::Fatal(anyhow!("no SFTP session provided")))?;
+    // The previous attempt may have timed out while its fsync was in progress.
+    drop(
+        state
+            ._local_lock
+            .begin_checkpoint()
+            .map_err(TransferAttemptErr::Transient)?,
+    );
     let pinned_stage = state.pinned_stage.clone();
     let remote_src = state.remote_src.as_str();
     let local_part_label = pinned_stage.path.join(PART_LEAF);
@@ -5495,9 +5518,14 @@ pub(crate) async fn download_file_over_sessions(
             String::new()
         },
     };
-    write_private_meta_in_stage_async(pinned_stage.clone(), META_LEAF, initial_meta)
-        .await
-        .map_err(TransferAttemptErr::Fatal)?;
+    write_private_meta_in_stage_async(
+        &state._local_lock,
+        pinned_stage.clone(),
+        META_LEAF,
+        initial_meta,
+    )
+    .await
+    .map_err(TransferAttemptErr::Fatal)?;
 
     let primary_handle = primary
         .open(remote_src, OpenFlags::READ, FileAttributes::empty())
@@ -5533,8 +5561,10 @@ pub(crate) async fn download_file_over_sessions(
 
     let rmeta_mtime = rmeta.mtime;
     let stage_for_cp = pinned_stage.clone();
+    let lock_for_cp = state._local_lock.clone();
     let checkpoint_fn = move |bytes: u64, prefix_sha256: String| {
         let stage_c = stage_for_cp.clone();
+        let lock = lock_for_cp.clone();
         async move {
             let meta = DownloadMeta {
                 remote_size: total_size,
@@ -5542,7 +5572,7 @@ pub(crate) async fn download_file_over_sessions(
                 prefix_bytes: bytes,
                 prefix_sha256,
             };
-            write_private_meta_in_stage_async(stage_c, META_LEAF, meta).await
+            write_private_meta_in_stage_async(&lock, stage_c, META_LEAF, meta).await
         }
     };
 
@@ -5844,6 +5874,25 @@ pub(crate) mod tests {
     use tokio::io::AsyncReadExt;
 
     const FSYNC_EXT: &str = "fsync@openssh.com";
+
+    #[test]
+    fn pending_download_checkpoint_retains_exclusive_destination_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer.lock");
+        let owner = LocalLockGuard::acquire(&path).unwrap();
+        let writer = owner.begin_checkpoint().unwrap();
+        assert!(
+            owner.begin_checkpoint().is_err(),
+            "same-process retry raced pending write"
+        );
+        drop(owner);
+        assert!(
+            LocalLockGuard::acquire(&path).is_err(),
+            "next process raced pending write"
+        );
+        drop(writer);
+        LocalLockGuard::acquire(&path).unwrap();
+    }
 
     #[test]
     fn parse_upload_and_download_plans() {
