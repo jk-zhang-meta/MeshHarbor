@@ -86,6 +86,19 @@ pub(super) fn select_from_prepared(
     select_from_prepared_inner(org_relay, prepared, require_ends, same_zone_only, None)
 }
 
+/// Whether a probe measured this leg unreachable (total loss included).
+fn measured_unreachable(verdict: path_search::SlaVerdict) -> bool {
+    use path_search::SlaVerdict;
+    matches!(
+        verdict,
+        SlaVerdict::Unreachable
+            | SlaVerdict::Reachable {
+                loss_permille: 1000..,
+                ..
+            }
+    )
+}
+
 #[derive(Clone, Copy)]
 struct SingleCandidate {
     index: usize,
@@ -278,12 +291,16 @@ fn select_from_prepared_inner(
             is_end_member: is_a,
         });
     }
-    let edges: Vec<_> = prepared
+    // Each edge as the probes measure it, and whether it is a link of a path
+    // that just failed to carry this pair ([`OrgRelayState::is_unbound_edge`]).
+    let mut unbound = Vec::with_capacity(prepared.graph.edges.len());
+    let measured: Vec<_> = prepared
         .graph
         .edges
         .iter()
         .map(|edge| {
             let (from, to) = checked_edge_endpoints(&prepared.graph, edge)?;
+            unbound.push(org_relay.is_unbound_edge(&pk, from.node_id, to.node_id, now));
             Ok(SearchEdgeWithSla {
                 from: edge.from,
                 to: edge.to,
@@ -299,7 +316,8 @@ fn select_from_prepared_inner(
         })
         .collect::<Result<Vec<_>, Deny>>()?;
 
-    let choose_with_mask = |excluded: &[bool],
+    let choose_with_mask = |edges: &[SearchEdgeWithSla],
+                            excluded: &[bool],
                             best_single: Option<SingleCandidate>|
      -> Result<Option<OrientedSlaPath>, Deny> {
         let mut fwd = forward.clone();
@@ -362,26 +380,63 @@ fn select_from_prepared_inner(
     // exists, falling back cleanly if the loss-pinned relay is the sole viable
     // option (anti-lockout).
     let any_lossy = lossy_flags.iter().any(|&flag| flag);
-    let chosen = if any_lossy {
+    let choose = |edges: &[SearchEdgeWithSla]| -> Result<Option<OrientedSlaPath>, Deny> {
+        if !any_lossy {
+            return choose_with_mask(edges, &hard_excluded_flags, best_single_all);
+        }
         let clean_mask: Vec<bool> = hard_excluded_flags
             .iter()
             .zip(&lossy_flags)
             .map(|(&h, &l)| h || l)
             .collect();
-        let clean = choose_with_mask(&clean_mask, best_single_clean)?;
+        let clean = choose_with_mask(edges, &clean_mask, best_single_clean)?;
         if clean.as_ref().is_some_and(|p| p.path.class < 2) {
-            clean
-        } else {
-            let fallback = choose_with_mask(&hard_excluded_flags, best_single_all)?;
-            match (clean, fallback) {
-                (Some(c), Some(f)) if c.path.class < f.path.class => Some(c),
-                (_, Some(f)) => Some(f),
-                (Some(c), None) => Some(c),
-                (None, None) => None,
+            return Ok(clean);
+        }
+        let fallback = choose_with_mask(edges, &hard_excluded_flags, best_single_all)?;
+        Ok(match (clean, fallback) {
+            (Some(c), Some(f)) if c.path.class < f.path.class => Some(c),
+            (_, Some(f)) => Some(f),
+            (Some(c), None) => Some(c),
+            (None, None) => None,
+        })
+    };
+    // A link of a path that just failed to carry this pair counts as
+    // unreachable for it whatever the probes say: counted, not removed, so
+    // the pair's only path is still chosen. That mark is a guess about a link
+    // nobody measured failing, so it may move the pair to another path but
+    // never onto one with more probe-measured unreachable legs than the
+    // probes' own choice: there the probes decide alone, as before the mark.
+    let chosen = if unbound.contains(&true) {
+        let marked: Vec<_> = measured
+            .iter()
+            .zip(&unbound)
+            .map(|(edge, &unbound)| SearchEdgeWithSla {
+                verdict: if unbound {
+                    path_search::SlaVerdict::Unreachable
+                } else {
+                    edge.verdict
+                },
+                ..*edge
+            })
+            .collect();
+        let guessed = |path: &SlaSearchPath| {
+            path.edges
+                .iter()
+                .filter(|&&i| unbound[i] && !measured_unreachable(measured[i].verdict))
+                .count() as u128
+        };
+        match (choose(&marked)?, choose(&measured)?) {
+            (Some(m), Some(p))
+                if m.path.unreachable_legs.saturating_sub(guessed(&m.path))
+                    <= p.path.unreachable_legs =>
+            {
+                Some(m)
             }
+            (_, probed) => probed,
         }
     } else {
-        choose_with_mask(&hard_excluded_flags, best_single_all)?
+        choose(&measured)?
     };
     if prepared.eligibility_epoch != org_relay.eligibility_generation() {
         return Err(Deny::PolicyUnreadable);
@@ -932,9 +987,64 @@ mod checked_edge_tests {
         assert_eq!(mh_c.path.path.edges, vec![0]);
         assert_eq!(mh_c.path.path.rtt, 30);
 
+        // A line [r0, r2] that never carried (c, b) ranks behind [r1, r2] for
+        // that pair, in either direction of the mark, and is still chosen
+        // when it is the pair's only path. An ended mark changes nothing.
+        let pk_cb = super::super::pair_key(c, b);
+        let mark = |from: ObjectId, to: ObjectId, until: Instant| {
+            org_relay
+                .unbound_edges
+                .insert(super::super::unbound_edge_key(&pk_cb, from, to), until);
+        };
+        let pick = |include_r1: bool| {
+            select_from_prepared(
+                &org_relay,
+                build_multihop(c, c_ident, include_r1),
+                true,
+                false,
+            )
+            .unwrap()
+            .unwrap()
+            .path
+            .path
+            .relays
+        };
+        for (from, to) in [(r0_node, r2_node), (r2_node, r0_node)] {
+            mark(from, to, Instant::now() + Duration::from_secs(600));
+            assert_eq!(pick(true), vec![1, 2]);
+            mark(from, to, Instant::now());
+            assert_eq!(pick(true), vec![0, 2]);
+        }
+        // Without r1 the graph is [r0, r2] alone, with r2 at index 1.
+        mark(r0_node, r2_node, Instant::now() + Duration::from_secs(600));
+        assert_eq!(pick(false), vec![0, 1]);
+        mark(r0_node, r2_node, Instant::now());
+        // A mark is a guess and a probe is a measurement. With r0's line
+        // measured down, [r0, r2] and a marked [r1, r2] both count one
+        // unreachable leg and [r0, r2] is the cheaper: the mark must not move
+        // the pair onto the line a probe saw fail.
+        let line = |reporter: ObjectId, up: bool| {
+            assert!(org_relay.record_probe_with_sla(
+                reporter,
+                r2_node,
+                bb_ep.clone(),
+                up,
+                up.then_some(10),
+                up.then_some(0),
+                up.then_some(0),
+            ));
+        };
+        line(r0_node, false);
+        assert_eq!(pick(true), vec![1, 2]);
+        mark(r1_node, r2_node, Instant::now() + Duration::from_secs(600));
+        assert_eq!(pick(true), vec![1, 2]);
+        line(r0_node, true);
+        assert_eq!(pick(true), vec![0, 2]);
+        mark(r1_node, r2_node, Instant::now());
+        assert_eq!(pick(true), vec![0, 2]);
+
         // Pair-level loss pin excludes r0 for (c, b) when r1 exists while preserving edge index 1,
         // falls back to r0 if sole gateway, and strictly returns None under avoided_relay.
-        let pk_cb = super::super::pair_key(c, b);
         org_relay.mark_lossy(&pk_cb, r0_node, Instant::now() + Duration::from_secs(600));
         let mh_c_pinned =
             select_from_prepared(&org_relay, build_multihop(c, c_ident, true), true, false)

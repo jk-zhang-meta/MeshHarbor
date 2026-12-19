@@ -991,6 +991,15 @@ const LOSS_PIN_STRIKE_WINDOW: Duration = Duration::from_secs(1200);
 /// How long a relay whose session for a pair never bound is ranked last
 /// for that pair ([`OrgRelayState::demote_unbound`]).
 pub const UNBOUND_DEMOTE: Duration = Duration::from_secs(180);
+/// How long the relay-to-relay links of a multi-relay path that never
+/// carried its pair rank last for that pair
+/// ([`OrgRelayState::demote_unbound_path`]). Longer than a member's longest
+/// re-request backoff (300 s), so its next ask still sees the mark.
+pub const UNBOUND_PATH_DEMOTE: Duration = Duration::from_secs(600);
+/// A member asking again this soon after a path's bind window never had a
+/// working carrier on it. A path that carried the pair for longer and then
+/// died says nothing about its links.
+const UNBOUND_PATH_RECENT: Duration = Duration::from_secs(600);
 /// Bound on the per-(pair, relay) marks kept in memory.
 const MAX_PAIR_RELAY_MARKS: usize = 8192;
 
@@ -1371,6 +1380,11 @@ pub struct OrgRelayState {
     /// bind window while a member was still asking for a link: ranked last
     /// for that pair until when (see [`Self::demote_unbound`]).
     unbound: DashMap<(String, ObjectId), Instant>,
+    /// (pair key, relay, relay) links of a multi-relay path that passed its
+    /// bind window while a member asked again: ranked as unreachable for
+    /// that pair until when (see [`Self::demote_unbound_path`]). The two
+    /// relays are stored in order, so a mark covers both directions.
+    unbound_edges: DashMap<(String, ObjectId, ObjectId), Instant>,
     /// Each pair's last mint row reservation (tenant, refusal/warn-only kind,
     /// timestamp, and sequence id): a repeat of an identical refusal is
     /// suppressed within [`REPEAT_REFUSAL_AUDIT_GAP`] via atomic reservation
@@ -1946,6 +1960,47 @@ impl OrgRelayState {
         }
         self.unbound
             .insert((pair_key.to_string(), relay_node_id), until);
+    }
+
+    /// A multi-relay session for a pair passed its bind window and a member
+    /// asked again: some link of this path did not carry the pair, and no
+    /// probe says which (a relay refuses a bridge its own carrier policy
+    /// forbids without a report). Every relay-to-relay link of the path
+    /// ranks as unreachable for this pair until `until`, in both directions,
+    /// so the next mint prefers the path sharing the fewest of them. Nothing
+    /// is excluded: a pair with one path keeps it, and one member can only
+    /// demote links for its own pair.
+    pub fn demote_unbound_path(&self, session: &OrgRelaySession, until: Instant) {
+        let now = Instant::now();
+        if self.unbound_edges.len() >= MAX_PAIR_RELAY_MARKS {
+            self.unbound_edges.retain(|_, u| *u > now);
+            if self.unbound_edges.len() >= MAX_PAIR_RELAY_MARKS {
+                return;
+            }
+        }
+        let relays: Vec<ObjectId> = session.relay_nodes().collect();
+        for link in relays.windows(2) {
+            self.unbound_edges
+                .insert(unbound_edge_key(&session.pair_key, link[0], link[1]), until);
+        }
+    }
+
+    pub fn is_unbound_edge(
+        &self,
+        pair_key: &str,
+        from: ObjectId,
+        to: ObjectId,
+        now: Instant,
+    ) -> bool {
+        let key = unbound_edge_key(pair_key, from, to);
+        match self.unbound_edges.get(&key).map(|u| *u) {
+            Some(until) if until > now => true,
+            Some(_) => {
+                self.unbound_edges.remove_if(&key, |_, until| *until <= now);
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn is_unbound_demoted(
@@ -4769,6 +4824,9 @@ async fn maybe_mint_line(
                 path_mint::RepushOutcome::BindWindowExpired | path_mint::RepushOutcome::Denied => {}
             }
         }
+        if zones_fit {
+            note_unbound_path(state, &s);
+        }
         revoke_where(state, "org-line-rebind", |c| {
             c.pair_key == pk && c.vni == s.vni && c.generation == s.generation
         })
@@ -5698,6 +5756,7 @@ async fn reauthorize_concurrent_winner(
         path_mint::RepushOutcome::Sent => MintOutcome::Handled,
         path_mint::RepushOutcome::Unavailable => MintOutcome::Unavailable,
         path_mint::RepushOutcome::BindWindowExpired => {
+            note_unbound_path(state, current);
             revoke_where(state, "nhop_bind_window_expired", |entry| {
                 entry.pair_key == current.pair_key
                     && entry.vni == current.vni
@@ -5753,6 +5812,7 @@ pub async fn maybe_mint(
                 path_mint::RepushOutcome::Sent => return MintOutcome::Handled,
                 path_mint::RepushOutcome::Unavailable => return MintOutcome::Unavailable,
                 path_mint::RepushOutcome::BindWindowExpired => {
+                    note_unbound_path(state, &s);
                     revoke_where(state, "nhop_bind_window_expired", |current| {
                         current.pair_key == pk
                             && current.vni == s.vni
@@ -5929,6 +5989,53 @@ pub async fn maybe_mint(
     .await
 }
 
+fn unbound_edge_key(pair_key: &str, a: ObjectId, b: ObjectId) -> (String, ObjectId, ObjectId) {
+    (pair_key.to_string(), a.min(b), a.max(b))
+}
+
+/// Kill switch for ranking a multi-relay path's links last after it failed to
+/// carry its pair: `MESHHARBOR__ORG_RELAY__DEMOTE_UNBOUND_PATH=0` re-mints
+/// from probes alone, as before 7.13.
+fn demote_unbound_path_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MESHHARBOR__ORG_RELAY__DEMOTE_UNBOUND_PATH").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
+/// Whether a member's new ask at `now` says this session's path never carried
+/// the pair: a multi-relay session, past its bind window, not long past it.
+fn path_never_carried(session: &OrgRelaySession, now: Instant) -> bool {
+    !session.hops.is_empty()
+        && now >= session.bind_by
+        && now.saturating_duration_since(session.bind_by) <= UNBOUND_PATH_RECENT
+}
+
+/// A member asks again for a pair whose multi-relay session is past its bind
+/// window. The session is about to be revoked and minted afresh from the same
+/// probes, which chose this path (field 2026-12-19: one pair re-minted three
+/// times in 13 minutes onto a link its first relay refused to bridge). Mark
+/// the path's links so the fresh mint tries another path first.
+fn note_unbound_path(state: &NetworkState, session: &OrgRelaySession) {
+    let now = Instant::now();
+    if !path_never_carried(session, now) || !demote_unbound_path_enabled() {
+        return;
+    }
+    state
+        .org_relay
+        .demote_unbound_path(session, now + UNBOUND_PATH_DEMOTE);
+    info!(
+        tenant_id = %session.tenant_id,
+        pair = %session.pair_key,
+        vni = session.vni,
+        relays = session.hops.len() + 1,
+        "org-relay: a line passed its bind window and a member asks again; its links rank last for this pair"
+    );
+}
+
 /// Time a re-pushed session needs to bind before the relay's bind deadline:
 /// the member's bind sends and the push latency.
 const BIND_REUSE_MARGIN: Duration = Duration::from_secs(8);
@@ -5975,6 +6082,7 @@ pub async fn maybe_mint_fallback(
         match path_mint::repush(state, requester, peer, &session).await {
             path_mint::RepushOutcome::Sent | path_mint::RepushOutcome::Unavailable => return,
             path_mint::RepushOutcome::BindWindowExpired => {
+                note_unbound_path(state, &session);
                 revoke_where(state, "nhop_bind_window_expired", |current| {
                     current.pair_key == pk
                         && current.vni == session.vni
@@ -8226,6 +8334,91 @@ mod tests {
             !st.is_unbound_demoted("pk", relay, now),
             "an expired mark is gone"
         );
+    }
+
+    #[test]
+    fn an_unbound_path_demotes_its_links_for_its_pair_in_both_directions() {
+        let st = OrgRelayState::new();
+        let (a, b, c, other) = (
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+        );
+        let now = Instant::now();
+        let party = |id| SessionParty {
+            node_id: id,
+            node_ref: NodeRef::Agent { agent_id: id },
+        };
+        let member = |id| SessionMember {
+            party: party(id),
+            wg_public_key: "k".into(),
+            bind_secret: "s".into(),
+        };
+        let line = |relays: &[ObjectId]| OrgRelaySession {
+            tenant_id: ObjectId::new(),
+            pair_key: "pk".into(),
+            vni: 10,
+            generation: 100,
+            relay: party(relays[0]),
+            relay_agent_id: relays[0],
+            implicit: false,
+            members: [member(ObjectId::new()), member(ObjectId::new())],
+            relay_port: limits::DEFAULT_RELAY_PORT,
+            endpoints: vec!["ingress".into()],
+            expires_at: now,
+            bind_by: now,
+            hops: relays[1..]
+                .iter()
+                .map(|&id| LineLeg {
+                    relay: party(id),
+                    relay_agent_id: id,
+                    vni: 11,
+                    generation: 101,
+                    relay_port: limits::DEFAULT_RELAY_PORT,
+                    endpoints: vec!["exit".into()],
+                    private_endpoint: "10.0.0.1:1234".into(),
+                    requires_cross_border_approval: true,
+                    bridge_id: ObjectId::new(),
+                    bridge_secrets: ["a".into(), "b".into()],
+                })
+                .collect(),
+        };
+        // One relay has no relay-to-relay link to mark.
+        st.demote_unbound_path(&line(&[a]), now + Duration::from_secs(5));
+        assert!(st.unbound_edges.is_empty());
+        let mut session = line(&[a, b, c]);
+        st.demote_unbound_path(&session, now + Duration::from_secs(5));
+        for (from, to) in [(a, b), (b, a), (b, c), (c, b)] {
+            assert!(st.is_unbound_edge("pk", from, to, now));
+        }
+        assert!(
+            !st.is_unbound_edge("pk", a, c, now),
+            "not a link of the path"
+        );
+        assert!(!st.is_unbound_edge("pk", a, other, now));
+        assert!(!st.is_unbound_edge("other", a, b, now));
+        assert!(!st.is_unbound_edge("pk", a, b, now + Duration::from_secs(5)));
+        assert!(
+            !st.is_unbound_edge("pk", a, b, now),
+            "an expired mark is gone"
+        );
+
+        // Only a multi-relay session, past its bind window and not long past
+        // it, says its path never carried the pair.
+        let bind_by = session.bind_by;
+        assert!(!path_never_carried(
+            &session,
+            bind_by - Duration::from_secs(1)
+        ));
+        assert!(path_never_carried(&session, bind_by));
+        assert!(path_never_carried(&session, bind_by + UNBOUND_PATH_RECENT));
+        assert!(!path_never_carried(
+            &session,
+            bind_by + UNBOUND_PATH_RECENT + Duration::from_secs(1)
+        ));
+        session.hops.clear();
+        assert!(!path_never_carried(&session, bind_by));
     }
 
     #[test]

@@ -500,6 +500,18 @@ pub(super) async fn mint(
         .await;
         return Err(Deny::PolicyUnreadable);
     }
+    info!(
+        tenant_id = %session.tenant_id,
+        pair = %session.pair_key,
+        vni = session.vni,
+        generation = session.generation,
+        relays = %session
+            .relay_nodes()
+            .map(|id| id.to_hex())
+            .collect::<Vec<_>>()
+            .join(">"),
+        "org-relay: minted a line"
+    );
     Ok(MintAttempt::Minted)
 }
 
