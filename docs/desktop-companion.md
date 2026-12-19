@@ -988,6 +988,14 @@ sequenceDiagram
   account does. `PAIR_SECONDS` is 400 days, the longest lifetime browsers keep a cookie. A live
   session rechecks its pairing every two seconds (`grant_sessions.rs`), so before 7.13 a
   session open across the 7-day expiry was ended at that moment.
+- **The cookie's name (7.14).** The pairing cookie is `__Secure-mh_management-<organization>`.
+  Through 7.13 it carried the `__Host-` prefix, which a browser accepts only with `Path=/`. A
+  deployment under a path prefix has its proxy rewrite every cookie path
+  (`proxy_cookie_path / /meshharbor/`), so the browser dropped the cookie: the server held
+  the pairing, the browser never showed it, and the account window fell back to "sign in"
+  on every Connect. A browser paired on a root-mounted 7.13 server pairs once more after the
+  upgrade. A published service (`/s/<slug>`) neither receives this cookie nor may set it
+  (`public_ingress_proxy.rs`).
 
 ### A machine whose config the companion cannot read
 

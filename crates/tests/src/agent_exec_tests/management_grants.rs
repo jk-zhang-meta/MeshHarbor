@@ -47,7 +47,7 @@ async fn redeem(app: &TestApp, root: &str, token: &str, body: &Value) -> reqwest
 
 fn proof(response: &reqwest::Response) -> String {
     let cookie = response.headers()["set-cookie"].to_str().unwrap();
-    assert!(cookie.starts_with("__Host-mh_management-"));
+    assert!(cookie.starts_with("__Secure-mh_management-"));
     for flag in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
         assert!(cookie.contains(flag));
     }
@@ -341,12 +341,12 @@ async fn management_grants_isolate_browser_pairings_for_two_organizations() {
     let paired_a = redeem(&app, &a, actor, &issue(&app, &manager).await).await;
     assert_eq!(paired_a.status(), 200);
     let ca = proof(&paired_a);
-    assert!(ca.starts_with(&format!("__Host-mh_management-{first}=")));
+    assert!(ca.starts_with(&format!("__Secure-mh_management-{first}=")));
     assert_eq!(post(&restore, &ca).await.unwrap().status(), 403);
     let paired_b = redeem(&app, &b, actor, &issue(&app, &secondary).await).await;
     assert_eq!(paired_b.status(), 200);
     let cb = proof(&paired_b);
-    assert!(cb.starts_with(&format!("__Host-mh_management-{second}=")));
+    assert!(cb.starts_with(&format!("__Secure-mh_management-{second}=")));
     assert_eq!(post(&restore, &cb).await.unwrap().status(), 403);
     let both = format!("{ca}; {cb}");
     assert_eq!(post(&restore, &both).await.unwrap().status(), 200);
@@ -395,7 +395,7 @@ async fn management_grants_isolate_browser_pairings_for_two_organizations() {
         response.headers()["set-cookie"]
             .to_str()
             .unwrap()
-            .starts_with(&format!("__Host-mh_management-{second}="))
+            .starts_with(&format!("__Secure-mh_management-{second}="))
     );
     assert_eq!(post(&restore, &both).await.unwrap().status(), 403);
     for (root, allowed) in [(&a, true), (&b, false)] {

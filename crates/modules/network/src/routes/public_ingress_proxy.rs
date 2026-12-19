@@ -394,6 +394,14 @@ fn resolve_client_ip_string(state: &NetworkState, headers: &HeaderMap, peer: Pee
     "127.0.0.1".to_string()
 }
 
+/// A browser's management pairing proof. A published service is another
+/// party's upstream: it must neither receive the proof nor set one.
+fn is_pairing_cookie(name: &str) -> bool {
+    let prefix = meshharbor_core::grants::pairing::COOKIE_PREFIX;
+    name.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn strip_meshharbor_auth_cookies(raw: &str) -> Option<String> {
     let kept: Vec<&str> = raw
         .split(';')
@@ -408,6 +416,7 @@ fn strip_meshharbor_auth_cookies(raw: &str) -> Option<String> {
                 .unwrap_or(part);
             !name.eq_ignore_ascii_case("access_token")
                 && !name.eq_ignore_ascii_case("refresh_token")
+                && !is_pairing_cookie(name)
         })
         .collect();
     if kept.is_empty() {
@@ -736,6 +745,13 @@ pub async fn forward_to_edge_url(
                 continue;
             }
             if lower == "set-cookie"
+                && value.to_str().is_ok_and(|raw_sc| {
+                    is_pairing_cookie(raw_sc.split(['=', ';']).next().unwrap_or("").trim())
+                })
+            {
+                continue;
+            }
+            if lower == "set-cookie"
                 && let Ok(raw_sc) = value.to_str()
                 && let Some(rewritten) = normalize_subpath_set_cookie(raw_sc, mount_prefix)
                 && let Ok(val) = HeaderValue::from_str(&rewritten)
@@ -984,6 +1000,24 @@ pub async fn proxy_path(
 #[cfg(test)]
 mod public_ingress_proxy_tests {
     use super::*;
+
+    /// The pairing proof stays between the browser and MeshHarbor.
+    #[test]
+    fn a_published_service_never_sees_the_pairing_cookie() {
+        let name = format!(
+            "{}6a074fe5ef3ba556ab041966",
+            meshharbor_core::grants::pairing::COOKIE_PREFIX
+        );
+        assert!(is_pairing_cookie(&name));
+        assert!(is_pairing_cookie(&name.to_ascii_lowercase()));
+        assert!(!is_pairing_cookie("theme"));
+        assert!(!is_pairing_cookie("\u{e9}"));
+        assert_eq!(
+            strip_meshharbor_auth_cookies(&format!("theme=dark; {name}=ab; access_token=t")),
+            Some("theme=dark".to_owned())
+        );
+        assert_eq!(strip_meshharbor_auth_cookies(&format!("{name}=ab")), None);
+    }
     use std::convert::Infallible;
     use std::sync::Arc;
 

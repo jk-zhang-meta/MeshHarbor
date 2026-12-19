@@ -1397,7 +1397,7 @@ async fn remote_grants_bind_the_paired_controller_and_revoke_live_sessions() {
         .get_all("set-cookie")
         .iter()
         .filter_map(|h| h.to_str().ok()?.split(';').next())
-        .find(|h| h.starts_with("__Host-mh_management-"))
+        .find(|h| h.starts_with("__Secure-mh_management-"))
         .expect("browser pairing cookie");
     let mut request = format!(
         "ws://{}/ws?token={}",

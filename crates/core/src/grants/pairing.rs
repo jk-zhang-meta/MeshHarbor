@@ -5,7 +5,15 @@ use super::*;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub const COOKIE_PREFIX: &str = "__Host-mh_management-";
+/// `__Secure-`, not `__Host-`: a deployment under a path prefix has its proxy
+/// scope every cookie to that prefix (`proxy_cookie_path / /meshharbor/`), and
+/// a browser drops a `__Host-` cookie whose Path is not `/`. A pairing is
+/// bound to its account and device in the database, so a planted cookie of
+/// this name resolves to nothing. The cost: another site on the same
+/// registrable domain can plant a second one, and two are refused as
+/// ambiguous until the browser's cookies are cleared, so this browser stays
+/// unpaired. It gains no authority by that.
+pub const COOKIE_PREFIX: &str = "__Secure-mh_management-";
 pub fn cookie_name(tid: ObjectId) -> String {
     format!("{COOKIE_PREFIX}{tid}")
 }
@@ -220,4 +228,39 @@ pub async fn keep_editor(
         return Err(denied());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path-prefix proxy rewrites `Path=/` to its prefix. The browser must
+    /// still keep the cookie, and the server must still read it back.
+    #[test]
+    fn the_pairing_cookie_survives_a_proxy_path_rewrite() {
+        let tid = ObjectId::new();
+        let token = "ab".repeat(32);
+        let set = cookie(tid, &token, 60).replace("Path=/;", "Path=/meshharbor/;");
+        assert!(set.contains("Path=/meshharbor/;"), "{set}");
+        // `__Host-` demands `Path=/` and would be dropped here.
+        assert!(!set.starts_with("__Host-"), "{set}");
+        assert!(
+            set.starts_with("__Secure-") && set.contains("; Secure"),
+            "{set}"
+        );
+        let pair = set.split(';').next().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE, pair.parse().unwrap());
+        assert_eq!(
+            browser_from_headers(&headers).map(|b| b.0.get(&tid).cloned()),
+            Some(Some(digest(&token)))
+        );
+        // Host-only: a `Domain` would hand the proof to sibling sites.
+        assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+        // A second cookie of the name is a planted one: no proof at all.
+        let other = "cd".repeat(32);
+        let two = format!("{pair}; {}={other}", cookie_name(tid));
+        headers.insert(axum::http::header::COOKIE, two.parse().unwrap());
+        assert!(browser_from_headers(&headers).is_none());
+    }
 }
