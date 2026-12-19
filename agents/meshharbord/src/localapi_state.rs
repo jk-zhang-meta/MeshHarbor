@@ -10112,6 +10112,32 @@ mod tests {
     /// that a non-reloading edit leaves global exec admission open.
     static SHARED_ADMISSION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    // Reload/retirement deliberately leaves admission closed until the process
+    // restarts. Tests share a process, so restore normal admission after their
+    // assertions and before releasing the lock to the next test.
+    struct ReloadAdmissionGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ReloadAdmissionGuard {
+        async fn acquire() -> Self {
+            Self {
+                _lock: SHARED_ADMISSION_TEST_LOCK.lock().await,
+            }
+        }
+    }
+
+    impl Drop for ReloadAdmissionGuard {
+        fn drop(&mut self) {
+            let ssh = crate::ssh::resume_after_close();
+            let exec = crate::exec::shared().resume_after_close();
+            if !std::thread::panicking() {
+                ssh.expect("SSH cleanup must finish before the next test");
+                exec.expect("command cleanup must finish before the next test");
+            }
+        }
+    }
+
     #[test]
     fn post_restart_readiness_uses_applied_view_not_configured_overlay() {
         let mut view = OverlayView::default();
@@ -12285,6 +12311,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_personal_c_to_a_enters_standby_removes_prev_and_is_idempotent() {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
@@ -13111,7 +13138,7 @@ mod tests {
     #[tokio::test]
     async fn leave_invite_returns_restart_contract_and_keeps_retiring_runtime_out_of_personal_status()
     {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -13559,7 +13586,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_primary_blocks_ssh_exec_devices_mesh_gpu_peers_and_drains_primary_channel() {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
@@ -13731,7 +13758,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_personal_rejects_stale_identity_and_generation_under_config_lock() {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
@@ -13835,7 +13862,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_invitation_cleanup_recovers_via_edit_and_leave_without_live_server() {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::device_invite::{self, PendingInviteCleanup};
         use meshharbor_remote_control::models::DeviceAccessFeatures;
 
@@ -13977,7 +14004,7 @@ mod tests {
     #[tokio::test]
     async fn edit_invite_features_defers_ack_when_overlay_reload_required_and_reconciles_after_access_ready()
     {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
         use meshharbor_remote_control::models::DeviceAccessFeatures;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14233,7 +14260,7 @@ mod tests {
 
     #[tokio::test]
     async fn primary_retirement_isolates_secondary_rc_sessions_and_reports_drain_failure() {
-        let _adm_guard = SHARED_ADMISSION_TEST_LOCK.lock().await;
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
@@ -15222,6 +15249,7 @@ mod tests {
 
     #[tokio::test]
     async fn retire_primary_runtime_clears_overlay_view_node_id_and_attention_for_idle() {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         let cfg = crate::config::test_fixture();
@@ -15286,6 +15314,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_with_clear_guest_invites_enters_idle_and_profile_verbs_manage_store() {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
         use meshharbor_node_core::profiles::{self, ProfileCredentialState};
 
@@ -15512,6 +15541,7 @@ mod tests {
     #[tokio::test]
     async fn profile_switch_fences_and_drains_outgoing_a_before_committing_b_and_defers_commit_on_drain_err()
     {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::profiles;
 
         let dir = tempfile::tempdir().unwrap();
@@ -15666,6 +15696,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_switch_commits_b_after_clean_primary_drain() {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::profiles;
 
         let dir = tempfile::tempdir().unwrap();
@@ -15765,6 +15796,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_clear_guest_cuts_local_access_and_commits_standby_before_network_leave() {
+        let _adm_guard = ReloadAdmissionGuard::acquire().await;
         use meshharbor_node_core::device_invite::{self, GrantInfo, TemporaryInfo};
         use meshharbor_node_core::profiles;
         use tokio::io::AsyncWriteExt as _;
