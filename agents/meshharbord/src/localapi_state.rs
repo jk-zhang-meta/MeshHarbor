@@ -4235,6 +4235,26 @@ impl LocalApiState for DaemonState {
         })
     }
 
+    async fn person_at_own_screen(&self, uid: u32) -> bool {
+        // Linux: the person socket follows the first active graphical
+        // session, and a seatless remote desktop is one. Only `seat0`'s
+        // person may pair without elevation. logind is asked off the
+        // runtime, and one that does not answer in time is a "no".
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let asked = tokio::task::spawn_blocking(move || crate::companion::seat0_is(uid));
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), asked).await,
+                Ok(Ok(true))
+            )
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            let _ = uid;
+            true
+        }
+    }
+
     async fn sign_out_personal(
         &self,
         expected_agent_id: Option<&str>,

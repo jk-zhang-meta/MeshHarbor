@@ -760,7 +760,9 @@ mod version_tests {
 /// print. Pure, so every platform's test build runs them.
 #[cfg(test)]
 mod console_tests {
-    use super::{console_owner_person, seat0_active_session, session_person, show_field};
+    use super::{
+        console_owner_person, seat0_active_session, session_person, session_person_uid, show_field,
+    };
 
     /// `key=value` lines, the whole key and nothing but it: `NameX=` is not
     /// `Name`, and an empty value is no value.
@@ -803,6 +805,14 @@ mod console_tests {
         let unnamed = "Id=3\nUser=1000\nType=x11\nClass=user\n";
         let e = session_person("3", unnamed).unwrap_err().to_string();
         assert!(e.contains("names no account"), "{e}");
+
+        // The same session as a uid, for the person who may pair unelevated.
+        assert_eq!(session_person_uid("2", user), Some(1000));
+        assert_eq!(session_person_uid("5", tty), Some(1001));
+        assert_eq!(session_person_uid("c1", greeter), None);
+        assert_eq!(session_person_uid("9", lock), None);
+        let no_uid = "Id=4\nName=ana\nType=x11\nClass=user\n";
+        assert_eq!(session_person_uid("4", no_uid), None);
     }
 
     /// `/dev/console`'s owner: a person, the login window (root), or a
@@ -1221,6 +1231,36 @@ pub(crate) fn seat0_user() -> Result<String> {
     };
     let id = seat0_active_session(&loginctl(&["show-seat", "seat0"])?)?;
     session_person(&id, &loginctl(&["show-session", &id])?)
+}
+
+/// [`seat0_user`]'s account as a uid: is `uid` the person signed in at this
+/// machine's own screen? False for a remote desktop's user, an empty seat,
+/// the login screen and a host without logind.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn seat0_is(uid: u32) -> bool {
+    let loginctl = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("loginctl")
+            .args(args)
+            .arg("--no-pager")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    (|| {
+        let id = seat0_active_session(&loginctl(&["show-seat", "seat0"])?).ok()?;
+        session_person_uid(&id, &loginctl(&["show-session", &id])?)
+    })() == Some(uid)
+}
+
+/// The pure half of [`seat0_is`]: the uid of the person whose session `id`
+/// is, out of `loginctl show-session <id>`. `None` for a session that is not
+/// a person's ([`session_person`]) or names no uid.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn session_person_uid(id: &str, session: &str) -> Option<u32> {
+    session_person(id, session).ok()?;
+    show_field(session, "User")?.parse().ok()
 }
 
 /// The pure half of [`seat0_user`]: the active session out of `loginctl

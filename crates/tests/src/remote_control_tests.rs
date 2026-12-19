@@ -1965,3 +1965,304 @@ async fn file_child_upload_direction_default_off_opt_in_kill_switch_and_revocati
     hub.terminate(sid2, EndReason::ControllerHangup).unwrap();
     owner_socket.close(None).await.unwrap();
 }
+
+/// A desktop's account handoff carries no browser cookie. Under device grants
+/// it opens a remote target only with a pairing its own device minted, and
+/// the account window then holds that pairing.
+#[tokio::test]
+async fn native_handoff_pairs_the_account_window_under_device_grants() {
+    use crate::native_session_tests::{cookie_value, grant};
+    use crate::rc_resume_claim_tests::{WITHIN, hello, oid};
+    use meshharbor_core::grants::pairing;
+    use meshharbor_remote_control::models::OsKind;
+    use std::time::Duration;
+
+    let app = TestApp::spawn_with_settings(|s| {
+        s.auth.native_device_login_enabled = true;
+        s.app.frontend_url = "https://www.itachi.fans/meshharbor".into();
+    })
+    .await;
+    let org = app.seed_tenant("handoff-grants").await;
+    let (source, token) = enroll_helper(&app, &org, "handoff-source", "Controller").await;
+    let (target, _) = enroll_helper(&app, &org, "handoff-target", "Target").await;
+    let hub = &app.state.fleet().rc_hub;
+    let _source = hello(&app, &token, &[], &[]).await;
+    tokio::time::timeout(WITHIN, async {
+        while !hub.is_agent_online(oid(&source)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("source registered");
+    let tenant = oid(&org.tenant_id);
+    let owner = oid(&org.admin.id);
+    let (_, _cancel, _agent_rx) =
+        hub.register_agent(oid(&target), tenant, owner, OsKind::Linux, 3, false, false);
+    let policy = json!({
+        "groups": {}, "tags": {}, "postures": {}, "tests": [],
+        "grants": [{
+            "src": [format!("device:{source}")], "dst": [format!("device:{target}")],
+            "app": ["desktop_view"]
+        }]
+    });
+    sqlx::query("INSERT INTO management_grants (tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)")
+        .bind(tenant).bind(policy).bind(owner).execute(app.db.pool()).await.unwrap();
+
+    let native = grant(&app, &org.admin.access_token).await;
+    let access = native["access_token"].as_str().unwrap().to_owned();
+    let issue = |agent: &str, extra: Value| {
+        let mut body = json!({
+            "purpose": "remote", "tenant_id": org.tenant_id, "agent_id": agent,
+            "form_origin": "http://127.0.0.1:45111"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        app.auth_post("/api/native/handoff", &access)
+            .json(&body)
+            .send()
+    };
+    let code = || async {
+        let minted: Value = app
+            .auth_post("/api/agent/self/grants/pair", &token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        minted["code"].as_str().unwrap().to_owned()
+    };
+    let paired_rows = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM management_pairings WHERE tenant_id=$1 AND NOT pending",
+        )
+        .bind(tenant)
+        .fetch_one(app.db.pool())
+        .await
+        .unwrap()
+    };
+
+    // No pairing, an unknown token and a wrong code are all refused.
+    assert_eq!(issue(&target, json!({})).await.unwrap().status(), 403);
+    let unknown = "0".repeat(64);
+    for extra in [
+        json!({"pairing_token": unknown}),
+        json!({"pairing_token": "short"}),
+        json!({"pairing_code": "0000 0000 0000 0000 0000"}),
+    ] {
+        assert_eq!(issue(&target, extra).await.unwrap().status(), 403);
+    }
+    // A pairing belongs to a remote target, as one code or one token.
+    assert_eq!(
+        issue(
+            &target,
+            json!({"pairing_code": code().await, "pairing_token": unknown})
+        )
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+    assert_eq!(
+        app.auth_post("/api/native/handoff", &access)
+            .json(&json!({
+                "purpose": "dashboard", "form_origin": "http://127.0.0.1:45111",
+                "pairing_code": code().await
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(paired_rows().await, 0);
+
+    // The policy names only `target`. A paired handoff to another device is
+    // refused and leaves no pairing behind.
+    assert_eq!(
+        issue(&source, json!({"pairing_code": code().await}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(paired_rows().await, 0);
+
+    // The device's own code opens it and answers with the pairing token.
+    let issued = issue(&target, json!({"pairing_code": code().await}))
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), 200);
+    let issued: Value = issued.json().await.unwrap();
+    let pairing_token = issued["pairing_token"].as_str().unwrap().to_owned();
+    assert!(pairing_token.len() == 64 && pairing_token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(paired_rows().await, 1);
+
+    // The window's form returns the token. Consume sets it as the pairing
+    // cookie, and only then does the paired window complete.
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let consume = |ticket: &str, pairing: Option<&str>| {
+        let mut form = vec![("ticket", ticket.to_owned())];
+        if let Some(pairing) = pairing {
+            form.push(("pairing_token", pairing.to_owned()));
+        }
+        browser
+            .post(app.url("/api/native/handoff/consume"))
+            .header("Origin", "http://127.0.0.1:45111")
+            .form(&form)
+            .send()
+    };
+    let ticket = issued["ticket"].as_str().unwrap();
+    // A malformed pairing field does not spend the ticket.
+    assert_eq!(consume(ticket, Some("short")).await.unwrap().status(), 401);
+    let consumed = consume(ticket, Some(&pairing_token)).await.unwrap();
+    assert_eq!(consumed.status(), 303);
+    let cookie_name = pairing::cookie_name(tenant);
+    assert_eq!(
+        cookie_value(&consumed, &cookie_name).as_deref(),
+        Some(pairing_token.as_str())
+    );
+    let raw = consumed
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .find(|h| h.starts_with(&cookie_name))
+        .unwrap()
+        .to_owned();
+    assert!(raw.contains("HttpOnly; Secure; SameSite=Strict"), "{raw}");
+    let max_age: u32 = raw
+        .split("Max-Age=")
+        .nth(1)
+        .and_then(|v| v.split(';').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(max_age > pairing::PAIR_SECONDS - 60 && max_age <= pairing::PAIR_SECONDS);
+    let access_cookie = cookie_value(&consumed, "access_token").unwrap();
+    let handoff_id = consumed.headers()["location"]
+        .to_str()
+        .unwrap()
+        .split("handoff_id=")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let complete = |cookies: String| {
+        browser
+            .post(app.url("/api/native/handoff/complete"))
+            .header("Origin", "https://www.itachi.fans")
+            .header("Cookie", cookies)
+            .json(&json!({"handoff_id": handoff_id}))
+            .send()
+    };
+    assert_eq!(
+        complete(format!("access_token={access_cookie}"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let completed = complete(format!(
+        "access_token={access_cookie}; {cookie_name}={pairing_token}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(completed.status(), 200);
+    let completed: Value = completed.json().await.unwrap();
+    assert_eq!(completed["target"]["agent_id"], target);
+
+    // A later window reuses the same pairing: no new row, the same token.
+    let again = issue(&target, json!({"pairing_token": pairing_token}))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+    let again: Value = again.json().await.unwrap();
+    assert_eq!(again["pairing_token"], pairing_token);
+    assert_eq!(paired_rows().await, 1);
+    // Its ticket without the token is an unpaired window and is refused.
+    assert_eq!(
+        consume(again["ticket"].as_str().unwrap(), None)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Another account cannot open anything with this pairing, and it is left
+    // as it was.
+    let member = grant(&app, &org.member.access_token).await;
+    let foreign = app
+        .auth_post(
+            "/api/native/handoff",
+            member["access_token"].as_str().unwrap(),
+        )
+        .json(&json!({
+            "purpose": "remote", "tenant_id": org.tenant_id, "agent_id": target,
+            "form_origin": "http://127.0.0.1:45111", "pairing_token": pairing_token
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 403);
+    assert_eq!(paired_rows().await, 1);
+
+    // An organization without a policy has no pairing to give a window: its
+    // handoff opens unpaired, and another organization's token sets no cookie.
+    let open = app.seed_tenant("handoff-open").await;
+    let (open_target, _) = enroll_helper(&app, &open, "open-target", "Open").await;
+    let (_, _cancel_open, _open_rx) = hub.register_agent(
+        oid(&open_target),
+        oid(&open.tenant_id),
+        oid(&open.admin.id),
+        OsKind::Linux,
+        3,
+        false,
+        false,
+    );
+    let open_native = grant(&app, &open.admin.access_token).await;
+    let opened = app
+        .auth_post(
+            "/api/native/handoff",
+            open_native["access_token"].as_str().unwrap(),
+        )
+        .json(&json!({
+            "purpose": "remote", "tenant_id": open.tenant_id, "agent_id": open_target,
+            "form_origin": "http://127.0.0.1:45111"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), 200);
+    let opened: Value = opened.json().await.unwrap();
+    assert!(opened.get("pairing_token").is_none());
+    let unpaired = consume(opened["ticket"].as_str().unwrap(), Some(&pairing_token))
+        .await
+        .unwrap();
+    assert_eq!(unpaired.status(), 303);
+    assert!(cookie_value(&unpaired, "access_token").is_some());
+    for tid in [tenant, oid(&open.tenant_id)] {
+        assert!(cookie_value(&unpaired, &pairing::cookie_name(tid)).is_none());
+    }
+    assert_eq!(paired_rows().await, 1);
+
+    // Unpairing ends it for the next handoff.
+    sqlx::query("DELETE FROM management_pairings WHERE tenant_id=$1")
+        .bind(tenant)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        issue(&target, json!({"pairing_token": pairing_token}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}

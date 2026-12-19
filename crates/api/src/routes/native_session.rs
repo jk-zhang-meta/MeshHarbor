@@ -7,8 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use meshharbor_core::{ApiError, grants, rate_limit::RateLimiter};
 use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};
-use meshharbor_core::ApiError;
 use meshharbor_services::{
     dao::native_session::{self, NativeHandoffTicket},
     dao::native_ssh_authorization::random_code,
@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::{routes::auth::UserResponse, state::AppState};
 
 const HANDOFF_TTL_SECS: u64 = 60;
+/// Paired handoffs one account may ask in a minute, across organizations.
+static PAIRED: std::sync::LazyLock<RateLimiter> = std::sync::LazyLock::new(RateLimiter::new);
 
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
@@ -190,6 +192,15 @@ pub struct HandoffIssueRequest {
     #[serde(default)]
     pub share_id: Option<String>,
     pub form_origin: String,
+    /// A one-time management pairing code the caller's own device minted for
+    /// the target's organization. Remote targets only. It is redeemed here so
+    /// the account window opens already paired to that device.
+    #[serde(default)]
+    pub pairing_code: Option<String>,
+    /// The pairing token an earlier paired handoff answered this caller with,
+    /// to open another window under the same pairing. Never with a code.
+    #[serde(default)]
+    pub pairing_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -197,6 +208,10 @@ pub struct HandoffIssueResponse {
     pub ticket: String,
     pub post_url: String,
     pub expires_in: u64,
+    /// Present only for a paired handoff: the loopback form returns it to
+    /// `/handoff/consume`, which sets it as the window's pairing cookie.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +372,24 @@ impl TargetSpec {
             _ => Err(ApiError::Forbidden("Unsupported handoff target".into())),
         }
     }
+}
+
+/// `verify_target` as the paired account window will be seen. Without a proof
+/// the request's own browser scope stays in force.
+async fn verify_target_as(
+    state: &AppState,
+    user_id: ObjectId,
+    spec: &TargetSpec,
+    proof: Option<grants::BrowserProof>,
+) -> Result<VerifiedTarget, ApiError> {
+    match proof {
+        Some(proof) => grants::with_browser(Some(proof), verify_target(state, user_id, spec)).await,
+        None => verify_target(state, user_id, spec).await,
+    }
+}
+
+fn pairing_token_shaped(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn verify_target(
@@ -597,12 +630,72 @@ pub async fn handoff_issue(
     let (user_id, native_sid) = bearer_native_session(&state, &headers).await?;
     let form_origin = validate_loopback_form_origin(&req.form_origin)?;
     let spec = TargetSpec::from_request(&req)?;
-    let verified = verify_target(&state, user_id, &spec).await?;
     let frontend_base =
         meshharbor_core::admission::normalized_frontend_prefix(&state.settings.app.frontend_url)
             .ok_or_else(|| {
                 ApiError::ServiceUnavailable("Invalid configured frontend URL".into())
             })?;
+    // A paired handoff redeems the device's one-time code first, or reuses the
+    // pairing an earlier one answered with. The target is then checked under
+    // the proof the account window will carry, so a refusal here is the same
+    // answer its session request would get.
+    let asked = match (
+        req.pairing_code.as_deref(),
+        req.pairing_token.as_deref(),
+        &spec,
+    ) {
+        (None, None, _) => None,
+        (Some(code), None, TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, Ok(code))),
+        (None, Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, Err(token))),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "one pairing_code or pairing_token is accepted, for a remote target only".into(),
+            ));
+        }
+    };
+    // (organization, token, minted by this request)
+    let pairing = match asked {
+        None => None,
+        Some((tid, asked)) => {
+            // Keyed on the authenticated account alone: the organization is
+            // still the caller's claim here. Not a 403, which the Desktop
+            // reads as "pair and ask again".
+            if !PAIRED.check_bounded(user_id, user_id, 12) {
+                return Err(ApiError::ServiceUnavailable(
+                    "Too many paired handoffs. Try again in a minute.".into(),
+                ));
+            }
+            match asked {
+                Ok(code) => {
+                    let (token, _, _) =
+                        grants::pairing::redeem(&state.core, tid, user_id, code).await?;
+                    Some((tid, token, true))
+                }
+                Err(token) if pairing_token_shaped(token) => Some((tid, token.to_owned(), false)),
+                Err(_) => return Err(grants::denied()),
+            }
+        }
+    };
+    let proof = pairing
+        .as_ref()
+        .map(|(tid, token, _)| grants::browser_for_token(*tid, token));
+    // A refused or unstored handoff never leaves behind the pairing it minted.
+    let unpair = async |state: &AppState| {
+        if let (Some((tid, _, true)), Some(proof)) = (&pairing, &proof) {
+            let _ = grants::with_browser(
+                Some(proof.clone()),
+                grants::pairing::revoke(&state.core, *tid, user_id),
+            )
+            .await;
+        }
+    };
+    let verified = match verify_target_as(&state, user_id, &spec, proof.clone()).await {
+        Ok(verified) => verified,
+        Err(refused) => {
+            unpair(&state).await;
+            return Err(refused);
+        }
+    };
 
     let ticket = random_code();
     let now_ms = now_ms_truncated().timestamp_millis();
@@ -620,14 +713,21 @@ pub async fn handoff_issue(
         expires_at: from_millis(now_ms + (HANDOFF_TTL_SECS as i64) * 1000),
         consumed_at: None,
     };
-    native_session::issue_handoff(&state.db, &row)
+    if native_session::issue_handoff(&state.db, &row)
         .await
-        .map_err(|_| ApiError::ServiceUnavailable("Handoff storage unavailable".into()))?;
+        .is_err()
+    {
+        unpair(&state).await;
+        return Err(ApiError::ServiceUnavailable(
+            "Handoff storage unavailable".into(),
+        ));
+    }
 
     let body = HandoffIssueResponse {
         ticket,
         post_url: format!("{frontend_base}/api/native/handoff/consume"),
         expires_in: HANDOFF_TTL_SECS,
+        pairing_token: pairing.map(|(_, token, _)| token),
     };
     Ok((StatusCode::OK, no_store_headers(), Json(body)).into_response())
 }
@@ -636,6 +736,9 @@ pub async fn handoff_issue(
 #[serde(deny_unknown_fields)]
 pub struct ConsumeForm {
     pub ticket: String,
+    /// The pairing token a paired `/handoff` answered with.
+    #[serde(default)]
+    pub pairing_token: Option<String>,
 }
 
 pub async fn handoff_consume(
@@ -655,6 +758,14 @@ pub async fn handoff_consume(
         || !form.ticket.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(ApiError::Unauthorized("Invalid handoff ticket".into()));
+    }
+    // Shape first: a malformed field must not spend the ticket.
+    if form
+        .pairing_token
+        .as_deref()
+        .is_some_and(|token| !pairing_token_shaped(token))
+    {
+        return Err(ApiError::Unauthorized("Invalid handoff pairing".into()));
     }
 
     let now = now_ms_truncated();
@@ -676,7 +787,31 @@ pub async fn handoff_consume(
     meshharbor_core::admission::authorize_claims(&state.core, &claims).await?;
 
     let spec = TargetSpec::from_row(&row)?;
-    verify_target(&state, row.user_id, &spec).await?;
+    let pairing = match (form.pairing_token.as_deref(), &spec) {
+        (None, _) => None,
+        (Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, token)),
+        (Some(_), _) => {
+            return Err(ApiError::Unauthorized("Invalid handoff pairing".into()));
+        }
+    };
+    let proof = pairing.map(|(tid, token)| grants::browser_for_token(tid, token));
+    verify_target_as(&state, row.user_id, &spec, proof.clone()).await?;
+    // The cookie is set only for a pairing that resolves for this account and
+    // organization right now, and never outlives it.
+    let pairing_cookie = match pairing {
+        Some((tid, token)) => {
+            grants::with_browser(proof, async {
+                let (revision, _) = grants::load(&state.core, tid).await.ok()??;
+                let (_, expires) =
+                    grants::pairing::status(&state.core, tid, row.user_id, revision).await?;
+                let ttl = (expires - now.timestamp_millis() / 1000)
+                    .clamp(0, i64::from(grants::pairing::PAIR_SECONDS));
+                Some(grants::pairing::cookie(tid, token, ttl as u32))
+            })
+            .await
+        }
+        None => None,
+    };
 
     let frontend_base =
         meshharbor_core::admission::normalized_frontend_prefix(&state.settings.app.frontend_url)
@@ -707,6 +842,13 @@ pub async fn handoff_consume(
             .parse()
             .unwrap(),
     );
+    if let Some(cookie) = pairing_cookie {
+        resp_headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie)
+                .map_err(|_| ApiError::Internal("Invalid pairing cookie".into()))?,
+        );
+    }
     Ok((StatusCode::SEE_OTHER, resp_headers).into_response())
 }
 

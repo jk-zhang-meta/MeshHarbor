@@ -932,6 +932,63 @@ sequenceDiagram
 - Nobody signed in from the tray: Connect answers "Sign in to your account once from the tray
   before opening a web session", and nothing opens. Device enrollment is not a user login.
 
+### Connect under device grants (7.13)
+
+An organization with a management grants policy admits a remote session only from a window
+**paired** to one of the account's own devices: the pairing is how the server knows which
+device a browser session opens from, and the policy is written per device. The companion's
+handoff request carries no browser cookie, so before 7.13 the server refused it (HTTP 403) and
+Connect opened nothing. Since 7.13 the companion pairs its own window:
+
+```mermaid
+sequenceDiagram
+    participant C as companion
+    participant D as this device's daemon (LocalAPI)
+    participant S as server
+    participant W as the window
+    C->>S: POST /api/native/handoff {remote target}
+    S-->>C: 403 (grants: no paired device)
+    C->>D: GrantsPairForTenant {tenant}
+    D->>S: POST /api/agent/self/grants/pair (the device's own token)
+    S-->>D: one-time code (180 s)
+    D-->>C: the code
+    C->>S: POST /api/native/handoff {remote target, pairing_code}
+    S->>S: redeem the code, check the target under that pairing
+    S-->>C: ticket + pairing_token
+    C-->>W: a page that posts ticket + pairing_token
+    W->>S: POST /api/native/handoff/consume
+    S-->>W: session cookies + the pairing cookie + 303
+```
+
+- **Who may ask the daemon for a code.** `may_pair_grants` (`crates/localapi/src/lib.rs`):
+  the person at the device's own screen without elevation, or root / SYSTEM / an elevated
+  administrator as before. On Windows that is a process in the active console session whose
+  account is not a service account, so a Remote Desktop session still needs elevation. On a
+  system install on a Mac or Linux it is the person socket's person, and on Linux only when
+  `seat0`'s active session is theirs (`companion.rs` `seat0_is`): the person socket follows the
+  first active graphical session, and a seatless xrdp session is one. ⚠️ This is a deliberate
+  trade: any process running as the signed-in person on a device the policy lets pair can
+  obtain a pairing for that person's account. The server still decides whether the device may
+  pair at all (its owner, uncontained, untagged, named by a grant), and only the owner's
+  signed-in account can redeem the code.
+- **A refusal leaves nothing behind.** `handoff_issue` revokes the pairing it minted when the
+  target check or the ticket write fails (`crates/api/src/routes/native_session.rs`).
+- **One pairing per companion run.** `paired_handoff` (`user_account.rs`) keeps the answered
+  token in memory, keyed by server, account and organization, and sends it as `pairing_token`
+  on later Connects. A token the server no longer accepts falls back to a fresh code, and
+  the cached one is replaced only when the new pairing is accepted. Each companion start
+  therefore leaves one earlier pairing behind until it expires or the policy changes (open:
+  keep the token in the OS vault).
+- **Limits.** One account may ask for 12 paired handoffs a minute; past that the server
+  answers 503, which the companion does not treat as a reason to pair again.
+- **Old pairs.** A 7.12 server rejects the unknown `pairing_code` field on the retry, and the
+  companion reports the first refusal, so a 7.13 companion against it fails as 7.12 did. A
+  7.12 companion never sends one.
+- **Lifetime.** A pairing lasts until it is unpaired, the policy changes, or its device or
+  account does. `PAIR_SECONDS` is 400 days, the longest lifetime browsers keep a cookie. A live
+  session rechecks its pairing every two seconds (`grant_sessions.rs`), so before 7.13 a
+  session open across the 7-day expiry was ended at that moment.
+
 ### A machine whose config the companion cannot read
 
 Opening a page needs this device's server (and, for a viewer link, its tenant). A per-user

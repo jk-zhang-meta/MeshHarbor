@@ -28,6 +28,12 @@ pub async fn with_browser<T>(browser: Option<BrowserProof>, future: impl Future<
     BROWSER.scope(browser, future).await
 }
 
+/// The proof one pairing token carries for its organization. A lookup key
+/// only: every use still resolves the live pairing row and current grant.
+pub fn browser_for_token(tid: ObjectId, token: &str) -> BrowserProof {
+    BrowserProof(Arc::new([(tid, pairing::digest(token))].into()))
+}
+
 pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserProof> {
     let mut proofs = BTreeMap::new();
     for raw in headers.get_all(axum::http::header::COOKIE) {

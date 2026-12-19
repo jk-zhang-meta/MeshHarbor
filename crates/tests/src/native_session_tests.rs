@@ -17,7 +17,7 @@ fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-async fn grant(app: &TestApp, token: &str) -> Value {
+pub(crate) async fn grant(app: &TestApp, token: &str) -> Value {
     let started = app
         .client
         .post(app.url("/api/native/device-login"))
@@ -76,7 +76,7 @@ async fn grant(app: &TestApp, token: &str) -> Value {
     body["native_session"].clone()
 }
 
-fn cookie_value(resp: &reqwest::Response, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(resp: &reqwest::Response, name: &str) -> Option<String> {
     for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
         let raw = val.to_str().ok()?;
         let first = raw.split(';').next()?.trim();
@@ -948,6 +948,7 @@ async fn real_node_core_user_session_and_browser_handoff_roundtrip_against_test_
         &refreshed.access_token,
         &meshharbor_node_core::user_session::WebTarget::MyDevices,
         port,
+        None,
     )
     .await
     .expect("node_core handoff succeeded");

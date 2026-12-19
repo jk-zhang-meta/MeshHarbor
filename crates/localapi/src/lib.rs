@@ -3480,6 +3480,21 @@ impl ClientPeer {
         self.may_join_invitations_for(scope, false)
     }
 
+    /// May this peer mint a one-time management pairing code (`GrantsPair`)?
+    /// The administrative gate of [`Self::may_join_invitations_for`], or the
+    /// person at this device's console seat without elevation, so the Desktop
+    /// companion can pair its own account window. See [`peer_may_pair_grants`].
+    pub fn may_pair_grants_for(&self, scope: Scope, require_elevated_windows: bool) -> bool {
+        peer_may_pair_grants(
+            self,
+            scope,
+            console_session_id(),
+            own_uid(),
+            own_sid().as_deref(),
+            require_elevated_windows,
+        )
+    }
+
     /// Whether this peer may act as a privileged owner-level local client
     /// (root/SYSTEM/elevated/daemon's own account).
     pub fn may_connect(&self) -> bool {
@@ -3625,6 +3640,59 @@ pub fn peer_may_join_invitations(
         return peer.system_account == Some(true) || peer.elevated == Some(true);
     }
     peer_may_connect(peer, own_uid, own_sid)
+}
+
+/// The pure decision behind [`ClientPeer::may_pair_grants_for`].
+///
+/// A pairing code is redeemable only by the device owner's own signed-in
+/// account, and the server still decides whether this device may pair at all
+/// (its owner, uncontained, untagged, named by a grant). This gate decides who
+/// at the device may ASK for one:
+/// - whoever passes [`peer_may_join_invitations`] (root, the daemon's own
+///   account, SYSTEM, an elevated administrator), as before;
+/// - **the person socket** ([`Scope::Person`]): its ACL admits only the person
+///   it was made for;
+/// - **Windows**: a process in the active console session, never session 0,
+///   whose account was read and is not a service account.
+///
+/// An unelevated process of another signed-in Windows user (a different
+/// session), and a peer whose account could not be read, are refused.
+pub fn peer_may_pair_grants(
+    peer: &ClientPeer,
+    scope: Scope,
+    console_session: Option<u32>,
+    own_uid: Option<u32>,
+    own_sid: Option<&str>,
+    require_elevated_windows: bool,
+) -> bool {
+    if peer_may_join_invitations(peer, scope, own_uid, own_sid, require_elevated_windows) {
+        return true;
+    }
+    if scope == Scope::Person {
+        return peer.uid.is_some();
+    }
+    matches!(
+        (peer.session_id, console_session),
+        (Some(p), Some(c)) if p == c && p != 0
+    ) && peer.system_account == Some(false)
+}
+
+/// The whole gate of the two grant-pair requests: [`peer_may_pair_grants`],
+/// and on the person socket the daemon's word that its person is at this
+/// device's own screen ([`LocalApiState::person_at_own_screen`]).
+async fn may_pair_grants<S: LocalApiState + ?Sized>(
+    peer: &ClientPeer,
+    scope: Scope,
+    state: &S,
+) -> bool {
+    if !peer.may_pair_grants_for(scope, state.require_elevated_windows_invites()) {
+        return false;
+    }
+    match (scope, peer.uid) {
+        (Scope::Person, Some(uid)) => state.person_at_own_screen(uid).await,
+        (Scope::Person, None) => false,
+        _ => true,
+    }
 }
 
 /// The pure decision behind [`ClientPeer::is_console_user`], testable
@@ -4435,6 +4503,15 @@ pub trait LocalApiState: Send + Sync {
     fn require_elevated_windows_invites(&self) -> bool {
         false
     }
+    /// Whether the person the person socket serves (`uid`) is at this
+    /// device's own screen, so their unelevated programs may ask for a
+    /// management pairing code (`GrantsPair`). A Linux daemon answers from
+    /// `seat0`: its person socket follows the first active graphical session,
+    /// which a seatless remote desktop (xrdp) also is. Default `false`: a
+    /// daemon that serves a person socket says so itself.
+    async fn person_at_own_screen(&self, _uid: u32) -> bool {
+        false
+    }
     /// Edit allowed capabilities for an active invitation on the daemon's
     /// authoritative config. When `allow_widen` is `false`, any capability
     /// addition relative to the current authoritative grant MUST be refused.
@@ -4797,6 +4874,12 @@ pub fn person_may(req: &Request) -> bool {
         | Request::LeaveInvite { .. }
         | Request::SignOutPersonal { .. }
         | Request::EditInviteFeatures { .. }
+        // A one-time management pairing code for the device owner's own
+        // account window. Gated again on `peer.may_pair_grants_for` in
+        // `serve_connection_scoped`; the server decides whether this device
+        // may pair at all, and only its owner's signed-in account can redeem.
+        | Request::GrantsPair
+        | Request::GrantsPairForTenant { .. }
         | Request::EncoderCaps
         | Request::ProfileList
         | Request::ProfileSwitch { .. }
@@ -4848,8 +4931,6 @@ pub fn person_may(req: &Request) -> bool {
         | Request::AccessReady { .. }
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
-        | Request::GrantsPair
-        | Request::GrantsPairForTenant { .. }
         | Request::JoinInvite { .. }
         | Request::ServiceExpose { .. }
         | Request::PublicIngressExpose(_)
@@ -5605,22 +5686,20 @@ where
                 }
                 Ok(Request::GpuUsers { org, range }) => state.gpu_users(&org, &range).await,
                 Ok(Request::InvitationsList) => state.invitations_list().await,
-                // Both selectors require the same owner/admin and SCM gate as an invite.
-                Ok(Request::GrantsPair | Request::GrantsPairForTenant { .. })
-                    if !peer.may_join_invitations_for(
-                        scope,
-                        state.require_elevated_windows_invites(),
-                    ) =>
-                {
-                    Response::Error {
-                        message:
-                            "grant pairing requires the daemon owner or an elevated administrator"
+                // Both selectors admit the person at this device's console
+                // seat, or the owner/admin and SCM gate of an invite.
+                Ok(pair @ (Request::GrantsPair | Request::GrantsPairForTenant { .. })) => {
+                    if !may_pair_grants(&peer, scope, state).await {
+                        Response::Error {
+                            message: "grant pairing requires the person at this device's \
+                                      console, the daemon owner, or an elevated administrator"
                                 .into(),
+                        }
+                    } else if let Request::GrantsPairForTenant { tenant_id } = pair {
+                        state.grants_pair(Some(&tenant_id)).await
+                    } else {
+                        state.grants_pair(None).await
                     }
-                }
-                Ok(Request::GrantsPair) => state.grants_pair(None).await,
-                Ok(Request::GrantsPairForTenant { tenant_id }) => {
-                    state.grants_pair(Some(&tenant_id)).await
                 }
                 Ok(Request::JoinInvite { .. })
                     if !peer
@@ -8663,6 +8742,9 @@ mod tests {
     pub(super) struct Mock;
     #[async_trait]
     impl LocalApiState for Mock {
+        async fn person_at_own_screen(&self, _uid: u32) -> bool {
+            true
+        }
         async fn grants_pair(&self, tenant_id: Option<&str>) -> Response {
             Response::GrantsPair(GrantPair {
                 code: Secret(match tenant_id {
@@ -9341,8 +9423,11 @@ mod tests {
             uid: Some(0),
             ..ClientPeer::UNKNOWN
         };
+        // The person socket admits the person it was made for. An unknown
+        // peer fails closed on both sockets.
         for (scope, peer, allowed) in [
-            (Scope::Person, root.clone(), false),
+            (Scope::Person, root.clone(), true),
+            (Scope::Person, ClientPeer::UNKNOWN, false),
             (Scope::Full, ClientPeer::UNKNOWN, false),
             (Scope::Full, root, true),
         ] {
@@ -9350,7 +9435,7 @@ mod tests {
             let task = tokio::spawn(serve_connection_scoped(server, &Mock, peer, scope));
             let mut client = Client::from_stream(client);
             for (request, tenant) in [(&req, None), (&selected, Some("tenant-b"))] {
-                assert!(!person_may(request));
+                assert!(person_may(request));
                 assert!(!receive_only_may(request));
                 assert!(matches!(handle(request, &Mock), Response::Error { .. }));
                 let reply = client.request(request).await.unwrap();
@@ -9367,6 +9452,112 @@ mod tests {
             drop(client);
             task.await.unwrap().unwrap();
         }
+
+        // The person socket's person is in a remote desktop session, not at
+        // this device's own screen: refused there, and the full socket's
+        // owner is unaffected.
+        struct Away;
+        #[async_trait]
+        impl LocalApiState for Away {
+            async fn grants_pair(&self, tenant_id: Option<&str>) -> Response {
+                Mock.grants_pair(tenant_id).await
+            }
+            fn status(&self) -> NodeStatus {
+                Mock.status()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Mock.peers()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Mock.flows()
+            }
+        }
+        let person = ClientPeer {
+            uid: Some(1000),
+            ..ClientPeer::UNKNOWN
+        };
+        let root = ClientPeer {
+            uid: Some(0),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(may_pair_grants(&person, Scope::Person, &Mock).await);
+        assert!(!may_pair_grants(&person, Scope::Person, &Away).await);
+        assert!(may_pair_grants(&root, Scope::Full, &Away).await);
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_connection_scoped(
+            server,
+            &Away,
+            person,
+            Scope::Person,
+        ));
+        let mut client = Client::from_stream(client);
+        assert!(matches!(
+            client.request(&req).await.unwrap(),
+            Response::Error { .. }
+        ));
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn peer_may_pair_grants_admits_the_console_seat_without_elevation() {
+        let pair = |peer: &ClientPeer, scope, console, scm| {
+            peer_may_pair_grants(peer, scope, console, Some(0), Some("S-1-5-18"), scm)
+        };
+        // An SCM-supervised Windows install: the signed-in person's unelevated
+        // process in the active console session.
+        let seat = ClientPeer {
+            session_id: Some(1),
+            system_account: Some(false),
+            sid: Some("S-1-5-21-1001".into()),
+            elevated: Some(false),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(!peer_may_join_invitations(
+            &seat,
+            Scope::Full,
+            Some(0),
+            Some("S-1-5-18"),
+            true
+        ));
+        assert!(pair(&seat, Scope::Full, Some(1), true));
+        // Another signed-in user's session, session 0, and no console at all.
+        assert!(!pair(&seat, Scope::Full, Some(2), true));
+        assert!(!pair(&seat, Scope::Full, None, true));
+        let session_zero = ClientPeer {
+            session_id: Some(0),
+            ..seat.clone()
+        };
+        assert!(!pair(&session_zero, Scope::Full, Some(0), true));
+        // An account that could not be read fails closed.
+        let unread = ClientPeer {
+            system_account: None,
+            ..seat.clone()
+        };
+        assert!(!pair(&unread, Scope::Full, Some(1), true));
+        // SYSTEM and an elevated administrator pass as before, in any session.
+        let system = ClientPeer {
+            session_id: Some(0),
+            system_account: Some(true),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(pair(&system, Scope::Full, Some(1), true));
+        let elevated = ClientPeer {
+            session_id: Some(2),
+            elevated: Some(true),
+            ..seat.clone()
+        };
+        assert!(pair(&elevated, Scope::Full, Some(1), true));
+        // Unix: the person socket admits its person; on the daemon's own
+        // socket only root or the daemon's own account, as before.
+        let person = ClientPeer {
+            uid: Some(501),
+            ..ClientPeer::UNKNOWN
+        };
+        assert!(pair(&person, Scope::Person, None, false));
+        assert!(!pair(&person, Scope::Full, None, false));
+        assert!(!pair(&ClientPeer::UNKNOWN, Scope::Person, None, false));
+        assert!(!pair(&ClientPeer::UNKNOWN, Scope::Full, Some(1), true));
     }
 
     #[tokio::test]

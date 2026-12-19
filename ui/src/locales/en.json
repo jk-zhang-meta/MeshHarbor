@@ -4427,7 +4427,7 @@
       "title": "Browser pairing",
       "pair": "Pair browser",
       "unpair": "Unpair browser",
-      "instructions": "On your approved, untagged device, run this command for the organization shown above. Enter the code within 3 minutes. Pairing lasts up to 7 days.",
+      "instructions": "On your approved, untagged device, run this command for the organization shown above. Enter the code within 3 minutes. Pairing stays in effect until you unpair, the policy changes, or the device is removed.",
       "code": "One-time pairing code",
       "hint": "20 characters. Spaces and hyphens are optional.",
       "paired": "This browser is paired with the following device until {until}.",

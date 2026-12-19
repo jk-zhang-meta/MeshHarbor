@@ -1177,6 +1177,85 @@ async fn refreshed_io(
     result
 }
 
+/// The pairing token each organization's last paired handoff answered with,
+/// kept for this process only so later windows reuse one pairing. Keyed by
+/// server, account and organization: another account's token is never sent.
+static PAIRINGS: LazyLock<Mutex<HashMap<(String, String, String), meshharbor_localapi::Secret>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// An organization with device grants admits a remote session only from a
+/// window paired to one of the account's own devices. On that refusal this
+/// device's daemon mints a one-time code and the server redeems it with the
+/// handoff, so the window opens already paired.
+async fn paired_handoff(
+    server: &str,
+    session: &NativeSession,
+    target: &WebTarget,
+    port: u16,
+) -> anyhow::Result<user_session::Handoff> {
+    use user_session::{HandoffPairing, HandoffRefused};
+    let ask = |pairing| user_session::handoff(server, &session.access_token, target, port, pairing);
+    let WebTarget::Remote { tenant_id, .. } = target else {
+        return ask(None).await;
+    };
+    let refused = |e: &anyhow::Error| {
+        matches!(
+            e.downcast_ref::<HandoffRefused>(),
+            Some(HandoffRefused(403))
+        )
+    };
+    let key = (
+        normalize_server(server),
+        session.user.id.clone(),
+        tenant_id.clone(),
+    );
+    let known = PAIRINGS.lock().ok().and_then(|m| m.get(&key).cloned());
+    let first = match &known {
+        Some(token) => ask(Some(HandoffPairing::Token(token.expose()))).await,
+        None => ask(None).await,
+    };
+    let handoff = match first {
+        Err(e) if refused(&e) => {
+            let Some(code) = pairing_code(tenant_id).await else {
+                return Err(e);
+            };
+            // A second refusal keeps the first answer and the cached pairing:
+            // the target may be one this device is not granted, and a server
+            // before 7.13 rejects the pairing field itself.
+            match ask(Some(HandoffPairing::Code(code.expose()))).await {
+                Ok(handoff) => handoff,
+                Err(_) => return Err(e),
+            }
+        }
+        other => other?,
+    };
+    if let (Some(token), Ok(mut m)) = (&handoff.pairing_token, PAIRINGS.lock()) {
+        m.insert(key, meshharbor_localapi::Secret(token.clone()));
+    }
+    Ok(handoff)
+}
+
+/// A one-time management pairing code from this device's own daemon for
+/// `tenant_id`. `None` when the daemon is unreachable or refuses: the handoff
+/// then keeps the server's first answer.
+async fn pairing_code(tenant_id: &str) -> Option<meshharbor_localapi::Secret> {
+    let reply = crate::localapi_pool::with_client(|c| {
+        let request = meshharbor_localapi::Request::GrantsPairForTenant {
+            tenant_id: tenant_id.to_owned(),
+        };
+        Box::pin(async move { c.request(&request).await })
+    })
+    .await;
+    match reply {
+        Ok(meshharbor_localapi::Response::GrantsPair(pair)) if pair.is_valid() => Some(pair.code),
+        Ok(_) => {
+            tracing::warn!("this device's daemon did not issue a management pairing code");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub async fn prepare(
     server: &str,
     expected_device_id: Option<&str>,
@@ -1187,16 +1266,11 @@ pub async fn prepare(
     let listener = user_session::BrowserHandoff::bind()
         .await
         .map_err(|_| "Cannot bind the private account handoff listener")?;
-    let handoff = user_session::handoff(
-        server,
-        &session.access_token,
-        &target,
-        listener
-            .port()
-            .map_err(|_| "Account listener unavailable")?,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let port = listener
+        .port()
+        .map_err(|_| "Account listener unavailable")?;
+    let handoff = paired_handoff(server, &session, &target, port).await;
+    let handoff = handoff.map_err(|e| e.to_string())?;
     let url = listener.launch_url();
     let handle = listener.serve(handoff);
     tauri::async_runtime::spawn(async move {

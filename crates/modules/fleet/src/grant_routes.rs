@@ -363,13 +363,6 @@ pub async fn pair_status(
     Ok(Json(PairStatus::from_pair(pair)))
 }
 
-fn cookie(tid: ObjectId, token: &str, ttl: u32) -> String {
-    format!(
-        "{}={token}; Path=/; Max-Age={ttl}; HttpOnly; Secure; SameSite=Strict",
-        pairing::cookie_name(tid)
-    )
-}
-
 pub async fn pair(
     State(state): State<FleetState>,
     auth: AuthUser,
@@ -386,7 +379,7 @@ pub async fn pair(
         [
             (
                 header::SET_COOKIE,
-                cookie(tid, &token, pairing::PAIR_SECONDS),
+                pairing::cookie(tid, &token, pairing::PAIR_SECONDS),
             ),
             (header::CACHE_CONTROL, "no-store".into()),
         ],
@@ -404,7 +397,7 @@ pub async fn unpair(
     pairing::revoke(&state.core, tid, auth.user_id).await?;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, cookie(tid, "", 0))],
+        [(header::SET_COOKIE, pairing::cookie(tid, "", 0))],
     )
         .into_response())
 }

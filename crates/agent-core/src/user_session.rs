@@ -19,6 +19,16 @@ impl std::fmt::Display for SessionDenied {
 }
 impl std::error::Error for SessionDenied {}
 
+/// The server answered an account handoff request with this HTTP status.
+#[derive(Debug)]
+pub struct HandoffRefused(pub u16);
+impl std::fmt::Display for HandoffRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "account handoff refused (HTTP {})", self.0)
+    }
+}
+impl std::error::Error for HandoffRefused {}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UserProfile {
     pub id: String,
@@ -281,6 +291,10 @@ pub struct Handoff {
     pub ticket: String,
     pub post_url: String,
     pub expires_in: u64,
+    /// A paired handoff's pairing token. The loopback form returns it to the
+    /// server, which sets it as the account window's pairing cookie.
+    #[serde(default)]
+    pub pairing_token: Option<String>,
 }
 impl std::fmt::Debug for Handoff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -288,18 +302,39 @@ impl std::fmt::Debug for Handoff {
     }
 }
 
+/// How a remote handoff proves which of the account's devices it opens from.
+#[derive(Clone, Copy)]
+pub enum HandoffPairing<'a> {
+    /// A one-time management pairing code this device's own daemon minted for
+    /// the target's organization. The server redeems it.
+    Code(&'a str),
+    /// The pairing token an earlier paired handoff answered with.
+    Token(&'a str),
+}
+
+/// With a `pairing` the account window opens already paired to this device.
+/// A refusal is a [`HandoffRefused`] carrying the HTTP status.
 pub async fn handoff(
     server: &str,
     access_token: &str,
     target: &WebTarget,
     port: u16,
+    pairing: Option<HandoffPairing<'_>>,
 ) -> Result<Handoff> {
     target.validate()?;
     if port == 0 {
         bail!("handoff listener is not bound");
     }
+    if pairing.is_some() && !matches!(target, WebTarget::Remote { .. }) {
+        bail!("only a remote target can be paired");
+    }
     let mut body = serde_json::to_value(target)?;
     body["form_origin"] = format!("http://127.0.0.1:{port}").into();
+    match pairing {
+        Some(HandoffPairing::Code(code)) => body["pairing_code"] = code.into(),
+        Some(HandoffPairing::Token(token)) => body["pairing_token"] = token.into(),
+        None => {}
+    }
     let reply = http()?
         .post(endpoint(server, "/api/native/handoff")?)
         .bearer_auth(access_token)
@@ -308,9 +343,22 @@ pub async fn handoff(
         .await
         .context("account handoff server unavailable")?;
     if !reply.status().is_success() {
-        bail!("account handoff refused (HTTP {})", reply.status().as_u16());
+        return Err(HandoffRefused(reply.status().as_u16()).into());
     }
     let handoff: Handoff = reply.json().await.context("invalid account handoff")?;
+    // A pairing token is accepted only in answer to a pairing this call sent,
+    // and a reused token only as itself.
+    if handoff.pairing_token.as_deref().is_some_and(|token| {
+        token.len() != 64
+            || !token.bytes().all(|b| b.is_ascii_hexdigit())
+            || match pairing {
+                None => true,
+                Some(HandoffPairing::Token(sent)) => sent != token,
+                Some(HandoffPairing::Code(_)) => false,
+            }
+    }) {
+        bail!("unsafe account handoff pairing");
+    }
     // Exact route, not starts_with: even a same-host path outside this
     // deployment prefix must not receive the one-use authorization ticket.
     if reqwest::Url::parse(&handoff.post_url)? != endpoint(server, "/api/native/handoff/consume")?
@@ -439,10 +487,21 @@ fn handoff_html(handoff: &Handoff) -> String {
             .replace('"', "&quot;")
             .replace('\'', "&#39;")
     };
+    let pairing = handoff
+        .pairing_token
+        .as_deref()
+        .map(|token| {
+            format!(
+                "<input type=hidden name=pairing_token value=\"{}\">",
+                escape(token)
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "<!doctype html><meta charset=utf-8><meta name=referrer content=origin><title>Signing in to MeshHarbor</title><form method=post action=\"{}\"><input type=hidden name=ticket value=\"{}\"><noscript><button>Continue to MeshHarbor</button></noscript></form><script>document.forms[0].submit()</script>",
+        "<!doctype html><meta charset=utf-8><meta name=referrer content=origin><title>Signing in to MeshHarbor</title><form method=post action=\"{}\"><input type=hidden name=ticket value=\"{}\">{}<noscript><button>Continue to MeshHarbor</button></noscript></form><script>document.forms[0].submit()</script>",
         escape(&handoff.post_url),
-        escape(&handoff.ticket)
+        escape(&handoff.ticket),
+        pairing
     )
 }
 
@@ -520,6 +579,7 @@ mod tests {
             ticket: "fixture_ticket<'\"&".into(),
             post_url: "https://example.com/base/api/native/handoff/consume".into(),
             expires_in: 5,
+            pairing_token: Some("ab".repeat(32)),
         });
         let request =
             |host: &str| format!("GET {} HTTP/1.1\r\nHost: {host}\r\n\r\n", parsed.path());
@@ -550,6 +610,10 @@ mod tests {
         assert!(html.starts_with("HTTP/1.1 200"));
         assert!(html.contains("method=post"));
         assert!(html.contains("fixture_ticket&lt;&#39;&quot;&amp;"));
+        assert!(html.contains(&format!(
+            "<input type=hidden name=pairing_token value=\"{}\">",
+            "ab".repeat(32)
+        )));
         assert!(!html.contains("access_token"));
         assert!(!html.contains("refresh_token"));
         handle.await.unwrap().unwrap();
@@ -638,9 +702,15 @@ mod tests {
             )
             .await;
             assert!(
-                handoff(&server, "fixture_access", &WebTarget::Dashboard, 12345)
-                    .await
-                    .is_err()
+                handoff(
+                    &server,
+                    "fixture_access",
+                    &WebTarget::Dashboard,
+                    12345,
+                    None
+                )
+                .await
+                .is_err()
             );
             let request = task.await.unwrap();
             assert!(request.contains("\"purpose\":\"dashboard\""));
@@ -714,6 +784,7 @@ mod tests {
             ticket: "synthetic-ticket".into(),
             post_url: format!("http://127.0.0.1:{port}/base/api/native/handoff/consume"),
             expires_in: 30,
+            pairing_token: None,
         });
         let server_task = tokio::spawn(async move {
             let (mut stream, _) = server.accept().await.unwrap();

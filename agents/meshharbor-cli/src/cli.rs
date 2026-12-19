@@ -647,8 +647,9 @@ struct OutputFmt {
 enum GrantsAction {
     /// Print a one-time pairing code for this device. Keep it private.
     ///
-    /// Requires the daemon owner or an elevated administrator. The JSON
-    /// result contains `code` and `expires_in` (seconds).
+    /// For the person at this device's own screen, the daemon owner or an
+    /// elevated administrator. The JSON result contains `code` and
+    /// `expires_in` (seconds).
     Pair {
         /// Exact tenant ID of a local enrollment. Defaults to the primary enrollment.
         #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]

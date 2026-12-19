@@ -9,8 +9,18 @@ pub const COOKIE_PREFIX: &str = "__Host-mh_management-";
 pub fn cookie_name(tid: ObjectId) -> String {
     format!("{COOKIE_PREFIX}{tid}")
 }
+/// The pairing cookie as every route sets it. `ttl` 0 clears it.
+pub fn cookie(tid: ObjectId, token: &str, ttl: u32) -> String {
+    format!(
+        "{}={token}; Path=/; Max-Age={ttl}; HttpOnly; Secure; SameSite=Strict",
+        cookie_name(tid)
+    )
+}
 pub const CODE_SECONDS: u32 = 180;
-pub const PAIR_SECONDS: u32 = 7 * 24 * 60 * 60;
+/// A pairing lasts until it is unpaired, the policy changes, or its device or
+/// account does. 400 days is the longest lifetime browsers keep a cookie, so
+/// this is the practical meaning of "does not expire".
+pub const PAIR_SECONDS: u32 = 400 * 24 * 60 * 60;
 
 pub(super) fn digest(raw: &str) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
