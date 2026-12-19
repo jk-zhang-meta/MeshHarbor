@@ -6,6 +6,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::{DateTime, Utc};
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, Core, extractors::auth::AuthUser};
 use meshharbor_db::models::{
     DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions, User,
@@ -629,6 +630,14 @@ pub async fn create(
             "Device owner no longer belongs to its organization".into(),
         ));
     }
+    grants::require(
+        core,
+        agent.tenant_id,
+        auth.user_id,
+        device,
+        Capability::Share,
+    )
+    .await?;
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
@@ -826,18 +835,43 @@ pub async fn check(
     Json(body): Json<CheckShare>,
 ) -> Result<Json<ShareCheck>, ApiError> {
     let grant_id = oid(&id)?;
-    let access = meshharbor_core::device_share::authorize_grant(
-        &core,
-        auth.user_id,
-        grant_id,
-        body.operation()?,
-    )
-    .await?;
+    let operation = body.operation()?;
+    let access =
+        meshharbor_core::device_share::authorize_grant(&core, auth.user_id, grant_id, operation)
+            .await?;
+    // Match the live service gates using the recipient's authenticated
+    // identity. A share does not delegate the owner's trusted source.
+    if !matches!(operation, DeviceShareOperation::TcpConnect(_)) {
+        let ceiling = grants::access(
+            &core,
+            access.grant.tenant_id,
+            auth.user_id,
+            None,
+            access.grant.device_id,
+        )
+        .await;
+        if !permits_shared_operation(ceiling, operation) {
+            return Err(grants::denied());
+        }
+    }
     Ok(Json(ShareCheck {
         authorized: true,
         device_id: access.grant.device_id.to_hex(),
         grant_revision: access.grant.revision,
     }))
+}
+
+fn permits_shared_operation(ceiling: grants::Access, operation: DeviceShareOperation) -> bool {
+    use DeviceShareOperation::*;
+    match operation {
+        Ssh => ceiling.allows(Capability::Ssh),
+        DesktopView => ceiling.allows(Capability::DesktopView),
+        DesktopControl => {
+            ceiling.allows(Capability::DesktopView) && ceiling.allows(Capability::DesktopControl)
+        }
+        FilesRead | FilesWrite => ceiling.allows(Capability::Files),
+        TcpConnect(_) => true,
+    }
 }
 #[cfg(test)]
 mod tests {

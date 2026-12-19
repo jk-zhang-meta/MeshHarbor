@@ -363,6 +363,14 @@ pub async fn make_permanent(
         "MANAGE_AGENTS",
     )
     .await?;
+    meshharbor_core::grants::require(
+        &state.core,
+        tid,
+        auth.user_id,
+        aid,
+        meshharbor_core::grants::Capability::Manage,
+    )
+    .await?;
     let agent = state
         .fleet
         .agents

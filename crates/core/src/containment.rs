@@ -25,6 +25,7 @@ use meshharbor_services::dao::{
 };
 use serde::Deserialize;
 
+use crate::grants::{self, Capability};
 use crate::{ApiError, Core};
 
 const HOST_FAMILY_BOUND: usize = 100;
@@ -324,6 +325,36 @@ async fn collect_host_family_agent_ids_on(
     Ok(out)
 }
 
+// Keep the single-device and policy inventory lookups consistent even before
+// a sibling's persisted containment flag has been reconciled.
+const EXPOSED_MACHINE_IDS: &str = "
+    SELECT DISTINCT s.machine_id FROM agents s
+    WHERE s.machine_id = ANY($1) AND s.deleted_at IS NULL
+    AND (
+        s.external_contained = TRUE
+        OR EXISTS (
+            SELECT 1 FROM device_share_grants g
+            WHERE g.device_id = s.id
+              AND g.revoked_at IS NULL
+              AND g.created_at <= $2
+              AND g.expires_at > $2
+        )
+        OR EXISTS (
+            SELECT 1 FROM device_invites di
+            WHERE (
+                di.agent_id = s.id
+                OR di.staged_agent_id = s.id
+                OR di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', s.id))
+            )
+            AND (
+                (di.state IN ('enrolled', 'redeemed') AND di.access_until > $2)
+                OR di.revocation_pending = TRUE
+                OR di.activation_pending = TRUE
+                OR di.removal_pending = TRUE
+            )
+        )
+    )";
+
 /// Fail-closed check for whether `agent_id` is currently externally contained
 /// (`DeviceTrust::ReceiveOnly`).
 ///
@@ -401,43 +432,13 @@ pub async fn is_agent_contained(
         .map_err(|_| storage_unavailable(err_msg))?;
     let trimmed_mid = machine_id.trim();
     if !trimmed_mid.is_empty() {
-        let sibling_exposed: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 \
-                 FROM agents s \
-                 WHERE s.machine_id = $1 \
-                   AND s.deleted_at IS NULL \
-                   AND ( \
-                       s.external_contained = TRUE \
-                       OR EXISTS ( \
-                           SELECT 1 FROM device_share_grants g \
-                           WHERE g.device_id = s.id \
-                             AND g.revoked_at IS NULL \
-                             AND g.created_at <= $2 \
-                             AND g.expires_at > $2 \
-                       ) \
-                       OR EXISTS ( \
-                           SELECT 1 FROM device_invites di \
-                           WHERE ( \
-                               di.agent_id = s.id \
-                               OR di.staged_agent_id = s.id \
-                               OR di.hosts @> jsonb_build_array(jsonb_build_object('agent_id', s.id)) \
-                           ) \
-                           AND ( \
-                               (di.state IN ('enrolled', 'redeemed') AND di.access_until > $2) \
-                               OR di.revocation_pending = TRUE \
-                               OR di.activation_pending = TRUE \
-                               OR di.removal_pending = TRUE \
-                           ) \
-                       ) \
-                   ) \
-             )",
-        )
-        .bind(trimmed_mid)
-        .bind(now)
-        .fetch_one(pool)
-        .await
-        .map_err(|_| storage_unavailable(err_msg))?;
+        let sibling_exposed = sqlx::query_scalar::<_, String>(EXPOSED_MACHINE_IDS)
+            .bind([trimmed_mid])
+            .bind(now)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| storage_unavailable(err_msg))?
+            .is_some();
         if sibling_exposed {
             return Ok(true);
         }
@@ -594,21 +595,13 @@ pub async fn contained_agents_in_tenant(
     // Cross-tenant sibling containment via shared non-empty `machine_id`.
     if !uncontained_machines.is_empty() {
         let mids: Vec<String> = uncontained_machines.keys().cloned().collect();
-        let contained_mids = sqlx::query(
-            "SELECT DISTINCT machine_id \
-             FROM agents \
-             WHERE machine_id = ANY($1) \
-               AND deleted_at IS NULL \
-               AND external_contained = TRUE",
-        )
-        .bind(&mids)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| storage_unavailable(err_msg))?;
-        for r in contained_mids {
-            let mid: String = r
-                .try_get("machine_id")
-                .map_err(|_| storage_unavailable(err_msg))?;
+        let contained_mids = sqlx::query_scalar::<_, String>(EXPOSED_MACHINE_IDS)
+            .bind(&mids)
+            .bind(now)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| storage_unavailable(err_msg))?;
+        for mid in contained_mids {
             if let Some(aids) = uncontained_machines.get(&mid) {
                 for aid in aids {
                     if let Some(f) = facts.get_mut(aid) {
@@ -1202,6 +1195,28 @@ fn order_pairs_seed_first_dedup(
     deduped
 }
 
+/// A single host can have both managed and legacy enrollments. Authorize
+/// each live device in its own tenant, before holding row locks or a pooled
+/// transaction: live grant evaluation performs its own containment reads.
+async fn authorize_restoration(
+    core: &Core,
+    seed_agent_id: ObjectId,
+    actor: ObjectId,
+) -> Result<HashSet<(ObjectId, ObjectId)>, ApiError> {
+    let ids = collect_host_family_agent_ids(core, seed_agent_id).await?;
+    let pairs: Vec<(ObjectId, ObjectId)> = sqlx::query_as(
+        "SELECT id, tenant_id FROM agents WHERE id = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(&ids)
+    .fetch_all(core.db.pool())
+    .await
+    .map_err(|_| storage_unavailable("Could not verify device host-family membership"))?;
+    for &(aid, tid) in &pairs {
+        grants::require(core, tid, actor, aid, Capability::Manage).await?;
+    }
+    Ok(pairs.into_iter().collect())
+}
+
 /// Atomically restore external trust across `seed_agent_id` and ALL eligible
 /// contained siblings in its physical `host_family` inside ONE PostgreSQL
 /// transaction holding ascending-`id` `FOR UPDATE` row locks.
@@ -1218,6 +1233,7 @@ pub async fn restore_host_family_trust(
     is_platform_admin: bool,
     now: DateTime<Utc>,
 ) -> Result<HostFamilyTrustRestoreResult, ApiError> {
+    let authorized = authorize_restoration(core, seed_agent_id, caller_user_id).await?;
     let (mut tx, family_ids, locked_members) =
         begin_locked_host_family_tx(core, seed_agent_id).await?;
     let check_now = now.max(now_ms_truncated());
@@ -1231,6 +1247,17 @@ pub async fn restore_host_family_trust(
         has_active_exposure,
         &locked_members,
     )?;
+    // This includes all live siblings (including epoch-only writes). Reject
+    // an expanding or re-bound family instead of mutating an unchecked row.
+    if !plan
+        .refresh_pairs
+        .iter()
+        .all(|pair| authorized.contains(pair))
+    {
+        return Err(ApiError::Conflict(
+            "Device enrollments changed during trust restoration; retry".into(),
+        ));
+    }
 
     let updated_pairs =
         AgentDao::restore_external_trust_batch_on(&mut *tx, &plan.batch_update_ids, check_now)

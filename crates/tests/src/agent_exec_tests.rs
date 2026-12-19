@@ -10,6 +10,8 @@
 //! by some other route into the push would pass every unit test and fail
 //! here.
 
+mod management_grants;
+
 use crate::fixtures::test_app::TestApp;
 use meshharbord::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
@@ -757,7 +759,7 @@ async fn long_output_is_capped_and_flagged() {
 
 #[tokio::test]
 async fn invitation_consent_default_runs_exec_without_an_approval() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_with_settings(|s| s.auth.native_device_invite_enabled = true).await;
     let seeded = app.seed_tenant("invite-exec-consent").await;
     let mut cfg = enrol(&app, &seeded, "invite-exec-consent").await;
     cfg.exec_enabled = true;
@@ -766,18 +768,18 @@ async fn invitation_consent_default_runs_exec_without_an_approval() {
     wait_online(&app, &seeded, &cfg.agent_id).await;
     set_org_exec(&app, &seeded, true).await;
     set_device_policy(&app, &seeded, &cfg.agent_id, json!({"mode":"on"})).await;
-    let fleet = app.state.fleet();
-    let aid = meshharbor_id::ObjectId::parse_str(&cfg.agent_id).unwrap();
-    let agent = fleet.agents.find_by_id(aid).await.unwrap();
-    meshharbor_mod_fleet::device_invite::create_bound(
-        fleet,
-        agent.tenant_id,
-        meshharbor_id::ObjectId::parse_str(&seeded.admin.id).unwrap(),
-        &agent,
-        3600,
-        vec![],
+    app.auth_post(
+        &format!(
+            "/api/tenant/{}/agent/{}/temporary",
+            seeded.tenant_id, cfg.agent_id
+        ),
+        &seeded.admin.access_token,
     )
+    .json(&json!({"duration_secs":3600}))
+    .send()
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap();
     let out = run_exec(
         &app,

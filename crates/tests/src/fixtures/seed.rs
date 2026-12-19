@@ -245,8 +245,14 @@ impl TestApp {
         }
     }
 
-    /// Seed a full tenant with admin + member users, and 3 rooms.
+    /// Most integration tests exercise a fleet tenant. Creating chat rooms
+    /// requires a separate API which the access profile does not mount.
     pub async fn seed_tenant(&self, slug: &str) -> SeededTenant {
+        self.seed_tenant_users(slug).await
+    }
+
+    /// Only tests which explicitly rely on the legacy room API use this fixture.
+    pub async fn seed_tenant_with_rooms(&self, slug: &str) -> SeededTenant {
         let mut seeded = self.seed_tenant_users(slug).await;
         let tenant_id = seeded.tenant_id.clone();
         let admin = &seeded.admin;

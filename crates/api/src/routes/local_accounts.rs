@@ -11,6 +11,7 @@ use axum::{
     extract::{Path, State},
 };
 use meshharbor_id::ObjectId;
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::device_share::valid_share_account;
 use meshharbor_remote_control::{
@@ -51,6 +52,15 @@ async fn owned_device(state: &AppState, auth: &AuthUser, id: &str) -> Result<Age
     }
     let owner = state.users.find_by_id(auth.user_id).await?;
     meshharbor_core::admission::require_user(state, &owner, None)?;
+    // Both list and create are RPCs issued to the device.
+    grants::require(
+        &state.core,
+        agent.tenant_id,
+        auth.user_id,
+        id,
+        Capability::Manage,
+    )
+    .await?;
     if !matches!(agent.os, OsKind::Linux | OsKind::Macos) {
         return Err(ApiError::BadRequest(
             "Choosing an account for SSH sharing is available on Linux and macOS devices".into(),

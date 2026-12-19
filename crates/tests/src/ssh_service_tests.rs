@@ -137,6 +137,21 @@ async fn claim(app: &TestApp, service: &str, grant_id: &str) -> reqwest::Respons
         .unwrap()
 }
 
+async fn lease_request(
+    app: &TestApp,
+    service: &str,
+    grant_id: &str,
+    check_only: bool,
+) -> reqwest::Response {
+    app.auth_post(
+        &format!("/api/agent/service/ssh/{grant_id}/claim?lease=true&check_only={check_only}"),
+        service,
+    )
+    .send()
+    .await
+    .unwrap()
+}
+
 /// FR-90 P3-8-2a — a claim from a service that holds an agent session's
 /// grant to one command, as its build says on every claim.
 async fn claim_holding_one_command(
@@ -252,6 +267,17 @@ async fn device(
         "the service publishes its endpoint"
     );
 
+    let ws = connect_worker(app, machine, &token, rpc).await;
+    wait_agent_online(app, seeded, &agent_id).await;
+    Device {
+        agent_id,
+        token,
+        service,
+        ws,
+    }
+}
+
+async fn connect_worker(app: &TestApp, machine: &str, token: &str, rpc: &[&str]) -> AgentWs {
     let url = format!(
         "ws://{}/ws?token={}&role=agent",
         app.addr,
@@ -280,13 +306,7 @@ async fn device(
     ))
     .await
     .unwrap();
-    wait_agent_online(app, seeded, &agent_id).await;
-    Device {
-        agent_id,
-        token,
-        service,
-        ws,
-    }
+    ws
 }
 
 /// `POST …/agent/{id}/ssh` as the admin. Retries only the window in which the
@@ -319,21 +339,513 @@ async fn request_session(app: &TestApp, seeded: &SeededTenant, agent_id: &str) -
 
 /// Read frames until the server pushes a grant; returns the frame.
 async fn next_grant(ws: &mut AgentWs) -> Value {
+    next_ssh_frame(ws, "rc:ssh.grant").await
+}
+
+async fn next_ssh_frame(ws: &mut AgentWs, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let frame = tokio::time::timeout(left, ws.next())
             .await
-            .expect("no rc:ssh.grant within 10 s")
+            .unwrap_or_else(|_| panic!("no {kind} within 10 s"))
             .expect("agent socket closed")
             .expect("agent socket error");
         if let Message::Text(t) = frame {
             let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
-            if v["t"] == "rc:ssh.grant" {
+            if v["t"] == kind {
                 return v;
             }
         }
     }
+}
+
+async fn report_session(target: &mut AgentWs, grant: &Value, kind: &str) {
+    let frame = json!({
+        "t": "rc:ssh.activity", "grant_id": grant["grant_id"],
+        "caller": grant["caller"], "kind": kind, "allowed": true,
+    });
+    target
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn send_cli_ssh(origin: &mut AgentWs, target: &Device) {
+    let request = json!({
+        "t": "rc:ssh.request", "request_id": ObjectId::new().to_hex(),
+        "target": target.agent_id, "public_key": session_key(),
+    });
+    origin
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn enable_ssh_origin(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    origin: &Device,
+) -> reqwest::StatusCode {
+    app.auth_put(
+        &format!(
+            "/api/tenant/{}/agent/{}/ssh-policy",
+            seeded.tenant_id, origin.agent_id
+        ),
+        &seeded.admin.access_token,
+    )
+    .json(
+        &json!({"mode":"on", "account_mode":"daemon", "consent_mode":"auto", "can_originate":true}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .status()
+}
+
+async fn allow_ssh_source(app: &TestApp, seeded: &SeededTenant, source: &str, other: &str) {
+    let policy = json!({
+        "groups": {}, "tags": {}, "postures": {},
+        "grants": [{
+            "src": [format!("device:{source}")], "dst": ["autogroup:devices"], "app": ["ssh"]
+        }],
+        "tests": [
+            {"user_id": seeded.admin.id, "device_id": source, "target_id": other, "app": "ssh", "allow": true},
+            {"user_id": seeded.admin.id, "device_id": other, "target_id": source, "app": "ssh", "allow": false}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO management_grants (tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)
+         ON CONFLICT (tenant_id) DO UPDATE SET revision = management_grants.revision + 1,
+             policy = EXCLUDED.policy",
+    )
+    .bind(&seeded.tenant_id)
+    .bind(policy)
+    .bind(&seeded.admin.id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn managed_ssh_checks_the_initiator_on_admission_and_each_transfer_lease() {
+    use meshharbor_mod_network::routes::agent_ssh::revalidate_bulk_v3_request;
+    use meshharbor_remote_control::models::SshDenyReason;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("sshgrants").await;
+    enable_org_ssh(&app, &seeded).await;
+    let mut origin = device(
+        &app,
+        &seeded,
+        "SOURCE",
+        "100.64.0.61",
+        "daemon",
+        "system",
+        WORKER_ONLY,
+    )
+    .await;
+    let mut target = device(
+        &app,
+        &seeded,
+        "TARGET",
+        "100.64.0.62",
+        "daemon",
+        "system",
+        &["exec", "ssh", "ssh-consent", "ssh-grant-ack", "ssh-resume"],
+    )
+    .await;
+    assert_eq!(enable_ssh_origin(&app, &seeded, &origin).await, 200);
+    sqlx::query("UPDATE tenants SET settings = settings || $1 WHERE id = $2")
+        .bind(json!({"offline_access":true}))
+        .bind(&seeded.tenant_id)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+
+    // Legacy and managed cases have identical devices, account and SSH policy.
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let legacy = next_grant(&mut target.ws).await;
+    send_ack(&mut target.ws, legacy["grant_id"].as_str().unwrap(), None).await;
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert!(reply["offline_cap"].is_string());
+    assert_eq!(reply["resume"], true);
+    for kind in ["session_open", "detached", "session_close"] {
+        report_session(&mut target.ws, &legacy, kind).await;
+    }
+
+    allow_ssh_source(&app, &seeded, &origin.agent_id, &target.agent_id).await;
+    // A detached legacy PTY must lose its original key even if the new
+    // policy would allow the same origin to request a *new* grant.
+    let revoked = next_ssh_frame(&mut target.ws, "rc:ssh.revoke").await;
+    assert_eq!(revoked["scope"], "session");
+    assert_eq!(revoked["sid"], legacy["grant_id"]);
+    let denied = request_session(&app, &seeded, &target.agent_id).await;
+    assert_eq!(denied["error"], SshDenyReason::CallerNotAllowed.message());
+    assert!(denied["grant_id"].is_null());
+    assert_eq!(enable_ssh_origin(&app, &seeded, &origin).await, 403);
+    let settings = format!("/api/tenant/{}/ssh-settings", seeded.tenant_id);
+    assert_eq!(
+        app.auth_put(&settings, &seeded.admin.access_token)
+            .json(&json!({"remote_ssh_enabled":false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let managed = next_grant(&mut target.ws).await;
+    assert_ne!(managed["resume_allowed"], true);
+    let key = managed["grant_id"].as_str().unwrap();
+    send_ack(&mut target.ws, key, None).await;
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(reply["grant_id"], key);
+    assert!(reply["offline_cap"].is_null());
+    assert_ne!(reply["resume"], true);
+    let bulk = &reply["bulk_v3_grant"];
+    let tenant = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let destination = ObjectId::parse_str(&target.agent_id).unwrap();
+    let renew = |resume| {
+        revalidate_bulk_v3_request(
+            app.state.network(),
+            tenant,
+            destination,
+            key,
+            bulk["grant_token"].as_str().unwrap(),
+            &origin.agent_id,
+            &target.agent_id,
+            bulk["policy_epoch"].as_u64().unwrap(),
+            resume,
+        )
+    };
+    assert!(renew(false).await.allowed);
+
+    // Withdrawing permission during the ACK window also withdraws just the
+    // in-flight ephemeral key from the target.
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let pending = next_grant(&mut target.ws).await;
+    // A renewal from the now-authorized destination must still evaluate
+    // the original source, for both an active lease and a resume.
+    allow_ssh_source(&app, &seeded, &target.agent_id, &origin.agent_id).await;
+    send_ack(&mut target.ws, pending["grant_id"].as_str().unwrap(), None).await;
+    // The ACK fence and the live session check may race. Both grants have
+    // to be revoked precisely, including the one already acknowledged.
+    let mut waiting = vec![managed["grant_id"].clone(), pending["grant_id"].clone()];
+    while !waiting.is_empty() {
+        let revoked = next_ssh_frame(&mut target.ws, "rc:ssh.revoke").await;
+        assert_eq!(revoked["scope"], "session");
+        let index = waiting.iter().position(|id| id == &revoked["sid"]).unwrap();
+        waiting.swap_remove(index);
+    }
+    let refused = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert!(refused["grant_id"].is_null());
+    for resume in [false, true] {
+        let refused = renew(resume).await;
+        assert!(!refused.allowed);
+        assert!(refused.grant.is_none());
+    }
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let refused = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(refused["error"], SshDenyReason::CallerNotAllowed.message());
+    assert!(refused["grant_id"].is_null());
+}
+
+async fn managed_pair(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    target_rpc: &[&str],
+) -> (Device, Device) {
+    enable_org_ssh(app, seeded).await;
+    let origin = device(
+        app,
+        seeded,
+        "SOURCE",
+        "100.64.0.61",
+        "daemon",
+        "system",
+        WORKER_ONLY,
+    )
+    .await;
+    let target = device(
+        app,
+        seeded,
+        "TARGET",
+        "100.64.0.62",
+        "daemon",
+        "system",
+        target_rpc,
+    )
+    .await;
+    assert_eq!(enable_ssh_origin(app, seeded, &origin).await, 200);
+    allow_ssh_source(app, seeded, &origin.agent_id, &target.agent_id).await;
+    (origin, target)
+}
+
+#[tokio::test]
+async fn managed_ssh_keeps_an_acked_key_while_audit_is_blocked() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("sshslow").await;
+    let (mut origin, mut target) = managed_pair(&app, &seeded, WORKER_ONLY).await;
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let grant = next_grant(&mut target.ws).await;
+    let key = grant["grant_id"].as_str().unwrap();
+    // Hold only this fixture's audit inserts across a full authorization
+    // poll. At this point no live monitoring row can be published yet.
+    let mut barrier = app.db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE ssh_audit IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    send_ack(&mut target.ws, key, None).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='ssh_audit'::regclass
+             AND mode='RowExclusiveLock' AND NOT granted)",
+        )
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ACK must have reached the pending audit insert");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            next_ssh_frame(&mut target.ws, "rc:ssh.revoke")
+        )
+        .await
+        .is_err()
+    );
+    barrier.rollback().await.unwrap();
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(reply["grant_id"], key);
+}
+
+#[tokio::test]
+async fn managed_ssh_after_control_reconnect_still_fences_the_original_shell() {
+    check_control_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn managed_ssh_replays_withdrawal_when_proof_expires_between_pods() {
+    check_control_reconnect(true).await;
+}
+
+async fn check_control_reconnect(expire_in_gap: bool) {
+    let (first, second) = TestApp::spawn_pair(|_| {}).await;
+    let seeded = first.seed_tenant("sshmove").await;
+    let (mut origin, mut target) = managed_pair(&first, &seeded, WORKER_ONLY).await;
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let grant = next_grant(&mut target.ws).await;
+    let key = grant["grant_id"].as_str().unwrap();
+    send_ack(&mut target.ws, key, None).await;
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(reply["grant_id"], key);
+    report_session(&mut target.ws, &grant, "session_open").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let aid = ObjectId::parse_str(&target.agent_id).unwrap();
+    let hub = &first.state.fleet().rc_hub;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub
+            .get_live_ssh(tid, key)
+            .is_none_or(|s| s.phase != "active")
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first pod must observe an active shell");
+    // Age the durable proof beyond the five-minute command lifetime. The
+    // shell's authorization must still cover the rest of its session budget.
+    let valid = sqlx::query_scalar::<_, bool>(
+        "UPDATE management_claims SET expires_at=expires_at-interval '301 seconds'
+         WHERE tenant_id=$1 AND target_id=$2 AND capability='Ssh' AND request_id=$3
+         RETURNING expires_at > now()",
+    )
+    .bind(tid)
+    .bind(aid)
+    .bind(key)
+    .fetch_one(first.db.pool())
+    .await
+    .unwrap();
+    assert!(valid);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            next_ssh_frame(&mut target.ws, "rc:ssh.revoke")
+        )
+        .await
+        .is_err()
+    );
+    // End only the control connection. No SessionClose was reported.
+    target.ws.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub.is_agent_online(aid) || hub.get_live_ssh(tid, key).is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("departed worker must disappear from the first monitor");
+    let expire = || async {
+        let expired = sqlx::query(
+            "UPDATE management_claims SET expires_at=now()-interval '1 second'
+             WHERE tenant_id=$1 AND target_id=$2 AND capability='Ssh' AND request_id=$3",
+        )
+        .bind(tid)
+        .bind(aid)
+        .bind(key)
+        .execute(second.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(expired.rows_affected(), 1);
+    };
+    if expire_in_gap {
+        // Leave both hubs empty for a complete authorization poll. A
+        // one-shot withdrawal at that point reaches neither control socket.
+        expire().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!hub.is_agent_online(aid));
+        assert!(!second.state.fleet().rc_hub.is_agent_online(aid));
+    }
+    target.ws = connect_worker(&second, "TARGET", &target.token, WORKER_ONLY).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !second.state.fleet().rc_hub.is_agent_online(aid) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("worker must reconnect on the second pod");
+    if !expire_in_gap {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                next_ssh_frame(&mut target.ws, "rc:ssh.revoke")
+            )
+            .await
+            .is_err()
+        );
+        expire().await;
+    }
+    let revoked = next_ssh_frame(&mut target.ws, "rc:ssh.revoke").await;
+    assert_eq!(revoked["scope"], "session");
+    assert_eq!(revoked["sid"], key);
+}
+
+#[tokio::test]
+async fn managed_ssh_withdraws_acknowledged_shell_on_origin_permission_loss() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("sshlease").await;
+    let (mut origin, mut target) = managed_pair(&app, &seeded, WORKER_ONLY).await;
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let grant = next_grant(&mut target.ws).await;
+    let key = grant["grant_id"].as_str().unwrap();
+    send_ack(&mut target.ws, key, None).await;
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(reply["grant_id"], key);
+    report_session(&mut target.ws, &grant, "session_open").await;
+    // Wait through one normal poll. An unconditional disconnect after any
+    // successful ACK must fail this test too.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            next_ssh_frame(&mut target.ws, "rc:ssh.revoke")
+        )
+        .await
+        .is_err()
+    );
+    // Leave the grant policy untouched, change only the origin's SSH gate.
+    sqlx::query(
+        "UPDATE agents SET ssh_policy=jsonb_set(ssh_policy,'{can_originate}','false')
+         WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(&seeded.tenant_id)
+    .bind(&origin.agent_id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+    let revoked = next_ssh_frame(&mut target.ws, "rc:ssh.revoke").await;
+    assert_eq!(revoked["scope"], "session");
+    assert_eq!(revoked["sid"], key);
+}
+
+#[tokio::test]
+async fn managed_ssh_service_rechecks_the_initiator_before_claiming() {
+    let (app, other) = TestApp::spawn_pair(|_| {}).await;
+    let seeded = app.seed_tenant("sshclaim").await;
+    let (mut origin, mut target) = managed_pair(&app, &seeded, SERVICE_CAPABLE).await;
+
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let granted = next_grant(&mut target.ws).await;
+    assert_eq!(granted["via_service"], true);
+    let key = granted["grant_id"].as_str().unwrap();
+    // An old SYSTEM service cannot withdraw a claimed key.
+    assert_eq!(claim(&app, &target.service, key).await.status(), 426);
+    assert_eq!(
+        lease_request(&app, &target.service, key, true)
+            .await
+            .status(),
+        404,
+        "a lease check can never claim a pending grant"
+    );
+    let claim_reply = lease_request(&app, &target.service, key, false).await;
+    assert_eq!(claim_reply.status(), 200);
+    assert_eq!(claim_reply.json::<Value>().await.unwrap()["lease"], true);
+    let proof_covers_session: bool = sqlx::query_scalar(
+        "SELECT expires_at >= now() + interval '12 hours' FROM management_claims
+         WHERE tenant_id=$1 AND target_id=$2 AND capability='Ssh' AND request_id=$3",
+    )
+    .bind(&seeded.tenant_id)
+    .bind(&target.agent_id)
+    .bind(key)
+    .fetch_one(app.db.pool())
+    .await
+    .unwrap();
+    assert!(proof_covers_session);
+    let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert_eq!(reply["grant_id"], key);
+    assert_eq!(reply["host_pubkey"], service_key());
+    assert_eq!(
+        lease_request(&app, &origin.service, key, true)
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        lease_request(&other, &target.service, key, true)
+            .await
+            .status(),
+        204
+    );
+    let active = key;
+
+    send_cli_ssh(&mut origin.ws, &target).await;
+    let pending = next_grant(&mut target.ws).await;
+    let key = pending["grant_id"].as_str().unwrap();
+    allow_ssh_source(&app, &seeded, &target.agent_id, &origin.agent_id).await;
+    assert_eq!(
+        lease_request(&other, &target.service, active, true)
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        lease_request(&app, &target.service, key, false)
+            .await
+            .status(),
+        404
+    );
+    send_ack(&mut target.ws, key, Some("ssh_disabled")).await;
+    let refused = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
+    assert!(refused["grant_id"].is_null());
+    assert!(refused["error"].is_string());
+    let revoked = next_ssh_frame(&mut target.ws, "rc:ssh.revoke").await;
+    assert_eq!(revoked["scope"], "session");
+    assert_eq!(revoked["sid"], active);
 }
 
 async fn send_ack(ws: &mut AgentWs, grant_id: &str, refused: Option<&str>) {

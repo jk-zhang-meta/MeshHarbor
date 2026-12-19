@@ -360,7 +360,10 @@ async fn maybe_mint_ssh_offline_cap(
         return None;
     }
     let tenant = state.core.tenants.find_by_id(tenant_id).await.ok()?;
-    if !tenant.settings.offline_access {
+    // Offline capabilities cannot observe a later change in the allowed sources.
+    if !tenant.settings.offline_access
+        || meshharbor_core::grants::configured(&state.core, tenant_id).await
+    {
         return None;
     }
     let origin_node = state

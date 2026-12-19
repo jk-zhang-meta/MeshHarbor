@@ -115,6 +115,7 @@ pub struct OverlayCaches {
     last_published_tenant_auth_rev: DashMap<ObjectId, u64>,
     tenant_refan_locks: DashMap<ObjectId, Arc<tokio::sync::Mutex<()>>>,
     receiver_retry_inflight: DashSet<ObjectId>,
+    grants_retry_inflight: DashSet<ObjectId>,
 }
 
 const RELAY_REQ_RATE_PER_SEC: f64 = 10.0;
@@ -169,6 +170,7 @@ impl OverlayCaches {
             last_published_tenant_auth_rev: DashMap::new(),
             tenant_refan_locks: DashMap::new(),
             receiver_retry_inflight: DashSet::new(),
+            grants_retry_inflight: DashSet::new(),
         }
     }
 
@@ -198,6 +200,7 @@ impl OverlayCaches {
             last_published_tenant_auth_rev: DashMap::new(),
             tenant_refan_locks: DashMap::new(),
             receiver_retry_inflight: DashSet::new(),
+            grants_retry_inflight: DashSet::new(),
         }
     }
 
@@ -2621,7 +2624,7 @@ async fn handle_overlay_join(
 
 /// FR-139 — compute `(offline_cap_keys, offline_caps_not_before_ms,
 /// offline_max_age_s)` for an `OverlayNetworkInfo` snapshot. Returns empty
-/// keys whenever `TenantSettings::offline_access` is off (the default).
+/// keys when offline access is off or management requires an online check.
 async fn offline_cap_netmap_fields(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -2637,7 +2640,9 @@ async fn offline_cap_netmap_fields(
     else {
         return (Vec::new(), None, None);
     };
-    if !tenant.settings.offline_access {
+    if !tenant.settings.offline_access
+        || meshharbor_core::grants::configured(&state.core, tenant_id).await
+    {
         return (Vec::new(), tenant.settings.offline_caps_not_before_ms, None);
     }
     (
@@ -6616,6 +6621,26 @@ async fn publish_and_refan_tenant_authority_inner(
             .await
             .unwrap_or(1)
     };
+    let ok = publish_and_refan_at_revision(
+        state,
+        tenant_id,
+        auth_revision,
+        reason,
+        agent_id,
+        coalesce_same_revision,
+    )
+    .await;
+    (auth_revision, ok)
+}
+
+async fn publish_and_refan_at_revision(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    auth_revision: u64,
+    reason: &str,
+    agent_id: Option<ObjectId>,
+    coalesce_same_revision: bool,
+) -> bool {
     state
         .overlay_caches
         .record_tenant_auth_rev(tenant_id, auth_revision);
@@ -6700,7 +6725,58 @@ async fn publish_and_refan_tenant_authority_inner(
         }
     };
     cleanup_tenant_refan_lock(state, tenant_id, refan_lock);
-    (auth_revision, all_ok)
+    all_ok
+}
+
+/// A management policy can remove the offline verification keys. A peer
+/// delta has no network fields, so every pod must also send a full map.
+pub(crate) async fn on_management_grants_changed(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> anyhow::Result<()> {
+    let revision = state.overlay_networks.bump_auth_revision(tenant_id).await?;
+    let published =
+        publish_and_refan_at_revision(state, tenant_id, revision, "management_grants", None, false)
+            .await;
+    // Always attempt local delivery even when the cluster publication failed.
+    let delivered = refresh_management_grants(state, tenant_id).await;
+    anyhow::ensure!(
+        published && delivered,
+        "management grant propagation failed"
+    );
+    Ok(())
+}
+
+async fn refresh_management_grants(state: &NetworkState, tenant_id: ObjectId) -> bool {
+    state.core.control_cache.tenants.invalidate(&tenant_id);
+    if repush_full_netmap_for_tenant_checked(state, tenant_id).await {
+        return true;
+    }
+    warn!(%tenant_id, "overlay: failed to deliver management grant netmaps");
+    // A subscriber cannot report failure back to the original HTTP request.
+    // Retry outside the shared control receiver, once per tenant on this pod.
+    if state.overlay_caches.grants_retry_inflight.insert(tenant_id) {
+        let state = state.clone();
+        tokio::spawn(async move {
+            for delay in [1, 2, 4, 8, 16] {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                invalidate_tenant_overlay_caches(&state, tenant_id);
+                if repush_full_netmap_for_tenant_checked(&state, tenant_id).await {
+                    state
+                        .overlay_caches
+                        .grants_retry_inflight
+                        .remove(&tenant_id);
+                    return;
+                }
+            }
+            state
+                .overlay_caches
+                .grants_retry_inflight
+                .remove(&tenant_id);
+            warn!(%tenant_id, "overlay: management grant netmap retries exhausted");
+        });
+    }
+    false
 }
 
 /// B3 — apply an `overlay_policy_sync` control event received from another
@@ -6846,6 +6922,8 @@ pub async fn apply_policy_sync_ctrl(state: &NetworkState, ctrl: &serde_json::Val
             repush_full_netmap_for_agent(state, tid, aid).await;
         } else if reason == "network_zones_updated" {
             repush_full_netmap_for_tenant(state, tid).await;
+        } else if reason == "management_grants" && !refresh_management_grants(state, tid).await {
+            return;
         }
     }
     debug!(%tid, auth_revision, reason,
@@ -11003,31 +11081,41 @@ pub async fn repush_full_netmap_for_agent(
 /// `block_list`, `name_projections`, `offline_caps`) once outside the per-node
 /// loop (`P2-12`).
 pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: ObjectId) {
-    let Ok(Some(network)) = find_overlay_network_cached(state, tenant_id).await else {
-        return;
+    if !repush_full_netmap_for_tenant_checked(state, tenant_id).await {
+        warn!(%tenant_id, "overlay: incomplete tenant full-netmap refresh");
+    }
+}
+
+async fn repush_full_netmap_for_tenant_checked(state: &NetworkState, tenant_id: ObjectId) -> bool {
+    let network = match find_overlay_network_cached(state, tenant_id).await {
+        Ok(Some(network)) => network,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
-    let Some(network_id) = network.id else { return };
+    let Some(network_id) = network.id else {
+        return false;
+    };
     let now = now_ms_truncated();
     let Ok(all) = state
         .overlay_nodes
         .list_active_in_network(tenant_id, network_id)
         .await
     else {
-        return;
+        return false;
     };
     let all: Vec<_> = all
         .into_iter()
         .filter(|n| n.is_key_authorized_at(now))
         .collect();
     if all.is_empty() {
-        return;
+        return true;
     }
     let iso = business_isolation::mode(state);
     let lines = business_isolation::lines(state, iso, tenant_id).await;
     if lines.restricted_read_failed
         || (lines.roles_read_failed && iso == business_isolation::Mode::Enforce)
     {
-        return;
+        return false;
     }
     let reach = reachability(state, &all).await;
     let peer_sources = match try_resolve_peer_sources_batch(state, tenant_id, &all).await {
@@ -11038,7 +11126,7 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
                 %e,
                 "overlay: batched peer source/role lookup failed during tenant full-netmap repush; preserving existing client netmaps"
             );
-            return;
+            return false;
         }
     };
     let containment = match load_tenant_containment(state, tenant_id).await {
@@ -11049,7 +11137,7 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
                 %e,
                 "overlay: containment lookup failed during tenant full-netmap repush; preserving existing client netmaps"
             );
-            return;
+            return false;
         }
     };
     let preloaded = PreloadedTenantRepush {
@@ -11072,14 +11160,23 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
             t.settings.magic_dns_domain.clone(),
             t.settings.magic_dns_nameservers.clone(),
         ),
-        Err(_) => (None, Vec::new()),
+        Err(_) => return false,
     };
+    let mut delivered = true;
     for node in &all {
-        if node
-            .id
-            .is_some_and(|id| reach.get(&id).copied() == Some(true))
-        {
-            let _ = repush_node_full_netmap_checked(
+        // Heartbeat freshness shapes the peer list. A connected local socket
+        // must still receive the new authority even if its heartbeat is late.
+        let connected = match node.node_ref {
+            NodeRef::Agent { agent_id } => {
+                state.fleet.rc_hub.agent_org(agent_id) == Some(tenant_id)
+            }
+            NodeRef::TunnelClient { tunnel_client_id } => {
+                state.overlay_nodes_by_id.contains_key(&tunnel_client_id)
+            }
+        };
+        if connected
+            && matches!(node.status, AgentStatus::Online)
+            && !repush_node_full_netmap_checked(
                 state,
                 &network,
                 &all,
@@ -11090,9 +11187,13 @@ pub async fn repush_full_netmap_for_tenant(state: &NetworkState, tenant_id: Obje
                 node,
                 Some(&preloaded),
             )
-            .await;
+            .await
+        {
+            warn!(%tenant_id, node_id = ?node.id, "overlay: full-netmap delivery failed");
+            delivered = false;
         }
     }
+    delivered
 }
 
 /// Pure core of [`stun_urls_from_turn`] — testable without an `AppState`.

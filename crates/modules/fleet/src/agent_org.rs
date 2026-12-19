@@ -29,13 +29,14 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use meshharbor_id::ObjectId;
 use meshharbor_db::models::role::permissions;
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::ServerMsg;
 use meshharbor_services::quota;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
@@ -97,6 +98,48 @@ pub fn needs_restart_for_tun(overlay_mode: Option<&str>, caps_multi_org: &[Strin
     wants_tun && !caps_multi_org.iter().any(|c| c == "tun")
 }
 
+/// Shared by the picker and the push. Returns true for a live enrollment
+/// that the caller may refresh, false for a permitted new join or rejoin.
+async fn check_join_target(
+    state: &FleetState,
+    target: ObjectId,
+    actor: ObjectId,
+    machine_id: &str,
+) -> Result<bool, ApiError> {
+    grants::require_manage(&state.core, target, actor).await?;
+    let existing = match state
+        .agents
+        .find_by_tenant_and_machine(target, machine_id)
+        .await
+    {
+        Ok(existing) => existing,
+        Err(e) if grants::configured(&state.core, target).await => return Err(e.into()),
+        Err(_) => None, // Legacy enrollment already rechecks this on the agent's POST.
+    };
+    let Some(other) = existing else {
+        return Ok(false);
+    };
+    let other_id = other
+        .id
+        .ok_or_else(|| ApiError::Internal("Device missing id".into()))?;
+    if other.deleted_at.is_some() {
+        // A removed identity cannot prove a current managed enrollment.
+        // enroll_agent purges stale temporary rows before that proof check.
+        if grants::configured(&state.core, target).await
+            && !crate::device_invite::is_stale_former_temporary_tombstone(state, other_id).await?
+        {
+            return Err(ApiError::Conflict(
+                "This device was removed from the target organization. Contact its administrator \
+                 to resolve the previous enrollment before retrying."
+                    .into(),
+            ));
+        }
+        return Ok(false);
+    }
+    grants::require(&state.core, target, actor, other_id, Capability::Manage).await?;
+    Ok(true)
+}
+
 /// POST /api/tenant/{tenant_id}/agent/{agent_id}/join-org
 pub async fn join_org(
     State(state): State<FleetState>,
@@ -145,6 +188,11 @@ pub async fn join_org(
         .await
         .map_err(|_| ApiError::NotFound("Device not found in this organization".into()))?;
 
+    // The paired browser must independently authorize both the remote command
+    // in the source org and the enrollment-token mint in the destination.
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+    let already = check_join_target(&state, target, auth.user_id, &agent.machine_id).await?;
+
     // Capability gate: an agent that predates `rc:agent.join_org` drops the
     // unknown variant in its decoder's debug branch, so pushing to one would
     // report success and do nothing. Refuse with the actionable message
@@ -190,17 +238,6 @@ pub async fn join_org(
             "The target organization is archived and accepts no device enrollments".to_string(),
         ));
     }
-
-    // Already enrolled? Not an error — the agent refreshes that org's entry
-    // in place — but the response says so, and the UI can be honest.
-    let already = state
-        .agents
-        .find_by_tenant_and_machine(target, &agent.machine_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|a| a.deleted_at.is_none())
-        .unwrap_or(false);
 
     // Device-cap pre-flight on the TARGET org. The agent's own enroll POST
     // would hit this anyway, but there the failure lands in a daemon log
@@ -297,9 +334,8 @@ pub async fn join_org(
 }
 
 /// GET /api/tenant/{tenant_id}/agent/{agent_id}/join-targets — the orgs this
-/// caller could add the device to: every tenant where they hold
-/// MANAGE_AGENTS, minus the device's current org, each flagged with whether
-/// the device is already there.
+/// caller can join with their current permissions and pairing, each flagged
+/// with whether the device is already there.
 ///
 /// The UI needs this to render a picker that can't produce a 403.
 pub async fn join_targets(
@@ -327,6 +363,8 @@ pub async fn join_targets(
         .await
         .map_err(|_| ApiError::NotFound("Device not found in this organization".into()))?;
 
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+
     let mut items = Vec::new();
     for membership in state.tenants.find_user_tenants(auth.user_id).await? {
         let Some(other) = membership.id else { continue };
@@ -352,14 +390,12 @@ pub async fn join_targets(
         {
             continue;
         }
-        let already = state
-            .agents
-            .find_by_tenant_and_machine(other, &agent.machine_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|a| a.deleted_at.is_none())
-            .unwrap_or(false);
+        let already = match check_join_target(&state, other, auth.user_id, &agent.machine_id).await
+        {
+            Ok(already) => already,
+            Err(ApiError::Forbidden(_) | ApiError::Conflict(_)) => continue,
+            Err(err) => return Err(err),
+        };
         items.push(serde_json::json!({
             "tenant_id": other.to_hex(),
             "name": membership.name,

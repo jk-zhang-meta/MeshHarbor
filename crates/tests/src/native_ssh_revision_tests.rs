@@ -2217,8 +2217,53 @@ async fn post_exchange_revocation_and_aba() {
         403
     );
 
-    // None of the rejected dispatches may emit SharedSshSetup to the target agent.
-    assert!(agent_rx.try_recv().is_err());
+    // 7. Enrolling a tenant must also gate a previously exchanged native
+    // approval and the recipient's account token on the shared SSH bridge.
+    let (_, before_enrollment) = approve_and_exchange(&app, &recipient, &share).await;
+    let metadata = format!("/api/device-shares/{share_id}/ssh");
+    assert_eq!(
+        app.auth_get(&metadata, &before_enrollment)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    sqlx::query(
+        "INSERT INTO management_grants (tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)",
+    )
+    .bind(tenant)
+    .bind(json!({"groups":{}, "tags":{}, "postures":{}, "grants":[], "tests":[]}))
+    .bind(owner.id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+    for bearer in [&before_enrollment, &recipient.token] {
+        assert_eq!(
+            app.auth_get(&metadata, bearer)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            ws_dispatch(&app, share_id, bearer, &public_key(), 60)
+                .await
+                .unwrap_err(),
+            403
+        );
+    }
+
+    // Revoking the original share notifies the agent. No dispatch above may
+    // emit a setup or any other instruction to this target.
+    use meshharbor_remote_control::signaling::ServerMsg;
+    let mut revoked = false;
+    while let Ok(msg) = agent_rx.try_recv() {
+        assert!(matches!(msg, ServerMsg::SshRevoke { .. }));
+        revoked = true;
+    }
+    assert!(revoked, "expected the share revocation notification");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2408,10 +2453,16 @@ async fn single_use_and_fail_closed() {
     assert_eq!(codes, vec![101, 403, 403, 403]);
 
     // Exactly one SharedSshSetup was dispatched to the agent.
-    let first_setup = tokio::time::timeout(Duration::from_secs(5), agent_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let first_setup = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match agent_rx.recv().await.unwrap() {
+                ServerMsg::SshRevoke { .. } => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .unwrap();
     let ServerMsg::SharedSshSetup { session_id, setup } = first_setup else {
         panic!("expected SharedSshSetup from winning dispatch");
     };

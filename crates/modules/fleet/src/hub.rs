@@ -6082,13 +6082,14 @@ impl Hub {
     /// Backend-only entry for remote's module-private, authenticated local-PDP
     /// request. This is not a wire authority and must never be called by relay
     /// dispatch, legacy/full creation, external access or share creation.
+    /// Return the exact new or coalesced ID to bind the controller's grant.
     #[doc(hidden)]
     pub fn dispatch_local_pdp_session_request(
         &self,
         ctx: &DispatchCtx,
         msg: ClientMsg,
         policy_snapshot: Option<meshharbor_remote_control::session::FileChildPolicySnapshot>,
-    ) -> Result<()> {
+    ) -> Result<Option<ObjectId>> {
         if ctx.role != Role::Controller
             || ctx.user_id.is_none()
             || ctx.controller_tx.is_none()
@@ -6114,7 +6115,7 @@ impl Hub {
                 Ok(())
             });
         }
-        Ok(())
+        Ok(created)
     }
 
     /// Read-only test observation; never enables a capability or exposes scope data.
@@ -7773,16 +7774,21 @@ mod tests {
                 false,
             );
             let (controller_tx, mut controller_rx) = mpsc::channel(16);
-            hub.dispatch_local_pdp_session_request(
-                &Self::context(owner, controller_tx.clone()),
-                file_child_session_request(agent),
-                meshharbor_remote_control::session::FileChildPolicySnapshot::new(Some(2), Some(4)),
-            )
-            .unwrap();
+            let created = hub
+                .dispatch_local_pdp_session_request(
+                    &Self::context(owner, controller_tx.clone()),
+                    file_child_session_request(agent),
+                    meshharbor_remote_control::session::FileChildPolicySnapshot::new(
+                        Some(2),
+                        Some(4),
+                    ),
+                )
+                .unwrap();
             let sid = match controller_rx.try_recv().unwrap() {
                 ServerMsg::SessionCreated { session_id, .. } => session_id,
                 other => panic!("expected parent creation, got {other:?}"),
             };
+            assert_eq!(created, Some(sid));
             assert_eq!(hub.file_child_local_pdp_for_tests(sid), Some(true));
             hub.deliver_consent(sid, true, None).unwrap();
             let ready = tokio::time::timeout(Duration::from_secs(2), controller_rx.recv())
@@ -7950,9 +7956,11 @@ mod tests {
         let agent = f.hub.with_session(f.sid, |s| Ok(s.agent_id)).unwrap();
         let mut receiver = f.controller_rx;
         // The same authorized local producer may retry, without a new source stamp.
-        f.hub
+        let coalesced = f
+            .hub
             .dispatch_local_pdp_session_request(&ctx, file_child_session_request(agent), None)
             .unwrap();
+        assert_eq!(coalesced, Some(f.sid));
         assert!(
             matches!(receiver.try_recv(), Ok(ServerMsg::SessionCreated { session_id, .. }) if session_id == f.sid)
         );

@@ -16,6 +16,7 @@
 //!   mh status [--json]     # local daemon's node state (LocalAPI)
 //!   mh peers  [--json] [--display-name] [NAME…]   # peers + connection types (LocalAPI)
 //!   mh devices [--json]    # the devices this one may see, server-listed (LocalAPI)
+//!   mh grants pair [--tenant ID] [--json] # one-time code for a local enrollment
 //!   mh flows  [--json]     # active forwards / SOCKS5 (LocalAPI)
 
 use anyhow::{Context, Result, bail};
@@ -423,6 +424,11 @@ enum Command {
         #[command(subcommand)]
         action: RcAction,
     },
+    /// Manage grants for this device's enrolled organizations.
+    Grants {
+        #[command(subcommand)]
+        action: GrantsAction,
+    },
     /// ICMP-ping an overlay peer (by name or IP) over the userspace netstack —
     /// the OS-free reachability probe. Only meaningful when the local daemon runs
     /// in netstack mode (a locked-down host with no OS route to the mesh).
@@ -629,15 +635,27 @@ enum SshConfigAction {
     Status,
 }
 
-/// Shared output flag for the read-only LocalAPI verbs (`status`/`peers`/
-/// `flows`). `--json` emits the raw wire structs for scripting; omitted, a
-/// human table is printed. Meaningless on `enroll`/`forward`, so it's flattened
-/// only onto the three read verbs rather than made global.
+/// Shared output flag for commands with structured output.
 #[derive(Debug, Args)]
 struct OutputFmt {
-    /// Emit raw JSON instead of a human-readable table.
+    /// Emit JSON for scripting.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantsAction {
+    /// Print a one-time pairing code for this device. Keep it private.
+    ///
+    /// Requires the daemon owner or an elevated administrator. The JSON
+    /// result contains `code` and `expires_in` (seconds).
+    Pair {
+        /// Exact tenant ID of a local enrollment. Defaults to the primary enrollment.
+        #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        tenant: Option<String>,
+        #[command(flatten)]
+        fmt: OutputFmt,
+    },
 }
 
 /// `mh config …` — the S2 editable config surface. All verbs talk
@@ -1211,6 +1229,9 @@ where
         Command::Restart { reason, no_wait } => {
             localclient::restart(&reason, no_wait, daemon_exe(origin)).await
         }
+        Command::Grants { action } => match action {
+            GrantsAction::Pair { tenant, fmt } => localclient::grants_pair(tenant, fmt.json).await,
+        },
         Command::Rc { action } => match action {
             RcAction::Password { action } => match action {
                 RcPasswordAction::Set { stdin } => localclient::rc_password_set(stdin).await,
@@ -1877,6 +1898,29 @@ mod tests {
         }
         // Audio flags belong to `start` alone.
         assert!(Cli::try_parse_from(["mh", "record", "stop", "--microphone"]).is_err());
+    }
+
+    #[test]
+    fn grants_pair_accepts_only_tenant_and_output_options() {
+        for json in [false, true] {
+            let mut args = vec!["mh", "grants", "pair"];
+            if json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.command, Command::Grants {
+                action: GrantsAction::Pair { tenant: None, fmt }
+            } if fmt.json == json));
+        }
+        let id = "507f1f77bcf86cd799439011";
+        let cli = Cli::try_parse_from(["mh", "grants", "pair", "--tenant", id, "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::Grants {
+            action: GrantsAction::Pair { tenant: Some(tenant), fmt }
+        } if tenant == id && fmt.json));
+        assert!(Cli::try_parse_from(["mh", "grants", "pair", "--tenant", ""]).is_err());
+        for flag in ["--org", "--server", "--token", "--device"] {
+            assert!(Cli::try_parse_from(["mh", "grants", "pair", flag, "other"]).is_err());
+        }
     }
 
     #[test]

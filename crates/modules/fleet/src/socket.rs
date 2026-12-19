@@ -2370,7 +2370,9 @@ async fn handle_agent_exec_request(
         two_factor_code,
     };
     let res = crate::agent_exec::dispatch(state, tenant_id, &agent, &caller, &body).await;
-    let offline_cap = if res.outcome.error.is_none() {
+    let offline_cap = if res.outcome.error.is_none()
+        && !meshharbor_core::grants::configured(&state.core, tenant_id).await
+    {
         maybe_mint_exec_offline_cap(state, tenant_id, origin_agent_id, &agent, &caller.display)
             .await
     } else {

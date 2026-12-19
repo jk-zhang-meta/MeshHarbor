@@ -139,6 +139,7 @@ pub async fn set_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
+    meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     if body.keep_busy_denied.is_none() && body.keep_busy_default_pattern.is_none() {
         return Err(ApiError::BadRequest(
             "Nothing to set: keep_busy_denied and/or keep_busy_default_pattern".into(),

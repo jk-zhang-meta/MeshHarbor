@@ -102,6 +102,28 @@ pub async fn terminate_session(
             "remote-control",
         )
         .await?;
+        // The controller can always hang up. Ending another controller's
+        // session is management of the device named by the Hub or its row.
+        if meshharbor_core::grants::configured(&state.core, tid).await {
+            let agent = match state.fleet.rc_hub.session_grant(sid) {
+                Some((agent, _, _)) => agent,
+                None => {
+                    state
+                        .remote_sessions
+                        .find_in_tenant(tid, sid)
+                        .await?
+                        .agent_id
+                }
+            };
+            meshharbor_core::grants::require(
+                &state.core,
+                tid,
+                auth.user_id,
+                agent,
+                meshharbor_core::grants::Capability::Manage,
+            )
+            .await?;
+        }
     }
 
     // Force-close via Hub. The Hub pushes a Terminate to both peers and audits.

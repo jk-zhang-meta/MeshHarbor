@@ -210,6 +210,7 @@ async fn ws_upgrade_user(
         state.settings.app.rate_limit_trusted_hops,
     );
     let analytics_tenant = tid.as_deref().and_then(|t| ObjectId::parse_str(t).ok());
+    let browser = meshharbor_core::grants::browser_from_headers(&headers);
 
     ws.max_message_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(crate::ws::MAX_WS_MESSAGE_BYTES)
@@ -217,7 +218,11 @@ async fn ws_upgrade_user(
             let session =
                 crate::user_analytics::open_session(&state, user_id, analytics_tenant, &ua, ip)
                     .await;
-            handle_socket(socket, state.clone(), user_id, username, tid, claims).await;
+            meshharbor_core::grants::with_browser(
+                browser,
+                handle_socket(socket, state.clone(), user_id, username, tid, claims),
+            )
+            .await;
             if let Some(id) = session {
                 crate::user_analytics::close_session(&state, id).await;
             }

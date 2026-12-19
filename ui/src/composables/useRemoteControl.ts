@@ -11208,7 +11208,13 @@ export function useRemoteControl(
     on('rc:session.resumed', (msg) => {
       if (typeof msg.session_id !== 'string' || msg.session_id !== sessionId.value) return
       const s = hold.resumed(msg.session_id)
-      if (s) onHoldEnd(s)
+      if (s) {
+        if (rehomeStreak > 0) {
+          rehomeStreak = 0
+          notice.value = null
+        }
+        onHoldEnd(s)
+      }
     })
     on('rc:terminate', (msg) => {
       if (handleStandbyEndOrError(msg)) return
@@ -11291,6 +11297,10 @@ export function useRemoteControl(
       // diagnostics stay in the console, never in the UI.
       if (msg.code === 'agent_on_other_pod') {
         if (!sessionGateAllows(msg.session_id, sessionId.value)) return
+        // A rejoin redirect names its held session. Discard a late reply
+        // after resume, and keep unscoped creation errors out of a hold.
+        const held = hold.heldSession()
+        if ((msg.session_id || null) !== held) return
         attemptErrorCode = msg.code
         if (!lastConnectArgs) {
           failWith(friendlyRcError(msg.code, msg.message), msg.code)
@@ -11317,6 +11327,9 @@ export function useRemoteControl(
           )
           notice.value = 'Still reaching your device through the cluster. Retrying automatically...'
         }
+        // The socket's status watcher rejoins the same session. Leave the
+        // peer alive and keep the original hold deadline even at the cap.
+        if (held) return
         scheduleReconnect({ notifyServer: false })
         return
       }

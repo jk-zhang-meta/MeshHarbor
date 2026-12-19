@@ -1264,6 +1264,217 @@ async fn session_audit_reads_back_rows_the_audit_sink_wrote() {
     assert_eq!(session["permissions"], "VIEW");
 }
 
+/// First policy activation also withdraws a desktop that was authorized
+/// under the earlier account-only rule.
+#[tokio::test]
+async fn remote_grants_activation_withdraws_an_existing_legacy_desktop() {
+    use crate::rc_resume_claim_tests::{WITHIN, next_of, oid};
+    use crate::rc_resume_rejoin_tests::{controller, send};
+    use meshharbor_remote_control::{models::OsKind, signaling::ServerMsg};
+
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("rc-before-grants").await;
+    let (target, _) = enroll_helper(&app, &org, "rc-old", "Target").await;
+    let tenant = oid(&org.tenant_id);
+    let owner = oid(&org.admin.id);
+    let hub = &app.state.fleet().rc_hub;
+    let (_, _cancel, mut rx) =
+        hub.register_agent(oid(&target), tenant, owner, OsKind::Linux, 3, false, false);
+    let mut ws = controller(&app, &org.admin.access_token).await;
+    send(
+        &mut ws,
+        json!({"t":"rc:session.request","agent_id":target,"permissions":"VIEW"}),
+    )
+    .await;
+    let created = next_of(&mut ws, "rc:session.created", WITHIN)
+        .await
+        .expect("legacy admission");
+    let sid = oid(created["session_id"].as_str().unwrap());
+    assert!(
+        matches!(tokio::time::timeout(WITHIN,rx.recv()).await.unwrap(),
+        Some(ServerMsg::Request {session_id,..}) if session_id == sid)
+    );
+    hub.deliver_consent(sid, true, None).unwrap();
+    next_of(&mut ws, "rc:ready", WITHIN).await.unwrap();
+    assert!(hub.session_snapshot(sid).is_some());
+    sqlx::query("INSERT INTO management_grants (tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)")
+        .bind(tenant).bind(json!({"groups":{},"postures":{},"tags":{},"grants":[],"tests":[]}))
+        .bind(owner).execute(app.db.pool()).await.unwrap();
+    let ended = next_of(&mut ws, "rc:terminate", std::time::Duration::from_secs(15))
+        .await
+        .expect("withdrawn after activation");
+    assert_eq!(ended["session_id"], sid.to_hex());
+    assert_eq!(ended["reason"], "admin_terminated");
+    assert!(hub.session_snapshot(sid).is_none());
+    ws.close(None).await.unwrap();
+}
+
+/// Exercise the pairing cookie on the actual controller upgrade, including a
+/// child transfer and a policy change on the same still-authenticated socket.
+#[tokio::test]
+async fn remote_grants_bind_the_paired_controller_and_revoke_live_sessions() {
+    use crate::rc_resume_claim_tests::{WITHIN, hello, next_of, oid};
+    use crate::rc_resume_rejoin_tests::{controller, send};
+    use meshharbor_id::ObjectId;
+    use meshharbor_remote_control::{models::OsKind, signaling::ServerMsg};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("rc-grants").await;
+    let (source, token) = enroll_helper(&app, &org, "rc-source", "Controller").await;
+    let (target, _) = enroll_helper(&app, &org, "rc-target", "Target").await;
+    let hub = &app.state.fleet().rc_hub;
+    let _source = hello(&app, &token, &[], &[]).await;
+    tokio::time::timeout(WITHIN, async {
+        while !hub.is_agent_online(oid(&source)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("source registered");
+    let tenant = oid(&org.tenant_id);
+    let owner = oid(&org.admin.id);
+    let (_, _cancel, mut agent_rx) =
+        hub.register_agent(oid(&target), tenant, owner, OsKind::Linux, 3, false, false);
+    let stale = ObjectId::new();
+    let (_, _cancel_stale, mut stale_rx) =
+        hub.register_agent(stale, tenant, owner, OsKind::Linux, 3, false, false);
+    let policy = json!({
+        "groups": {}, "tags": {}, "postures": {},
+        "grants": [{
+            "src": [format!("device:{source}")], "dst": [format!("device:{target}")],
+            "app": ["desktop_view", "files"]
+        }],
+        "tests": [
+            {"user_id": org.admin.id, "device_id": source, "target_id": target, "app": "desktop_view", "allow": true},
+            {"user_id": org.admin.id, "device_id": source, "target_id": target, "app": "desktop_control", "allow": false}
+        ]
+    });
+    sqlx::query("INSERT INTO management_grants (tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)")
+        .bind(tenant).bind(policy).bind(owner).execute(app.db.pool()).await.unwrap();
+    let ask = |id: &str, permissions: &str| {
+        json!({
+            "t": "rc:session.request", "agent_id": id, "permissions": permissions,
+            "browser_caps": ["file-child-download"]
+        })
+    };
+    let mut unpaired = controller(&app, &org.admin.access_token).await;
+    for id in [&target, &stale.to_hex()] {
+        send(&mut unpaired, ask(id, "VIEW")).await;
+        assert_eq!(
+            next_of(&mut unpaired, "rc:error", WITHIN).await.unwrap()["code"],
+            "permission_denied"
+        );
+    }
+    assert!(agent_rx.try_recv().is_err() && stale_rx.try_recv().is_err());
+    unpaired.close(None).await.unwrap();
+
+    let pair_code: Value = app
+        .auth_post("/api/agent/self/grants/pair", &token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paired = app
+        .auth_post(
+            &format!("/api/tenant/{tenant}/grants/pair"),
+            &org.admin.access_token,
+        )
+        .json(&json!({"code": pair_code["code"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cookie = paired
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|h| h.to_str().ok()?.split(';').next())
+        .find(|h| h.starts_with("__Host-mh_management-"))
+        .expect("browser pairing cookie");
+    let mut request = format!(
+        "ws://{}/ws?token={}",
+        app.addr,
+        urlencode(&org.admin.access_token)
+    )
+    .into_client_request()
+    .unwrap();
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.expect("paired controller");
+    for permissions in ["VIEW | INPUT", "VIEW | CLIPBOARD", "VIEW | FILES | INPUT"] {
+        send(&mut ws, ask(&target, permissions)).await;
+        assert_eq!(
+            next_of(&mut ws, "rc:error", WITHIN).await.unwrap()["code"],
+            "permission_denied"
+        );
+    }
+    assert!(agent_rx.try_recv().is_err(), "refused before prompting");
+    send(&mut ws, ask(&target, "VIEW | FILES")).await;
+    let created = next_of(&mut ws, "rc:session.created", WITHIN)
+        .await
+        .expect("grant admitted");
+    let sid = oid(created["session_id"].as_str().unwrap());
+    assert!(
+        matches!(tokio::time::timeout(WITHIN, agent_rx.recv()).await.unwrap(), Some(ServerMsg::Request { session_id, .. }) if session_id == sid)
+    );
+    hub.deliver_consent(sid, true, None).unwrap();
+    next_of(&mut ws, "rc:ready", WITHIN).await.unwrap();
+    send(
+        &mut ws,
+        json!({"t":"rc:sdp.offer", "session_id":sid.to_hex(), "sdp":"v=0\r\n"}),
+    )
+    .await;
+    assert!(
+        matches!(tokio::time::timeout(WITHIN, agent_rx.recv()).await.unwrap(), Some(ServerMsg::SdpOffer { session_id, .. }) if session_id == sid)
+    );
+    hub.forward_answer(sid, "v=0\r\n".into(), None, None, None)
+        .unwrap();
+    next_of(&mut ws, "rc:sdp.answer", WITHIN).await.unwrap();
+    send(
+        &mut ws,
+        json!({
+            "t":"rc:file.child.reserve", "session_id":sid.to_hex(),
+            "transfer_id":"granted-file", "direction":"download"
+        }),
+    )
+    .await;
+    next_of(&mut ws, "rc:file.child.reserved", WITHIN)
+        .await
+        .expect("authorized child");
+    // Both spawned watches must retain the original pairing.
+    assert!(
+        next_of(&mut ws, "rc:file.child.revoke", Duration::from_millis(1500))
+            .await
+            .is_none()
+    );
+    assert!(hub.session_snapshot(sid).is_some());
+    sqlx::query("UPDATE management_grants SET revision = revision + 1 WHERE tenant_id = $1")
+        .bind(tenant)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    let ended = next_of(&mut ws, "rc:terminate", WITHIN)
+        .await
+        .expect("grant revoked");
+    assert_eq!(ended["session_id"], sid.to_hex());
+    assert!(hub.session_snapshot(sid).is_none());
+    send(&mut ws, ask(&target, "VIEW")).await;
+    assert_eq!(
+        next_of(&mut ws, "rc:error", WITHIN).await.unwrap()["code"],
+        "permission_denied"
+    );
+    ws.close(None).await.unwrap();
+}
+
 /// X14: the actual local HTTP upgrade + user socket + PDP creates the source.
 /// Agents below are bounded in-memory sinks, never sockets or peer connections.
 /// This does not enable the production child capability or attest delegation.

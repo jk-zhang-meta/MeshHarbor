@@ -30,7 +30,10 @@ use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
 use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode};
-use crate::enrollment::{EnrollInputs, EnrollOutcome, apply_enrollment};
+use crate::enrollment::{
+    EnrollInputs, EnrollOutcome, apply_enrollment, enroll_with_existing_identity,
+    existing_identity_for_matching,
+};
 
 /// What `run_cmd` hands over so a join arriving hours later can write the
 /// config the daemon actually loaded and start a supervisor for the result.
@@ -118,6 +121,28 @@ pub enum JoinOutcome {
     RefusedPrimaryRebind,
 }
 
+/// Only refresh a secondary of this same installed primary. A pushed join
+/// must never present the primary credential, even for a misdirected token.
+fn secondary_identity<'a>(
+    running: &AgentConfig,
+    stored: &'a AgentConfig,
+    enrollment_token: &str,
+) -> Option<&'a str> {
+    if running.agent_id != stored.agent_id
+        || running.tenant_id != stored.tenant_id
+        || running.machine_id != stored.machine_id
+        || running.server_url != stored.server_url
+    {
+        return None;
+    }
+    existing_identity_for_matching(
+        stored,
+        &running.server_url,
+        enrollment_token,
+        |_, primary| !primary,
+    )
+}
+
 /// Perform a pushed join end to end. `server_url` is the agent's OWN
 /// (`cfg.server_url`), never a value off the wire.
 pub async fn join_org(
@@ -128,16 +153,27 @@ pub async fn join_org(
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    let fresh = crate::enrollment::enroll(EnrollInputs {
-        server_url: &cfg.server_url,
-        enrollment_token,
-        machine_id: &cfg.machine_id,
-        machine_name: &cfg.machine_name,
-        // FR-102 P3 — a pushed join is a second org for a device that is
-        // already installed; the binary's own install trace is not known
-        // here, and the new row records `unknown` honestly.
-        install: None,
-    })
+    // The primary's running snapshot can predate a newly added secondary or
+    // its latest credential renewal. Never hold the writer lock over HTTP.
+    let proof = {
+        let _guard = write_lock.lock().await;
+        let stored = crate::config::load(&config_path.to_path_buf()).ok();
+        stored
+            .as_ref()
+            .and_then(|s| secondary_identity(cfg, s, enrollment_token))
+            .map(str::to_owned)
+    };
+    let fresh = enroll_with_existing_identity(
+        EnrollInputs {
+            server_url: &cfg.server_url,
+            enrollment_token,
+            machine_id: &cfg.machine_id,
+            machine_name: &cfg.machine_name,
+            // The binary's own install trace is unknown to a pushed join.
+            install: None,
+        },
+        proof.as_deref(),
+    )
     .await
     .context("exchanging the pushed enrollment token")?;
 
@@ -321,6 +357,37 @@ mod tests {
         c.agent_token = format!("tok-{tenant}");
         c.agent_id = format!("aid-{tenant}");
         c
+    }
+
+    #[test]
+    fn pushed_refresh_only_proves_the_matching_secondary_on_the_same_server() {
+        use base64::Engine as _;
+        let running = base();
+        let (mut stored, _) = apply_enrollment(
+            Some(running.clone()),
+            fresh_for("second"),
+            Some("two"),
+            false,
+        )
+        .unwrap();
+        let token = |tid: &str| {
+            let payload = serde_json::json!({"tenant_id": tid}).to_string();
+            let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+            format!("header.{body}.signature")
+        };
+        assert_eq!(
+            secondary_identity(&running, &stored, &token("second")),
+            Some("tok-second")
+        );
+        for tid in ["tid-primary", "new-tenant"] {
+            assert!(secondary_identity(&running, &stored, &token(tid)).is_none());
+        }
+        assert!(secondary_identity(&running, &stored, "invalid").is_none());
+        stored.orgs[0].server_url = "https://unrelated.invalid".into();
+        assert!(secondary_identity(&running, &stored, &token("second")).is_none());
+        stored.orgs[0].server_url = running.server_url.clone();
+        stored.agent_id = "another-primary".into();
+        assert!(secondary_identity(&running, &stored, &token("second")).is_none());
     }
 
     /// The append path: a new tenant becomes a labelled secondary with its

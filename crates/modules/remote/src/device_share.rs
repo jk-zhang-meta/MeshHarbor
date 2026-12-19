@@ -12,6 +12,7 @@ use meshharbor_core::{
         InviteShareCeiling, SharedDeviceAccess, authorize_grant, authorize_metadata_view,
     },
     extractors::auth::AuthUser,
+    grants,
 };
 use meshharbor_db::models::{DeviceShareGrant, DeviceShareOperation, DeviceSharePermissions};
 use meshharbor_id::{ObjectId, now_ms_truncated};
@@ -54,6 +55,7 @@ pub(crate) struct ShareScope {
     pub device: ObjectId,
     pub asked: Permissions,
     pub consent_mode: ConsentMode,
+    browser: Option<grants::BrowserProof>,
 }
 pub(crate) fn requested_operation(asked: Permissions) -> Result<DeviceShareOperation, String> {
     let supported = Permissions::VIEW | Permissions::INPUT | Permissions::FILES;
@@ -187,6 +189,12 @@ pub(crate) async fn scope_for_request(
     if access.grant.device_id != *agent_id || !within_grant(&access.grant, *permissions) {
         return Err("Share does not permit this device and requested services".into());
     }
+    if !grants::access(&state.core, access.agent.tenant_id, user, None, *agent_id)
+        .await
+        .permits_session(*permissions)
+    {
+        return Err(crate::grant_sessions::DENIED.into());
+    }
     let now = now_ms_truncated();
     if access
         .effective_expires_at_for_operations(requested_operations(*permissions))
@@ -236,6 +244,7 @@ pub(crate) async fn scope_for_request(
             recipient: user,
             device: *agent_id,
             asked: *permissions,
+            browser: grants::current_browser(),
             consent_mode: consent_mode(state, &access.agent, user, access.grant.owner_user_id)
                 .await
                 .map_err(|e| e.to_string())?,
@@ -306,6 +315,24 @@ pub(crate) async fn live_scope_valid(
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let op = requested_operation(scope.asked).map_err(ApiError::Forbidden)?;
         let a = authorize_grant(&state.core, scope.recipient, scope.grant_id, op).await?;
+        // The shared lease also renews on the agent socket. Its authority is
+        // still the original recipient's pairing, never the agent's own.
+        if a.grant.device_id != scope.device
+            || !grants::with_browser(
+                scope.browser.clone(),
+                grants::access(
+                    &state.core,
+                    a.agent.tenant_id,
+                    scope.recipient,
+                    None,
+                    scope.device,
+                ),
+            )
+            .await
+            .permits_session(scope.asked)
+        {
+            return Err(ApiError::Forbidden(crate::grant_sessions::DENIED.into()));
+        }
         let now = now_ms_truncated();
         if a.effective_expires_at_for_operations(requested_operations(scope.asked))
             .is_none_or(|until| until <= now)
@@ -518,7 +545,23 @@ pub async fn device(
     if g.recipient_user_id != auth.user_id {
         return Err(ApiError::NotFound("Share not found".into()));
     }
-    let a = authorize_metadata_view(&state.core, auth.user_id, g.device_id, Some(id)).await?;
+    let mut a = authorize_metadata_view(&state.core, auth.user_id, g.device_id, Some(id)).await?;
+    // Narrow the local response before deriving the displayed expiry. An
+    // operation the recipient cannot use must not contribute a deadline.
+    let access = grants::access(
+        &state.core,
+        a.agent.tenant_id,
+        auth.user_id,
+        None,
+        g.device_id,
+    )
+    .await;
+    let p = &mut a.grant.permissions;
+    p.ssh &= access.allows(grants::Capability::Ssh);
+    p.desktop_view &= access.permits_session(Permissions::VIEW);
+    p.desktop_control &= access.permits_session(Permissions::VIEW | Permissions::INPUT);
+    p.files_read &= access.permits_session(Permissions::FILES);
+    p.files_write &= p.files_read;
     let host_features = meshharbor_mod_fleet::device_invite::features_for_shared_grant(
         &state.fleet,
         a.grant.device_id,

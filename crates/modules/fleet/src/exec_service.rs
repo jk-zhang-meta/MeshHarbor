@@ -275,6 +275,14 @@ pub async fn unanchor(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    meshharbor_core::grants::require(
+        &state.core,
+        tid,
+        auth.user_id,
+        aid,
+        meshharbor_core::grants::Capability::Manage,
+    )
+    .await?;
     let was_anchored = agent.exec_anchor.is_some();
     state
         .agents
@@ -337,6 +345,14 @@ pub async fn claim(
                 &request_id,
             )
             .await?
+                || !meshharbor_core::grants::recheck(
+                    &state.core,
+                    svc.tenant_id,
+                    svc.agent_id,
+                    meshharbor_core::grants::Capability::Exec,
+                    &request_id,
+                )
+                .await
             {
                 let outcome = ExecOutcome {
                     error: Some("Device capabilities changed after authorization".into()),

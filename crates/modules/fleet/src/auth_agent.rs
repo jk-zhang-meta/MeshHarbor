@@ -120,6 +120,42 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
+fn agent_claims(
+    fleet: &FleetState,
+    headers: &axum::http::HeaderMap,
+) -> Result<meshharbor_services::auth::AgentClaims, ApiError> {
+    let token = bearer_token(headers)
+        .ok_or_else(|| ApiError::Unauthorized("Missing Authorization header".to_string()))?;
+    // An ordinary user JWT or a SYSTEM service credential proves neither
+    // possession of this agent nor its current credential generation.
+    fleet
+        .auth
+        .verify_agent_token(token)
+        .map_err(|e| ApiError::Unauthorized(e.to_string()))
+}
+
+/// The enrollment lookup supplies a fresh, uncached candidate. Require a
+/// current agent credential even if ordinary generation checks are disabled.
+pub(crate) async fn prove_current_enrollment(
+    fleet: &FleetState,
+    headers: &axum::http::HeaderMap,
+    candidate: &Agent,
+) -> Result<(), ApiError> {
+    let refusal =
+        || ApiError::Forbidden("Re-enrollment requires this device's current credential".into());
+    let claims = agent_claims(fleet, headers).map_err(|_| refusal())?;
+    if candidate.id.is_none_or(|id| claims.sub != id.to_hex())
+        || claims.tenant_id != candidate.tenant_id.to_hex()
+        || generation_refusal(claims.generation, candidate.token_gen, true).is_some()
+        || refusal_reason(candidate).is_some()
+    {
+        return Err(refusal());
+    }
+    meshharbor_core::admission::authorize_user_id(&fleet.core, candidate.owner_user_id, None)
+        .await?;
+    Ok(())
+}
+
 /// The decision itself, over the request headers — what the extractor below
 /// runs, callable by a router whose state cannot `FromRef` a `FleetState`.
 ///
@@ -134,16 +170,7 @@ pub async fn authenticate(
     fleet: &FleetState,
     headers: &axum::http::HeaderMap,
 ) -> Result<AuthAgent, ApiError> {
-    let token = bearer_token(headers)
-        .ok_or_else(|| ApiError::Unauthorized("Missing Authorization header".to_string()))?;
-
-    // Audience-checked: `verify_agent_token` rejects a user JWT, and FR-94's
-    // service credential.
-    let claims = fleet
-        .auth
-        .verify_agent_token(token)
-        .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
-
+    let claims = agent_claims(fleet, headers)?;
     let (agent_id, tenant_id, agent) = accepted_agent(
         fleet,
         &claims.sub,

@@ -5700,6 +5700,16 @@ pub(crate) fn unregister_live_classic_session(id: u64) {
         .remove(&id);
 }
 
+/// After the redemption window the service only renews an active shell.
+#[cfg(all(windows, feature = "ssh-server"))]
+pub(crate) fn service_session_open(grant_id: &str) -> bool {
+    LIVE_CLASSIC_SSH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|s| s.org_id == "service" && s.grant_id.as_deref() == Some(grant_id))
+}
+
 /// 0.5.0 — Actively disconnect matching classic `russh` sessions within `org_id`.
 ///
 /// Scopes:

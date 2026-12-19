@@ -345,7 +345,7 @@ async fn presence_events_ledger_appends() {
 #[tokio::test]
 async fn call_lifecycle_books_call_session_and_fills_dead_fields() {
     let app = TestApp::spawn().await;
-    let seeded = app.seed_tenant("statscall").await;
+    let seeded = app.seed_tenant_with_rooms("statscall").await;
     let tid = &seeded.tenant_id;
     let rid_hex = &seeded.rooms[0].id;
     let token = &seeded.admin.access_token;

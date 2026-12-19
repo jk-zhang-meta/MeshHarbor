@@ -5,6 +5,7 @@ use axum::{
     extract::{Path, State},
 };
 use meshharbor_id::ObjectId;
+use meshharbor_core::grants;
 use meshharbor_db::models::role::permissions;
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +58,27 @@ pub(crate) fn check_grant(held: u64, current: u64, requested: u64) -> Result<(),
         )));
     }
     Ok(())
+}
+
+/// Renaming, recoloring or changing collaboration permissions does not alter
+/// management authority. Privileged role changes need an approved source.
+fn changes_management(current: u64, requested: u64) -> bool {
+    use permissions::*;
+    const MANAGEMENT: u64 = ADMINISTRATOR
+        | MANAGE_ROLES
+        | MANAGE_TENANT
+        | MANAGE_AGENTS
+        | INVITE_MEMBERS
+        | KICK_MEMBERS
+        | BAN_MEMBERS
+        | REMOTE_CONTROL
+        | RECORD_REMOTE_SCREEN
+        | EXEC_DEVICE
+        | SSH_DEVICE
+        | VIEW_REMOTE_AUDIT
+        | VIEW_EXEC_AUDIT
+        | VIEW_SSH_AUDIT;
+    (current ^ requested) & MANAGEMENT != 0
 }
 
 /// The same rule, applied to a set of ROLE IDS rather than a raw mask.
@@ -151,6 +173,9 @@ pub async fn create(
     let held = require_manage_roles(&state, tid, auth.user_id).await?;
     let perms = body.permissions.unwrap_or(0);
     check_grant(held, 0, perms)?;
+    if changes_management(0, perms) {
+        grants::require_manage(&state, tid, auth.user_id).await?;
+    }
 
     let role = state
         .roles
@@ -187,6 +212,9 @@ pub async fn update(
     if let Some(requested) = body.permissions {
         let existing = state.roles.find_by_id_in_tenant(tid, rid).await?;
         check_grant(held, existing.permissions, requested)?;
+        if changes_management(existing.permissions, requested) {
+            grants::require_manage(&state, tid, auth.user_id).await?;
+        }
     }
 
     state
@@ -221,6 +249,7 @@ pub async fn delete(
 
     require_manage_roles(&state, tid, auth.user_id).await?;
 
+    grants::require_manage(&state, tid, auth.user_id).await?;
     state.roles.delete(rid, tid).await?;
     state
         .control_cache
@@ -252,6 +281,9 @@ pub async fn assign(
     // wide open, since the powerful role already exists.
     check_grant_roles(&state, tid, held, &[rid]).await?;
 
+    // A role ID alone can confer access to a temporary device through an
+    // invitation's allow_role_ids, even if the role's bit mask is empty.
+    grants::require_manage(&state, tid, auth.user_id).await?;
     state.tenants.assign_role(tid, uid, rid).await?;
     state.control_cache.invalidate_tenant_member(tid, uid);
 
@@ -272,6 +304,7 @@ pub async fn unassign(
 
     require_manage_roles(&state, tid, auth.user_id).await?;
 
+    grants::require_manage(&state, tid, auth.user_id).await?;
     state.tenants.remove_role(tid, uid, rid).await?;
     state.control_cache.invalidate_tenant_member(tid, uid);
 
@@ -297,6 +330,23 @@ fn to_response(r: meshharbor_db::models::Role) -> RoleResponse {
 mod tests {
     use super::*;
     use permissions::*;
+
+    #[test]
+    fn management_changes_are_independent_of_collaboration_edits() {
+        for bit in [
+            ADMINISTRATOR,
+            MANAGE_AGENTS,
+            REMOTE_CONTROL,
+            SSH_DEVICE,
+            EXEC_DEVICE,
+        ] {
+            assert!(changes_management(DEFAULT_MEMBER, DEFAULT_MEMBER | bit));
+            assert!(changes_management(DEFAULT_MEMBER | bit, DEFAULT_MEMBER));
+            assert!(!changes_management(bit, bit | SEND_MESSAGES));
+        }
+        assert!(!changes_management(0, DEFAULT_MEMBER));
+        assert!(!changes_management(ALL, ALL));
+    }
 
     fn err(r: Result<(), ApiError>) -> String {
         match r {

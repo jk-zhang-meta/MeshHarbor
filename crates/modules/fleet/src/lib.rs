@@ -76,6 +76,7 @@ pub mod external_access;
 /// FR-139 — GPU servers at a glance: fleet snapshot/leases, history buckets,
 /// owner-only edge-triggered alerts, and SSRF-hardened bot channels.
 pub mod gpu;
+mod grant_routes;
 pub mod hub;
 pub mod keep_busy;
 mod local_releases;
@@ -869,6 +870,7 @@ impl Module for FleetState {
         // the agent's auto-updater calls them before any session; crash ingest
         // and self-unenroll authenticate with the agent's own JWT (`AuthAgent`).
         let public_agent = Router::new()
+            .route("/self/grants/pair", post(grant_routes::issue))
             .route("/enroll", post(agent::enroll_agent))
             .route("/latest-release", get(agent_release::latest_release))
             .route(
@@ -984,6 +986,23 @@ impl Module for FleetState {
             .nest("/tenant/{tenant_id}/external-access", external_access)
             .nest("/tenant/{tenant_id}/external-rc-audit", external_rc_audit)
             .nest("/tenant/{tenant_id}/exec-settings", exec_settings)
+            .route(
+                "/tenant/{tenant_id}/grants",
+                get(grant_routes::get)
+                    .put(grant_routes::save)
+                    .layer(DefaultBodyLimit::max(256 * 1024)),
+            )
+            .route(
+                "/tenant/{tenant_id}/grants/check",
+                post(grant_routes::check).layer(DefaultBodyLimit::max(256 * 1024)),
+            )
+            .route(
+                "/tenant/{tenant_id}/grants/pair",
+                get(grant_routes::pair_status)
+                    .post(grant_routes::pair)
+                    .delete(grant_routes::unpair)
+                    .layer(DefaultBodyLimit::max(1024)),
+            )
             .nest("/tenant/{tenant_id}/keep-busy-settings", keep_busy_settings)
             .nest("/tenant/{tenant_id}/keep-busy-history", keep_busy_history)
             .nest(

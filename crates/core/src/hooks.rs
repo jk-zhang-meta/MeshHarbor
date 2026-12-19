@@ -71,6 +71,11 @@ pub struct TenantArchived {
 /// Hooks core invokes on tenant events.
 #[async_trait]
 pub trait TenantLifecycle: Send + Sync {
+    /// A new management policy supersedes prior offline authorization.
+    async fn management_grants_changed(&self, _tenant_id: ObjectId) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// The tenant was archived: the flag is already set, so nothing new can
     /// enroll or start; tear down what you hold for it and say how much.
     async fn tenant_archived(

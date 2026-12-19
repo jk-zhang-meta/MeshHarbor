@@ -40,6 +40,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::role::permissions;
 use meshharbor_id::{
@@ -985,6 +986,9 @@ pub async fn create(
         "MANAGE_AGENTS",
     )
     .await?;
+    // An unused invitation has no target yet. Authorize the issuing operator,
+    // never the anonymous host that will later redeem the code.
+    grants::require_manage(&state.core, tid, auth.user_id).await?;
     if !(MIN_ACCESS_SECS..=MAX_ACCESS_SECS).contains(&body.duration_secs) {
         return Err(ApiError::BadRequest(format!(
             "The access period must be between {} minutes and {} days",
@@ -1382,6 +1386,15 @@ pub async fn revoke(
         return Err(ApiError::NotFound("No such invitation".into()));
     };
     let row = storage(row_from_pg(&pg_row))?;
+    // An inviter can always withdraw their own grant. Ending another
+    // operator's grant can remove a device, so require management authority.
+    if row.inviter_user_id != auth.user_id {
+        if let Some(aid) = row.agent_id.or(row.staged_agent_id) {
+            grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+        } else {
+            grants::require_manage(&state.core, tid, auth.user_id).await?;
+        }
+    }
     let removed = end_invite_by(&state, &row, REASON_REVOKED, Some(auth.user_id)).await?;
     tracing::info!(invite = %iid, tenant = %tid, user = %auth.user_id, removed,
         "device-invite: revoked");
@@ -1420,6 +1433,9 @@ pub async fn end_invite_by(
     }
     let now = now_ms_truncated();
     let is_expired = reason == REASON_EXPIRED;
+    let pin_target = reason == REASON_REVOKED
+        && by.is_some_and(|actor| actor != row.inviter_user_id)
+        && grants::configured(&state.core, row.tenant_id).await;
     // Atomically read the true row (including any `agent_id` bound concurrently
     // since `row` was loaded) while flipping state to `ended`. Set
     // `removal_pending` ONLY when `agent_id` is non-null so unbound invites
@@ -1442,6 +1458,7 @@ pub async fn end_invite_by(
          WHERE id = $1 \
            AND state <> $2 \
            AND (NOT $6 OR (revocation_pending = FALSE AND activation_pending = FALSE AND access_until <= $3)) \
+           AND (NOT $7 OR COALESCE(agent_id, staged_agent_id) IS NOT DISTINCT FROM $8) \
          RETURNING {SELECT_COLS}"
     );
     let updated = storage(
@@ -1452,10 +1469,17 @@ pub async fn end_invite_by(
             .bind(reason)
             .bind(by)
             .bind(is_expired)
+            .bind(pin_target)
+            .bind(row.agent_id.or(row.staged_agent_id))
             .fetch_optional(state.core.db.pool())
             .await,
     )?;
     let Some(pg_row) = updated else {
+        if pin_target {
+            return Err(ApiError::Conflict(
+                "The invitation changed meanwhile; reload and retry".into(),
+            ));
+        }
         return Ok(false); // ended or renewed meanwhile
     };
     let after_row = storage(row_from_pg(&pg_row))?;
@@ -3412,6 +3436,14 @@ pub async fn renew(
             "This invitation has ended; create a new one".into(),
         ));
     }
+    // A bound invite extends access to a specific device. Pin that same
+    // target in the write so a concurrent redemption cannot change its scope.
+    let target = row.agent_id.or(row.staged_agent_id);
+    if let Some(aid) = target {
+        grants::require(&state.core, tid, auth.user_id, aid, Capability::Share).await?;
+    } else {
+        grants::require_manage(&state.core, tid, auth.user_id).await?;
+    }
     let now_dt = now_ms_truncated();
     let now = now_dt.timestamp_millis();
     let from = row.access_until.timestamp_millis().max(now);
@@ -3431,6 +3463,7 @@ pub async fn renew(
          WHERE id = $1 \
            AND state <> $2 \
            AND access_until = $3 \
+           AND COALESCE(agent_id, staged_agent_id) IS NOT DISTINCT FROM $6 \
          RETURNING {SELECT_COLS}"
     );
     let updated = storage(
@@ -3440,6 +3473,7 @@ pub async fn renew(
             .bind(row.access_until)
             .bind(until_dt)
             .bind(renewal_arr)
+            .bind(target)
             .fetch_optional(pool)
             .await,
     )?;
@@ -3472,6 +3506,7 @@ pub async fn create_bound(
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".into()))?;
+    grants::require(&state.core, tenant_id, by, agent_id, Capability::Share).await?;
     if has_personal_access_owner(state, agent_id).await? {
         return Err(ApiError::Forbidden("A personal device must accept invitations on the host; an administrator cannot convert its owner-only profile".into()));
     }

@@ -92,7 +92,7 @@ async fn authorized_scope_with_expiry(
     if row.session_secs == 0 || row.session_secs > ssh_limits::MAX_SESSION_SECS {
         return Err(refused());
     }
-    let access = authorization_policy(state, recipient_id, row.share_grant_id)
+    let (access, grants_revision) = authorization_policy(state, recipient_id, row.share_grant_id)
         .await
         .map_err(|_| refused())?;
     let recipient = state
@@ -148,7 +148,7 @@ async fn authorized_scope_with_expiry(
         return Err(refused());
     }
     let os = serde_json::to_value(access.agent.os).map_err(|_| refused())?;
-    let security = json!({
+    let mut security = json!({
         "recipient_security_rev": recipient_security_rev,
         "recipient_approval": serde_json::to_value(&recipient.account_approval).map_err(|_| refused())?,
         "recipient_verified": recipient.is_verified,
@@ -178,6 +178,10 @@ async fn authorized_scope_with_expiry(
         "bootstrap_owner_id": state.settings.auth.account_approval.owner_user_id.clone(),
         "max_session_secs": ssh_limits::MAX_SESSION_SECS as i64,
     });
+    // Preserve the exact legacy binding, including pending approvals.
+    if let Some(revision) = grants_revision {
+        security["management_grants_revision"] = json!(revision);
+    }
     Ok(NativeSshScope {
         device_id: access.grant.device_id,
         tenant_id: access.grant.tenant_id,

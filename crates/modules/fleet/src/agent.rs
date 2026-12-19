@@ -18,7 +18,11 @@ use meshharbor_services::dao::base::PaginationParams;
 use meshharbor_services::quota;
 use serde::{Deserialize, Serialize};
 
-use meshharbor_core::{ApiError, extractors::auth::AuthUser};
+use meshharbor_core::{
+    ApiError,
+    extractors::auth::AuthUser,
+    grants::{self, Capability},
+};
 
 use crate::FleetState;
 
@@ -118,6 +122,7 @@ pub async fn issue_enrollment_token(
     )
     .await?;
 
+    grants::require_manage(&state.core, tid, auth.user_id).await?;
     let requested = EnrollmentTokenRequest::from_body(&headers, &body)?;
     if requested.relay_server {
         require_permission(
@@ -334,6 +339,9 @@ pub async fn enroll_agent(
                 .await?;
         }
     }
+    // A machine_id is self-reported. Issuing a new enrollment token must
+    // never confer an existing management identity on its bearer.
+    let managed_reenrollment = existing.is_some() && grants::configured(&state.core, tid).await;
     // Account authority cannot impersonate a physical host that holds an
     // invitation or a proof-linked host role, even through personal login.
     if let Some(a) = &existing {
@@ -358,7 +366,9 @@ pub async fn enroll_agent(
         .fetch_one(state.core.db.pool())
         .await
         .map_err(|_| ApiError::ServiceUnavailable("Could not verify device proof links".into()))?;
-        if temporary || linked {
+        if managed_reenrollment {
+            crate::auth_agent::prove_current_enrollment(&state, &headers, a).await?;
+        } else if temporary || linked {
             let proof = crate::auth_agent::authenticate(&state, &headers)
                 .await
                 .map_err(|_| {
@@ -456,12 +466,13 @@ pub async fn enroll_agent(
                 a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
             state
                 .agents
-                .rehydrate(
+                .rehydrate_with_identity(
                     id,
                     &body.machine_name,
                     body.os,
                     &body.agent_version,
                     install.as_ref(),
+                    managed_reenrollment.then_some(&a),
                 )
                 .await?
         }
@@ -1780,6 +1791,7 @@ pub async fn update_agent(
     // row as well, so a removal between this read and those writes cannot
     // land one on the tombstone either.
     state.agents.find_live_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
     // Validate display_name up front before mutating any other field so a
     // duplicate or invalid display_name never leaves a partial update.
     let validated_display_name = if let Some(display_name) = body.display_name {
@@ -1937,6 +1949,7 @@ pub async fn delete_agent(
     // that was already released, and report `deleted: true` for something
     // somebody else removed earlier.
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
 
     // FR-51 — ONE removal sequence, shared with the ephemeral reaper
     // (overlay release before the row delete before the kick; the ordering
@@ -2029,7 +2042,7 @@ pub struct TriggerUpdateResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// FR-67 P7 — the refusal as a stable code a client branches on:
-    /// `pin_downgrade`, `primary_org` or `auto_update_off`.
+    /// `pin_downgrade`, `primary_org`, `auto_update_off` or `management_grant_required`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_code: Option<&'static str>,
 }
@@ -2074,6 +2087,7 @@ pub async fn trigger_agent_update(
     // Tenant-scope the target (404 for a foreign agent id) — LIVE, because an
     // update order for a removed device has nowhere to go (#1821).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
 
     // FR-2: refuse a stale pin that would downgrade, unless forced.
     if let Some(pin) = body.pin.as_deref()
@@ -2130,9 +2144,8 @@ pub struct BulkTriggerUpdateResponse {
     pub results: Vec<TriggerUpdateResult>,
     pub requested: usize,
     pub delivered: usize,
-    /// How many targets were skipped, each with its `refused` reason and
-    /// `refused_code`: FR-2's downgrade guard (0 when force or no pin), and
-    /// FR-67 P7's devices that said they would not act on the push.
+    /// How many targets were skipped, including management-grant refusals,
+    /// attempted downgrades and devices that would not act on the push.
     pub refused: usize,
 }
 
@@ -2199,7 +2212,25 @@ pub async fn trigger_agents_update(
     let mut results = Vec::with_capacity(targets.len());
     let mut delivered = 0usize;
     let mut refused = 0usize;
+    // Legacy batches dispatch synchronously after this single policy lookup.
+    let managed = grants::configured(&state.core, tid).await;
     for (aid, version, device) in &targets {
+        // Both explicit and fleet-wide requests can span multiple grant scopes.
+        // A force flag only overrides the version guard below.
+        if managed
+            && grants::require(&state.core, tid, auth.user_id, *aid, Capability::Manage)
+                .await
+                .is_err()
+        {
+            refused += 1;
+            results.push(TriggerUpdateResult {
+                agent_id: aid.to_hex(),
+                delivered: false,
+                refused: Some("Management grant required for this device".into()),
+                refused_code: Some("management_grant_required"),
+            });
+            continue;
+        }
         // FR-2: skip (never fail the batch) targets a stale pin would
         // downgrade.
         if let Some(pin) = body.pin.as_deref()

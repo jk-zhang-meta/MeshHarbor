@@ -6,9 +6,8 @@
 //!
 //! Each rejoin gets exactly one answer, and it names the session:
 //! `rc:session.resumed`, `rc:session.detached {resume_by}` (ask again, in a
-//! second, until `resume_by`), or `rc:terminate`. Never an `rc:error`: the
-//! page asks again only after a `detached`, so a rejoin left unanswered
-//! would hold it until its own deadline.
+//! second, until `resume_by`), `rc:terminate`, or a scoped `agent_on_other_pod`
+//! redirect. A redirect keeps the session and its original deadline intact.
 //!
 //! | Where the session is | Answer |
 //! |---|---|
@@ -20,7 +19,7 @@
 //! | the row cannot be read | `rc:session.detached` with the window from now: the viewer asks again, and the first answer that reads the row brings its deadline in |
 //! | detached by the device's side, inside `resume_by` | `rc:session.detached` with the row's `resume_by`: ask again |
 //! | detached, past `resume_by` | `rc:terminate agent_disconnect` |
-//! | live in the hub of the pod that holds the device's socket | relayed there (`rc.cmd`), bound there, answered through the relay |
+//! | live on another pod | a paired viewer redials there, legacy sessions use `rc.cmd` |
 //! | live, but in no hub yet (the claim is not answered, or a pod died without a word) | `rc:session.detached` with when it would end, or `rc:terminate agent_disconnect` once that has passed |
 //!
 //! Review 2, N14 — the gate costs about five reads, and a page asks every
@@ -230,8 +229,9 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         .filter(|p| p.controller_user_id == v.user_id)
     {
         match resume_gate(state, v.user_id, p.tenant_id, p.agent_id, p.permissions).await {
-            ResumeGate::Allow { .. } => match hub.rejoin(session_id, v.user_id, v.tx) {
+            ResumeGate::Allow { binding, .. } => match hub.rejoin(session_id, v.user_id, v.tx) {
                 Ok(()) => {
+                    crate::grant_sessions::watch(state, session_id, binding);
                     state.rejoin_gates.forget(session_id, v.user_id);
                     return;
                 }
@@ -304,13 +304,18 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     if let Some(owner) = owner {
         match run_gate(state, &v, &row, session_id).await {
             None => return,
-            Some(true) => {
-                if relay(state, &v, &owner, session_id).await {
-                    state.rejoin_gates.forget(session_id, v.user_id);
-                    return;
-                }
+            Some(Route::Rehome) => {
+                // The browser sends its own proof directly to the device's
+                // pod on upgrade. Never delegate a paired rejoin by user ID.
+                answer(redirect(session_id));
+                state.rejoin_gates.forget(session_id, v.user_id);
+                return;
             }
-            Some(false) => {}
+            Some(Route::Relay) if relay(state, &v, &owner, session_id).await => {
+                state.rejoin_gates.forget(session_id, v.user_id);
+                return;
+            }
+            Some(Route::Wait | Route::Relay) => {}
         }
     } else if gate_due(state, session_id, v.user_id)
         && run_gate(state, &v, &row, session_id).await.is_none()
@@ -323,18 +328,32 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     answer(until(session_id, by, now_ms_truncated()));
 }
 
+enum Route {
+    Wait,
+    Relay,
+    Rehome,
+}
+
+fn redirect(session_id: ObjectId) -> ServerMsg {
+    ServerMsg::Error {
+        session_id: Some(session_id),
+        code: "agent_on_other_pod".into(),
+        message: "Reconnect to the server holding this device".into(),
+        open_nonce: None,
+    }
+}
+
 /// The gate a request runs, for the viewer of a session no hub on this pod
 /// holds. `None` when it refused: the row is ended as an admin's end is, the
 /// viewer is told `admin_terminated`, and its rejoins are timed no more.
-/// `Some(true)` when allowed; `Some(false)` when a read failed and nothing
-/// was decided, so nothing is bound, the deadline is answered, and the viewer
-/// asks again.
+/// A failed read waits without binding. A successful read decides whether
+/// the other pod can bind a proxy or requires its own paired socket.
 async fn run_gate(
     state: &RemoteState,
     v: &Viewer<'_>,
     row: &RemoteSession,
     session_id: ObjectId,
-) -> Option<bool> {
+) -> Option<Route> {
     match resume_gate(
         state,
         v.user_id,
@@ -344,7 +363,11 @@ async fn run_gate(
     )
     .await
     {
-        ResumeGate::Allow { .. } => Some(true),
+        ResumeGate::Allow { binding, .. } => Some(if binding.is_some() {
+            Route::Rehome
+        } else {
+            Route::Relay
+        }),
         ResumeGate::Deny(why) => {
             info!(session = %session_id.to_hex(), user = %v.user_id, %why, "rc:session.rejoin: the viewer may no longer control the device");
             crate::row_end::revoked(state, row).await;
@@ -354,7 +377,7 @@ async fn run_gate(
         }
         ResumeGate::Unknown(why) => {
             warn!(session = %session_id.to_hex(), %why, "rc:session.rejoin: the gate could not be run; ask again");
-            Some(false)
+            Some(Route::Wait)
         }
     }
 }
@@ -375,7 +398,7 @@ async fn foreign_owner(state: &RemoteState, agent_id: ObjectId) -> Option<String
 }
 
 /// Relay the rejoin to `owner`, whose hub binds it to a proxy for this
-/// socket and answers through it. `true` when it was bound there. The gate
+/// socket and answers through it. `true` when answered or redirected. The gate
 /// already ran here, as it does for a relayed request. Anything else (the
 /// owner's hub does not hold it, or the bus failed) is answered here.
 async fn relay(state: &RemoteState, v: &Viewer<'_>, owner: &str, session_id: ObjectId) -> bool {
@@ -403,7 +426,16 @@ async fn relay(state: &RemoteState, v: &Viewer<'_>, owner: &str, session_id: Obj
         &frame,
     )
     .await;
-    matches!(relayed, Ok(None))
+    match relayed {
+        Ok(None) => true,
+        // Enrollment can race the origin gate. Preserve the owner's redirect
+        // instead of reporting a detached device until the hold expires.
+        Ok(Some((code, _))) if code == "agent_on_other_pod" => {
+            let _ = v.tx.try_send(redirect(session_id));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// When a live session no hub holds would end if nobody claims it: the

@@ -812,6 +812,176 @@ async fn an_enrollment_token_cannot_be_used_twice() {
     assert_eq!(resp.status().as_u16(), 200);
 }
 
+/// A real pairing with management authority to the source only. The other
+/// device belongs to the same user, so owner/role shortcuts cannot pass.
+async fn paired_admin_cookie(
+    app: &TestApp,
+    tenant: &crate::fixtures::seed::SeededTenant,
+    source: &AgentConfig,
+) -> String {
+    use meshharbor_core::grants::pairing;
+    use meshharbor_id::ObjectId;
+
+    let tid = ObjectId::parse_str(&tenant.tenant_id).unwrap();
+    let uid = ObjectId::parse_str(&tenant.admin.id).unwrap();
+    let aid = ObjectId::parse_str(&source.agent_id).unwrap();
+    let selector = format!("device:{aid}");
+    let policy = json!({
+        "groups": {}, "tags": {}, "postures": {}, "tests": [],
+        "grants": [{"src": [selector], "dst": [selector], "app": ["manage"]}]
+    });
+    sqlx::query(
+        "INSERT INTO management_grants (tenant_id, revision, policy, updated_by) \
+         VALUES ($1, 1, $2, $3)",
+    )
+    .bind(tid)
+    .bind(policy)
+    .bind(uid)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    let code = pairing::issue(&app.state.core, tid, uid, aid, 0)
+        .await
+        .unwrap();
+    let (proof, paired, _) = pairing::redeem(&app.state.core, tid, uid, &code)
+        .await
+        .unwrap();
+    assert_eq!(paired, aid);
+    format!("{}={proof}", pairing::cookie_name(tid))
+}
+
+#[tokio::test]
+async fn management_grants_gate_admin_writes_and_both_bulk_target_modes() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant_users("grantadmin").await;
+    let source = enrol_via_agent_lib(&app, &tenant, "grant-source", "Source").await;
+    let other = enrol_via_agent_lib(&app, &tenant, "grant-other", "Other").await;
+    let cookie = paired_admin_cookie(&app, &tenant, &source).await;
+    let root = format!("/api/tenant/{}/agent", tenant.tenant_id);
+    let actor = &tenant.admin.access_token;
+    let target = format!("{root}/{}", other.agent_id);
+    let unpaired = reqwest::Client::new();
+    let refused = unpaired
+        .post(app.url(&format!("{root}/enroll-token")))
+        .bearer_auth(actor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 403);
+
+    let allowed = app
+        .auth_put(&format!("{root}/{}", source.agent_id), actor)
+        .header("Cookie", &cookie)
+        .json(&json!({"display_name": "Approved"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status().as_u16(), 200);
+    for request in [
+        app.auth_delete(&target, actor),
+        app.auth_put(&target, actor)
+            .json(&json!({"display_name": "Denied"})),
+        app.auth_put(&format!("{target}/desired-config"), actor)
+            .json(&json!({})),
+        app.auth_post(&format!("{target}/update"), actor)
+            .json(&json!({"force": true})),
+    ] {
+        let response = request.header("Cookie", &cookie).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+    }
+    let denied: Option<String> =
+        sqlx::query_scalar("SELECT denied FROM config_audit WHERE tenant_id=$1 AND agent_id=$2")
+            .bind(&tenant.tenant_id)
+            .bind(&other.agent_id)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(denied.as_deref(), Some("management_grant_required"));
+
+    for body in [
+        json!({"force": true}),
+        json!({"force": true, "agent_ids": [other.agent_id, source.agent_id]}),
+    ] {
+        let result: Value = app
+            .auth_post(&format!("{root}/update"), actor)
+            .header("Cookie", &cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["requested"], 2);
+        assert_eq!(result["refused"], 1);
+        let denied = result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == other.agent_id)
+            .unwrap();
+        assert_eq!(denied["refused_code"], "management_grant_required");
+        assert_eq!(denied["delivered"], false);
+    }
+}
+
+#[tokio::test]
+async fn management_grants_require_current_identity_before_reenrollment() {
+    let app = TestApp::spawn_with_settings(|s| s.rc.token_renewal = true).await;
+    let tenant = app.seed_tenant_users("grantidentity").await;
+    let source = enrol_via_agent_lib(&app, &tenant, "source-host", "Source").await;
+    let other = enrol_via_agent_lib(&app, &tenant, "other-host", "Other").await;
+    let cookie = paired_admin_cookie(&app, &tenant, &source).await;
+    let issue = || {
+        app.auth_post(
+            &format!("/api/tenant/{}/agent/enroll-token", tenant.tenant_id),
+            &tenant.admin.access_token,
+        )
+        .header("Cookie", &cookie)
+    };
+    let token: Value = issue().send().await.unwrap().json().await.unwrap();
+    let enroll = || {
+        app.client.post(app.url("/api/agent/enroll")).json(&json!({
+            "enrollment_token": token["enrollment_token"].as_str().unwrap(),
+            "machine_id": source.machine_id,
+            "machine_name": "Refreshed",
+            "os": "linux",
+            "agent_version": "1.0.0",
+        }))
+    };
+    // No failed proof can consume the otherwise valid single-use token.
+    for request in [enroll(), enroll().bearer_auth(&other.agent_token)] {
+        assert_eq!(request.send().await.unwrap().status().as_u16(), 403);
+    }
+    let refreshed: Value = enroll()
+        .bearer_auth(&source.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["agent_id"], source.agent_id);
+
+    let fresh_token: Value = issue().send().await.unwrap().json().await.unwrap();
+    let fresh = enrollment::enroll(enrollment::EnrollInputs {
+        server_url: &app.base_url,
+        enrollment_token: fresh_token["enrollment_token"].as_str().unwrap(),
+        machine_id: "fresh-host",
+        machine_name: "New device",
+        install: None,
+    })
+    .await
+    .unwrap();
+    assert_ne!(fresh.agent_id, source.agent_id);
+    let renewal = app
+        .auth_post("/api/agent/self/renew", &fresh.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renewal.status().as_u16(), 200);
+}
+
 /// The authorization contract: MANAGE_AGENTS in BOTH orgs. Target-only would
 /// let anyone pull a stranger's device into their org; source-only would let
 /// a device's admin push it into an org that never asked for it.

@@ -93,6 +93,133 @@ async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn management_grants_refresh_offline_keys_on_the_receiving_pod_without_breaking_derp() {
+    use meshharbor_core::hooks::TenantLifecycle;
+    use meshharbor_mod_network::{hooks::NetworkTenantHooks, overlay};
+    use meshharbor_remote_control::{models::OsKind, signaling::ServerMsg};
+    use serde_json::json;
+
+    async fn full_map(
+        rx: &mut tokio::sync::mpsc::Receiver<ServerMsg>,
+        revision: u64,
+        peer_key: [u8; 32],
+        offline: bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = rx.recv().await {
+                if let ServerMsg::OverlayNetmap { network, peers, .. } = message
+                    && network.auth_revision == revision
+                {
+                    assert_eq!(!network.offline_cap_keys.is_empty(), offline);
+                    assert_eq!(network.offline_max_age_s.is_some(), offline);
+                    let key = B64.encode(peer_key);
+                    assert!(peers.iter().any(|p| p.wg_public_key == key));
+                    return;
+                }
+            }
+            panic!("agent disconnected before receiving its full map");
+        })
+        .await
+        .expect("a delta alone cannot revoke offline grants");
+    }
+
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("grantrepush").await;
+    let tid = ObjectId::parse_str(&tenant.tenant_id).unwrap();
+    let owner = ObjectId::parse_str(&tenant.admin.id).unwrap();
+    let (a, token_a) = crate::agent_presence_tests::enroll(&app, &tenant, "refresh-a").await;
+    let (b, token_b) = crate::agent_presence_tests::enroll(&app, &tenant, "refresh-b").await;
+    let net = app.state.network();
+    let network = net.overlay_networks.get_or_create(tid).await.unwrap();
+    let network_id = network.id.unwrap();
+    let (pa, pb) = ([0x61u8; 32], [0x62u8; 32]);
+    seed_node(&app, tid, network_id, &a, "refresh-a", "100.64.0.21", pa).await;
+    seed_node(&app, tid, network_id, &b, "refresh-b", "100.64.0.22", pb).await;
+    let connect = |aid: &str| {
+        net.fleet
+            .rc_hub
+            .register_agent(
+                ObjectId::parse_str(aid).unwrap(),
+                tid,
+                owner,
+                OsKind::Linux,
+                1,
+                false,
+                false,
+            )
+            .2
+    };
+    let mut rx_a = connect(&a);
+    let mut rx_b = connect(&b);
+    sqlx::query("UPDATE tenants SET settings = settings || $1 WHERE id = $2")
+        .bind(json!({"offline_access":true}))
+        .bind(tid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    net.core.control_cache.tenants.invalidate(&tid);
+    overlay::repush_full_netmap_for_tenant(net, tid).await;
+    full_map(&mut rx_a, network.auth_revision.max(1), pb, true).await;
+    full_map(&mut rx_b, network.auth_revision.max(1), pa, true).await;
+
+    let mut derp_a = register(&app, &token_a, pa).await;
+    let mut derp_b = register(&app, &token_b, pb).await;
+    wait_until("both registered", || {
+        net.derp_registry.contains_key(&(network_id, pa))
+            && net.derp_registry.contains_key(&(network_id, pb))
+    })
+    .await;
+
+    // Model a policy committed by a different pod. Deliver just its control
+    // event to this one, without invoking the local publisher first.
+    sqlx::query("INSERT INTO management_grants(tenant_id, revision, policy, updated_by) VALUES ($1, 1, $2, $3)")
+        .bind(tid)
+        .bind(json!({"groups": {}, "tags": {}, "postures": {}, "grants": [], "tests": []}))
+        .bind(owner)
+        .execute(app.db.pool()).await.unwrap();
+    let revision = net.overlay_networks.bump_auth_revision(tid).await.unwrap();
+    overlay::apply_policy_sync_ctrl(
+        net,
+        &json!({
+            "evt": "overlay_policy_sync", "db": app.db.name(), "tenant_id": tid.to_hex(),
+            "reason": "management_grants", "auth_revision": revision,
+        }),
+    )
+    .await;
+    full_map(&mut rx_a, revision, pb, false).await;
+    full_map(&mut rx_b, revision, pa, false).await;
+
+    // The existing peer sockets carry an ordinary relay frame unchanged.
+    let payload = [4, 0, 0, 0, 9, 9];
+    let mut frame = pb.to_vec();
+    frame.extend_from_slice(&payload);
+    derp_a.send(Message::Binary(frame.into())).await.unwrap();
+    let received = recv_binary(&mut derp_b, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(&received[..32], &pa);
+    assert_eq!(&received[32..], &payload);
+
+    // A registered socket with a closed queue must fail the hook. The other
+    // recipient still receives its update, and the replacement catches up.
+    drop(rx_a);
+    let hook = NetworkTenantHooks { state: net.clone() };
+    assert!(hook.management_grants_changed(tid).await.is_err());
+    let mut replacement = connect(&a);
+    let next = net
+        .overlay_networks
+        .current_auth_revision(tid)
+        .await
+        .unwrap();
+    assert!(next > revision);
+    full_map(&mut rx_b, next, pa, false).await;
+    full_map(&mut replacement, next, pb, false).await;
+    hook.management_grants_changed(tid)
+        .await
+        .expect("healthy publication with no other pod");
+}
+
+#[tokio::test]
 async fn derp_builds_the_table_before_serving_and_a_missing_table_relays_nothing() {
     let app = TestApp::spawn().await;
     let tenant = app.seed_tenant("derplbs").await;

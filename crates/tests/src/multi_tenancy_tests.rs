@@ -8,8 +8,8 @@ async fn tenant_isolation_rooms_not_visible_cross_tenant() {
     let app = TestApp::spawn().await;
 
     // Seed two tenants
-    let acme = app.seed_tenant("acme").await;
-    let beta = app.seed_tenant("beta").await;
+    let acme = app.seed_tenant_with_rooms("acme").await;
+    let beta = app.seed_tenant_with_rooms("beta").await;
 
     // Acme admin lists rooms - sees 3 acme rooms
     let resp = app
@@ -55,8 +55,8 @@ async fn tenant_isolation_rooms_not_visible_cross_tenant() {
 async fn tenant_isolation_messages_not_visible_cross_tenant() {
     let app = TestApp::spawn().await;
 
-    let acme = app.seed_tenant("acme2").await;
-    let beta = app.seed_tenant("beta2").await;
+    let acme = app.seed_tenant_with_rooms("acme2").await;
+    let beta = app.seed_tenant_with_rooms("beta2").await;
 
     let acme_room_id = &acme.rooms[0].id;
 

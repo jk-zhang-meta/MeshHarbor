@@ -172,6 +172,19 @@ pub struct NetworkTenantHooks {
 
 #[async_trait]
 impl TenantLifecycle for NetworkTenantHooks {
+    async fn management_grants_changed(&self, tenant_id: ObjectId) -> anyhow::Result<()> {
+        if self
+            .state
+            .overlay_networks
+            .find_for_tenant(tenant_id)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        crate::overlay::on_management_grants_changed(&self.state, tenant_id).await
+    }
+
     async fn member_removed(&self, tenant_id: ObjectId, user_id: ObjectId) -> anyhow::Result<()> {
         self.state
             .core

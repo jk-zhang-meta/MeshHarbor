@@ -49,7 +49,7 @@ async fn seed_messages(
 #[tokio::test]
 async fn paginate_messages_three_pages() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("page1").await;
+    let tenant = app.seed_tenant_with_rooms("page1").await;
     let room_id = &tenant.rooms[0].id;
 
     seed_messages(
@@ -103,7 +103,7 @@ async fn paginate_messages_three_pages() {
 #[tokio::test]
 async fn per_page_is_clamped_to_100() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("page2").await;
+    let tenant = app.seed_tenant_with_rooms("page2").await;
     let room_id = &tenant.rooms[0].id;
 
     // Create a few messages (we just need the pagination metadata)
@@ -142,7 +142,7 @@ async fn per_page_is_clamped_to_100() {
 #[tokio::test]
 async fn cursor_pagination_with_before() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("page3").await;
+    let tenant = app.seed_tenant_with_rooms("page3").await;
     let room_id = &tenant.rooms[0].id;
 
     seed_messages(
@@ -202,7 +202,7 @@ async fn cursor_pagination_with_before() {
 #[tokio::test]
 async fn total_count_and_total_pages_correct() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("page4").await;
+    let tenant = app.seed_tenant_with_rooms("page4").await;
     let room_id = &tenant.rooms[0].id;
 
     seed_messages(

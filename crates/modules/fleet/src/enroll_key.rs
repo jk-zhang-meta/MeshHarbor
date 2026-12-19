@@ -90,6 +90,7 @@ pub async fn set_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
+    meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     let tenant = state
         .tenants
         .set_ephemeral_keys_enabled(tid, body.ephemeral_keys_enabled)
@@ -161,6 +162,7 @@ pub async fn mint_key(
     )
     .await?;
 
+    meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     // Gate 1: the class switch. Checked at mint so an admin learns NOW
     // rather than when the first runner fails to come up.
     let tenant = state.tenants.find_by_id(tid).await?;
@@ -309,6 +311,7 @@ pub async fn revoke_key(
         "MANAGE_AGENTS",
     )
     .await?;
+    meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     let revoked = state.enrollment_keys.revoke(tid, kid).await?;
     if revoked {
         warn!(tenant = %tenant_id, admin = %auth.user_id, key = %key_id,

@@ -320,6 +320,13 @@
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-account" :title="t('mh.layout.profile')" @click="goToProfile" />
             <v-list-item
+              v-if="tenantId"
+              prepend-icon="mdi-devices"
+              :title="t('mh.pairing.title')"
+              data-testid="pair-browser-menu"
+              @click="pairing.open = true"
+            />
+            <v-list-item
               prepend-icon="mdi-book-open-variant"
               :title="t('mh.layout.docs')"
               :href="appPath('/docs/')"
@@ -370,6 +377,11 @@
 
     <!-- Global search dialog -->
     <search-dialog v-model="showSearch" />
+    <BrowserPairingDialog
+      v-if="pairing.open && tenantId && auth.isAuthenticated"
+      :tenant-id="tenantId"
+      :organization="tenantStore.tenants.find(tenant => tenant.id === tenantId)?.name || tenantId"
+    />
 
     <!-- New organization dialog (reachable from the org switcher) -->
     <v-dialog v-model="showCreateOrg" max-width="420">
@@ -428,6 +440,8 @@ import { useCapabilitiesStore } from '@/stores/capabilities'
 import NotificationPanel from '@/components/layout/NotificationPanel.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
+import BrowserPairingDialog from '@/components/layout/BrowserPairingDialog.vue'
+import { pairing } from '@/composables/useBrowserPairing'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { immersiveViewer } from '@/composables/useImmersiveViewer'
@@ -519,6 +533,7 @@ function toggleTheme() {
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
+watch([tenantId, () => auth.user?.id], () => { pairing.open = false }, { immediate: true })
 
 useRouteTenantSync(route)
 

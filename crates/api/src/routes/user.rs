@@ -209,6 +209,7 @@ pub async fn remove_member(
                 "Missing KICK_MEMBERS permission".to_string(),
             ));
         }
+        meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     }
 
     let tenant = state.tenants.find_by_id(tid).await?;

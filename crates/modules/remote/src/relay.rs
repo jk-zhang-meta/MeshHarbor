@@ -184,6 +184,29 @@ pub fn wire_rc_relay(state: &RemoteState) {
                 if matches!(&frame, ClientMsg::SessionRequest { share_grant_id: Some(_), .. }) {
                     return Ok(serde_json::json!({"dispatched": false,"code":"permission_denied","message":"Cross-pod device shares are not supported"}));
                 }
+                // rc.cmd carries no controller pairing. Keep legacy relay,
+                // but never let an older origin pod start or rebind a
+                // managed session here using only a user ID.
+                let hub = &state.fleet.rc_hub;
+                let org = match &frame {
+                    ClientMsg::SessionRequest { agent_id, .. } => hub.agent_org(*agent_id),
+                    ClientMsg::SessionRejoin { session_id }
+                    | ClientMsg::SdpOffer { session_id, .. }
+                    | ClientMsg::FileChildReserve { session_id, .. }
+                    | ClientMsg::FileSdpOffer { session_id, .. } => {
+                        hub.session_snapshot(*session_id).map(|(org, _)| org)
+                    }
+                    _ => None,
+                };
+                if let Some(org) = org
+                    && meshharbor_core::grants::configured(&state.core, org).await
+                {
+                    return Ok(serde_json::json!({
+                        "dispatched": false,
+                        "code": "agent_on_other_pod",
+                        "message": "Reconnect to the server holding this device"
+                    }));
+                }
 
                 // Get-or-create the proxy for this origin conn.
                 let tx = {
@@ -323,7 +346,11 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     continues,
                     silent_monitor,
                 };
-                let dispatched = state.fleet.rc_hub.dispatch(&ctx, frame);
+                let mut session = None;
+                let dispatched = hub.dispatch_capturing_session(&ctx, frame, &mut session);
+                if let Some(session) = session {
+                    crate::grant_sessions::watch(&state, session, None);
+                }
                 if let Some(lease) = &slot {
                     let created = state
                         .fleet

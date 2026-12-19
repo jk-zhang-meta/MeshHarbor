@@ -54,6 +54,7 @@ pub mod controller;
 pub mod dead_rows;
 pub mod device_share;
 pub mod extauth;
+mod grant_sessions;
 /// FR-130 P1b-2 — `rc:session.rejoin`, the viewer's claim on a session held
 /// for it, answered on the pod its socket reached.
 pub mod rejoin;
@@ -102,6 +103,7 @@ pub struct RemoteState {
     /// checked after the authz gate (`controller::SESSION_REQUESTS_PER_MINUTE`).
     pub session_request_limiter: Arc<RateLimiter>,
     pub(crate) shared_scopes: Arc<dashmap::DashMap<ObjectId, device_share::ShareScope>>,
+    pub(crate) grant_sessions: Arc<dashmap::DashMap<ObjectId, Arc<grant_sessions::Binding>>>,
     pub(crate) shared_lease_limiter: Arc<RateLimiter>,
     /// PR-2 relay — owner-side proxy controllers for cross-pod rc sessions,
     /// keyed by the ORIGIN connection id. See [`relay`].
@@ -165,6 +167,7 @@ impl Module for RemoteState {
             touch_presets: Arc::new(TouchPresetDao::new(db)),
             session_request_limiter: Arc::new(RateLimiter::new()),
             shared_scopes: Arc::new(dashmap::DashMap::new()),
+            grant_sessions: Arc::new(dashmap::DashMap::new()),
             shared_lease_limiter: Arc::new(RateLimiter::new()),
             rc_proxy_controllers: Arc::new(relay::ProxyControllers::new()),
             remote_rc_conns: Arc::new(relay::RemoteRcConns::new()),

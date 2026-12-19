@@ -109,6 +109,10 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/agent/self/grants/pair",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/self/link",
       "methods": "POST"
     },
@@ -663,6 +667,18 @@
     {
       "path": "/api/tenant/{tenant_id}/gpu/users",
       "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/grants",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/grants/check",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/grants/pair",
+      "methods": "DELETE,GET,HEAD,POST"
     },
     {
       "path": "/api/tenant/{tenant_id}/invite",

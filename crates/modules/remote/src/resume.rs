@@ -249,19 +249,30 @@ pub async fn claim_as_read(
             Some(RowEnd::fenced(seq)),
         );
     }
-    let (max_limit, org_session_cap) = match crate::controller::resume_gate(
+    let browser = crate::grant_sessions::saved_browser(
         state,
-        row.controller_user_id,
+        session_id,
         ctx.tenant_id,
+        row.controller_user_id,
         agent,
-        row.permissions,
+    );
+    let (max_limit, org_session_cap, binding) = match meshharbor_core::grants::with_browser(
+        browser,
+        crate::controller::resume_gate(
+            state,
+            row.controller_user_id,
+            ctx.tenant_id,
+            agent,
+            row.permissions,
+        ),
     )
     .await
     {
         ResumeGate::Allow {
             max_duration,
             org_session_cap,
-        } => (max_duration, org_session_cap),
+            binding,
+        } => (max_duration, org_session_cap, binding),
         ResumeGate::Deny(why) => {
             info!(%agent, session = %session_id, %why, "rc session claim: the controller may no longer control the device — refused");
             let end = RowEnd::fenced(seq);
@@ -398,6 +409,7 @@ pub async fn claim_as_read(
         write_back(state, ctx, session_id, next).await;
         return;
     }
+    crate::grant_sessions::watch(state, session_id, binding);
 
     // An end wins over a resume: one that landed after the commit is in the
     // row now, and one after this read reaches the hub by its control event.

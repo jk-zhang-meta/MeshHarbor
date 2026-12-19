@@ -665,6 +665,9 @@ async fn require_invite_permission(
             "Missing INVITE_MEMBERS permission".to_string(),
         ));
     }
+    // The management list includes live redeemable codes as well. Keep
+    // public preview and invite acceptance on their existing paths.
+    meshharbor_core::grants::require_manage(state, tenant_id, user_id).await?;
     Ok(perms)
 }
 

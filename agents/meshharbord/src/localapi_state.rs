@@ -492,6 +492,7 @@ fn process_is_privileged() -> bool {
 /// read by `status()`. The `connected` flag is the SAME per-connection
 /// `AtomicBool` the org's signaling guard flips; `terminal_error` is written
 /// by the org supervisor when its loop stops permanently.
+#[derive(Clone)]
 pub struct OrgRuntime {
     pub label: String,
     pub server_url: String,
@@ -519,6 +520,23 @@ pub struct OrgRuntime {
 
 /// Shared registry of [`OrgRuntime`] rows (primary first).
 pub type OrgStatusRegistry = Arc<Mutex<Vec<OrgRuntime>>>;
+
+struct PairingEnrollment {
+    tenant_id: String,
+    agent_id: String,
+    http: crate::self_view::OrgHttp,
+}
+
+impl PairingEnrollment {
+    fn same_enrollment(&self, other: &Self) -> bool {
+        self.tenant_id == other.tenant_id
+            && self.agent_id == other.agent_id
+            && self.http.label == other.http.label
+            && self.http.primary == other.http.primary
+            && self.http.server_url == other.http.server_url
+            && self.http.token.same_slot(&other.http.token)
+    }
+}
 
 /// Multi-org — one SECONDARY org's live overlay view, labelled.
 ///
@@ -1124,6 +1142,82 @@ impl DaemonState {
             row.tenant_id.clone(),
             row.agent_id.clone(),
         ))
+    }
+
+    /// Pair only an exact local identity. A live join replaces the status and
+    /// HTTP rows separately, so check that both point to the same token slot.
+    fn pairing_enrollment(&self, tenant: Option<&str>) -> Result<PairingEnrollment, Response> {
+        if self.is_receive_only() {
+            return Err(tunnel_core::localapi::receive_only_refused());
+        }
+        if self.is_primary_retired() {
+            return Err(Self::primary_retired_error());
+        }
+        let unavailable = || Response::Error {
+            message: "grant pairing requires a unique, active local enrollment for this tenant"
+                .into(),
+        };
+        if tenant.is_some_and(|id| id.trim().is_empty() || id != id.trim()) {
+            return Err(unavailable());
+        }
+        let registered = if let Some(registry) = &self.orgs {
+            let rows = registry.lock().map_err(|_| unavailable())?;
+            let mut matches = rows
+                .iter()
+                .filter(|r| tenant.map_or(r.primary, |id| r.tenant_id == id));
+            let row = matches.next().ok_or_else(unavailable)?;
+            if matches.next().is_some()
+                || !row.enabled
+                || row
+                    .terminal_error
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .is_some()
+            {
+                return Err(unavailable());
+            }
+            Some(row.clone())
+        } else if tenant.is_none() {
+            None
+        } else {
+            return Err(unavailable());
+        };
+        let label = registered
+            .as_ref()
+            .map_or(crate::config::PRIMARY_ORG_LABEL, |r| r.label.as_str());
+        let (_, tenant_id, agent_id) = self
+            .org_connection_and_identity(label)
+            .ok_or_else(unavailable)?;
+        let http = self
+            .self_view
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .resolve(label)
+            .map_err(|_| unavailable())?;
+        if agent_id.is_empty()
+            || tenant_id.is_empty()
+            || http.primary != Self::is_primary_label(label)
+            || http.label != label
+            || registered.as_ref().is_some_and(|row| {
+                row.primary != http.primary
+                    || row.server_url != http.server_url
+                    || row.agent_id != agent_id
+                    || row.tenant_id != tenant_id
+                    || !row.token.same_slot(&http.token)
+            })
+        {
+            return Err(unavailable());
+        }
+        if Self::is_enrollment_temporary(&self.temporary_markers(), &agent_id, http.primary) {
+            return Err(Response::Error {
+                message: "grant pairing is unavailable for a temporary guest enrollment".into(),
+            });
+        }
+        Ok(PairingEnrollment {
+            tenant_id,
+            agent_id,
+            http,
+        })
     }
 
     /// FR-139 — synthesize a [`tunnel_core::localapi::DevicesPage`] while the
@@ -3455,6 +3549,31 @@ impl LocalApiState for DaemonState {
     fn restart_commit(&self) {
         if let Some(restart) = self.restart.as_ref() {
             restart.commit();
+        }
+    }
+
+    async fn grants_pair(&self, tenant_id: Option<&str>) -> Response {
+        let target = match self.pairing_enrollment(tenant_id) {
+            Ok(target) => target,
+            Err(refusal) => return refusal,
+        };
+        let result = target
+            .http
+            .grants_pair(meshharbor_node_core::http_client::builder())
+            .await;
+        // A sign-out, re-join or containment change may have raced the POST.
+        match self.pairing_enrollment(tenant_id) {
+            Ok(current) if target.same_enrollment(&current) => {}
+            Ok(_) => {
+                return Response::Error {
+                    message: "local enrollment changed during grant pairing".into(),
+                };
+            }
+            Err(refusal) => return refusal,
+        }
+        match result {
+            Ok(pair) => Response::GrantsPair(pair),
+            Err(message) => Response::Error { message },
         }
     }
 
@@ -10510,6 +10629,105 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn grants_pair_selects_only_a_unique_matching_live_enrollment() {
+        use crate::self_view::OrgHttp;
+        use meshharbor_node_core::device_invite::{TemporaryInfo, write_marker_for};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let (_tx, rx) = watch::channel(OverlayView::default());
+        let runtime = |label: &str, tenant: &str, agent: &str, primary| OrgRuntime {
+            label: label.into(),
+            tenant_id: tenant.into(),
+            agent_id: agent.into(),
+            server_url: format!("https://{label}.invalid/meshharbor"),
+            primary,
+            enabled: true,
+            connected: Arc::new(AtomicBool::new(true)),
+            terminal_error: Arc::new(Mutex::new(None)),
+            updates_ignored: Default::default(),
+            overlay_mode: "netstack",
+            token: crate::token_slot::TokenSlot::new(format!("test-{agent}")),
+            live_netmap_applied: Arc::new(AtomicBool::new(true)),
+        };
+        let rows = vec![
+            runtime("primary", "tenant-a", "agent-a", true),
+            runtime("other", "tenant-b", "agent-b", false),
+        ];
+        let http = Arc::new(Mutex::new(
+            rows.iter()
+                .map(|row| OrgHttp {
+                    label: row.label.clone(),
+                    server_url: row.server_url.clone(),
+                    primary: row.primary,
+                    enabled: true,
+                    token: row.token.clone(),
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let orgs = Arc::new(Mutex::new(rows));
+        let state = DaemonState::new(
+            "agent-a".into(),
+            "host".into(),
+            DaemonMode::Service,
+            Some("tenant-a".into()),
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("pair-org"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(config.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_orgs(orgs.clone())
+        .with_org_http(http.clone());
+        let primary = state.pairing_enrollment(None).unwrap();
+        assert!(primary.same_enrollment(&state.pairing_enrollment(Some("tenant-a")).unwrap()));
+        let secondary = || state.pairing_enrollment(Some("tenant-b"));
+        let target = secondary().unwrap();
+        assert_eq!(target.agent_id, "agent-b");
+        assert_eq!(target.http.server_url, "https://other.invalid/meshharbor");
+        assert!(!target.same_enrollment(&primary));
+        for invalid in ["", " tenant-b", "other", "missing", "https://other.invalid"] {
+            assert!(state.pairing_enrollment(Some(invalid)).is_err());
+        }
+        orgs.lock().unwrap()[1].enabled = false;
+        assert!(secondary().is_err());
+        orgs.lock().unwrap()[1].enabled = true;
+        http.lock().unwrap()[1].enabled = false;
+        assert!(secondary().is_err());
+        http.lock().unwrap()[1].enabled = true;
+        http.lock().unwrap()[1].server_url = "https://other.invalid/different".into();
+        assert!(secondary().is_err());
+        http.lock().unwrap()[1].server_url = target.http.server_url.clone();
+        orgs.lock()
+            .unwrap()
+            .push(runtime("third", "tenant-b", "agent-c", false));
+        assert!(secondary().is_err());
+        orgs.lock().unwrap().pop();
+        // During a re-join, the HTTP row may lag the live identity even if
+        // the label, server and the token's text all stayed identical.
+        let replacement = crate::token_slot::TokenSlot::new("test-agent-b");
+        orgs.lock().unwrap()[1].token = replacement.clone();
+        assert!(secondary().is_err());
+        http.lock().unwrap()[1].token = replacement;
+        assert!(!target.same_enrollment(&secondary().unwrap()));
+        write_marker_for(
+            &config,
+            "agent-b",
+            false,
+            Some(&TemporaryInfo {
+                access_until_ms: (unix_now_ms() as i64) + 60_000,
+                inviter: "Inviter".into(),
+                org: "Guest".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(secondary().is_err());
+        assert!(primary.same_enrollment(&state.pairing_enrollment(None).unwrap()));
+    }
+
     /// FR-84 D5b — the verbs reach the self-view only when a registry was
     /// attached; without one the answer is the named `unsupported`, never a
     /// bare error a client could mistake for "no devices".
@@ -13724,6 +13942,10 @@ mod tests {
             );
         }
 
+        assert!(matches!(
+            state.grants_pair(None).await,
+            Response::Error { ref message } if message.contains("signed out")
+        ));
         // Verify devices, mesh, gpu_fleet, gpu_users refuse for primary org.
         let dq = tunnel_core::localapi::DevicesQuery::default();
         assert!(matches!(
@@ -16215,6 +16437,10 @@ mod tests {
         .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
         .with_org_http(registry);
 
+        assert!(matches!(
+            st.grants_pair(None).await,
+            Response::Error { ref message } if message.contains("HTTPS enrollment")
+        ));
         match st
             .service_expose(
                 "pg",
@@ -16276,7 +16502,7 @@ mod tests {
             other => panic!("expected ServiceRemoved, got {other:?}"),
         }
 
-        // Guest temporary enrollment must be isolated from service mutations and listing.
+        // Guest temporary enrollment must be isolated from pairing and org services.
         meshharbor_node_core::device_invite::write_marker_for(
             &cfg_path,
             "aid-perm",
@@ -16289,6 +16515,10 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(matches!(
+            st.grants_pair(None).await,
+            Response::Error { ref message } if message.contains("temporary guest")
+        ));
         assert!(matches!(
             st.service_expose("pg", "tcp", 5432, "loopback", None, Some(5432), None)
                 .await,
@@ -17380,6 +17610,7 @@ mod tests {
             other => panic!("expected empty Mesh, got {other:?}"),
         }
         for resp in [
+            state.grants_pair(None).await,
             state.ssh_session("prod", "ssh-ed25519 AAAA", 60, None).await,
             state.exec_remote("prod", "sh", "id", 1000, None).await,
             state.ping("prod", 500, false).await,

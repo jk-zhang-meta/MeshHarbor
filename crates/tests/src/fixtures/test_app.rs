@@ -523,6 +523,7 @@ impl Drop for TestApp {
 
 fn test_settings() -> Settings {
     Settings {
+        public_ingress: Default::default(),
         app: meshharbor_config::AppSettings {
             rate_limit_per_sec: 1,
             rate_limit_burst: 60,

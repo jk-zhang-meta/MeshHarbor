@@ -1489,13 +1489,27 @@ async fn temporary_guest_without_node_stays_isolated_when_invitations_disabled_a
         .find_by_id(guest_oid)
         .await
         .unwrap();
-    meshharbor_mod_fleet::device_invite::create_bound(
+    let row = meshharbor_mod_fleet::device_invite::create_bound(
         app.state.fleet(),
         tid,
         admin_uid,
         &guest_row,
         3600,
         Vec::new(),
+    )
+    .await
+    .unwrap();
+    let generation = meshharbor_mod_fleet::device_invite::commit_converted_invite(
+        app.state.fleet(),
+        row.id,
+        guest_oid,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    meshharbor_mod_fleet::device_invite::clear_projection_sync_pending(
+        app.state.fleet(),
+        &[(row.id, generation)],
     )
     .await
     .unwrap();

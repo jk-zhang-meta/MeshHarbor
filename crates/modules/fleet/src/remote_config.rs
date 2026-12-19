@@ -17,6 +17,7 @@ use meshharbor_db::models::role::permissions;
 use meshharbor_remote_control::models::DesiredConfig;
 use serde::{Deserialize, Serialize};
 
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 
 use crate::FleetState;
@@ -262,15 +263,15 @@ pub async fn set_desired_config(
             None => Ok(()),
         }
     });
+    let grant = grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await;
+    let denied = verdict
+        .as_ref()
+        .err()
+        .map(|r| r.wire())
+        .or_else(|| grant.is_err().then_some("management_grant_required"));
     if let Err(e) = state
         .config_audit
-        .record(
-            tid,
-            aid,
-            auth.user_id,
-            &requested,
-            verdict.as_ref().err().map(|r| r.wire()),
-        )
+        .record(tid, aid, auth.user_id, &requested, denied)
         .await
     {
         // Best-effort, exactly like ssh_audit: an audit insert must never be
@@ -289,6 +290,7 @@ pub async fn set_desired_config(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
+    grant?;
     let desired_json = serde_json::to_value(&requested)
         .map_err(|e| ApiError::Internal(format!("serialising desired_config: {e}")))?;
     sqlx::query(

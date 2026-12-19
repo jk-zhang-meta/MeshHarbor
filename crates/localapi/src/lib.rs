@@ -1340,6 +1340,25 @@ impl Secret {
     }
 }
 
+/// The entire `mh grants pair --json` payload. Only the requesting local
+/// client sees the one-time code. Debug output redacts it through [`Secret`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GrantPair {
+    pub code: Secret,
+    /// Lifetime in seconds from issuance.
+    pub expires_in: u32,
+}
+
+impl GrantPair {
+    /// Keep malformed server responses and arbitrary strings off the terminal.
+    pub fn is_valid(&self) -> bool {
+        let code = self.code.expose();
+        self.expires_in == 180
+            && code.len() == 20
+            && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+    }
+}
+
 /// FR-52 — what the DEVICE believes about the two gates it owns itself
 /// ([`Request::ExternalPasswordStatus`]).
 ///
@@ -1685,6 +1704,14 @@ pub enum Request {
     KeepBusyOn {
         #[serde(default)]
         opts: KeepBusyStartOpts,
+    },
+    /// Issue a pairing code for the live primary enrollment. No caller-selected
+    /// server, organization, device or token. Requires the privileged endpoint.
+    GrantsPair,
+    /// Select one local enrollment by exact tenant ID. A separate verb ensures
+    /// an older daemon cannot ignore a selector and silently pair the primary.
+    GrantsPairForTenant {
+        tenant_id: String,
     },
     /// FR-84 D5b — one page of the devices THIS device may see (itself
     /// included): `GET /api/agent/self/devices` on the org's server, asked by
@@ -2981,6 +3008,8 @@ pub enum Response {
     Error {
         message: String,
     },
+    /// One-time result for [`Request::GrantsPair`] or [`Request::GrantsPairForTenant`].
+    GrantsPair(GrantPair),
     /// FR-84 D5b — one page of the device list ([`Request::Devices`]).
     /// Boxed for the same reason as `Status`: the envelope is the largest
     /// payload on the enum, and every other response would pay for it.
@@ -4204,6 +4233,13 @@ pub trait LocalApiState: Send + Sync {
         }
     }
 
+    /// Only a daemon with a live enrollment can issue a pairing code.
+    async fn grants_pair(&self, _tenant_id: Option<&str>) -> Response {
+        Response::Error {
+            message: "grant pairing is unavailable on this daemon".into(),
+        }
+    }
+
     /// FR-84 D5b — one page of the devices this device may see, fetched from
     /// `org`'s server (async — an HTTP round-trip). Default: this node has no
     /// server to ask, which is an [`Response::Upstream`] with code
@@ -4812,6 +4848,8 @@ pub fn person_may(req: &Request) -> bool {
         | Request::AccessReady { .. }
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
+        | Request::GrantsPair
+        | Request::GrantsPairForTenant { .. }
         | Request::JoinInvite { .. }
         | Request::ServiceExpose { .. }
         | Request::PublicIngressExpose(_)
@@ -4912,6 +4950,8 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::GpuFleet { .. }
         | Request::GpuUsers { .. }
         | Request::GpuAlerts { .. }
+        | Request::GrantsPair
+        | Request::GrantsPairForTenant { .. }
         | Request::JoinInvite { .. }
         | Request::SignOutPersonal { .. }
         | Request::ProfileList
@@ -5114,6 +5154,8 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::ApplyUpdate
         | Request::GpuFleet { .. }
         | Request::GpuUsers { .. }
+        | Request::GrantsPair
+        | Request::GrantsPairForTenant { .. }
         | Request::InvitationsList
         | Request::JoinInvite { .. }
         | Request::LeaveInvite { .. }
@@ -5563,6 +5605,23 @@ where
                 }
                 Ok(Request::GpuUsers { org, range }) => state.gpu_users(&org, &range).await,
                 Ok(Request::InvitationsList) => state.invitations_list().await,
+                // Both selectors require the same owner/admin and SCM gate as an invite.
+                Ok(Request::GrantsPair | Request::GrantsPairForTenant { .. })
+                    if !peer.may_join_invitations_for(
+                        scope,
+                        state.require_elevated_windows_invites(),
+                    ) =>
+                {
+                    Response::Error {
+                        message:
+                            "grant pairing requires the daemon owner or an elevated administrator"
+                                .into(),
+                    }
+                }
+                Ok(Request::GrantsPair) => state.grants_pair(None).await,
+                Ok(Request::GrantsPairForTenant { tenant_id }) => {
+                    state.grants_pair(Some(&tenant_id)).await
+                }
                 Ok(Request::JoinInvite { .. })
                     if !peer
                         .may_join_invitations_for(scope, state.require_elevated_windows_invites()) =>
@@ -8604,6 +8663,17 @@ mod tests {
     pub(super) struct Mock;
     #[async_trait]
     impl LocalApiState for Mock {
+        async fn grants_pair(&self, tenant_id: Option<&str>) -> Response {
+            Response::GrantsPair(GrantPair {
+                code: Secret(match tenant_id {
+                    Some("tenant-b") => "BBBBBBBBBBBBBBBBBBBB".into(),
+                    None => "0123456789ABCDEF0123".into(),
+                    _ => panic!("unexpected tenant ID"),
+                }),
+                expires_in: 180,
+            })
+        }
+
         fn status(&self) -> NodeStatus {
             NodeStatus {
                 name_sync: None,
@@ -9248,6 +9318,55 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn grants_pair_is_privileged_and_redacted() {
+        let req = Request::GrantsPair;
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"t":"grants_pair"}"#
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"t":"grants_pair","d":{"org":"other"}}"#).is_err()
+        );
+        let selected = Request::GrantsPairForTenant {
+            tenant_id: "tenant-b".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&selected).unwrap(),
+            r#"{"t":"grants_pair_for_tenant","d":{"tenant_id":"tenant-b"}}"#
+        );
+        let root = ClientPeer {
+            uid: Some(0),
+            ..ClientPeer::UNKNOWN
+        };
+        for (scope, peer, allowed) in [
+            (Scope::Person, root.clone(), false),
+            (Scope::Full, ClientPeer::UNKNOWN, false),
+            (Scope::Full, root, true),
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(serve_connection_scoped(server, &Mock, peer, scope));
+            let mut client = Client::from_stream(client);
+            for (request, tenant) in [(&req, None), (&selected, Some("tenant-b"))] {
+                assert!(!person_may(request));
+                assert!(!receive_only_may(request));
+                assert!(matches!(handle(request, &Mock), Response::Error { .. }));
+                let reply = client.request(request).await.unwrap();
+                if allowed {
+                    assert_eq!(reply, Mock.grants_pair(tenant).await);
+                    let Response::GrantsPair(pair) = &reply else {
+                        unreachable!()
+                    };
+                    assert!(!format!("{reply:?}").contains(pair.code.expose()));
+                } else {
+                    assert!(matches!(reply, Response::Error { .. }));
+                }
+            }
+            drop(client);
+            task.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -14331,6 +14450,10 @@ mod personal_system_status_tests {
                 command: "id".into(),
                 timeout_ms: 1000,
                 two_factor_code: None,
+            },
+            Request::GrantsPair,
+            Request::GrantsPairForTenant {
+                tenant_id: "tenant-b".into(),
             },
             Request::ProfileList,
             Request::ProfileSwitch {

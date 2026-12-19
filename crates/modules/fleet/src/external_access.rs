@@ -69,6 +69,7 @@ use meshharbor_services::dao::base::PaginationParams;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
@@ -398,6 +399,7 @@ pub async fn set_enabled(
         "MANAGE_TENANT",
     )
     .await?;
+    grants::require_manage(&state.core, tid, auth.user_id).await?;
     state
         .tenants
         .set_external_rc_enabled(tid, body.enabled)
@@ -460,6 +462,7 @@ pub async fn set_policy(
     }
     let supported = agent.capabilities.has_rpc(RpcCap::ExternalAccess);
     let verdict = decide_approval(perms, supported, &agent.external_access_policy, &requested);
+    let grant = grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await;
 
     let (_, spec) = requested.clone().split();
     let event = ExternalRcAuditEvent {
@@ -475,7 +478,13 @@ pub async fn set_policy(
         max_permissions: Some(spec.ceiling().wire_names()),
         expires_at: requested.expires_at,
         at: now_ms_truncated(),
-        denied: verdict.err(),
+        // The wire audit enum groups all missing device administration authority
+        // under NotDeviceAdmin. Keep the specific grant refusal in the response.
+        denied: verdict.err().or_else(|| {
+            grant
+                .is_err()
+                .then_some(ExternalRcDenyReason::NotDeviceAdmin)
+        }),
         attempt_id: None,
         login_refused: None,
         login_detail: None,
@@ -489,6 +498,7 @@ pub async fn set_policy(
     if let Err(reason) = verdict {
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
+    grant?;
 
     state
         .agents
@@ -536,6 +546,7 @@ pub async fn rotate_connect_code(
     .await?;
     // Tenant-scoped: a foreign agent id 404s rather than getting a code.
     state.agents.find_any_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
 
     let mut last_err = None;
     for _ in 0..CODE_MINT_ATTEMPTS {

@@ -20,6 +20,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::{DateTime, Utc};
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::{User, role::permissions};
 use meshharbor_id::{DateTimeExt, ObjectId, from_millis, now_ms_truncated};
@@ -1619,6 +1620,55 @@ fn parse_keylist_principal(caller: &str) -> Option<String> {
 // POST /api/tenant/{tenant_id}/monitoring/disconnect
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Bind management actions to the server's session target.
+/// On a different pod, require a persisted binding before forwarding a managed
+/// request. A missing binding must never become a tenant-wide permission.
+async fn require_remote_admin(
+    fleet: &meshharbor_mod_fleet::FleetState,
+    tid: ObjectId,
+    actor: ObjectId,
+    sid: ObjectId,
+    takeover: bool,
+) -> Result<(), ApiError> {
+    let aid = if let Some((aid, _, _)) = fleet.rc_hub.session_grant(sid) {
+        aid
+    } else {
+        if !grants::configured(&fleet.core, tid).await {
+            return Ok(());
+        }
+        // Silent monitors have an audit trail without a remote_sessions
+        // projection. Only the controller recorded at admission may take over.
+        let targets: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT agent_id FROM remote_sessions WHERE tenant_id = $1 AND id = $2 \
+               AND (NOT $3 OR controller_user_id = $4) \
+             UNION \
+             SELECT agent_id FROM remote_audit WHERE tenant_id = $1 AND session_id = $2 \
+               AND event->>'kind' = 'session_requested' \
+               AND (NOT $3 OR event->>'controller_user_id' = $4) LIMIT 2",
+        )
+        .bind(tid)
+        .bind(sid)
+        .bind(takeover)
+        .bind(actor)
+        .fetch_all(fleet.core.db.pool())
+        .await
+        .map_err(db_err)?;
+        let [aid] = targets.as_slice() else {
+            return Err(ApiError::NotFound("Session not found".into()));
+        };
+        *aid
+    };
+    let access = grants::access(&fleet.core, tid, actor, None, aid).await;
+    if !access.allows(Capability::Manage)
+        || (takeover
+            && !(access.allows(Capability::DesktopView)
+                && access.allows(Capability::DesktopControl)))
+    {
+        return Err(grants::denied());
+    }
+    Ok(())
+}
+
 pub async fn disconnect(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1649,6 +1699,7 @@ pub async fn disconnect(
             {
                 return Err(ApiError::NotFound("Session not found".into()));
             }
+            require_remote_admin(fleet, tid, auth.user_id, sid, false).await?;
             let delivered_local = live.is_some()
                 && fleet
                     .rc_hub
@@ -1757,6 +1808,28 @@ pub async fn disconnect(
                 return Err(ApiError::BadRequest(
                     "Key-list SSH disconnect requires a valid target agent_id".into(),
                 ));
+            }
+            // A cross-pod grant without a local live entry could otherwise
+            // fall back to the org-wide revoke path. Resolve it and constrain
+            // the actual dispatch to the same authorized agent.
+            let verified_agent_id =
+                if verified_agent_id.is_none() && grants::configured(&state.core, tid).await {
+                    let aid = sqlx::query_scalar(
+                        "SELECT agent_id FROM ssh_audit \
+                     WHERE tenant_id = $1 AND payload->>'grant_id' = $2 LIMIT 1",
+                    )
+                    .bind(tid)
+                    .bind(&body.id)
+                    .fetch_optional(state.core.db.pool())
+                    .await
+                    .map_err(db_err)?
+                    .ok_or_else(|| ApiError::NotFound("SSH grant not found in tenant".into()))?;
+                    Some(aid)
+                } else {
+                    verified_agent_id
+                };
+            if let Some(aid) = verified_agent_id {
+                grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
             }
 
             // Only trust a shared SSH bridge ID when bound to the authoritative
@@ -1895,6 +1968,11 @@ pub async fn takeover(
     let sid = ObjectId::parse_str(&body.session_id)
         .map_err(|_| ApiError::BadRequest("Invalid session_id".into()))?;
 
+    // Keep release available to the session owner after grants are revoked.
+    // The hub checks tenant, ownership, monitor status and input independently.
+    if body.active {
+        require_remote_admin(fleet, tid, auth.user_id, sid, true).await?;
+    }
     match fleet
         .rc_hub
         .set_silent_monitor_takeover(tid, sid, auth.user_id, body.active)

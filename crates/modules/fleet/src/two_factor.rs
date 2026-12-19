@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
@@ -147,6 +148,7 @@ pub async fn two_factor(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".into()))?;
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
     // The centre's switch stops new setups. It cannot switch off a device that has two-factor
     // on: only that device's own code (or its local reset) does.
     if !state.settings.app.device_two_factor && !matches!(body, TwoFactorBody::Disable { .. }) {

@@ -50,7 +50,7 @@ async fn send_mention_message(
 #[tokio::test]
 async fn mention_creates_notification() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif1").await;
+    let tenant = app.seed_tenant_with_rooms("notif1").await;
     let room_id = &tenant.rooms[0].id;
 
     // Member joins the room so they can be mentioned
@@ -98,7 +98,7 @@ async fn mention_creates_notification() {
 #[tokio::test]
 async fn unread_count_reflects_notifications() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif2").await;
+    let tenant = app.seed_tenant_with_rooms("notif2").await;
     let room_id = &tenant.rooms[0].id;
 
     // Member joins room
@@ -156,7 +156,7 @@ async fn unread_count_reflects_notifications() {
 #[tokio::test]
 async fn mark_single_notification_read() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif3").await;
+    let tenant = app.seed_tenant_with_rooms("notif3").await;
     let room_id = &tenant.rooms[0].id;
 
     // Member joins room
@@ -219,7 +219,7 @@ async fn mark_single_notification_read() {
 #[tokio::test]
 async fn mark_all_notifications_read() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif4").await;
+    let tenant = app.seed_tenant_with_rooms("notif4").await;
     let room_id = &tenant.rooms[0].id;
 
     // Member joins room
@@ -275,7 +275,7 @@ async fn mark_all_notifications_read() {
 #[tokio::test]
 async fn notifications_are_user_scoped() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif5").await;
+    let tenant = app.seed_tenant_with_rooms("notif5").await;
     let room_id = &tenant.rooms[0].id;
 
     // Member joins room
@@ -360,7 +360,7 @@ async fn wait_for_event(
 #[tokio::test]
 async fn notification_payloads_carry_tenant_id() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif6").await;
+    let tenant = app.seed_tenant_with_rooms("notif6").await;
     let room_id = &tenant.rooms[0].id;
 
     app.auth_post(
@@ -409,7 +409,7 @@ async fn notification_payloads_carry_tenant_id() {
 #[tokio::test]
 async fn read_all_emits_unread_count_over_ws() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif7").await;
+    let tenant = app.seed_tenant_with_rooms("notif7").await;
     let room_id = &tenant.rooms[0].id;
 
     app.auth_post(
@@ -453,7 +453,7 @@ async fn read_all_emits_unread_count_over_ws() {
 #[tokio::test]
 async fn unread_summary_reports_per_tenant_counts() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("notif8").await;
+    let tenant = app.seed_tenant_with_rooms("notif8").await;
     let room_id = &tenant.rooms[0].id;
 
     // The member also owns a second, quiet org.

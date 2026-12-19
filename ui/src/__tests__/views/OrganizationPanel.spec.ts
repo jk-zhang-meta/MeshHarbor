@@ -15,6 +15,7 @@ const hoisted = vi.hoisted(() => ({
   tenant: null as unknown as {
     current: { id: string; name: string; slug: string } | null
     myPermissions: number | null
+    myPermissionsTenantId: string | null
     isOwner: boolean
   },
 }))
@@ -75,6 +76,7 @@ beforeEach(() => {
   hoisted.tenant = reactive({
     current: { id: 't1', name: 'Acme', slug: 'acme' },
     myPermissions: ADMINISTRATOR,
+    myPermissionsTenantId: 't1',
     isOwner: true,
   })
 })
@@ -83,8 +85,8 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('OrganizationPanel — simplified 2-tab layout & legacy /roles redirect', () => {
-  it('renders only Members & Invites and Policies tabs (no Roles tab)', async () => {
+describe('OrganizationPanel — owner grants and legacy /roles redirect', () => {
+  it('includes grants only for an owner of the displayed organization', async () => {
     const router = makeTestRouter()
     await router.push('/tenant/t1/admin/members')
     await router.isReady()
@@ -96,6 +98,7 @@ describe('OrganizationPanel — simplified 2-tab layout & legacy /roles redirect
           MembersSection: { template: '<div data-testid="stub-members" />' },
           InviteManageView: { template: '<div data-testid="stub-invites" />' },
           SettingsSection: { template: '<div data-testid="stub-settings" />' },
+          GrantsSection: { props: ['tenantId'], template: '<div data-testid="stub-grants">{{ tenantId }}</div>' },
         },
       },
       attachTo: document.body,
@@ -106,10 +109,25 @@ describe('OrganizationPanel — simplified 2-tab layout & legacy /roles redirect
     expect(w.find('[data-testid="org-tab-policies"]').exists()).toBe(true)
     expect(w.find('[data-testid="org-tab-roles"]').exists()).toBe(false)
     expect(w.find('[data-testid="stub-members"]').exists()).toBe(true)
+    expect(w.find('[data-testid="org-tab-grants"]').exists()).toBe(true)
+    hoisted.tenant.myPermissionsTenantId = 't2'
+    await flushPromises()
+    expect(w.find('[data-testid="org-tab-grants"]').exists()).toBe(false)
+    hoisted.tenant.myPermissionsTenantId = 't1'
+    hoisted.tenant.isOwner = false
+    await flushPromises()
+    expect(w.find('[data-testid="org-tab-grants"]').exists()).toBe(false)
+    hoisted.tenant.isOwner = true
 
     await router.push('/tenant/t1/admin/settings')
     await flushPromises()
     expect(w.find('[data-testid="stub-settings"]').exists()).toBe(true)
+
+    await router.push('/tenant/t1/admin/grants')
+    await flushPromises()
+    expect(w.get('[data-testid="stub-grants"]').text()).toBe('t1')
+    expect(w.find('[data-testid="stub-settings"]').exists()).toBe(false)
+    w.unmount()
   })
 
   it('gracefully redirects legacy /admin/roles URL and named route to admin-members', async () => {

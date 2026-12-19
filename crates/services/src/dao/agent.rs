@@ -538,6 +538,22 @@ impl AgentDao {
         agent_version: &str,
         install: Option<&InstallInfo>,
     ) -> DaoResult<Agent> {
+        self.rehydrate_with_identity(agent_id, name, os, agent_version, install, None)
+            .await
+    }
+
+    /// For managed enrollments the caller must have verified possession of
+    /// the current agent credential. Bind the write to that exact live row.
+    /// A concurrent delete or a newly activated policy cannot be ignored.
+    pub async fn rehydrate_with_identity(
+        &self,
+        agent_id: ObjectId,
+        name: &str,
+        os: OsKind,
+        agent_version: &str,
+        install: Option<&InstallInfo>,
+        verified: Option<&Agent>,
+    ) -> DaoResult<Agent> {
         let now = meshharbor_id::now_ms_truncated();
         let install_json = install.map(PgDaoHelpers::to_jsonb).transpose()?;
 
@@ -551,6 +567,11 @@ impl AgentDao {
                  name = CASE WHEN name_admin_set IS NOT TRUE THEN $6 ELSE name END, \
                  access_policy_rev = {BUMP_ACCESS_POLICY_REV_EXPR} \
              WHERE id = $1 \
+               AND (($7::text IS NULL AND NOT EXISTS ( \
+                       SELECT 1 FROM management_grants g WHERE g.tenant_id = agents.tenant_id \
+                    )) OR (id = $7 AND tenant_id = $8 AND owner_user_id = $9 \
+                       AND machine_id = $10 AND token_gen = $11 \
+                       AND deleted_at IS NULL AND status IN ('online', 'offline'))) \
              RETURNING {AGENT_SELECT_COLS}"
         );
         let row = sqlx::query(&sql)
@@ -560,6 +581,11 @@ impl AgentDao {
             .bind(now)
             .bind(install_json)
             .bind(name)
+            .bind(verified.and_then(|a| a.id))
+            .bind(verified.map(|a| a.tenant_id))
+            .bind(verified.map(|a| a.owner_user_id))
+            .bind(verified.map(|a| a.machine_id.as_str()))
+            .bind(verified.map(|a| i64::from(a.token_gen)))
             .fetch_optional(self.db.pool())
             .await
             .map_err(map_pg_err)?

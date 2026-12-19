@@ -160,6 +160,7 @@ pub async fn archive(
 
     // Flip the flag FIRST: from here on nothing new can enroll or start a
     // session, so the teardown below is not racing new arrivals.
+    meshharbor_core::grants::require_manage(&state.core, tid, auth.user_id).await?;
     let tenant = state.tenants.set_archived(tid, true).await?;
 
     // FR-69 P7b — the pillars tear down what they hold, through the core

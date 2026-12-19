@@ -375,7 +375,7 @@ async fn an_agent_without_the_verb_is_answered_at_once() {
 
 #[tokio::test]
 async fn invitation_consent_default_is_auto_on_the_actual_ssh_wire() {
-    let app = TestApp::spawn().await;
+    let app = TestApp::spawn_with_settings(|s| s.auth.native_device_invite_enabled = true).await;
     let seeded = app.seed_tenant("invite-ssh-consent").await;
     enable_org_ssh(&app, &seeded).await;
     let mut dev = device(&app, &seeded, "invite-ssh-consent", "100.64.0.71", ACKING).await;
@@ -385,10 +385,12 @@ async fn invitation_consent_default_is_auto_on_the_actual_ssh_wire() {
         (true, Some("prompt"), "prompt"),
     ] {
         if temporary && explicit.is_none() {
+            // This raw socket only implements SSH ACKs. Seed the complete live
+            // invitation without depending on the separate netmap ACK protocol.
             let fleet = app.state.fleet();
             let aid = ObjectId::parse_str(&dev.agent_id).unwrap();
             let agent = fleet.agents.find_by_id(aid).await.unwrap();
-            meshharbor_mod_fleet::device_invite::create_bound(
+            let row = meshharbor_mod_fleet::device_invite::create_bound(
                 fleet,
                 agent.tenant_id,
                 ObjectId::parse_str(&seeded.admin.id).unwrap(),
@@ -398,6 +400,10 @@ async fn invitation_consent_default_is_auto_on_the_actual_ssh_wire() {
             )
             .await
             .unwrap();
+            meshharbor_mod_fleet::device_invite::commit_converted_invite(fleet, row.id, aid)
+                .await
+                .unwrap()
+                .unwrap();
         }
         if let Some(mode) = explicit {
             let r = app

@@ -19,6 +19,7 @@ vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [
 
 import {
   RC_PC_DISCONNECTED_GRACE_MS,
+  RC_REHOME_MAX_REDIALS,
   classifyDegraded,
   friendlyEndReason,
   parseControlInbound,
@@ -265,6 +266,56 @@ describe('FR-130 P1c — hold', () => {
 })
 
 describe('FR-130 P1c — rejoin', () => {
+  it('redials the tenant socket and rejoins a held session on its owner without replacing the peer', async () => {
+    const r = makeRig()
+    await live(r, { resume_secs: 60 })
+    const pc = r.pc()
+    r.socket(false)
+    r.socket(true)
+    const move = { t: 'rc:error', session_id: S1, code: 'agent_on_other_pod' }
+    r.deliver({ ...move, session_id: S2 })
+    expect(r.ws.forceRedial).not.toHaveBeenCalled()
+    r.deliver(move)
+    expect(r.ws.setTenantAffinity).toHaveBeenCalledWith(TENANT)
+    expect(r.ws.forceRedial).toHaveBeenCalledTimes(1)
+    expect(r.rc.sessionHeld.value).toBe(true)
+    expect(pc.closed).toBe(false)
+    r.socket(false)
+    r.socket(true)
+    expect(r.sentOf('rc:session.rejoin')).toEqual([
+      { t: 'rc:session.rejoin', session_id: S1 },
+      { t: 'rc:session.rejoin', session_id: S1 },
+    ])
+    r.deliver({ t: 'rc:session.resumed', session_id: S1 })
+    r.deliver(move) // a delayed reply to the previous rejoin
+    await flush(2_000)
+    expect(r.ws.forceRedial).toHaveBeenCalledTimes(1)
+    expect(r.rc.sessionHeld.value).toBe(false)
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.sentOf('rc:session.request')).toHaveLength(1)
+    expect(r.sentOf('rc:terminate')).toEqual([])
+    expect(r.pc()).toBe(pc)
+  })
+
+  it('bounds owner redials on a hold and resets their count on a successful rejoin', async () => {
+    const r = makeRig()
+    await live(r, { resume_secs: 60 })
+    const move = { t: 'rc:error', session_id: S1, code: 'agent_on_other_pod' }
+    for (let i = 0; i <= RC_REHOME_MAX_REDIALS; ++i) {
+      r.socket(false)
+      r.socket(true)
+      r.deliver(move)
+    }
+    expect(r.ws.forceRedial).toHaveBeenCalledTimes(RC_REHOME_MAX_REDIALS)
+    expect(r.rc.sessionHeld.value).toBe(true)
+    r.deliver({ t: 'rc:session.resumed', session_id: S1 })
+    r.socket(false)
+    r.socket(true)
+    r.deliver(move)
+    expect(r.ws.forceRedial).toHaveBeenCalledTimes(RC_REHOME_MAX_REDIALS + 1)
+    expect(r.sentOf('rc:session.request')).toHaveLength(1)
+  })
+
   it('rejoins the moment its socket is back; rc:session.resumed clears the chip, and no new attempt starts', async () => {
     const r = makeRig()
     await live(r, { resume_secs: 60 })

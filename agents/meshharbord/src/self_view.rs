@@ -48,7 +48,7 @@ use meshharbor_remote_control::models::{
 };
 use tunnel_core::localapi::{
     DeviceFacetBucket, DeviceInviteWindow, DeviceListFacetsLite, DeviceRowLite, DevicesPage,
-    DevicesQuery, GpuFleetPage, GpuUsersPage, MeshView, Response,
+    DevicesQuery, GpuFleetPage, GpuUsersPage, GrantPair, MeshView, Response,
 };
 
 use crate::config::{AgentConfig, OrgEntry, PRIMARY_ORG_LABEL};
@@ -119,6 +119,53 @@ pub struct OrgHttp {
 }
 
 impl OrgHttp {
+    /// Mint exactly one code using this enrollment’s live token. Never cache,
+    /// replay, redirect or include an upstream body in an error.
+    pub(crate) async fn grants_pair(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<GrantPair, String> {
+        let base =
+            meshharbor_node_core::device_invite::validate_server_url(&self.server_url, false)
+                .ok()
+                .filter(|url| url.starts_with("https://"))
+                .ok_or("grant pairing requires an HTTPS enrollment server")?;
+        let http = build_client_from(
+            builder
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()),
+            CONNECT_TIMEOUT,
+        )
+        .map_err(|_| "could not initialize HTTPS for grant pairing")?;
+        let token = self.token.get();
+        if !self.enabled || token.trim().is_empty() || self.token.is_refused() {
+            return Err("grant pairing requires an active enrollment".into());
+        }
+        let response = http
+            .post(format!("{base}/api/agent/self/grants/pair"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|_| "could not reach the grant pairing service over HTTPS")?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!(
+                "grant pairing failed (HTTP {})",
+                response.status().as_u16()
+            ));
+        }
+        const INVALID: &str = "invalid grant pairing response from server";
+        let body = read_capped(response, 1024).await.map_err(|_| INVALID)?;
+        let pair: GrantPair = serde_json::from_slice(&body).map_err(|_| INVALID)?;
+        if !pair.is_valid() || pair.code.expose() == token {
+            return Err(INVALID.into());
+        }
+        if self.token.is_refused() || self.token.get() != token {
+            return Err("enrollment credentials changed during grant pairing".into());
+        }
+        Ok(pair)
+    }
+
     /// The primary enrollment — the config's scalar identity — with its
     /// loop's token slot.
     pub fn primary(cfg: &AgentConfig, token: crate::token_slot::TokenSlot) -> Self {
@@ -483,8 +530,9 @@ impl SelfView {
         self.note_outcome(VERB, &label, &resp, started);
         resp
     }
-    /// primary enrollment, whatever its row is labelled.
-    fn resolve(&self, org: &str) -> Result<OrgHttp, Upstream> {
+    /// Resolve a trusted enrollment by label, using the primary row for a
+    /// blank selector or the canonical primary label.
+    pub(crate) fn resolve(&self, org: &str) -> Result<OrgHttp, Upstream> {
         let want = org.trim();
         let rows = self.registry.lock().unwrap_or_else(|p| p.into_inner());
         let row = if want.is_empty() || want == PRIMARY_ORG_LABEL {
@@ -1840,6 +1888,123 @@ mod tests {
                 enabled: false,
             },
         ]))
+    }
+
+    #[tokio::test]
+    async fn grants_pair_requires_an_active_https_primary() {
+        let rows = registry("http://127.0.0.1:1234");
+        let view = SelfView::new(rows.clone());
+        let ask = || async {
+            view.resolve(PRIMARY_ORG_LABEL)
+                .map_err(|e| e.message)?
+                .grants_pair(meshharbor_node_core::http_client::builder_with(false))
+                .await
+        };
+        for url in ["http://127.0.0.1", "https://user@host", "https://host/?q=1"] {
+            rows.lock().unwrap()[0].server_url = url.into();
+            assert!(ask().await.unwrap_err().contains("HTTPS enrollment"));
+        }
+        rows.lock().unwrap()[0].server_url = "https://127.0.0.1".into();
+        let token = rows.lock().unwrap()[0].token.clone();
+        token.mark_refused("tok-primary");
+        assert!(ask().await.unwrap_err().contains("active enrollment"));
+        token.set(String::new());
+        assert!(ask().await.unwrap_err().contains("active enrollment"));
+        rows.lock().unwrap()[0].enabled = false;
+        assert!(ask().await.unwrap_err().contains("disabled"));
+        rows.lock().unwrap().remove(0);
+        assert!(ask().await.unwrap_err().contains("no enrollment"));
+    }
+
+    #[tokio::test]
+    async fn grants_pair_posts_once_with_live_token_and_never_echoes_errors() {
+        use tokio::io::AsyncBufReadExt;
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rows = registry(&format!(
+            "https://{}/meshharbor",
+            listener.local_addr().unwrap()
+        ));
+        let view = SelfView::new(rows.clone());
+        rows.lock().unwrap()[0].token.set("tok-live".into());
+        let server = tokio::spawn(async move {
+            for (index, (status, body)) in [
+                (
+                    "200 OK",
+                    r#"{"code":"0123456789ABCDEF0123","expires_in":180,"extra":"tok-live"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"code":"ABCDEF0123456789ABCD","expires_in":180}"#,
+                ),
+                ("307 Temporary Redirect", "tok-live"),
+                ("403 Forbidden", "tok-live"),
+                ("200 OK", r#"{"code":"tok-live","expires_in":180}"#),
+                (
+                    "200 OK",
+                    r#"{"code":"0123456789ABCDEF0123","expires_in":0}"#,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(acceptor.accept(tcp).await.unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);
+                }
+                assert!(
+                    head.starts_with("POST /meshharbor/api/agent/self/grants/pair HTTP/1.1\r\n")
+                );
+                let head = head.to_ascii_lowercase();
+                let token = if index == 1 { "tok-acme" } else { "tok-live" };
+                assert!(head.contains(&format!("\r\nauthorization: bearer {token}\r\n")));
+                assert!(!head.contains("transfer-encoding:"));
+                assert!(
+                    !head.contains("content-length:") || head.contains("content-length: 0\r\n")
+                );
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nLocation: /never-follow\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let ask = |label: &str| {
+            let org = view.resolve(label).unwrap();
+            let builder = meshharbor_node_core::http_client::builder_with(false)
+                .add_root_certificate(root.clone());
+            async move { org.grants_pair(builder).await }
+        };
+        let pair = ask(PRIMARY_ORG_LABEL).await.unwrap();
+        assert_eq!(pair.code.expose(), "0123456789ABCDEF0123");
+        assert_eq!(pair.expires_in, 180);
+        assert!(!serde_json::to_string(&pair).unwrap().contains("tok-live"));
+        assert_eq!(
+            ask("acme").await.unwrap().code.expose(),
+            "ABCDEF0123456789ABCD"
+        );
+        for cause in ["HTTP 307", "HTTP 403", "invalid", "invalid"] {
+            let err = ask(PRIMARY_ORG_LABEL).await.unwrap_err();
+            assert!(err.contains(cause), "{err}");
+            assert!(!err.contains("tok-live") && !err.contains("0123456789ABCDEF0123"));
+        }
+        server.await.unwrap();
     }
 
     fn page_json(names: &[&str]) -> String {

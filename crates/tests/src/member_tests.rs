@@ -6,7 +6,7 @@ use serde_json::Value;
 #[tokio::test]
 async fn list_room_members_returns_paginated_items_with_user_details() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("members").await;
+    let tenant = app.seed_tenant_with_rooms("members").await;
     let room_id = &tenant.rooms[0].id;
 
     // Both users join the room
@@ -92,7 +92,7 @@ async fn list_room_members_returns_paginated_items_with_user_details() {
 #[tokio::test]
 async fn list_room_members_requires_tenant_membership() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("memauth").await;
+    let tenant = app.seed_tenant_with_rooms("memauth").await;
     let room_id = &tenant.rooms[0].id;
 
     // Register a third user who is NOT a tenant member
@@ -127,7 +127,7 @@ async fn list_room_members_requires_tenant_membership() {
 #[tokio::test]
 async fn create_message_with_mentions() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("mentions").await;
+    let tenant = app.seed_tenant_with_rooms("mentions").await;
     let room_id = &tenant.rooms[0].id;
 
     // Both users join
@@ -180,7 +180,7 @@ async fn create_message_with_mentions() {
 #[tokio::test]
 async fn create_message_with_everyone_mention() {
     let app = TestApp::spawn().await;
-    let tenant = app.seed_tenant("evmention").await;
+    let tenant = app.seed_tenant_with_rooms("evmention").await;
     let room_id = &tenant.rooms[0].id;
 
     // Admin joins

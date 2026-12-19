@@ -417,6 +417,9 @@ pub fn build_router(state: AppState) -> Router {
 
     let rate_limited_api = Router::new()
         .nest("/api", api)
+        .layer(axum::middleware::from_fn(
+            meshharbor_core::grants::scope_browser,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             api_rate_limit_state,
             api_rate_limit,

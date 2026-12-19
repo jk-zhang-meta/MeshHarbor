@@ -27,6 +27,45 @@ use tokio_tungstenite::{
 
 type AgentWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[tokio::test]
+async fn management_grants_protect_unanchor_without_disturbing_the_live_service() {
+    use meshharbor_core::grants::pairing;
+    use meshharbor_db::sqlx;
+    use meshharbor_id::ObjectId;
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("managedanchor").await;
+    let (id, _) = enroll_windows(&app, &tenant, "anchor-target", "TARGET").await;
+    let (source, _) = enroll_windows(&app, &tenant, "anchor-source", "SOURCE").await;
+    let credential = anchor(&app, &tenant, &id, "TARGET").await;
+    let tid = ObjectId::parse_str(&tenant.tenant_id).unwrap();
+    let uid = ObjectId::parse_str(&tenant.admin.id).unwrap();
+    let from = ObjectId::parse_str(&source).unwrap();
+    let owner = &tenant.admin.access_token;
+    sqlx::query("INSERT INTO management_grants (tenant_id,revision,policy,updated_by) VALUES ($1,1,$2,$3)")
+        .bind(tid)
+        .bind(json!({"groups":{}, "tags":{}, "postures":{}, "tests":[],
+            "grants":[{"src":[format!("device:{source}")],"dst":["autogroup:devices"],"app":["manage"]}]}))
+        .bind(uid).execute(app.pool()).await.unwrap();
+    let refused = unanchor(&app, &tenant, &id, owner).await;
+    assert_eq!(refused.status(), 403);
+    assert_eq!(claim(&app, &credential, "none").await.status(), 404);
+    let code = pairing::issue(&app.state.core, tid, uid, from, 0)
+        .await
+        .unwrap();
+    let (proof, _, _) = pairing::redeem(&app.state.core, tid, uid, &code)
+        .await
+        .unwrap();
+    let res = app
+        .auth_delete(&format!("/api/tenant/{tid}/agent/{id}/exec-anchor"), owner)
+        .header("cookie", format!("{}={proof}", pairing::cookie_name(tid)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.json::<Value>().await.unwrap()["was_anchored"], true);
+    assert_eq!(claim(&app, &credential, "none").await.status(), 401);
+}
+
 /// Enroll a WINDOWS device (the shared `enroll_agent` enrolls Linux).
 async fn enroll_windows(
     app: &TestApp,

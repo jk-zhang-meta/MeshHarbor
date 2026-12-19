@@ -356,6 +356,11 @@ async fn gates(
     if !tenant.settings.external_rc_enabled {
         return Err("gate 1: the organization has external access switched off");
     }
+    // Connect codes and external logins carry no paired controller identity.
+    // This gate runs at start, finish and again before consuming a session.
+    if meshharbor_core::grants::configured(&state.core, agent.tenant_id).await {
+        return Err("gate 1: the organization requires a paired controller");
+    }
     let (gates, _) = agent.external_access_policy.clone().split();
     if !gates.is_open_at(now_ms_truncated()) {
         return Err(
@@ -1094,6 +1099,7 @@ pub async fn handle_session(
     }
     match session {
         Ok(session_id) => {
+            crate::grant_sessions::watch(state, session_id, None);
             info!(%principal, agent = %device, %attempt_id, %session_id, "extauth: session opened");
             audit_session(
                 state,

@@ -60,6 +60,7 @@ use tracing::{info, warn};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
+use meshharbor_core::grants::{self, Capability};
 
 /// How long the server waits for a device's answer beyond the command's own
 /// budget. Generous on purpose: the agent answers its OWN timeout, and
@@ -517,6 +518,19 @@ pub async fn authorize(
         )?;
     }
 
+    if !grants::access(
+        &state.core,
+        tenant_id,
+        caller.user_id,
+        caller.origin_agent_id,
+        agent.id.unwrap_or_default(),
+    )
+    .await
+    .allows(Capability::Exec)
+    {
+        return Err(ExecDenyReason::OriginNotAllowed);
+    }
+
     // FR-94 — the org requires Windows commands to run as SYSTEM, and this
     // Windows device cannot: refuse rather than run as the signed-in user.
     // Here, inside `authorize`, so every entry point (the HTTP route, a bulk
@@ -683,7 +697,30 @@ pub async fn dispatch(
             if consent_mode != meshharbor_remote_control::models::ConsentMode::Auto {
                 deadline += CONSENT_GRACE;
             }
-            let result = if access_epoch.is_none()
+            let admitted = if via_service {
+                grants::stamp(
+                    &state.core,
+                    tenant_id,
+                    caller.user_id,
+                    caller.origin_agent_id,
+                    agent_id,
+                    Capability::Exec,
+                    &request_id,
+                )
+                .await
+            } else {
+                grants::access(
+                    &state.core,
+                    tenant_id,
+                    caller.user_id,
+                    caller.origin_agent_id,
+                    agent_id,
+                )
+                .await
+                .allows(Capability::Exec)
+            };
+            let result = if !admitted
+                || access_epoch.is_none()
                 || crate::device_invite::authorization_epoch(state, agent_id)
                     .await
                     .ok()
@@ -1143,6 +1180,7 @@ pub async fn cancel(
     .await?;
     let agent = load_agent(&state, tid, &agent_id).await?;
     let aid = agent.id.unwrap_or_default();
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Exec).await?;
     // FR-94 — withdraw a command no SYSTEM service has claimed yet, so a late
     // doorbell can never start it. A claimed one is the device's to stop,
     // through the `rc:rpc.cancel` below. Best-effort: there is no row unless
@@ -1178,6 +1216,14 @@ pub async fn set_policy(
     .await?;
     let agent = load_agent(&state, tid, &agent_id).await?;
 
+    grants::require(
+        &state.core,
+        tid,
+        auth.user_id,
+        agent.id.unwrap_or_default(),
+        Capability::Manage,
+    )
+    .await?;
     let parse_ids = |v: &[String], what: &str| -> Result<Vec<ObjectId>, ApiError> {
         v.iter()
             .map(|s| {
@@ -1298,6 +1344,9 @@ pub async fn set_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
+    if !grants::can_manage(&state.core, tid, auth.user_id).await {
+        return Err(grants::denied());
+    }
     let mut tenant = state
         .tenants
         .set_remote_exec_enabled(tid, body.remote_exec_enabled)

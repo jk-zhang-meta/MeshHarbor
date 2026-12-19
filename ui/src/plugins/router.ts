@@ -263,7 +263,7 @@ const routes: RouteRecordRaw[] = [
             ],
           },
           {
-            // Calm 2-tab Organization console: Members & Invites | Policies.
+            // Organization console, including the owner's access grants.
             // Legacy `/admin/roles` bookmarks redirect cleanly to Members.
             path: 'admin',
             redirect: { name: 'admin-members' },
@@ -277,6 +277,7 @@ const routes: RouteRecordRaw[] = [
                 redirect: (to) => ({ name: 'admin-members', params: to.params, query: to.query }),
               },
               { path: 'settings', name: 'admin-settings', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.policies' } },
+              { path: 'grants', name: 'admin-grants', component: TabRouteSlot, meta: { titleKey: 'mh.org.tabs.grants' } },
               // S4 — the fleet/network sections moved out of Admin; the
               // old paths redirect to their new homes (named redirects keep
               // the :tenantId param). Old bookmarks + docs keep working.

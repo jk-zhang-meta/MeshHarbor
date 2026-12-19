@@ -36,6 +36,36 @@ const DASH: &str = "—";
 // Command handlers
 // ---------------------------------------------------------------------------
 
+/// `mh grants pair` — the code only goes to the invoking CLI's stdout.
+pub async fn grants_pair(tenant: Option<String>, json: bool) -> Result<()> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    let request = match tenant {
+        Some(tenant_id) => localapi::Request::GrantsPairForTenant { tenant_id },
+        None => localapi::Request::GrantsPair,
+    };
+    match client.request(&request).await.map_err(daemon_err)? {
+        localapi::Response::GrantsPair(pair) if pair.is_valid() => {
+            if json {
+                println!("{}", serde_json::to_string(&pair)?);
+            } else {
+                println!(
+                    "One-time pairing code: {} (expires in {} seconds)",
+                    pair.code.expose(),
+                    pair.expires_in
+                );
+            }
+            Ok(())
+        }
+        localapi::Response::Error { message } if localapi::is_unknown_verb(&message) => {
+            bail!(
+                "this daemon does not support the requested pairing mode. Update the local daemon"
+            )
+        }
+        localapi::Response::Error { message } => bail!("{message}"),
+        _ => bail!("invalid grant pairing response from the local daemon"),
+    }
+}
+
 /// `mh status` — the local node's own state (id, version, mode, overlay
 /// IP, server connection). Renders [`NodeStatus`] ONLY: `status --json` is
 /// exactly that struct, never a peers fan-out.

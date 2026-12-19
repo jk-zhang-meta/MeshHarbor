@@ -7,10 +7,10 @@
 //! bounds, what a session may do); everything about *who may ask* is decided
 //! here, in one place.
 //!
-//! ## The four gates
+//! ## SSH policy gates
 //!
-//! A session is authorized only if all four pass, each owned by a different
-//! party so no single compromise is sufficient:
+//! In addition to these gates, managed tenants require a fresh SSH grant
+//! for the verified origin and the target, including for platform admins.
 //!
 //! 1. `TenantSettings.remote_ssh_enabled` — the org kill-switch, default off,
 //!    and deliberately NOT the same switch as `remote_exec_enabled`.
@@ -28,11 +28,10 @@
 //!
 //! Exec pushes a command and waits for the output — the server sees
 //! everything. SSH cannot work that way and should not: the whole point is a
-//! session the server never observes. So the server's role ends at
-//! authorization. It mints a **grant** — the caller's ephemeral public key,
-//! the principal's name, the account, an expiry — pushes it to the target,
-//! waits for the target to confirm it holds it, and tells the caller where to
-//! dial. What passes over that connection is between the two devices.
+//! session the server never observes. It pushes a grant with the caller's
+//! ephemeral public key, principal, account and expiry to the target. After
+//! confirmation it tells the caller where to dial and continues to check
+//! authorization. Session content stays between the two devices.
 //!
 //! ⚠️ The wait is the difference between "queued for the device" and "the
 //! device has it" (#1597). Without it, a caller whose control path to the
@@ -41,11 +40,9 @@
 //! bounded ([`ssh_limits::GRANT_ACK_TIMEOUT_SECS`]) and applies only to an
 //! agent advertising `ssh-grant-ack`; an older one is answered as before.
 //!
-//! So the server's last word is the grant's CONFIRMATION, not the session:
-//! whether a connection then succeeds is still decided on a path the server
-//! is not on. Every reason a request can fail — the server's gates and the
-//! device's answer — is enumerated in [`SshDenyReason`] and answered before
-//! the caller dials.
+//! The server can withdraw a grant after CONFIRMATION. Whether a connection
+//! succeeds is still decided on a path the server is not on. The admission
+//! gates and the device's answer are covered by [`SshDenyReason`].
 //!
 //! ## Privilege
 //!
@@ -69,6 +66,8 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
@@ -90,6 +89,7 @@ use meshharbor_services::dao::base::PaginationParams;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::guards::require_permission;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 
@@ -201,11 +201,225 @@ pub struct OrgSshSettings {
 }
 
 /// The acting principal, and how it reached us.
+#[derive(Clone)]
 pub struct Caller {
     pub user_id: ObjectId,
     pub display: String,
     /// Set on the device-originated leg — the device whose LocalAPI asked.
     pub origin_agent_id: Option<ObjectId>,
+}
+
+/// Bind the request to the authenticated agent or to the scoped browser proof.
+/// A missing revision is the legacy (unenrolled) case.
+async fn ssh_revision(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    caller: &Caller,
+    target: ObjectId,
+) -> Result<Option<i64>, SshDenyReason> {
+    let access = grants::access(
+        &state.core,
+        tenant_id,
+        caller.user_id,
+        caller.origin_agent_id,
+        target,
+    )
+    .await;
+    access
+        .allows(Capability::Ssh)
+        .then_some(access.revision())
+        .ok_or(SshDenyReason::CallerNotAllowed)
+}
+
+// The grant may be redeemed at the very end of its TTL. A detached PTY can
+// then outlive the first transport and its SessionClose report.
+struct SshLease {
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    caller: Caller,
+    grant_id: String,
+    managed: bool,
+    via_service: bool,
+    resume_allowed: bool,
+    policy: SshPolicy,
+    access_epoch: String,
+    until: tokio::time::Instant,
+}
+
+impl SshLease {
+    async fn current(&self, state: &NetworkState) -> bool {
+        let (tid, aid) = (self.tenant_id, self.agent_id);
+        // The first policy fences every older key, including resumable keys.
+        // Managed proofs also pin the original browser or device generation.
+        if grants::configured(&state.core, tid).await != self.managed
+            || (self.managed
+                && !grants::recheck(&state.core, tid, aid, Capability::Ssh, &self.grant_id).await)
+        {
+            return false;
+        }
+        let Ok(target) = state.fleet.agents.find_live_in_tenant(tid, aid).await else {
+            return false;
+        };
+        let policy = target.ssh_policy;
+        if policy.mode != self.policy.mode
+            || policy.account_mode != self.policy.account_mode
+            || policy.account != self.policy.account
+            || policy.consent_mode != self.policy.consent_mode
+            || authorize(state, tid, &policy.split().0, &self.caller)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, aid)
+            .await
+            .is_ok_and(|epoch| epoch == self.access_epoch)
+            && ssh_feature_allowed(state, aid, self.caller.user_id).await
+    }
+
+    // Both the local connection id and the cross-pod presence token change
+    // on each registration. Never publish into a known gap or repeatedly
+    // broadcast to the same connection. A failed enqueue can be retried.
+    async fn withdraw_on_registration(&self, state: &NetworkState, previous: &mut Option<String>) {
+        let (tid, aid, id) = (self.tenant_id, self.agent_id, &self.grant_id);
+        let local = state
+            .fleet
+            .local_agent_conns
+            .get(&aid)
+            .map(|c| c.value().clone());
+        let registration = if let Some(conn) = &local {
+            conn.clone()
+        } else {
+            let Some(redis) = &state.redis_pubsub else {
+                return;
+            };
+            let Ok(Some(owner)) = redis.agent_presence_foreign(&aid.to_hex()).await else {
+                return;
+            };
+            owner
+        };
+        if previous.as_ref() == Some(&registration) {
+            return;
+        }
+        let reason = "ssh_source_revoked";
+        let sent = if local.is_some() {
+            state.fleet.rc_hub.push_ssh_revoke_agent(
+                tid,
+                aid,
+                "session",
+                None,
+                Some(id.clone()),
+                Some(reason.into()),
+            )
+        } else {
+            meshharbor_mod_fleet::ctrl::publish_rc_ctrl_checked(
+                &state.fleet,
+                "ssh_revoke",
+                serde_json::json!({
+                    "tenant_id": tid.to_hex(), "agent_id": aid.to_hex(),
+                    "scope": "session", "sid": id, "reason": reason,
+                }),
+            )
+            .await
+            .is_ok()
+        };
+        if sent {
+            *previous = Some(registration);
+        }
+        info!(agent = %aid, grant_id = %id, sent, "ssh: requested session withdrawal");
+    }
+
+    async fn revoke(self, state: &NetworkState) {
+        use tokio::time::{Duration, Instant, sleep_until, timeout};
+        const POLL: Duration = Duration::from_secs(3);
+        let mut previous = None;
+        let _ = timeout(POLL, self.withdraw_on_registration(state, &mut previous)).await;
+        if self.via_service {
+            // The service owns a separate key table and renews on any pod.
+            if let Err(e) = state
+                .ssh_pending
+                .cancel_claimed(&self.grant_id, self.agent_id)
+                .await
+            {
+                warn!(agent = %self.agent_id, grant_id = %self.grant_id, %e, "ssh: could not withdraw service lease");
+            }
+            return;
+        }
+        // Denial is final even if permissions are restored between sockets.
+        // Keep the exact withdrawal until close or the original hard deadline.
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut delay = POLL;
+            loop {
+                sleep_until(self.until.min(Instant::now() + delay)).await;
+                if Instant::now() >= self.until {
+                    return;
+                }
+                if matches!(timeout(POLL, self.closed(&state)).await, Ok(true)) {
+                    return;
+                }
+                let _ = timeout(POLL, self.withdraw_on_registration(&state, &mut previous)).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
+    }
+
+    async fn closed(&self, state: &NetworkState) -> bool {
+        if self.via_service {
+            // A service renews its claimed row only while it holds this grant.
+            return matches!(
+                state.ssh_pending.is_claimed(&self.grant_id).await,
+                Ok(false)
+            );
+        }
+        // The hub's monitor can be empty while the audit insert is pending,
+        // on a control disconnect, or after a move to a different pod. Only
+        // an explicit close from the authenticated target ends an ordinary
+        // shell early. A transport close can leave a resumable PTY alive.
+        let terminal = if self.resume_allowed {
+            "ended"
+        } else {
+            "session_close"
+        };
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM ssh_activity
+             WHERE tenant_id=$1 AND agent_id=$2 AND grant_id=$3 AND payload->>'kind'=$4)",
+        )
+        .bind(self.tenant_id)
+        .bind(self.agent_id)
+        .bind(&self.grant_id)
+        .bind(terminal)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn watch(self, state: NetworkState) {
+        use tokio::time::{Duration, Instant, sleep, timeout};
+        const POLL: Duration = Duration::from_secs(3);
+        while Instant::now() < self.until {
+            sleep(POLL).await;
+            if matches!(timeout(POLL, self.closed(&state)).await, Ok(true)) {
+                return;
+            }
+            if !matches!(timeout(POLL, self.current(&state)).await, Ok(true)) {
+                self.revoke(&state).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn ssh_feature_allowed(state: &NetworkState, agent_id: ObjectId, user: ObjectId) -> bool {
+    meshharbor_core::guards::is_platform_admin(&state.core, user)
+        || meshharbor_mod_fleet::device_invite::allows_feature(
+            &state.fleet,
+            agent_id,
+            user,
+            meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
+        )
+        .await
+        .unwrap_or(false)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -804,9 +1018,25 @@ async fn collect_live_bulk_v3_context(
     )
     .await
     .unwrap_or(false);
-    let live_policy_epoch = auth_rev.map(|rev| {
-        rev.saturating_add(source_agent.external_exposure_epoch)
-            .saturating_add(dest_agent.external_exposure_epoch)
+    // Both endpoints may request renewal. The signed pair always binds the
+    // source to the original initiating device, including on a destination
+    // request. Resolve its principal from the enrollment on every lease.
+    let access = grants::access(
+        &state.core,
+        tenant_id,
+        source_agent.owner_user_id,
+        Some(source_agent.id?),
+        dest_id,
+    )
+    .await;
+    let live_policy_epoch = auth_rev.and_then(|rev| {
+        let epoch = rev
+            .saturating_add(source_agent.external_exposure_epoch)
+            .saturating_add(dest_agent.external_exposure_epoch);
+        match access.revision() {
+            None => Some(epoch),
+            Some(revision) => epoch.checked_add(u64::try_from(revision).ok()?),
+        }
     });
     let policy_snapshot_fresh = live_policy_epoch.is_some()
         && dest_epoch_fresh
@@ -900,7 +1130,7 @@ async fn collect_live_bulk_v3_context(
             && source_node.network_id == dest_node.network_id,
         ssh_grant_valid: !ssh_grant_id.trim().is_empty()
             && expires_at_ms > u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0),
-        operation_authorized: !one_command && !via_service,
+        operation_authorized: !one_command && !via_service && access.allows(Capability::Ssh),
         policy_snapshot_fresh,
         fabric_path_authorized: keys_and_network_ok && acl_ok && isolation_ok,
     };
@@ -1357,13 +1587,11 @@ async fn decide_with_account(
 ) -> Result<Granted, (SshDenyReason, Option<String>)> {
     let map_reason = |r: SshDenyReason| (r, None);
     let authorization_started = now_ms_truncated();
-    let access_epoch = meshharbor_mod_fleet::device_invite::authorization_epoch(
-        &state.fleet,
-        agent.id.unwrap_or_default(),
-    )
-    .await
-    .map_err(|_| (SshDenyReason::CallerNotAllowed, None))?;
-    let agent_id = agent.id.unwrap_or_default();
+    let agent_id = agent.id.ok_or((SshDenyReason::CallerNotAllowed, None))?;
+    let access_epoch =
+        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, agent_id)
+            .await
+            .map_err(|_| (SshDenyReason::CallerNotAllowed, None))?;
 
     // Validate the key BEFORE consulting policy: a caller who sent garbage
     // should be told that, not told their permissions are wrong.
@@ -1377,19 +1605,13 @@ async fn decide_with_account(
     let (gates, spec) = agent.ssh_policy.clone().split();
     let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
 
-    if !is_padmin
-        && !meshharbor_mod_fleet::device_invite::allows_feature(
-            &state.fleet,
-            agent_id,
-            caller.user_id,
-            meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
-        )
-        .await
-        .unwrap_or(false)
-    {
+    if !ssh_feature_allowed(state, agent_id, caller.user_id).await {
         return Err((SshDenyReason::CallerNotAllowed, None));
     }
     authorize(state, tenant_id, &gates, caller)
+        .await
+        .map_err(map_reason)?;
+    let revision = ssh_revision(state, tenant_id, caller, agent_id)
         .await
         .map_err(map_reason)?;
 
@@ -1416,6 +1638,7 @@ async fn decide_with_account(
         two_factor_code,
         authorization_started,
         access_epoch,
+        revision,
         spec,
     )
     .await
@@ -1433,9 +1656,10 @@ async fn decide_after_auth(
     two_factor_code: Option<&meshharbor_remote_control::models::Confidential>,
     authorization_started: DateTime<Utc>,
     access_epoch: String,
+    revision: Option<i64>,
     spec: SshGrantSpec,
 ) -> Result<Granted, SshDenyReason> {
-    let agent_id = agent.id.unwrap_or_default();
+    let agent_id = agent.id.ok_or(SshDenyReason::CallerNotAllowed)?;
 
     // Ceiling, enforced AFTER the identity gates so a refusal is attributable
     // (and audited by `dispatch`) rather than an anonymous throttle. This is
@@ -1492,7 +1716,10 @@ async fn decide_after_auth(
         .map_err(|_| SshDenyReason::CallerNotAllowed)?;
         Some(effective_wire_consent(Some(resolved)))
     };
-    let resume_allowed = !via_service && agent.capabilities.has_rpc(RpcCap::SshResume);
+    // FR-141 reattaches on the agent without a new server decision. Bulk V3
+    // has a separate authenticated online revalidation path and stays enabled.
+    let resume_allowed =
+        revision.is_none() && !via_service && agent.capabilities.has_rpc(RpcCap::SshResume);
     let (bulk_v3_allowed, bulk_v3_grant) = resolve_bulk_v3_authorization(
         state,
         tenant_id,
@@ -1526,9 +1753,25 @@ async fn decide_after_auth(
         bulk_v3_grant: bulk_v3_grant.clone(),
     };
 
-    // FR-105 — the service PULLS the grant with its own credential, so it is
-    // written down before the worker hears its id. The claim window is the
-    // caller's own wait: once nobody waits, nothing may claim it.
+    // Session proofs outlive the service's one-time claim window. A legacy
+    // tenant creates no claim and is fenced as soon as a policy is enrolled.
+    if revision.is_some()
+        && !grants::stamp_ssh_session(
+            &state.core,
+            tenant_id,
+            caller.user_id,
+            caller.origin_agent_id,
+            agent_id,
+            &grant_id,
+            session_secs,
+        )
+        .await
+    {
+        return Err(SshDenyReason::CallerNotAllowed);
+    }
+
+    // FR-105 — the service pulls with its own credential, potentially on
+    // another pod. The claim deadline remains the original ACK deadline.
     if via_service {
         let now = now_ms_truncated();
         let at = |offset_secs: u64| {
@@ -1596,6 +1839,7 @@ async fn decide_after_auth(
         )
         .await
         .unwrap_or(false)
+        || ssh_revision(state, tenant_id, caller, agent_id).await != Ok(revision)
     {
         if via_service {
             withdraw_service_grant(state, &grant_id, tenant_id).await;
@@ -1690,6 +1934,29 @@ async fn decide_after_auth(
         drop(pending_ack);
         None
     };
+
+    let redeem_by = tokio::time::Instant::from_std(pushed_at)
+        + std::time::Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
+    let lease = SshLease {
+        tenant_id,
+        agent_id,
+        caller: caller.clone(),
+        grant_id: grant_id.clone(),
+        managed: revision.is_some(),
+        via_service,
+        resume_allowed,
+        policy: agent.ssh_policy.clone(),
+        access_epoch,
+        until: redeem_by + std::time::Duration::from_secs(session_secs),
+    };
+    // Keep the ACK fence. A pre-ACK agent also receives a live lease.
+    if ssh_revision(state, tenant_id, caller, agent_id).await != Ok(revision)
+        || !lease.current(state).await
+    {
+        lease.revoke(state).await;
+        return Err(SshDenyReason::CallerNotAllowed);
+    }
+    tokio::spawn(lease.watch(state.clone()));
 
     // FR-105 — the service's own key for its own port. `routes_ssh_via_service`
     // required a published one, so this is never empty there. The worker's
@@ -2061,6 +2328,11 @@ pub async fn set_policy(
     .await?;
     let agent = load_agent(&state, tid, &agent_id).await?;
 
+    let aid = agent
+        .id
+        .ok_or_else(|| ApiError::NotFound("Agent not found".into()))?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
+
     let parse_ids = |v: &[String], what: &str| -> Result<Vec<ObjectId>, ApiError> {
         v.iter()
             .map(|s| {
@@ -2109,21 +2381,15 @@ pub async fn set_policy(
         )));
     }
 
-    if body.can_originate {
-        let aid = agent.id.unwrap_or_default();
-        if meshharbor_core::containment::is_agent_contained(
-            &state.core,
-            aid,
-            now_ms_truncated(),
-        )
-        .await?
-        {
-            return Err(ApiError::Conflict(
-                "Cannot enable SSH origination on an externally contained (receive-only) device; \
-                 restore device trust after all external shares and invitations end"
-                    .into(),
-            ));
-        }
+    if body.can_originate
+        && meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ms_truncated())
+            .await?
+    {
+        return Err(ApiError::Conflict(
+            "Cannot enable SSH origination on an externally contained (receive-only) device; \
+             restore device trust after all external shares and invitations end"
+                .into(),
+        ));
     }
 
     let policy = SshPolicy {
@@ -2138,14 +2404,13 @@ pub async fn set_policy(
     state
         .fleet
         .agents
-        .update_ssh_policy(tid, agent.id.unwrap_or_default(), &policy)
+        .update_ssh_policy(tid, aid, &policy)
         .await?;
     warn!(
         agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode,
         account_mode = ?policy.account_mode,
         "ssh: device policy updated"
     );
-    let aid = agent.id.unwrap_or_default();
     let old_policy = &agent.ssh_policy;
     let revoke_whole_agent = policy.mode == SshMode::Off
         || policy.account_mode != old_policy.account_mode
@@ -2256,6 +2521,9 @@ pub async fn set_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
+    if !grants::can_manage(&state.core, tid, auth.user_id).await {
+        return Err(grants::denied());
+    }
     let tenant = state
         .tenants
         .set_remote_ssh_enabled(tid, body.remote_ssh_enabled)
@@ -2423,6 +2691,9 @@ pub struct ClaimedSshGrant {
     /// is byte for byte what a service before P3-8-2a parses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub one_command: bool,
+    /// The service must check the session until its key or shell closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease: bool,
 }
 
 /// What a claim says of the service that sends it.
@@ -2432,6 +2703,10 @@ pub struct ServiceClaimQuery {
     /// session's grant to one command. Absent from every claim before it.
     #[serde(default)]
     pub one_command: bool,
+    #[serde(default)]
+    pub lease: bool,
+    #[serde(default)]
+    pub check_only: bool,
 }
 
 /// `POST /api/agent/service/ssh/{grant_id}/claim`, with the service's own
@@ -2452,14 +2727,78 @@ pub async fn claim_service_grant(
     headers: axum::http::HeaderMap,
     Path(grant_id): Path<String>,
     Query(claim): Query<ServiceClaimQuery>,
-) -> Result<Json<ClaimedSshGrant>, ApiError> {
+) -> Result<Response, ApiError> {
     let svc =
         meshharbor_mod_fleet::auth_agent::authenticate_service(&state.fleet, &headers).await?;
-    match state
-        .ssh_pending
-        .claim(&grant_id, svc.agent_id, svc.tenant_id, claim.one_command)
+    let (tid, aid) = (svc.tenant_id, svc.agent_id);
+    // The SYSTEM service has no worker control socket. A renewal may land
+    // on any pod and never hands back a key or performs a second claim.
+    let allowed = grants::recheck(&state.core, tid, aid, Capability::Ssh, &grant_id).await;
+    if claim.check_only {
+        let live = allowed
+            && meshharbor_mod_fleet::device_invite::stored_service_epoch_current(
+                &state.fleet,
+                aid,
+                "ssh_pending",
+                "grant_id",
+                &grant_id,
+            )
+            .await?
+            // Keep the claimed row briefly after the last heartbeat. Never
+            // renew a cancelled or expired lease or extend the session budget.
+            && sqlx::query(
+                "UPDATE ssh_pending SET expires_at=LEAST(
+                    now()+interval '30 seconds',
+                    to_timestamp(expires_at_ms / 1000.0) + session_secs * interval '1 second')
+                 WHERE tenant_id=$1 AND agent_id=$2 AND grant_id=$3 AND state=$4
+                   AND NOT one_command AND expires_at>now()
+                   AND to_timestamp(expires_at_ms / 1000.0) + session_secs * interval '1 second' > now()",
+            )
+            .bind(tid)
+            .bind(aid)
+            .bind(&grant_id)
+            .bind(SshPending::CLAIMED)
+            .execute(state.db.pool())
+            .await
+            .is_ok_and(|result| result.rows_affected() == 1);
+        return Ok(if live {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        }
+        .into_response());
+    }
+    // Older services cannot terminate an active SYSTEM shell on revocation.
+    // Keep the legacy and one-command protocols. Disclose an upgrade only
+    // for this service's own otherwise claimable managed grant.
+    if allowed && !claim.lease && grants::configured(&state.core, tid).await
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM ssh_pending WHERE tenant_id=$1 AND agent_id=$2
+             AND grant_id=$3 AND state=$4 AND NOT one_command AND claim_by>now() AND expires_at>now())",
+        )
+        .bind(tid)
+        .bind(aid)
+        .bind(&grant_id)
+        .bind(SshPending::PENDING)
+        .fetch_one(state.db.pool())
         .await
+        .map_err(grants::unavailable)?
     {
+        return Ok((
+            StatusCode::UPGRADE_REQUIRED,
+            "Managed SSH requires a SYSTEM service with session revalidation (v7.12 or newer)",
+        ).into_response());
+    }
+    // Check before the atomic claim, which also serves as a cross-pod ACK.
+    let claimed = if allowed {
+        state
+            .ssh_pending
+            .claim(&grant_id, svc.agent_id, svc.tenant_id, claim.one_command)
+            .await
+    } else {
+        Ok(None)
+    };
+    match claimed {
         Ok(Some(row)) => {
             if !meshharbor_mod_fleet::device_invite::stored_service_epoch_current(
                 &state.fleet,
@@ -2496,7 +2835,9 @@ pub async fn claim_service_grant(
                 session_secs: row.session_secs,
                 consent_mode: row.consent_mode,
                 one_command: row.one_command,
-            }))
+                lease: claim.lease && !row.one_command,
+            })
+            .into_response())
         }
         Ok(None) => {
             warn!(

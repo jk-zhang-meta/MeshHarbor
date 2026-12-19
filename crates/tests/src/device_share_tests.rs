@@ -635,13 +635,24 @@ async fn shared_session_consent_and_revoke(temporary: bool) {
     if temporary {
         let fleet = f.app.state.fleet();
         let agent = fleet.agents.find_by_id(f.device).await.unwrap();
-        meshharbor_mod_fleet::device_invite::create_bound(
+        let row = meshharbor_mod_fleet::device_invite::create_bound(
             fleet,
             f.tenant,
-            f.recipient.id,
+            f.owner.id,
             &agent,
             3600,
             vec![],
+        )
+        .await
+        .unwrap();
+        let generation =
+            meshharbor_mod_fleet::device_invite::commit_converted_invite(fleet, row.id, f.device)
+                .await
+                .unwrap()
+                .unwrap();
+        meshharbor_mod_fleet::device_invite::clear_projection_sync_pending(
+            fleet,
+            &[(row.id, generation)],
         )
         .await
         .unwrap();
@@ -706,6 +717,33 @@ async fn shared_session_consent_and_revoke(temporary: bool) {
         f.app.addr, f.recipient.token
     );
     let (mut ws, _) = connect_async(url).await.unwrap();
+    if temporary {
+        // A share never makes its recipient the guest's inviter.
+        ws.send(Message::Text(
+            json!({
+                "t":"rc:session.request",
+                "agent_id":f.device.to_hex(),
+                "permissions":"VIEW | INPUT | FILES"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["t"] == "rc:error" {
+                    assert_eq!(v["code"], "permission_denied");
+                    return;
+                }
+            }
+            panic!("missing denial for unshared guest request");
+        })
+        .await
+        .unwrap();
+        assert!(agent_rx.try_recv().is_err());
+    }
     ws.send(Message::Text(json!({"t":"rc:session.request","agent_id":f.device.to_hex(),"share_grant_id":id,"permissions":"VIEW | INPUT | FILES"}).to_string().into())).await.unwrap();
     let request = tokio::time::timeout(Duration::from_secs(8), async {
         loop {

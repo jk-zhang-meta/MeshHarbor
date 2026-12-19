@@ -13,8 +13,11 @@ use axum::{
     response::Response,
 };
 use meshharbor_core::{
-    AgentCtx, ApiError, control_cache::RevocationEvent, device_share::authorize_grant,
+    AgentCtx, ApiError,
+    control_cache::RevocationEvent,
+    device_share::{SharedDeviceAccess, authorize_grant},
     extractors::auth::AuthUser,
+    grants::{self, BrowserProof, Capability},
 };
 use meshharbor_db::models::DeviceShareOperation;
 use meshharbor_id::{ObjectId, now_ms_truncated};
@@ -60,6 +63,8 @@ pub(crate) struct SharedSshSession {
     pub revision: u32,
     pub session_end_ms: i64,
     pub authority: SessionAuthority,
+    // A lease challenge arrives over the target's socket, outside the upgrade.
+    browser: Option<BrowserProof>,
     pub lease: SharedSessionLease,
     pub policy: SshPolicy,
     pub outbound: mpsc::Sender<ServerMsg>,
@@ -126,16 +131,20 @@ fn shared_account(grant: &meshharbor_db::models::DeviceShareGrant) -> Option<Str
         .clone()
         .filter(|a| meshharbor_db::models::device_share::valid_share_account(a))
 }
-/// Role membership is NOT inferred. An explicit approved-recipient SSH grant is
-/// this route's authority; all target/org/local SSH policies still restrict it.
+/// Explicit sharing, the recipient's verified source, and all SSH policies
+/// must agree. Native consent also binds the current management revision.
 pub(crate) async fn authorization_policy(
     state: &NetworkState,
     user: ObjectId,
     grant: ObjectId,
-) -> Result<meshharbor_core::device_share::SharedDeviceAccess, ApiError> {
+) -> Result<(SharedDeviceAccess, Option<i64>), ApiError> {
     tokio::time::timeout(Duration::from_secs(3),async {
         let access=authorize_grant(&state.core,user,grant,DeviceShareOperation::Ssh).await?;
         let a=&access.agent;
+        let source = grants::access(&state.core, a.tenant_id, user, None, access.grant.device_id).await;
+        if !source.allows(Capability::Ssh) {
+            return Err(grants::denied());
+        }
         if !meshharbor_mod_fleet::device_invite::allows_shared_feature(
             &state.fleet,
             a.id.unwrap_or_default(),
@@ -160,7 +169,7 @@ pub(crate) async fn authorization_policy(
         // A role-only allowlist does not turn an external recipient into a member.
         let p=&a.access_policy;
         if (!p.allowed_user_ids.is_empty()||!p.allowed_role_ids.is_empty())&&!p.allowed_user_ids.contains(&user) {return Err(deny("The device access allowlist does not permit this recipient"));}
-        Ok(access)
+        Ok((access, source.revision()))
     }).await.map_err(|_|deny("Shared SSH policy lookup timed out"))?
 }
 
@@ -169,9 +178,9 @@ async fn pdp(
     state: &NetworkState,
     user: ObjectId,
     grant: ObjectId,
-) -> Result<meshharbor_core::device_share::SharedDeviceAccess, ApiError> {
+) -> Result<SharedDeviceAccess, ApiError> {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let access = authorization_policy(state, user, grant).await?;
+        let (access, _) = authorization_policy(state, user, grant).await?;
         let a = &access.agent;
         if !state.fleet.rc_hub.is_agent_online(access.grant.device_id)
             || state.fleet.rc_hub.agent_org(access.grant.device_id) != Some(a.tenant_id)
@@ -270,6 +279,9 @@ pub async fn connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // Axum runs the upgraded socket in a new task. Carry only the browser
+    // proof so every policy lookup can resolve the pairing afresh.
+    let browser = grants::current_browser();
     // Native CLI endpoint: require an explicit Authorization header. A browser
     // cannot silently spend an ambient session cookie through a foreign origin.
     let Some(bearer) = headers
@@ -452,9 +464,9 @@ pub async fn connect(
             user_id: scope.recipient_user_id,
             row: Box::new(row),
         };
-        return Ok(ws
-            .max_message_size(64 * 1024)
-            .on_upgrade(move |socket| run(state, socket, auth, id, q, slot, sid)));
+        return Ok(ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
+            grants::with_browser(browser, run(state, socket, auth, id, q, slot, sid))
+        }));
     }
     let auth = verify_account_token(&state, bearer).await?;
     let id =
@@ -481,9 +493,9 @@ pub async fn connect(
     }
     let auth = SessionAuth::Account(auth);
     let sid = ObjectId::new();
-    Ok(ws
-        .max_message_size(64 * 1024)
-        .on_upgrade(move |socket| run(state, socket, auth, id, q, slot, sid)))
+    Ok(ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
+        grants::with_browser(browser, run(state, socket, auth, id, q, slot, sid))
+    }))
 }
 async fn audit_live_revocation_once(
     state: &NetworkState,
@@ -581,7 +593,7 @@ pub(crate) async fn prepared(state: &NetworkState, ctx: &AgentCtx, sid: ObjectId
     let Some(s) = state.shared_ssh_sessions.get(&sid).map(|e| e.clone()) else {
         return;
     };
-    if s.device != ctx.agent_id {
+    if s.device != ctx.agent_id || s.tenant_id != ctx.tenant_id {
         return;
     }
     if let Some(tx) = s.prepared.lock().await.take() {
@@ -601,6 +613,7 @@ pub(crate) async fn renew(
         return;
     };
     if s.device != ctx.agent_id
+        || s.tenant_id != ctx.tenant_id
         || s.grant != grant
         || s.lease.lease_epoch != epoch
         || challenge == 0
@@ -613,7 +626,7 @@ pub(crate) async fn renew(
     if s.last_challenge.fetch_max(challenge, Ordering::SeqCst) >= challenge {
         return;
     }
-    if !valid(state, &s).await {
+    if !grants::with_browser(s.browser.clone(), valid(state, &s)).await {
         terminate(state, sid, &s);
         return;
     }
@@ -685,6 +698,7 @@ async fn run(
         tenant_id: access.agent.tenant_id,
         ssh_grant_id: ssh_grant_id.clone(),
         authority,
+        browser: grants::current_browser(),
         device: access.grant.device_id,
         recipient: user,
         grant,
@@ -911,7 +925,7 @@ pub(crate) fn agent_frame_allowed(state: &NetworkState, ctx: &AgentCtx, msg: &Cl
         state
             .shared_ssh_sessions
             .get(&sid)
-            .map(|s| s.device == ctx.agent_id)
+            .map(|s| s.device == ctx.agent_id && s.tenant_id == ctx.tenant_id)
     })
     .unwrap_or(true)
 }

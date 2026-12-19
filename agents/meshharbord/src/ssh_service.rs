@@ -610,6 +610,9 @@ struct ClaimedSshGrant {
     /// service's server. Absent from every other grant's claim.
     #[serde(default)]
     one_command: bool,
+    // Absent on older servers and on single-command grants.
+    #[serde(default)]
+    lease: bool,
 }
 
 /// A grant's claim must beat the server's window for it
@@ -638,7 +641,9 @@ fn http(total: Duration) -> Result<reqwest::Client, String> {
 /// worker cannot take one.
 #[cfg(all(windows, feature = "ssh-server"))]
 fn claim_url(server: &str, grant_id: &str, tenant_id: &str) -> String {
-    format!("{server}/api/agent/service/ssh/{grant_id}/claim?tid={tenant_id}&one_command=true")
+    format!(
+        "{server}/api/agent/service/ssh/{grant_id}/claim?tid={tenant_id}&one_command=true&lease=true"
+    )
 }
 
 /// What the service publishes of its SSH endpoint. FR-90 P3-8-2a — with
@@ -655,6 +660,50 @@ fn endpoint_body(
         "ceiling": ceiling,
         "one_command": true,
     })
+}
+
+/// The SYSTEM process owns the key and shell. Only a fresh, authenticated
+/// no-content reply keeps this one grant alive. The worker cannot renew it.
+#[cfg(all(windows, feature = "ssh-server"))]
+async fn watch_lease(
+    client: reqwest::Client,
+    anchor: crate::exec_service::Anchor,
+    grant_id: String,
+    session_secs: u64,
+) {
+    use meshharbor_remote_control::models::ssh_limits;
+    use tokio::time::Instant;
+
+    let url = format!(
+        "{}&check_only=true",
+        claim_url(&anchor.server, &grant_id, &anchor.tenant_id)
+    );
+    let redeem_by = Instant::now() + Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
+    let until = redeem_by + Duration::from_secs(ssh_limits::clamp_session_secs(session_secs));
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let now = Instant::now();
+        if now >= until
+            || (now >= redeem_by && !crate::ssh::service_session_open(&grant_id))
+            || !client
+                .post(&url)
+                .bearer_auth(&anchor.service_token)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+        {
+            // Also tombstones a key between consumption and registration.
+            crate::ssh::revoke_classic_sessions(
+                "service",
+                "session",
+                None,
+                Some(&grant_id),
+                Some("ssh_lease_ended"),
+            );
+            return;
+        }
+    }
 }
 
 /// Claim `grant_id` from the server with the service's own credential and hold
@@ -678,7 +727,8 @@ pub(crate) async fn claim_grant(
         return Err("the SYSTEM service's SSH pipe is not up".into());
     }
     let epoch = crate::exec_service::claim_close_epoch()?;
-    let resp = http(CLAIM_TIMEOUT)?
+    let client = http(CLAIM_TIMEOUT)?;
+    let resp = client
         .post(claim_url(&anchor.server, grant_id, &anchor.tenant_id))
         .bearer_auth(&anchor.service_token)
         .send()
@@ -702,6 +752,7 @@ pub(crate) async fn claim_grant(
                 session_secs,
                 consent_mode,
                 one_command,
+                lease,
             } = claimed;
             tracing::info!(
                 %grant_id, %caller, %account_mode, one_command,
@@ -709,8 +760,8 @@ pub(crate) async fn claim_grant(
             );
             crate::exec_service::accept_claim_epoch(epoch)?;
             // No named account: the service never serves one.
-            crate::ssh::record_grant(
-                grant_id,
+            crate::ssh::record_grant_ex(
+                grant_id.clone(),
                 public_key,
                 caller,
                 account_mode,
@@ -719,8 +770,15 @@ pub(crate) async fn claim_grant(
                 expires_at_ms,
                 session_secs,
                 one_command,
+                Some("service".into()),
+                None,
+                Some(false),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            if lease {
+                tokio::spawn(watch_lease(client, anchor.clone(), grant_id, session_secs));
+            }
+            Ok(())
         }
         404 => Err("the server has no such SSH grant pending for this device".into()),
         401 => Err(
@@ -1278,7 +1336,7 @@ mod tests {
         let url = claim_url("https://meshharbor.example", "g1", "t1");
         assert_eq!(
             url,
-            "https://meshharbor.example/api/agent/service/ssh/g1/claim?tid=t1&one_command=true"
+            "https://meshharbor.example/api/agent/service/ssh/g1/claim?tid=t1&one_command=true&lease=true"
         );
         let body = endpoint_body(
             "a host key",
@@ -1297,6 +1355,7 @@ mod tests {
         });
         let person: ClaimedSshGrant = serde_json::from_value(answer.clone()).unwrap();
         assert!(!person.one_command, "absent from every other grant");
+        assert!(!person.lease, "legacy servers do not negotiate a lease");
         answer["one_command"] = serde_json::json!(true);
         let session: ClaimedSshGrant = serde_json::from_value(answer).unwrap();
         assert!(session.one_command);

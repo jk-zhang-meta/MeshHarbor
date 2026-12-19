@@ -22,6 +22,9 @@
 //! * **off is today**: with the window at 0 the viewer's side behaves as it
 //!   always has, and nothing new is read or written.
 
+#[path = "grants_rejoin_tests.rs"]
+mod grants_rejoin_tests;
+
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};

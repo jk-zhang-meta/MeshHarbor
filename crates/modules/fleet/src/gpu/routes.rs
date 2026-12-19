@@ -8,6 +8,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
+use meshharbor_core::grants::{self, Capability};
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 use meshharbor_db::models::role::permissions;
 use meshharbor_id::{ObjectId, now_ms_truncated};
@@ -73,6 +74,7 @@ pub async fn set_gpu_server(
     .await?;
 
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
     state
         .agents
         .set_gpu_server(tid, aid, body.gpu_server)
