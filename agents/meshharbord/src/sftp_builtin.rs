@@ -7105,7 +7105,7 @@ mod tests {
             grant_token: "grant-tok".into(),
         };
 
-        let hub = Arc::new(DestTrunkAcceptorHub::new_default());
+        let hub = Arc::new(DestTrunkAcceptorHub::new_default().with_test_trunk_capable(true));
         let cancel = tokio_util::sync::CancellationToken::new();
         let handle = spawn_dest_parent_broker(
             hub,
@@ -7537,5 +7537,151 @@ mod tests {
         guard_b.mark_child_exited();
         cancel_a.cancel();
         cancel_b.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bulk_v3_extension_withheld_when_local_fabricd_unavailable_or_trunk_disabled() {
+        use crate::bulk_v3_broker::{
+            DestTrunkAcceptorHub, clear_receive_only_containment, lock_test_containment,
+            spawn_dest_parent_broker,
+        };
+        use crate::vpn::fabric_client::FabricClientConfig;
+        use meshharbor_remote_control::signaling::{BULK_V3_MAX_LEASE_TTL_SECS, BulkV3Grant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let grant = BulkV3Grant {
+            tenant_id: "org-cap-gate".into(),
+            source_device_id: "src".into(),
+            destination_device_id: "dst".into(),
+            source_node_id: Some("hyonix-hk".into()),
+            destination_node_id: Some("MacBook-Pro.local".into()),
+            service_tag: "mh.cp.v3".into(),
+            max_lanes: 4,
+            policy_epoch: 1,
+            issued_at_unix: now - 1,
+            expires_at_unix: now + 25,
+            lease_ttl_secs: BULK_V3_MAX_LEASE_TTL_SECS,
+            grant_token: "grant-tok-cap".into(),
+        };
+
+        // 1. Non-Fabric host (missing fabricd socket) -> MUST NOT advertise bulk-channel-v3!
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = dir.path().join("no-fabricd.sock");
+        let hub_missing = Arc::new(DestTrunkAcceptorHub::with_fabric_config(FabricClientConfig {
+            socket_path: missing_sock,
+            ..Default::default()
+        }));
+        let cancel1 = tokio_util::sync::CancellationToken::new();
+        let h1 = spawn_dest_parent_broker(
+            hub_missing,
+            "ssh-cap-1".into(),
+            grant.clone(),
+            cancel1.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("broker spawned");
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(b);
+            let srv = tokio::spawn(serve_with_options(
+                r,
+                w,
+                ServeOptions {
+                    bulk_v3_broker: Some((h1.addr, h1.secret.clone(), h1.max_lanes)),
+                    ..Default::default()
+                },
+            ));
+            let raw = russh_sftp::client::RawSftpSession::new(a);
+            let ver = raw.init().await.unwrap();
+            assert!(
+                !ver.extensions.contains_key(BULK_CHANNEL_V3_EXT),
+                "non-Fabric host without fabricd MUST NOT advertise bulk-channel-v3"
+            );
+            drop(raw);
+            let _ = srv.await;
+        }
+        h1.mark_child_exited();
+        cancel1.cancel();
+
+        // 2 & 3. Local mock fabricd with `trunk_enabled = false` (withheld) vs `true` (advertised)!
+        for (trunk_enabled, expect_advertised) in [(false, false), (true, true)] {
+            let sock = dir
+                .path()
+                .join(format!("mock-fabric-cap-{trunk_enabled}.sock"));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let mock_srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/health") {
+                        r#"{"status":"ok","node_id":"houston-host","version":"1.0.0","protocol":"v1","kernel_fastpath":true,"active_businesses":1,"active_routes":0}"#.to_owned()
+                    } else if req.starts_with("POST /v1/businesses/register") {
+                        r#"{"lease_id":"lease-cap","ttl_secs":60}"#.to_owned()
+                    } else {
+                        format!(
+                            r#"{{"trunk_enabled":{trunk_enabled},"allow_transit":false,"allow_passthrough":false,"enable_ktls":false,"enable_metered_ktls":false,"trunk_port":51823,"data_attach_endpoint":"unix:///run/harbor-fabric/trunk-data.sock","max_lanes":8,"max_hops":4,"snapshot_generation":1,"snapshot_complete":true,"local":{{"aes":true,"vaes":false,"avx512f":false,"sha_ni":true,"tx_checksum":true,"ktls_aes_tx_rx":false,"ktls_chacha_tx_rx":false,"ktls_rekey":false,"metered_ktls_qualified":false,"capability_generation":1}},"supported_modes":["e2e_tls13"],"supported_ciphers":["aes_128_gcm"]}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+
+            let hub = Arc::new(DestTrunkAcceptorHub::with_fabric_config(FabricClientConfig {
+                socket_path: sock,
+                ..Default::default()
+            }));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let h = spawn_dest_parent_broker(
+                hub,
+                format!("ssh-cap-{trunk_enabled}"),
+                grant.clone(),
+                cancel.clone(),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("broker spawned");
+
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (r, w) = tokio::io::split(b);
+            let srv = tokio::spawn(serve_with_options(
+                r,
+                w,
+                ServeOptions {
+                    bulk_v3_broker: Some((h.addr, h.secret.clone(), h.max_lanes)),
+                    ..Default::default()
+                },
+            ));
+            let raw = russh_sftp::client::RawSftpSession::new(a);
+            let ver = raw.init().await.unwrap();
+            assert_eq!(
+                ver.extensions.contains_key(BULK_CHANNEL_V3_EXT),
+                expect_advertised,
+                "trunk_enabled={trunk_enabled}: unexpected bulk-channel-v3 advertisement"
+            );
+            drop(raw);
+            let _ = srv.await;
+            h.mark_child_exited();
+            cancel.cancel();
+            mock_srv.abort();
+        }
     }
 }

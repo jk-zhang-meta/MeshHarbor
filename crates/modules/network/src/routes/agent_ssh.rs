@@ -723,6 +723,11 @@ pub fn evaluate_bulk_v3_revalidation(
     }
 }
 
+fn bulk_v3_node_slug(agent_name: &str) -> Option<String> {
+    let trimmed = agent_name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 struct LiveBulkV3Context {
     gate: BulkV3GateInput,
     live_policy_epoch: Option<u64>,
@@ -903,8 +908,10 @@ async fn collect_live_bulk_v3_context(
     Some(LiveBulkV3Context {
         gate,
         live_policy_epoch,
-        source_node_id: source_node.id.map(|id| id.to_hex()),
-        destination_node_id: dest_node.id.map(|id| id.to_hex()),
+        // HarborFabric identifies trunk nodes by canonical `agents.name` slug
+        // (`hyonix-hk`, `hyonix-la`, `po0-gz`, ...) rather than MongoDB ObjectIDs.
+        source_node_id: bulk_v3_node_slug(&source_agent.name),
+        destination_node_id: bulk_v3_node_slug(&dest_agent.name),
     })
 }
 
@@ -3895,5 +3902,17 @@ mod service_route_tests {
             assert!(denied.grant.is_none());
             assert_eq!(denied.reason.as_deref(), Some("receive_only_contained"));
         }
+    }
+
+    #[test]
+    fn bulk_v3_node_slug_emits_trimmed_harbor_fabric_node_slug() {
+        assert_eq!(bulk_v3_node_slug("hyonix-hk").as_deref(), Some("hyonix-hk"));
+        assert_eq!(
+            bulk_v3_node_slug("  hyonix-la \n").as_deref(),
+            Some("hyonix-la")
+        );
+        assert_eq!(bulk_v3_node_slug("po0-gz").as_deref(), Some("po0-gz"));
+        assert_eq!(bulk_v3_node_slug(""), None);
+        assert_eq!(bulk_v3_node_slug("   \t "), None);
     }
 }

@@ -48,6 +48,11 @@ pub const ENV_BULK_V3_BROKER_ADDR: &str = "MESHHARBOR_SFTP_V3_BROKER_ADDR";
 pub const ENV_BULK_V3_BROKER_SECRET: &str = "MESHHARBOR_SFTP_V3_BROKER_SECRET";
 /// Sanitized env var carrying the authorized maximum parallel V3 lane count (`1..=8`).
 pub const ENV_BULK_V3_MAX_LANES: &str = "MESHHARBOR_SFTP_V3_MAX_LANES";
+/// Dedicated HarborFabric business identity for MeshHarbor Bulk V3 Trunk so Bulk V3
+/// never shares a `lease_id` or `allowed_peers` scope with `vpn/mod.rs` (`"meshharbord"`).
+pub const BULK_V3_FABRIC_BUSINESS_ID: &str = "meshharbor-bulk-v3";
+/// Human-readable display name registered with local `fabricd` for the Bulk V3 business.
+pub const BULK_V3_FABRIC_DISPLAY_NAME: &str = "MeshHarbor Bulk V3 Trunk";
 
 const MAX_ORIGIN_SESSIONS: usize = 64;
 const BRIDGE_BUF_SIZE: usize = 512 * 1024;
@@ -56,10 +61,54 @@ const DEST_SERVICE_TTL_SECS: u64 = 30;
 const DEST_ACCEPT_POLL_MS: u64 = 3_000;
 const REVALIDATE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RENEWAL_INTERVAL_SECS: u64 = 7;
+const TRUNK_CAPABLE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static BULK_V3_CONTAINED: AtomicBool = AtomicBool::new(false);
 static ORIGIN_BROKER: OnceLock<Arc<BulkV3OriginBroker>> = OnceLock::new();
 static DEST_HUB: OnceLock<Arc<DestTrunkAcceptorHub>> = OnceLock::new();
+static SHARED_BULK_V3_FABRIC: OnceLock<Mutex<Option<FabricClientHandle>>> = OnceLock::new();
+
+/// Build the production HarborFabric client config for MeshHarbor Bulk V3 Trunk,
+/// preserving `MESHHARBOR_FABRIC_TOKEN` / `MESHHARBOR_FABRIC_SOCKET` / `MESHHARBOR_FABRIC_DISABLED`
+/// from the daemon environment while isolating `business_id` to [`BULK_V3_FABRIC_BUSINESS_ID`].
+pub fn bulk_v3_fabric_client_config() -> FabricClientConfig {
+    let mut cfg = FabricClientConfig::from_env();
+    cfg.business_id = BULK_V3_FABRIC_BUSINESS_ID.to_owned();
+    cfg.display_name = BULK_V3_FABRIC_DISPLAY_NAME.to_owned();
+    cfg
+}
+
+/// Pure env-lookup variant of [`bulk_v3_fabric_client_config`] for deterministic unit tests.
+pub fn bulk_v3_fabric_client_config_with<F>(lookup: F) -> FabricClientConfig
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut cfg = FabricClientConfig::from_env_lookup(lookup);
+    cfg.business_id = BULK_V3_FABRIC_BUSINESS_ID.to_owned();
+    cfg.display_name = BULK_V3_FABRIC_DISPLAY_NAME.to_owned();
+    cfg
+}
+
+fn shared_bulk_v3_fabric_slot() -> &'static Mutex<Option<FabricClientHandle>> {
+    SHARED_BULK_V3_FABRIC.get_or_init(|| Mutex::new(None))
+}
+
+async fn connect_shared_bulk_v3_fabric() -> Option<FabricClientHandle> {
+    let mut slot = shared_bulk_v3_fabric_slot().lock().await;
+    if let Some(ref handle) = *slot {
+        return Some(handle.clone());
+    }
+    let connected =
+        FabricClientHandle::detect_and_connect_with_config(bulk_v3_fabric_client_config()).await;
+    if let Some(ref handle) = connected {
+        *slot = Some(handle.clone());
+    }
+    connected
+}
+
+async fn drop_shared_bulk_v3_fabric() {
+    *shared_bulk_v3_fabric_slot().lock().await = None;
+}
 type SignalingSinkMap = std::sync::Mutex<HashMap<String, (u64, mpsc::Sender<ClientMsg>)>>;
 static SIGNALING_SINKS: OnceLock<SignalingSinkMap> = OnceLock::new();
 static NEXT_SINK_GEN: AtomicU64 = AtomicU64::new(1);
@@ -524,14 +573,14 @@ impl BulkV3OriginBroker {
     }
 
     async fn connect_fabric(&self) -> Option<FabricClientHandle> {
+        let Some(ref cfg) = self.fabric_cfg_override else {
+            return connect_shared_bulk_v3_fabric().await;
+        };
         let mut slot = self.fabric.lock().await;
         if let Some(ref handle) = *slot {
             return Some(handle.clone());
         }
-        let connected = match &self.fabric_cfg_override {
-            Some(cfg) => FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await,
-            None => FabricClientHandle::detect_and_connect().await,
-        };
+        let connected = FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await;
         if let Some(ref handle) = connected {
             *slot = Some(handle.clone());
         }
@@ -539,7 +588,11 @@ impl BulkV3OriginBroker {
     }
 
     async fn drop_cached_fabric(&self) {
-        *self.fabric.lock().await = None;
+        if self.fabric_cfg_override.is_some() {
+            *self.fabric.lock().await = None;
+        } else {
+            drop_shared_bulk_v3_fabric().await;
+        }
     }
 
     /// Register a server-issued `BulkV3Grant` from `ServerMsg::SshResponse` if and only if
@@ -1459,6 +1512,12 @@ pub struct DestTrunkAcceptorHub {
     last_hard_deny: std::sync::Mutex<Option<(TrunkErrorCode, String)>>,
     /// Authoritative grant revalidator for `<= 15s` lease renewal and resume revalidation (P0-3).
     revalidator: RevalidateFn,
+    /// Briefly cached (`5s`) result of local `fabricd` `GET /v1/trunk/capabilities` (`trunk_enabled`)
+    /// so `Packet::Init` never advertises `bulk-channel-v3@meshharbor.net` on non-Fabric or
+    /// trunk-disabled hosts while staying sub-millisecond on Fabric VPSes.
+    trunk_capable_cache: Mutex<Option<(Instant, bool)>>,
+    #[cfg(test)]
+    trunk_capable_override: Option<bool>,
     loop_started: AtomicBool,
 }
 
@@ -1475,6 +1534,9 @@ impl DestTrunkAcceptorHub {
             session_auth_refs: std::sync::Mutex::new(HashMap::new()),
             last_hard_deny: std::sync::Mutex::new(None),
             revalidator: default_revalidator(),
+            trunk_capable_cache: Mutex::new(None),
+            #[cfg(test)]
+            trunk_capable_override: None,
             loop_started: AtomicBool::new(false),
         }
     }
@@ -1491,6 +1553,9 @@ impl DestTrunkAcceptorHub {
             session_auth_refs: std::sync::Mutex::new(HashMap::new()),
             last_hard_deny: std::sync::Mutex::new(None),
             revalidator: default_revalidator(),
+            trunk_capable_cache: Mutex::new(None),
+            #[cfg(test)]
+            trunk_capable_override: None,
             loop_started: AtomicBool::new(false),
         }
     }
@@ -1512,8 +1577,17 @@ impl DestTrunkAcceptorHub {
             session_auth_refs: std::sync::Mutex::new(HashMap::new()),
             last_hard_deny: std::sync::Mutex::new(None),
             revalidator,
+            trunk_capable_cache: Mutex::new(None),
+            trunk_capable_override: None,
             loop_started: AtomicBool::new(false),
         }
+    }
+
+    /// Test helper pinning `is_trunk_capable()` without starting a mock `fabricd` UDS server.
+    #[cfg(test)]
+    pub fn with_test_trunk_capable(mut self, capable: bool) -> Self {
+        self.trunk_capable_override = Some(capable);
+        self
     }
 
     fn set_session_auth_ref(&self, session_id: &str, token: &str) {
@@ -1618,18 +1692,56 @@ impl DestTrunkAcceptorHub {
     }
 
     async fn connect_fabric(&self) -> Option<FabricClientHandle> {
+        let Some(ref cfg) = self.fabric_cfg_override else {
+            return connect_shared_bulk_v3_fabric().await;
+        };
         let mut slot = self.fabric.lock().await;
         if let Some(ref handle) = *slot {
             return Some(handle.clone());
         }
-        let connected = match &self.fabric_cfg_override {
-            Some(cfg) => FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await,
-            None => FabricClientHandle::detect_and_connect().await,
-        };
+        let connected = FabricClientHandle::detect_and_connect_with_config(cfg.clone()).await;
         if let Some(ref handle) = connected {
             *slot = Some(handle.clone());
         }
         connected
+    }
+
+    async fn drop_cached_fabric(&self) {
+        if self.fabric_cfg_override.is_some() {
+            *self.fabric.lock().await = None;
+        } else {
+            drop_shared_bulk_v3_fabric().await;
+        }
+    }
+
+    /// Check whether local `fabricd` is reachable and reports `trunk_enabled == true`
+    /// (cached for 5 seconds so `Packet::Init` remains sub-millisecond while withholding
+    /// `bulk-channel-v3@meshharbor.net` on non-Fabric and trunk-disabled hosts).
+    pub async fn is_trunk_capable(&self) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.trunk_capable_override {
+            return v;
+        }
+        {
+            let cache = self.trunk_capable_cache.lock().await;
+            if let Some((at, capable)) = *cache
+                && at.elapsed() < TRUNK_CAPABLE_CACHE_TTL
+            {
+                return capable;
+            }
+        }
+        let capable = match self.connect_fabric().await {
+            Some(fabric) => match fabric.trunk_capabilities().await {
+                Ok(cap) => cap.trunk_enabled,
+                Err(_) => {
+                    self.drop_cached_fabric().await;
+                    false
+                }
+            },
+            None => false,
+        };
+        *self.trunk_capable_cache.lock().await = Some((Instant::now(), capable));
+        capable
     }
 
     /// Ensure `mh.cp.v3` (`AcceptPull`) is registered with local `fabricd` and the
@@ -2520,14 +2632,28 @@ async fn handle_dest_broker_cmd(
 
     match cmd {
         DestBrokerCmd::CheckAuth => match check_live_auth() {
-            Ok(remaining_lease_ms) => DestBrokerResponse::Auth {
-                authorized: true,
-                max_lanes,
-                service_tag: cur_grant.service_tag.clone(),
-                remaining_lease_ms,
-                code: None,
-                reason: None,
-            },
+            Ok(remaining_lease_ms) => {
+                if !hub.is_trunk_capable().await {
+                    return DestBrokerResponse::Auth {
+                        authorized: false,
+                        max_lanes: 0,
+                        service_tag: cur_grant.service_tag.clone(),
+                        remaining_lease_ms: 0,
+                        code: Some("trunk_unavailable".into()),
+                        reason: Some(
+                            "local HarborFabric daemon is unavailable or trunk is disabled".into(),
+                        ),
+                    };
+                }
+                DestBrokerResponse::Auth {
+                    authorized: true,
+                    max_lanes,
+                    service_tag: cur_grant.service_tag.clone(),
+                    remaining_lease_ms,
+                    code: None,
+                    reason: None,
+                }
+            }
             Err((code, reason)) => DestBrokerResponse::Auth {
                 authorized: false,
                 max_lanes: 0,
@@ -3150,7 +3276,7 @@ mod tests {
     async fn dest_parent_broker_enforces_secret_containment_and_immediate_revocation() {
         let _guard = lock_test_containment().await;
         clear_receive_only_containment();
-        let hub = Arc::new(DestTrunkAcceptorHub::new_default());
+        let hub = Arc::new(DestTrunkAcceptorHub::new_default().with_test_trunk_capable(true));
         let cancel = CancellationToken::new();
 
         // Contained destination refuses to spawn broker altogether!
@@ -3404,7 +3530,10 @@ mod tests {
         );
 
         // 2. Destination broker: valid immediately, DENIED monotonically after > 1s without renewal!
-        let hub = Arc::new(DestTrunkAcceptorHub::with_revalidator(None, deny_reval));
+        let hub = Arc::new(
+            DestTrunkAcceptorHub::with_revalidator(None, deny_reval)
+                .with_test_trunk_capable(true),
+        );
         let cancel = CancellationToken::new();
         let dest = spawn_dest_parent_broker(
             Arc::clone(&hub),
@@ -3705,10 +3834,13 @@ mod tests {
                 Ok(g)
             })
         });
-        let hub = Arc::new(DestTrunkAcceptorHub::with_revalidator(
-            Some(FabricClientConfig::default()),
-            slow_reval,
-        ));
+        let hub = Arc::new(
+            DestTrunkAcceptorHub::with_revalidator(
+                Some(FabricClientConfig::default()),
+                slow_reval,
+            )
+            .with_test_trunk_capable(true),
+        );
         let mut short_grant = sample_grant();
         short_grant.lease_ttl_secs = 1; // monotonic deadline = now + 1s, renewal tick = 1s
         let cancel = CancellationToken::new();
@@ -3858,7 +3990,7 @@ mod tests {
                         body
                     )
                 } else if req_str.starts_with("GET /v1/trunk/capabilities") {
-                    let body = r#"{"protocol_version":1,"node_id":"hyonix-la","supported_modes":["e2e_tls13"],"supported_ciphers":["aes128_gcm"],"max_lanes_per_bundle":8,"max_chunk_bytes":524288,"max_active_flows":64,"ktls_tx_available":true,"ktls_rx_available":true,"attach_transports":["unix_stream"]}"#;
+                    let body = r#"{"trunk_enabled":true,"allow_transit":true,"allow_passthrough":false,"enable_ktls":true,"enable_metered_ktls":true,"trunk_port":51823,"data_attach_endpoint":"unix:///run/harbor-fabric/trunk-data.sock","max_lanes":8,"max_hops":4,"snapshot_generation":1,"snapshot_complete":true,"local":{"aes":true,"vaes":false,"avx512f":false,"sha_ni":true,"tx_checksum":true,"ktls_aes_tx_rx":true,"ktls_chacha_tx_rx":false,"ktls_rekey":false,"metered_ktls_qualified":true,"capability_generation":1},"supported_modes":["e2e_tls13"],"supported_ciphers":["aes_128_gcm"]}"#;
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -3941,5 +4073,27 @@ mod tests {
         dest.mark_child_exited();
         cancel.cancel();
         mock_srv.abort();
+    }
+
+    #[test]
+    fn bulk_v3_fabric_client_config_uses_isolated_business_id_and_preserves_env_token() {
+        use crate::vpn::fabric_client::{
+            DEFAULT_BUSINESS_ID, ENV_FABRIC_SOCKET, ENV_FABRIC_TOKEN,
+        };
+
+        let cfg = bulk_v3_fabric_client_config_with(|key| match key {
+            ENV_FABRIC_TOKEN => Some("fabric-live-token-xyz".into()),
+            ENV_FABRIC_SOCKET => Some("/run/harbor-fabric/custom.sock".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.business_id, BULK_V3_FABRIC_BUSINESS_ID);
+        assert_eq!(cfg.business_id, "meshharbor-bulk-v3");
+        assert_ne!(cfg.business_id, DEFAULT_BUSINESS_ID);
+        assert_eq!(cfg.display_name, BULK_V3_FABRIC_DISPLAY_NAME);
+        assert_eq!(cfg.auth_token.as_deref(), Some("fabric-live-token-xyz"));
+        assert_eq!(
+            cfg.socket_path,
+            std::path::PathBuf::from("/run/harbor-fabric/custom.sock")
+        );
     }
 }

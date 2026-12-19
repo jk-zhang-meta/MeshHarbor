@@ -420,6 +420,9 @@ fn interpret_broker_auth_reply(
                 Some("authorization_revoked") => AbortCode::AuthorizationRevoked,
                 Some("carrier_policy_rejected") => AbortCode::CarrierPolicyRejected,
                 Some("quota_exhausted") => AbortCode::QuotaExhausted,
+                Some("trunk_unavailable")
+                | Some("unsupported_capability")
+                | Some("service_unavailable") => AbortCode::IoError,
                 _ => AbortCode::AuthorizationRevoked,
             };
             Err((ac, reason.unwrap_or_else(|| "parent broker denied authorization".into())))
@@ -495,11 +498,23 @@ pub(crate) async fn arm_bulk_v3_transfer(ctx: ArmTransferContext) -> Result<Bulk
     let broker_max_lanes = if ctx.req.start_offset > 0 {
         revalidate_broker_authorized(&ctx.broker, true)
             .await
-            .map_err(|_| StatusCode::PermissionDenied)?
+            .map_err(|(ac, _)| {
+                if ac.is_hard_deny() {
+                    StatusCode::PermissionDenied
+                } else {
+                    StatusCode::OpUnsupported
+                }
+            })?
     } else {
         check_broker_authorized(&ctx.broker)
             .await
-            .map_err(|_| StatusCode::PermissionDenied)?
+            .map_err(|(ac, _)| {
+                if ac.is_hard_deny() {
+                    StatusCode::PermissionDenied
+                } else {
+                    StatusCode::OpUnsupported
+                }
+            })?
     };
 
     let identity = ActualFileIdentity::from_handle(&ctx.std_file, &ctx.file_path)?;
