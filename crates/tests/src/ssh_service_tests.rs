@@ -32,7 +32,7 @@ use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::tunnel_tests::wait_agent_online;
 
-type AgentWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type AgentWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// An OpenSSH ed25519 public key with a recognisable body. The server checks
 /// the structure only; nothing here ever dials.
@@ -48,13 +48,13 @@ fn ed25519(fill: u8, comment: &str) -> String {
     )
 }
 
-fn session_key() -> String {
+pub(crate) fn session_key() -> String {
     ed25519(1, "caller")
 }
 fn worker_key() -> String {
     ed25519(2, "worker")
 }
-fn service_key() -> String {
+pub(crate) fn service_key() -> String {
     ed25519(3, "service")
 }
 
@@ -72,7 +72,7 @@ struct Device {
     ws: AgentWs,
 }
 
-async fn enable_org_ssh(app: &TestApp, seeded: &SeededTenant) {
+pub(crate) async fn enable_org_ssh(app: &TestApp, seeded: &SeededTenant) {
     let resp = app
         .auth_put(
             &format!("/api/tenant/{}/ssh-settings", seeded.tenant_id),
@@ -120,7 +120,7 @@ async fn set_policy(app: &TestApp, seeded: &SeededTenant, agent_id: &str, accoun
     assert!(resp.status().is_success(), "policy: {:?}", resp.status());
 }
 
-async fn publish(app: &TestApp, credential: &str, body: Value) -> reqwest::Response {
+pub(crate) async fn publish(app: &TestApp, credential: &str, body: Value) -> reqwest::Response {
     app.client
         .put(app.url("/api/agent/service/ssh-host-key"))
         .bearer_auth(credential)
@@ -137,7 +137,7 @@ async fn claim(app: &TestApp, service: &str, grant_id: &str) -> reqwest::Respons
         .unwrap()
 }
 
-async fn lease_request(
+pub(crate) async fn lease_request(
     app: &TestApp,
     service: &str,
     grant_id: &str,
@@ -277,7 +277,7 @@ async fn device(
     }
 }
 
-async fn connect_worker(app: &TestApp, machine: &str, token: &str, rpc: &[&str]) -> AgentWs {
+pub(crate) async fn connect_worker(app: &TestApp, machine: &str, token: &str, rpc: &[&str]) -> AgentWs {
     let url = format!(
         "ws://{}/ws?token={}&role=agent",
         app.addr,
@@ -312,7 +312,7 @@ async fn connect_worker(app: &TestApp, machine: &str, token: &str, rpc: &[&str])
 /// `POST …/agent/{id}/ssh` as the admin. Retries only the window in which the
 /// row reads online before the Hub recorded the device's words (a refusal
 /// before any grant is minted, so retrying it is safe).
-async fn request_session(app: &TestApp, seeded: &SeededTenant, agent_id: &str) -> Value {
+pub(crate) async fn request_session(app: &TestApp, seeded: &SeededTenant, agent_id: &str) -> Value {
     for _ in 0..10 {
         let body: Value = app
             .auth_post(
@@ -342,7 +342,7 @@ async fn next_grant(ws: &mut AgentWs) -> Value {
     next_ssh_frame(ws, "rc:ssh.grant").await
 }
 
-async fn next_ssh_frame(ws: &mut AgentWs, kind: &str) -> Value {
+pub(crate) async fn next_ssh_frame(ws: &mut AgentWs, kind: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -481,7 +481,7 @@ async fn managed_ssh_checks_the_initiator_on_admission_and_each_transfer_lease()
     assert_eq!(revoked["scope"], "session");
     assert_eq!(revoked["sid"], legacy["grant_id"]);
     let denied = request_session(&app, &seeded, &target.agent_id).await;
-    assert_eq!(denied["error"], SshDenyReason::CallerNotAllowed.message());
+    assert_eq!(denied["error"], SshDenyReason::ManagementSourceDenied.message());
     assert!(denied["grant_id"].is_null());
     assert_eq!(enable_ssh_origin(&app, &seeded, &origin).await, 403);
     let settings = format!("/api/tenant/{}/ssh-settings", seeded.tenant_id);
@@ -548,7 +548,7 @@ async fn managed_ssh_checks_the_initiator_on_admission_and_each_transfer_lease()
     }
     send_cli_ssh(&mut origin.ws, &target).await;
     let refused = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
-    assert_eq!(refused["error"], SshDenyReason::CallerNotAllowed.message());
+    assert_eq!(refused["error"], SshDenyReason::ManagementSourceDenied.message());
     assert!(refused["grant_id"].is_null());
 }
 
@@ -848,7 +848,7 @@ async fn managed_ssh_service_rechecks_the_initiator_before_claiming() {
     assert_eq!(revoked["sid"], active);
 }
 
-async fn send_ack(ws: &mut AgentWs, grant_id: &str, refused: Option<&str>) {
+pub(crate) async fn send_ack(ws: &mut AgentWs, grant_id: &str, refused: Option<&str>) {
     let mut ack = json!({ "t": "rc:ssh.grant_ack", "grant_id": grant_id });
     if let Some(r) = refused {
         ack["refused"] = json!(r);
@@ -858,7 +858,7 @@ async fn send_ack(ws: &mut AgentWs, grant_id: &str, refused: Option<&str>) {
         .unwrap();
 }
 
-async fn audit_rows(app: &TestApp, seeded: &SeededTenant) -> Vec<Value> {
+pub(crate) async fn audit_rows(app: &TestApp, seeded: &SeededTenant) -> Vec<Value> {
     let audit: Value = app
         .auth_get(
             &format!("/api/tenant/{}/ssh-audit", seeded.tenant_id),

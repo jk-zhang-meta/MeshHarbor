@@ -263,6 +263,8 @@ async function request<T>(
   }
   const platform = (view || options.verifyPlatform) && isManagementRequest(path) &&
     !Object.keys(fetchHeaders).some(name => name.toLowerCase() === 'authorization')
+  const managedDevices = /^\/platform\/(?:managed-devices(?:\/|$)|invite-cleanup-retry$)/.test(path)
+  if (managedDevices && !platform) throw abortError()
   if (platform) {
     if (view !== currentPlatformView()) throw abortError()
     fetchHeaders[VIEW_HEADER] = 'platform'
@@ -287,13 +289,13 @@ async function request<T>(
     ...(signal ? { signal } : {}),
     // A redirect must never forward the view header, return actor or one-time code.
     ...(platform || oneTimeCode || returnAccess ? { mode: 'same-origin', redirect: 'error' } : {}),
-    ...(returnAccess ? { cache: 'no-store' } : {}),
+    ...(returnAccess || managedDevices ? { cache: 'no-store' } : {}),
   }
   const resp = await fetch(`${BASE_URL}${path}`, fetchInit)
-  if (platform && view !== currentPlatformView()) throw abortError()
+  if ((managedDevices && signal?.aborted) || (platform && view !== currentPlatformView())) throw abortError()
 
   if (!resp.ok) {
-    const data = oneTimeCode ? {} : await resp.json().catch(() => ({}))
+    const data = oneTimeCode || managedDevices ? {} : await resp.json().catch(() => ({}))
     if (platform && path !== '/platform/access' && [403, 404].includes(resp.status)) {
       window.dispatchEvent(new Event('mh:platform-recheck'))
     }
@@ -317,14 +319,15 @@ async function request<T>(
         endSessionLocally()
       } else {
         const outcome = await tryRefreshToken()
+        if (managedDevices && (signal?.aborted || view !== currentPlatformView())) throw abortError()
         // Retry through this same function. Nothing to re-attach: the refresh
         // response replaced the session cookie, so the retry carries the new
         // one. And the retry's own failure is handled as what it is (a 429
         // as a 429, a 403 as a 403), not as a failed session. #1788: a retry
         // throttled right after a SUCCESSFUL refresh used to log the user out.
         if (outcome === 'ok') {
-          // A return rule or one-time approval requires an explicit choice in this session.
-          if (returnWrite) throw new ApiError(resp.status, data)
+          // Approvals and cleanup retries require an explicit choice in this session.
+          if (returnWrite || (managedDevices && method === 'POST')) throw new ApiError(resp.status, data)
           return request<T>(path, options, true, true, view)
         }
         if (outcome === 'failed') {

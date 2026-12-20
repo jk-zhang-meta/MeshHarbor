@@ -554,6 +554,43 @@ impl AgentDao {
         install: Option<&InstallInfo>,
         verified: Option<&Agent>,
     ) -> DaoResult<Agent> {
+        self.rehydrate_from_enrollment(agent_id, name, os, agent_version, install, verified, None)
+            .await
+    }
+
+    /// Serialize against the first consent as well as later withdrawals. A
+    /// consent does not transfer to a new enrollment of the same machine.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rehydrate_from_enrollment(
+        &self,
+        agent_id: ObjectId,
+        name: &str,
+        os: OsKind,
+        agent_version: &str,
+        install: Option<&InstallInfo>,
+        verified: Option<&Agent>,
+        enrollment_jti: Option<&str>,
+    ) -> DaoResult<Agent> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        sqlx::query("SELECT id FROM agents WHERE id=$1 FOR UPDATE")
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_pg_err)?
+            .ok_or(DaoError::NotFound)?;
+        // Recheck under the host lock. Only the original enrollment can
+        // acknowledge an interrupted withdrawal. Dedicated devices leave
+        // through the opt-in flow before they can join as another identity.
+        let (protected, blocked): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM device_management_consents WHERE agent_id=$1),
+                    EXISTS(SELECT 1 FROM device_management_consents
+                            WHERE agent_id=$1 AND closing_revision IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM device_invites i JOIN managed_intake_requests r
+                    ON i.id=r.invite_id WHERE i.agent_id=$1 AND r.state='consumed' AND i.state='enrolled')",
+        ).bind(agent_id).fetch_one(&mut *tx).await.map_err(map_pg_err)?;
+        if blocked || (protected && (verified.is_none() || enrollment_jti.is_none())) {
+            return Err(DaoError::NotFound);
+        }
         let now = meshharbor_id::now_ms_truncated();
         let install_json = install.map(PgDaoHelpers::to_jsonb).transpose()?;
 
@@ -563,6 +600,8 @@ impl AgentDao {
                  agent_version = $3, \
                  updated_at = $4, \
                  deleted_at = NULL, \
+                 enrolled_with_jti = COALESCE($12::text, enrolled_with_jti), \
+                 token_gen = CASE WHEN $13 THEN token_gen+1 ELSE token_gen END, \
                  install = CASE WHEN $5::jsonb IS NOT NULL THEN $5::jsonb ELSE install END, \
                  name = CASE WHEN name_admin_set IS NOT TRUE THEN $6 ELSE name END, \
                  access_policy_rev = {BUMP_ACCESS_POLICY_REV_EXPR} \
@@ -571,6 +610,7 @@ impl AgentDao {
                        SELECT 1 FROM management_grants g WHERE g.tenant_id = agents.tenant_id \
                     )) OR (id = $7 AND tenant_id = $8 AND owner_user_id = $9 \
                        AND machine_id = $10 AND token_gen = $11 \
+                       AND enrolled_with_jti IS NOT DISTINCT FROM $14::text \
                        AND deleted_at IS NULL AND status IN ('online', 'offline'))) \
              RETURNING {AGENT_SELECT_COLS}"
         );
@@ -586,19 +626,28 @@ impl AgentDao {
             .bind(verified.map(|a| a.owner_user_id))
             .bind(verified.map(|a| a.machine_id.as_str()))
             .bind(verified.map(|a| i64::from(a.token_gen)))
-            .fetch_optional(self.db.pool())
+            .bind(enrollment_jti)
+            // Rotate on every new registration, including the first one
+            // after a legacy login. Routine token renewal never calls this.
+            .bind(enrollment_jti.is_some())
+            .bind(verified.and_then(|a| a.enrolled_with_jti.as_deref()))
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;
 
-        row_to_agent(&row)
+        let updated = row_to_agent(&row)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(updated)
     }
 
-    /// FR-104 — record which enrollment token enrolled (or revived) this row.
+    /// FR-104 — fill the initial enrollment once. A re-enrollment that
+    /// committed first owns the current registration.
     pub async fn record_enrollment(&self, agent_id: ObjectId, jti: &str) -> DaoResult<bool> {
         let now = meshharbor_id::now_ms_truncated();
         let res =
-            sqlx::query("UPDATE agents SET enrolled_with_jti = $2, updated_at = $3 WHERE id = $1")
+            sqlx::query("UPDATE agents SET enrolled_with_jti = $2, updated_at = $3
+                         WHERE id = $1 AND enrolled_with_jti IS NULL AND token_gen = 0")
                 .bind(agent_id)
                 .bind(jti)
                 .bind(now)

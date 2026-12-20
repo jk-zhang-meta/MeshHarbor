@@ -65,9 +65,21 @@ pub struct SystemEnrollRequest {
 
 /// One-shot elevated invitation operation passed from an unprivileged
 /// `meshharbor-desktop` (or CLI) session to `meshharbord invite-elevated-op`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ElevatedInviteOpRequest {
+    JoinManaged {
+        code: String,
+        device_name: String,
+        server: String,
+    },
+    SetManagement {
+        agent_id: String,
+        tenant_id: String,
+        server_url: String,
+        revision: String,
+        enabled: bool,
+    },
     Join {
         code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +95,18 @@ pub enum ElevatedInviteOpRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u32>,
     },
+}
+
+impl std::fmt::Debug for ElevatedInviteOpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let op = match self {
+            Self::Join { .. } => "Join",
+            Self::JoinManaged { .. } => "JoinManaged",
+            Self::SetManagement { .. } => "SetManagement",
+            Self::EditFeatures { .. } => "EditFeatures",
+        };
+        f.debug_struct(op).finish_non_exhaustive()
+    }
 }
 
 fn read_optional_utf8(path: &Path) -> std::io::Result<Option<String>> {
@@ -208,6 +232,14 @@ mod win_sid {
         }
         // SAFETY: a TOKEN_USER whose SID points into `buf`, alive below.
         let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        // SAFETY: the token buffer owns this SID for the duration of the call.
+        unsafe { sid_text(sid) }
+    }
+
+    /// The caller keeps a valid SID alive for the entire conversion.
+    pub(super) unsafe fn sid_text(
+        sid: windows_sys::Win32::Security::PSID,
+    ) -> Result<String, String> {
         let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
         // SAFETY: a valid SID; `text` receives a LocalAlloc'd string, freed below.
         if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
@@ -1170,14 +1202,326 @@ pub fn invoke_elevated_invite_op(
     req: &ElevatedInviteOpRequest,
     interactive_tty: bool,
 ) -> Result<serde_json::Value, String> {
+    // Management never uses a caller-selected program or cached sudo.
+    if matches!(
+        req,
+        ElevatedInviteOpRequest::JoinManaged { .. } | ElevatedInviteOpRequest::SetManagement { .. }
+    ) {
+        return Err("Device management requires a verified installed helper.".into());
+    }
     let dir = temp_base_dir()?;
     let temp = TempPromotionFiles::create_json_in(&dir, req)
         .map_err(|e| format!("preparing secure elevated operation files: {e}"))?;
-    elevated_run_subcommand(daemon_exe, SUBCMD_INVITE_ELEVATED_OP, &temp, interactive_tty)?;
+    elevated_run_subcommand(
+        daemon_exe,
+        SUBCMD_INVITE_ELEVATED_OP,
+        &temp,
+        interactive_tty,
+    )?;
+    invite_operation_result(&temp)
+}
+
+fn invite_operation_result(temp: &TempPromotionFiles) -> Result<serde_json::Value, String> {
     read_status_json(&temp.status_path).ok_or_else(|| {
         read_status_error(&temp.status_path)
             .unwrap_or_else(|| "elevated invitation helper exited without a result".to_string())
     })
+}
+
+/// A management consent action always goes through the OS approval UI.
+/// No user-supplied executable, environment override, sudo or direct retry.
+pub fn invoke_elevated_management_op(
+    req: &ElevatedInviteOpRequest,
+) -> Result<serde_json::Value, String> {
+    if !matches!(
+        req,
+        ElevatedInviteOpRequest::JoinManaged { .. }
+            | ElevatedInviteOpRequest::SetManagement { enabled: true, .. }
+    ) || is_process_elevated()
+    {
+        return Err("Device management approval is unavailable.".into());
+    }
+    #[cfg(windows)]
+    let (daemon_exe, _pinned_handles) = management_exe::installed().ok_or(MISSING_HELPER)?;
+    #[cfg(unix)]
+    let daemon_exe = management_exe::installed().ok_or(MISSING_HELPER)?;
+
+    let dir = temp_base_dir()?;
+    if !dir.is_absolute() {
+        return Err(MISSING_HELPER.into());
+    }
+    let temp = TempPromotionFiles::create_json_in(&dir, req)
+        .map_err(|_| "Cannot prepare a secure management request.")?;
+    #[cfg(windows)]
+    invoke_windows_runas(
+        &daemon_exe,
+        SUBCMD_INVITE_ELEVATED_OP,
+        &temp,
+        daemon_exe.parent(),
+    )?;
+    #[cfg(target_os = "macos")]
+    invoke_macos_prompt(daemon_exe, SUBCMD_INVITE_ELEVATED_OP, &temp)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        let status = Command::new(management_exe::PROMPT)
+            .current_dir("/")
+            .arg(daemon_exe)
+            .arg(SUBCMD_INVITE_ELEVATED_OP)
+            .arg("--request-file")
+            .arg(&temp.request_path)
+            .arg("--status-file")
+            .arg(&temp.status_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| MISSING_HELPER)?;
+        if status.code() == Some(126) {
+            return Err(cancelled_error(SUBCMD_INVITE_ELEVATED_OP));
+        }
+        if !status.success() {
+            return Err("Management approval failed.".into());
+        }
+    }
+    invite_operation_result(&temp)
+}
+
+const MISSING_HELPER: &str = "Cannot verify the installed management helper.";
+
+#[cfg(unix)]
+mod management_exe {
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path};
+
+    #[cfg(target_os = "linux")]
+    pub(super) const PROMPT: &str = "/usr/bin/pkexec";
+    #[cfg(target_os = "macos")]
+    const PROMPT: &str = "/usr/bin/osascript";
+
+    #[cfg(target_os = "linux")]
+    const INSTALLED: &[&str] = &["/usr/bin/meshharbord", "/usr/local/bin/meshharbord"];
+    #[cfg(target_os = "macos")]
+    const INSTALLED: &[&str] = &["/Library/MeshHarbor/meshharbord.app/Contents/MacOS/meshharbord"];
+
+    pub(super) fn installed() -> Option<&'static Path> {
+        verify(Path::new(PROMPT)).ok()?;
+        for candidate in INSTALLED {
+            let path = Path::new(candidate);
+            match verify(path) {
+                Ok(()) => return Some(path),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    // Validate from the root down so an unprivileged parent cannot swap
+    // a later component. Never follow even a root-owned symlink.
+    pub(super) fn verify(path: &Path) -> Result<()> {
+        let denied = || Error::from(ErrorKind::PermissionDenied);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+        {
+            return Err(denied());
+        }
+        for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let meta = std::fs::symlink_metadata(part)?;
+            let expected_type = if part == path {
+                meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o111 != 0
+            } else {
+                meta.is_dir()
+            };
+            if !expected_type || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod management_exe {
+    use std::ffi::OsString;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree, MAX_PATH};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
+        IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DEVICE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, GetFileInformationByHandle, GetFileType, READ_CONTROL, WRITE_DAC,
+        WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        CSIDL_PROGRAM_FILES, SHGFP_TYPE_CURRENT, SHGetFolderPathW,
+    };
+
+    // No %ProgramFiles% lookup or current-executable sibling. Keep handles to
+    // each checked component open without delete sharing through UAC and exit.
+    pub(super) fn installed() -> Option<(PathBuf, Vec<File>)> {
+        let mut buffer = [0u16; MAX_PATH as usize];
+        // SAFETY: a writable MAX_PATH buffer, no window or token supplied.
+        let hr = unsafe {
+            SHGetFolderPathW(
+                null_mut(),
+                CSIDL_PROGRAM_FILES as i32,
+                null_mut(),
+                SHGFP_TYPE_CURRENT as u32,
+                buffer.as_mut_ptr(),
+            )
+        };
+        if hr != 0 {
+            return None;
+        }
+        let len = buffer.iter().position(|unit| *unit == 0)?;
+        let root = PathBuf::from(OsString::from_wide(&buffer[..len]));
+        let exe = root.join("MeshHarbor").join("meshharbord.exe");
+        let pinned = pin(&exe)?;
+        Some((exe, pinned))
+    }
+
+    pub(super) fn pin(path: &Path) -> Option<Vec<File>> {
+        let mut parts = path.components();
+        if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || parts.next() != Some(Component::RootDir)
+            || !parts.all(|c| matches!(c, Component::Normal(_)))
+        {
+            return None;
+        }
+        let mut pinned = Vec::new();
+        for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let leaf = part == path;
+            let file = OpenOptions::new()
+                .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                .share_mode(if leaf {
+                    FILE_SHARE_READ
+                } else {
+                    FILE_SHARE_READ | FILE_SHARE_WRITE
+                })
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(part)
+                .ok()?;
+            let handle = file.as_raw_handle();
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: the file stays open, info is read only on API success.
+            if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
+                || unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0
+            {
+                return None;
+            }
+            // SAFETY: initialized by GetFileInformationByHandle above.
+            let info = unsafe { info.assume_init() };
+            if info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == leaf
+                || (leaf && info.nNumberOfLinks != 1)
+                || !protected(handle, pinned.is_empty())
+            {
+                return None;
+            }
+            pinned.push(file);
+        }
+        Some(pinned)
+    }
+
+    fn trusted(sid: PSID) -> bool {
+        // SAFETY: the SID belongs to the live security descriptor below.
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return false;
+        }
+        // SAFETY: the validated SID stays live throughout the conversion.
+        matches!(
+            unsafe { super::win_sid::sid_text(sid) }.as_deref(),
+            Ok("S-1-5-18"
+                | "S-1-5-32-544"
+                | "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+        )
+    }
+
+    fn protected(handle: HANDLE, drive_root: bool) -> bool {
+        let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: handle is pinned, outputs live until LocalFree below.
+        let result = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if result != 0 || descriptor.is_null() {
+            return false;
+        }
+        let ok = trusted(owner) && protected_acl(dacl, drive_root);
+        // SAFETY: one descriptor allocation owns both the SID and the DACL.
+        unsafe { LocalFree(descriptor) };
+        ok
+    }
+
+    fn protected_acl(dacl: *const ACL, drive_root: bool) -> bool {
+        // SAFETY: DACL is part of the descriptor owned by protected().
+        if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+            return false;
+        }
+        // Normal users may create other top-level folders on a system drive.
+        // They must never be allowed to remove or replace Program Files.
+        let mut writes = GENERIC_ALL
+            | GENERIC_WRITE
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | FILE_DELETE_CHILD
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES;
+        if !drive_root {
+            writes |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+        }
+        // SAFETY: the validated DACL and its entries remain alive throughout.
+        for i in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace = null_mut();
+            // SAFETY: validated ACL, index within its AceCount.
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+                return false;
+            }
+            // SAFETY: GetAce returns a pointer to an ACE beginning with this header.
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                || u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
+            {
+                continue;
+            }
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
+            {
+                return false;
+            }
+            // SAFETY: validated ACCESS_ALLOWED_ACE with its inline SID.
+            let allow = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            if allow.Mask & writes != 0 && !trusted((&raw const allow.SidStart).cast_mut().cast()) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// What marks a status-file message as a success NOTICE rather than an error
@@ -1234,7 +1578,7 @@ fn elevated_run_subcommand(
     #[cfg(windows)]
     {
         let _ = interactive_tty;
-        invoke_windows_runas(daemon_exe, subcommand, temp)
+        invoke_windows_runas(daemon_exe, subcommand, temp, None)
     }
 
     #[cfg(target_os = "linux")]
@@ -1253,6 +1597,7 @@ fn invoke_windows_runas(
     daemon_exe: &Path,
     subcommand: &str,
     temp: &TempPromotionFiles,
+    working_dir: Option<&Path>,
 ) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
@@ -1278,6 +1623,7 @@ fn invoke_windows_runas(
     ]
     .join(" ");
     let params = wide_nul(std::ffi::OsStr::new(&params_str));
+    let directory = working_dir.map(|dir| wide_nul(dir.as_os_str()));
 
     unsafe {
         let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -1286,6 +1632,9 @@ fn invoke_windows_runas(
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = file.as_ptr();
         sei.lpParameters = params.as_ptr();
+        if let Some(dir) = &directory {
+            sei.lpDirectory = dir.as_ptr();
+        }
         sei.nShow = 0; // SW_HIDE
 
         if ShellExecuteExW(&mut sei) == 0 {
@@ -1464,6 +1813,15 @@ fn invoke_macos_elevated(
         }
     }
 
+    invoke_macos_prompt(daemon_exe, subcommand, temp)
+}
+
+#[cfg(target_os = "macos")]
+fn invoke_macos_prompt(
+    daemon_exe: &Path,
+    subcommand: &str,
+    temp: &TempPromotionFiles,
+) -> Result<(), String> {
     const SCRIPT: &str = r#"on run argv
     set exePath to item 1 of argv
     set subCmd to item 2 of argv
@@ -1520,6 +1878,68 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn management_never_uses_the_generic_invitation_runner_or_elevates_withdrawal() {
+        let req = ElevatedInviteOpRequest::SetManagement {
+            agent_id: "a".into(),
+            tenant_id: "t".into(),
+            server_url: "https://example.invalid".into(),
+            revision: "r".into(),
+            enabled: false,
+        };
+        assert!(invoke_elevated_management_op(&req).is_err());
+        assert!(
+            invoke_elevated_invite_op(Path::new("unsupported-test-program"), &req, false).is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn management_requires_a_protected_installed_executable_and_ancestors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert!(management_exe::verify(Path::new("meshharbord")).is_err());
+        assert!(management_exe::verify(Path::new("/usr/bin/../bin/meshharbord")).is_err());
+        assert!(management_exe::verify(Path::new("/")).is_err());
+        let missing = Path::new("/").join(format!(
+            "mh-missing-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        assert!(management_exe::verify(&missing).is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "mh-consent-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let helper = dir.join("meshharbord");
+        std::fs::write(&helper, []).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(management_exe::verify(&helper).is_err());
+        let alias = dir.join("link");
+        symlink(&helper, &alias).unwrap();
+        assert!(management_exe::verify(&alias).is_err());
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(management_exe::verify(&helper).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn management_cannot_pin_missing_or_user_owned_helpers() {
+        assert!(management_exe::pin(Path::new("meshharbord.exe")).is_none());
+        assert!(management_exe::pin(Path::new(r"\\host\share\meshharbord.exe")).is_none());
+        let dir = std::env::temp_dir().join(format!(
+            "mh-consent-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let helper = dir.join("meshharbord.exe");
+        assert!(management_exe::pin(&helper).is_none());
+        std::fs::write(&helper, []).unwrap();
+        assert!(management_exe::pin(&helper).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_req() -> SystemEnrollRequest {
         SystemEnrollRequest {
@@ -1949,6 +2369,21 @@ mod tests {
 
     #[test]
     fn elevated_invite_op_request_roundtrip_and_status_json_contract() {
+        let activation = "9".repeat(64);
+        for req in [
+            ElevatedInviteOpRequest::JoinManaged {
+                code: activation.clone(), device_name: "host".into(),
+                server: "https://example.invalid".into(),
+            },
+            ElevatedInviteOpRequest::SetManagement {
+                agent_id: "agent".into(), tenant_id: "tenant".into(),
+                server_url: "https://example.invalid".into(), revision: "r1".into(), enabled: false,
+            },
+        ] {
+            assert!(!format!("{req:?}").contains(&activation));
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(serde_json::from_value::<ElevatedInviteOpRequest>(json).unwrap(), req);
+        }
         let join_req = ElevatedInviteOpRequest::Join {
             code: "1234-5678".to_string(),
             device_name: Some("lab-mac".to_string()),

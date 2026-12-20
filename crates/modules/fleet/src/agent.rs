@@ -272,6 +272,20 @@ pub async fn enroll_agent(
     // invitation issuance must never allow an already-redeemed invite token to
     // enroll as an ordinary, organization-wide device.
     let invite = crate::device_invite::redeemed_for_jti(&state, &claims.jti).await?;
+    if let Some(inv) = &invite {
+        // A no-code request was approved for exactly what the operator saw.
+        // Reject mismatched metadata before claiming the token or creating an
+        // agent. The final registration transaction checks this again.
+        let receipt: Option<(String, String)> = sqlx::query_as(
+            "SELECT device_name,device_os FROM managed_intake_requests WHERE invite_id=$1",
+        ).bind(inv.id).fetch_optional(state.core.db.pool()).await.map_err(grants::unavailable)?;
+        if let Some((name, os)) = receipt
+            && (name != body.machine_name || serde_json::json!(body.os) != os
+                || body.machine_id.trim().is_empty())
+        {
+            return Err(ApiError::Forbidden("Registration does not match approval".into()));
+        }
+    }
 
     // If a row already exists for (tenant_id, machine_id), rehydrate it —
     // refresh name / os / agent_version, clear `deleted_at` if soft-deleted,
@@ -341,7 +355,11 @@ pub async fn enroll_agent(
     }
     // A machine_id is self-reported. Issuing a new enrollment token must
     // never confer an existing management identity on its bearer.
-    let managed_reenrollment = existing.is_some() && grants::configured(&state.core, tid).await;
+    let managed_reenrollment = match existing.as_ref().and_then(|a| a.id) {
+        Some(id) => grants::configured(&state.core, tid).await
+            || crate::management_consent::has_history(&state, id).await?,
+        None => false,
+    };
     // Account authority cannot impersonate a physical host that holds an
     // invitation or a proof-linked host role, even through personal login.
     if let Some(a) = &existing {
@@ -368,6 +386,18 @@ pub async fn enroll_agent(
         .map_err(|_| ApiError::ServiceUnavailable("Could not verify device proof links".into()))?;
         if managed_reenrollment {
             crate::auth_agent::prove_current_enrollment(&state, &headers, a).await?;
+            // Keep the original credential usable for withdrawal and leave
+            // the enrollment ticket untouched until the host has finished.
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM device_management_consents
+                    WHERE agent_id=$1 AND (closing_revision IS NOT NULL
+                      OR (invite_id IS NOT NULL AND enabled)))",
+            ).bind(aid).fetch_one(state.core.db.pool()).await.map_err(grants::unavailable)?;
+            if blocked {
+                return Err(ApiError::Conflict(
+                    "Finish withdrawing platform management on this device before registering it again.".into(),
+                ));
+            }
         } else if temporary || linked {
             let proof = crate::auth_agent::authenticate(&state, &headers)
                 .await
@@ -466,13 +496,14 @@ pub async fn enroll_agent(
                 a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
             state
                 .agents
-                .rehydrate_with_identity(
+                .rehydrate_from_enrollment(
                     id,
                     &body.machine_name,
                     body.os,
                     &body.agent_version,
                     install.as_ref(),
                     managed_reenrollment.then_some(&a),
+                    Some(&claims.jti),
                 )
                 .await?
         }
@@ -705,10 +736,9 @@ pub async fn enroll_agent(
             }
         }
     }
-    // FR-104 — which token enrolled this device, so an `anchor: true` token
-    // can anchor exactly this one afterwards. Best-effort: a failure here
-    // costs only that second use (the anchor then needs a fresh token).
-    if let Err(e) = state.agents.record_enrollment(agent_id, &claims.jti).await {
+    // A re-enrollment replaces this value under the enrollment lock. Never
+    // overwrite a newer registration on a delayed write after that commit.
+    if is_new && let Err(e) = state.agents.record_enrollment(agent_id, &claims.jti).await {
         tracing::warn!(agent = %agent_id, error = %e, "enroll: could not record the enrolling token");
     }
     crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;

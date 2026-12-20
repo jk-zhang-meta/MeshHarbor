@@ -2481,11 +2481,30 @@ async fn execute_invite_elevated_op(request_file: &Path) -> Result<serde_json::V
     let req = personal_system::read_and_unlink_invite_op_request(request_file)
         .map_err(anyhow::Error::msg)?;
 
-    let mut client = tunnel_core::localapi::connect()
-        .await
-        .context("connecting to the running MeshHarbor daemon")?;
+    // Never send a managed ticket or approval to the caller's personal daemon.
+    // The elevated helper checks its own connected peer before writing anything.
+    let mut client = match &req {
+        ElevatedInviteOpRequest::JoinManaged { .. }
+        | ElevatedInviteOpRequest::SetManagement { .. } => {
+            tunnel_core::localapi::Client::connect_verified_system()
+                .await
+                .context("connecting to the verified MeshHarbor system service")?
+        }
+        _ => tunnel_core::localapi::connect()
+            .await
+            .context("connecting to the running MeshHarbor daemon")?,
+    };
 
     match req {
+        ElevatedInviteOpRequest::JoinManaged { code, device_name, server } => {
+            let res = client.join_managed(&code, &device_name, &server).await?;
+            serde_json::to_value(res).context("serializing managed enrollment result")
+        }
+        ElevatedInviteOpRequest::SetManagement {
+            agent_id, tenant_id, server_url, revision, enabled,
+        } => Ok(client
+            .set_management(&agent_id, &tenant_id, &server_url, &revision, enabled)
+            .await?),
         ElevatedInviteOpRequest::Join {
             code,
             device_name,
@@ -5969,6 +5988,8 @@ async fn run_cmd(
     // primary) the uploaders all share the one slot, so a renewal reaches
     // every one of them. The renewal knobs are read from the environment once.
     let token_renewal = meshharbord::token_renewal::Settings::from_env();
+    // Snapshot deferred work before this process can accept any new feature edits.
+    let (cleanup_wake, cleanup_recovery) = localapi_state::invite_cleanup::channel(&config_path);
     let primary_token = meshharbord::token_slot::TokenSlot::new(cfg.agent_token.clone());
     let org_ctxs: Vec<signaling::OrgCtx> = org_partition
         .iter()
@@ -5977,6 +5998,7 @@ async fn run_cmd(
                 &org.label,
                 meshharbord::token_slot::TokenSlot::new(org.agent_token.clone()),
             )
+            .with_invite_cleanup(&cleanup_wake)
             .with_renewal(token_renewal)
         })
         .collect();
@@ -6305,6 +6327,7 @@ async fn run_cmd(
     let kwg_fastlane_sup =
         meshharbord::kwg_fastlane::start(kwg_data_dir, shutdown_rx.clone()).await;
     let mut primary_ctx = signaling::OrgCtx::primary(primary_token.clone())
+        .with_invite_cleanup(&cleanup_wake)
         .with_renewal(token_renewal)
         .with_supervision(supervision)
         .with_retired(primary_retired_flag.clone())
@@ -6605,8 +6628,9 @@ async fn run_cmd(
     // Safe no-op when `cfg.vpn_enabled == false` (headless server default);
     // starts configured proxy/gateway when explicitly enabled in config.toml.
     vpn_mgr.bootstrap_from_config().await;
+    let cleanup_state = std::sync::Arc::new(daemon_state.with_invite_cleanup(cleanup_wake.clone()));
     let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
-        std::sync::Arc::new(daemon_state);
+        cleanup_state.clone();
     #[cfg(target_os = "macos")]
     let tcc_recovery_task =
         meshharbord::tcc_recovery::spawn(localapi_state.clone(), restart.clone());
@@ -6685,7 +6709,6 @@ async fn run_cmd(
     // FR-84 D1 — the named-pipe listener pool. `localapi_pipe_pool = 1` is
     // the pre-FR-84 single instance (the kill switch); unset = 4.
     let localapi_pipe_pool = tunnel_core::localapi::effective_pipe_pool(cfg.localapi_pipe_pool);
-    let localapi_state_for_ack = localapi_state.clone();
     let localapi_task = tokio::spawn({
         let shutdown = shutdown_rx.clone();
         async move {
@@ -6883,6 +6906,7 @@ async fn run_cmd(
                     &org.label,
                     meshharbord::token_slot::TokenSlot::new(org.agent_token.clone()),
                 )
+                .with_invite_cleanup(&cleanup_wake)
                 .with_renewal(token_renewal);
                 let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -7166,13 +7190,7 @@ async fn run_cmd(
     // replacement daemon confirms `AccessReady` (rebuilt overlay netmap),
     // retrying transient ACK/status failures on backoff instead of dropping them.
     let pending_ack_task = (!unenrolled_worker).then(|| {
-        tokio::spawn(localapi_state::run_pending_feature_acks_reconciler(
-            localapi_state_for_ack,
-            config_path.clone(),
-            cfg_write_lock.clone(),
-            Some(restart.clone()),
-            shutdown_rx.clone(),
-        ))
+        tokio::spawn(cleanup_recovery.run(cleanup_state, shutdown_rx.clone()))
     });
 
     // Clean-run promotion task: after the agent has been alive for
@@ -7390,6 +7408,7 @@ async fn run_cmd(
     clean_run_task.abort();
     if let Some(t) = pending_ack_task {
         t.abort();
+        let _ = t.await;
     }
     crash_drain_task.abort();
     localapi_task.abort();

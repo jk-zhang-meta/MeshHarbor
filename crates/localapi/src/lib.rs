@@ -16,6 +16,7 @@
 //! Wire shape: newline-delimited JSON, adjacently tagged (`{"t":<verb>}` /
 //! `{"t":<verb>,"d":<payload>}`) so a payload may be a struct OR a sequence.
 
+mod management_endpoint;
 pub mod path_trials;
 pub use path_trials::*;
 
@@ -1843,6 +1844,20 @@ pub enum Request {
     },
     /// List active temporary device invitations held by this daemon's config.
     InvitationsList,
+    /// Device-owned consent. Joining and widening have the JoinInvite OS gate.
+    ManagementStatus,
+    SetManagement {
+        agent_id: String,
+        tenant_id: String,
+        server_url: String,
+        revision: String,
+        enabled: bool,
+    },
+    JoinManaged {
+        code: Secret,
+        device_name: String,
+        server: String,
+    },
     /// Accept an 8-digit device invitation through the running daemon so
     /// privileged (`0600`) system configs remain authoritative.
     JoinInvite {
@@ -3048,6 +3063,8 @@ pub enum Response {
     GpuAlerts(GpuAlertsPage),
     /// Answer to [`Request::InvitationsList`].
     Invitations(InvitationsInfo),
+    /// Redacted, device-owned enrollment summaries.
+    ManagementStatus(serde_json::Value),
     /// Answer to [`Request::JoinInvite`].
     JoinInviteResult(JoinInviteResult),
     /// Answer to [`Request::LeaveInvite`].
@@ -4428,6 +4445,22 @@ pub trait LocalApiState: Send + Sync {
             message: "listing invitations is not supported on this daemon".into(),
         }
     }
+    async fn management_status(&self) -> Response {
+        Response::Error { message: "device management is unavailable on this daemon".into() }
+    }
+    async fn set_management(
+        &self,
+        _agent_id: &str,
+        _tenant_id: &str,
+        _server_url: &str,
+        _revision: &str,
+        _enabled: bool,
+    ) -> Response {
+        Response::Error { message: "device management is unavailable on this daemon".into() }
+    }
+    async fn join_managed(&self, _code: &str, _device_name: &str, _server: &str) -> Response {
+        Response::Error { message: "managed enrollment is unavailable on this daemon".into() }
+    }
     /// Accept an 8-digit invitation on this daemon's authoritative config.
     async fn join_invite(
         &self,
@@ -4871,6 +4904,8 @@ pub fn person_may(req: &Request) -> bool {
         // an external org onto a root daemon grants remote capabilities and
         // requires administrator privilege.
         | Request::InvitationsList
+        | Request::ManagementStatus
+        | Request::SetManagement { enabled: false, .. }
         | Request::LeaveInvite { .. }
         | Request::SignOutPersonal { .. }
         | Request::EditInviteFeatures { .. }
@@ -4932,6 +4967,8 @@ pub fn person_may(req: &Request) -> bool {
         | Request::CloseAccess { .. }
         | Request::RestartDaemon { .. }
         | Request::JoinInvite { .. }
+        | Request::JoinManaged { .. }
+        | Request::SetManagement { enabled: true, .. }
         | Request::ServiceExpose { .. }
         | Request::PublicIngressExpose(_)
         | Request::ServiceRemove { .. } => false,
@@ -4988,6 +5025,8 @@ pub fn receive_only_may(req: &Request) -> bool {
         // strictly disallowed while contained), or leave an invitation through
         // Desktop / CLI. Leaving an invitation NEVER auto-restores trust.
         | Request::InvitationsList
+        | Request::ManagementStatus
+        | Request::SetManagement { enabled: false, .. }
         | Request::LeaveInvite { .. }
         | Request::EditInviteFeatures { .. }
         | Request::Devices { .. }
@@ -5034,6 +5073,8 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::GrantsPair
         | Request::GrantsPairForTenant { .. }
         | Request::JoinInvite { .. }
+        | Request::JoinManaged { .. }
+        | Request::SetManagement { enabled: true, .. }
         | Request::SignOutPersonal { .. }
         | Request::ProfileList
         | Request::ProfileSwitch { .. }
@@ -5238,6 +5279,9 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::GrantsPair
         | Request::GrantsPairForTenant { .. }
         | Request::InvitationsList
+        | Request::ManagementStatus
+        | Request::SetManagement { .. }
+        | Request::JoinManaged { .. }
         | Request::JoinInvite { .. }
         | Request::LeaveInvite { .. }
         | Request::SignOutPersonal { .. }
@@ -5686,6 +5730,25 @@ where
                 }
                 Ok(Request::GpuUsers { org, range }) => state.gpu_users(&org, &range).await,
                 Ok(Request::InvitationsList) => state.invitations_list().await,
+                Ok(Request::ManagementStatus | Request::SetManagement { enabled: false, .. })
+                    if !peer.may_leave_invitations(scope) =>
+                {
+                    not_the_console_user_for_invitations()
+                }
+                Ok(Request::JoinManaged { .. } | Request::SetManagement { enabled: true, .. })
+                    if !peer.may_join_invitations_for(scope, state.require_elevated_windows_invites()) =>
+                {
+                    Response::Error {
+                        message: "Administrator rights are required to enable device management".into(),
+                    }
+                }
+                Ok(Request::ManagementStatus) => state.management_status().await,
+                Ok(Request::SetManagement { agent_id, tenant_id, server_url, revision, enabled }) => {
+                    state.set_management(&agent_id, &tenant_id, &server_url, &revision, enabled).await
+                }
+                Ok(Request::JoinManaged { code, device_name, server }) => {
+                    state.join_managed(code.expose(), &device_name, &server).await
+                }
                 // Both selectors admit the person at this device's console
                 // seat, or the owner/admin and SCM gate of an invite.
                 Ok(pair @ (Request::GrantsPair | Request::GrantsPairForTenant { .. })) => {
@@ -5860,7 +5923,8 @@ where
                         restart_triggered: true,
                         ..
                     }
-            );
+            ) || matches!(&resp, Response::ManagementStatus(status)
+                if status["restart_triggered"].as_bool() == Some(true));
             // A Response always serialises; fall back to an Error line if a
             // custom serializer ever failed, so we never break the frame.
             let mut out = serde_json::to_vec(&resp).unwrap_or_else(|e| {
@@ -7056,6 +7120,14 @@ pub(crate) fn pipe_busy_backoff(attempt: u32) -> Option<std::time::Duration> {
 /// `ERROR_FILE_NOT_FOUND` = daemon not running) propagates immediately.
 #[cfg(windows)]
 pub(crate) async fn connect_windows_at(pipe_name: &str) -> std::io::Result<Client> {
+    let pipe = open_windows_at(pipe_name).await?;
+    Ok(Client::new(Box::new(pipe)))
+}
+
+#[cfg(windows)]
+async fn open_windows_at(
+    pipe_name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut attempt = 0u32;
@@ -7073,7 +7145,7 @@ pub(crate) async fn connect_windows_at(pipe_name: &str) -> std::io::Result<Clien
             Err(e) => return Err(e),
         }
     };
-    Ok(Client::new(Box::new(pipe)))
+    Ok(pipe)
 }
 
 /// Unix-socket connect, parameterised on the path so tests can target a private
@@ -7686,6 +7758,57 @@ impl Client {
         };
         match self.request(&req).await? {
             Response::JoinInviteResult(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Management mutations are available only through a running local service.
+    pub async fn management_status(&mut self) -> std::io::Result<serde_json::Value> {
+        match self.request(&Request::ManagementStatus).await? {
+            Response::ManagementStatus(status) => Ok(status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    pub async fn set_management(
+        &mut self,
+        agent_id: &str,
+        tenant_id: &str,
+        server_url: &str,
+        revision: &str,
+        enabled: bool,
+    ) -> std::io::Result<serde_json::Value> {
+        let req = Request::SetManagement {
+            agent_id: agent_id.to_owned(),
+            tenant_id: tenant_id.to_owned(),
+            server_url: server_url.to_owned(),
+            revision: revision.to_owned(),
+            enabled,
+        };
+        match self.request(&req).await? {
+            Response::ManagementStatus(status) => Ok(status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    pub async fn join_managed(
+        &mut self,
+        code: &str,
+        device_name: &str,
+        server: &str,
+    ) -> std::io::Result<JoinInviteResult> {
+        let req = Request::JoinManaged {
+            code: Secret(code.to_owned()),
+            device_name: device_name.to_owned(),
+            server: server.to_owned(),
+        };
+        match self.request(&req).await? {
+            Response::JoinInviteResult(res)
+                if !res.attached && !res.invite_id.trim().is_empty()
+                    && !res.agent_id.trim().is_empty() => Ok(res),
+            Response::JoinInviteResult(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "incomplete managed enrollment"
+            )),
             other => Err(unexpected_response(other)),
         }
     }
@@ -11072,6 +11195,34 @@ mod tests {
         ];
         for req in refused {
             assert!(!person_may(&req), "the person socket must refuse {req:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn management_requires_local_consent_and_never_widens_the_person_socket() {
+        let change = |enabled| Request::SetManagement {
+            agent_id: "agent".into(), tenant_id: "tenant".into(),
+            server_url: "https://example.invalid".into(), revision: "v1".into(), enabled,
+        };
+        let code = "d".repeat(64);
+        let join = Request::JoinManaged {
+            code: Secret(code.clone()), server: "https://example.invalid".into(),
+            device_name: "test".into(),
+        };
+        assert!(!format!("{join:?}").contains(&code));
+        for req in [join, change(true)] {
+            assert!(!person_may(&req));
+            assert!(!receive_only_may(&req));
+            let line = serde_json::to_string(&req).unwrap();
+            assert!(is_person_refusal(&ask_scoped(Scope::Person, &line).await));
+            let refused = ask(ClientPeer::UNKNOWN, &line).await;
+            assert!(matches!(refused, Response::Error { message } if message.contains("Administrator rights")));
+        }
+        for req in [Request::ManagementStatus, change(false)] {
+            assert!(person_may(&req));
+            assert!(receive_only_may(&req));
+            let line = serde_json::to_string(&req).unwrap();
+            assert!(is_console_refusal(&ask(ClientPeer::UNKNOWN, &line).await));
         }
     }
 

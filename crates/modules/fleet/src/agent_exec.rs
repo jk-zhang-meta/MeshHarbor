@@ -396,7 +396,26 @@ pub async fn authorize(
     caller: &Caller,
     shell: &str,
 ) -> Result<(), ExecDenyReason> {
-    let is_padmin = meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+    authorize_target(state, tenant_id, agent, caller, shell).await.map(|_| ())
+}
+
+async fn authorize_target(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent: &Agent,
+    caller: &Caller,
+    shell: &str,
+) -> Result<bool, ExecDenyReason> {
+    let agent_id = agent.id.ok_or(ExecDenyReason::CallerNotAllowed)?;
+    let is_padmin = crate::management_consent::operator(
+        state, agent_id, caller.user_id, caller.origin_agent_id,
+    )
+    .await;
+    if !is_padmin && !grants::authority_tenant(&state.core, tenant_id, caller.user_id)
+        .is_ok_and(|home| home == tenant_id)
+    {
+        return Err(ExecDenyReason::CallerNotAllowed);
+    }
     if !is_padmin
         && !crate::device_invite::allows_feature(
             state,
@@ -574,7 +593,7 @@ pub async fn authorize(
         return Err(ExecDenyReason::RateLimited);
     }
 
-    Ok(())
+    Ok(is_padmin)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -637,7 +656,7 @@ pub async fn dispatch(
     let access_epoch = crate::device_invite::authorization_epoch(state, agent_id)
         .await
         .ok();
-    let (audit, outcome) = match authorize(state, tenant_id, agent, caller, &shell).await {
+    let (audit, outcome) = match authorize_target(state, tenant_id, agent, caller, &shell).await {
         Err(reason) => {
             let message = deny_message(reason, agent.os);
             warn!(
@@ -646,9 +665,7 @@ pub async fn dispatch(
             );
             deny(audit, reason, message)
         }
-        Ok(()) => {
-            let is_padmin =
-                meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+        Ok(is_padmin) => {
             let consent_mode = if is_padmin {
                 effective_exec_consent_mode(
                     true,
@@ -720,6 +737,9 @@ pub async fn dispatch(
                 .allows(Capability::Exec)
             };
             let result = if !admitted
+                || crate::management_consent::operator(
+                    state, agent_id, caller.user_id, caller.origin_agent_id,
+                ).await != is_padmin
                 || access_epoch.is_none()
                 || crate::device_invite::authorization_epoch(state, agent_id)
                     .await

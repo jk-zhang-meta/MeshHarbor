@@ -865,6 +865,7 @@ async fn handle_agent_socket_with_agent(
     state.live_agent_admissions.insert(
         agent_id,
         crate::LiveAgentAdmission {
+            invite_cleanup_retry: caps.has_rpc(RpcCap::InviteCleanupRetry),
             conn_id: conn_id.clone(),
             tenant_id,
             owner_user_id,

@@ -299,7 +299,34 @@ pub async fn enroll_with_existing_identity(
 
     let body: EnrollResponse = resp.json().await.context("parsing enroll response")?;
 
-    Ok(AgentConfig {
+    Ok(enrolled_config(inputs, server_url, body))
+}
+
+/// Only the explicit managed-device redemption path uses this client. In
+/// particular a 307 or 308 must never forward its enrollment ticket.
+pub(crate) async fn enroll_managed(inputs: EnrollInputs<'_>) -> Result<AgentConfig> {
+    let server = crate::management::server_base(inputs.server_url)?;
+    let body: EnrollResponse = crate::management::answer(
+        crate::management::client()?
+            .post(format!("{server}/api/agent/enroll"))
+            .json(&EnrollRequest {
+                enrollment_token: inputs.enrollment_token,
+                machine_id: inputs.machine_id,
+                machine_name: inputs.machine_name,
+                os: detect_os(),
+                agent_version: env!("CARGO_PKG_VERSION"),
+                install: inputs.install.as_ref(),
+            }),
+    )
+    .await?;
+    if body.personal_device || body.ephemeral || body.agent_token.trim().is_empty() {
+        bail!("invalid managed enrollment response");
+    }
+    Ok(enrolled_config(inputs, server, body))
+}
+
+fn enrolled_config(inputs: EnrollInputs<'_>, server_url: String, body: EnrollResponse) -> AgentConfig {
+    AgentConfig {
         server_url,
         ws_url: None,
         agent_token: body.agent_token,
@@ -605,7 +632,7 @@ pub async fn enroll_with_existing_identity(
         vpn_lan_fail_policy: crate::config::default_vpn_lan_fail_policy(),
         vpn_group_selections: std::collections::BTreeMap::new(),
         vpn_custom_rules: Vec::new(),
-    })
+    }
 }
 
 /// FR-51 P3 — tell the server this EPHEMERAL device is leaving, so a clean

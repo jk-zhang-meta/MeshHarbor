@@ -239,6 +239,7 @@ pub(crate) struct SshLease {
     caller: Caller,
     grant_id: String,
     managed: bool,
+    platform: bool,
     via_service: bool,
     resume_allowed: bool,
     policy: SshPolicy,
@@ -274,11 +275,13 @@ impl SshLease {
             return false;
         };
         let policy = target.ssh_policy;
-        if policy.mode != self.policy.mode
+        let platform = operator_for_target(state, aid, &self.caller).await;
+        if platform != self.platform
+            || policy.mode != self.policy.mode
             || policy.account_mode != self.policy.account_mode
             || policy.account != self.policy.account
             || policy.consent_mode != self.policy.consent_mode
-            || authorize(state, tid, &policy.split().0, &self.caller)
+            || authorize_as(state, tid, &policy.split().0, &self.caller, platform)
                 .await
                 .is_err()
         {
@@ -287,7 +290,7 @@ impl SshLease {
         meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, aid)
             .await
             .is_ok_and(|epoch| epoch == self.access_epoch)
-            && ssh_feature_allowed(state, aid, &self.caller).await
+            && ssh_feature_allowed(state, aid, &self.caller, platform).await
     }
 
     // Both the local connection id and the cross-pod presence token change
@@ -423,10 +426,21 @@ impl SshLease {
     }
 }
 
-async fn ssh_feature_allowed(state: &NetworkState, agent_id: ObjectId, caller: &Caller) -> bool {
+async fn operator_for_target(state: &NetworkState, agent_id: ObjectId, caller: &Caller) -> bool {
+    meshharbor_mod_fleet::management_consent::operator(
+        &state.fleet, agent_id, caller.user_id, caller.origin_agent_id,
+    )
+    .await
+}
+
+async fn ssh_feature_allowed(
+    state: &NetworkState,
+    agent_id: ObjectId,
+    caller: &Caller,
+    platform: bool,
+) -> bool {
     let user = caller.user_id;
-    grants::platform::operator(&state.core, user,caller.origin_agent_id).await
-        || meshharbor_mod_fleet::device_invite::allows_feature(
+    platform || meshharbor_mod_fleet::device_invite::allows_feature(
             &state.fleet,
             agent_id,
             user,
@@ -561,7 +575,25 @@ pub async fn authorize(
     gates: &SshGates,
     caller: &Caller,
 ) -> Result<(), SshDenyReason> {
-    let is_padmin = meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+    // The policy-only check has no target enrollment to prove consent.
+    let legacy = state.core.settings.auth.management_domain.is_none()
+        && grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+    authorize_as(state, tenant_id, gates, caller, legacy).await
+}
+
+async fn authorize_as(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    gates: &SshGates,
+    caller: &Caller,
+    is_padmin: bool,
+) -> Result<(), SshDenyReason> {
+    if !is_padmin
+        && !grants::authority_tenant(&state.core, tenant_id, caller.user_id)
+            .is_ok_and(|home| home == tenant_id)
+    {
+        return Err(SshDenyReason::NoPermission);
+    }
 
     // Gate 1 — active tenant + org kill-switch. First because it is the
     // cheapest check and the most likely reason a whole fleet says no.
@@ -1602,10 +1634,11 @@ async fn decide_with_account(
     let map_reason = |r: SshDenyReason| (r, None);
     let authorization_started = now_ms_truncated();
     let agent_id = agent.id.ok_or((SshDenyReason::CallerNotAllowed, None))?;
-    let access_epoch =
-        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, agent_id)
+    let snapshot =
+        meshharbor_mod_fleet::device_invite::authorization_snapshot(&state.fleet, agent_id)
             .await
-            .map_err(|_| (SshDenyReason::CallerNotAllowed, None))?;
+            .map_err(|_| (SshDenyReason::SshPolicyRecheck, None))?;
+    let access_epoch = snapshot.epoch;
 
     // Validate the key BEFORE consulting policy: a caller who sent garbage
     // should be told that, not told their permissions are wrong.
@@ -1617,17 +1650,30 @@ async fn decide_with_account(
     // field into either the authorize gates or the grant spec, so a new
     // policy field cannot be silently ignored by either half.
     let (gates, spec) = agent.ssh_policy.clone().split();
-    let is_padmin = meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+    let is_padmin = operator_for_target(state, agent_id, caller).await;
 
-    if !ssh_feature_allowed(state, agent_id, caller).await {
+    // A frozen host can never issue a grant, even to a platform operator.
+    // Only an authorized source may learn about the target's old enrollment.
+    if snapshot.cleanup_pending
+        && ssh_revision(state, tenant_id, caller, agent_id).await.is_ok()
+        && (grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await
+            || (caller.user_id == agent.owner_user_id
+                && authorize_as(state, tenant_id, &gates, caller, false).await.is_ok()))
+    {
+        return Err((SshDenyReason::InviteCleanupPending, None));
+    }
+    if !ssh_feature_allowed(state, agent_id, caller, is_padmin).await {
         return Err((SshDenyReason::CallerNotAllowed, None));
     }
-    authorize(state, tenant_id, &gates, caller)
+    authorize_as(state, tenant_id, &gates, caller, is_padmin)
         .await
         .map_err(map_reason)?;
     let revision = ssh_revision(state, tenant_id, caller, agent_id)
         .await
-        .map_err(map_reason)?;
+        .map_err(|_| (SshDenyReason::ManagementSourceDenied, None))?;
+    if snapshot.cleanup_pending {
+        return Err((SshDenyReason::SshPolicyRecheck, None));
+    }
 
     let spec = effective_ssh_grant_spec(is_padmin, gates.mode, spec);
 
@@ -1653,10 +1699,14 @@ async fn decide_with_account(
         authorization_started,
         access_epoch,
         revision,
+        is_padmin,
         spec,
     )
     .await
-    .map_err(map_reason)
+    .map_err(|reason| match reason {
+        SshDenyReason::CallerNotAllowed => (SshDenyReason::SshPolicyRecheck, None),
+        other => map_reason(other),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1671,6 +1721,7 @@ async fn decide_after_auth(
     authorization_started: DateTime<Utc>,
     access_epoch: String,
     revision: Option<i64>,
+    is_padmin: bool,
     spec: SshGrantSpec,
 ) -> Result<Granted, SshDenyReason> {
     let agent_id = agent.id.ok_or(SshDenyReason::CallerNotAllowed)?;
@@ -1708,7 +1759,9 @@ async fn decide_after_auth(
     // EXHAUSTIVE — the spec's fields map 1:1 onto the wire, and binding them
     // all here is what keeps a field routed into the spec from being dropped
     // on its way into the grant.
-    let is_padmin = meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
+    if operator_for_target(state, agent_id, caller).await != is_padmin {
+        return Err(SshDenyReason::SshPolicyRecheck);
+    }
     let SshGrantSpec {
         account_mode,
         account,
@@ -1831,6 +1884,7 @@ async fn decide_after_auth(
         caller: caller.clone(),
         grant_id: grant_id.clone(),
         managed: revision.is_some(),
+        platform: is_padmin,
         via_service,
         resume_allowed,
         policy: agent.ssh_policy.clone(),
@@ -3274,6 +3328,9 @@ mod audit_tests {
             SshDenyReason::NoPermission,
             SshDenyReason::DeviceDisabled,
             SshDenyReason::CallerNotAllowed,
+            SshDenyReason::InviteCleanupPending,
+            SshDenyReason::ManagementSourceDenied,
+            SshDenyReason::SshPolicyRecheck,
             SshDenyReason::OriginNotAllowed,
             SshDenyReason::Unsupported,
             SshDenyReason::Offline,
@@ -3530,6 +3587,9 @@ mod tests {
             SshDenyReason::NoPermission,
             SshDenyReason::DeviceDisabled,
             SshDenyReason::CallerNotAllowed,
+            SshDenyReason::InviteCleanupPending,
+            SshDenyReason::ManagementSourceDenied,
+            SshDenyReason::SshPolicyRecheck,
             SshDenyReason::OriginNotAllowed,
             SshDenyReason::Unsupported,
             SshDenyReason::Offline,

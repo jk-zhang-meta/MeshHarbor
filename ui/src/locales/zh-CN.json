@@ -3715,6 +3715,9 @@
       },
       "sshDeny": {
         "agent_disabled": "设备上已关闭 SSH",
+        "invite_cleanup_pending": "目标设备正在应用权限，SSH 暂停使用。若长时间未恢复，请在目标设备或平台管理中重试清理。",
+        "management_source_denied": "当前设备或浏览器无权通过 SSH 连接此目标。请使用获准的管理设备或已配对的浏览器。",
+        "ssh_policy_recheck": "SSH 授权已变更或暂时无法验证。请刷新设备状态后重试。",
         "claim_refused": "服务认领被拒绝"
       },
       "ranAs": {
@@ -4499,6 +4502,33 @@
         "members": "成员",
         "invites": "邀请"
       }
+    },
+    "managedDevices": {
+      "title": "待接入",
+      "intro": "以下设备已申请交由平台管理。请核对申请编号与设备上显示的一致，再同意接入。",
+      "requestId": "申请编号",
+      "deviceId": "设备编号",
+      "empty": "暂无待接入的设备。",
+      "requestedAt": "申请于 {time}",
+      "expiresAt": "{time} 到期",
+      "approve": "接入",
+      "reject": "拒绝",
+      "approvePrompt": "允许这台设备接入平台管理吗？设备完成注册后才可能上线。",
+      "rejectPrompt": "拒绝本次接入申请吗？设备所有者可以重新申请。",
+      "approved": "已同意接入。请等待设备完成注册，并在设备列表中查看在线状态。",
+      "rejected": "已拒绝本次接入申请。",
+      "cleanup": "待清理的设备权限",
+      "cleanupHint": "仅在设备长时间未完成权限更新时重试清理。",
+      "online": "在线",
+      "offline": "设备离线，重新上线后可重试。",
+      "retry": "重试清理",
+      "retryPrompt": "重试可能中断这台设备上的 MeshHarbor 连接和前台会话。清理需要由设备实际执行并确认结果。",
+      "retryRequested": "已请求重试，清理结果以设备确认为准。",
+      "expired": "申请已到期，请让设备所有者重新申请。",
+      "stale": "申请或设备状态已变更，请核对更新后的列表再操作。",
+      "loadFailed": "无法加载待处理的设备。请检查平台访问权限后刷新。",
+      "actionFailed": "服务器未确认操作结果。请核对设备状态后再重试。",
+      "signedOut": "会话已变更，请重新加载页面并核对账号后再操作。"
     },
     "platformAccess": {
       "title": "平台管理",

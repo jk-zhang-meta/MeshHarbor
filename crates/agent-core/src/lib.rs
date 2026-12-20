@@ -50,6 +50,7 @@ pub mod http_client;
 pub mod logging;
 pub mod logs_upload;
 pub mod machine;
+pub mod management;
 pub mod management_path;
 pub mod notify;
 /// Personal account login -> default machine-level (`root` / `SYSTEM`) promotion

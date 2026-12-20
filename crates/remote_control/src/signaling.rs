@@ -4183,6 +4183,14 @@ pub enum ServerMsg {
         bulk_v3_grant: Option<BulkV3Grant>,
     },
 
+    /// A hint only. The receiving agent re-reads its own pending work and
+    /// must independently verify closure before acknowledging this revision.
+    #[serde(rename = "rc:invite.cleanup_retry")]
+    InviteCleanupRetry {
+        invite_id: String,
+        expected_revision: u32,
+    },
+
     /// FR-141 — server-ordered revocation of persistent SSH sessions on a
     /// target device (org kill-switch off, device SSH policy disabled, or
     /// principal/session revocation). Cap-gated on `RpcCap::SshResume`.

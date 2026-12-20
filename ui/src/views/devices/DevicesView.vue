@@ -12,10 +12,11 @@
     </div>
 
     <v-tabs
-      v-if="showTemporaryTab"
+      v-if="showTemporaryTab || managedView"
       :model-value="activeTab"
       color="primary"
       density="comfortable"
+      show-arrows
       class="mb-4"
       data-testid="devices-tabs"
       @update:model-value="selectTab"
@@ -23,7 +24,10 @@
       <v-tab value="fleet" prepend-icon="mdi-monitor-multiple" data-testid="devices-tab-fleet">
         {{ t('mh.devicesPage.tabs.fleet') }}
       </v-tab>
-      <v-tab value="temporary" prepend-icon="mdi-account-plus-outline" data-testid="devices-tab-temporary">
+      <v-tab v-if="managedView" value="managed" prepend-icon="mdi-monitor-plus" data-testid="devices-tab-managed">
+        {{ t('mh.managedDevices.title') }}
+      </v-tab>
+      <v-tab v-if="showTemporaryTab" value="temporary" prepend-icon="mdi-account-plus-outline" data-testid="devices-tab-temporary">
         {{ t('mh.deviceInvitations.title') }}
         <v-chip
           v-if="activeTempCount > 0"
@@ -39,8 +43,12 @@
       </v-tab>
     </v-tabs>
 
-    <agents-section v-if="activeTab === 'fleet'" :tenant-id="tenantId" />
-    <DeviceInvitations v-else @updated="onTemporaryUpdated" />
+    <ManagedDevicesSection
+      v-if="activeTab === 'managed' && managedView"
+      :key="`${managedView.userId}:${managedView.tenantId}:${managedView.expiresAt}`"
+    />
+    <DeviceInvitations v-else-if="activeTab === 'temporary'" @updated="onTemporaryUpdated" />
+    <agents-section v-else :tenant-id="tenantId" />
   </v-container>
 </template>
 
@@ -49,14 +57,19 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
+import ManagedDevicesSection from '@/components/admin/ManagedDevicesSection.vue'
 import DeviceInvitations from './DeviceInvitations.vue'
 import { ApiError, api } from '@/api/client'
+import { currentPlatformView } from '@/api/platformView'
+import { useAuthStore } from '@/stores/auth'
+import { hasActiveAccess } from '@/stores/platformAccess'
 import { useTenantStore } from '@/stores/tenant'
 import { canManageAgents } from '@/utils/permissions'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
@@ -71,15 +84,26 @@ const activeTempCount = ref(0)
 
 const showTemporaryTab = computed(() => canManageTemp.value && tempAvailable.value !== false)
 
-const activeTab = computed(() =>
-  route.query.tab === 'temporary' && showTemporaryTab.value ? 'temporary' : 'fleet',
-)
+const managedView = computed(() => {
+  if (!auth.platformActive || !auth.isPlatformAdmin || !auth.isAuthenticated || auth.leavingPlatform ||
+    !hasActiveAccess(auth.platformAccess)) return null
+  const view = currentPlatformView()
+  return view && view.userId === auth.user?.id && view.tenantId === tenantId.value &&
+    view.tenantId === auth.platformAccess?.tenant_id && view.expiresAt === auth.platformAccess.expires_at
+    ? view : null
+})
+
+const activeTab = computed(() => {
+  if (route.query.tab === 'managed' && managedView.value) return 'managed'
+  return route.query.tab === 'temporary' && showTemporaryTab.value ? 'temporary' : 'fleet'
+})
 
 function selectTab(next: unknown) {
   const query = { ...route.query }
   if (next === 'temporary') query.tab = 'temporary'
   else {
-    delete query.tab
+    if (next === 'managed' && managedView.value) query.tab = 'managed'
+    else delete query.tab
     delete query.invite
     if (query.direction === 'return') delete query.direction
   }

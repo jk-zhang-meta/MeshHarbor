@@ -1141,11 +1141,40 @@ async fn management_grants_cross_account_cli_requires_fully_qualified_destinatio
     let task = spawn_agent(target.clone(), stop_rx);
     wait_online(&app, &other, &target.agent_id).await;
     let path = format!("{}/{}", other.tenant_id, target.agent_id);
-    for (config, requested, allowed) in [
-        (&ordinary, &path, false),
-        (&local, &target.agent_id, false),
-        (&local, &path, true),
+    let management = "/api/agent/self/management";
+    let mut decision: Value = app
+        .auth_get(management, &target.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decision["active"], false);
+    assert_eq!(decision["can_enable"], true);
+    for (config, requested, change, allowed) in [
+        (&local, &path, None, false),
+        (&ordinary, &path, Some(true), false),
+        (&local, &target.agent_id, None, false),
+        (&local, &path, None, true),
+        (&local, &path, Some(false), false),
     ] {
+        if let Some(enable) = change {
+            decision = app
+                .auth_post(management, &target.agent_token)
+                .json(&json!({"revision":decision["revision"],"enabled":enable}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(decision["active"], enable);
+        }
         let mut ws = connect_agent_os(
             &app,
             &config.agent_token,

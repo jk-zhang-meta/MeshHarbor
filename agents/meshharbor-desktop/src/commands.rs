@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[path = "management.rs"]
+pub(crate) mod management;
+
 fn gui_err(code: &str, op: &str, retryable: bool, detail: Option<&str>) -> String {
     crate::error_map::to_wire_string(&crate::error_map::new_gui_error(
         code, op, retryable, detail, None,

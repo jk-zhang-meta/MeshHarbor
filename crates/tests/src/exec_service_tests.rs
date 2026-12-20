@@ -261,7 +261,7 @@ async fn anchor_req(app: &TestApp, body: Value) -> reqwest::Response {
 }
 
 /// Anchor `agent_id` (named `host`) and return the service credential.
-async fn anchor(
+pub(crate) async fn anchor(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
@@ -302,14 +302,14 @@ fn spawn_exec(
     })
 }
 
-async fn claim(app: &TestApp, token: &str, request_id: &str) -> reqwest::Response {
+pub(crate) async fn claim(app: &TestApp, token: &str, request_id: &str) -> reqwest::Response {
     app.auth_post(&format!("/api/agent/service/rpc/{request_id}/claim"), token)
         .send()
         .await
         .unwrap()
 }
 
-async fn post_result(
+pub(crate) async fn post_result(
     app: &TestApp,
     token: &str,
     request_id: &str,

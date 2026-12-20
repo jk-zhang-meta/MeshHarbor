@@ -924,6 +924,14 @@ async function testPollStatusOrderDaemonEventsAndDocGen() {
   assert.equal(sentReady[0].docGen, 1);
   assert.equal(sentLeases[0].docGen, 1);
 
+  const lease = realm1.window.MeshHarbor.setLifecycleLease;
+  lease('login_interactive', true, 'management');
+  lease('login_interactive', true);
+  lease('login_interactive', false);
+  assert.equal(sentLeases.at(-1).active, true, 'account sign-in cannot release an active management request');
+  lease('login_interactive', false, 'management');
+  assert.deepEqual(sentLeases.filter(e => e.kind === 'login_interactive').map(e => e.active), [true, false]);
+
   // P1-11: Two overlapping pollStatus calls — #2 resolves first with 8.0.0, #1 resolves later with 7.0.0!
   const p1 = realm1.window.MeshHarbor.refreshStatus();
   const p2 = realm1.window.MeshHarbor.refreshStatus();

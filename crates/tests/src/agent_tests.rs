@@ -963,7 +963,59 @@ async fn management_grants_require_current_identity_before_reenrollment() {
         .unwrap();
     assert_eq!(refreshed["agent_id"], source.agent_id);
 
-    let fresh_token: Value = issue().send().await.unwrap().json().await.unwrap();
+    // A replacement keeps the host ID, but its old browser pairing and
+    // credential cannot authorize a fresh device. Pair the new registration.
+    assert_eq!(issue().send().await.unwrap().status(), 403);
+    let pair_path = "/api/agent/self/grants/pair";
+    assert_eq!(
+        app.auth_post(pair_path, &source.agent_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let code: Value = app
+        .auth_post(pair_path, refreshed["agent_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = app
+        .auth_post(
+            &format!("/api/tenant/{}/grants/pair", tenant.tenant_id),
+            &tenant.admin.access_token,
+        )
+        .json(&json!({"code":code["code"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let paired = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let fresh_token: Value = app
+        .auth_post(
+            &format!("/api/tenant/{}/agent/enroll-token", tenant.tenant_id),
+            &tenant.admin.access_token,
+        )
+        .header("cookie", paired)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let fresh = enrollment::enroll(enrollment::EnrollInputs {
         server_url: &app.base_url,
         enrollment_token: fresh_token["enrollment_token"].as_str().unwrap(),

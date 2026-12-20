@@ -228,7 +228,16 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         .held_parties(session_id)
         .filter(|p| p.controller_user_id == v.user_id)
     {
-        match resume_gate(state, v.user_id, p.tenant_id, p.agent_id, p.permissions).await {
+        match resume_gate(
+            state,
+            Some(session_id),
+            v.user_id,
+            p.tenant_id,
+            p.agent_id,
+            p.permissions,
+        )
+        .await
+        {
             ResumeGate::Allow { binding, .. } => match hub.rejoin(session_id, v.user_id, v.tx) {
                 Ok(()) => {
                     crate::grant_sessions::watch(state, session_id, binding);
@@ -356,6 +365,7 @@ async fn run_gate(
 ) -> Option<Route> {
     match resume_gate(
         state,
+        None,
         v.user_id,
         row.tenant_id,
         row.agent_id,

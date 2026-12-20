@@ -382,10 +382,14 @@ async fn no_proof_that_is_missing_stale_spent_foreign_or_same_org_removes_anythi
     let (s, _) = move_out(&app, &a_token, &b_other).await;
     assert_eq!(s, 403, "another machine");
 
-    // A fresh enrollment into the SAME org is a refresh, not a move.
+    // The same row gets a different credential. Check the stale credential
+    // first, then exercise the same-org refusal with the current identity.
     let (a_again_id, a_again) = personal(&app, &a, machine).await;
     assert_eq!(a_again_id, a_id, "the same row, rehydrated");
     let (s, _) = move_out(&app, &a_token, &a_again).await;
+    assert_eq!(s, 401, "a replaced enrollment cannot initiate a move");
+    let a_token = a_again;
+    let (s, _) = move_out(&app, &a_token, &a_token).await;
     assert_eq!(s, 403, "same org");
 
     // A forged or garbage credential.

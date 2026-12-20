@@ -56,6 +56,15 @@ async fn manager(
     valid.then_some((device, revision))
 }
 
+/// Deployment binding used to identify the operator in an enrollment offer.
+/// This is not an authorization decision. Use `operator` for every action.
+pub fn configured_operator(core: &Core) -> Result<Option<(ObjectId, ObjectId)>, ApiError> {
+    let Some(actor) = domain::administrator_id(core)? else {
+        return Ok(None);
+    };
+    Ok(domain::administrator(core, actor)?.map(|home| (home, actor)))
+}
+
 pub async fn status(core: &Core, actor: ObjectId) -> Result<Status, ApiError> {
     let home = domain::administrator(core, actor)?;
     let mut status = Status {

@@ -12,9 +12,10 @@
 use meshharbor_core::grants;
 use meshharbor_id::ObjectId;
 use meshharbor_mod_fleet::hub::{DispatchCtx, OrgPolicy};
+use meshharbor_mod_fleet::management_consent;
 use meshharbor_mod_fleet::nudge::{note_agent_offline_evidence, spawn_agent_nudge};
 use meshharbor_remote_control::{
-    models::ConsentMode,
+    models::{ConsentMode, FeaturePolicy},
     permissions::Permissions,
     signaling::{ClientMsg, Role, ServerMsg},
 };
@@ -261,6 +262,15 @@ async fn dispatch_controller_rc(
             Err(_) => return false,
         },
     };
+    if binding
+        .as_ref()
+        .is_some_and(grant_sessions::Binding::is_operator)
+        && let ClientMsg::SessionRequest { permissions, .. } = &mut parsed
+    {
+        // Clients routinely ask for RECORD and optionally AUDIO or PRIVACY.
+        // These are outside voluntary management, including during handover.
+        *permissions &= operator_permissions();
+    }
     if let ClientMsg::SessionQuality {
         session_id,
         rx_loss_permille,
@@ -287,9 +297,22 @@ async fn dispatch_controller_rc(
     if let ClientMsg::SdpOffer { session_id, .. } = &parsed
         && let Some(p) = hub.held_parties(*session_id)
         && p.controller_user_id == user_id
-        && !grants::access(&state.core, p.tenant_id, user_id, None, p.agent_id)
-            .await
-            .permits_session(p.permissions)
+        && !match grant_sessions::bound_operator(
+            state,
+            *session_id,
+            p.tenant_id,
+            user_id,
+            p.agent_id,
+            p.permissions,
+        )
+        .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) => grants::access(&state.core, p.tenant_id, user_id, None, p.agent_id)
+                .await
+                .permits_session(p.permissions),
+            Err(_) => false,
+        }
     {
         let _ = controller_tx.try_send(ServerMsg::Error {
             session_id: Some(*session_id),
@@ -327,8 +350,14 @@ async fn dispatch_controller_rc(
             *direction,
         ) {
             Ok((agent_id, tenant_id, _)) => {
-                let current_snapshot =
-                    resolve_file_child_policy_snapshot(state, user_id, agent_id, tenant_id).await;
+                let current_snapshot = resolve_file_child_policy_snapshot(
+                    state,
+                    *session_id,
+                    user_id,
+                    agent_id,
+                    tenant_id,
+                )
+                .await;
                 match hub.admit_file_child_policy_snapshot_for_direction(
                     *session_id,
                     user_id,
@@ -505,6 +534,20 @@ async fn dispatch_controller_rc(
             return true;
         }
     };
+    if let Some(binding) = &binding
+        && !binding.ready(state, session_policy).await
+    {
+        if let Some(lease) = &slot {
+            crate::slots::release_unused(state, lease, None).await;
+        }
+        let _ = controller_tx.try_send(ServerMsg::Error {
+            session_id: None,
+            code: "permission_denied".into(),
+            message: grant_sessions::DENIED.into(),
+            open_nonce: None,
+        });
+        return true;
+    }
     let mut created_session = None;
     let dispatched = if local_pdp {
         hub.dispatch_local_pdp_session_request(&ctx, parsed, local_pdp_snapshot)
@@ -1066,6 +1109,24 @@ fn requested_permissions(asked: Permissions, silent: bool) -> Result<Permissions
     Ok(clamped)
 }
 
+fn operator_permissions() -> Permissions {
+    Permissions::VIEW | Permissions::INPUT | Permissions::CLIPBOARD | Permissions::FILES
+}
+
+/// Audio is also negotiated independently of its permission bit. The Hub
+/// adds FILES to a legacy desktop triple, so explicitly close that path
+/// whenever an operator didn't ask for files.
+fn operator_policy(policy: OrgPolicy, requested: Permissions) -> OrgPolicy {
+    let OrgPolicy::Read(mut policy) = policy else {
+        return OrgPolicy::Unavailable;
+    };
+    policy.audio = FeaturePolicy::Off;
+    if !requested.contains(Permissions::FILES) {
+        policy.files = FeaturePolicy::Off;
+    }
+    OrgPolicy::Read(policy)
+}
+
 /// Authorization + consent-mode gate for `rc:session.request` — the Hub can't
 /// do this because the `remote_control` crate sits below `services` in the dep
 /// graph and has no access to tenant roles. Returns `Ok(SessionAuthz)` for an
@@ -1127,18 +1188,34 @@ async fn resolve_session_authz_with_origin(
         // The inviter's rights remain separate from the recipient's.
         return crate::device_share::session_authz(state, controller_user_id, msg).await;
     }
-    let ceiling = meshharbor_mod_fleet::device_invite::features_for_caller(
-        &state.fleet,
-        agent_id,
-        controller_user_id,
-    )
-    .await
-    .map_err(|_| "Could not verify device access selection".to_string())?;
-    if ceiling.is_some_and(|f| !f.permits_session(effective_perms)) {
-        return Err(
-            "The personal or temporary device holder has not allowed these capabilities for this caller".into(),
-        );
-    }
+    let operator = if silent_monitor {
+        None
+    } else {
+        grant_sessions::operator_epoch(state, controller_user_id, agent_id)
+            .await
+            .map_err(|_| grant_sessions::DENIED)?
+    };
+    let effective_perms = if operator.is_some() {
+        let permitted = effective_perms & operator_permissions();
+        if permitted.is_empty() {
+            return Err(grant_sessions::DENIED.into());
+        }
+        permitted
+    } else {
+        let ceiling = meshharbor_mod_fleet::device_invite::features_for_caller(
+            &state.fleet,
+            agent_id,
+            controller_user_id,
+        )
+        .await
+        .map_err(|_| "Could not verify device access selection".to_string())?;
+        if ceiling.is_some_and(|f| !f.permits_session(effective_perms)) {
+            return Err(
+                "The personal or temporary device holder has not allowed these capabilities for this caller".into(),
+            );
+        }
+        effective_perms
+    };
     let override_reason = override_reason.clone();
 
     // A legacy, local registration can still receive the old prompt-only
@@ -1147,7 +1224,8 @@ async fn resolve_session_authz_with_origin(
         Ok(a) if a.deleted_at.is_none() => a,
         stale @ (Ok(_) | Err(DaoError::NotFound)) => {
             if let Some(org) = state.fleet.rc_hub.agent_org(agent_id) {
-                if stale.is_ok_and(|a| a.tenant_id != org)
+                if grant_sessions::managed_or_historical(state, agent_id).await
+                    || stale.is_ok_and(|a| a.tenant_id != org)
                     || grants::configured(&state.core, org).await
                 {
                     return Err(grant_sessions::DENIED.into());
@@ -1170,16 +1248,6 @@ async fn resolve_session_authz_with_origin(
     {
         return Err("Device organization changed, reconnect and try again".into());
     }
-    origin.binding = grant_sessions::authorize(
-        state,
-        agent.tenant_id,
-        controller_user_id,
-        agent_id,
-        effective_perms,
-    )
-    .await
-    .map_err(|_| grant_sessions::DENIED)?;
-
     // P6 — the device's input arbitration mode rides every allowed outcome.
     let input_mode = agent.access_policy.input_mode;
     // #1882 — and so does whether its sessions may use the overlay.
@@ -1194,14 +1262,16 @@ async fn resolve_session_authz_with_origin(
     // org label rather than failing the session.
     // The SAME read answers "is this org archived?", which must refuse the
     // session: an archived org stops acting (`routes::tenant::archive`).
-    // A failed lookup degrades the prompt to the agent's own org label
-    // rather than failing the session — it must not, however, be read as
-    // "not archived" on a row we could not see, so only a successful read
-    // can refuse.
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
+    // A configured management domain requires proof of a live org for all
+    // direct sessions. Legacy non-platform requests retain the prompt fallback.
+    let is_padmin =
+        management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await;
 
     let tenant = state.tenants.find_by_id(agent.tenant_id).await.ok();
-    if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some()) || (is_padmin && tenant.is_none()) {
+    if tenant.as_ref().is_some_and(|t| t.deleted_at.is_some())
+        || (tenant.is_none()
+            && (is_padmin || grant_sessions::managed_or_historical(state, agent_id).await))
+    {
         return Err("this organization is gone; new sessions are blocked".to_string());
     }
     if tenant.as_ref().is_some_and(|t| t.is_archived) {
@@ -1242,6 +1312,31 @@ async fn resolve_session_authz_with_origin(
         )
     });
     let tenant_name = tenant.map(|t| t.name);
+    let managed = operator.is_some();
+    origin.binding = grant_sessions::authorize(
+        state,
+        agent.tenant_id,
+        controller_user_id,
+        agent_id,
+        effective_perms,
+        operator.map(|epoch| grant_sessions::Operator::new(epoch, snapshot, effective_perms)),
+    )
+    .await
+    .map_err(|_| grant_sessions::DENIED)?;
+    if managed {
+        origin.local_pdp_verified = true;
+        origin.snapshot = snapshot;
+        return Ok(SessionAuthz::allow_with_input(
+            ConsentMode::Auto,
+            input_mode,
+            tenant_name,
+            rc_overlay,
+            operator_policy(session_policy, effective_perms),
+        )
+        .limited(max_duration, idle_secs)
+        .lock_ask(lock_on_end)
+        .capped(org_session_cap));
+    }
 
     // 0.5.0 — Admin silent monitoring (watch + optional takeover of an active
     // remote control session). Requires org ADMINISTRATOR or both
@@ -1328,7 +1423,7 @@ async fn resolve_session_authz_with_origin(
         });
     }
 
-    // Platform-admin absolute control: on any active (non-deleted, non-archived)
+    // Legacy deployment without a management domain: on any active
     // tenant's live non-quarantined device, platform admins get immediate
     // unrestricted interactive control (`ConsentMode::Auto`, `may_record: true`,
     // all session features `On`, no duration/idle/lock/session-cap limits, no
@@ -1517,6 +1612,7 @@ async fn resolve_session_authz_with_origin(
 /// returns `None` (fail closed).
 async fn resolve_file_child_policy_snapshot(
     state: &RemoteState,
+    session_id: ObjectId,
     controller_user_id: ObjectId,
     agent_id: ObjectId,
     tenant_id: ObjectId,
@@ -1536,9 +1632,33 @@ async fn resolve_file_child_policy_snapshot(
         if tenant.deleted_at.is_some() || tenant.is_archived {
             return None;
         }
-        if !grants::access(&state.core, tenant_id, controller_user_id, None, agent_id)
-            .await
-            .permits_session(Permissions::FILES)
+        if grant_sessions::bound_operator(
+            state,
+            session_id,
+            tenant_id,
+            controller_user_id,
+            agent_id,
+            Permissions::FILES,
+        )
+        .await
+        .ok()?
+        .is_some()
+        {
+            return meshharbor_remote_control::session::FileChildPolicySnapshot::new(
+                tenant.security_revision(),
+                agent.access_policy_revision(),
+            );
+        }
+        if grant_sessions::authorize(
+            state,
+            tenant_id,
+            controller_user_id,
+            agent_id,
+            Permissions::FILES,
+            None,
+        )
+        .await
+        .is_err()
             || meshharbor_mod_fleet::device_invite::features_for_caller(
                 &state.fleet,
                 agent_id,
@@ -1550,7 +1670,8 @@ async fn resolve_file_child_policy_snapshot(
         {
             return None;
         }
-        let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id);
+        let is_padmin =
+            management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await;
         if is_padmin {
             return meshharbor_remote_control::session::FileChildPolicySnapshot::new(
                 tenant.security_revision(),
@@ -1643,8 +1764,10 @@ fn watch_file_child_session(
                     Ok(true) => {}
                     Ok(false) | Err(_) => return,
                 }
-                let current_snapshot =
-                    resolve_file_child_policy_snapshot(&state, user_id, agent_id, tenant_id).await;
+                let current_snapshot = resolve_file_child_policy_snapshot(
+                    &state, session_id, user_id, agent_id, tenant_id,
+                )
+                .await;
                 if state
                     .fleet
                     .rc_hub
@@ -1779,8 +1902,10 @@ fn gate_read<T>(
 /// 5. an ADMINISTRATOR, or a member still holding `REMOTE_CONTROL` and on
 ///    the device's allowlist.
 ///
-/// Consent is the one check not re-run: the session is the one the device
-/// decided on. What the DEVICE checks for a new session (its two-factor code,
+/// For a managed session the original browser confirmation and the host's
+/// enrollment consent must both still be valid at the original epoch.
+/// The device's session prompt is not re-run. What the DEVICE checks for
+/// a new session (its two-factor code,
 /// FR-129; its protected switch, FR-127) is not re-run either, for the same
 /// reason, and is never skipped for a new one: a resume opens nothing, and a
 /// viewer's redial is an ordinary request that meets every one of them.
@@ -1789,6 +1914,9 @@ fn gate_read<T>(
 /// is marked `external`, and the claim refuses it first.
 pub(crate) async fn resume_gate(
     state: &RemoteState,
+    // None is the viewer's routing probe on a pod with no held session.
+    // Both sites that actually bind a viewer or a device supply the ID.
+    session: Option<ObjectId>,
     controller_user_id: ObjectId,
     tenant_id: ObjectId,
     agent_id: ObjectId,
@@ -1800,26 +1928,55 @@ pub(crate) async fn resume_gate(
     state
         .resume_gate_runs
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The holder's ceiling, strictly: a session holding more than the ceiling
-    // permits now is refused, and its viewer's redial asks again.
-    match meshharbor_mod_fleet::device_invite::features_for_caller(
-        &state.fleet,
-        agent_id,
-        controller_user_id,
-    )
-    .await
-    {
-        Ok(Some(ceiling)) if !ceiling.permits_session(permissions) => {
-            return ResumeGate::Deny(
-                "the device's holder no longer allows these capabilities for this caller"
-                    .to_string(),
-            );
+    let deny = || ResumeGate::Deny(grant_sessions::DENIED.into());
+    let operator = match session {
+        Some(id) => {
+            match grant_sessions::bound_operator(
+                state,
+                id,
+                tenant_id,
+                controller_user_id,
+                agent_id,
+                permissions,
+            )
+            .await
+            {
+                Ok(operator) => operator,
+                Err(_) => return deny(),
+            }
         }
-        Ok(_) => {}
-        Err(e) => {
-            return ResumeGate::Unknown(format!(
-                "the device access selection could not be read: {e:?}"
-            ));
+        None => None,
+    };
+    let route_epoch = if session.is_none() && operator_permissions().contains(permissions) {
+        match grant_sessions::operator_epoch(state, controller_user_id, agent_id).await {
+            Ok(epoch) => epoch,
+            Err(_) => return deny(),
+        }
+    } else {
+        None
+    };
+    let managed = operator.is_some() || route_epoch.is_some();
+    // A changed holder ceiling forces a new request through consent.
+    if !managed {
+        match meshharbor_mod_fleet::device_invite::features_for_caller(
+            &state.fleet,
+            agent_id,
+            controller_user_id,
+        )
+        .await
+        {
+            Ok(Some(ceiling)) if !ceiling.permits_session(permissions) => {
+                return ResumeGate::Deny(
+                    "the device's holder no longer allows these capabilities for this caller"
+                        .to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return ResumeGate::Unknown(format!(
+                    "the device access selection could not be read: {e:?}"
+                ));
+            }
         }
     }
     let agent = match gate_read(
@@ -1857,6 +2014,9 @@ pub(crate) async fn resume_gate(
         controller_user_id,
         agent_id,
         permissions,
+        operator.or_else(|| {
+            route_epoch.map(|epoch| grant_sessions::Operator::new(epoch, None, permissions))
+        }),
     )
     .await
     {
@@ -1868,7 +2028,7 @@ pub(crate) async fn resume_gate(
             return ResumeGate::Deny(grant_sessions::DENIED.into());
         }
     };
-    if meshharbor_core::guards::is_platform_admin(&state.core, controller_user_id) {
+    if management_consent::legacy_operator(&state.fleet, agent_id, controller_user_id).await {
         return ResumeGate::Allow {
             max_duration: None,
             org_session_cap: None,
@@ -1888,7 +2048,7 @@ pub(crate) async fn resume_gate(
             None
         },
     };
-    if agent.owner_user_id == controller_user_id {
+    if managed || agent.owner_user_id == controller_user_id {
         return allow;
     }
     // A temporary device: only the people its invitation allows, as at a
@@ -1962,6 +2122,38 @@ pub(crate) async fn resume_gate(
 #[cfg(test)]
 mod resume_gate_tests {
     use super::*;
+
+    #[test]
+    fn managed_remote_keeps_org_and_device_feature_restrictions() {
+        use meshharbor_remote_control::models::SessionPolicy;
+
+        let allowed = operator_permissions();
+        assert!(
+            !allowed.intersects(Permissions::RECORD | Permissions::AUDIO | Permissions::PRIVACY)
+        );
+        let org = OrgPolicy::Read(SessionPolicy {
+            clipboard: FeaturePolicy::Ask,
+            ..Default::default()
+        });
+        let host = SessionPolicy {
+            files: FeaturePolicy::Off,
+            ..Default::default()
+        };
+        let (granted, audio, _) = meshharbor_mod_fleet::hub::feature_grant(
+            allowed,
+            true,
+            operator_policy(org, allowed),
+            Some(host),
+            ConsentMode::Auto,
+            true,
+        );
+        assert_eq!(granted, Permissions::VIEW | Permissions::INPUT);
+        assert!(!audio);
+        assert_eq!(
+            operator_policy(OrgPolicy::Unavailable, allowed),
+            OrgPolicy::Unavailable
+        );
+    }
 
     #[test]
     fn grant_checks_use_the_same_monitor_permissions_as_the_hub() {

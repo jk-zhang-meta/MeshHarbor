@@ -260,6 +260,7 @@ pub async fn claim_as_read(
         browser,
         crate::controller::resume_gate(
             state,
+            Some(session_id),
             row.controller_user_id,
             ctx.tenant_id,
             agent,

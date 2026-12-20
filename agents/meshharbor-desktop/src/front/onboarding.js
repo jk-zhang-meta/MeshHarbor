@@ -2385,12 +2385,12 @@
         ? t(
             'ob.join.previewHintRoles',
             { n: p.allow_role_count },
-            'Only the inviter and the selected organization roles can reach this device. This device cannot initiate connections to theirs, and you can change permissions or leave at any time.',
+            'This invitation covers the inviter and selected organization roles. You can change permissions or leave at any time.',
           )
         : t(
             'ob.join.previewHint',
             null,
-            'Only the inviter can reach this device. It cannot initiate connections to theirs, and you can change permissions or leave at any time.',
+            'This invitation covers only the inviter. You can change permissions or leave at any time.',
           );
       box.appendChild(how);
 

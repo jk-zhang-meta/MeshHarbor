@@ -28,6 +28,17 @@ pub struct BrowserProof(
     Option<String>,
     Option<(ObjectId, i64)>,
 );
+impl BrowserProof {
+    /// Compare only the original platform confirmation and home pairing.
+    /// A separate independent tenant pairing does not change this identity.
+    pub fn same_platform(&self, other: &Self, home: ObjectId) -> bool {
+        self.2.is_some() && self.2 == other.2
+            && self.1.is_some() && self.1 == other.1
+            && self.0.contains_key(&home)
+            && self.0.get(&home) == other.0.get(&home)
+    }
+}
+
 tokio::task_local! { static BROWSER: Option<BrowserProof>; }
 
 pub fn current_browser() -> Option<BrowserProof> {

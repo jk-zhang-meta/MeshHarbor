@@ -29,6 +29,12 @@ use tunnel_core::localapi::{
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
+#[path = "invite_cleanup.rs"]
+pub mod invite_cleanup;
+
+#[path = "management.rs"]
+mod management;
+
 pub const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// A cached RTT older than this is dropped from the peer view (the peer stopped
 /// answering) so the column fades to "—" rather than showing a stale number.
@@ -156,6 +162,8 @@ fn recording_unavailable() -> Response {
 /// `Arc<dyn LocalApiState>` for the listener; reads are cheap clones off a
 /// `watch` borrow + an atomic load.
 pub struct DaemonState {
+    invite_cleanup: Option<invite_cleanup::Wake>,
+    feature_transition: tokio::sync::Mutex<()>,
     node_id: Mutex<String>,
     /// Mutable so a LocalAPI rename is reflected in `status()` immediately
     /// (the server-side name still updates on the next reconnect's hello).
@@ -570,6 +578,8 @@ impl DaemonState {
         rtt_cache: RttCache,
     ) -> Self {
         Self {
+            invite_cleanup: None,
+            feature_transition: tokio::sync::Mutex::new(()),
             node_id: Mutex::new(node_id),
             name: Mutex::new(name),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -612,6 +622,11 @@ impl DaemonState {
     }
 
     /// Override the concurrent `SubscribeEvents` subscriber cap (default: 8).
+    pub fn with_invite_cleanup(mut self, wake: invite_cleanup::Wake) -> Self {
+        self.invite_cleanup = Some(wake);
+        self
+    }
+
     pub fn with_event_admission(mut self, admission: EventAdmission) -> Self {
         self.event_admission = admission;
         self
@@ -4114,6 +4129,35 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn management_status(&self) -> Response {
+        self.management_view(None).await
+    }
+
+    async fn set_management(
+        &self,
+        agent_id: &str,
+        tenant_id: &str,
+        server_url: &str,
+        revision: &str,
+        enabled: bool,
+    ) -> Response {
+        if enabled && self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let _guard = self.feature_transition.lock().await;
+        self.management_view(Some(management::Change {
+            agent_id, tenant_id, server_url, revision, enabled,
+        })).await
+    }
+
+    async fn join_managed(&self, code: &str, device_name: &str, server: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let _guard = self.feature_transition.lock().await;
+        self.accept_management(code, device_name, server).await
+    }
+
     async fn join_invite(
         &self,
         code: &str,
@@ -4638,6 +4682,7 @@ impl LocalApiState for DaemonState {
     ) -> Response {
         // On a receive-only host, local owners may narrow or revoke invitation
         // features, but widening is strictly forbidden while contained.
+        let _transition = self.feature_transition.lock().await;
         let allow_widen = allow_widen && !self.is_receive_only();
         const WIDEN_ADMIN_REQUIRED: &str = "Administrator rights are required to enable additional invitation permissions on a system-installed device.";
         use meshharbor_node_core::device_invite;
@@ -4857,8 +4902,16 @@ impl LocalApiState for DaemonState {
                 };
             }
 
+            // A stale "Save / retry" button may race the daemon completing this same
+            // revision. Never start another revocation if the saved choices still match.
             let (revision, mut revocation_pending) =
-                if let Some(rev) = grant.matching_pending_revision(&selected) {
+                if expected_revision == Some(grant.features_revision)
+                    && grant.features_revision > 0
+                    && !grant.revocation_pending
+                    && grant.features.as_ref() == Some(&selected)
+                {
+                    (grant.features_revision, false)
+                } else if let Some(rev) = grant.matching_pending_revision(&selected) {
                     (rev, true)
                 } else {
                     match device_invite::set_features(
@@ -4872,6 +4925,12 @@ impl LocalApiState for DaemonState {
                     {
                         Ok(pair) => pair,
                         Err(e) => {
+                            // The server may have committed before the response
+                            // or its host-family update failed. Only a fresh,
+                            // authenticated pending revision can trigger cleanup.
+                            if let Some(next) = grant.features_revision.checked_add(1) {
+                                self.schedule_invite_cleanup(&server, &aid, invite_id, next);
+                            }
                             return Response::Error {
                                 message: format!("{e:#}"),
                             };
@@ -4887,6 +4946,9 @@ impl LocalApiState for DaemonState {
             let mut pre_recorded_cleanup: Option<device_invite::PendingInviteCleanup> = None;
 
             if revocation_pending {
+                // Even if this operation fails partway, the host will recheck this
+                // exact revision. A successful save/ACK leaves nothing to retry.
+                self.schedule_invite_cleanup(&server, &aid, invite_id, revision);
                 let (ssh, exec, service) = tokio::join!(
                     crate::ssh::close_all_and_wait(),
                     crate::exec::shared().close_all_and_wait(),
@@ -4925,7 +4987,22 @@ impl LocalApiState for DaemonState {
                 // daemon before a reload-requiring capability/overlay change
                 // has been applied by the replacement daemon confirming
                 // `AccessReady`.
-                if self.feature_edit_requires_reload(&aid, primary, grant.features.as_ref(), &selected)
+                // A retry sees the saved selection in both the live grant and
+                // the refreshed marker, even if the first close failed before
+                // recording a deferred ACK. Neither proves it was applied.
+                let needs_replacement = if grant.revocation_pending {
+                    grant.matching_pending_revision(&selected) != Some(revision)
+                        || !self.manual_retry_applied(&server, &aid, primary, &token, grant).await
+                } else {
+                    self.feature_edit_requires_reload(&aid, primary, grant.features.as_ref(), &selected)
+                };
+                if needs_replacement
+                    || device_invite::load_pending_feature_acks(path).iter().any(|ack| {
+                        ack.agent_id == aid
+                            && ack.server_url == server
+                            && ack.invite_id == invite_id
+                            && ack.expected_revision == revision
+                    })
                 {
                     if let Err(e) = device_invite::record_pending_feature_ack(
                         path,
@@ -8294,7 +8371,8 @@ pub async fn reconcile_pending_feature_acks(
 
 /// Long-running startup reconciler task for `main.rs`: retries transiently
 /// failed deferred ACKs on exponential backoff until all clear or shutdown fires.
-pub async fn run_pending_feature_acks_reconciler(
+async fn run_pending_feature_acks_reconciler(
+    startup: Vec<meshharbor_node_core::device_invite::PendingFeatureAck>,
     state: Arc<dyn LocalApiState>,
     config_path: std::path::PathBuf,
     write_lock: crate::config::WriteLock,
@@ -8306,12 +8384,19 @@ pub async fn run_pending_feature_acks_reconciler(
         if *shutdown.borrow() {
             return;
         }
-        let has_retryable = reconcile_pending_feature_acks_once(
+        // An older retry may still be asleep when this daemon writes a new
+        // deferred ACK. Only records inherited at boot may pass this barrier.
+        let pending = meshharbor_node_core::device_invite::load_pending_feature_acks(&config_path)
+            .into_iter()
+            .filter(|ack| startup.contains(ack))
+            .collect();
+        let has_retryable = reconcile_feature_acks_from(
             state.clone(),
             config_path.clone(),
             write_lock.clone(),
             restart.clone(),
             shutdown.clone(),
+            pending,
         )
         .await;
         if !has_retryable {
@@ -8336,11 +8421,22 @@ pub async fn reconcile_pending_feature_acks_once(
     config_path: std::path::PathBuf,
     write_lock: crate::config::WriteLock,
     restart: Option<RestartHandle>,
+    shutdown: watch::Receiver<bool>,
+) -> bool {
+    let pending = meshharbor_node_core::device_invite::load_pending_feature_acks(&config_path);
+    reconcile_feature_acks_from(state, config_path, write_lock, restart, shutdown, pending).await
+}
+
+async fn reconcile_feature_acks_from(
+    state: Arc<dyn LocalApiState>,
+    config_path: std::path::PathBuf,
+    write_lock: crate::config::WriteLock,
+    restart: Option<RestartHandle>,
     mut shutdown: watch::Receiver<bool>,
+    pending: Vec<meshharbor_node_core::device_invite::PendingFeatureAck>,
 ) -> bool {
     use meshharbor_node_core::device_invite;
 
-    let pending = device_invite::load_pending_feature_acks(&config_path);
     if pending.is_empty() {
         return false;
     }
@@ -8416,7 +8512,9 @@ pub async fn reconcile_pending_feature_acks_once(
             crate::config::read_if_present(&config_path).and_then(|c| {
                 config_enrollments(&c)
                     .into_iter()
-                    .find(|(_, _, _, aid, _, _)| aid == &ack.agent_id)
+                    .find(|(_, server, _, aid, _, _)| {
+                        aid == &ack.agent_id && server == &ack.server_url
+                    })
                     .map(|(_, server, _, _, token, primary)| (server, token, primary))
             })
         };
@@ -9475,6 +9573,93 @@ async fn link_history_for_config(config_path: &std::path::Path) {
     }
 }
 
+/// The caller holds the configuration file lock. A temporary credential
+/// always has its matching marker before becoming the runnable identity.
+fn persist_invitation(
+    config_path: &std::path::Path,
+    agent_id: &str,
+    primary: bool,
+    server: &str,
+    redeemed: &meshharbor_node_core::device_invite::Redeemed,
+    next_cfg_to_save: Option<(&crate::config::AgentConfig, &'static str)>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use meshharbor_node_core::device_invite;
+
+    let now_ms = unix_now_ms() as i64;
+    let prev_marker = device_invite::marker_for(config_path, agent_id, primary);
+    let prev_primary_legacy = if primary {
+        device_invite::read_markers(config_path).remove(device_invite::PRIMARY_KEY)
+    } else {
+        None
+    };
+    let mut info = prev_marker.clone().unwrap_or(device_invite::TemporaryInfo {
+        access_until_ms: 0,
+        inviter: redeemed.inviter.clone(),
+        org: redeemed.org.clone(),
+        grants: Vec::new(),
+    });
+    info.grants
+        .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
+    info.grants.push(device_invite::GrantInfo {
+        invite_id: redeemed.invite_id.clone(),
+        inviter: redeemed.inviter.clone(),
+        org: redeemed.org.clone(),
+        access_until_ms: redeemed.access_until_ms,
+        features: redeemed.features,
+        features_revision: redeemed.features_revision,
+        revocation_pending: false,
+    });
+    info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
+
+    // Persist the temporary marker BEFORE writing any guest credential
+    // into config.toml so a crash or marker write failure can never
+    // leave an unmarked guest credential that boots as personal.
+    device_invite::write_marker_for(config_path, agent_id, primary, Some(&info))
+        .context("recording the temporary invitation marker")?;
+
+    if let Some((cfg, save_label)) = next_cfg_to_save
+        && let Err(e) = crate::config::save(&config_path.to_path_buf(), cfg)
+    {
+        let _ = device_invite::write_marker_for(
+            config_path,
+            agent_id,
+            primary,
+            prev_marker.as_ref(),
+        );
+        if let Some(legacy_info) = prev_primary_legacy.as_ref() {
+            let _ = device_invite::write_marker_for(
+                config_path,
+                device_invite::PRIMARY_KEY,
+                false,
+                Some(legacy_info),
+            );
+        }
+        return Err(e).context(save_label);
+    }
+
+    if !redeemed.invite_id.is_empty()
+        && let Err(e) = device_invite::append_history(
+            config_path,
+            device_invite::HistoryEntry {
+                invite_id: redeemed.invite_id.clone(),
+                proof: redeemed.device_proof.clone(),
+                server_url: server.to_owned(),
+                tenant_id: redeemed.tenant_id.clone(),
+                agent_id: agent_id.to_owned(),
+                org: redeemed.org.clone(),
+                inviter: redeemed.inviter.clone(),
+                access_until_ms: redeemed.access_until_ms,
+                accepted_at_ms: now_ms,
+                promoted_permanent: false,
+            },
+        )
+    {
+        tracing::warn!(error = %e, "join: could not record the invitation in the history");
+    }
+    Ok(())
+}
+
 /// Redeem and apply a temporary invitation against `config_path` (used by both
 /// LocalAPI `Request::JoinInvite` and the offline `meshharbord join` fallback).
 ///
@@ -9837,58 +10022,10 @@ pub async fn join_invite_at_config(
                     (aid, primary, None, next_cfg, false, false)
                 };
 
-                let now_ms = unix_now_ms() as i64;
-                let prev_marker = device_invite::marker_for(config_path, &agent_id, primary);
-                let prev_primary_legacy = if primary {
-                    device_invite::read_markers(config_path).remove(device_invite::PRIMARY_KEY)
-                } else {
-                    None
-                };
-                let mut info = prev_marker.clone().unwrap_or(device_invite::TemporaryInfo {
-                    access_until_ms: 0,
-                    inviter: redeemed.inviter.clone(),
-                    org: redeemed.org.clone(),
-                    grants: Vec::new(),
-                });
-                info.grants
-                    .retain(|g| g.invite_id != redeemed.invite_id && !g.invite_id.is_empty());
-                info.grants.push(device_invite::GrantInfo {
-                    invite_id: redeemed.invite_id.clone(),
-                    inviter: redeemed.inviter.clone(),
-                    org: redeemed.org.clone(),
-                    access_until_ms: redeemed.access_until_ms,
-                    features: redeemed.features,
-                    features_revision: redeemed.features_revision,
-                    revocation_pending: false,
-                });
-                info.access_until_ms = info.access_until_ms.max(redeemed.access_until_ms);
-
-                // Persist the temporary marker BEFORE writing any guest credential
-                // into config.toml so a crash or marker write failure can never
-                // leave an unmarked guest credential that boots as personal.
-                device_invite::write_marker_for(config_path, &agent_id, primary, Some(&info))
-                    .context("recording the temporary invitation marker")?;
-
-                if let Some((ref cfg, save_label)) = next_cfg_to_save
-                    && let Err(e) = crate::config::save(&config_path.to_path_buf(), cfg)
-                {
-                    let _ = device_invite::write_marker_for(
-                        config_path,
-                        &agent_id,
-                        primary,
-                        prev_marker.as_ref(),
-                    );
-                    if let Some(legacy_info) = prev_primary_legacy.as_ref() {
-                        let _ = device_invite::write_marker_for(
-                            config_path,
-                            device_invite::PRIMARY_KEY,
-                            false,
-                            Some(legacy_info),
-                        );
-                    }
-                    return Err(e).context(save_label);
-                }
-
+                persist_invitation(
+                    config_path, &agent_id, primary, &server, &redeemed,
+                    next_cfg_to_save.as_ref().map(|(cfg, label)| (cfg, *label)),
+                )?;
                 if is_fresh_primary {
                     crate::notify::clear_attention();
                 }
@@ -9907,25 +10044,6 @@ pub async fn join_invite_at_config(
                     }
                 }
 
-                if !redeemed.invite_id.is_empty()
-                    && let Err(e) = device_invite::append_history(
-                        config_path,
-                        device_invite::HistoryEntry {
-                            invite_id: redeemed.invite_id.clone(),
-                            proof: redeemed.device_proof.clone(),
-                            server_url: server.clone(),
-                            tenant_id: redeemed.tenant_id.clone(),
-                            agent_id: agent_id.clone(),
-                            org: redeemed.org.clone(),
-                            inviter: redeemed.inviter.clone(),
-                            access_until_ms: redeemed.access_until_ms,
-                            accepted_at_ms: now_ms,
-                            promoted_permanent: false,
-                        },
-                    )
-                {
-                    tracing::warn!(error = %e, "join: could not record the invitation in the history");
-                }
                 Ok((
                     agent_id,
                     spawned_secondary,
@@ -10254,12 +10372,12 @@ mod tests {
     // Reload/retirement deliberately leaves admission closed until the process
     // restarts. Tests share a process, so restore normal admission after their
     // assertions and before releasing the lock to the next test.
-    struct ReloadAdmissionGuard {
+    pub(super) struct ReloadAdmissionGuard {
         _lock: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl ReloadAdmissionGuard {
-        async fn acquire() -> Self {
+        pub(super) async fn acquire() -> Self {
             Self {
                 _lock: SHARED_ADMISSION_TEST_LOCK.lock().await,
             }

@@ -694,6 +694,21 @@ pub async fn probe_self_auth(server: &str, agent_token: &str) -> SelfAuthProbe {
 /// `GET /api/agent/self/temporary`. `Ok(None)` = an ordinary enrollment (or a
 /// server without the feature); `Err` = no answer.
 pub async fn self_status(server: &str, agent_token: &str) -> Result<Option<TemporaryInfo>> {
+    Ok(self_status_with_cleanup(server, agent_token).await?.0)
+}
+
+/// A historical invitation for the same physical host. It conveys no access
+/// and must never be persisted as a grant of the current enrollment.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PendingCleanupRevision {
+    pub invite_id: String,
+    pub features_revision: u32,
+}
+
+pub async fn self_status_with_cleanup(
+    server: &str,
+    agent_token: &str,
+) -> Result<(Option<TemporaryInfo>, Vec<PendingCleanupRevision>)> {
     let resp = client()?
         .get(format!("{}/api/agent/self/temporary", base(server)))
         .bearer_auth(agent_token)
@@ -701,14 +716,24 @@ pub async fn self_status(server: &str, agent_token: &str) -> Result<Option<Tempo
         .await
         .context("GET /api/agent/self/temporary")?;
     if resp.status().as_u16() == 404 {
-        return Ok(None); // a server older than the feature
+        return Ok((None, Vec::new())); // a server older than the feature
     }
     if !resp.status().is_success() {
         bail!("self/temporary answered {}", resp.status());
     }
     let v: serde_json::Value = resp.json().await.context("self/temporary body")?;
-    if v.get("temporary").and_then(|t| t.as_bool()) != Some(true) {
-        return Ok(None);
+    let pending: Vec<PendingCleanupRevision> = v.get("pending_cleanups")
+        .map(|rows| serde_json::from_value(rows.clone()))
+        .transpose()
+        .context("invalid cleanup revisions")?
+        .unwrap_or_default();
+    if pending.len() > 100 {
+        bail!("too many pending cleanup revisions");
+    }
+    match v.get("temporary").and_then(|t| t.as_bool()) {
+        Some(false) => return Ok((None, pending)),
+        Some(true) => {}
+        None => bail!("missing temporary status"),
     }
     let s = |k: &str| v.get(k).and_then(|t| t.as_str()).unwrap_or("").to_string();
     let grants = v
@@ -716,7 +741,7 @@ pub async fn self_status(server: &str, agent_token: &str) -> Result<Option<Tempo
         .cloned()
         .and_then(|g| serde_json::from_value::<Vec<GrantInfo>>(g).ok())
         .unwrap_or_default();
-    Ok(Some(TemporaryInfo {
+    Ok((Some(TemporaryInfo {
         access_until_ms: v
             .get("access_until_ms")
             .and_then(|t| t.as_i64())
@@ -724,7 +749,7 @@ pub async fn self_status(server: &str, agent_token: &str) -> Result<Option<Tempo
         inviter: s("inviter"),
         org: s("org"),
         grants,
-    }))
+    }), pending))
 }
 
 /// `POST /api/agent/self/temporary/{id}/leave` — leave ONE invitation.

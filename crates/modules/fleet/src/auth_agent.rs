@@ -209,6 +209,11 @@ pub async fn authenticate_for_renewal(
         Some(claims.generation),
     )
     .await?;
+    // A legacy rollback may accept an old token for ordinary requests.
+    // Never exchange it for a credential of a different enrollment.
+    if claims.generation != agent.token_gen {
+        return Err(ApiError::Unauthorized("Device enrollment changed".into()));
+    }
     Ok(AuthAgent {
         agent_id,
         tenant_id,
@@ -382,8 +387,11 @@ pub async fn accepted_agent(
     }
 
     // FR-103 — after the row check, so a removed device hears "deleted".
+    let check_generation = fleet.settings.rc.token_generation_check
+        || (generation.is_some_and(|g| g != agent.token_gen)
+            && crate::management_consent::has_history(fleet, agent_id).await?);
     if let Some(reason) = generation.and_then(|g| {
-        generation_refusal(g, agent.token_gen, fleet.settings.rc.token_generation_check)
+        generation_refusal(g, agent.token_gen, check_generation)
     }) {
         tracing::info!(
             %agent_id, %tenant_id, reason, row_gen = agent.token_gen,

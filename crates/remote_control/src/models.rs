@@ -1160,6 +1160,8 @@ pub enum RpcCap {
     SharedSessionLease,
     /// Typed single-use embedded SSH stream, no generic forwarding.
     SharedSshStream,
+    /// Can wake the host's authenticated invitation cleanup reconciler.
+    InviteCleanupRetry,
     /// MeshHarbor — `rc:accounts.request`: the device lists its login accounts
     /// and creates one for an SSH share (Linux and macOS).
     LocalAccounts,
@@ -1276,6 +1278,7 @@ impl RpcCap {
             Self::PeerAuth => "peer-auth",
             Self::SharedSessionLease => "shared-session-lease-v1",
             Self::SharedSshStream => "shared-ssh-stream-v1",
+            Self::InviteCleanupRetry => "invite-cleanup-retry",
             Self::LocalAccounts => "local-accounts-v1",
             Self::RcResume => "rc-resume",
             Self::Gpu => "gpu",
@@ -1287,7 +1290,7 @@ impl RpcCap {
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 39] = [
+    pub const ALL: [RpcCap; 40] = [
         Self::DeviceNameSync,
         Self::OrganizationNameAlias,
         Self::Exec,
@@ -1314,6 +1317,7 @@ impl RpcCap {
         Self::PeerAuth,
         Self::SharedSessionLease,
         Self::SharedSshStream,
+        Self::InviteCleanupRetry,
         Self::LocalAccounts,
         Self::ManagedForward,
         Self::ManagedForwardNft,
@@ -5126,6 +5130,12 @@ pub enum SshDenyReason {
     DeviceDisabled,
     /// Gate 3 — the caller isn't in the device's allowed users/roles.
     CallerNotAllowed,
+    /// The authenticated host still needs to acknowledge a prior access change.
+    InviteCleanupPending,
+    /// The origin or paired browser does not have an SSH management grant.
+    ManagementSourceDenied,
+    /// The effective authorization changed during admission.
+    SshPolicyRecheck,
     /// The originating device isn't blessed with `can_originate`.
     OriginNotAllowed,
     /// The agent doesn't advertise the `ssh` RPC capability — an older build,
@@ -5206,6 +5216,9 @@ impl SshDenyReason {
             Self::NoPermission => "you do not have the SSH_DEVICE permission in this organization",
             Self::DeviceDisabled => "this device does not accept SSH sessions (its policy is off)",
             Self::CallerNotAllowed => "this device's policy does not list you as an allowed caller",
+            Self::InviteCleanupPending => "This device is finishing a previous invitation change. The device must confirm cleanup before SSH can start.",
+            Self::ManagementSourceDenied => "Start SSH from an authorized management device or its paired browser.",
+            Self::SshPolicyRecheck => "Access changed while SSH was starting. Retry with the current policy.",
             Self::OriginNotAllowed => {
                 "the device you are calling from is not permitted to originate SSH sessions"
             }
@@ -9909,6 +9922,7 @@ mod tests {
     /// deliberate edit here.
     #[test]
     fn rpc_cap_wire_strings_are_locked() {
+        assert_eq!(RpcCap::InviteCleanupRetry.wire(), "invite-cleanup-retry");
         assert_eq!(RpcCap::Exec.wire(), "exec");
         assert_eq!(RpcCap::Originate.wire(), "originate");
         assert_eq!(RpcCap::Ssh.wire(), "ssh");

@@ -117,6 +117,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/self/management",
+      "methods": "GET,HEAD,POST"
+    },
+    {
       "path": "/api/agent/self/mesh",
       "methods": "GET,HEAD"
     },
@@ -341,6 +345,26 @@
       "methods": "POST"
     },
     {
+      "path": "/api/native/managed-devices",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/native/managed-devices/offer",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/native/managed-devices/redeem",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/native/managed-devices/{request_id}/cancel",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/native/managed-devices/{request_id}/poll",
+      "methods": "POST"
+    },
+    {
       "path": "/api/native/session/revoke",
       "methods": "POST"
     },
@@ -399,6 +423,18 @@
     {
       "path": "/api/platform/access",
       "methods": "DELETE,GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/invite-cleanup-retry",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/platform/managed-devices",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/platform/managed-devices/{request_id}/decision",
+      "methods": "POST"
     },
     {
       "path": "/api/public-ingress/edges",
@@ -6708,6 +6744,7 @@
     "rc:rpc.exec",
     "rc:rpc.cancel",
     "rc:ssh.grant",
+    "rc:invite.cleanup_retry",
     "rc:ssh.revoke",
     "rc:ssh.response",
     "rc:bulk_v3.revalidate_result",

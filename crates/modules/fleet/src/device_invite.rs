@@ -61,6 +61,8 @@ use std::time::{Duration, Instant};
 
 use crate::FleetState;
 
+pub mod managed_redeem;
+
 /// PostgreSQL table; its indexes are declared in `FleetModule::indexes`.
 pub const COLLECTION: &str = "device_invites";
 
@@ -2099,6 +2101,7 @@ pub async fn bind(
         .await,
     )?;
     if r.rows_affected() == 1 {
+        crate::management_consent::bind(state, &mut tx, invite_id, agent_id).await?;
         storage(tx.commit().await)?;
         invalidate_invite_cache(state).await;
         Ok(true)
@@ -2375,11 +2378,39 @@ async fn cached_member_role_ids(
         .map_err(|_| ApiError::ServiceUnavailable("Could not verify invitation roles".into()))
 }
 
+/// Dedicated management receipts must not become ordinary permissions for
+/// the operator's personal account, a role or a later share recipient. Other
+/// independently accepted invitations on the same device keep their scope.
+async fn ordinary_grants(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<Vec<DeviceInviteRow>, ApiError> {
+    let mut rows = live_for_agent(state, agent_id).await?;
+    if !rows.is_empty() {
+        let dedicated: Vec<ObjectId> = storage(
+            sqlx::query_scalar(
+                "SELECT i.id FROM device_invites i
+                 JOIN managed_intake_requests r ON r.invite_id=i.id AND r.state='consumed'
+                 WHERE i.agent_id=$1",
+            )
+            .bind(agent_id)
+            .fetch_all(state.core.db.pool())
+            .await,
+        )?;
+        for row in &mut rows {
+            if dedicated.contains(&row.id) {
+                row.features = Some(DeviceAccessFeatures::none());
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// The host's ceiling for THIS caller. Never union another inviter's rights.
 /// None means an ordinary device with no selected access profile. Legacy
 /// invitations retain their old service gates; they do not enable services.
-/// Platform admins bypass personal-access and temporary-invite caller ceilings
-/// so they retain full operational control over active devices.
+/// This path has no proof of the initiating device. In a configured domain
+/// above-policy access is therefore checked only by direct service handlers.
 pub async fn features_for_caller(
     state: &FleetState,
     agent_id: ObjectId,
@@ -2388,11 +2419,11 @@ pub async fn features_for_caller(
     if host_revocation_pending(state, agent_id).await? {
         return Ok(Some(DeviceAccessFeatures::none()));
     }
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, user_id);
+    let is_padmin = crate::management_consent::legacy_operator(state, agent_id, user_id).await;
     if is_padmin {
         return Ok(None);
     }
-    let rows = live_for_agent(state, agent_id).await?;
+    let rows = ordinary_grants(state, agent_id).await?;
     if rows.is_empty() {
         if grant_for_agent(state, agent_id).await?.is_some() {
             return Ok(Some(DeviceAccessFeatures::none()));
@@ -2498,9 +2529,9 @@ pub async fn features_for_shared_grant(
     {
         return Ok(Some(DeviceAccessFeatures::none()));
     }
-    let rows = live_for_agent(state, agent_id).await?;
+    let rows = ordinary_grants(state, agent_id).await?;
     if !rows.is_empty() {
-    let roles = cached_member_role_ids(state, rows[0].tenant_id, grant_owner_user_id).await?;
+        let roles = cached_member_role_ids(state, rows[0].tenant_id, grant_owner_user_id).await?;
         return Ok(resolve_shared_grant_features(
             false,
             &rows,
@@ -2588,7 +2619,7 @@ pub async fn invite_consent_mode(
     if host_revocation_pending(state, agent_id).await? {
         return Ok(ConsentMode::Prompt);
     }
-    let rows = live_for_agent(state, agent_id).await?;
+    let rows = ordinary_grants(state, agent_id).await?;
     if rows.is_empty() {
         return Ok(ConsentMode::Prompt);
     }
@@ -2619,7 +2650,7 @@ pub async fn invite_consent_mode_for_share(
     {
         return Ok(ConsentMode::Prompt);
     }
-    let rows = live_for_agent(state, agent_id).await?;
+    let rows = ordinary_grants(state, agent_id).await?;
     if rows.is_empty() {
         return Ok(ConsentMode::Prompt);
     }
@@ -2758,6 +2789,19 @@ pub async fn authorization_epoch(
     state: &FleetState,
     agent_id: ObjectId,
 ) -> Result<String, ApiError> {
+    Ok(authorization_snapshot(state, agent_id).await?.epoch)
+}
+
+pub struct AuthorizationSnapshot {
+    pub epoch: String,
+    pub cleanup_pending: bool,
+}
+
+/// Return the refusal cause and the launch fence from the same proof family.
+pub async fn authorization_snapshot(
+    state: &FleetState,
+    agent_id: ObjectId,
+) -> Result<AuthorizationSnapshot, ApiError> {
     let (identities, rows) = host_family(state, agent_id).await?;
     if identities.is_empty() {
         return Err(ApiError::NotFound("No such device".into()));
@@ -2773,11 +2817,22 @@ pub async fn authorization_epoch(
         "active": row.state == STATE_ENROLLED && row.access_until > now,
         "hosts": row.hosts.iter().map(|host| (host.agent_id.to_hex(), host.tenant_id.to_hex())).collect::<Vec<_>>()
     })).collect();
-    Ok(hash_secret(
+    let epoch = hash_secret(
         "device-access-epoch",
         &serde_json::to_string(&snapshot)
             .map_err(|_| ApiError::Internal("Could not encode authorization epoch".into()))?,
-    ))
+    );
+    // Preserve existing service fences on registrations that never opted in.
+    let consent = crate::management_consent::epoch(state, agent_id).await?;
+    let epoch = if consent.is_empty() {
+        epoch
+    } else {
+        hash_secret("device-consent-epoch", &format!("{epoch}:{consent}"))
+    };
+    Ok(AuthorizationSnapshot {
+        epoch,
+        cleanup_pending: rows.iter().any(|r| r.revocation_pending || r.activation_pending),
+    })
 }
 
 fn validate_service_pending_target(
@@ -2862,6 +2917,9 @@ pub async fn stored_service_epoch_current(
     }
     // Backward-compatible ordinary requests may predate epochs. Once a host
     // selection changed, no unversioned request may pass, irrespective of clocks.
+    if !crate::management_consent::epoch(state, agent_id).await?.is_empty() {
+        return Ok(false);
+    }
     let (identities, _) = host_family(state, agent_id).await?;
     if identities.is_empty() {
         return Ok(false);
@@ -3155,9 +3213,13 @@ pub async fn self_features_ack(
     let target = row
         .agent_id
         .ok_or_else(|| ApiError::Conflict("Invitation is not enrolled".into()))?;
-    // Complete a strict frozen-map pass before lifting the persisted barrier.
-    // Retry reads authoritative storage, never a stale success cached in memory.
-    refan_host_family(&state, target).await?;
+    // Start from the authenticated host. The former temporary registration
+    // may already be gone, in which case it cannot anchor a family lookup.
+    // The proven replacement still sees the entire family in both phases.
+    // An idempotent ACK must not invalidate a working network a second time.
+    if row.revocation_pending || row.activation_pending {
+        refan_host_family(&state, host.agent_id).await?;
+    }
     if row.revocation_pending {
         let mut tx = storage(pool.begin().await)?;
         let staged = storage(
@@ -3237,7 +3299,7 @@ pub async fn self_features_ack(
     if row.revocation_pending || row.activation_pending {
         // Failure at any read/fan/publication leaves activation_pending durable.
         // No compensation write is required to preserve the retry barrier.
-        refan_host_family(&state, target).await?;
+        refan_host_family(&state, host.agent_id).await?;
         let mut tx = storage(pool.begin().await)?;
         let committed = storage(
             sqlx::query(
@@ -3292,7 +3354,9 @@ pub async fn self_features_ack(
         // too so enrollment_removed describes this response, not a future task.
         settle_device(&state, row.tenant_id, target, REASON_EXPIRED).await?;
     }
-    let enrollment_removed = match state.agents.find_by_id(target).await {
+    // This field refers to the caller's enrollment, never a historical one
+    // whose proof that caller retained after a fresh login.
+    let enrollment_removed = host.agent_id == target && match state.agents.find_by_id(target).await {
         Ok(agent) => agent.deleted_at.is_some(),
         Err(meshharbor_services::dao::base::DaoError::NotFound) => true,
         Err(e) => return Err(e.into()),
@@ -3800,13 +3864,34 @@ pub async fn self_view(
         .map(|r| storage(row_from_pg(r)))
         .collect::<Result<_, _>>()?;
 
+    // An ended invitation may outlive its original registration. Reveal only
+    // the opaque revision necessary for cleanup to a proof-linked host, never
+    // treating that row as a live grant or matching on a name or account.
+    let pending_cleanups: Vec<Value> = storage(
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('invite_id', i.id, 'features_revision', i.features_revision)
+             FROM device_invites i
+             WHERE i.state='ended' AND i.ended_at IS NOT NULL AND i.agent_id<>$1
+               AND i.features_revision>0 AND (i.revocation_pending OR i.activation_pending)
+               AND NOT i.removal_pending
+               AND (i.staged_agent_id IS NULL OR (i.converted AND i.staged_agent_id=i.agent_id))
+               AND i.hosts @> jsonb_build_array(jsonb_build_object('agent_id', $1::text, 'tenant_id', $2::text))
+               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=i.agent_id AND a.deleted_at IS NULL)
+             ORDER BY i.id LIMIT 100"
+        )
+        .bind(agent.agent_id)
+        .bind(agent.tenant_id)
+        .fetch_all(state.core.db.pool())
+        .await,
+    )?;
+
     // No live grant but an end still settling: still temporary (the device
     // keeps its marker, so the removal that follows is a planned end).
     let Some(g) = (match TemporaryGrant::of(&rows) {
         Some(g) => Some(g),
         None => grant_for_agent(&state, agent.agent_id).await?,
     }) else {
-        return Ok(Json(json!({ "temporary": false })));
+        return Ok(Json(json!({ "temporary": false, "pending_cleanups": pending_cleanups })));
     };
     let org = org_display(&state, agent.tenant_id).await;
     let mut grants = Vec::new();
@@ -3828,6 +3913,7 @@ pub async fn self_view(
         "inviter": inviter_display(&state, g.inviter_user_id).await,
         "org": org,
         "grants": grants,
+        "pending_cleanups": pending_cleanups,
     })))
 }
 

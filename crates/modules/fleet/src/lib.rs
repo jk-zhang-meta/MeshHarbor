@@ -68,6 +68,9 @@ pub mod consent;
 pub mod consent_consumer;
 pub mod ctrl;
 pub mod device_invite;
+pub mod invite_cleanup_retry;
+pub mod managed_intake;
+pub mod management_consent;
 pub mod device_login;
 pub mod device_move;
 pub mod enroll_key;
@@ -103,6 +106,7 @@ pub use hub::Hub;
 /// process-wide 5 s batched admission reconciler.
 #[derive(Clone, Debug)]
 pub struct LiveAgentAdmission {
+    pub invite_cleanup_retry: bool,
     pub conn_id: String,
     pub tenant_id: ObjectId,
     pub owner_user_id: ObjectId,
@@ -892,6 +896,12 @@ impl Module for FleetState {
                 get(name_sync::get_self).post(name_sync::propose),
             )
             // Temporary devices — the device's own deadline and inviter.
+            .route(
+                "/self/management",
+                get(management_consent::get)
+                    .post(management_consent::set)
+                    .layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
             .route("/self/temporary", get(device_invite::self_view))
             .route(
                 "/self/temporary/{invite_id}/features",
@@ -1036,6 +1046,33 @@ impl Module for FleetState {
             .route(
                 "/native/device-login/exchange",
                 post(device_login::exchange).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route("/platform/managed-devices", get(managed_intake::list))
+            .route(
+                "/platform/managed-devices/{request_id}/decision",
+                post(managed_intake::decision).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route("/native/managed-devices/offer", get(managed_intake::offer))
+            .route(
+                "/native/managed-devices",
+                post(managed_intake::create).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/native/managed-devices/{request_id}/poll",
+                post(managed_intake::poll).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/native/managed-devices/{request_id}/cancel",
+                post(managed_intake::cancel).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/native/managed-devices/redeem",
+                post(device_invite::managed_redeem::redeem)
+                    .layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
+            .route(
+                "/platform/invite-cleanup-retry",
+                post(invite_cleanup_retry::request).layer(axum::extract::DefaultBodyLimit::max(4096)),
             )
             // Temporary devices: the inviter's create / list / revoke, and the
             // device's anonymous redemption of the code.

@@ -23,9 +23,21 @@ use meshharbor_db::{
     sqlx::{self, Row, postgres::PgRow},
 };
 use meshharbor_id::ObjectId;
-use meshharbor_remote_control::models::SshAuditEvent;
+use meshharbor_remote_control::models::{SshAuditEvent, SshDenyReason};
 
 use super::base::{DaoResult, PaginatedResult, PaginationParams, PgDaoHelpers, map_pg_err};
+
+// Keep the stored enum readable by 7.15 during a rolling upgrade or rollback.
+// Older readers ignore the optional detail. Only these exact refinements can
+// replace a persisted refusal, never a grant or a different denial.
+fn refusal_detail(reason: SshDenyReason) -> bool {
+    matches!(
+        reason,
+        SshDenyReason::InviteCleanupPending
+            | SshDenyReason::ManagementSourceDenied
+            | SshDenyReason::SshPolicyRecheck
+    )
+}
 
 fn row_to_event(row: PgRow) -> DaoResult<SshAuditEvent> {
     let id: ObjectId = row.try_get("id").map_err(map_pg_err)?;
@@ -41,7 +53,14 @@ fn row_to_event(row: PgRow) -> DaoResult<SshAuditEvent> {
         obj.insert("user_id".to_string(), serde_json::to_value(user_id)?);
         obj.insert("at".to_string(), serde_json::to_value(at)?);
     }
+    let detail = payload
+        .get("denial_detail")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|r| refusal_detail(*r));
     let mut event: SshAuditEvent = PgDaoHelpers::from_jsonb(payload)?;
+    if event.denied == Some(SshDenyReason::CallerNotAllowed) && detail.is_some() {
+        event.denied = detail;
+    }
     event.id = Some(id);
     event.tenant_id = tenant_id;
     event.agent_id = agent_id;
@@ -63,7 +82,11 @@ impl SshAuditDao {
         let id = event.id.unwrap_or_else(ObjectId::new);
         let mut stored = event;
         stored.id = Some(id);
-        let payload = PgDaoHelpers::to_jsonb(&stored)?;
+        let mut payload = PgDaoHelpers::to_jsonb(&stored)?;
+        if let Some(reason) = stored.denied.filter(|r| refusal_detail(*r)) {
+            payload["denied"] = serde_json::to_value(SshDenyReason::CallerNotAllowed)?;
+            payload["denial_detail"] = serde_json::to_value(reason)?;
+        }
 
         sqlx::query(
             "INSERT INTO ssh_audit (id, tenant_id, agent_id, user_id, at, payload) \

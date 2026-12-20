@@ -6,7 +6,12 @@ use std::{sync::Arc, time::Duration};
 
 use meshharbor_core::grants::{self, BrowserProof};
 use meshharbor_id::ObjectId;
-use meshharbor_remote_control::{models::EndReason, permissions::Permissions};
+use meshharbor_mod_fleet::{device_invite, management_consent};
+use meshharbor_remote_control::{
+    models::{AgentStatus, EndReason, FeaturePolicy},
+    permissions::Permissions,
+    session::FileChildPolicySnapshot,
+};
 
 use crate::RemoteState;
 
@@ -22,6 +27,117 @@ pub(crate) struct Binding {
     user: ObjectId,
     agent: ObjectId,
     browser: Option<BrowserProof>,
+    operator: Option<Operator>,
+}
+
+/// A device's management consent is separate from the browser's platform
+/// confirmation. Pin both to the admission. A later opt-in starts a new
+/// authorization epoch and cannot revive a session from a previous one.
+#[derive(Clone)]
+pub(crate) struct Operator {
+    epoch: String,
+    policy: Option<FileChildPolicySnapshot>,
+    requested: Permissions,
+}
+
+impl Operator {
+    pub(crate) fn new(
+        epoch: String,
+        policy: Option<FileChildPolicySnapshot>,
+        requested: Permissions,
+    ) -> Self {
+        Self {
+            epoch,
+            policy,
+            requested,
+        }
+    }
+
+    async fn current(&self, state: &RemoteState, binding: &Binding, held: Permissions) -> bool {
+        if !self.requested.contains(held) || held.is_empty() {
+            return false;
+        }
+        let Ok(agent) = state
+            .fleet
+            .agents
+            .find_live_in_tenant(binding.tenant, binding.agent)
+            .await
+        else {
+            return false;
+        };
+        let Ok(tenant) = state.tenants.find_by_id(binding.tenant).await else {
+            return false;
+        };
+        let policy = crate::session_policy::wire(&tenant.settings.rc_session);
+        if agent.status == AgentStatus::Quarantined
+            || tenant.deleted_at.is_some()
+            || tenant.is_archived
+            || self.policy
+                != FileChildPolicySnapshot::new(
+                    tenant.security_revision(),
+                    agent.access_policy_revision(),
+                )
+            || (held.contains(Permissions::FILES) && policy.files != FeaturePolicy::On)
+            || (held.contains(Permissions::CLIPBOARD) && policy.clipboard != FeaturePolicy::On)
+        {
+            return false;
+        }
+        operator_epoch(state, binding.user, binding.agent)
+            .await
+            .is_ok_and(|epoch| epoch.as_ref() == Some(&self.epoch))
+    }
+}
+
+/// Only direct sessions may select this path. A personal browser, a share
+/// and a device's own receipt never supply platform authority.
+pub(crate) async fn operator_epoch(
+    state: &RemoteState,
+    user: ObjectId,
+    agent: ObjectId,
+) -> Result<Option<String>, Refusal> {
+    if state.settings.auth.management_domain.is_none()
+        || !grants::platform::active_for(user)
+        || !management_consent::operator(&state.fleet, agent, user, None).await
+    {
+        return Ok(None);
+    }
+    let snapshot = device_invite::authorization_snapshot(&state.fleet, agent)
+        .await
+        .map_err(|_| Refusal::Unavailable)?;
+    if snapshot.cleanup_pending {
+        return Err(Refusal::Denied);
+    }
+    Ok(Some(snapshot.epoch))
+}
+
+/// Removing deployment configuration must never promote a device with
+/// management history back into unrestricted legacy administration.
+pub(crate) async fn managed_or_historical(state: &RemoteState, agent: ObjectId) -> bool {
+    state.settings.auth.management_domain.is_some()
+        || management_consent::has_history(&state.fleet, agent)
+            .await
+            .unwrap_or(true)
+}
+
+async fn ordinary_scope(
+    state: &RemoteState,
+    tenant: ObjectId,
+    user: ObjectId,
+    agent: ObjectId,
+) -> Result<(), Refusal> {
+    if !managed_or_historical(state, agent).await {
+        return Ok(());
+    }
+    // A configured operator without this device's opt-in can still act
+    // locally as a member. No platform role supplies that membership.
+    if !grants::authority_tenant(&state.core, tenant, user).is_ok_and(|home| home == tenant) {
+        return Err(Refusal::Denied);
+    }
+    match state.tenants.find_member(tenant, user).await {
+        Ok(Some(member)) if !member.is_pending => Ok(()),
+        Ok(_) => Err(Refusal::Denied),
+        Err(_) => Err(Refusal::Unavailable),
+    }
 }
 
 /// A legacy admission has no paired authority. Its watcher still observes
@@ -32,7 +148,11 @@ pub(crate) async fn authorize(
     user: ObjectId,
     agent: ObjectId,
     permissions: Permissions,
+    operator: Option<Operator>,
 ) -> Result<Option<Binding>, Refusal> {
+    if operator.is_none() {
+        ordinary_scope(state, tenant, user, agent).await?;
+    }
     let access = grants::access(&state.core, tenant, user, None, agent).await;
     if access.revision() == Some(-1) {
         return Err(Refusal::Unavailable);
@@ -41,6 +161,9 @@ pub(crate) async fn authorize(
         return Err(Refusal::Denied);
     }
     if access.revision().is_none() {
+        if operator.is_some() {
+            return Err(Refusal::Denied);
+        }
         return Ok(None);
     }
     Ok(Some(Binding {
@@ -48,6 +171,7 @@ pub(crate) async fn authorize(
         user,
         agent,
         browser: Some(grants::current_browser().ok_or(Refusal::Denied)?),
+        operator,
     }))
 }
 
@@ -67,6 +191,50 @@ pub(crate) fn saved_browser(
     b.browser.clone()
 }
 
+/// Rechecks the original mode and lease for the exact Hub session. Never
+/// upgrade a personal or shared session because the viewer entered platform
+/// mode later, or downgrade a revoked operator session to personal access.
+pub(crate) async fn bound_operator(
+    state: &RemoteState,
+    session: ObjectId,
+    tenant: ObjectId,
+    user: ObjectId,
+    agent: ObjectId,
+    held: Permissions,
+) -> Result<Option<Operator>, Refusal> {
+    let Some(binding) = state
+        .grant_sessions
+        .get(&session)
+        .map(|entry| Arc::clone(entry.value()))
+    else {
+        // A share has its own independent watcher. For a direct session a
+        // lost operator binding cannot prove which admission the host saw.
+        if state.settings.auth.management_domain.is_some()
+            && state.fleet.rc_hub.shared_lease(session).is_none()
+            && grants::platform::configured_operator(&state.core)
+                .map_or(true, |op| op.is_some_and(|(_, actor)| actor == user))
+        {
+            return Err(Refusal::Denied);
+        }
+        return Ok(None);
+    };
+    if binding.tenant != tenant || binding.user != user || binding.agent != agent {
+        return Err(Refusal::Denied);
+    }
+    if !binding.is_operator() {
+        return Ok(None);
+    }
+    if !binding.permits(state, held).await
+        || !state
+            .grant_sessions
+            .get(&session)
+            .is_some_and(|entry| Arc::ptr_eq(&entry, &binding))
+    {
+        return Err(Refusal::Denied);
+    }
+    Ok(binding.operator.clone())
+}
+
 /// The Hub supplies every party for an unpaired legacy session, including
 /// external and relayed requests. Once enrolled, no absent proof can pass.
 pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Binding>) {
@@ -81,6 +249,7 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
                 user: p.controller_user_id,
                 agent: p.agent_id,
                 browser: None,
+                operator: None,
             }
         }
     };
@@ -88,6 +257,59 @@ pub(crate) fn watch(state: &RemoteState, session: ObjectId, binding: Option<Bind
 }
 
 impl Binding {
+    pub(crate) fn is_operator(&self) -> bool {
+        self.operator.is_some()
+    }
+
+    /// The limiter and slot reservation can wait on other services after
+    /// admission. Recheck the exact enrollment immediately before dispatch.
+    pub(crate) async fn ready(
+        &self,
+        state: &RemoteState,
+        policy: meshharbor_mod_fleet::hub::OrgPolicy,
+    ) -> bool {
+        let Some(operator) = self.operator.as_ref() else {
+            return true;
+        };
+        let (held, _, _) = meshharbor_mod_fleet::hub::feature_grant(
+            operator.requested,
+            false,
+            policy,
+            None,
+            meshharbor_remote_control::models::ConsentMode::Auto,
+            false,
+        );
+        self.permits(state, held).await
+    }
+
+    async fn permits(&self, state: &RemoteState, held: Permissions) -> bool {
+        if let Some(operator) = &self.operator {
+            let Ok(home) = grants::authority_tenant(&state.core, self.tenant, self.user) else {
+                return false;
+            };
+            let Some(browser) = grants::current_browser() else {
+                return false;
+            };
+            if !self
+                .browser
+                .as_ref()
+                .is_some_and(|prior| prior.same_platform(&browser, home))
+                || !operator.current(state, self, held).await
+            {
+                return false;
+            }
+        } else if self.browser.is_some()
+            && ordinary_scope(state, self.tenant, self.user, self.agent)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        grants::access(&state.core, self.tenant, self.user, None, self.agent)
+            .await
+            .permits_session(held)
+    }
+
     fn watch(self, state: RemoteState, session: ObjectId) {
         let binding = Arc::new(self);
         state.grant_sessions.insert(session, binding.clone());
@@ -122,17 +344,11 @@ impl Binding {
                             Duration::from_secs(3),
                             grants::with_browser(
                                 binding.browser.clone(),
-                                grants::access(
-                                    &state.core,
-                                    binding.tenant,
-                                    binding.user,
-                                    None,
-                                    binding.agent,
-                                ),
+                                binding.permits(&state, p.permissions),
                             ),
                         )
                         .await
-                        .is_ok_and(|a| a.permits_session(p.permissions));
+                        .unwrap_or(false);
                     if !allowed {
                         if state.grant_sessions.remove_if(&session, current).is_some() {
                             let _ = hub.terminate(session, EndReason::AdminTerminated);

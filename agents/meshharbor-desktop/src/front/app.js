@@ -1136,6 +1136,9 @@ window.MeshHarbor = (function () {
   let lastReportedRoute = null;
   let lastAppliedWindowIntentRev = 0;
   const reportedLeases = Object.create(null);
+  // Account approval and a local management request can overlap. Each can
+  // release only its own reason for keeping this WebView alive.
+  const loginLeaseOwners = new Set();
 
   // P1-28: strictly monotonic per-document generation so in-place page reloads
   // inside the same native WebView instance automatically retire prior-document
@@ -1155,10 +1158,14 @@ window.MeshHarbor = (function () {
     return Math.max(1, (Date.now() % 0x7fffffff) * 1024 + Math.floor(Math.random() * 1024));
   })();
 
-  function setLifecycleLease(kind, active) {
+  function setLifecycleLease(kind, active, owner = 'account') {
     const key = String(kind || '').trim();
     if (!key) return;
-    const next = Boolean(active);
+    if (key === 'login_interactive') {
+      if (active) loginLeaseOwners.add(owner);
+      else loginLeaseOwners.delete(owner);
+    }
+    const next = key === 'login_interactive' ? loginLeaseOwners.size > 0 : Boolean(active);
     if (reportedLeases[key] === next) return;
     reportedLeases[key] = next;
     const inst =

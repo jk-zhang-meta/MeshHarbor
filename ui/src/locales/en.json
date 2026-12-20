@@ -3715,6 +3715,9 @@
       },
       "sshDeny": {
         "agent_disabled": "SSH off on the device",
+        "invite_cleanup_pending": "SSH is paused while the target applies permissions. If this continues, retry cleanup on the target or in platform administration.",
+        "management_source_denied": "This device or browser is not authorized for SSH to this target. Use an approved management device or paired browser.",
+        "ssh_policy_recheck": "SSH authorization changed or could not be verified. Refresh device status and try again.",
         "claim_refused": "service claim refused"
       },
       "ranAs": {
@@ -4499,6 +4502,33 @@
         "members": "Members",
         "invites": "Invites"
       }
+    },
+    "managedDevices": {
+      "title": "Pending enrollment",
+      "intro": "These devices requested platform management. Match the request ID to the one on the device before approving.",
+      "requestId": "Request ID",
+      "deviceId": "Device ID",
+      "empty": "No pending requests.",
+      "requestedAt": "Requested {time}",
+      "expiresAt": "Expires {time}",
+      "approve": "Approve",
+      "reject": "Reject",
+      "approvePrompt": "Allow this device to enroll under platform management? The device must finish enrollment before it can come online.",
+      "rejectPrompt": "Reject this request? The device owner can send a new request.",
+      "approved": "Request approved. Wait for the device to finish enrollment and check its status in Fleet.",
+      "rejected": "Request rejected.",
+      "cleanup": "Pending permission cleanup",
+      "cleanupHint": "Retry only if the device has stalled while applying permission changes.",
+      "online": "Online",
+      "offline": "Offline. Retry when the device reconnects.",
+      "retry": "Retry cleanup",
+      "retryPrompt": "This may interrupt MeshHarbor connections and foreground sessions on this device. The device must finish cleanup and confirm the result.",
+      "retryRequested": "Retry requested. Only the device can confirm cleanup.",
+      "expired": "This request expired. Ask the device owner to send a new request.",
+      "stale": "The request or device status changed. Review the updated list before trying again.",
+      "loadFailed": "Could not load pending devices. Check platform access and refresh.",
+      "actionFailed": "The server did not confirm the action. Check device status before retrying.",
+      "signedOut": "Your session changed. Reload and verify your account before continuing."
     },
     "platformAccess": {
       "title": "Platform management",

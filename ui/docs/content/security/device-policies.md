@@ -5,11 +5,52 @@ tags: [security, device-policies, access-control, ssh, exec, admin]
 order: 4
 ---
 
-The most powerful things you can do to a machine — run a command on it, open a
-shell, make it forward other machines' traffic — are gated at **four independent
-levels**. Each is owned by a different party, and **any one of them refuses**.
+For ordinary access, opening a shell, running a command and relaying traffic
+each require four separate permissions. On deployments that configure a
+platform administrator, a device can also authorize that operator separately.
 
-## The four gates
+## Platform management
+
+On a desktop, open **Overview → Platform management**. Installation, sign-in,
+a device invitation and an update all leave this choice to the person
+responsible for the device. The panel displays the operator and the scope
+for the selected registration.
+
+- **New device.** Choose **Request platform management**, review the operator
+  and permissions, then submit the request. Keep the panel open. A platform
+  administrator uses a paired browser, confirms platform access and opens
+  **Devices → Pending enrollment**. Match the request ID on both screens
+  before approving. Duplicate names can refer to different devices. The
+  request expires in ten minutes. The device must still finish enrollment.
+  This path uses a separate 1,095-day invitation and needs no personal login
+  or invitation code.
+- **Existing account or invited device.** Choose **Review management access**
+  for the correct registration, then confirm the decision on the device.
+  Check the updated status after the service reconnects. An operator cannot
+  approve this step from the dashboard.
+- **Withdrawal.** Choose **Revoke management** on the device. This ends the
+  operator's additional permission for this registration and can interrupt
+  active sessions. A dedicated enrollment leaves when its last invitation
+  ends. Other account and share permissions remain separate. If cleanup
+  stalls, use **Retry withdrawal**. A command that already ran cannot be
+  undone by withdrawing access.
+
+The authorized operator can use SSH, commands, files, desktop control and
+clipboard without asking for each action. The operator still needs a trusted
+management device or its paired browser with current platform confirmation.
+A shell or command may run as SYSTEM or root. Local service switches, OS
+permissions and network reachability still apply. The grant adds no VPN,
+routing, membership or outbound management rights to the device.
+
+A system installation may require the operating system's administrator
+confirmation. MeshHarbor declines the request if it cannot verify the
+installed helper and the system service. This can happen on Windows when
+a service worker runs under the signed-in user's identity. A regular local
+desktop can still inspect and withdraw its own registration when it can
+contact that worker. Replacing an enrollment invalidates its old credential
+and browser pairing. Renewing a credential in place preserves the choice.
+
+## The four gates for ordinary access
 
 :::steps
 1. **The organization.** A switch per capability. Remote command execution and SSH are **separate switches** — enabling one does not enable the other.

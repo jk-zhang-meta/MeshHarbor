@@ -8,6 +8,13 @@
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use serde_json::{Value, json};
 
+mod cleanup_retry;
+mod linked_cleanup;
+mod managed_intake;
+mod management_consent;
+mod managed_remote;
+mod managed_services;
+
 async fn enabled_app() -> TestApp {
     TestApp::spawn_with_settings(|s| {
         s.auth.native_device_invite_enabled = true;

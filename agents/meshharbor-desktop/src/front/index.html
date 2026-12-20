@@ -200,6 +200,17 @@
           </div>
         </div>
 
+        <section class="card management-card" id="ov-management" aria-labelledby="mg-title" hidden>
+          <div class="card-title-row">
+            <h3 id="mg-title" data-i18n="mg.title">Platform management</h3>
+            <button type="button" class="sm" id="mg-refresh" data-i18n="common.refresh">Refresh</button>
+          </div>
+          <p class="card-desc" data-i18n="mg.separate">Platform management is optional. Signing in, accepting an invitation or installing an update never grants it.</p>
+          <p class="small card-desc" id="mg-scope" data-i18n="mg.scope">Only paired, trusted administrator devices can use this authorization. The operator can use SSH, run commands, read and write files, view and control the desktop and use the clipboard without asking each time. Shells and commands may run as SYSTEM or root. OS permissions and local service switches still apply. You can revoke management here at any time.</p>
+          <p id="mg-feedback" class="small card-desc" role="status" aria-live="polite" hidden></p>
+          <div id="mg-list"></div>
+        </section>
+
         <div id="ov-not-enrolled" class="banner banner-warn" hidden>
           <div class="banner-body">
             <strong data-i18n="ov.notEnrolled.title">Not signed in</strong>
@@ -2317,6 +2328,7 @@
             Existing local OFF choices and operating-system permissions are retained.
             Features also require their components in the installed package; choosing permission does not install support.
           </p>
+          <p class="small card-desc" data-i18n="mg.onboarding">Platform management requires a separate decision on this computer. Review the operator and permissions under Overview.</p>
           <div id="login-device-name-field">
             <label for="device-name" data-i18n="ob.form.deviceName">Device name</label>
             <input
@@ -2343,6 +2355,7 @@
           <p class="muted small card-desc" data-i18n="ob.switch.body">
             This device is signed in to your personal account. You can switch to another MeshHarbor account via browser approval — any active temporary invitations will be preserved.
           </p>
+          <p class="small card-desc" data-i18n="mg.onboarding">Platform management requires a separate decision on this computer. Review the operator and permissions under Overview.</p>
           <div class="actions">
             <button type="button" id="btn-switch-account" class="primary" data-i18n="ob.switch.btn">Switch account…</button>
             <button type="button" id="btn-ob-signout" class="danger" data-i18n="sb.account.signOut">Sign out…</button>
@@ -2362,6 +2375,7 @@
           <p class="muted small" data-i18n="ob.join.body">
             Enter or paste the 8-digit code someone shared with you. You review who invited this device, for how long, and choose exact permissions before accepting. Access ends automatically when time is up.
           </p>
+          <p class="small card-desc" data-i18n="mg.onboarding">Platform management requires a separate decision on this computer. Review the operator and permissions under Overview.</p>
           <label for="join-code" data-i18n="ob.join.codeLabel">Invite code</label>
           <input type="text" id="join-code" class="inv-code-input mono" inputmode="numeric" autocomplete="off"
                  maxlength="64" placeholder="1234-5678" />
@@ -2644,6 +2658,7 @@
     <script src="i18n.js"></script>
     <script src="app.js"></script>
     <script src="overview.js"></script>
+    <script src="management.js"></script>
     <!-- FR-84 D5c: the mesh helpers (generated from ui/src/utils/mesh.ts), the
          grid and the graph, then the page that uses them. -->
     <script src="mesh-util.js"></script>

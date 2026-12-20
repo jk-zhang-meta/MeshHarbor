@@ -116,6 +116,31 @@ describe('api client', () => {
       expect(init.signal).toBe(controller.signal)
     })
 
+    it('only fetches pending devices in an explicit platform view and never caches them', async () => {
+      const endpoint = '/platform/managed-devices'
+      await expect(api.get(endpoint)).rejects.toMatchObject({ name: 'AbortError' })
+      expect(mockFetch).not.toHaveBeenCalled()
+      selectPlatformView({ userId: 'u', tenantId: 't', expiresAt: Date.now() / 1000 + 60 })
+      mockFetch.mockResolvedValue(mockJsonResponse(200, { requests: [], cleanup: [] }))
+      await api.get(endpoint)
+      expect(mockFetch.mock.calls[0][1]).toMatchObject({
+        headers: { 'X-MeshHarbor-View': 'platform' }, cache: 'no-store', mode: 'same-origin', redirect: 'error',
+      })
+    })
+
+    it.each(['/platform/managed-devices/' + 'a'.repeat(24) + '/decision', '/platform/invite-cleanup-retry'])(
+      'keeps %s platform-only and never replays it on a refreshed session', async path => {
+        await expect(api.post(path, {})).rejects.toMatchObject({ name: 'AbortError' })
+        selectPlatformView({ userId: 'u', tenantId: 't', expiresAt: Date.now() / 1000 + 60 })
+        mockFetch.mockResolvedValueOnce(mockJsonResponse(401, {})).mockResolvedValue(mockJsonResponse(200, {}))
+        await expect(api.post(path, {})).rejects.toMatchObject({ status: 401 })
+        expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(['/api' + path, '/api/auth/refresh'])
+        expect(mockFetch.mock.calls[0][1]).toMatchObject({
+          headers: { 'X-MeshHarbor-View': 'platform' }, mode: 'same-origin', redirect: 'error',
+        })
+      },
+    )
+
     it('sends NO Authorization header, even with a stale token in localStorage', async () => {
       // The client no longer reads a token at all. `BASE_URL` is `/api`, so
       // every call is same-origin and the browser attaches the HttpOnly

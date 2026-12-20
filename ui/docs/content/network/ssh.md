@@ -51,8 +51,10 @@ node and can be reached directly.
 
 ## Turning it on
 
-SSH is **off by default and stays off** until several independent things are
-true. Each is owned by a different party, and any one of them refuses:
+For ordinary SSH access, all four checks below must pass. A device can also
+opt into [platform management](/docs/security/device-policies/) on a configured
+deployment. That separate authorization still requires a usable local SSH
+service and a working route.
 
 :::steps
 1. **The organization** enables remote SSH. It is a separate switch from remote command execution.
@@ -143,6 +145,26 @@ No keystroke stream, no command output. Recording a terminal would mean shipping
 whatever an operator typed — passwords into `sudo`, credentials into a database
 client — off the machine, which is the opposite of what this product promises.
 :::
+
+## SSH after an invitation changes
+
+A successful peer ping proves the route can carry a ping. The target still
+has to accept the SSH request and apply its current network rules.
+
+- **Previous invitation change pending.** The original invitation can still
+  be closing after the device signs in again. Keep the target online. It
+  retries cleanup and reports when the change has taken effect. An authorized
+  platform operator can use **Devices → Pending enrollment → Pending
+  permission cleanup** to match the device ID and request a retry. This
+  may interrupt active work. Only the target can confirm completion.
+- **Management source denied.** Use an approved management device or its
+  paired browser. Check the selected account and the device's current
+  platform authorization.
+- **Access changed during setup.** Refresh the device, then open a fresh
+  connection with `mh ssh --no-resume <device>`.
+- **Caller not allowed.** Check the target's SSH policy and the relevant
+  invitation or share. A new invitation code will not finish an older
+  cleanup.
 
 ## Return from a shared or invited SSH session
 

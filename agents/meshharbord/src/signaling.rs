@@ -735,6 +735,7 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
 /// + each `[[orgs]]` entry) and spawns one [`run`] per context.
 #[derive(Clone)]
 pub struct OrgCtx {
+    invite_cleanup: Option<crate::localapi_state::invite_cleanup::Wake>,
     /// `primary` or the `[[orgs]]` label. Log/CLI-facing.
     pub label: String,
     /// Only the primary enrollment drives PROCESS-WIDE effects: the
@@ -802,6 +803,17 @@ pub struct OrgCtx {
 }
 
 impl OrgCtx {
+    pub fn with_invite_cleanup(mut self, wake: &crate::localapi_state::invite_cleanup::Wake) -> Self {
+        self.invite_cleanup = Some(wake.clone());
+        self
+    }
+
+    fn cleanup_wake(&self) -> Option<&crate::localapi_state::invite_cleanup::Wake> {
+        self.invite_cleanup.as_ref().filter(|wake| {
+            !self.unenrolled && !self.retired.load(Ordering::Acquire) && !wake.is_closed()
+        })
+    }
+
     pub fn primary(token: crate::token_slot::TokenSlot) -> Self {
         Self {
             label: crate::config::PRIMARY_ORG_LABEL.to_string(),
@@ -812,6 +824,7 @@ impl OrgCtx {
             token,
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
+            invite_cleanup: None,
             unenrolled: false,
             supervision: crate::supervision::Supervision::None,
             retired: Arc::new(AtomicBool::new(false)),
@@ -834,6 +847,7 @@ impl OrgCtx {
             token,
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
+            invite_cleanup: None,
             unenrolled: false,
             supervision: crate::supervision::Supervision::None,
             retired: Arc::new(AtomicBool::new(false)),
@@ -1344,7 +1358,9 @@ pub async fn run(
             ctx.token.clone(),
             remote_cfg.config_path().to_path_buf(),
             cfg.agent_id.clone(),
+            cfg.tenant_id.clone(),
             ctx.is_primary,
+            ctx.cleanup_wake().cloned(),
         )))
     });
     // FR-103 — the previous attempt was a recovery's prompt retry (see the
@@ -2809,6 +2825,7 @@ async fn connect_once(
         ctx.is_primary,
         crate::mgmt_entry::allowed_port(cfg).is_some(),
         default_route_vpn_initial,
+        ctx.cleanup_wake().is_some(),
     );
     crate::session_table::apply_resume_word(&mut hello_caps.rpc, survive);
     // FR-94 — `exec-system` on exactly the connection of the device this
@@ -3837,6 +3854,7 @@ async fn connect_once(
                         ctx.is_primary,
                         crate::mgmt_entry::allowed_port(cfg).is_some(),
                         default_route_vpn_now,
+                        ctx.cleanup_wake().is_some(),
                     );
                     crate::exec_service::apply_word(&mut c.rpc, exec_system_now);
                     crate::ssh_service::apply_word(&mut c.rpc, ssh_system_now);
@@ -4455,6 +4473,15 @@ async fn connect_once(
                                 format!("ws.text:{}", server_msg_tag(&text).unwrap_or("?")),
                             );
                             let parsed = match parsed {
+                                // Only an authenticated connection may nudge its own enrollment.
+                                // Never dispatch forwarded desktop messages as host cleanup.
+                                ServerMsg::InviteCleanupRetry { invite_id, expected_revision } => {
+                                    if let Some(wake) = ctx.cleanup_wake() {
+                                        wake.request(&ctx.token, &cfg.server_url, &cfg.tenant_id,
+                                            &cfg.agent_id, &invite_id, expected_revision);
+                                    }
+                                    continue;
+                                }
                                 // MeshHarbor — the owner's account request. Off the
                                 // pump (it may run useradd/dscl) and always answered,
                                 // because the owner's request is parked on it.
@@ -7513,6 +7540,9 @@ async fn handle_server_msg(
             }
         }
 
+        // Handled only on the enrollment's own authenticated socket.
+        ServerMsg::InviteCleanupRetry { .. } => {}
+
         // S1a — operator-triggered forced self-update from the web UI.
         // Hand the request to the updater loop's trigger channel; the
         // actual check/download/install runs there (same gates as the
@@ -9304,12 +9334,18 @@ fn stub_caps(
     is_primary: bool,
     entry_eligible: bool,
     default_route_vpn: bool,
+    cleanup_retry: bool,
 ) -> AgentCaps {
     // Real probe via encode::caps; replaces the empty-vec stub. The
     // resulting AgentCaps populates the rc:agent.hello payload, which
     // the server persists into the agents collection and surfaces in
     // the admin UI (2A.2).
     let mut caps = crate::encode::caps::detect();
+    if cleanup_retry {
+        caps.rpc.push(
+            meshharbor_remote_control::models::RpcCap::InviteCleanupRetry.wire().to_owned(),
+        );
+    }
     caps.rpc.push(
         if is_primary {
             meshharbor_remote_control::models::RpcCap::DeviceNameSync.wire()
@@ -9690,14 +9726,17 @@ async fn temporary_watch(
     token: crate::token_slot::TokenSlot,
     config_path: std::path::PathBuf,
     agent_id: String,
+    tenant_id: String,
     is_primary: bool,
+    cleanup: Option<crate::localapi_state::invite_cleanup::Wake>,
 ) {
     use meshharbor_node_core::device_invite;
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    let mut rechecked_links = false;
     loop {
         let current = token.get();
-        match device_invite::self_status(&server_url, &current).await {
-            Ok(info) => {
+        match device_invite::self_status_with_cleanup(&server_url, &current).await {
+            Ok((info, pending)) if current == token.get() => {
                 if let Err(e) = device_invite::write_marker_for(
                     &config_path,
                     &agent_id,
@@ -9706,19 +9745,43 @@ async fn temporary_watch(
                 ) {
                     debug!(error = %e, "temporary watch: could not record the answer");
                 }
+                if let Some(wake) = &cleanup {
+                    let enqueue = |id: &str, revision| {
+                        wake.request(&token, &server_url, &tenant_id, &agent_id, id, revision);
+                    };
+                    for grant in info
+                        .iter()
+                        .flat_map(|i| &i.grants)
+                        .filter(|g| g.revocation_pending)
+                    {
+                        enqueue(&grant.invite_id, grant.features_revision);
+                    }
+                    for item in pending {
+                        enqueue(&item.invite_id, item.features_revision);
+                    }
+                }
                 if info.is_none() {
                     device_invite::mark_history_promoted(&config_path, &agent_id);
                     let history = device_invite::read_history(&config_path);
                     match device_invite::link(&server_url, &current, &history).await {
-                        Ok(n) if n > 0 => info!(
-                            linked = n,
-                            "temporary watch: this machine's invitations linked to its own organization"
-                        ),
+                        Ok(n) if n > 0 => {
+                            info!(
+                                linked = n,
+                                "temporary watch: this machine's invitations linked to its own organization"
+                            );
+                            // The new personal identity can discover an ended
+                            // invitation only after its host proof was linked.
+                            if !rechecked_links && cleanup.is_some() {
+                                rechecked_links = true;
+                                continue;
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) => debug!(error = %e, "temporary watch: link not answered"),
                     }
                 }
             }
+            Ok(_) => continue, // The enrollment renewed while the lookup was in flight.
             Err(e) => debug!(error = %e, "temporary watch: no answer this round"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
@@ -11695,7 +11758,8 @@ mod tests {
 
     #[tokio::test]
     async fn stub_caps_advertises_frontier_caps_and_negotiates_subset() {
-        let caps = stub_caps(false, true, false, false);
+        let caps = stub_caps(false, true, false, false, true);
+        assert!(caps.rpc.iter().any(|c| c == "invite-cleanup-retry"));
         for v in ["lossless-tiles", "dc-fec", "frame-telemetry"] {
             assert!(
                 caps.video.iter().any(|c| c == v),
