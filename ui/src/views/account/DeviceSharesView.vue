@@ -14,14 +14,23 @@
     <p class="text-body-2 mb-2">{{ $t('mh.shares.intro') }}</p>
     <p class="text-body-2 mb-3" data-testid="share-one-way">{{ $t('mh.shares.oneWay') }}</p>
     <v-alert v-if="error" type="error" class="mb-3">{{ error }}</v-alert>
+    <v-alert v-if="unconfirmed" type="warning" class="mb-3" data-testid="share-ssh-unconfirmed"
+      closable @click:close="unconfirmed = false">{{ $t('mh.shares.unconfirmed') }}</v-alert>
     <v-expansion-panels v-model="panel" class="mb-4"><v-expansion-panel value="share" :title="$t('mh.shares.formTitle')"><v-expansion-panel-text>
       <v-form @submit.prevent="create">
         <v-select data-testid="share-device-id" v-model="deviceId" :items="ownedChoices" :loading="ownedLoading" :label="$t('mh.shares.device')" :no-data-text="$t('mh.shares.noOwned')" required />
         <v-text-field data-testid="share-recipient-id" v-model="recipientId" :label="$t('mh.shares.recipient')" :hint="$t('mh.shares.recipientHint')" persistent-hint autocomplete="off" required />
-        <v-checkbox data-testid="share-ssh-permission" v-model="ssh" :label="$t('mh.shares.permSsh')" />
-        <!-- The account the recipient's SSH — and, on Linux/macOS, their file transfers — run as:
-             chosen here, never the device policy's (root). -->
+        <div class="d-flex flex-wrap align-center ga-2 mt-2">
+          <v-checkbox data-testid="share-ssh-permission" v-model="ssh" :label="$t('mh.shares.permSsh')" hide-details />
+          <v-btn data-testid="share-ssh-only" type="button" variant="tonal" color="primary" class="text-none"
+            @click="selectSshOnly">{{ $t('mh.shares.sshOnly') }}</v-btn>
+        </div>
+        <p class="text-body-2 mb-3">{{ $t('mh.shares.sshOnlyHint') }}</p>
+        <!-- The account for SSH and, on Linux/macOS, file transfers. -->
         <v-text-field v-if="needsAccount" data-testid="share-ssh-account" v-model="sshAccount" :label="ssh ? $t('mh.shares.sshAccount') : $t('mh.shares.filesAccount')" :hint="ssh ? (files && unixDevice ? $t('mh.shares.sshFilesAccountHint') : $t('mh.shares.sshAccountHint')) : $t('mh.shares.filesAccountHint')" persistent-hint autocomplete="off" class="mb-2" />
+        <p v-if="ssh" class="text-body-2 mb-2" data-testid="share-ssh-scope">{{ $t('mh.shares.sshScope') }}</p>
+        <v-alert v-if="ssh && sshAccount.trim() === 'root'" type="warning" variant="tonal"
+          class="mb-3" data-testid="share-root-warning">{{ $t('mh.shares.sshRootWarning') }}</v-alert>
         <!-- The device's own login accounts, asked of the device itself; or a new one it creates. -->
         <div v-if="needsAccount && deviceId" class="mb-3" data-testid="share-ssh-accounts">
           <v-progress-linear v-if="accountsLoading" indeterminate class="mb-1" />
@@ -47,6 +56,15 @@
           <v-text-field v-if="unit !== 'permanent'" v-model.number="amount" data-testid="share-amount" :label="$t('mh.shares.duration')" type="number" min="1" style="max-width: 200px" />
           <v-select v-model="unit" data-testid="share-unit" :items="unitItems" :label="$t('mh.shares.unit.label')" style="max-width: 200px" />
         </div>
+        <div v-if="ssh" class="mb-4">
+          <v-checkbox v-model="authorizeRecipient" data-testid="share-authorize-ssh-recipient" hide-details
+            autocomplete="off" :aria-describedby="authorizationHintId"
+            :disabled="!!authorizationBlock || saving" :label="$t('mh.shares.authorizeRecipient')" />
+          <div :id="authorizationHintId" class="text-body-2">
+            <p v-if="authorizationBlock" class="mb-1" role="status">{{ authorizationBlock }}</p>
+            {{ $t('mh.shares.authorizeHint') }}
+          </div>
+        </div>
         <v-alert type="info" variant="tonal" class="mb-3">{{ $t('mh.shares.formNote') }}</v-alert>
         <v-alert type="warning" variant="tonal" class="mb-3" data-testid="share-manager-warning">
           {{ $t('mh.returnSsh.shareWarning') }}
@@ -62,7 +80,14 @@
         <v-chip v-if="direction === 'received' && shareLive(s, now)" size="x-small" variant="tonal" class="ml-1" data-testid="shared-external-device">
           {{ $t('mh.shares.external') }}
         </v-chip>
-        <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
+        <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td>
+      <td>
+        {{ serviceLabel(s) }}
+        <small v-if="s.permissions.ssh && s.ssh_recipient_authorized === true" class="d-block" data-testid="share-ssh-authorized">
+          {{ shareLive(s, now) ? $t('mh.shares.sshAuthorized') : $t('mh.shares.sshAuthorizationEnded') }}
+        </small>
+      </td>
+      <td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
         <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
         <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
         <v-btn v-if="returnUser && direction === 'received' && s.permissions.ssh" size="small"
@@ -102,7 +127,7 @@
   </v-container>
 </template>
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, useId, watch, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
@@ -188,6 +213,22 @@ interface OwnedDevice { id: string; name: string; display_name?: string | null; 
 const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string | undefined>(startSharing ? 'share' : undefined)
 const ownedChoices = computed(() => owned.value.map(d => ({ title: `${deviceLabel(d) || d.id} (${deviceStatusLabel(d.status)})`, value: d.id })))
 const OBJECT_ID = /^[a-f\d]{24}$/i
+const authorizeRecipient = ref(false), unconfirmed = ref(false)
+const authorizationHintId = useId()
+function selectSshOnly() {
+  desktopView.value = desktopControl.value = files.value = false
+  ssh.value = true
+}
+const authorizationBlock = computed(() => {
+  if (!ssh.value || desktopView.value || desktopControl.value || files.value) return t('mh.shares.needSshOnly')
+  if (unit.value === 'permanent' || !shareLifetime(amount.value, unit.value)) return t('mh.shares.needTimeLimit')
+  const recipient = recipientId.value.trim()
+  if (!auth.isAuthenticated || !auth.user?.id || !unixDevice.value || !owned.value.some(d => d.id === deviceId.value) ||
+      !recipient || recipient.length > 320 || !SHARE_ACCOUNT.test(sshAccount.value.trim())) return t('mh.shares.needDetails')
+  return ''
+})
+watch([deviceId, recipientId, sshAccount, amount, unit, ssh, desktopView, desktopControl, files,
+  panel, direction, () => auth.user?.id, () => auth.isAuthenticated], () => { authorizeRecipient.value = false }, { flush: 'sync' })
 async function loadOwned() {
   const user = auth.user?.id; if (!user) return
   const identity = identityGeneration; ownedLoading.value = true
@@ -243,16 +284,27 @@ function serviceLabel(s: DeviceShare) { return [s.permissions.desktop_view ? t('
 const RECORD_STATE_KEYS = { 'Revoked': 'mh.shares.record.revoked', 'Expired': 'mh.shares.record.expired', 'Unrevoked / unexpired': 'mh.shares.record.live' } as const
 function recordStateLabel(state: keyof typeof RECORD_STATE_KEYS) { return t(RECORD_STATE_KEYS[state]) }
 async function create() {
-  if (saving.value) return
+  if (!alive || !auth.isAuthenticated || !auth.user?.id || saving.value || panel.value !== 'share') return
   const recipient = recipientId.value.trim()
   const lifetime = shareLifetime(amount.value, unit.value)
   if (!OBJECT_ID.test(deviceId.value ?? '') || !recipient || recipient.length > 320 || lifetime === null || (!desktopView.value && !files.value && !ssh.value)) { error.value = t('mh.shares.invalid'); return }
   const account = sshAccount.value.trim()
   const withAccount = needsAccount.value
   if (withAccount && !SHARE_ACCOUNT.test(account)) { error.value = t(ssh.value ? 'mh.shares.sshAccountInvalid' : 'mh.shares.filesAccountInvalid'); return }
-  const user = auth.user?.id, identity = identityGeneration, attempt = generation; saving.value = true; error.value = ''
-  try { await api.post('/device-shares', { device_id: deviceId.value, recipient, permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value }, tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}) })
-    if (!alive || attempt !== generation || identity !== identityGeneration || auth.user?.id !== user) return
+  if (authorizeRecipient.value && authorizationBlock.value) { error.value = authorizationBlock.value; return }
+  const user = auth.user.id, identity = identityGeneration, attempt = generation, requested = authorizeRecipient.value
+  saving.value = true; error.value = ''; unconfirmed.value = false
+  try {
+    const created = await api.post<DeviceShare>('/device-shares', {
+      device_id: deviceId.value, recipient,
+      permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value },
+      tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}),
+      ...(requested ? { authorize_ssh_recipient: true } : {}),
+    })
+    if (!alive || identity !== identityGeneration || auth.user?.id !== user) return
+    authorizeRecipient.value = false
+    unconfirmed.value = requested && created?.ssh_recipient_authorized !== true
+    if (attempt !== generation) return
     panel.value = undefined
     direction.value = 'sent'; page.value = 1; await load()
   } catch (e) { if (alive && identity === identityGeneration && attempt === generation && auth.user?.id === user) error.value = (e as Error).message }
@@ -280,7 +332,11 @@ watch(direction, value => {
 })
 watch(page, () => { void load() })
 watch([needsAccount, deviceId], () => { void loadAccounts() })
-watch(() => auth.user?.id, () => { clearIdentity(); owned.value = []; void load(); void loadOwned(); preselect() }, { immediate: true })
+// Discard the previous owner's form before even a same-tick submit can use it.
+watch(() => auth.user?.id, () => {
+  clearIdentity(); owned.value = []; unconfirmed.value = false
+  void load(); void loadOwned(); preselect()
+}, { immediate: true, flush: 'sync' })
 watch(() => route.query.share_device, () => preselect())
 onBeforeUnmount(() => { alive = false; clearIdentity() })
 </script>

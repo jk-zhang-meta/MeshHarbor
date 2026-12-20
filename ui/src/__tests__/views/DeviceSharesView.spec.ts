@@ -6,6 +6,7 @@ import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { api } from '@/api/client'
+import { setLocale } from '@/plugins/i18n'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
 import { useAuthStore } from '@/stores/auth'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
@@ -36,6 +37,13 @@ async function form() {
   await w.findAllComponents({ name: 'VTextField' }).find(c => c.props('label') === 'Recipient username or email')!.get('input').setValue(recipient)
 }
 async function account(name: string) { await wrapper!.get('[data-testid="share-ssh-account"] input').setValue(name) }
+const recipientOptIn = () => wrapper!.get<HTMLInputElement>('[data-testid="share-authorize-ssh-recipient"] input')
+async function sshForm() {
+  const w = await open(); await form()
+  await w.get('[data-testid="share-ssh-only"]').trigger('click')
+  await account('alice')
+  return w
+}
 async function checkbox(id: string, value: boolean) { const labels: Record<string, string> = { 'share-desktop-permission': 'View desktop', 'share-ssh-permission': 'SSH shell / exec (native client)', 'share-files-permission': 'Bidirectional file transfer (read AND write)' }; const control = wrapper!.findAllComponents({ name: 'VCheckbox' }).find(c => c.props('label') === labels[id]); expect(control, `explicit checkbox ${labels[id]}`).toBeDefined(); await control!.get('input').setValue(value) }
 beforeEach(() => {
   vi.clearAllMocks(); auth.user = { id: '444444444444444444444444' }
@@ -45,6 +53,140 @@ beforeEach(() => {
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.unstubAllGlobals() })
 describe('single-device SSH share authorization and truthful native instructions', () => {
+  it('keeps desktop as the default and requires a separate opt-in after choosing SSH only', async () => {
+    const w = await open(); await form()
+    expect(w.get<HTMLInputElement>('[data-testid="share-desktop-permission"] input').element.checked).toBe(true)
+    await w.get('[data-testid="share-ssh-only"]').trigger('click')
+    expect(api.post).not.toHaveBeenCalled()
+    const optIn = recipientOptIn()
+    expect(optIn.element.checked).toBe(false)
+    expect(optIn.element.disabled).toBe(true)
+    await account(' alice ')
+    expect(optIn.element.disabled).toBe(false)
+    expect(optIn.element.checked).toBe(false)
+    await optIn.setValue(true)
+    vi.mocked(api.post).mockResolvedValue({ ...shared(), ssh_recipient_authorized: true })
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/device-shares', {
+      device_id: device, recipient, permissions: { ...no, ssh: true }, tcp_ports: [],
+      expires_in_secs: 86400, ssh_account: 'alice', authorize_ssh_recipient: true,
+    })
+    await w.get('.v-expansion-panel-title').trigger('click'); await flushPromises()
+    expect(recipientOptIn().element.checked).toBe(false)
+  })
+  it('requires fresh consent after any change, even when returning to the original scope', async () => {
+    const w = await sshForm()
+    const select = (testId: string) => w.findAllComponents({ name: 'VSelect' }).find(c => c.attributes('data-testid') === testId)!
+    const change = async (edit: () => Promise<unknown>, restore: () => Promise<unknown>, blocked = false) => {
+      await recipientOptIn().setValue(true)
+      expect(recipientOptIn().element.checked).toBe(true)
+      await edit()
+      expect(recipientOptIn().element.checked).toBe(false)
+      expect(recipientOptIn().element.disabled).toBe(blocked)
+      await restore()
+      expect(recipientOptIn().element.checked).toBe(false)
+    }
+    const name = w.get('[data-testid="share-recipient-id"] input')
+    const amount = w.get('[data-testid="share-amount"] input')
+    await change(() => name.setValue('another'), () => name.setValue(recipient))
+    await change(() => account('ops'), () => account('alice'))
+    await change(() => account('../bad'), () => account('alice'), true)
+    await change(() => amount.setValue(2), () => amount.setValue(1))
+    await change(() => amount.setValue(0), () => amount.setValue(1), true)
+    await change(() => select('share-unit').setValue('weeks'), () => select('share-unit').setValue('days'))
+    await change(() => select('share-unit').setValue('permanent'), () => select('share-unit').setValue('days'), true)
+    await change(() => select('share-device-id').setValue('f'.repeat(24)), () => select('share-device-id').setValue(device), true)
+    for (const id of ['share-desktop-permission', 'share-files-permission']) {
+      await change(() => checkbox(id, true), () => checkbox(id, false), true)
+    }
+    await recipientOptIn().setValue(true)
+    await checkbox('share-ssh-permission', false); await checkbox('share-ssh-permission', true)
+    expect(recipientOptIn().element.checked).toBe(false)
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/device-shares', {
+      device_id: device, recipient, permissions: { ...no, ssh: true }, tcp_ports: [], expires_in_secs: 86400, ssh_account: 'alice',
+    })
+  })
+  it('does not submit the previous owner’s form in the same tick as an account switch', async () => {
+    const w = await sshForm()
+    await recipientOptIn().setValue(true)
+    auth.user = { id: '8'.repeat(24) }
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="share-authorize-ssh-recipient"]').exists()).toBe(false)
+    expect(w.get<HTMLInputElement>('[data-testid="share-recipient-id"] input').element.value).toBe('')
+    await w.get('[data-testid="share-ssh-only"]').trigger('click')
+    expect(recipientOptIn().element.checked).toBe(false)
+    expect(recipientOptIn().element.disabled).toBe(true)
+  })
+  it('explains why mixed shares cannot add consent and leaves the old request unchanged', async () => {
+    const w = await open(); await form()
+    await checkbox('share-ssh-permission', true); await account('alice')
+    const optIn = recipientOptIn()
+    expect(optIn.element.disabled).toBe(true)
+    const reason = w.get('#' + optIn.attributes('aria-describedby')).text()
+    expect(reason).toContain('Select SSH only')
+    expect(reason).toContain('All other policies still apply')
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/device-shares', {
+      device_id: device, recipient, permissions: { ...no, desktop_view: true, ssh: true },
+      tcp_ports: [], expires_in_secs: 86400, ssh_account: 'alice',
+    })
+  })
+  it('does not offer additional authorization for a device with no Unix account support', async () => {
+    vi.mocked(api.get).mockImplementation(async path => path.startsWith('/account/devices?')
+      ? { ...ownedPage, items: [{ ...ownedPage.items[0], os: 'windows' }] }
+      : { items: [], total: 0 })
+    const w = await sshForm()
+    expect(recipientOptIn().element.disabled).toBe(true)
+    expect(w.text()).toContain('Linux or macOS')
+  })
+  it('marks only confirmed SSH authorizations in both lists and distinguishes ended records', async () => {
+    const approved = { ...shared(), ssh_account: 'alice', ssh_recipient_authorized: true }
+    const rows = [
+      approved, { ...approved, id: 'a'.repeat(24), revoked_at_ms: Date.now() - 1 },
+      { ...approved, id: 'b'.repeat(24), expires_at_ms: Date.now() - 1 },
+      { ...shared(), id: 'c'.repeat(24), ssh_account: 'alice' },
+      { ...approved, id: 'd'.repeat(24), ssh_recipient_authorized: 'true' },
+    ]
+    vi.mocked(api.get).mockImplementation(async path => path.startsWith('/account/devices') ? ownedPage : { items: rows, total: rows.length })
+    const w = await open()
+    for (const direction of ['received', 'sent']) {
+      if (direction === 'sent') { await w.findAll('[role="tab"]')[1].trigger('click'); await flushPromises() }
+      expect(api.get).toHaveBeenCalledWith(`/device-shares?direction=${direction}&page=1&per_page=20`)
+      expect(w.findAll('[data-testid="share-ssh-authorized"]').map(mark => mark.text())).toEqual([
+        'Owner-authorized SSH recipient', 'SSH authorization ended', 'SSH authorization ended',
+      ])
+    }
+  })
+  it('does not assume a legacy success response confirmed additional SSH authorization', async () => {
+    const w = await sshForm()
+    await recipientOptIn().setValue(true)
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(w.get('[data-testid="share-ssh-unconfirmed"]').text()).toContain('did not confirm')
+    expect(w.find('[data-testid="share-ssh-authorized"]').exists()).toBe(false)
+    auth.user = { id: '8'.repeat(24) }; await flushPromises()
+    expect(w.find('[data-testid="share-ssh-unconfirmed"]').exists()).toBe(false)
+  })
+  it('explains full shell and root impact in both languages, including Windows access from WSL', async () => {
+    const w = await sshForm()
+    expect(w.get('[data-testid="share-ssh-scope"]').text()).toContain('full shell')
+    expect(w.get('[data-testid="share-ssh-scope"]').text()).toContain('sudo')
+    expect(w.find('[data-testid="share-root-warning"]').exists()).toBe(false)
+    await account(' root ')
+    expect(w.get('[data-testid="share-root-warning"]').text()).toMatch(/root.*WSL.*Windows/)
+    try {
+      setLocale('zh-CN', { persist: false }); await flushPromises()
+      expect(w.get('[data-testid="share-ssh-only"]').text()).toBe('仅选 SSH')
+      expect(w.get('[data-testid="share-ssh-scope"]').text()).toMatch(/命令.*文件.*sudo/)
+      expect(w.get('[data-testid="share-root-warning"]').text()).toMatch(/root.*WSL.*Windows/)
+      expect(w.get('[data-testid="share-authorize-ssh-recipient"]').text()).toContain('仅为本次分享')
+    } finally { setLocale('en', { persist: false }) }
+    await account('alice')
+    expect(w.find('[data-testid="share-root-warning"]').exists()).toBe(false)
+    expect(api.post).not.toHaveBeenCalled()
+  })
   it('creates an SSH-only grant without silently enabling desktop, files or TCP ports', async () => {
     await open(); await form(); await checkbox('share-desktop-permission', false); await checkbox('share-ssh-permission', true); await account(' alice ')
     expect(wrapper!.get('[data-testid="share-manager-warning"]').text()).toContain('last management device')
