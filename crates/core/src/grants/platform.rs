@@ -104,6 +104,16 @@ pub async fn confirm(
     ))
 }
 
+/// Logout can succeed after the account cookie has already disappeared.
+/// Retire only this browser's exact confirmation. The paired device remains
+/// available for a later login. No user ID from the request is accepted.
+pub async fn leave_browser(core: &Core) -> Result<(), ApiError> {
+    if let Some(actor) = domain::administrator_id(core)? {
+        leave(core, actor).await?;
+    }
+    Ok(())
+}
+
 pub async fn leave(core: &Core, actor: ObjectId) -> Result<(), ApiError> {
     if let Some(home) = domain::administrator(core, actor)?
         && let Some(key) = current_record(home)

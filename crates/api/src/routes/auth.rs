@@ -577,10 +577,6 @@ pub async fn logout(
     match candidate {
         Some(token) => match state.auth.verify_token_allow_expired(&token) {
             Ok(claims) => {
-                if state.settings.auth.management_domain.is_some()
-                    && let Ok(uid)=ObjectId::parse_str(&claims.sub) {
-                    meshharbor_core::grants::platform::leave(&state,uid).await?;
-                }
                 if let Some(sid_raw) = claims.native_sid.as_deref() {
                     let uid = ObjectId::parse_str(&claims.sub)
                         .map_err(|_| ApiError::Unauthorized("Invalid user ID".to_string()))?;
@@ -621,6 +617,7 @@ pub async fn logout(
         }
         None => {}
     }
+    meshharbor_core::grants::platform::leave_browser(&state).await?;
     Ok(clear_auth_cookies(&state))
 }
 

@@ -1909,6 +1909,9 @@ async fn authorize_gateway_caller(
                 .to_string(),
         ));
     }
+    meshharbor_core::grants::require(
+        &state.core, tenant_id, caller_user_id, agent_id, meshharbor_core::grants::Capability::Manage,
+    ).await?;
     Ok((tenant, agent, is_admin))
 }
 

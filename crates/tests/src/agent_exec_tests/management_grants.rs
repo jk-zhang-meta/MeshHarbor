@@ -1182,3 +1182,181 @@ async fn management_grants_cross_account_cli_requires_fully_qualified_destinatio
     task.abort();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn management_grants_browser_logout_retires_platform_claim_and_socket_even_after_cookie_expiry()
+ {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let mut app = TestApp::spawn().await;
+    let home = app.seed_tenant_users("logout-home").await;
+    let other = app.seed_tenant_users("logout-target").await;
+    let src = enrol(&app, &home, "console").await;
+    let second = enrol(&app, &home, "laptop").await;
+    let edge = enrol(&app, &home, "ordinary").await;
+    let remote = enrol(&app, &other, "foreign").await;
+    management_policy(&app, &home, &src, &second, &edge).await;
+    let mut server = recompose_platform(&mut app, &home, &[&src.agent_id, &second.agent_id]).await;
+    let owner = &home.admin.access_token;
+    let control = format!("/api/tenant/{}/grants", home.tenant_id);
+    let cookie = proof(&redeem(&app, &control, owner, &issue(&app, &src).await).await);
+    let actor = ObjectId::parse_str(&home.admin.id).unwrap();
+    let tid = ObjectId::parse_str(&other.tenant_id).unwrap();
+    let aid = ObjectId::parse_str(&remote.agent_id).unwrap();
+    let core = &app.state.core;
+    for (key, has_token) in [("logout-standard", true), ("logout-fallback", false)] {
+        let confirm = app
+            .auth_post("/api/platform/access", owner)
+            .header("cookie", &cookie)
+            .json(&json!({"code":issue(&app, &src).await["code"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm.status(), 200);
+        let second = confirm.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let both = format!("{cookie}; {second}");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("cookie", both.parse().unwrap());
+        let browser =
+            grants::platform::activate(core, actor, grants::browser_from_headers(&headers))
+                .await
+                .unwrap();
+        assert!(
+            grants::with_browser(
+                Some(browser),
+                grants::stamp(core, tid, actor, None, aid, Capability::Exec, key)
+            )
+            .await
+        );
+        assert!(grants::recheck(core, tid, aid, Capability::Exec, key).await);
+        let url = format!("ws://{}/ws?view=platform&tid={tid}", app.addr);
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("origin", app.settings.app.frontend_url.parse().unwrap());
+        req.headers_mut().insert(
+            "cookie",
+            format!("access_token={owner}; {both}").parse().unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(first.is_text());
+        let mut logout = reqwest::Client::new()
+            .post(app.url("/api/auth/logout"))
+            .header("cookie", &both)
+            .header("origin", &app.settings.app.frontend_url);
+        if has_token {
+            logout = logout.bearer_auth(owner).header("x-require-session", "1");
+        }
+        let result = logout.send().await.unwrap();
+        assert_eq!(result.status(), 200);
+        assert!(!grants::recheck(core, tid, aid, Capability::Exec, key).await);
+        let status: Value = app
+            .auth_get("/api/platform/access", owner)
+            .header("cookie", &both)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["paired"], true);
+        assert_eq!(status["active"], false);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("revoked operator socket must close without another message");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn management_grants_vpn_gateway_and_renumber_require_a_manager_but_profile_stays_available()
+{
+    use grants::platform::HEADER;
+    let mut app = TestApp::spawn().await;
+    let home = app.seed_tenant_users("gateway-home").await;
+    let other = app.seed_tenant_users("gateway-other").await;
+    let src = enrol(&app, &home, "console").await;
+    let second = enrol(&app, &home, "laptop").await;
+    let edge = enrol(&app, &home, "gateway").await;
+    let foreign = enrol(&app, &other, "router").await;
+    management_policy(&app, &home, &src, &second, &edge).await;
+    let mut server = recompose_platform(&mut app, &home, &[&src.agent_id, &second.agent_id]).await;
+    let owner = &home.admin.access_token;
+    let profile = format!("/api/tenant/{}/vpn/profile", home.tenant_id);
+    assert_eq!(
+        app.auth_get(&profile, owner)
+            .header("cookie", "")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let cookie = proof(
+        &redeem(
+            &app,
+            &format!("/api/tenant/{}/grants", home.tenant_id),
+            owner,
+            &issue(&app, &src).await,
+        )
+        .await,
+    );
+    let step = app
+        .auth_post("/api/platform/access", owner)
+        .header("cookie", &cookie)
+        .json(&json!({"code":issue(&app, &src).await["code"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(step.status(), 200);
+    let both = format!(
+        "{cookie}; {}",
+        step.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+    );
+    for (tenant, device, proof, operator, expected) in [
+        (&home.tenant_id, &edge.agent_id, "", false, 403),
+        (&home.tenant_id, &edge.agent_id, cookie.as_str(), false, 200),
+        (
+            &other.tenant_id,
+            &foreign.agent_id,
+            both.as_str(),
+            true,
+            200,
+        ),
+    ] {
+        let gateway = format!("/api/tenant/{tenant}/vpn/gateway/{device}");
+        let renumber = format!("/api/tenant/{tenant}/overlay-block/renumber");
+        for mut call in [
+            app.auth_get(&gateway, owner),
+            app.auth_post(&renumber, owner)
+                .json(&json!({"dry_run":true})),
+        ] {
+            if operator {
+                call = call.header(HEADER, "platform");
+            }
+            let response = call.header("cookie", proof).send().await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+    server.shutdown().await;
+}

@@ -398,7 +398,8 @@ async fn require_block_operator(
     user_id: ObjectId,
     op: &str,
 ) -> Result<(), ApiError> {
-    if meshharbor_core::guards::is_platform_admin(&state.core,user_id) {
+    meshharbor_core::grants::require_manage(&state.core, tid, user_id).await?;
+    if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
         warn!(
             admin = %user_id, tenant = %tid, %op,
             "overlay blocks: platform operator acting on a tenant"
