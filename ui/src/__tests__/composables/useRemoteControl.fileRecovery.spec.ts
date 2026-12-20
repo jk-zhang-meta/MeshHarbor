@@ -239,7 +239,7 @@ type Msg = Record<string, unknown>
 
 const activeRigs: Array<{ rc: ReturnType<typeof useRemoteControl> }> = []
 
-function makeRig(opts?: { supportsResume?: boolean }) {
+function makeRig(opts?: { supportsResume?: boolean; userId?: () => string }) {
   setActivePinia(createPinia())
   const ws = useWsStore()
   const sent: Msg[] = []
@@ -280,7 +280,7 @@ function makeRig(opts?: { supportsResume?: boolean }) {
   } as unknown as Agent)
 
   const rc = useRemoteControl(agentRef, {
-    userId: () => '69f0000000000000000000b9',
+    userId: opts?.userId ?? (() => '69f0000000000000000000b9'),
   })
   activeRigs.push({ rc })
 
@@ -421,6 +421,121 @@ afterEach(() => {
 describe('manager copy on the Files channel', () => {
   const item = { name: 'report.bin', size: 3, is_dir: false }
   const sid = '69f000000000000000000399'
+
+  it('keeps the same copy on a device/account snapshot refresh but invalidates a changed identity', async () => {
+    const account = ref({ id: 'manager' })
+    const rig = makeRig({ userId: () => account.value.id })
+    await rig.connectSession(sid)
+    const session = rig.rc.fileCopySession.value
+    expect(session).not.toBeNull()
+    const reading = rig.rc.readFileForCopy('/src', item, new AbortController().signal)
+    await flushMicrotasks()
+    const dc = rig.files()
+    const id = JSON.parse(String(dc.sent.at(-1))).id
+    rig.agentRef.value = { ...rig.agentRef.value!, name: 'renamed' }
+    account.value = { ...account.value }
+    const payload = new Uint8Array([1, 2, 3])
+    dc.deliver(JSON.stringify({ t: 'files:offer', id, name: item.name, size: 3 }))
+    dc.deliver(payload.buffer)
+    dc.deliver(JSON.stringify({ t: 'files:eof', id, bytes: 3, sha256: sha256Hex(payload) }))
+    await expect(reading).resolves.toMatchObject({ name: item.name, size: 3 })
+    expect(rig.rc.fileCopySession.value).toBe(session)
+    account.value = { id: 'another-manager' }
+    expect(rig.rc.fileCopySession.value).toBeNull()
+  })
+
+  it('keeps the upload slot during reconnect and frees it after cancellation or a device error', async () => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const dc = rig.files()
+    const file = new File(['abc'], 'ordinary.txt')
+    const first = rig.rc.uploadFiles([file])
+    await vi.advanceTimersByTimeAsync(50)
+    const id = JSON.parse(String(dc.sent[0])).id
+    dc.close()
+    dc.open()
+    const count = dc.sent.length
+    const blocked = rig.rc.uploadFiles([file], { destPath: '/out', copySignal: new AbortController().signal })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(dc.sent).toHaveLength(count)
+    expect((await blocked)[0]).toMatchObject({ ok: false })
+    rig.rc.cancelUpload(id)
+    expect((await first)[0]).toMatchObject({ ok: false })
+    const retry = rig.rc.uploadFiles([file], { destPath: '/out', copySignal: new AbortController().signal })
+    await vi.advanceTimersByTimeAsync(20)
+    const begin = JSON.parse(String(dc.sent.at(-1)))
+    expect(begin.t).toBe('files:begin')
+    dc.deliver(JSON.stringify({ t: 'files:error', id: begin.id, message: 'permission denied' }))
+    expect((await retry)[0]).toMatchObject({ ok: false, error: 'permission denied' })
+    const last = rig.rc.uploadFile(file)
+    await vi.advanceTimersByTimeAsync(20)
+    const end = JSON.parse(String(dc.sent.at(-1)))
+    expect(end.t).toBe('files:end')
+    dc.deliver(JSON.stringify({ t: 'files:complete', id: end.id, path: '/out/ordinary.txt', bytes: 3, sha256: end.sha256 }))
+    expect(await last).toMatchObject({ path: '/out/ordinary.txt' })
+  })
+
+  it.each([true, false])('refuses overlapping uploads before any second begin or binary frame (copy first: %s)', async copyFirst => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const dc = rig.files()
+    const signal = new AbortController().signal
+    const start = (copy: boolean) => rig.rc.uploadFiles([new File([copy ? 'abc' : 'xyz'], copy ? 'a.txt' : 'b.txt')],
+      { destPath: '/out', copySignal: copy ? signal : undefined })
+    const first = start(copyFirst)
+    const second = start(!copyFirst)
+    await vi.advanceTimersByTimeAsync(100)
+    const commands = () => dc.sent.filter(x => typeof x === 'string').map(x => JSON.parse(x))
+    const begins = () => commands().filter(x => x.t === 'files:begin')
+    const binary = () => dc.sent.filter(x => typeof x !== 'string') as ArrayBuffer[]
+    expect(begins()).toHaveLength(1)
+    const begin = begins()[0]
+    expect(begin.name).toBe(copyFirst ? 'a.txt' : 'b.txt')
+    expect(binary()).toHaveLength(copyFirst ? 0 : 1)
+    expect((await second)[0]).toMatchObject({ ok: false, error: expect.stringMatching(/upload.*(progress|active)/i) })
+    const path = '/out/' + begin.name
+    dc.deliver(JSON.stringify({ t: 'files:accepted', id: begin.id, path }))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(binary()).toHaveLength(1)
+    expect(new TextDecoder().decode(binary()[0])).toBe(copyFirst ? 'abc' : 'xyz')
+    const end = commands().find(x => x.t === 'files:end')
+    dc.deliver(JSON.stringify({ t: 'files:complete', id: begin.id, path, bytes: 3, sha256: end.sha256 }))
+    expect((await first)[0]).toMatchObject({ ok: true, path })
+    const next = start(!copyFirst)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(begins()).toHaveLength(2)
+    rig.rc.cancelUpload(begins()[1].id)
+    expect((await next)[0]).toMatchObject({ ok: false })
+  })
+
+  it('reserves the parent upload during child setup and keeps it through single-channel fallback', async () => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const file = new File(['abc'], item.name)
+    const copy = () => rig.rc.uploadFiles([file], { destPath: '/out', copySignal: new AbortController().signal })
+    let duringFallback: ReturnType<typeof copy> | undefined
+    let begins = 0
+    const dc = rig.files()
+    dc.onSendHook = data => {
+      if (typeof data !== 'string') return
+      const msg = JSON.parse(data)
+      if (msg.t === 'files:begin') {
+        begins++
+        if (begins === 1) duringFallback = copy()
+      } else if (msg.t === 'files:end') {
+        dc.deliver(JSON.stringify({ t: 'files:complete', id: msg.id, path: '/out/report.bin', bytes: 3, sha256: msg.sha256 }))
+      }
+    }
+    // Missing registration acknowledgement forces the ordinary child upload
+    // to fall back to the parent, retaining its own transfer row.
+    const original = rig.rc.uploadFiles([file], { childConnections: 1 })
+    expect((await copy())[0]).toMatchObject({ ok: false })
+    expect(dc.sent).toHaveLength(0)
+    expect((await driveUntilSettled(original, 1000, 60))[0]).toMatchObject({ ok: true })
+    expect(begins).toBe(1)
+    expect(await duringFallback).toMatchObject([{ ok: false }])
+    expect(dc.sent.filter(x => typeof x !== 'string')).toHaveLength(1)
+  })
 
   it('keeps the verified bytes in memory and waits for the destination directory before upload', async () => {
     const rig = makeRig()

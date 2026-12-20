@@ -87,7 +87,11 @@ describe('manager in-tab copies between independently granted sessions', () => {
     expect(panel.text()).not.toContain('Copy here')
     await panel.setProps({ directory: '/out' })
     expect(panel.text()).toContain('Send to B in /out')
+    await panel.setProps({ uploadBusy: true })
+    expect(panel.get('button').attributes('disabled')).toBeDefined()
+    await panel.get('button').trigger('click')
     expect(dest.uploadFiles).not.toHaveBeenCalled()
+    await panel.setProps({ uploadBusy: false })
     await panel.get('button').trigger('click')
     await flushPromises()
     expect(dest.uploadFiles).toHaveBeenCalledWith([expect.objectContaining({ name: entry.name, size: 3 })],
@@ -195,9 +199,11 @@ describe('manager in-tab copies between independently granted sessions', () => {
     expect(wrapper.text()).not.toContain('Copy here')
     await wrapper.findAll('button').find(b => b.text() === 'Browse')!.trigger('click')
     await flushPromises()
-    share.permissions.files_write = false
+    share = { ...share, permissions: { ...share.permissions, files_write: false } }
     await wrapper.findAll('button').find(b => b.text() === 'Copy here')!.trigger('click')
+    expect(wrapper.get('input[type=file]').attributes('disabled')).toBeDefined()
     await flushPromises()
+    expect(wrapper.get('input[type=file]').attributes('disabled')).toBeUndefined()
     expect(sharedFiles.uploadFiles).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('Copy unconfirmed')
   })

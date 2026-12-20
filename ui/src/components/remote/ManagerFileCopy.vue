@@ -8,7 +8,8 @@
       <p v-else-if="!destination">{{ t('remote.copy.next', { minutes: COPY_MINUTES }) }}</p>
       <p v-else>{{ t('remote.copy.destination', { device: label, path: destination }) }}</p>
       <div class="d-flex flex-wrap ga-2 mt-1">
-        <v-btn v-if="item.phase === 'ready' && destination" size="small" color="primary" @click="paste">
+        <v-btn v-if="item.phase === 'ready' && destination" size="small" color="primary"
+          :disabled="uploadBusy" :title="uploadBusy ? t('remote.copy.busy') : undefined" @click="paste">
           {{ t('remote.copy.send') }}
         </v-btn>
         <v-btn variant="text" size="small" @click="clear">
@@ -67,6 +68,7 @@ const props = defineProps<{
   label: string
   directory: string
   shareExpires?: number
+  uploadBusy?: boolean
 }>()
 const emit = defineEmits<{ copied: [directory: string] }>()
 const { t } = useI18n()
@@ -79,7 +81,8 @@ const item = computed(() => staged.value?.source.session.userId === auth.user?.i
 const destination = computed(() => session.value && item.value && session.value.agentId !== item.value.source.session.agentId &&
   copyDirectory(props.directory) ? props.directory : '')
 const canStage = computed(() => !staged.value && !!session.value && copyDirectory(props.directory))
-defineExpose({ stage, canStage })
+const writing = computed(() => item.value?.phase === 'writing')
+defineExpose({ stage, canStage, writing })
 
 function endpoint(): Endpoint | null {
   const s = session.value
@@ -153,7 +156,7 @@ async function paste() {
   const active = item.value
   const target = endpoint()
   const directory = destination.value
-  if (!directory || active?.phase !== 'ready' || !active.file) return
+  if (props.uploadBusy || !directory || active?.phase !== 'ready' || !active.file) return
   if (!target || Date.now() >= active.source.expiresAt) {
     clear()
     message.value = t('remote.copy.writeFailed')

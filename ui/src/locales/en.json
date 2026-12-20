@@ -878,6 +878,7 @@
     },
     "copy": {
       "title": "Copy to another device",
+      "busy": "An upload is already in progress. Wait for it to finish or cancel it first.",
       "pick": "Copy {name} to another device (up to {size} MiB)",
       "hint": "Copy one file up to {size} MiB through this tab. Open Files on another authorized device to send it.",
       "source": "{name} from {device}",

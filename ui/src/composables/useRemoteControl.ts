@@ -6666,11 +6666,15 @@ export function useRemoteControl(
     view: ReturnType<typeof currentPlatformView>
     shareId: string | null
   } | null = null
+  // Polling replaces the device and account records. Depend on their IDs so
+  // an unchanged subject keeps the same session object across those refreshes.
+  const copyAgentId = computed(() => agent?.value?.id)
+  const copyUserId = computed(() => opts?.userId?.())
   const fileCopySession = computed(() => {
     if (phase.value !== 'connected' || !sessionId.value || !filesGranted.value ||
       featuresRefused.value.files || externalMode || silentMonitor || !copySubject?.userId ||
-      !lastConnectArgs || agent?.value?.id !== lastConnectArgs.agentId ||
-      copySubject.userId !== opts?.userId?.() || copySubject.view !== currentPlatformView() ||
+      !lastConnectArgs || copyAgentId.value !== lastConnectArgs.agentId ||
+      copySubject.userId !== copyUserId.value || copySubject.view !== currentPlatformView() ||
       (sharedMode && (!copySubject.shareId || copySubject.shareId !== opts?.shareGrantId?.()))) return null
     return {
       userId: copySubject.userId, view: copySubject.view, sessionId: sessionId.value,
@@ -15513,6 +15517,14 @@ export function useRemoteControl(
     destPath?: string,
     options?: { childConnections?: number; reuseRowId?: string; copySignal?: AbortSignal },
   ): Promise<{ path: string; bytes: number }> {
+    // Parent binary frames carry no transfer ID. A second files:begin would
+    // replace the host's writer. The registry retains the first upload across
+    // hashing, reconnects and child negotiation until it settles or falls back.
+    for (const active of filesRegistry.values()) {
+      if (active.kind === 'upload' && active.status !== 'settled') {
+        return Promise.reject(new Error(rcT('remote.copy.busy')))
+      }
+    }
     const signal = options?.copySignal
     if (signal && (signal.aborted || !fileCopySession.value || relPath || !destPath || !copyDirectory(destPath))) {
       return Promise.reject(new Error('invalid file copy destination'))

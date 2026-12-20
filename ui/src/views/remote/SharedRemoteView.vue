@@ -25,7 +25,7 @@
         <v-text-field v-model="directory" :label="t('remote.shared.remoteDirectory')" hide-details />
         <v-btn :disabled="rc.phase.value !== 'connected' || fileBusy" @click="browse(directory)">{{ t('remote.shared.browse') }}</v-btn>
       </div>
-      <input type="file" :disabled="rc.phase.value !== 'connected' || fileBusy" :aria-label="t('remote.shared.uploadAria')" class="my-3" @change="upload" />
+      <input type="file" :disabled="rc.phase.value !== 'connected' || fileBusy || managerCopy?.writing" :aria-label="t('remote.shared.uploadAria')" class="my-3" @change="upload" />
       <p v-if="fileMessage">{{ fileMessage }}</p>
       <ManagerFileCopy
         v-if="copyAllowed"

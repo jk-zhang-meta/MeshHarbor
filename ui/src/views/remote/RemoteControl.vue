@@ -245,7 +245,7 @@
         class="mr-1"
         :aria-label="t('remote.viewer.tb.files')"
         :title="filesRefusal ?? t('remote.viewer.tb.filesTitle')"
-        :disabled="!!filesRefusal"
+        :disabled="!!filesRefusal || (!agentSupportsBrowse && uploadBusy)"
         data-testid="rc-files-toolbar"
         @click="agentSupportsBrowse ? (filesDrawer = true) : fileInput?.click()"
       >
@@ -2141,7 +2141,7 @@
               variant="tonal"
               prepend-icon="mdi-upload"
               :loading="uploadBusy"
-              :disabled="!!filesRefusal"
+              :disabled="!!filesRefusal || managerCopy?.writing"
               :title="filesRefusal ?? undefined"
               class="mb-2"
               data-testid="rc-files-upload"
@@ -2494,7 +2494,7 @@
           icon
           variant="text"
           size="small"
-          :disabled="dirLoading || drawerUploadDestPath() === undefined"
+          :disabled="dirLoading || uploadBusy || managerCopy?.writing || drawerUploadDestPath() === undefined"
           :title="t('remote.viewer.files.uploadHere')"
           :aria-label="t('remote.viewer.files.uploadHere')"
           data-testid="files-upload-here"
@@ -2523,6 +2523,7 @@
         :rc="rc"
         :label="(agent?.display_name || agent?.name) + ' (' + agentId + ')'"
         :directory="copyDirectory"
+        :upload-busy="uploadBusy"
         @copied="path => { if (path === copyDirectory) void navigateTo(path) }"
       />
       <v-list density="compact" class="pa-0">
@@ -3737,6 +3738,10 @@ async function uploadMany(
   destPath?: string
 ) {
   if (items.length === 0) return
+  if (uploadBusy.value || managerCopy.value?.writing) {
+    showError(t('remote.copy.busy'))
+    return
+  }
   uploadBusy.value = true
   try {
     const results = await rc.uploadFiles(items, destPath ? { destPath } : undefined)
