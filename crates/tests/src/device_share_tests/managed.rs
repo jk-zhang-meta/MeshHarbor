@@ -237,3 +237,56 @@ async fn managed_share_requires_the_named_recipients_own_pairing_and_live_grant(
     assert_eq!(status(metadata(&f.recipient, &renewed)).await, 403);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn managed_recipient_keeps_its_home_ceiling_for_a_share_from_an_unmanaged_owner() {
+    use meshharbor_db::models::DeviceShareOperation;
+    let f = fixture().await;
+    let app = &f.app;
+    let remote = app
+        .state
+        .tenants
+        .create(
+            "Recipient home".into(),
+            "receive-home".into(),
+            f.recipient.id,
+        )
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let (personal, token) = personal_source(app, remote, &f.recipient, &["desktop_view"]).await;
+    let grant = request_json(
+        app.auth_post("/api/device-shares", &f.owner.token)
+            .json(&json!({
+                "device_id":f.device,"recipient":"share_recipient","expires_in_secs":300,
+                "permissions":{"desktop_view":true,"desktop_control":true}
+            })),
+    )
+    .await;
+    let mut core = app.state.core.clone();
+    core.platform_admins = std::sync::Arc::new([f.recipient.id].into());
+    core.settings.auth.management_domain = Some(
+        json!({
+            "administrator":f.recipient.id,
+            "homes":{(f.recipient.id.to_hex()):{"tenant":remote,"devices":[personal]}}
+        })
+        .to_string(),
+    );
+    let shared = meshharbor_core::device_share::authorize_grant(
+        &core,
+        f.recipient.id,
+        ObjectId::parse_str(grant["id"].as_str().unwrap()).unwrap(),
+        DeviceShareOperation::DesktopControl,
+    )
+    .await
+    .unwrap();
+    let ceiling = || grants::share_ceiling(&core, f.recipient.id, &shared);
+    assert!(!ceiling().await.allows(Capability::DesktopView));
+    let cookie = pair(app, remote, &f.recipient, &token).await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", cookie.parse().unwrap());
+    let bound = grants::with_browser(grants::browser_from_headers(&headers), ceiling()).await;
+    assert!(bound.allows(Capability::DesktopView));
+    assert!(!bound.allows(Capability::DesktopControl));
+}

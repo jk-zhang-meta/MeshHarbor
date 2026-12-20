@@ -100,7 +100,9 @@ pub(super) fn link(
         .find_map(|(&id, h)| (h.tenant == target).then_some(id));
     match shared_by {
         None if actor == d.administrator => (),
-        Some(sharer) if Some(sharer) == owner => (),
+        // An explicit share from outside the managed domain still needs
+        // the recipient's original home proof and application ceiling.
+        Some(sharer) if owner.is_none() || Some(sharer) == owner => (),
         _ if owner.is_none() => return Ok(None),
         _ => return Err(denied()),
     }
@@ -140,6 +142,10 @@ pub async fn management_devices(
         return Err(denied());
     }
     Ok(Some(home.devices))
+}
+
+pub(super) fn administrator_id(core: &Core) -> Result<Option<ObjectId>, ApiError> {
+    Ok(domain(core)?.map(|d| d.administrator))
 }
 
 pub(super) fn administrator(core: &Core, actor: ObjectId) -> Result<Option<ObjectId>, ApiError> {
