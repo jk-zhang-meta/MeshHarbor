@@ -8,6 +8,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 pub use policy::{Access, Capability, Check, Inventory, Policy};
+pub mod approved_share;
 mod claims;
 pub mod pairing;
 pub mod platform;

@@ -20,6 +20,15 @@ pub struct NativeSshScope {
     pub binding: Option<NativeSshBinding>,
 }
 
+/// Private reference to an existing pairing. The digest is a lookup key only.
+/// A live pairing, its bound enrollment and its policy must still validate.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeSshPairing {
+    pub home: ObjectId,
+    pub revision: i64,
+    pub digest: String,
+}
+
 /// Server-owned display and authority snapshot. Contains no codes or credentials.
 /// Policy values supplement existing revisions; they are not cross-document epochs.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +44,8 @@ pub struct NativeSshBinding {
     pub request_expires_at: DateTime<Utc>,
     pub share_expires_at: DateTime<Utc>,
     pub session_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_pairing: Option<NativeSshPairing>,
     pub security: Value,
 }
 

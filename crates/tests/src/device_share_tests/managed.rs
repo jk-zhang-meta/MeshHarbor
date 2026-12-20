@@ -290,3 +290,5 @@ async fn managed_recipient_keeps_its_home_ceiling_for_a_share_from_an_unmanaged_
     assert!(bound.allows(Capability::DesktopView));
     assert!(!bound.allows(Capability::DesktopControl));
 }
+
+mod native_approval;
