@@ -12,6 +12,7 @@ pub mod approved_share;
 mod claims;
 pub mod pairing;
 pub mod platform;
+pub mod shared_login;
 pub use claims::{ClaimKind, claim_kind, recheck, stamp, stamp_ssh_session};
 
 use crate::{ApiError, Core};

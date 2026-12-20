@@ -9,6 +9,9 @@ use meshharbor_config::JwtSettings;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod shared_login;
+pub use shared_login::{SharedLogin, SharedPairing, SSH_PAIR_SECONDS};
+
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("Invalid credentials")]
@@ -41,6 +44,8 @@ pub struct Claims {
 #[serde(rename_all = "snake_case")]
 pub enum TokenType {
     Access,
+    /// One named SSH share only. Never accepted by account extractors.
+    SharedSsh,
     Refresh,
     /// Single-use, short-lived token used to enroll a remote-control agent.
     Enrollment,
@@ -879,6 +884,34 @@ mod tests {
         assert_eq!(ttl, 3600);
         assert_eq!(claims.exp - claims.iat, 3600);
         assert!(service.verify_refresh_token(&access).is_err());
+    }
+
+    #[test]
+    fn paired_ssh_login_has_only_the_explicit_shared_audience() {
+        let service = svc();
+        let id = ObjectId::new();
+        let grant_id = ObjectId::new();
+        let proof = SharedPairing {
+            grant_id,
+            revision: 3,
+            nonce: "fixture-ssh".to_string(),
+        };
+        let (token, ttl) = service
+            .issue_shared_login(id, "recipient@test.invalid", "recipient", 7, proof)
+            .unwrap();
+        assert!(ttl <= u64::from(SSH_PAIR_SECONDS));
+        assert!(service.verify_access_token(&token).is_err());
+        assert!(service.verify_refresh_token(&token).is_err());
+        assert!(service.verify_shared_login(&token, false).is_err());
+        let login = service.verify_shared_login(&token, true).unwrap();
+        assert_eq!(login.claims.sub, id.to_hex());
+        assert_eq!(login.claims.approval_revision, 7);
+        let proof = login.ssh_pairing.unwrap();
+        assert_eq!(proof.grant_id, grant_id);
+        assert_eq!(proof.revision, 3);
+        let pair = service.generate_tokens(id, "recipient@test.invalid", "recipient").unwrap();
+        assert!(service.verify_shared_login(&pair.refresh_token, true).is_err());
+        assert!(service.verify_shared_login(&pair.access_token, false).unwrap().ssh_pairing.is_none());
     }
 
     #[test]

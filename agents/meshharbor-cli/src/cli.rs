@@ -94,7 +94,7 @@ enum Command {
             conflicts_with_all = ["login", "browser_approve"]
         )]
         access_token_file: Option<PathBuf>,
-        /// Prompt for account password without echo; Access JWT stays in memory.
+        /// Prompt privately for a password and, if required, a fresh device code.
         /// No browser-cookie export, refresh, persistent login or MFA downgrade.
         #[arg(
             long,

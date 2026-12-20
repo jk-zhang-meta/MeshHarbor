@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Browser and CLI use separate HTTP clients. Only the browser ever pairs.
+//! Independent browser and CLI clients. Browser approval and explicit device
+//! confirmation must each survive only as long as their own pairing.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use meshharbor_core::{AgentMsgHandler, AgentSocketLifecycle};
@@ -16,6 +17,7 @@ struct ManagedSsh {
     f: Fixture,
     home: ObjectId,
     grant: String,
+    personal_agent: String,
     browser: String,
     other: String,
     cli: reqwest::Client,
@@ -23,6 +25,10 @@ struct ManagedSsh {
 
 impl ManagedSsh {
     async fn new() -> Self {
+        Self::configured(true).await
+    }
+
+    async fn configured(browser_approval: bool) -> Self {
         let mut f = shared_ssh_fixture().await;
         let grant = create(&f).await["id"].as_str().unwrap().to_owned();
         let app = &mut f.app;
@@ -40,6 +46,7 @@ impl ManagedSsh {
             .unwrap();
         let (admin, _) = personal_source(app, f.tenant, &f.owner, &["share", "ssh"]).await;
         let (personal, agent) = personal_source(app, home, &f.recipient, &["ssh"]).await;
+        app.settings.auth.native_share_ssh_authorization_enabled = browser_approval;
         app.settings.stats.platform_admins = Some(f.owner.id.to_hex());
         app.settings.auth.management_domain = Some(
             json!({
@@ -78,6 +85,7 @@ impl ManagedSsh {
             f,
             home,
             grant,
+            personal_agent: agent,
             browser,
             other,
             cli: reqwest::Client::new(),
@@ -145,6 +153,44 @@ impl ManagedSsh {
         body["grant"].as_str().unwrap().to_owned()
     }
 
+    fn password_login(&self, code: Option<&str>) -> RequestBuilder {
+        let mut body = json!({
+            "email":"share_recipient@share.example.test",
+            "password":"not-a-real-share-fixture-password",
+            "share_grant_id":self.grant
+        });
+        if let Some(code) = code {
+            body["pairing_code"] = json!(code);
+        }
+        self.cli
+            .post(self.f.app.url("/api/auth/native/share-ssh/login"))
+            .json(&body)
+    }
+
+    async fn login(&self) -> String {
+        let app = &self.f.app;
+        let r = self.password_login(None).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 428);
+        assert!(r.headers().get("set-cookie").is_none());
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"], "ssh_pairing_required");
+        assert!(body.get("access_token").is_none());
+        let issued =
+            request_json(app.auth_post("/api/agent/self/grants/pair", &self.personal_agent)).await;
+        let code = issued["code"].as_str().unwrap();
+        let reply = request_json(
+            self.password_login(Some(code))
+                .header("cookie", &self.browser),
+        )
+        .await;
+        assert!(reply.get("refresh_token").is_none());
+        assert_eq!(status(self.password_login(Some(code))).await, 403);
+        let token = reply["access_token"].as_str().unwrap();
+        assert!(app.state.auth.verify_access_token(token).is_err());
+        assert!(app.state.auth.verify_refresh_token(token).is_err());
+        token.to_owned()
+    }
+
     fn metadata(&self, token: &str) -> RequestBuilder {
         self.cli
             .get(
@@ -180,13 +226,20 @@ impl ManagedSsh {
 
 #[tokio::test]
 async fn managed_native_ssh_revalidates_only_the_approving_pairing_through_renewal() {
-    tokio::time::timeout(Duration::from_secs(90), native_session())
+    tokio::time::timeout(Duration::from_secs(90), native_session(false))
         .await
         .unwrap();
 }
 
-async fn native_session() {
-    let test = ManagedSsh::new().await;
+#[tokio::test]
+async fn managed_native_password_ssh_requires_fresh_pairing_and_rechecks_lease() {
+    tokio::time::timeout(Duration::from_secs(90), native_session(true))
+        .await
+        .unwrap();
+}
+
+async fn native_session(password: bool) {
+    let test = ManagedSsh::configured(!password).await;
     let f = &test.f;
     let app = &f.app;
     let (tx, _, mut target) = app
@@ -205,9 +258,15 @@ async fn native_session() {
             false,
             false,
         );
-    let token = test.grant(false).await;
-    let spare = test.grant(true).await;
-    let approved = test.approve(false).await;
+    let (token, spare, approved) = if password {
+        (test.login().await, String::new(), String::new())
+    } else {
+        (
+            test.grant(false).await,
+            test.grant(true).await,
+            test.approve(false).await,
+        )
+    };
     assert_eq!(status(test.metadata(&f.recipient.token)).await, 403);
     assert_eq!(status(test.metadata(&token)).await, 200);
     let _ws = test.dispatch(&token).await.expect("approved CLI upgrade");
@@ -255,13 +314,26 @@ async fn native_session() {
             ..
         })
     ));
-    let unpair = app
-        .auth_delete(
-            &format!("/api/tenant/{}/grants/pair", test.home),
-            &f.recipient.token,
+    if password {
+        let retired = sqlx::query(
+            "UPDATE management_pairings SET expires_at=now()-interval '1 second'
+             WHERE user_id=$1 AND tenant_id=$2 AND digest LIKE 'ssh:%' AND NOT pending",
         )
-        .header("cookie", &test.browser);
-    assert_eq!(status(unpair).await, 204);
+        .bind(f.recipient.id)
+        .bind(test.home)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(retired.rows_affected(), 1);
+    } else {
+        let unpair = app
+            .auth_delete(
+                &format!("/api/tenant/{}/grants/pair", test.home),
+                &f.recipient.token,
+            )
+            .header("cookie", &test.browser);
+        assert_eq!(status(unpair).await, 204);
+    }
     handler.handle(&ctx, challenge(2)).await;
     assert!(
         matches!(target.recv().await, Some(ServerMsg::TunnelTerminate {session_id:id,..}) if id==session_id)
@@ -276,6 +348,22 @@ async fn native_session() {
         .await,
         200
     );
+    if password {
+        assert_eq!(
+            status(test.metadata(&token).header("cookie", &test.browser)).await,
+            403
+        );
+        assert!(matches!(test.dispatch(&token).await, Err(403)));
+        assert_eq!(
+            status(
+                test.metadata(&f.recipient.token)
+                    .header("cookie", &test.browser)
+            )
+            .await,
+            200
+        );
+        return;
+    }
     assert_eq!(
         status(test.exchange(&approved).header("cookie", &test.other)).await,
         403
@@ -317,4 +405,56 @@ async fn managed_native_ssh_rechecks_home_revision_before_exchange() {
             .unwrap();
     assert_eq!(changed.rows_affected(), 1);
     assert_eq!(status(test.exchange(&approved)).await, 403);
+}
+
+#[tokio::test]
+async fn managed_native_password_login_is_bound_to_the_exact_share_revision() {
+    let test = ManagedSsh::configured(false).await;
+    let f = &test.f;
+    let app = &f.app;
+    let (_tx, _, _target) = app
+        .state
+        .modules
+        .fleet
+        .as_ref()
+        .unwrap()
+        .rc_hub
+        .register_agent(
+            f.device,
+            f.tenant,
+            f.owner.id,
+            OsKind::Linux,
+            4,
+            false,
+            false,
+        );
+    let token = test.login().await;
+    assert_eq!(status(test.metadata(&token)).await, 200);
+    let url = app.url(&format!("/api/device-shares/{}/ssh", test.grant));
+    let cookie = test
+        .cli
+        .get(url)
+        .header("cookie", format!("access_token={token}; {}", test.browser));
+    assert_eq!(status(cookie).await, 401);
+    let id = ObjectId::parse_str(&test.grant).unwrap();
+    let changed = sqlx::query("UPDATE device_share_grants SET revision=revision+1 WHERE id=$1")
+        .bind(id)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    // A live browser confirms that the new grant is accessible independently.
+    assert_eq!(
+        status(
+            test.metadata(&f.recipient.token)
+                .header("cookie", &test.browser)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(test.metadata(&token).header("cookie", &test.browser)).await,
+        403
+    );
+    assert!(matches!(test.dispatch(&token).await, Err(403)));
 }

@@ -100,17 +100,23 @@ pub async fn redeem(
     actor: ObjectId,
     input: &str,
 ) -> Result<(String, ObjectId, i64), ApiError> {
-    exchange(core, tid, actor, input, None).await
+    exchange(core, tid, actor, input, Purpose::Browser).await
 }
 
-/// A short confirmation consumes a fresh code from the very same device.
-/// Its namespaced record cannot be presented as a normal browser pairing.
+/// Scopes cannot be reinterpreted as browser pairings. Only browser
+/// replacement rotates an existing browser. Only platform confirmation
+/// requires an existing pairing from the same device.
+pub(super) enum Purpose {
+    Browser,
+    Platform(ObjectId, String),
+    SharedSsh(ObjectId, u32),
+}
 pub(super) async fn exchange(
     core: &Core,
     tid: ObjectId,
     actor: ObjectId,
     input: &str,
-    confirming: Option<(ObjectId, String)>,
+    purpose: Purpose,
 ) -> Result<(String, ObjectId, i64), ApiError> {
     let code = normalize(input).ok_or_else(denied)?;
     let pending = digest(&code);
@@ -134,9 +140,13 @@ pub(super) async fn exchange(
         return Err(denied());
     }
     let token = secret();
-    let (stored, ttl) = match &confirming {
-        None => (digest(&token), PAIR_SECONDS),
-        Some((device, base)) if *device == id => {
+    let (stored, ttl) = match &purpose {
+        Purpose::Browser => (digest(&token), PAIR_SECONDS),
+        Purpose::SharedSsh(grant, revision) => (
+            shared_login::record(*grant, *revision, &token),
+            meshharbor_services::auth::SSH_PAIR_SECONDS,
+        ),
+        Purpose::Platform(device, base) if *device == id => {
             (platform::record(base, &digest(&token)), platform::SECONDS)
         }
         _ => return Err(denied()),
@@ -169,7 +179,7 @@ pub(super) async fn exchange(
     .await
     .map_err(unavailable)?
     .ok_or_else(denied)?;
-    if let Some((_, base)) = &confirming {
+    if let Purpose::Platform(_, base) = &purpose {
         let ok = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM management_pairings WHERE digest=$1
               AND tenant_id=$2 AND user_id=$3 AND agent_id=$4 AND revision=$5
@@ -190,7 +200,9 @@ pub(super) async fn exchange(
             sqlx::query("DELETE FROM management_pairings WHERE digest=$1 AND tenant_id=$2 AND user_id=$3 AND NOT pending")
                 .bind(previous).bind(tid).bind(actor).execute(&mut *tx).await.map_err(unavailable)?;
         }
-    } else if let Some(old) = current_digest(tid) {
+    } else if matches!(purpose, Purpose::Browser)
+        && let Some(old) = current_digest(tid)
+    {
         sqlx::query(
             "DELETE FROM management_pairings WHERE digest=$1 AND user_id=$2 AND tenant_id=$3 AND NOT pending",
         )

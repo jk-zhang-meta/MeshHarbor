@@ -16,7 +16,6 @@ use meshharbor_core::{
     AgentCtx, ApiError,
     control_cache::RevocationEvent,
     device_share::{SharedDeviceAccess, authorize_grant},
-    extractors::auth::AuthUser,
     grants::{self, BrowserProof, Capability},
 };
 use meshharbor_db::models::{DeviceShareOperation, NativeSshAuthorization, NativeSshPairing};
@@ -25,6 +24,7 @@ use meshharbor_remote_control::{
     models::{ConsentMode, OsKind, RpcCap, SshAccountMode, SshMode, SshPolicy, ssh_limits},
     signaling::{ClientMsg, CloseReason, ServerMsg, SharedSessionLease, SharedSshSetup},
 };
+use meshharbor_services::auth::SharedLogin;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -37,7 +37,7 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Clone)]
 pub(crate) enum SessionAuthority {
-    Account(meshharbor_services::auth::Claims),
+    Account(SharedLogin),
     NativeGrant {
         row: Box<meshharbor_db::models::NativeSshAuthorization>,
         expires_at_ms: i64,
@@ -45,7 +45,7 @@ pub(crate) enum SessionAuthority {
 }
 
 enum SessionAuth {
-    Account(AuthUser),
+    Account(ObjectId, SharedLogin),
     NativeGrant {
         user_id: ObjectId,
         row: Box<meshharbor_db::models::NativeSshAuthorization>,
@@ -133,18 +133,28 @@ fn shared_account(grant: &meshharbor_db::models::DeviceShareGrant) -> Option<Str
 }
 /// Explicit sharing, the recipient's verified source, and all SSH policies
 /// must agree. Native consent also binds the current management revision.
+#[derive(Clone, Copy)]
+pub(crate) enum SshSource<'a> {
+    Login(&'a SharedLogin),
+    Approved(&'a NativeSshAuthorization),
+}
+
 pub(crate) async fn authorization_policy(
     state: &NetworkState,
     user: ObjectId,
     grant: ObjectId,
-    native: Option<&NativeSshAuthorization>,
+    source: SshSource<'_>,
 ) -> Result<(SharedDeviceAccess, Option<NativeSshPairing>), ApiError> {
     tokio::time::timeout(Duration::from_secs(3),async {
         let access=authorize_grant(&state.core,user,grant,DeviceShareOperation::Ssh).await?;
         let a=&access.agent;
-        let pairing = match native {
-            Some(row) => grants::approved_share::ssh(&state.core, user, &access, row).await?,
-            None => {
+        let pairing = match source {
+            SshSource::Approved(row) => grants::approved_share::ssh(&state.core, user, &access, row).await?,
+            SshSource::Login(SharedLogin{ssh_pairing:Some(pair),..}) => {
+                grants::shared_login::authorize(&state.core,user,&access,pair).await?;
+                None
+            }
+            SshSource::Login(_) => {
                 let source = grants::share_ceiling(&state.core, user, &access).await;
                 if !source.allows(Capability::Ssh) {
                     return Err(grants::denied());
@@ -185,10 +195,10 @@ async fn pdp(
     state: &NetworkState,
     user: ObjectId,
     grant: ObjectId,
-    native: Option<&NativeSshAuthorization>,
+    source: SshSource<'_>,
 ) -> Result<SharedDeviceAccess, ApiError> {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (access, _) = authorization_policy(state, user, grant, native).await?;
+        let (access, _) = authorization_policy(state, user, grant, source).await?;
         let a = &access.agent;
         if !state.fleet.rc_hub.is_agent_online(access.grant.device_id)
             || state.fleet.rc_hub.agent_org(access.grant.device_id) != Some(a.tenant_id)
@@ -216,31 +226,35 @@ async fn pdp(
     .map_err(|_| deny("Shared SSH policy lookup timed out"))?
 }
 
-async fn verify_account_token(state: &NetworkState, token: &str) -> Result<AuthUser, ApiError> {
-    let claims = state.core.auth.verify_access_token(token)?;
-    meshharbor_core::admission::authorize_claims(&state.core, &claims).await?;
-    let user_id = ObjectId::parse_str(&claims.sub)
+async fn verify_login(
+    state: &NetworkState,
+    token: &str,
+    explicit_bearer: bool,
+) -> Result<(ObjectId, SharedLogin), ApiError> {
+    let login = state
+        .core
+        .auth
+        .verify_shared_login(token, explicit_bearer)?;
+    meshharbor_core::admission::authorize_claims(&state.core, &login.claims).await?;
+    let user = ObjectId::parse_str(&login.claims.sub)
         .map_err(|_| ApiError::Unauthorized("Invalid user ID in token".into()))?;
-    Ok(AuthUser {
-        user_id,
-        email: claims.email.clone(),
-        username: claims.username.clone(),
-        claims,
-    })
+    Ok((user, login))
 }
 
 async fn verify_account_headers(
     state: &NetworkState,
     headers: &HeaderMap,
-) -> Result<AuthUser, ApiError> {
-    let token = headers
+) -> Result<(ObjectId, SharedLogin), ApiError> {
+    if let Some(token) = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned)
-        .or_else(|| meshharbor_core::cookies::get(headers, "access_token"))
+    {
+        return verify_login(state, token, true).await;
+    }
+    let cookie = meshharbor_core::cookies::get(headers, "access_token")
         .ok_or_else(|| ApiError::Unauthorized("No token provided".into()))?;
-    verify_account_token(state, &token).await
+    verify_login(state, &cookie, false).await
 }
 
 pub async fn metadata(
@@ -263,17 +277,23 @@ pub async fn metadata(
             ObjectId::parse_str(id).map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
         let (row, scope) =
             crate::native_ssh_authorization::verify_exchanged_grant(&state, id, bearer).await?;
-        let a = pdp(&state, scope.recipient_user_id, id, Some(&row)).await?;
+        let a = pdp(
+            &state,
+            scope.recipient_user_id,
+            id,
+            SshSource::Approved(&row),
+        )
+        .await?;
         return Ok(Json(SharedSshDevice {
             id: a.grant.device_id.to_hex(),
             name: a.agent.name,
             host_pubkey: a.agent.ssh_host_pubkey,
         }));
     }
-    let auth = verify_account_headers(&state, &headers).await?;
+    let (user, login) = verify_account_headers(&state, &headers).await?;
     let id =
         ObjectId::parse_str(id).map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
-    let a = pdp(&state, auth.user_id, id, None).await?;
+    let a = pdp(&state, user, id, SshSource::Login(&login)).await?;
     Ok(Json(SharedSshDevice {
         id: a.grant.device_id.to_hex(),
         name: a.agent.name,
@@ -408,7 +428,14 @@ pub async fn connect(
             .await;
             return Err(deny("Native SSH authorization refused"));
         }
-        let access = match pdp(&state, scope.recipient_user_id, id, Some(&row)).await {
+        let access = match pdp(
+            &state,
+            scope.recipient_user_id,
+            id,
+            SshSource::Approved(&row),
+        )
+        .await
+        {
             Ok(access) => access,
             Err(e) => {
                 crate::native_ssh_authorization::record_audit(
@@ -476,10 +503,15 @@ pub async fn connect(
             grants::with_browser(None, run(state, socket, auth, id, q, slot, sid))
         }));
     }
-    let auth = verify_account_token(&state, bearer).await?;
+    let (user, login) = verify_login(&state, bearer, true).await?;
+    let browser = if login.ssh_pairing.is_some() {
+        None
+    } else {
+        browser
+    };
     let id =
         ObjectId::parse_str(id).map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
-    let access = pdp(&state, auth.user_id, id, None).await?;
+    let access = pdp(&state, user, id, SshSource::Login(&login)).await?;
     if q.public_key.len() > 1024
         || !crate::routes::agent_ssh::is_supported_public_key(&q.public_key)
     {
@@ -493,13 +525,13 @@ pub async fn connect(
         .try_acquire_owned()
         .map_err(|_| deny("Shared SSH session capacity reached"))?;
     if !state.ssh_rate_limiter.check_bounded(
-        auth.user_id,
+        user,
         access.grant.device_id,
         ssh_limits::RATE_LIMIT_PER_MINUTE,
     ) {
         return Err(deny("Shared SSH request rate exceeded"));
     }
-    let auth = SessionAuth::Account(auth);
+    let auth = SessionAuth::Account(user, login);
     let sid = ObjectId::new();
     Ok(ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
         grants::with_browser(browser, run(state, socket, auth, id, q, slot, sid))
@@ -537,8 +569,9 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
         }
         return false;
     }
-    let native = match &s.authority {
-        SessionAuthority::Account(claims) => {
+    let source = match &s.authority {
+        SessionAuthority::Account(login) => {
+            let claims = &login.claims;
             if (now_ms / 1000) >= claims.exp
                 || meshharbor_core::admission::authorize_claims(&state.core, claims)
                     .await
@@ -546,7 +579,7 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
             {
                 return false;
             }
-            None
+            SshSource::Login(login)
         }
         SessionAuthority::NativeGrant { row, expires_at_ms } => {
             if now_ms >= *expires_at_ms
@@ -555,10 +588,10 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
                 audit_live_revocation_once(state, s, row, *expires_at_ms).await;
                 return false;
             }
-            Some(row.as_ref())
+            SshSource::Approved(row)
         }
     };
-    let pdp_ok = pdp(state, s.recipient, s.grant, native)
+    let pdp_ok = pdp(state, s.recipient, s.grant, source)
         .await
         .is_ok_and(|a| {
             a.grant.revision == s.revision
@@ -661,16 +694,22 @@ async fn run(
     _slot: tokio::sync::OwnedSemaphorePermit,
     sid: ObjectId,
 ) {
-    let (user, native) = match &auth {
-        SessionAuth::Account(auth) => (auth.user_id, None),
-        SessionAuth::NativeGrant { user_id, row } => (*user_id, Some(row.as_ref())),
+    let (user, source) = match &auth {
+        SessionAuth::Account(user, login) => (*user, SshSource::Login(login)),
+        SessionAuth::NativeGrant { user_id, row } => (*user_id, SshSource::Approved(row)),
     };
-    let Ok(access) = pdp(&state, user, grant, native).await else {
+    let Ok(access) = pdp(&state, user, grant, source).await else {
         return;
     };
-    let effective_expires_at_ms = access.effective_expires_at.timestamp_millis();
+    let mut effective_expires_at_ms = access.effective_expires_at.timestamp_millis();
     let max_session_secs = match &auth {
-        SessionAuth::Account(_) => ssh_limits::clamp_session_secs(q.session_secs),
+        SessionAuth::Account(_, login) => {
+            if login.ssh_pairing.is_some() {
+                effective_expires_at_ms =
+                    effective_expires_at_ms.min(login.claims.exp.saturating_mul(1000));
+            }
+            ssh_limits::clamp_session_secs(q.session_secs)
+        }
         SessionAuth::NativeGrant { row, .. } => {
             if !crate::native_ssh_authorization::live_session_scope_valid(&state, row).await {
                 return;
@@ -690,7 +729,7 @@ async fn run(
         return;
     };
     let authority = match auth {
-        SessionAuth::Account(auth) => SessionAuthority::Account(auth.claims),
+        SessionAuth::Account(_, login) => SessionAuthority::Account(login),
         SessionAuth::NativeGrant { row, .. } => SessionAuthority::NativeGrant {
             row,
             expires_at_ms: session_end_ms,

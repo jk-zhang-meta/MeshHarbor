@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One-shot native shared-SSH password proof. No browser session export, refresh,
-//! storage or new audience: the in-memory Access JWT has general account powers.
+//! or storage. A managed login also requires an explicit device code and
+//! returns a bearer restricted to one named SSH share.
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -80,17 +81,55 @@ struct LoginResponse {
     expires_in: u64,
     user_id: String,
 }
-/// Caller supplies a secret in memory only. Never Debug/Serialize the response.
+#[cfg(test)]
 async fn login(server: &str, share: &str, email: &str, password: String) -> Result<String> {
+    login_with_confirmation(server, share, email, password, || async {
+        bail!("Unexpected confirmation request")
+    })
+    .await
+}
+
+/// Never prompt on an arbitrary error or follow a redirect. A single,
+/// explicit response from the configured server can request a device code.
+async fn login_with_confirmation<F, Fut>(
+    server: &str,
+    share: &str,
+    email: &str,
+    password: String,
+    prompt: F,
+) -> Result<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     let server = server_base(server)?;
     let share = meshharbor_id::ObjectId::parse_str(share)
         .map_err(|_| anyhow::anyhow!("Exact share ID required"))?;
     if !valid_email(email) || password.is_empty() || password.len() > 4096 {
         bail!("Account email and nonempty password required");
     }
-    let response=http_client(&server)?.post(format!("{server}/api/auth/native/share-ssh/login"))
-        .json(&serde_json::json!({"email":email.trim(),"password":password,"share_grant_id":share.to_hex()}))
-        .send().await.map_err(|_|anyhow::anyhow!("Native authentication request failed"))?;
+    let http = http_client(&server)?;
+    let endpoint = format!("{server}/api/auth/native/share-ssh/login");
+    let mut body = serde_json::json!({"email":email.trim(),"password":password,"share_grant_id":share.to_hex()});
+    let send = |body: &serde_json::Value| http.post(&endpoint).json(body).send();
+    let mut response = send(&body)
+        .await
+        .map_err(|_| anyhow::anyhow!("Native authentication request failed"))?;
+    if response.status() == reqwest::StatusCode::PRECONDITION_REQUIRED {
+        let challenge: serde_json::Value = bounded_json(response).await?;
+        if challenge != serde_json::json!({"error":"ssh_pairing_required"}) {
+            bail!("Unexpected shared SSH confirmation request");
+        }
+        let typed = prompt().await?;
+        let code = typed.trim().replace([' ', '-'], "");
+        if typed.len() > 48 || code.len() != 20 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("A fresh MeshHarbor device code is required");
+        }
+        body["pairing_code"] = serde_json::Value::String(code);
+        response = send(&body)
+            .await
+            .map_err(|_| anyhow::anyhow!("Device confirmation request failed"))?;
+    }
     if !response.status().is_success() {
         bail!("Native authentication refused (HTTP {})", response.status());
     }
@@ -133,7 +172,13 @@ pub async fn interactive(
             .await
             .map_err(|_| anyhow::anyhow!("Password prompt failed"))?
             .map_err(|_| anyhow::anyhow!("Password terminal input failed"))?;
-    let token = login(&server, share, email, password).await?;
+    let token = login_with_confirmation(&server, share, email, password, || async {
+        eprintln!("Confirm only this SSH share {share} on {server}. Run mh grants pair on your approved device.");
+        tokio::task::spawn_blocking(|| rpassword::prompt_password("One-time device code: "))
+            .await
+            .map_err(|_|anyhow::anyhow!("Device confirmation prompt failed"))?
+            .map_err(|_|anyhow::anyhow!("Device confirmation input failed"))
+    }).await?;
     crate::share_sshcmd::run_with_token(&server, share, token, session_secs, args).await
 }
 
@@ -314,6 +359,77 @@ mod tests {
         });
         (url, worker)
     }
+    #[tokio::test]
+    async fn native_auth_requires_explicit_one_time_device_confirmation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/meshharbor", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            for confirming in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (headers, body) = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0 && bytes.len() < 16384);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(i) = bytes.windows(4).position(|h| h == b"\r\n\r\n")
+                        && let Ok(body) =
+                            serde_json::from_slice::<serde_json::Value>(&bytes[i + 4..])
+                    {
+                        break (String::from_utf8_lossy(&bytes[..i]).to_lowercase(), body);
+                    }
+                };
+                assert!(headers.starts_with("post /meshharbor/api/auth/native/share-ssh/login "));
+                assert!(!headers.contains("cookie:") && !headers.contains("fixture-password"));
+                assert_eq!(body["share_grant_id"], "111111111111111111111111");
+                assert_eq!(body.get("pairing_code").is_some(), confirming);
+                let (status, reply) = if confirming {
+                    assert_eq!(body["pairing_code"], "12345678901234567890");
+                    (
+                        "200 OK",
+                        serde_json::json!({"user_id":"222222222222222222222222","expires_in":600,"access_token":"test-only"}),
+                    )
+                } else {
+                    (
+                        "428 Precondition Required",
+                        serde_json::json!({"error":"ssh_pairing_required"}),
+                    )
+                };
+                let reply = reply.to_string();
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let token = login_with_confirmation(
+            &url,
+            "111111111111111111111111",
+            "recipient@example.test",
+            "fixture-password".into(),
+            || async { Ok("12345-67890-12345-67890".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "test-only");
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_auth_never_prompts_on_unexpected_challenges() {
+        let body = r#"{"error":"other"}"#;
+        let (url,worker)=one_response(format!("HTTP/1.1 428 Precondition Required\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()).await;
+        assert!(
+            login_with_confirmation(
+                &url,
+                "111111111111111111111111",
+                "recipient@example.test",
+                "fixture-password".into(),
+                || async { panic!("unexpected prompt") }
+            )
+            .await
+            .is_err()
+        );
+        worker.await.unwrap();
+    }
+
     #[test]
     fn native_auth_url_prefix_and_transport_guards() {
         assert_eq!(

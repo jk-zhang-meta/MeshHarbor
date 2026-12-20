@@ -374,10 +374,13 @@ pub struct NativeShareSshLoginRequest {
     pub email: Option<String>,
     pub password: String,
     pub share_grant_id: String,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
 }
 #[derive(Serialize)]
 pub struct NativeShareSshLoginResponse {
-    /// General account Access JWT, not a share-only credential.
+    /// Managed recipients receive only a named SSH bearer. Legacy accounts
+    /// retain the existing Access audience for compatibility.
     pub access_token: String,
     pub expires_in: u64,
     pub user_id: String,
@@ -385,7 +388,9 @@ pub struct NativeShareSshLoginResponse {
 pub async fn native_share_ssh_login(
     State(state): State<Core>,
     Json(body): Json<NativeShareSshLoginRequest>,
-) -> Result<Json<NativeShareSshLoginResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    use meshharbor_core::grants::shared_login::{self, Admission};
     let user = password_identity(
         &state,
         &LoginRequest {
@@ -401,24 +406,53 @@ pub async fn native_share_ssh_login(
         .ok_or_else(|| ApiError::Unauthorized("Account missing identity".into()))?;
     let grant = ObjectId::parse_str(body.share_grant_id)
         .map_err(|_| ApiError::BadRequest("Invalid share ID".into()))?;
-    meshharbor_core::device_share::authorize_grant(
+    let access = meshharbor_core::device_share::authorize_grant(
         &state,
         user_id,
         grant,
         meshharbor_db::models::DeviceShareOperation::Ssh,
     )
     .await?;
-    let (access_token, expires_in) = state.auth.generate_access_token_at_revision(
+    let private = [(header::CACHE_CONTROL, "no-store")];
+    let (access_token, expires_in) = match shared_login::confirm(
+        &state,
         user_id,
-        &user.email,
-        &user.username,
-        user.account_approval.revision,
-    )?;
-    Ok(Json(NativeShareSshLoginResponse {
-        access_token,
-        expires_in,
-        user_id: user_id.to_hex(),
-    }))
+        &access,
+        body.pairing_code.as_deref(),
+    )
+    .await?
+    {
+        Admission::NeedsCode => {
+            return Ok((
+                StatusCode::PRECONDITION_REQUIRED,
+                private,
+                Json(serde_json::json!({"error":"ssh_pairing_required"})),
+            )
+                .into_response());
+        }
+        Admission::Paired(proof) => state.auth.issue_shared_login(
+            user_id,
+            &user.email,
+            &user.username,
+            user.account_approval.revision,
+            proof,
+        )?,
+        Admission::Unmanaged => state.auth.generate_access_token_at_revision(
+            user_id,
+            &user.email,
+            &user.username,
+            user.account_approval.revision,
+        )?,
+    };
+    Ok((
+        private,
+        Json(NativeShareSshLoginResponse {
+            access_token,
+            expires_in,
+            user_id: user_id.to_hex(),
+        }),
+    )
+        .into_response())
 }
 
 pub async fn login(
@@ -552,8 +586,12 @@ pub(crate) fn clear_auth_cookies(state: &Core) -> HeaderMap {
         clear_refresh_cookie(state).parse().unwrap(),
     );
     if state.settings.auth.management_domain.is_some() {
-        headers.append(header::SET_COOKIE,
-            meshharbor_core::grants::platform::cookie("",0).parse().unwrap());
+        headers.append(
+            header::SET_COOKIE,
+            meshharbor_core::grants::platform::cookie("", 0)
+                .parse()
+                .unwrap(),
+        );
     }
     headers
 }

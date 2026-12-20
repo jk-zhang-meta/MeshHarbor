@@ -92,10 +92,14 @@ async fn authorized_scope_with_expiry(
     if row.session_secs == 0 || row.session_secs > ssh_limits::MAX_SESSION_SECS {
         return Err(refused());
     }
-    let (access, management_pairing) =
-        authorization_policy(state, recipient_id, row.share_grant_id, Some(row))
-            .await
-            .map_err(|_| refused())?;
+    let (access, management_pairing) = authorization_policy(
+        state,
+        recipient_id,
+        row.share_grant_id,
+        crate::shared_ssh::SshSource::Approved(row),
+    )
+    .await
+    .map_err(|_| refused())?;
     let recipient = state
         .core
         .users

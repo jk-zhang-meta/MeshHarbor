@@ -55,6 +55,16 @@ platform inventories are selected separately. A shared-device session stays
 subject to the named grant. A platform administrator can instead use the
 explicit direct management view for that device.
 
+For a named SSH share, use the invitation page's `mh share-ssh --login`
+command. Check the displayed server and grant before entering the code.
+Run `mh grants pair` on the recipient's approved device and enter the fresh
+code at the private terminal prompt. A managed login returns a short bearer
+for that grant and revision alone, with no refresh or browser cookies.
+The earlier of one hour and the configured access lifetime applies. The
+device, current policy, holder permissions and share must still authorize
+the session on renewal. A managed recipient needs the updated CLI.
+Deployments without management grants keep their existing login behavior.
+
 ## Rollout checks
 
 Upgrade the online management clients before enforcing directional overlay

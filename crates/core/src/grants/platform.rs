@@ -90,8 +90,14 @@ pub async fn confirm(
     let home = domain::administrator(core, actor)?.ok_or_else(denied)?;
     let (device, _) = manager(core, home, actor, None).await.ok_or_else(denied)?;
     let base = current_digest(home).ok_or_else(denied)?;
-    let (token, _, expiry) =
-        pairing::exchange(core, home, actor, code, Some((device, base))).await?;
+    let (token, _, expiry) = pairing::exchange(
+        core,
+        home,
+        actor,
+        code,
+        pairing::Purpose::Platform(device, base),
+    )
+    .await?;
     Ok((
         token,
         Status {
