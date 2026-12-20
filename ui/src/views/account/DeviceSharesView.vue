@@ -1,24 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <template>
-  <v-container :class="{ 'pa-0': embedded }">
+  <v-container :fluid="embedded" :class="{ 'pa-0': embedded }">
     <h1 v-if="!embedded" class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
-    <p class="mb-3">{{ $t('mh.shares.intro') }}</p>
+    <p class="text-body-2 mb-2">{{ $t('mh.shares.intro') }}</p>
+    <p class="text-body-2 mb-3" data-testid="share-one-way">{{ $t('mh.shares.oneWay') }}</p>
     <v-alert v-if="error" type="error" class="mb-3">{{ error }}</v-alert>
-    <v-tabs v-model="direction"><v-tab value="received">{{ $t('mh.shares.tabReceived') }}</v-tab><v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab></v-tabs>
-    <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
-    <v-progress-linear v-if="loading" indeterminate />
-    <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
-      <tr v-for="s in items" :key="s.id"><td>{{ shareDeviceTitle(s) }}<v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
-        <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
-        <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
-        <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
-        <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
-      </td></tr>
-      <tr v-if="!loading && !items.length"><td colspan="8">{{ $t('mh.shares.empty') }}</td></tr>
-    </tbody></v-table>
-    <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
-    <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
-    <v-expansion-panels v-model="panel" class="mt-4"><v-expansion-panel value="share" :title="$t('mh.shares.formTitle')"><v-expansion-panel-text>
+    <v-expansion-panels v-model="panel" class="mb-4"><v-expansion-panel value="share" :title="$t('mh.shares.formTitle')"><v-expansion-panel-text>
       <v-form @submit.prevent="create">
         <v-select data-testid="share-device-id" v-model="deviceId" :items="ownedChoices" :loading="ownedLoading" :label="$t('mh.shares.device')" :no-data-text="$t('mh.shares.noOwned')" required />
         <v-text-field data-testid="share-recipient-id" v-model="recipientId" :label="$t('mh.shares.recipient')" :hint="$t('mh.shares.recipientHint')" persistent-hint autocomplete="off" required />
@@ -55,6 +42,25 @@
         <v-btn data-testid="share-create" type="submit" color="primary" :loading="saving">{{ $t('mh.shares.create') }}</v-btn>
       </v-form>
     </v-expansion-panel-text></v-expansion-panel></v-expansion-panels>
+    <v-tabs v-model="direction"><v-tab value="received">{{ $t('mh.shares.tabReceived') }}</v-tab><v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab></v-tabs>
+    <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
+    <v-progress-linear v-if="loading" indeterminate />
+    <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
+      <tr v-for="s in items" :key="s.id"><td>
+        {{ shareDeviceTitle(s) }}
+        <v-chip v-if="direction === 'received' && shareLive(s, now)" size="x-small" variant="tonal" class="ml-1" data-testid="shared-external-device">
+          {{ $t('mh.shares.external') }}
+        </v-chip>
+        <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
+        <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
+        <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
+        <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
+        <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
+      </td></tr>
+      <tr v-if="!loading && !items.length"><td colspan="8">{{ $t('mh.shares.empty') }}</td></tr>
+    </tbody></v-table>
+    <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
+    <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
     <v-dialog :model-value="sshShare !== null" max-width="760" @update:model-value="v => { if (!v) closeSsh() }">
       <v-card data-testid="shared-ssh-instructions">
         <v-card-title>{{ $t('mh.shares.ssh.title') }}</v-card-title>
@@ -98,7 +104,10 @@ function shareDeviceTitle(share: DeviceShare) {
 function deviceStatusLabel(status: string) { const key = `mh.shares.deviceStatus.${status}`; return te(key) ? t(key) : status }
 const nativeDesktop = computed(() => route.query.desktop === '1')
 function sharedRemoteUrl(share: DeviceShare) { return `${appOrigin(window.location.origin).replace(/\/$/, '')}/device-shares/${encodeURIComponent(share.id)}/remote` }
-const direction = ref<'received' | 'sent'>(route.query.direction === 'sent' ? 'sent' : 'received'), page = ref(1), total = ref(0)
+// Choosing "Invite another account" starts a new outgoing share. Native
+// shortcuts still open the requested history without expanding the form.
+const startSharing = route.query.invite === 'account' && !route.query.direction
+const direction = ref<'received' | 'sent'>(startSharing || route.query.direction === 'sent' ? 'sent' : 'received'), page = ref(1), total = ref(0)
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
 const now = useVisibleClock(1000, () => items.value.length > 0)
 const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<ShareUnit>('days'), desktopView = ref(true), desktopControl = ref(false), files = ref(false), ssh = ref(false), sshAccount = ref('')
@@ -147,7 +156,7 @@ async function createAccount() {
 const pendingRevoke = ref<DeviceShare | null>(null)
 // The share form picks from the devices this account owns — no one should need to know an id.
 interface OwnedDevice { id: string; name: string; display_name?: string | null; status: string; os?: 'linux' | 'macos' | 'windows' | 'android' | 'ios' }
-const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string[]>([])
+const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string | undefined>(startSharing ? 'share' : undefined)
 const ownedChoices = computed(() => owned.value.map(d => ({ title: `${deviceLabel(d) || d.id} (${deviceStatusLabel(d.status)})`, value: d.id })))
 const OBJECT_ID = /^[a-f\d]{24}$/i
 async function loadOwned() {
@@ -167,7 +176,7 @@ async function loadOwned() {
 }
 function preselect() {
   const wanted = route.query.share_device
-  if (typeof wanted === 'string' && OBJECT_ID.test(wanted)) { deviceId.value = wanted; panel.value = ['share'] }
+  if (typeof wanted === 'string' && OBJECT_ID.test(wanted)) { deviceId.value = wanted; panel.value = 'share' }
 }
 interface SharedSshDevice { id: string; name: string; host_pubkey: string }
 const sshShare = ref<DeviceShare | null>(null), sshDevice = ref<SharedSshDevice | null>(null), sshLoading = ref(false), sshError = ref('')
@@ -214,6 +223,7 @@ async function create() {
   const user = auth.user?.id, identity = identityGeneration, attempt = generation; saving.value = true; error.value = ''
   try { await api.post('/device-shares', { device_id: deviceId.value, recipient, permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value }, tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}) })
     if (!alive || attempt !== generation || identity !== identityGeneration || auth.user?.id !== user) return
+    panel.value = undefined
     direction.value = 'sent'; page.value = 1; await load()
   } catch (e) { if (alive && identity === identityGeneration && attempt === generation && auth.user?.id === user) error.value = (e as Error).message }
   finally { if (alive && identity === identityGeneration && auth.user?.id === user) saving.value = false }

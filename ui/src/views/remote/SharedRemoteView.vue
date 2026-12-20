@@ -27,6 +27,15 @@
       </div>
       <input type="file" :disabled="rc.phase.value !== 'connected' || fileBusy" :aria-label="t('remote.shared.uploadAria')" class="my-3" @change="upload" />
       <p v-if="fileMessage">{{ fileMessage }}</p>
+      <ManagerFileCopy
+        v-if="copyAllowed"
+        ref="managerCopy"
+        :rc="rc"
+        :label="(metadata.display_name || metadata.name) + ' (' + metadata.id + ')'"
+        :share-expires="metadata.expires_at_ms"
+        :directory="copyDirectory"
+        @copied="path => { if (path === copyDirectory) void browse(path) }"
+      />
       <v-table>
         <thead>
           <tr>
@@ -43,6 +52,14 @@
               <v-btn size="small" :disabled="fileBusy" @click="entry.is_dir ? browse(joinPath(listing!.path, entry.name)) : download(joinPath(listing!.path, entry.name), entry.name)">
                 {{ entry.is_dir ? t('remote.shared.openDirectory') : t('remote.shared.download') }}
               </v-btn>
+              <v-btn
+                v-if="copyAllowed && !entry.is_dir"
+                size="small"
+                variant="text"
+                :disabled="!managerCopy?.canStage || !copyable(entry)"
+                :aria-label="t('remote.copy.pick', { name: entry.name, size: COPY_MIB })"
+                @click="managerCopy?.stage(entry)"
+              >{{ t('remote.copy.title') }}</v-btn>
             </td>
           </tr>
         </tbody>
@@ -57,6 +74,8 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useRemoteControl } from '@/composables/useRemoteControl'
+import { copyable, COPY_MIB } from '@/composables/managerFile'
+import ManagerFileCopy from '@/components/remote/ManagerFileCopy.vue'
 import { rcSays } from '@/composables/rcSays'
 import type { Agent } from '@/stores/agents'
 import { sharedRemotePermissions, type DeviceSharePermissions } from '@/utils/deviceShare'
@@ -74,6 +93,13 @@ const phaseLabel = computed(() => {
 const video = ref<HTMLVideoElement | null>(null), canvas = ref<HTMLCanvasElement | null>(null), stage = ref<HTMLElement | null>(null)
 const directory = ref('~'), fileBusy = ref(false), fileMessage = ref('')
 const listing = ref<Awaited<ReturnType<typeof rc.listDir>> | null>(null)
+const listedSession = ref<string | null>(null)
+const managerCopy = ref<InstanceType<typeof ManagerFileCopy> | null>(null)
+const copyAllowed = computed(() => route.params.shareId === shareId && metadata.value && metadata.value.share_grant_id === shareId &&
+  metadata.value.expires_at_ms > Date.now() && rc.fileCopySession?.value?.shareId === shareId &&
+  rc.fileCopySession.value.agentId === metadata.value.id)
+const copyDirectory = computed(() => !fileBusy.value && directory.value === listing.value?.path &&
+  listedSession.value === rc.fileCopySession?.value?.sessionId ? directory.value : '')
 let generation = 0, alive = true, detach: (() => void) | null = null
 watch(canvas, value => { rc.webcodecsCanvasEl.value = value }, { flush: 'post' })
 watch([rc.remoteStream, video], ([stream, el]) => { if (el) { el.srcObject = stream; if (stream) void el.play().catch(() => {}) } }, { flush: 'post' })
@@ -88,11 +114,14 @@ function connect() { if (metadata.value && permissions.value) void rc.connect(me
 function joinPath(base: string, name: string) { return /[\\/]$/.test(base) ? base + name : base + (base.includes('\\') ? '\\' : '/') + name }
 async function browse(path: string) {
   const attempt = generation
+  const sid = rc.fileCopySession?.value?.sessionId
+  listedSession.value = null
   fileBusy.value = true
   try {
     const result = await rc.listDir(path)
     if (alive && attempt === generation) {
       listing.value = result
+      listedSession.value = sid ?? null
       directory.value = result.path
     }
   } catch (e) {

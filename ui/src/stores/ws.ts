@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { APP_BASE_PATH, appRoutePath } from '@/utils/deployment'
 import { deploymentWebSocketUrl } from '@/utils/deploymentPath'
+import { currentPlatformView } from '@/api/platformView'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useNotificationStore } from './notification'
@@ -75,7 +76,9 @@ export const useWsStore = defineStore('ws', () => {
    * it on the upgrade (see `ws::handler::session_cookie`).
    */
   function wsUrl(tid: string | null): string {
-    return deploymentWebSocketUrl(`${location.protocol}//${location.host}`, tid, APP_BASE_PATH)
+    const url = new URL(deploymentWebSocketUrl(`${location.protocol}//${location.host}`, tid, APP_BASE_PATH))
+    if (currentPlatformView()) url.searchParams.set('view', 'platform')
+    return url.toString()
   }
 
   /**

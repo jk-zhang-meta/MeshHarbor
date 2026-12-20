@@ -125,21 +125,17 @@ describe('companion Recordings view (FR-85 P2b)', () => {
     expect(
       api.describeLast({ reason: 'requested', path: 'x.mp4', duration_ms: 90_000, bytes: 1024 }),
     ).toBe('Last recording: 1:30, 1.0 KiB.')
-    expect(
-      api.describeLast({ reason: 'encoder_unavailable', path: null, detail: 'no GPU' }),
-    ).toBe('The last recording did not start — no video encoder could be opened (no GPU).')
     // A code this page has never heard of reads as itself.
     expect(api.describeLast({ reason: 'from_the_future', path: null })).toContain('from_the_future')
-    // #1760 — the recorder's refusal on a Mac, in plain words, with its own.
-    expect(
-      api.describeLast({
-        reason: 'system_audio_unavailable',
-        path: null,
-        detail: "macOS can't capture what the computer plays yet",
-      }),
-    ).toBe(
-      "The last recording did not start — computer audio could not be captured on this device (macOS can't capture what the computer plays yet).",
-    )
+  })
+
+  it.each([
+    ['encoder_unavailable', 'no GPU', 'no video encoder could be opened'],
+    ['system_audio_unavailable', "macOS can't capture what the computer plays yet", 'computer audio could not be captured on this device'],
+    ['folder_unwritable', 'permission denied at /private/SECRET_DIAGNOSTIC', 'the folder could not be written'],
+  ])('describes %s without exposing raw recorder diagnostics', (reason, detail, message) => {
+    const api = mount(vi.fn())
+    expect(api.describeLast({ reason, path: null, detail })).toBe(`The last recording did not start — ${message}.`)
   })
 
   it('greys computer audio out, unticked, with the reason, where the service cannot record it (#1760)', async () => {

@@ -125,6 +125,16 @@ describe('single-device SSH share authorization and truthful native instructions
     vi.mocked(api.get).mockImplementation(async path => String(path).startsWith('/account/devices') ? ownedPage : { items: [{ ...shared(), device_name: 'Office box', owner_username: 'alice', recipient_username: 'bob' }], total: 1 })
     await open()
     expect(wrapper!.text()).toContain('Office box'); expect(wrapper!.text()).toContain('alice → bob'); expect(wrapper!.text()).toContain(device)
+    expect(wrapper!.get('[data-testid="shared-external-device"]').text()).toBe('External device · incoming only')
+    expect(wrapper!.get('[data-testid="share-one-way"]').text()).toContain('cannot initiate MeshHarbor connections to either side')
+  })
+  it('keeps sent grants revocable with their own revision and never labels the owner’s device as external', async () => {
+    await open('/?direction=sent')
+    expect(wrapper!.find('[data-testid="shared-external-device"]').exists()).toBe(false)
+    await wrapper!.get('tbody button').trigger('click')
+    await wrapper!.get('.v-card-actions button:last-child').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith(`/device-shares/${grant}/revoke`, { expected_revision: 0 })
   })
   it('prefers device_display_name ahead of raw device_name when present', async () => {
     vi.mocked(api.get).mockImplementation(async path => String(path).startsWith('/account/devices') ? ownedPage : { items: [{ ...shared(), device_display_name: 'SIAT63 GPU', device_name: 'siat63', owner_username: 'alice', recipient_username: 'bob' }], total: 1 })
@@ -181,6 +191,7 @@ describe('single-device SSH share authorization and truthful native instructions
     vi.mocked(api.get).mockResolvedValue({ items: [expired, revoked], total: 2 }); await open()
     expect(wrapper!.get(`[data-testid="share-state-${grant}"]`).text()).toContain('Expired')
     expect(wrapper!.get('[data-testid="share-state-666666666666666666666666"]').text()).toContain('Revoked')
+    expect(wrapper!.find('[data-testid="shared-external-device"]').exists()).toBe(false)
     expect(wrapper!.text()).toContain('2 retained sharing records'); expect(wrapper!.text()).toContain('Not reported by this server')
   })
   it('drops pending SSH metadata when the account changes and leaves no old dialog', async () => {

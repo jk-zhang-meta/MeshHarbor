@@ -5,6 +5,8 @@ import { defaultStunServers } from '@/utils/stun'
 import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef } from 'vue'
 import { useWsStore } from '@/stores/ws'
 import { api } from '@/api/client'
+import { currentPlatformView } from '@/api/platformView'
+import { copyable, copyDirectory, inCopyDirectory, type CopyEntry } from './managerFile'
 import type { Agent } from '@/stores/agents'
 import { sdpFingerprint, transportMac, verifyTransportMac } from '@/utils/extauth'
 import {
@@ -503,6 +505,10 @@ export function grantHoldsRecord(permissions: unknown): boolean {
     typeof permissions === 'string' &&
     permissions.split('|').some((p) => p.trim() === 'RECORD')
   )
+}
+
+function grantHoldsFiles(permissions: unknown): boolean {
+  return typeof permissions === 'string' && permissions.split('|').some(p => p.trim() === 'FILES')
 }
 
 /**
@@ -6652,6 +6658,25 @@ export function useRemoteControl(
   // reason), so each control can say why instead of failing on a click, and
   // clipboard auto-sync stands down. Reset on each connect.
   const featuresRefused = ref<Record<string, string>>({})
+  // Only an explicit effective FILES grant on the signed-in connection can
+  // participate in a manager copy. Bind both endpoints to their own session.
+  const filesGranted = ref(false)
+  let copySubject: {
+    userId: string | null
+    view: ReturnType<typeof currentPlatformView>
+    shareId: string | null
+  } | null = null
+  const fileCopySession = computed(() => {
+    if (phase.value !== 'connected' || !sessionId.value || !filesGranted.value ||
+      featuresRefused.value.files || externalMode || silentMonitor || !copySubject?.userId ||
+      !lastConnectArgs || agent?.value?.id !== lastConnectArgs.agentId ||
+      copySubject.userId !== opts?.userId?.() || copySubject.view !== currentPlatformView() ||
+      (sharedMode && (!copySubject.shareId || copySubject.shareId !== opts?.shareGrantId?.()))) return null
+    return {
+      userId: copySubject.userId, view: copySubject.view, sessionId: sessionId.value,
+      agentId: lastConnectArgs.agentId, tenantId: lastConnectArgs.orgId, shareId: copySubject.shareId,
+    }
+  })
 
   // Pending clipboard:read requests. Keyed by `req_id` so interleaved
   // reads can resolve independently. The agent echoes the req_id back
@@ -7360,6 +7385,7 @@ export function useRemoteControl(
     // (Firefox / Safari < 17). Decided at downloadFile() time and
     // populated when files:offer arrives.
     saveMode: 'stream' | 'blob' | 'pending'
+    copySize?: number
     writable: SaveWritable | null
     blobs: BlobPart[]
     name: string
@@ -7409,6 +7435,8 @@ export function useRemoteControl(
     relPath?: string
     destPath?: string
     expectedSha256?: string
+    onAccepted?: (path: string) => void
+    copyDestination?: string
     /** Transfers-panel row id (stays stable if fresh-begin rebinds wire id). */
     transferRowId: string
     channel?: RTCDataChannel
@@ -9666,6 +9694,7 @@ export function useRemoteControl(
     audioTrack: MediaStreamTrack | null
     recentVideoChunks: ArrayBuffer[]
     permissions: string | null
+    filesGranted: boolean
     recordRefused: string | null
     privacyRefused: string | null
     featuresRefused: Record<string, string>
@@ -10256,6 +10285,7 @@ export function useRemoteControl(
     }
 
     const perms = s.permissions
+    filesGranted.value = s.filesGranted
     inputGranted.value = targetAllowsInput() && (perms === null || perms.includes('INPUT'))
     clipboardGranted.value = grantAllowsClipboard(perms)
     recordGranted.value = grantHoldsRecord(perms)
@@ -10464,6 +10494,7 @@ export function useRemoteControl(
       audioTrack: null,
       recentVideoChunks: [],
       permissions: null,
+      filesGranted: false,
       recordRefused: null,
       privacyRefused: null,
       featuresRefused: {},
@@ -10644,6 +10675,7 @@ export function useRemoteControl(
     s.sessionId = sid
     const perms = typeof msg.permissions === 'string' ? msg.permissions : null
     s.permissions = perms
+    s.filesGranted = msg.agent_id === lastConnectArgs?.agentId && grantHoldsFiles(perms)
     s.recordRefused = typeof msg.record_refused === 'string' ? msg.record_refused : null
     s.privacyRefused = typeof msg.privacy_refused === 'string' ? msg.privacy_refused : null
     s.featuresRefused = parseFeaturesRefused(msg.features_refused)
@@ -10816,6 +10848,7 @@ export function useRemoteControl(
       // as-requested. `inputGranted=false` suppresses the input senders so
       // we never stream events the agent drops anyway.
       const perms = typeof msg.permissions === 'string' ? msg.permissions : null
+      filesGranted.value = msg.agent_id === lastConnectArgs?.agentId && grantHoldsFiles(perms)
       inputGranted.value = targetAllowsInput() && (perms === null || perms.includes('INPUT'))
       recordGranted.value = grantHoldsRecord(perms)
       recordRefused.value = typeof msg.record_refused === 'string' ? msg.record_refused : null
@@ -11704,7 +11737,7 @@ export function useRemoteControl(
       if (entry.channel && entry.channel !== closedCh) continue
       entry.channel = undefined
       const rowId = entry.transferRowId || id
-      if (entry.kind === 'upload' && supportsResume.value) {
+      if (entry.kind === 'upload' && !entry.copyDestination && supportsResume.value) {
         entry.status = 'pending-resume'
         patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
         entry.onDcClosed?.()
@@ -11718,7 +11751,7 @@ export function useRemoteControl(
         entry.onDcClosed?.()
         continue
       }
-      if (entry.kind === 'download' && supportsResume.value && entry.onDcClosed) {
+      if (entry.kind === 'download' && entry.copySize === undefined && supportsResume.value && entry.onDcClosed) {
         entry.status = 'pending-resume'
         patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
         entry.onDcClosed()
@@ -11955,6 +11988,11 @@ export function useRemoteControl(
     // the right args from the original user click.
     if (!isReconnect) {
       lastConnectArgs = { agentId, permissions, orgId }
+      copySubject = {
+        userId: opts?.userId?.() ?? null,
+        view: currentPlatformView(),
+        shareId: opts?.shareGrantId?.() ?? null,
+      }
       // FR-130 — a fresh request replaces nothing; only a redial does.
       replacesId = null
       // FR-27 P10 - a fresh request is the operator's answer to "the person
@@ -11968,6 +12006,7 @@ export function useRemoteControl(
     }
     error.value = null
     errorCode.value = null
+    filesGranted.value = false
     sessionId.value = null
     // FR-22 - the clock starts HERE, not at `rc:session.request`.
     // Everything between this point and the request is a wait the
@@ -12454,6 +12493,14 @@ export function useRemoteControl(
         const entry = settleEntry(id)
         if (entry?.kind === 'upload') {
           const rowId = entry.transferRowId || id
+          if (entry.copyDestination && (entry.onAccepted || msg.bytes !== entry.file.size || !msg.sha256 ||
+              typeof msg.path !== 'string' || !inCopyDirectory(msg.path, entry.copyDestination))) {
+            const errMsg = 'destination did not confirm the requested folder and file size'
+            patchTransfer(rowId, { status: 'error', error: errMsg })
+            entry.onDcClosed?.()
+            entry.reject(new Error(errMsg))
+            return
+          }
           const parsedSha = parseStrictSha256Hex(msg.sha256)
           if (
             !parsedSha.valid ||
@@ -12551,6 +12598,7 @@ export function useRemoteControl(
         }
       } else if (msg.t === 'files:accepted') {
         const entry = filesRegistry.get(id)
+        if (entry?.kind === 'upload') entry.onAccepted?.(typeof msg.path === 'string' ? msg.path : '')
         patchTransfer(entry?.transferRowId || id, { status: 'running' })
       } else if (msg.t === 'files:offer') {
         const probeWaiter = pendingProbePromises.get(id)
@@ -12567,6 +12615,10 @@ export function useRemoteControl(
         const requestedOffset = entry.requestedOffset ?? 0
         const offeredEtag = typeof msg.etag === 'string' && msg.etag.length > 0 ? msg.etag : undefined
         const offeredSize = typeof msg.size === 'number' ? msg.size : null
+        if (entry.copySize !== undefined && (offeredSize !== entry.copySize || msg.name !== entry.suggestedName)) {
+          cancelDownload(id)
+          return
+        }
         // Validate resumed/windowed offers BEFORE mutating entry.expectedSize or entry.etag!
         const offsetBad =
           requestedOffset > 0
@@ -12687,6 +12739,9 @@ export function useRemoteControl(
             if ((entry.status as string) === 'settled') return
             if (!parsedSha.valid) {
               throw new Error('download SHA-256 verification failed: malformed digest in files:eof')
+            }
+            if (entry.copySize !== undefined && (!parsedSha.value || entry.expectedSize !== entry.copySize)) {
+              throw new Error('file copy requires a verified offer and digest')
             }
             if (entry.writeError) {
               throw entry.writeError
@@ -15456,8 +15511,12 @@ export function useRemoteControl(
     file: File,
     relPath?: string,
     destPath?: string,
-    options?: { childConnections?: number; reuseRowId?: string },
+    options?: { childConnections?: number; reuseRowId?: string; copySignal?: AbortSignal },
   ): Promise<{ path: string; bytes: number }> {
+    const signal = options?.copySignal
+    if (signal && (signal.aborted || !fileCopySession.value || relPath || !destPath || !copyDirectory(destPath))) {
+      return Promise.reject(new Error('invalid file copy destination'))
+    }
     const initialCh = channels.files
     if (!initialCh || initialCh.readyState !== 'open') {
       return Promise.reject(new Error('files channel not open'))
@@ -15476,7 +15535,7 @@ export function useRemoteControl(
     const agentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
     const userId = opts?.userId?.() ?? null
     if (
-      requestedUploadChildren >= 1 &&
+      !signal && requestedUploadChildren >= 1 &&
       !externalMode &&
       !sharedMode &&
       !fileChildRevoked.value &&
@@ -15500,7 +15559,7 @@ export function useRemoteControl(
     const originGen = disconnectGeneration
     const originAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null
 
-    return new Promise((resolve, reject) => {
+    const uploading = new Promise<{ path: string; bytes: number }>((resolve, reject) => {
       let wakeDcClosed: (() => void) | null = null
       const entry: UploadEntry = {
         kind: 'upload',
@@ -15511,6 +15570,7 @@ export function useRemoteControl(
         file,
         relPath,
         destPath,
+        copyDestination: signal ? destPath : undefined,
         transferRowId: rowId,
         onDcClosed: () => {
           const w = wakeDcClosed
@@ -15675,7 +15735,24 @@ export function useRemoteControl(
         entry.channel = attemptCh
 
         if (needsFreshBegin) {
-          if (!sendBegin(attemptCh, wireId)) return
+          if (entry.copyDestination) {
+            // The host can fall back to Downloads. Wait for its resolved path
+            // before sending the first byte, including for empty files.
+            const accepted = new Promise<string>(resolve => {
+              entry.onAccepted = resolve
+              wakeDcClosed = () => resolve('')
+            })
+            if (!sendBegin(attemptCh, wireId)) return
+            const path = await accepted
+            if (isEntrySettled()) return
+            if (!inCopyDirectory(path, entry.copyDestination)) {
+              sendCancelBestEffort(wireId)
+              localFail(new Error('destination folder changed or is unavailable'))
+              return
+            }
+            entry.onAccepted = undefined
+            wakeDcClosed = null
+          } else if (!sendBegin(attemptCh, wireId)) return
           needsFreshBegin = false
           entry.status = 'pending'
           patchTransfer(rowId, { status: 'running', bytes: 0, error: undefined })
@@ -15781,7 +15858,7 @@ export function useRemoteControl(
             return
           } catch (err) {
             if (isEntrySettled()) return
-            const canRetry = supportsResume.value && isChannelClosedError(err) && isSameSession()
+            const canRetry = !signal && supportsResume.value && isChannelClosedError(err) && isSameSession()
             if (!canRetry) {
               localFail(err instanceof Error ? err : new Error(String(err)))
               return
@@ -15826,6 +15903,10 @@ export function useRemoteControl(
         localFail(err instanceof Error ? err : new Error(String(err)))
       })
     })
+    if (!signal) return uploading
+    const abort = () => cancelUpload(rowId)
+    signal.addEventListener('abort', abort, { once: true })
+    return uploading.finally(() => signal.removeEventListener('abort', abort))
   }
 
   /** Public single-file upload — back-compat shim retained so existing
@@ -16678,6 +16759,7 @@ export function useRemoteControl(
     writable: SaveWritable | null
     saveMode: DownloadEntry['saveMode']
     reuseRow?: boolean
+    copySize?: number
   }): Promise<{ name: string; bytes: number }> {
     const { id: rowId, path, fallbackName, writable, saveMode, reuseRow } = args
     let wireId = rowId
@@ -16692,6 +16774,7 @@ export function useRemoteControl(
         resolve,
         reject,
         saveMode,
+        copySize: args.copySize,
         writable,
         blobs: [],
         name: fallbackName,
@@ -17845,6 +17928,48 @@ export function useRemoteControl(
     })
   }
 
+  /** Use the existing integrity-checked transfer without a native picker or
+   * Blob download. The directory listing fixes the maximum allocation. */
+  async function readFileForCopy(directory: string, entry: CopyEntry, signal: AbortSignal): Promise<File> {
+    const session = fileCopySession.value
+    if (!session || signal.aborted || !copyable(entry) || !copyDirectory(directory) ||
+        channels.files?.readyState !== 'open') throw new Error('file copy unavailable')
+    const name = entry.name
+    const path = nextDirPath({ name, is_dir: true }, directory, false)
+    if (!path || !inCopyDirectory(path, directory)) throw new Error('invalid file copy source')
+    const id = 'copy-' + crypto.getRandomValues(new Uint32Array(4)).join('-')
+    const bytes = new Uint8Array(entry.size)
+    let offset = 0
+    const abort = () => cancelDownload(id)
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      const result = await downloadFileSingle({
+        id, path, fallbackName: name, saveMode: 'stream', copySize: bytes.length,
+        writable: {
+          async write(chunk) {
+            if (signal.aborted || chunk.byteLength > bytes.length - offset) {
+              abort()
+              throw new Error('source file changed during transfer')
+            }
+            bytes.set(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk), offset)
+            offset += chunk.byteLength
+          },
+          async close() {
+            if (offset !== bytes.length) throw new Error('incomplete file copy')
+          },
+          async abort() { bytes.fill(0) },
+        },
+      })
+      if (signal.aborted || session !== fileCopySession.value || result.name !== name || result.bytes !== bytes.length) {
+        throw new Error('file copy source changed')
+      }
+      return new File([bytes], name)
+    } finally {
+      signal.removeEventListener('abort', abort)
+      bytes.fill(0)
+    }
+  }
+
   /** Download an entire folder from the host as a streaming zip.
    *  Supports automatic clean restart from byte 0 on transient DC drop when
    *  the browser's writable stream supports `truncate` + `seek` (Chrome/Edge). */
@@ -18279,7 +18404,7 @@ export function useRemoteControl(
     | { file: File; relPath?: string; destPath?: string }
   async function uploadFiles(
     items: UploadInput[],
-    options?: { destPath?: string; childConnections?: number }
+    options?: { destPath?: string; childConnections?: number; copySignal?: AbortSignal }
   ): Promise<UploadResult[]> {
     const results: UploadResult[] = []
     for (const it of items) {
@@ -18292,6 +18417,7 @@ export function useRemoteControl(
       try {
         const r = await uploadOne(f, relPath, destPath, {
           childConnections: options?.childConnections,
+          copySignal: options?.copySignal,
         })
         results.push({ ok: true, name: reportName, path: r.path, bytes: r.bytes })
       } catch (e) {
@@ -18406,6 +18532,7 @@ export function useRemoteControl(
     privacyRefused,
     privacy,
     featuresRefused,
+    fileCopySession,
     /** FR-100 P2a — the verdict on the last answer this page asked a device to sign. */
     peerAuth,
     trustPeerAuthKey,
@@ -18582,6 +18709,7 @@ export function useRemoteControl(
     uploadFiles,
     walkFolderEntry,
     downloadFile,
+    readFileForCopy,
     downloadFolder,
     concurrentDownloadChildren,
     setConcurrentDownloadChildren,

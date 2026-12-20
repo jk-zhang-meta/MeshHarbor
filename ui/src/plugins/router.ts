@@ -3,6 +3,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import { looksSignedIn } from '@/api/session'
+import { currentPlatformView, platformHistoryHint, rememberPlatformView } from '@/api/platformView'
+import { useAuthStore } from '@/stores/auth'
+import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import type { ModuleId } from '@/modules/registry'
 
@@ -148,7 +151,7 @@ const routes: RouteRecordRaw[] = [
         path: 'device-shares',
         name: 'device-shares',
         component: () => import('@/views/account/PersonalDevicesView.vue'),
-        meta: { titleKey: 'mh.nav.deviceShares' },
+        meta: { titleKey: 'mh.deviceInvitations.title' },
       },
       {
         path: 'device-shares/:shareId/remote',
@@ -385,7 +388,7 @@ function isSafePostLoginTarget(path: string | null): path is string {
   return Boolean(path && !/^\/(login|register|oauth\/callback)(?:[/?#]|$)/.test(path))
 }
 
-router.beforeEach((to, _from, next) => {
+router.beforeEach((to) => {
   // A HINT, not a credential — the session is an HttpOnly cookie this code
   // cannot read. Guarding on it only decides which screen to render; every
   // request is still authorised by the server, and a stale hint just means the
@@ -394,7 +397,7 @@ router.beforeEach((to, _from, next) => {
   if (to.meta.auth && !signedIn) {
     if (to.fullPath === '/' || to.fullPath === '') {
       // Bare root: first-visit marketing page, nothing to return to.
-      next({ name: 'landing' })
+      return { name: 'landing' }
     } else {
       // S2: remember the protected deep-link (e.g. the desktop app's
       // "View screen" → /tenant/{tid}/agent/{aid}/remote, or /device-login?code=...)
@@ -404,9 +407,9 @@ router.beforeEach((to, _from, next) => {
       const safeTarget = sanitizeRedirect(to.fullPath)
       if (safeTarget) {
         safeSessionSet('pending_redirect', safeTarget)
-        next({ name: 'login', query: { redirect: safeTarget } })
+        return { name: 'login', query: { redirect: safeTarget } }
       } else {
-        next({ name: 'login' })
+        return { name: 'login' }
       }
     }
   } else if (to.meta.guest && signedIn) {
@@ -424,16 +427,51 @@ router.beforeEach((to, _from, next) => {
         : null
     if (pendingInvite) {
       safeSessionRemove('pending_invite_code')
-      next({ name: 'invite', params: { code: pendingInvite } })
+      return { name: 'invite', params: { code: pendingInvite } }
     } else if (pendingRedirect) {
       safeSessionRemove('pending_redirect')
-      next(pendingRedirect)
+      return pendingRedirect
     } else {
-      next({ name: 'dashboard' })
+      return { name: 'my-devices' }
     }
-  } else {
-    next()
   }
+})
+
+router.beforeEach(async (to, from) => {
+  const personal = ['my-devices', 'device-shares', 'shared-remote', 'device-login'].includes(String(to.name))
+  const view = currentPlatformView()
+  if (view && (personal || !to.meta.auth)) {
+    if (to.query.platform === '1' && to.name === 'my-devices') {
+      return { name: 'devices', params: { tenantId: view.tenantId } }
+    }
+    await useAuthStore().exitPlatform(sanitizeRedirect(to.fullPath) ?? '/my-devices')
+    return false
+  }
+  if (!to.meta.auth) return
+  const hint = !view && !from.name && !personal && to.query.platform !== '1' ? platformHistoryHint() : null
+  // Keep the organization picker reachable from the app's Home link.
+  if (to.name === 'dashboard' && !hint &&
+    (!from.name || from.meta.guest || from.name === 'native-session-complete' || to.query.platform === '1')) {
+    return { name: 'my-devices', query: to.query, hash: to.hash }
+  }
+
+  const operatorPage = to.name === 'account-approval' || to.name === 'observability'
+  if (!hint && !operatorPage) return
+  const auth = useAuthStore()
+  if (!auth.user) await auth.fetchMe()
+  const home = { name: 'my-devices', query: to.query.platform === '1' ? { platform: '1' } : {} }
+  if (!auth.user) return home
+  if (hint && !await auth.restorePlatform(hint)) return home
+  if (to.name === 'observability' && !auth.isPlatformAdmin) return home
+  if (to.name === 'account-approval') {
+    const status = auth.platformAccess ?? await auth.refreshPlatformAccess()
+    if (!status || (status.eligible && !auth.platformActive)) return home
+    if (!await useAccountApprovalStore().loadAccess(auth.user.id)) return home
+  }
+})
+
+router.afterEach((_to, _from, failure) => {
+  if (!failure) rememberPlatformView()
 })
 
 // FR-69 P9 — a pillar the server does not mount is absent everywhere at

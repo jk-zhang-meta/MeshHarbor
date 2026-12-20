@@ -6,7 +6,7 @@
      The code is shown exactly ONCE, in the create response; the list can
      never return it. -->
 <template>
-  <v-card v-if="available" class="mt-4" data-testid="temp-devices">
+  <v-card v-if="available" data-testid="temp-devices">
     <v-card-title class="d-flex align-center flex-wrap ga-2">
       <v-icon icon="mdi-timer-sand" color="primary" class="mr-1" />
       <span>{{ t('tempDevices.title') }}</span>
@@ -177,6 +177,11 @@
       </v-alert>
     </v-card-text>
   </v-card>
+
+  <v-progress-linear v-else-if="loadingList" indeterminate />
+  <v-alert v-else-if="available === false" type="info" variant="tonal">
+    {{ t('mh.deviceInvitations.unavailable') }}
+  </v-alert>
 
   <!-- Create: form with quick duration presets -> one-time code + live connection progress. -->
   <v-dialog v-model="createOpen" max-width="580" :persistent="!!created" :fullscreen="fullscreen">
@@ -548,7 +553,7 @@ const DurationFields = defineComponent({
   },
 })
 
-const available = ref(false)
+const available = ref<boolean | null>(null)
 const loadingList = ref(false)
 const rows = ref<InviteRow[]>([])
 const error = ref<string | null>(null)

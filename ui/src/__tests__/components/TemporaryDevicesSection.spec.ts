@@ -181,6 +181,7 @@ describe('TemporaryDevicesSection', () => {
     })
     await flushPromises()
     expect(wrapper.find('[data-testid="temp-devices"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Temporary device invitations are unavailable')
   })
 
   it('polls live connection progress in code dialog and stops once online', async () => {

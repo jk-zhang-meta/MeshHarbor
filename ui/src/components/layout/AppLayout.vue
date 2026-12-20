@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-app class="app-layout-root">
+  <v-progress-linear v-if="auth.leavingPlatform" color="primary" indeterminate :aria-label="t('mh.platformAccess.leaving')" />
+  <v-app v-else class="app-layout-root">
     <v-navigation-drawer
       v-if="!embedChromeHidden"
       :model-value="drawer && !immersiveViewer"
@@ -138,7 +139,7 @@
           :to="`/tenant/${tenantId}/devices`"
           :active="isDevicesActive"
           prepend-icon="mdi-monitor-multiple"
-          :title="t('mh.nav.devices')"
+          :title="t(auth.platformActive ? 'mh.platformAccess.inventory' : 'mh.nav.devices')"
           data-testid="nav-devices"
         />
         <v-list-item
@@ -189,7 +190,7 @@
 
       <!-- 3. Personal -->
       <v-divider class="my-1" />
-      <v-list density="compact" nav class="nav-secondary-list">
+      <v-list v-if="!auth.platformActive" density="compact" nav class="nav-secondary-list">
         <v-list-subheader v-if="!railActive" class="nav-section-header">
           {{ t('nav.sectionPersonal') }}
         </v-list-subheader>
@@ -219,13 +220,20 @@
         </v-list>
       </template>
 
-      <!-- 5. Platform (global; visible only to platform admins / approval owner) -->
-      <template v-if="isPlatformAdmin || accountApproval.isOwner">
+      <!-- An eligible operator must explicitly switch this tab's view. -->
+      <template v-if="auth.platformAccess?.eligible || isPlatformAdmin || canApprove">
         <v-divider class="my-1" />
         <v-list density="compact" nav class="nav-secondary-list">
           <v-list-subheader v-if="!railActive" class="nav-section-header">
             {{ t('nav.sectionPlatform') }}
           </v-list-subheader>
+          <v-list-item
+            v-if="auth.platformAccess?.eligible && !auth.platformActive"
+            prepend-icon="mdi-shield-key-outline"
+            :title="t('mh.platformAccess.enter')"
+            data-testid="platform-enter"
+            @click="openPlatform"
+          />
           <v-list-item
             v-if="isPlatformAdmin"
             to="/observability"
@@ -233,11 +241,18 @@
             :title="t('nav.observability')"
           />
           <v-list-item
-            v-if="accountApproval.isOwner"
+            v-if="canApprove"
             to="/account-approval"
             prepend-icon="mdi-account-check-outline"
             :title="t('mh.nav.accountApprovals')"
             data-testid="account-approval-nav"
+          />
+          <v-list-item
+            v-if="auth.platformActive"
+            prepend-icon="mdi-exit-to-app"
+            :title="t('mh.platformAccess.exit')"
+            data-testid="platform-exit"
+            @click="auth.exitPlatform()"
           />
         </v-list>
       </template>
@@ -264,6 +279,19 @@
       </v-app-bar-title>
 
       <template #append>
+        <v-btn
+          v-if="auth.platformActive"
+          prepend-icon="mdi-shield-check-outline"
+          color="primary"
+          variant="tonal"
+          class="text-none"
+          :aria-label="t('mh.platformAccess.exitAt', { until: platformUntil })"
+          :title="t('mh.platformAccess.exitAt', { until: platformUntil })"
+          data-testid="platform-active"
+          @click="auth.exitPlatform()"
+        >
+          {{ xs ? platformUntil : t('mh.platformAccess.activeUntil', { until: platformUntil }) }}
+        </v-btn>
         <v-btn icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
         <v-btn
           :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
@@ -377,10 +405,17 @@
 
     <!-- Global search dialog -->
     <search-dialog v-model="showSearch" />
+    <PlatformAccessDialog
+      v-if="showPlatform && auth.user"
+      :organization="pairingOrganization"
+      @close="showPlatform = false"
+      @entered="platformEntered"
+    />
     <BrowserPairingDialog
-      v-if="pairing.open && tenantId && auth.isAuthenticated"
-      :tenant-id="tenantId"
-      :organization="tenantStore.tenants.find(tenant => tenant.id === tenantId)?.name || tenantId"
+      v-if="pairing.open && pairingTenantId && auth.isAuthenticated"
+      :key="pairingTenantId"
+      :tenant-id="pairingTenantId"
+      :organization="pairingOrganization"
     />
 
     <!-- New organization dialog (reachable from the org switcher) -->
@@ -441,6 +476,7 @@ import NotificationPanel from '@/components/layout/NotificationPanel.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
 import BrowserPairingDialog from '@/components/layout/BrowserPairingDialog.vue'
+import PlatformAccessDialog from '@/components/layout/PlatformAccessDialog.vue'
 import { pairing } from '@/composables/useBrowserPairing'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
@@ -452,10 +488,6 @@ const { showError: showCreateOrgError } = useSnackbar()
 const { rules } = useValidation()
 const { auth, logout: handleLogout } = useAuth()
 const accountApproval = useAccountApprovalStore()
-watch(() => auth.user?.id ?? null, (id) => {
-  accountApproval.reset()
-  if (id) void accountApproval.loadAccess(id)
-}, { immediate: true })
 const tenantStore = useTenantStore()
 const notificationStore = useNotificationStore()
 const orgBadges = useOrgBadgesStore()
@@ -533,7 +565,59 @@ function toggleTheme() {
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
-watch([tenantId, () => auth.user?.id], () => { pairing.open = false }, { immediate: true })
+const showPlatform = ref(false)
+const pairingTenantId = computed(() =>
+  showPlatform.value ? auth.platformAccess?.tenant_id ?? '' : tenantId.value,
+)
+const pairingOrganization = computed(() =>
+  tenantStore.tenants.find(tenant => tenant.id === pairingTenantId.value)?.name || pairingTenantId.value,
+)
+const platformUntil = computed(() =>
+  new Date((auth.platformAccess?.expires_at ?? 0) * 1000).toLocaleTimeString(currentLocale.value, {
+    hour: '2-digit', minute: '2-digit',
+  }),
+)
+const canApprove = computed(() =>
+  accountApproval.isOwner && (auth.platformActive || auth.platformAccess?.eligible === false),
+)
+
+function openPlatform() {
+  if (mobile.value) drawer.value = false
+  showPlatform.value = true
+}
+
+function platformEntered(id: string) {
+  showPlatform.value = false
+  showSearch.value = false
+  void router.replace(caps.has('fleet')
+    ? { name: 'devices', params: { tenantId: id } }
+    : { name: 'observability' })
+}
+
+watch(() => auth.user?.id, () => {
+  showPlatform.value = false
+  pairing.open = false
+}, { immediate: true })
+watch(tenantId, () => { if (!showPlatform.value) pairing.open = false })
+watch(() => pairing.generation, () => {
+  if (!showPlatform.value) void auth.refreshPlatformAccess()
+})
+watch([() => auth.user?.id, () => route.query.platform], ([id, requested]) => {
+  if (!id || requested !== '1') return
+  const query = { ...route.query }
+  delete query.platform
+  void router.replace({ query, hash: route.hash })
+  if (!auth.platformActive) openPlatform()
+}, { immediate: true })
+watch([() => auth.user?.id, () => auth.platformActive, () => auth.platformAccess?.eligible], ([id, active, eligible]) => {
+  accountApproval.reset()
+  if (!id || !auth.isAuthenticated || auth.leavingPlatform) return
+  if (!active && !showPlatform.value && !auth.platformAccess) {
+    void auth.refreshPlatformAccess()
+  } else if ((active || eligible === false) && route.name !== 'account-approval') {
+    void accountApproval.loadAccess(id)
+  }
+}, { immediate: true })
 
 useRouteTenantSync(route)
 
@@ -547,7 +631,7 @@ watch(
 )
 
 const showFleetNav = computed(
-  () => caps.has('fleet') && canSeeFleetNav(tenantStore.myPermissions, tenantStore.isOwner),
+  () => caps.has('fleet') && (auth.platformActive || canSeeFleetNav(tenantStore.myPermissions, tenantStore.isOwner)),
 )
 const canSeeExecAudit = computed(() =>
   canViewExecAudit(tenantStore.myPermissions, tenantStore.isOwner),
@@ -562,7 +646,9 @@ const showAdminNav = computed(() => {
   if (mask === null) return false
   return ADMIN_NAV_BITS.some((bit) => hasPermission(mask, bit))
 })
-const isPlatformAdmin = computed(() => auth.user?.is_platform_admin === true)
+const isPlatformAdmin = computed(() => auth.isPlatformAdmin &&
+  (auth.platformActive || auth.platformAccess?.eligible !== true),
+)
 
 const monitoringTarget = computed(() =>
   canSeeMonitoring.value
@@ -591,7 +677,7 @@ const isOrganizationActive = computed(
 )
 
 watch(
-  [tenantId, showFleetNav] as const,
+  [tenantId, showFleetNav, () => auth.platformActive] as const,
   ([tid, fleet]) => {
     if (tid && fleet) void agentStore.fetchAgents(tid).catch(() => {})
   },
@@ -709,6 +795,12 @@ onMounted(async () => {
   window.addEventListener('keydown', onSearchShortcut)
   window.addEventListener('ws:reconnected', onWsReconnected)
   document.addEventListener('visibilitychange', onAppVisibilityChange)
+  if (route.query.platformExit === 'unconfirmed') {
+    showCreateOrgError(t('mh.platformAccess.exitUnconfirmed'))
+    const query = { ...route.query }
+    delete query.platformExit
+    void router.replace({ query })
+  }
   await tenantStore.fetchTenants()
   if (disposed) return
   if (!embedChromeHidden.value) {

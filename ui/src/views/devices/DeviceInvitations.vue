@@ -1,0 +1,105 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<template>
+  <section :aria-label="t('mh.deviceInvitations.title')">
+    <div
+      v-if="organization"
+      class="invitation-choices mb-4"
+      role="group"
+      :aria-label="t('mh.deviceInvitations.title')"
+    >
+      <v-btn
+        class="text-none"
+        :variant="deviceSelected ? 'tonal' : 'outlined'"
+        :color="deviceSelected ? 'primary' : undefined"
+        :aria-pressed="deviceSelected"
+        prepend-icon="mdi-monitor-arrow-down-variant"
+        data-testid="invite-device"
+        @click="choose('device')"
+      >
+        {{ t('mh.deviceInvitations.device', { organization: organization.name }) }}
+      </v-btn>
+      <v-btn
+        class="text-none"
+        :variant="deviceSelected ? 'outlined' : 'tonal'"
+        :color="deviceSelected ? undefined : 'primary'"
+        :aria-pressed="!deviceSelected"
+        prepend-icon="mdi-account-arrow-right-outline"
+        data-testid="invite-account"
+        @click="choose('account')"
+      >
+        {{ t('mh.deviceInvitations.account') }}
+      </v-btn>
+    </div>
+    <TemporaryDevicesSection
+      v-if="organization && deviceSelected"
+      :key="`${auth.user?.id}:${organization.id}`"
+      :tenant-id="organization.id"
+      @updated="emit('updated', $event)"
+    />
+    <DeviceSharesView v-else embedded />
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRoute, useRouter } from 'vue-router'
+import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
+import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
+import { useAuthStore } from '@/stores/auth'
+import { useCapabilitiesStore } from '@/stores/capabilities'
+import { useTenantStore } from '@/stores/tenant'
+import { canManageAgents } from '@/utils/permissions'
+
+const emit = defineEmits<{ updated: [activeCount: number] }>()
+const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const tenants = useTenantStore()
+const caps = useCapabilitiesStore()
+
+// Account shares do not require membership. A device code always belongs to
+// the displayed organization, with the permissions fetched for that same ID.
+const organization = computed(() => {
+  const current = tenants.current
+  if (!auth.user || !current || !caps.has('fleet') || tenants.myPermissionsTenantId !== current.id) return null
+  if (route.params.tenantId && route.params.tenantId !== current.id) return null
+  return canManageAgents(tenants.myPermissions, tenants.isOwner) ? current : null
+})
+
+// Keep both legacy links and native sent/received shortcuts working.
+const deviceSelected = computed(() => {
+  const { invite, tab, direction, share_device } = route.query
+  if (share_device || direction === 'sent' || direction === 'received') return false
+  return invite === 'device' || (invite !== 'account' && tab === 'temporary')
+})
+
+function choose(invite: 'device' | 'account') {
+  if (deviceSelected.value === (invite === 'device')) return
+  const query = { ...route.query }
+  query.invite = invite
+  delete query.direction
+  delete query.share_device
+  void router.replace({ query })
+}
+</script>
+
+<style scoped>
+.invitation-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.5rem;
+}
+.invitation-choices .v-btn {
+  min-height: 48px;
+  min-width: 0;
+  height: auto;
+  padding-block: 0.5rem;
+}
+.invitation-choices :deep(.v-btn__content) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+</style>

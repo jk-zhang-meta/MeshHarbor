@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
@@ -27,7 +28,7 @@ async function open(path = '/my-devices') {
     ],
   })
   await router.push(path); await router.isReady()
-  wrapper = mount(PersonalDevicesView, { global: { plugins: [vuetify, router], stubs: { DeviceSharesView: { template: '<div data-testid="sharing-records-child" />' } } } })
+  wrapper = mount(PersonalDevicesView, { global: { plugins: [vuetify, router, createPinia()], stubs: { DeviceSharesView: { template: '<div data-testid="sharing-records-child" />' } } } })
   await flushPromises(); return wrapper
 }
 beforeEach(() => { vi.clearAllMocks(); auth.user = { id: 'account-a' }; vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }); vi.mocked(api.get).mockImplementation(async path => String(path).endsWith('/summary') ? counts() : page()) })
@@ -52,6 +53,7 @@ describe('personal devices and authoritative sharing record counts', () => {
     const w = await open('/device-shares')
     expect(w.find('[data-testid="sharing-records-child"]').exists()).toBe(true)
     expect(w.find('[data-testid="owned-devices-table"]').exists()).toBe(false)
+    expect(w.find('[data-testid="invite-device"]').exists()).toBe(false)
   })
   it('does not invent zero counts when the server is missing the new API', async () => {
     vi.mocked(api.get).mockRejectedValue(new Error('404 missing endpoint'))

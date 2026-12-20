@@ -2517,6 +2517,14 @@
         {{ dirError }}
       </div>
       <v-progress-linear v-if="dirLoading" indeterminate />
+      <ManagerFileCopy
+        v-if="copyAllowed"
+        ref="managerCopy"
+        :rc="rc"
+        :label="(agent?.display_name || agent?.name) + ' (' + agentId + ')'"
+        :directory="copyDirectory"
+        @copied="path => { if (path === copyDirectory) void navigateTo(path) }"
+      />
       <v-list density="compact" class="pa-0">
         <v-list-item
           v-for="entry in dirEntries"
@@ -2550,6 +2558,16 @@
             >
               <v-icon>mdi-chevron-right</v-icon>
             </v-btn>
+            <v-btn
+              v-if="copyAllowed && !entry.is_dir && agentSupportsDownload"
+              icon="mdi-content-copy"
+              size="small"
+              variant="text"
+              :disabled="!managerCopy?.canStage || !copyable(entry)"
+              :title="t('remote.copy.pick', { name: entry.name, size: COPY_MIB })"
+              :aria-label="t('remote.copy.pick', { name: entry.name, size: COPY_MIB })"
+              @click.stop="managerCopy?.stage(entry)"
+            />
             <v-btn
               icon
               size="x-small"
@@ -2644,6 +2662,8 @@ import { takeExternalSession } from '@/composables/useExternalLogin'
 import { useVisibleClock } from '@/composables/useVisibleClock'
 import { useAgentStore, type Agent } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
+import { copyable, COPY_MIB } from '@/composables/managerFile'
+import ManagerFileCopy from '@/components/remote/ManagerFileCopy.vue'
 import { useWsStore } from '@/stores/ws'
 import { peerAuthBadge } from '@/utils/peerAuth'
 import { formatDisplayVersion } from '@/utils/format'
@@ -3381,10 +3401,22 @@ const currentParent = ref<string | null>(null)
 // "canonicalising dev". Field repro 2026-05-09.
 const isRootsView = ref(false)
 const dirPathInput = ref('')
+const managerCopy = ref<InstanceType<typeof ManagerFileCopy> | null>(null)
+const copyAllowed = computed(() => !isExternal && !!agent.value &&
+  agent.value.id === agentId.value && agent.value.tenant_id === tenantId.value &&
+  rc.fileCopySession?.value?.agentId === agentId.value && rc.fileCopySession.value.tenantId === tenantId.value)
+const listedSession = ref<string | null>(null)
+const copyDirectory = computed(() => !dirLoading.value && !dirError.value && !isRootsView.value &&
+  dirPathInput.value === currentDirPath.value && listedSession.value === rc.fileCopySession?.value?.sessionId
+  ? currentDirPath.value : '')
 const selectedDirEntries = ref<Set<string>>(new Set())
 let lastSelectedDirIndex: number | null = null
+let navigation = 0
 
 async function navigateTo(path: string) {
+  const request = ++navigation
+  const sid = rc.fileCopySession?.value?.sessionId
+  listedSession.value = null
   dirLoading.value = true
   dirError.value = null
   selectedDirEntries.value = new Set()
@@ -3392,16 +3424,19 @@ async function navigateTo(path: string) {
   const requestingRoots = path === '' || path === '~' || path === '/'
   try {
     const listing = await rc.listDir(path)
+    if (request !== navigation) return
+    listedSession.value = sid ?? null
     currentDirPath.value = listing.path
     currentParent.value = listing.parent
     isRootsView.value = requestingRoots
     dirPathInput.value = listing.path
     dirEntries.value = listing.entries
   } catch (e) {
+    if (request !== navigation) return
     dirError.value = rcSays((e as Error).message, t)
     dirEntries.value = []
   } finally {
-    dirLoading.value = false
+    if (request === navigation) dirLoading.value = false
   }
 }
 

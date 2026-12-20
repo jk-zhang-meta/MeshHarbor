@@ -300,13 +300,14 @@ function makeRig(opts?: { supportsResume?: boolean }) {
     pc: () => FakePc.all[FakePc.all.length - 1]!,
     control: () => FakePc.all[FakePc.all.length - 1]!.channels.find((c) => c.label === 'control')!,
     files: () => FakePc.all[FakePc.all.length - 1]!.channels.find((c) => c.label === 'files')!,
-    async connectSession(sid: string) {
+    async connectSession(sid: string, permissions = 'VIEW | INPUT | FILES', features_refused?: Record<string, string>) {
       await rc.connect(AGENT_ID, 'VIEW | INPUT | FILES')
       deliver({
         t: 'rc:session.created',
         session_id: sid,
         agent_id: AGENT_ID,
-        permissions: 'VIEW | INPUT | FILES',
+        permissions,
+        features_refused,
       })
       deliver({ t: 'rc:ready', session_id: sid })
       await vi.advanceTimersByTimeAsync(10)
@@ -415,6 +416,117 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   delete (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker
+})
+
+describe('manager copy on the Files channel', () => {
+  const item = { name: 'report.bin', size: 3, is_dir: false }
+  const sid = '69f000000000000000000399'
+
+  it('keeps the verified bytes in memory and waits for the destination directory before upload', async () => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const picker = vi.fn()
+    Object.assign(window, { showSaveFilePicker: picker })
+    const payload = new Uint8Array([1, 2, 3])
+    const signal = new AbortController().signal
+    const dc = rig.files()
+    dc.onSendHook = data => {
+      const { t, path, id } = JSON.parse(String(data))
+      if (t !== 'files:get') return
+      expect(path).toBe('/src/report.bin')
+      dc.deliver(JSON.stringify({ t: 'files:offer', id, name: item.name, size: 3 }))
+      dc.deliver(payload.buffer)
+      dc.deliver(JSON.stringify({ t: 'files:eof', id, bytes: 3, sha256: sha256Hex(payload) }))
+    }
+    const file = await rig.rc.readFileForCopy('/src', item, signal)
+    expect(picker).not.toHaveBeenCalled()
+    expect(file.name).toBe(item.name)
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(payload)
+    dc.onSendHook = null
+    const sending = rig.rc.uploadFiles([file], { destPath: '/dest', copySignal: signal })
+    await vi.advanceTimersByTimeAsync(100)
+    const begin = JSON.parse(String(dc.sent.at(-1)))
+    expect(begin).toMatchObject({ t: 'files:begin', name: item.name, dest_path: '/dest' })
+    expect(dc.sent.some(packet => typeof packet !== 'string')).toBe(false)
+    const path = '/dest/report (2).bin'
+    dc.deliver(JSON.stringify({ t: 'files:accepted', id: begin.id, path }))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(new Uint8Array(dc.sent.at(-2) as ArrayBuffer)).toEqual(payload)
+    expect(JSON.parse(String(dc.sent.at(-1)))).toMatchObject({ t: 'files:end', sha256: sha256Hex(payload) })
+    dc.deliver(JSON.stringify({ t: 'files:complete', id: begin.id, path, bytes: 3, sha256: sha256Hex(payload) }))
+    expect(await sending).toEqual([{ ok: true, name: item.name, path, bytes: 3 }])
+  })
+
+  it.each(['wrong folder', 'cancel', 'channel closed'])('sends no file data on %s', async reason => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const dc = rig.files()
+    const controller = new AbortController()
+    const sending = rig.rc.uploadFiles([new File(['abc'], item.name)], {
+      destPath: '/dest', copySignal: controller.signal,
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    const begin = JSON.parse(String(dc.sent.at(-1)))
+    expect(begin.t).toBe('files:begin')
+    if (reason === 'wrong folder') {
+      dc.deliver(JSON.stringify({ t: 'files:accepted', id: begin.id, path: '/dest-other/report.bin' }))
+    } else if (reason === 'cancel') controller.abort()
+    else dc.close()
+    expect((await sending)[0]).toMatchObject({ ok: false })
+    expect(dc.sent.some(packet => typeof packet !== 'string')).toBe(false)
+    if (reason !== 'channel closed') expect(JSON.parse(String(dc.sent.at(-1))).t).toBe('files:cancel')
+  })
+
+  it('rejects changed offers, traversal and oversized files, and cancels a pending read', async () => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const dc = rig.files()
+    const controller = new AbortController()
+    const read = (entry = item) => rig.rc.readFileForCopy('/src', entry, controller.signal)
+    await expect(read({ ...item, name: '../secret' })).rejects.toThrow()
+    await expect(read({ ...item, size: 64 * 1024 * 1024 + 1 })).rejects.toThrow()
+    expect(dc.sent).toHaveLength(0)
+    const changed = read()
+    await flushMicrotasks()
+    const id = JSON.parse(String(dc.sent.at(-1))).id
+    dc.deliver(JSON.stringify({ t: 'files:offer', id, name: item.name, size: 10 }))
+    await expect(changed).rejects.toThrow()
+    const pending = read()
+    await flushMicrotasks()
+    controller.abort()
+    await expect(pending).rejects.toThrow()
+    expect(JSON.parse(String(dc.sent.at(-1))).t).toBe('files:cancel')
+  })
+
+  it('does not report success without a checked download and the final destination confirmation', async () => {
+    const rig = makeRig()
+    await rig.connectSession(sid)
+    const dc = rig.files()
+    const signal = new AbortController().signal
+    const reading = rig.rc.readFileForCopy('/src', item, signal)
+    await flushMicrotasks()
+    const id = JSON.parse(String(dc.sent.at(-1))).id
+    dc.deliver(JSON.stringify({ t: 'files:offer', id, name: item.name, size: 3 }))
+    const payload = new Uint8Array([1, 2, 3])
+    dc.deliver(payload.buffer)
+    dc.deliver(JSON.stringify({ t: 'files:eof', id, bytes: 3 }))
+    await expect(reading).rejects.toThrow('digest')
+    const sending = rig.rc.uploadFiles([new File([payload], item.name)], { destPath: '/out', copySignal: signal })
+    await vi.advanceTimersByTimeAsync(100)
+    const begin = JSON.parse(String(dc.sent.at(-1)))
+    dc.deliver(JSON.stringify({ t: 'files:accepted', id: begin.id, path: '/out/report.bin' }))
+    await vi.advanceTimersByTimeAsync(100)
+    dc.deliver(JSON.stringify({ t: 'files:complete', id: begin.id, path: '/other/report.bin', bytes: 3, sha256: sha256Hex(payload) }))
+    expect((await sending)[0]).toMatchObject({ ok: false })
+  })
+
+  it.each(['VIEW | INPUT', 'VIEW | NOT_FILES', 'FILES'])('requires the exact effective grant and no refusal (%s)', async permissions => {
+    const rig = makeRig()
+    await rig.connectSession(sid, permissions, permissions === 'FILES' ? { files: 'needs_consent' } : undefined)
+    expect(rig.rc.fileCopySession.value).toBeNull()
+    await expect(rig.rc.readFileForCopy('/src', item, new AbortController().signal)).rejects.toThrow()
+    expect(rig.files().sent).toHaveLength(0)
+  })
 })
 
 describe('useRemoteControl file transfer recovery & integrity (0.5.1)', () => {

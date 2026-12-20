@@ -15,6 +15,7 @@ vi.mock('@/composables/useSnackbar', () => ({
 }))
 
 import { api, ApiError } from '@/api/client'
+import { selectPlatformView } from '@/api/platformView'
 import router from '@/plugins/router'
 
 const mockRouter = vi.mocked(router)
@@ -31,6 +32,7 @@ describe('api client', () => {
   })
 
   afterEach(() => {
+    selectPlatformView(null)
     vi.restoreAllMocks()
   })
 
@@ -45,6 +47,44 @@ describe('api client', () => {
   }
 
   describe('auth: the cookie carries the session, not a header', () => {
+    it('selects platform management only on opted-in API requests, never on links or other origins', async () => {
+      mockFetch.mockResolvedValue(mockJsonResponse(200, {}))
+      const view = { userId: 'u', tenantId: 't', expiresAt: Date.now() / 1000 + 60 }
+      const marker = () => new Headers(mockFetch.mock.lastCall?.[1].headers).get('x-meshharbor-view')
+      await api.get('/tenant/t/agent', { headers: { 'x-meshharbor-view': 'platform' } })
+      expect(marker()).toBeNull()
+      await api.platformProfile()
+      expect(mockFetch.mock.lastCall?.[0]).toBe('/api/auth/me')
+      expect(marker()).toBe('platform')
+      await api.get('/auth/me')
+      expect(marker()).toBeNull()
+      selectPlatformView(view)
+      for (const path of ['/auth/me', '/tenant/t/agent?scope=all', '/auth/approval', '/admin/stats/orgs', '/public-ingress/edges']) {
+        await api.get(path)
+        expect(marker()).toBe('platform')
+        expect(mockFetch.mock.lastCall?.[1].redirect).toBe('error')
+      }
+      for (const path of ['/consent/link', '/invite/abc', '/device-shares/a/remote', '/native/handoff/complete',
+        '/tenant/t?token=test', 'https://elsewhere.test/', '//elsewhere.test/', '/tenant/../../outside',
+        '/tenant/../consent/link', '/tenant/%2E%2E/invite/abc']) {
+        await api.get(path)
+        expect(marker()).toBeNull()
+      }
+      await api.get('/tenant/t/agent', { headers: { Authorization: 'Bearer fixture' } })
+      expect(marker()).toBeNull()
+      selectPlatformView({ ...view, expiresAt: Date.now() / 1000 - 1 })
+      await api.get('/admin/stats/orgs')
+      expect(marker()).toBeNull()
+    })
+
+    it.each(['/platform/access', '/tenant/t/grants/pair'])('does not echo a rejected one-time code from %s', async path => {
+      mockFetch.mockResolvedValue(mockJsonResponse(500, { message: 'bad fixture-code' }))
+      await expect(api.post(path, { code: 'fixture-code' })).rejects.not.toThrow('fixture-code')
+      expect(JSON.stringify(mockShowError.mock.calls)).not.toContain('fixture-code')
+      expect(mockFetch.mock.lastCall?.[1].mode).toBe('same-origin')
+      expect(mockFetch.mock.lastCall?.[1].redirect).toBe('error')
+    })
+
     it('sends NO Authorization header, even with a stale token in localStorage', async () => {
       // The client no longer reads a token at all. `BASE_URL` is `/api`, so
       // every call is same-origin and the browser attaches the HttpOnly

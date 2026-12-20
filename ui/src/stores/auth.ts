@@ -3,7 +3,10 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '@/api/client'
+import { currentPlatformView } from '@/api/platformView'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
+import { usePlatformAccess } from '@/stores/platformAccess'
+import { appPath } from '@/utils/deployment'
 import router from '@/plugins/router'
 import i18n from '@/plugins/i18n'
 import { subscribePush, unsubscribePush } from '@/composables/usePush'
@@ -17,16 +20,24 @@ export interface User {
   username: string
   display_name: string
   avatar?: string
-  /** Platform-operator allowlist member (stats PR-4) — gates the
-   *  Observability nav/view; the server re-checks every request. */
+  /** Effective operator rights for the selected view, rechecked by the server. */
   is_platform_admin?: boolean
 }
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
+  const platform = usePlatformAccess(user)
+  let sessionGeneration = 0
 
-  function adoptSession(u: User) {
-    if (user.value?.id !== u.id) useAccountApprovalStore().reset()
+  function adoptSession(u: User, fresh = false) {
+    if (fresh || user.value?.id !== u.id) {
+      sessionGeneration++
+      useAccountApprovalStore().reset()
+      if (platform.platformActive.value) platform.platformRevoked()
+      else platform.resetPlatform()
+    } else if (platform.platformActive.value && !u.is_platform_admin) {
+      platform.platformRevoked()
+    }
     user.value = u
   }
 
@@ -55,7 +66,7 @@ export const useAuthStore = defineStore('auth', () => {
         email: email.trim().toLowerCase(),
         password,
       })
-      adoptSession(data.user)
+      adoptSession(data.user, true)
       signedIn.value = true
       markSignedIn()
       subscribePush().catch(() => {})
@@ -92,7 +103,7 @@ export const useAuthStore = defineStore('auth', () => {
       // needs email activation first, so this is NOT a session yet. Only the
       // auto-verified path (e2e overlay) signs in, and it sets cookies.
       if (data.user) {
-        adoptSession(data.user)
+        adoptSession(data.user, true)
         signedIn.value = true
         markSignedIn()
         subscribePush().catch(() => {})
@@ -116,6 +127,7 @@ export const useAuthStore = defineStore('auth', () => {
    * until a reload re-seeded the flag from the hint.
    */
   async function adoptCookieSession() {
+    if (platform.platformActive.value) platform.platformRevoked()
     signedIn.value = true
     markSignedIn()
     await fetchMe()
@@ -123,7 +135,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function completeNativeHandoff(u: User) {
     cancelMeRetry()
-    adoptSession(u)
+    adoptSession(u, true)
     signedIn.value = true
     markSignedIn()
     subscribePush().catch(() => {})
@@ -138,6 +150,8 @@ export const useAuthStore = defineStore('auth', () => {
    */
   function forgetLocalSession() {
     cancelMeRetry()
+    sessionGeneration++
+    if (platform.resetPlatform()) window.location.replace(appPath('/login'))
     useAccountApprovalStore().reset()
     user.value = null
     signedIn.value = false
@@ -164,14 +178,19 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function loadMe(isRetry: boolean) {
     if (!signedIn.value) return
+    const session = sessionGeneration
+    const view = currentPlatformView()
     if (meRetry !== null) clearTimeout(meRetry)
     meRetry = null
     if (!isRetry) meAttempt = 0
     try {
-      adoptSession(await api.get<User>('/auth/me'))
+      const me = await api.get<User>('/auth/me')
+      if (session !== sessionGeneration || view !== currentPlatformView()) return
+      adoptSession(me)
       meAttempt = 0
       subscribePush().catch(() => {})
     } catch {
+      if (session !== sessionGeneration || view !== currentPlatformView()) return
       // Sign out only if the server REFUSED the session (#1788). The api
       // client makes that call, and clears the signed-in hint when it does:
       // a 401 whose refresh was refused. A 429, a 5xx or a network error
@@ -212,6 +231,8 @@ export const useAuthStore = defineStore('auth', () => {
    */
   async function logout() {
     cancelMeRetry()
+    sessionGeneration++
+    const wasPlatform = platform.resetPlatform()
     useAccountApprovalStore().reset()
     unsubscribePush().catch(() => {})
     error.value = null
@@ -231,7 +252,8 @@ export const useAuthStore = defineStore('auth', () => {
       error.value = unconfirmed
       useSnackbar().showError(unconfirmed)
     }
-    router.push({ name: 'login' })
+    if (wasPlatform) window.location.replace(appPath('/login'))
+    else router.push({ name: 'login' })
   }
 
   return {
@@ -240,6 +262,13 @@ export const useAuthStore = defineStore('auth', () => {
     error,
     isAuthenticated,
     isPlatformAdmin,
+    platformAccess: platform.platformAccess,
+    platformActive: platform.platformActive,
+    leavingPlatform: platform.leavingPlatform,
+    refreshPlatformAccess: platform.refreshPlatformAccess,
+    enterPlatform: platform.enterPlatform,
+    exitPlatform: platform.exitPlatform,
+    restorePlatform: platform.restorePlatform,
     login,
     register,
     adoptCookieSession,

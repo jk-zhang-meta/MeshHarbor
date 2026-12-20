@@ -553,7 +553,7 @@ function makeSnapshot(overrides) {
             flows: [],
           };
         case 'cmd_open_account':
-          throw new Error('server unreachable (503)');
+          throw new Error('server unreachable (503) SECRET_DIAGNOSTIC');
         case 'cmd_sign_out': {
           const standbyStatus = makeStatus({
             enrolled: false, personal_enrolled: false, has_invitations: false,
@@ -612,7 +612,8 @@ function makeSnapshot(overrides) {
     h.byId.get('account-devices').click();
     await flush();
     assert.equal(h.byId.get('account-error').hidden, false);
-    assert.ok(h.byId.get('account-error').textContent.includes('server unreachable (503)'), 'account.js must surface real error detail');
+    assert.equal(h.byId.get('account-error').textContent, 'Couldn’t reach the server. Try again.',
+      'account errors must give actionable guidance without exposing native diagnostics');
 
     // Return to Devices (protected view) and seed enroll-result as well.
     h.byId.get('enroll-result').hidden = false;

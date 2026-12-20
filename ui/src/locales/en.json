@@ -876,6 +876,22 @@
         "slowMost": "Connected in {s} - slower than usual. Most of the wait was {what} ({ws})."
       }
     },
+    "copy": {
+      "title": "Copy to another device",
+      "pick": "Copy {name} to another device (up to {size} MiB)",
+      "hint": "Copy one file up to {size} MiB through this tab. Open Files on another authorized device to send it.",
+      "source": "{name} from {device}",
+      "reading": "Reading into this tab…",
+      "next": "In this tab, open Files on another device and choose a folder. The copy expires within {minutes} minutes.",
+      "destination": "Send to {device} in {path}",
+      "send": "Copy here",
+      "writing": "Copying to the destination…",
+      "clear": "Clear copy",
+      "cancel": "Cancel",
+      "done": "Copied to {path}",
+      "readFailed": "Could not read the file. Check access and refresh the folder.",
+      "writeFailed": "Copy unconfirmed. Check access and the destination folder before trying again."
+    },
     "shared": {
       "backToShares": "Back to shares",
       "defaultTitle": "Shared device",
@@ -1964,9 +1980,17 @@
       "footer": "Device IDs and sharing records remain separate from connection state. Desktop access still requires the device's current service policy and consent.",
       "refreshFailed": "Could not refresh personal device and sharing records. Previous records, if shown, may be stale. The server may need an update."
     },
+    "deviceInvitations": {
+      "title": "Invitations & sharing",
+      "device": "Invite a device to {organization}",
+      "account": "Invite another account to use my device",
+      "unavailable": "Temporary device invitations are unavailable for this organization."
+    },
     "shares": {
       "title": "Device shares",
-      "intro": "An explicit share grants one approved person access to one device. It does not add organization membership, LAN access, exit routing or resharing.",
+      "intro": "Share selected services on one device with one approved account. The recipient gets no organization membership, LAN access, exit routing or right to reshare.",
+      "oneWay": "While shared, the device can accept connections from its owner and the recipient within their respective permissions. It cannot initiate MeshHarbor connections to either side.",
+      "external": "External device · incoming only",
       "tabReceived": "Shared with me",
       "tabSent": "Shared by me",
       "col": {
@@ -1987,7 +2011,7 @@
       "revoked": "Revoked",
       "empty": "No shares in this view.",
       "listNote": "{total} retained sharing records in this direction, not a unique-device count. Expired and revoked records remain visible. Each record identifies the device, grantor/recipient, permissions, creation, expiry, revocation and revision. Record state does not override device policy or consent.",
-      "formTitle": "Share a device I own",
+      "formTitle": "Share one of my devices",
       "device": "Device (one you own)",
       "noOwned": "No devices owned by this account",
       "recipient": "Recipient username or email",
@@ -4387,10 +4411,9 @@
       "remoteControl": "Remote Control"
     },
     "devicesPage": {
-      "subtitle": "Manage enrolled machines, remote control sessions, and temporary device invitations.",
+      "subtitle": "Manage enrolled machines, remote control sessions, device invitations and sharing.",
       "tabs": {
-        "fleet": "Fleet",
-        "temporary": "Temporary Invites"
+        "fleet": "Fleet"
       }
     },
     "network": {
@@ -4422,6 +4445,25 @@
         "members": "Members",
         "invites": "Invites"
       }
+    },
+    "platformAccess": {
+      "title": "Platform management",
+      "enter": "Enter platform",
+      "exit": "Return to my devices",
+      "leaving": "Leaving platform management",
+      "checking": "Checking platform access",
+      "inventory": "All devices",
+      "activeUntil": "Platform until {until}",
+      "exitAt": "Return to my devices. Platform access expires at {until}.",
+      "scope": "In this tab you’ll see devices across organizations and have access to platform controls.",
+      "pairFirst": "Pair this browser with an approved device for this organization. You’ll then need a second code from the same device.",
+      "instructions": "On the same device you paired with this browser, run the command again. Enter the new code within 3 minutes for 15 minutes of platform access.",
+      "code": "New one-time code",
+      "resume": "This browser is verified until {until}. Enter the platform in this tab to use the remaining time.",
+      "unavailable": "This account does not have platform access.",
+      "loadFailed": "Couldn’t check platform access. Please try again.",
+      "failed": "Couldn’t confirm access. Check the organization and generate a new code on the paired device.",
+      "exitUnconfirmed": "This tab is back in your personal view. We couldn’t confirm that platform access ended on the server. Sign out to end the session."
     },
     "pairing": {
       "title": "Browser pairing",
@@ -4894,7 +4936,7 @@
     "permanent": "Make ordinary",
     "permanentConfirm": "Make \"{name}\" an ordinary device again? It stays enrolled, sees the organization's devices again, and no longer ends on a date.",
     "title": "Temporary devices",
-    "intro": "Invite a machine for a while with an 8-digit code: whoever sits at it joins without an account. Only you (and members of the roles you add) can reach or control it, it can reach no one, and it leaves by itself when the time is up. Every invitation stays in this history.",
+    "intro": "Use an 8-digit code to add a temporary device to your organization without creating a member account. Only you and the roles you choose can connect to it. It cannot initiate connections to other devices. It leaves at expiry and its invitation stays in the history.",
     "invite": "Invite a temporary device",
     "convert": "Make devices temporary",
     "convertGo": "Make temporary",

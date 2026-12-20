@@ -89,6 +89,7 @@ vi.stubGlobal('WebSocket', WebSocketProxy)
 vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5000' })
 
 import { useWsStore } from '@/stores/ws'
+import { selectPlatformView } from '@/api/platformView'
 import { useTenantStore } from '@/stores/tenant'
 import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useAgentStore } from '@/stores/agents'
@@ -102,6 +103,7 @@ describe('useWsStore', () => {
   })
 
   afterEach(() => {
+    selectPlatformView(null)
     vi.useRealTimers()
   })
 
@@ -145,6 +147,21 @@ describe('useWsStore', () => {
   })
 
   describe('handshake URL', () => {
+    it('redials with the platform selector and tenant affinity only in the selected tab view', () => {
+      const store = useWsStore()
+      store.setTenantAffinity('org')
+      store.connect()
+      const dialed = () => new URL((mockWsInstance as unknown as { url: string }).url)
+      expect(dialed().searchParams.has('view')).toBe(false)
+      selectPlatformView({ userId: 'user', tenantId: 'org', expiresAt: Date.now() / 1000 + 30 })
+      store.forceRedial()
+      expect([...dialed().searchParams]).toEqual([['tid', 'org'], ['view', 'platform']])
+      selectPlatformView(null)
+      store.forceRedial()
+      expect([...dialed().searchParams]).toEqual([['tid', 'org']])
+      store.disconnect()
+    })
+
     it('carries no credential in the query string', () => {
       const store = useWsStore()
       store.connect()

@@ -122,6 +122,16 @@ describe('Desktop companion Devices view — Public IP, Location & Logical Zone 
       return { ok: true }
     })
 
+    // The companion discards results if authEpoch changes during a refresh.
+    const state: Record<string, unknown> = {
+      authEpoch: 1,
+      status: { enrolled: true, personal_enrolled: true },
+      deviceView: {
+        available: true,
+        status: { connected: true, orgs: [{ label: 'primary', primary: true, enabled: true }] },
+        peers: [],
+      },
+    }
     const w = window as unknown as Record<string, unknown>
     w.MeshHarbor = {
       $: (id: string) => document.getElementById(id),
@@ -130,14 +140,7 @@ describe('Desktop companion Devices view — Public IP, Location & Logical Zone 
       hide: (el: HTMLElement | null) => el && (el.hidden = true),
       fmtRelative: () => 'just now',
       on: () => undefined,
-      get: (k?: string) =>
-        k === 'status'
-          ? { enrolled: true, personal_enrolled: true }
-          : {
-              available: true,
-              status: { connected: true, orgs: [{ label: 'primary', primary: true, enabled: true }] },
-              peers: [],
-            },
+      get: (key: string) => state[key],
       currentView: () => 'devices',
       Mesh: {
         create: () => ({ render: () => undefined }),
@@ -148,7 +151,6 @@ describe('Desktop companion Devices view — Public IP, Location & Logical Zone 
     window.eval(DESKTOP_DEVICES_JS)
     document.dispatchEvent(new Event('DOMContentLoaded'))
     document.dispatchEvent(new CustomEvent('meshharbor:view', { detail: 'devices' }))
-    await new Promise((r) => setTimeout(r, 25))
 
     // Verify exact parity between Web TypeScript formatters and Desktop JS formatters
     const desktopApi = w.MeshHarborDevices as {
@@ -166,8 +168,11 @@ describe('Desktop companion Devices view — Public IP, Location & Logical Zone 
     )
     expect(headers).toContain('Public IP & Location')
 
-    const rows = [...document.querySelectorAll('#dv-grid tbody tr')]
-    expect(rows).toHaveLength(4)
+    const rows = await vi.waitFor(() => {
+      const rendered = [...document.querySelectorAll('#dv-grid tbody tr')]
+      expect(rendered).toHaveLength(4)
+      return rendered
+    })
 
     // Row 0: siat45 -> CN, 中国 · 广东省 · 深圳市, 203.0.113.45 + Pinned CN 区 badge with SVG pin icon
     const r0Loc = rows[0]!.querySelector('td[data-col="location"]') as HTMLElement

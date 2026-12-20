@@ -4,7 +4,7 @@
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
       <div>
         <h1 class="text-h5 text-md-h4">{{ $t('mh.mine.title') }}</h1>
-        <p class="text-body-2 text-medium-emphasis mt-1 mb-0">{{ $t('mh.mine.intro') }}</p>
+        <p v-if="activeTab === 'devices'" class="text-body-2 text-medium-emphasis mt-1 mb-0">{{ $t('mh.mine.intro') }}</p>
       </div>
     </div>
 
@@ -20,7 +20,7 @@
         {{ $t('mh.mine.myDevices') }}
       </v-tab>
       <v-tab value="shares" prepend-icon="mdi-share-variant-outline" data-testid="personal-tab-shares">
-        {{ $t('mh.shares.title') }}
+        {{ $t('mh.deviceInvitations.title') }}
       </v-tab>
     </v-tabs>
 
@@ -171,7 +171,7 @@
     </template>
 
     <div v-else class="personal-shares-tab" data-testid="personal-shares-pane">
-      <device-shares-view embedded />
+      <DeviceInvitations />
     </div>
   </v-container>
 </template>
@@ -193,7 +193,7 @@ import {
   type DeviceZoneFields,
   type GeoLocationFields,
 } from '@/utils/deviceLocation'
-import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
+import DeviceInvitations from '@/views/devices/DeviceInvitations.vue'
 
 interface OwnedDevice extends GeoLocationFields, DeviceZoneFields {
   id: string
@@ -382,13 +382,6 @@ onBeforeUnmount(() => {
 })
 </script>
 <style scoped>
-.personal-shares-tab :deep(.v-container) {
-  padding: 0;
-  max-width: none;
-}
-.personal-shares-tab :deep(h1) {
-  display: none;
-}
 .device-loc-cell { display: flex; flex-direction: column; gap: 2px; line-height: 1.25; }
 .device-loc-primary { display: inline-flex; align-items: center; gap: 6px; }
 .device-loc-ip { display: inline-flex; align-items: center; line-height: 1.2; }

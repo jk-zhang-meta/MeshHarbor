@@ -5,10 +5,22 @@ import router from '@/plugins/router'
 import i18n from '@/plugins/i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { clearSignedIn } from '@/api/session'
+import { currentPlatformView } from '@/api/platformView'
 
 const BASE_URL = appPath('/api')
 
 const AUTH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/oauth/']
+const VIEW_HEADER = 'X-MeshHarbor-View'
+
+// Only cookie-authenticated management APIs participate. In particular,
+// public consent links, sign-in callbacks and shared-device links do not.
+function isManagementRequest(path: string): boolean {
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false
+  const url = new URL(`${BASE_URL}${path}`, location.origin)
+  return url.origin === location.origin && url.pathname.startsWith(`${BASE_URL}/`) &&
+    /^\/(?:tenant|admin|auth\/(?:me|approval)|public-ingress|platform)(?:\/|$)/.test(url.pathname.slice(BASE_URL.length)) &&
+    ![...url.searchParams.keys()].some(key => /token/i.test(key))
+}
 
 export interface RequestOptions {
   method?: string
@@ -129,6 +141,7 @@ function endSessionLocally(): void {
     }
   }
   clearSignedIn()
+  window.dispatchEvent(new Event('mh:session-ended'))
   if (current?.name === 'login') return
   if (safeTarget) {
     router.push({ name: 'login', query: { redirect: safeTarget } })
@@ -230,9 +243,10 @@ async function doRefresh(): Promise<RefreshOutcome> {
  */
 async function request<T>(
   path: string,
-  options: RequestOptions = {},
+  options: RequestOptions & { verifyPlatform?: true } = {},
   retried = false,
   requireLogoutSession = true,
+  view = currentPlatformView(),
 ): Promise<T> {
   const { method = 'GET', body, headers = {}, signal } = options
 
@@ -244,6 +258,15 @@ async function request<T>(
   const fetchHeaders: Record<string, string> = {
     ...headers,
   }
+  for (const name of Object.keys(fetchHeaders)) {
+    if (name.toLowerCase() === VIEW_HEADER.toLowerCase()) delete fetchHeaders[name]
+  }
+  const platform = (view || options.verifyPlatform) && isManagementRequest(path) &&
+    !Object.keys(fetchHeaders).some(name => name.toLowerCase() === 'authorization')
+  if (platform) {
+    if (view !== currentPlatformView()) throw abortError()
+    fetchHeaders[VIEW_HEADER] = 'platform'
+  }
   if (path === '/auth/logout' && requireLogoutSession) {
     fetchHeaders['X-Require-Session'] = '1'
   }
@@ -252,16 +275,24 @@ async function request<T>(
     fetchHeaders['Content-Type'] = 'application/json'
   }
 
+  const oneTimeCode = method === 'POST' &&
+    (path === '/platform/access' || /^\/tenant\/[^/]+\/grants\/pair$/.test(path))
   const fetchInit: RequestInit = {
     method,
     headers: fetchHeaders,
     body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     ...(signal ? { signal } : {}),
+    // A redirect must never forward the view header or one-time code.
+    ...(platform || oneTimeCode ? { mode: 'same-origin', redirect: 'error' } : {}),
   }
   const resp = await fetch(`${BASE_URL}${path}`, fetchInit)
+  if (platform && view !== currentPlatformView()) throw abortError()
 
   if (!resp.ok) {
-    const data = await resp.json().catch(() => ({}))
+    const data = oneTimeCode ? {} : await resp.json().catch(() => ({}))
+    if (platform && path !== '/platform/access' && [403, 404].includes(resp.status)) {
+      window.dispatchEvent(new Event('mh:platform-recheck'))
+    }
 
     if (resp.status === 429) {
       // Being throttled says nothing about the session, so never treat it
@@ -287,7 +318,7 @@ async function request<T>(
         // one. And the retry's own failure is handled as what it is (a 429
         // as a 429, a 403 as a 403), not as a failed session. #1788: a retry
         // throttled right after a SUCCESSFUL refresh used to log the user out.
-        if (outcome === 'ok') return request<T>(path, options, true, true)
+        if (outcome === 'ok') return request<T>(path, options, true, true, view)
         if (outcome === 'failed') {
           endSessionLocally()
           if (path === '/auth/logout') return request<T>(path, options, true, false)
@@ -357,6 +388,9 @@ async function request<T>(
 }
 
 export const api = {
+  // Confirm that the browser accepted the cookie on this one read. All other
+  // requests and WS handshakes stay personal until the same account is verified.
+  platformProfile: <T>() => request<T>('/auth/me', { verifyPlatform: true }),
   get: <T>(path: string, options?: Pick<RequestOptions, 'headers' | 'signal'>) =>
     options ? request<T>(path, options) : request<T>(path),
   post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body }),

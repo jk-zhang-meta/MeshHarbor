@@ -65,29 +65,14 @@
         if (!isSignedInNow() || epoch !== epochNow() || myOp !== opEpoch) return;
         const error = R.$('account-error');
         if (error) {
-          const detail =
-            e && typeof e === 'object' && 'message' in e
-              ? String(e.message || '').trim()
-              : String(e || '').trim();
-          const useNormalized =
-            typeof R.formatGuiError === 'function' &&
-            ((typeof R.parseGuiError === 'function' && !!R.parseGuiError(e)) ||
-              (typeof R.hasLeakyRawError === 'function' && R.hasLeakyRawError(detail)));
-          if (useNormalized) {
-            error.textContent = R.formatGuiError(e, 'open_account');
-          } else {
-            error.textContent = detail
-              ? t(
-                  'acc.openErrorDetail',
-                  { err: detail },
-                  'Cannot open the account centre: ' + detail,
-                )
+          error.textContent =
+            typeof R.formatGuiError === 'function'
+              ? R.formatGuiError(e, 'open_account')
               : t(
                   'acc.openError',
                   null,
                   'Cannot open the account centre. Check this device’s server URL and try again.',
                 );
-          }
           error.hidden = false;
         }
       } finally {
