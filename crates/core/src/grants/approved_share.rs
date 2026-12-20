@@ -21,8 +21,8 @@ pub async fn ssh(
     {
         return Err(denied());
     }
-    let home = domain::link(core, grant.tenant_id, actor, Some(grant.owner_user_id))?
-        .map_or(grant.tenant_id, |link| link.home);
+    let selected = shared_login::home(core, actor, access).await?;
+    let home = selected.id;
     let approved = match row.state.as_str() {
         "pending" if row.scope.is_none() => None,
         "approved" | "exchanged" => {
@@ -60,15 +60,16 @@ pub async fn ssh(
         },
     };
     // Never inherit an exchange/upgrade caller's cookies or platform view.
-    // share_ceiling resolves this exact row, enrollment and policy live.
+    // Resolve this exact row, enrollment and policy live. Membership changes
+    // cannot silently select another authority at the same numeric revision.
     let browser = digest
         .as_ref()
         .map(|key| BrowserProof(Arc::new([(home, key.clone())].into()), None, None));
-    let decision = with_browser(browser, share_ceiling(core, actor, access)).await;
-    if !decision.allows(Capability::Ssh) {
+    let decision = with_browser(browser, shared_login::ssh_authority(core, actor, access)).await?;
+    if decision.home != home || decision.selection != selected.selection {
         return Err(denied());
     }
-    let pairing = match decision.revision() {
+    let pairing = match decision.revision {
         None => None,
         Some(revision) => Some(NativeSshPairing {
             home,

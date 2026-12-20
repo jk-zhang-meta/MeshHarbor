@@ -11,7 +11,7 @@ import { useAuthStore } from '@/stores/auth'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
 vi.mock('@/stores/auth', async () => {
   const { reactive } = await import('vue')
-  const state = reactive<{ user: { id: string } | null }>({ user: { id: '444444444444444444444444' } })
+  const state = reactive({ user: { id: '444444444444444444444444' }, isAuthenticated: true })
   return { useAuthStore: () => state }
 })
 const auth = useAuthStore() as unknown as { user: { id: string } | null }
@@ -47,6 +47,7 @@ afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.unstubAllGlobals()
 describe('single-device SSH share authorization and truthful native instructions', () => {
   it('creates an SSH-only grant without silently enabling desktop, files or TCP ports', async () => {
     await open(); await form(); await checkbox('share-desktop-permission', false); await checkbox('share-ssh-permission', true); await account(' alice ')
+    expect(wrapper!.get('[data-testid="share-manager-warning"]').text()).toContain('last management device')
     await wrapper!.get('form').trigger('submit'); await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/device-shares', { device_id: device, recipient, permissions: { ...no, ssh: true }, tcp_ports: [], expires_in_secs: 86400, ssh_account: 'alice' })
   })
@@ -125,8 +126,27 @@ describe('single-device SSH share authorization and truthful native instructions
     vi.mocked(api.get).mockImplementation(async path => String(path).startsWith('/account/devices') ? ownedPage : { items: [{ ...shared(), device_name: 'Office box', owner_username: 'alice', recipient_username: 'bob' }], total: 1 })
     await open()
     expect(wrapper!.text()).toContain('Office box'); expect(wrapper!.text()).toContain('alice → bob'); expect(wrapper!.text()).toContain(device)
-    expect(wrapper!.get('[data-testid="shared-external-device"]').text()).toBe('External device · incoming only')
-    expect(wrapper!.get('[data-testid="share-one-way"]').text()).toContain('cannot initiate MeshHarbor connections to either side')
+    expect(wrapper!.get('[data-testid="shared-external-device"]').text()).toBe('External device')
+    expect(wrapper!.get('[data-testid="share-one-way"]').text()).toContain('SSH return access is off by default')
+  })
+  it('preselects only the matching eligible SSH share, then returns to the received list', async () => {
+    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
+      actor_id: auth.user!.id,
+      sources: [{ id: grant, device_id: device, name: 'SSH box', kind: 'share', expires_at_ms: Date.now() + 60000 }],
+      targets: [{ id: '5'.repeat(24), name: 'My PC', os: 'linux', online: true }], rules: [],
+    } : path.startsWith('/account/devices') ? ownedPage : { items: [shared()], total: 1 })
+    const w = await open()
+    expect(w.get('[data-testid="share-return-tab"]').text()).toContain('SSH return')
+    await w.get('[data-testid="shared-return-open"]').trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="return-source"]').text()).toContain('SSH box')
+    expect(w.find('[data-testid="share-create"]').exists()).toBe(false)
+    await w.get('[data-testid="share-received-tab"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="return-source"]').exists()).toBe(false)
+    expect(w.find('[data-testid="shared-return-open"]').exists()).toBe(true)
+    expect(api.get).not.toHaveBeenCalledWith(expect.stringContaining('direction=return'))
+    expect(api.post).not.toHaveBeenCalled()
   })
   it('keeps sent grants revocable with their own revision and never labels the owner’s device as external', async () => {
     await open('/?direction=sent')

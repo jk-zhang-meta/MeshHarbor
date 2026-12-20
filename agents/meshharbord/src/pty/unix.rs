@@ -187,10 +187,26 @@ impl PtyProcess {
         run_as: &crate::exec::RunAs,
         extra_env: &[(String, String)],
     ) -> Result<Self, String> {
+        Self::spawn_for_ssh(command, term, size, run_as, extra_env, None)
+    }
+
+    /// The work handle is consumed on the authenticated, classic SSH path.
+    /// Keep it separate from the client-controlled and resumable PTY env.
+    pub(crate) fn spawn_for_ssh(
+        command: Option<&str>,
+        term: &str,
+        size: WinSize,
+        run_as: &crate::exec::RunAs,
+        extra_env: &[(String, String)],
+        return_session: Option<&crate::ssh::ReturnSession>,
+    ) -> Result<Self, String> {
         let (master, slave) = open_pty(size).map_err(|e| format!("could not open a pty: {e}"))?;
 
         let shell = default_shell();
         let mut cmd = tokio::process::Command::new(&shell);
+        if let Some(work) = return_session {
+            work.prepare_child(&mut cmd, run_as);
+        }
         match command {
             // `-c` matches what sshd does for `ssh -t <node> <cmd>`.
             Some(c) => {
@@ -236,14 +252,16 @@ impl PtyProcess {
         // `C.UTF-8`/`en_US.UTF-8`), falling back to an installed UTF-8 locale
         // when no valid `LANG` survives.
         let mut lang_valid = false;
-        for (k, v) in std::env::vars() {
-            if is_locale_env_key(&k) {
-                if locale_is_available(&k, &v) {
-                    if k == "LANG" {
-                        lang_valid = true;
+        if return_session.is_none() {
+            for (k, v) in std::env::vars() {
+                if is_locale_env_key(&k) {
+                    if locale_is_available(&k, &v) {
+                        if k == "LANG" {
+                            lang_valid = true;
+                        }
+                    } else {
+                        cmd.env_remove(&k);
                     }
-                } else {
-                    cmd.env_remove(&k);
                 }
             }
         }
@@ -321,6 +339,9 @@ impl PtyProcess {
 
         // FR-97 P5b — a person's shell starts in their home, as sshd's does.
         crate::exec::apply_run_as_at_home(&mut cmd, run_as)?;
+        if let Some(work) = return_session {
+            work.install(&mut cmd);
+        }
 
         let child = cmd
             .spawn()

@@ -1695,3 +1695,63 @@ the user explicitly exits (`exit`, `Ctrl-D`, or double `Ctrl-C` during recovery)
   or disable resume via `MESHHARBORD_SSH_RESUME=0` / `mh ssh --no-resume`.
   FR-105 Windows SYSTEM-service grants and FR-90 one-command agent tickets always
   receive `resume_allowed: false`.
+
+## 9. Recipient-approved SSH return access
+
+A recipient can create a rule in the personal account view for a specific
+incoming SSH share or enrolled device invitation. A rule names exactly one
+recipient-owned device and a non-root OS account. The controller, the source
+of the work session and the returned SSH target each have a distinct role.
+No device is added to the recipient's organization by this operation.
+
+| Decision | Required evidence | Lifetime |
+|---|---|---|
+| Save a rule | Current recipient, paired browser, applicable SSH and management policies, explicit SSH share or invitation, eligible target and account | Up to 30 days, bounded by source access |
+| Request a connection | The first live shell or exec of that recipient's original session and a fresh Ed25519 public key | Two minutes |
+| Approve | Same recipient on a currently paired browser, exact rule, code and matching active work | Single use for that public key |
+| Open and renew | Fresh account and authority checks, both original control registrations, work heartbeat, host pin, named SSH account and scoped lease | 900 seconds by default, at most 3600, also bounded by the rule, work and approving login |
+
+The work handle is available to the first shell through its sanitized
+environment. Only that process lifetime produces activity reports. The
+handle can request approval but supplies no authority to approve or list
+rules. A separate poll handle can open only the approved key's stream.
+The CLI ignores the host's management credentials and proxy settings.
+The target never receives another work handle. No typed return stream can
+request forwarding, SFTP, a second flow, a resumable terminal or an overlay
+route. Ordinary invitation features remain subject to their original policy.
+
+A policy change can invalidate a saved rule permanently. The rule binds the
+actual grant, source authority and revision, device enrollment and exposure,
+relevant user, membership and role versions, target SSH policy and host key.
+Editing the metadata of a role that contributes management or SSH authority
+may require a new rule. The final database check also verifies the approving
+browser's live pairing. Pairing proofs and pending approvals are absent from
+the rules table. A server restart discards all pending work and requests.
+
+Both endpoints must use compatible Linux or macOS agents on the same server
+process. The recipient needs an active personal management policy and a
+paired browser. A pending tenant membership cannot select a policy home.
+Multiple unrelated candidate homes, missing invitation SSH permission, an
+exposed target, unknown credentials or an additional unsupported MFA gate
+cause refusal. Target-local consent and privilege limits still apply.
+
+The server pins the agent connection and rechecks it during signaling and
+renewal. Activity is sent every two seconds and expires after six seconds
+without an update. Closing an old socket cannot transfer its grant to a
+replacement. After a device access change, only a newly prepared named shared
+stream may use the refreshed policy. A manual stop, principal stop or grant
+revocation takes precedence. Return grants use the recipient's stable user
+ID and appear in the SSH audit with source `return_ssh`.
+
+The protocol does not isolate a running process from its own OS administrator
+or from processes with equivalent OS access. Keep a dedicated source login,
+a least-privileged target login and separate management credentials. The
+target user can run any command its OS permissions allow. A trusted platform
+administrator's existing authority is independent of this feature.
+
+The Linux feature test `native-shared-ssh-composed` includes an opt-in
+`shared_shell_to_recipient_uses_two_real_cli_connections` case. Run that
+case explicitly with `--ignored --exact`, an absolute path to the matching
+`mh` binary in `MESHHARBOR_TEST_MH_BIN`, and Bubblewrap available to the
+disposable test runner. It uses two private mount and PID namespaces, separate
+fixture users and a loopback control server. No host account is created.

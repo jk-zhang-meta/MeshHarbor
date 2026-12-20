@@ -234,14 +234,10 @@ pub(super) async fn resolve(
     resolve_digest(core, tid, actor, revision, current_digest(tid)?).await
 }
 
-pub(super) async fn resolve_digest(
-    core: &Core,
-    tid: ObjectId,
-    actor: ObjectId,
-    revision: i64,
-    proof: String,
-) -> Option<(ObjectId, i64)> {
-    sqlx::query_as(
+// Keep the usual pairing lookup and the exceptional post-containment check
+// identical apart from the expected exposure transition.
+macro_rules! pairing_select {
+    ($exposure:literal) => { concat!(
         "SELECT p.agent_id, floor(extract(epoch from p.expires_at))::bigint
          FROM management_pairings p JOIN agents a ON a.id=p.agent_id AND a.tenant_id=p.tenant_id
          JOIN users u ON u.id=p.user_id AND u.deleted_at IS NULL AND u.security_rev IS NOT DISTINCT FROM p.user_rev
@@ -249,9 +245,38 @@ pub(super) async fn resolve_digest(
              AND NOT m.is_pending AND m.security_rev IS NOT DISTINCT FROM p.member_rev
          WHERE p.digest=$1 AND p.tenant_id=$2 AND p.user_id=$3 AND p.revision=$4 AND NOT p.pending
            AND p.expires_at>now() AND a.owner_user_id=p.user_id AND a.machine_id=p.machine_id
-           AND a.token_gen=p.token_gen AND a.external_exposure_epoch=p.exposure_epoch
-           AND a.deleted_at IS NULL AND NOT a.external_contained AND a.status IN ('online','offline')"
-    ).bind(proof).bind(tid).bind(actor).bind(revision).fetch_optional(core.db.pool()).await.ok().flatten()
+           AND a.token_gen=p.token_gen AND a.deleted_at IS NULL AND a.status IN ('online','offline')
+           AND ", $exposure
+    ) };
+}
+
+const RESOLVE_DIGEST: &str =
+    pairing_select!("a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained");
+
+pub(super) const LOCK_EXPOSURE_PAIR: &str = pairing_select!(
+    "((a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained)
+       OR (a.id=ANY($5) AND a.external_contained AND a.external_contained_reason='device_share'
+           AND a.external_exposure_epoch-1=p.exposure_epoch))
+     AND p.expires_at>clock_timestamp() AND NOT a.ephemeral AND btrim(a.machine_id)<>''
+     FOR SHARE OF p,a,m,u"
+);
+
+pub(super) async fn resolve_digest(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    revision: i64,
+    proof: String,
+) -> Option<(ObjectId, i64)> {
+    sqlx::query_as(RESOLVE_DIGEST)
+        .bind(proof)
+        .bind(tid)
+        .bind(actor)
+        .bind(revision)
+        .fetch_optional(core.db.pool())
+        .await
+        .ok()
+        .flatten()
 }
 
 pub async fn status(

@@ -17,6 +17,7 @@ pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial
 pub const EXTERNAL_CONTAINMENT_MIGRATION_SQL: &str =
     include_str!("../migrations/0002_external_containment.sql");
 const MANAGEMENT_GRANTS_SQL: &str = include_str!("../migrations/0003_management_grants.sql");
+const RETURN_ACCESS_SQL: &str = include_str!("../migrations/0004_return_access.sql");
 
 /// Single-block invariant index name toggled by [`Database::ensure_multi_block_index`].
 pub const OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX: &str = "uq_overlay_blocks_single_assigned";
@@ -333,6 +334,10 @@ impl Database {
                             .execute(&mut *conn)
                             .await
                     }
+                    Err(e) => Err(e),
+                };
+                let res = match res {
+                    Ok(_) => sqlx::raw_sql(RETURN_ACCESS_SQL).execute(&mut *conn).await,
                     Err(e) => Err(e),
                 };
                 let _ = sqlx::query("RESET client_min_messages")

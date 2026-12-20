@@ -107,7 +107,12 @@ fn is_overlay_relay_ip(ip: &str) -> bool {
 
 // ────────────────────────────────────────────────────────────────────────────
 
+mod control_connection;
+pub use control_connection::ControlConnection;
+
 pub struct ConnectedAgent {
+    // Bound by the authenticated socket hook and never inherited by a replacement.
+    control_id: Option<String>,
     pub agent_id: ObjectId,
     pub tenant_id: ObjectId,
     pub owner_user_id: ObjectId,
@@ -1883,6 +1888,7 @@ impl Hub {
         let (tx, rx) = mpsc::channel(SERVER_TX_CAPACITY);
         let cancel = Arc::new(Notify::new());
         let entry = ConnectedAgent {
+            control_id: None,
             agent_id,
             tenant_id,
             owner_user_id,
@@ -4236,25 +4242,7 @@ impl Hub {
         tenant_id: ObjectId,
         msg: ServerMsg,
     ) -> Result<bool> {
-        let acks = {
-            let entry = self
-                .inner
-                .agents
-                .get(&agent_id)
-                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
-            // Cross-tenant is reported as offline, deliberately: a caller in
-            // org A must not be able to tell org B's devices apart from
-            // absent ones.
-            if entry.tenant_id != tenant_id {
-                return Err(Error::AgentOffline(agent_id.to_hex()));
-            }
-            if !entry.supports_ssh {
-                return Err(Error::ExecUnsupported(agent_id.to_hex()));
-            }
-            entry.supports_ssh_grant_ack
-        };
-        self.send_to_agent(agent_id, msg)?;
-        Ok(acks)
+        self.push_ssh_grant_on(agent_id, tenant_id, msg, None)
     }
 
     /// Whether a connected agent advertises the `ssh` RPC capability.
@@ -5538,7 +5526,10 @@ impl Hub {
     }
 
     pub fn send_to_agent(&self, agent_id: ObjectId, msg: ServerMsg) -> Result<()> {
-        let tx = self.agent_tx(agent_id)?;
+        Self::try_on_channel(agent_id, &self.agent_tx(agent_id)?, msg)
+    }
+
+    fn try_on_channel(agent_id: ObjectId, tx: &ClientTx, msg: ServerMsg) -> Result<()> {
         tx.try_send(msg).map_err(|e| match e {
             tokio::sync::mpsc::error::TrySendError::Full(_) => Error::SendFailed,
             tokio::sync::mpsc::error::TrySendError::Closed(_) => {

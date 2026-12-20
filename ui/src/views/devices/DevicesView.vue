@@ -81,6 +81,7 @@ function selectTab(next: unknown) {
   else {
     delete query.tab
     delete query.invite
+    if (query.direction === 'return') delete query.direction
   }
   void router.replace({ query })
 }

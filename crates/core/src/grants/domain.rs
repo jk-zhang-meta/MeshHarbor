@@ -123,16 +123,24 @@ pub fn authority_tenant(
     Ok(link(core, target, actor, None)?.map_or(target, |link| link.home))
 }
 
+pub(crate) fn management_pins(
+    core: &Core,
+    tid: ObjectId,
+) -> Result<Option<(ObjectId, BTreeSet<ObjectId>)>, ApiError> {
+    Ok(domain(core)?.and_then(|d| {
+        d.homes
+            .into_iter()
+            .find_map(|(owner, home)| (home.tenant == tid).then_some((owner, home.devices)))
+    }))
+}
+
 /// Destination protection is independent of a manager's online status. A
 /// stale tenant pin fails closed rather than turning its devices into peers.
 pub async fn management_devices(
     core: &Core,
     tid: ObjectId,
 ) -> Result<Option<BTreeSet<ObjectId>>, ApiError> {
-    let Some(d) = domain(core)? else {
-        return Ok(None);
-    };
-    let Some((owner, home)) = d.homes.into_iter().find(|(_, h)| h.tenant == tid) else {
+    let Some((owner, devices)) = management_pins(core, tid)? else {
         return Ok(None);
     };
     let valid = sqlx::query_scalar::<_, bool>(
@@ -141,7 +149,7 @@ pub async fn management_devices(
     if !valid {
         return Err(denied());
     }
-    Ok(Some(home.devices))
+    Ok(Some(devices))
 }
 
 pub(super) fn administrator_id(core: &Core) -> Result<Option<ObjectId>, ApiError> {

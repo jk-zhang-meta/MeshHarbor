@@ -70,6 +70,7 @@ pub mod path_quality;
 pub mod public_ingress;
 pub mod relay_allowance;
 pub mod service_registry;
+mod return_access;
 pub mod shared_ssh;
 pub mod ssh_grant_acks;
 pub mod tunnel;
@@ -216,6 +217,7 @@ pub struct NetworkState {
     /// same `dispatch`, so neither transport is unlimited.
     pub ssh_rate_limiter: Arc<RateLimiter>,
     pub(crate) shared_ssh_sessions: Arc<DashMap<ObjectId, shared_ssh::SharedSshSession>>,
+    pub(crate) return_access: Arc<return_access::Broker>,
     pub(crate) shared_ssh_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ssh_shared_lease_limiter: Arc<RateLimiter>,
     /// FR-83 — grants whose caller is held until the target acknowledges
@@ -428,6 +430,7 @@ impl Module for NetworkState {
             peer_relay_audit: Arc::new(PeerRelayAuditDao::new(db)),
             ssh_rate_limiter: Arc::new(RateLimiter::new()),
             shared_ssh_sessions: Arc::new(DashMap::new()),
+            return_access: Arc::default(),
             shared_ssh_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             ssh_shared_lease_limiter: Arc::new(RateLimiter::new()),
             ssh_grant_acks: Arc::new(ssh_grant_acks::SshGrantAcks::new()),
@@ -840,6 +843,7 @@ impl Module for NetworkState {
                 "/admin/business-authority/{kind}/{tenant_id}/{device_id}",
                 get(routes::business_authority::get).put(routes::business_authority::approve),
             )
+            .merge(return_access::routes())
             .route("/device-shares/{id}/ssh", get(shared_ssh::metadata))
             .route("/device-shares/{id}/ssh/ws", get(shared_ssh::connect))
             .route(

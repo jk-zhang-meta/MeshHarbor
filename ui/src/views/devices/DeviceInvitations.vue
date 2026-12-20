@@ -29,6 +29,10 @@
       >
         {{ t('mh.deviceInvitations.account') }}
       </v-btn>
+      <v-btn v-if="deviceSelected && returnUser" variant="outlined" class="text-none"
+        data-testid="invite-return" prepend-icon="mdi-console" @click="choose('return')">
+        {{ t('mh.returnSsh.title') }}
+      </v-btn>
     </div>
     <TemporaryDevicesSection
       v-if="organization && deviceSelected"
@@ -46,6 +50,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
+import { usePersonalReturnUser } from '@/composables/useReturnAccess'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -56,6 +61,7 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const returnUser = usePersonalReturnUser()
 const tenants = useTenantStore()
 const caps = useCapabilitiesStore()
 
@@ -71,15 +77,16 @@ const organization = computed(() => {
 // Keep both legacy links and native sent/received shortcuts working.
 const deviceSelected = computed(() => {
   const { invite, tab, direction, share_device } = route.query
-  if (share_device || direction === 'sent' || direction === 'received') return false
+  if (share_device || direction === 'sent' || direction === 'received' || direction === 'return') return false
   return invite === 'device' || (invite !== 'account' && tab === 'temporary')
 })
 
-function choose(invite: 'device' | 'account') {
+function choose(invite: 'device' | 'account' | 'return') {
   if (deviceSelected.value === (invite === 'device')) return
   const query = { ...route.query }
-  query.invite = invite
-  delete query.direction
+  query.invite = invite === 'return' ? 'account' : invite
+  if (invite === 'return') query.direction = 'return'
+  else delete query.direction
   delete query.share_device
   void router.replace({ query })
 }

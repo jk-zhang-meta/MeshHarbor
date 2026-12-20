@@ -143,3 +143,46 @@ No keystroke stream, no command output. Recording a terminal would mean shipping
 whatever an operator typed — passwords into `sudo`, credentials into a database
 client — off the machine, which is the opposite of what this product promises.
 :::
+
+## Return from a shared or invited SSH session
+
+If you receive a device share or invite a device, SSH access to it is one-way
+by default. You can allow one of your own SSH sessions on that machine to
+connect back to **one of your devices as one system user**.
+
+1. Pair your browser with an approved management device in your own account.
+   Open **Invitations & sharing → SSH return access** in the personal view.
+2. Choose the incoming SSH share or SSH-enabled invitation, a Linux or macOS
+   target you own, and an existing non-root system user on that target. Save
+   a rule for one hour, one day, seven days or 30 days. The rule ends earlier
+   if the original share or invitation expires.
+3. Start a fresh SSH connection to the source. Only its first shell or
+   command can request a return connection.
+   - For a share, run `mh share-ssh --share <grant-id> --browser-approve`.
+   - For an invitation on Linux or macOS, run
+     `MESHHARBOR_SSH_MUX=0 mh ssh --no-resume <device>` to avoid reusing
+     an existing OpenSSH connection. On Windows, use `mh ssh --no-resume <device>`.
+
+   Inside that shell, run `mh return-ssh` for a shell on the target or
+   `mh return-ssh -- id -un` to check the target system user.
+4. In your paired browser, review the source, target and system user. Enter
+   the 12-digit hexadecimal code shown in **your** session. It expires in
+   two minutes. Approve only a request that you just made.
+
+Each connection needs a new approval. The default session lasts at most
+15 minutes. Use `mh return-ssh --session-secs 300` for a five-minute limit.
+The original SSH session must stay open. Ending it, revoking the rule or
+removing the browser pairing stops renewal. An active stream may take a few
+seconds to close. A reconnect requires a new request.
+
+The rule grants no other MeshHarbor service, forwarding or membership.
+A shell can run programs and access everything the target OS user can
+access. Use dedicated accounts on both ends. The host administrator and
+processes running under the same OS account can interfere with an active
+session. Keep personal credentials, host drive mounts and administrator
+privileges away from a shared work account.
+
+Sharing a management device suspends its ability to initiate management.
+The server protects the last eligible manager. After you withdraw the share,
+review the device and explicitly restore trust before using it to manage
+other machines again.

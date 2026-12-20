@@ -233,7 +233,7 @@ async fn ssh_revision(
 
 // The grant may be redeemed at the very end of its TTL. A detached PTY can
 // then outlive the first transport and its SessionClose report.
-struct SshLease {
+pub(crate) struct SshLease {
     tenant_id: ObjectId,
     agent_id: ObjectId,
     caller: Caller,
@@ -247,7 +247,16 @@ struct SshLease {
 }
 
 impl SshLease {
-    async fn current(&self, state: &NetworkState) -> bool {
+    pub(crate) fn work_identity(&self) -> Option<(ObjectId, ObjectId, ObjectId, &str)> {
+        (self.managed && !self.resume_allowed && !self.via_service).then_some((
+            self.caller.user_id,
+            self.tenant_id,
+            self.agent_id,
+            &self.grant_id,
+        ))
+    }
+
+    pub(crate) async fn current(&self, state: &NetworkState) -> bool {
         let (tid, aid) = (self.tenant_id, self.agent_id);
         // The first policy fences every older key, including resumable keys.
         // Managed proofs also pin the original browser or device generation.
@@ -333,7 +342,7 @@ impl SshLease {
         info!(agent = %aid, grant_id = %id, sent, "ssh: requested session withdrawal");
     }
 
-    async fn revoke(self, state: &NetworkState) {
+    async fn revoke(self: std::sync::Arc<Self>, state: &NetworkState) {
         use tokio::time::{Duration, Instant, sleep_until, timeout};
         const POLL: Duration = Duration::from_secs(3);
         let mut previous = None;
@@ -398,7 +407,7 @@ impl SshLease {
         .unwrap_or(false)
     }
 
-    async fn watch(self, state: NetworkState) {
+    async fn watch(self: std::sync::Arc<Self>, state: NetworkState) {
         use tokio::time::{Duration, Instant, sleep, timeout};
         const POLL: Duration = Duration::from_secs(3);
         while Instant::now() < self.until {
@@ -1740,24 +1749,6 @@ async fn decide_after_auth(
         None,
     )
     .await;
-    let msg = ServerMsg::SshGrant {
-        two_factor_code: two_factor_code.cloned(),
-        grant_id: grant_id.clone(),
-        public_key: public_key.to_string(),
-        caller: caller.display.clone(),
-        account_mode: account_mode_wire(account_mode).to_string(),
-        account,
-        expires_at_ms,
-        session_secs,
-        consent_mode,
-        via_service,
-        one_command: false,
-        resume_allowed,
-        principal_id: Some(caller.user_id.to_hex()),
-        bulk_v3_allowed,
-        bulk_v3_grant: bulk_v3_grant.clone(),
-    };
-
     // The destination can be unenrolled even when the source is managed.
     // Tag local service grants too, so a lost operator proof always fails.
     if (revision.is_some() || (via_service && state.core.settings.auth.management_domain.is_some()))
@@ -1832,6 +1823,45 @@ async fn decide_after_auth(
         state.ssh_grant_acks.expect(&grant_id, agent_id)
     };
     let pushed_at = std::time::Instant::now();
+    let redeem_by = tokio::time::Instant::from_std(pushed_at)
+        + std::time::Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
+    let lease = std::sync::Arc::new(SshLease {
+        tenant_id,
+        agent_id,
+        caller: caller.clone(),
+        grant_id: grant_id.clone(),
+        managed: revision.is_some(),
+        via_service,
+        resume_allowed,
+        policy: agent.ssh_policy.clone(),
+        access_epoch: access_epoch.clone(),
+        until: redeem_by + std::time::Duration::from_secs(session_secs),
+    });
+    let (return_context, work_registration) = if !bulk_v3_allowed && bulk_v3_grant.is_none() {
+        crate::return_access::invite_context(state, lease.clone(), session_secs)
+            .await
+            .unzip()
+    } else {
+        (None, None)
+    };
+    let msg = ServerMsg::SshGrant {
+        return_context,
+        two_factor_code: two_factor_code.cloned(),
+        grant_id: grant_id.clone(),
+        public_key: public_key.to_string(),
+        caller: caller.display.clone(),
+        account_mode: account_mode_wire(account_mode).to_string(),
+        account,
+        expires_at_ms,
+        session_secs,
+        consent_mode,
+        via_service,
+        one_command: false,
+        resume_allowed,
+        principal_id: Some(caller.user_id.to_hex()),
+        bulk_v3_allowed,
+        bulk_v3_grant: bulk_v3_grant.clone(),
+    };
     if meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, agent_id)
         .await
         .ok()
@@ -1851,7 +1881,12 @@ async fn decide_after_auth(
         }
         return Err(SshDenyReason::CallerNotAllowed);
     }
-    let acks = match state.fleet.rc_hub.push_ssh_grant(agent_id, tenant_id, msg) {
+    let acks = match state.fleet.rc_hub.push_ssh_grant_on(
+        agent_id,
+        tenant_id,
+        msg,
+        work_registration.as_ref().map(|reg| &reg.connection),
+    ) {
         Ok(acks) => acks,
         // The hub distinguishes "not connected" from "connected but cannot
         // honour it", and the caller needs that difference: one is wait and
@@ -1940,20 +1975,6 @@ async fn decide_after_auth(
         None
     };
 
-    let redeem_by = tokio::time::Instant::from_std(pushed_at)
-        + std::time::Duration::from_secs(ssh_limits::GRANT_TTL_SECS);
-    let lease = SshLease {
-        tenant_id,
-        agent_id,
-        caller: caller.clone(),
-        grant_id: grant_id.clone(),
-        managed: revision.is_some(),
-        via_service,
-        resume_allowed,
-        policy: agent.ssh_policy.clone(),
-        access_epoch,
-        until: redeem_by + std::time::Duration::from_secs(session_secs),
-    };
     // Keep the ACK fence. A pre-ACK agent also receives a live lease.
     if ssh_revision(state, tenant_id, caller, agent_id).await != Ok(revision)
         || !lease.current(state).await
@@ -1961,7 +1982,14 @@ async fn decide_after_auth(
         lease.revoke(state).await;
         return Err(SshDenyReason::CallerNotAllowed);
     }
-    tokio::spawn(grants::with_browser(grants::current_browser(),lease.watch(state.clone())));
+    let lease_state = state.clone();
+    tokio::spawn(grants::with_browser(
+        grants::current_browser(),
+        async move {
+            let _work = work_registration;
+            lease.watch(lease_state).await;
+        },
+    ));
 
     // FR-105 — the service's own key for its own port. `routes_ssh_via_service`
     // required a published one, so this is never empty there. The worker's

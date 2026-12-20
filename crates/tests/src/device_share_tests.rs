@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Real loopback HTTP + isolated Mongo grant lifecycle; no agent or production host.
 mod managed;
+mod return_access;
 
 use crate::fixtures::test_app::TestApp;
 use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant};
@@ -3463,8 +3464,8 @@ async fn native_login_cli_child() {
             "--share".into(),
             x["grant"].as_str().unwrap().into(),
             "--login".into(),
-            "--username".into(),
-            "share_recipient".into(),
+            "--email".into(),
+            "share_recipient@share.example.test".into(),
             "--session-secs".into(),
             "30".into(),
             "--".into(),

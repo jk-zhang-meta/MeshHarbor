@@ -2,6 +2,15 @@
 <template>
   <v-container :fluid="embedded" :class="{ 'pa-0': embedded }">
     <h1 v-if="!embedded" class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
+    <v-tabs v-model="direction" show-arrows class="mb-3">
+      <v-tab value="received" data-testid="share-received-tab">{{ $t('mh.shares.tabReceived') }}</v-tab>
+      <v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab>
+      <v-tab v-if="returnUser" value="return" class="text-none" data-testid="share-return-tab">
+        {{ $t('mh.returnSsh.title') }}
+      </v-tab>
+    </v-tabs>
+    <SshReturnAccess v-if="direction === 'return' && returnUser" :initial-share="initialShare" />
+    <template v-else>
     <p class="text-body-2 mb-2">{{ $t('mh.shares.intro') }}</p>
     <p class="text-body-2 mb-3" data-testid="share-one-way">{{ $t('mh.shares.oneWay') }}</p>
     <v-alert v-if="error" type="error" class="mb-3">{{ error }}</v-alert>
@@ -39,10 +48,12 @@
           <v-select v-model="unit" data-testid="share-unit" :items="unitItems" :label="$t('mh.shares.unit.label')" style="max-width: 200px" />
         </div>
         <v-alert type="info" variant="tonal" class="mb-3">{{ $t('mh.shares.formNote') }}</v-alert>
+        <v-alert type="warning" variant="tonal" class="mb-3" data-testid="share-manager-warning">
+          {{ $t('mh.returnSsh.shareWarning') }}
+        </v-alert>
         <v-btn data-testid="share-create" type="submit" color="primary" :loading="saving">{{ $t('mh.shares.create') }}</v-btn>
       </v-form>
     </v-expansion-panel-text></v-expansion-panel></v-expansion-panels>
-    <v-tabs v-model="direction"><v-tab value="received">{{ $t('mh.shares.tabReceived') }}</v-tab><v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab></v-tabs>
     <v-btn class="my-3" :loading="loading" @click="load">{{ $t('common.refresh') }}</v-btn>
     <v-progress-linear v-if="loading" indeterminate />
     <v-table><thead><tr><th>{{ $t('mh.shares.col.device') }}</th><th>{{ $t('mh.shares.col.parties') }}</th><th>{{ $t('mh.shares.col.services') }}</th><th>{{ $t('mh.shares.col.created') }}</th><th>{{ $t('mh.shares.col.expires') }}</th><th>{{ $t('mh.shares.col.state') }}</th><th>{{ $t('mh.shares.col.revoked') }}</th><th>{{ $t('mh.shares.col.actions') }}</th></tr></thead><tbody>
@@ -54,6 +65,10 @@
         <v-chip v-if="s.gpu_server" size="x-small" color="info" variant="tonal" prepend-icon="mdi-expansion-card" class="ml-1">{{ s.gpu_summary ? $t('mh.shares.gpuFree', { free: s.gpu_summary.gpu_free, total: s.gpu_summary.gpu_total }) : $t('mh.shares.gpuBadge') }}</v-chip><br v-if="s.device_display_name || s.device_name || (s.gpu_inventory && s.gpu_inventory.gpus.length)" /><small v-if="s.gpu_inventory && s.gpu_inventory.gpus.length" class="text-medium-emphasis d-block">{{ s.gpu_inventory.gpus.length }}× {{ s.gpu_inventory.gpus[0]?.name || 'GPU' }}</small><small v-if="s.device_display_name || s.device_name"><code>{{ s.device_id }}</code></small></td><td>{{ s.owner_username ?? s.owner_user_id }} → {{ s.recipient_username ?? s.recipient_user_id }}</td><td>{{ serviceLabel(s) }}</td><td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
         <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
         <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
+        <v-btn v-if="returnUser && direction === 'received' && s.permissions.ssh" size="small"
+          class="ml-2 text-none" data-testid="shared-return-open" :disabled="!shareLive(s, now)" @click="openReturn(s)">
+          {{ $t('mh.returnSsh.title') }}
+        </v-btn>
         <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
         <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
       </td></tr>
@@ -61,6 +76,7 @@
     </tbody></v-table>
     <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
     <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
+    </template>
     <v-dialog :model-value="sshShare !== null" max-width="760" @update:model-value="v => { if (!v) closeSsh() }">
       <v-card data-testid="shared-ssh-instructions">
         <v-card-title>{{ $t('mh.shares.ssh.title') }}</v-card-title>
@@ -92,6 +108,8 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useVisibleClock } from '@/composables/useVisibleClock'
+import { usePersonalReturnUser } from '@/composables/useReturnAccess'
+import SshReturnAccess from './SshReturnAccess.vue'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
@@ -107,7 +125,18 @@ function sharedRemoteUrl(share: DeviceShare) { return `${appOrigin(window.locati
 // Choosing "Invite another account" starts a new outgoing share. Native
 // shortcuts still open the requested history without expanding the form.
 const startSharing = route.query.invite === 'account' && !route.query.direction
-const direction = ref<'received' | 'sent'>(startSharing || route.query.direction === 'sent' ? 'sent' : 'received'), page = ref(1), total = ref(0)
+const returnUser = usePersonalReturnUser()
+const initialShare = ref<Pick<DeviceShare, 'id' | 'device_id'>>()
+const direction = ref<'received' | 'sent' | 'return'>(
+  returnUser.value && route.query.direction === 'return' ? 'return' :
+    startSharing || route.query.direction === 'sent' ? 'sent' : 'received',
+)
+const page = ref(1), total = ref(0)
+function openReturn(share: DeviceShare) {
+  if (!returnUser.value || direction.value !== 'received' || !share.permissions.ssh || !shareLive(share)) return
+  initialShare.value = { id: share.id, device_id: share.device_id }
+  direction.value = 'return'
+}
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
 const now = useVisibleClock(1000, () => items.value.length > 0)
 const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<ShareUnit>('days'), desktopView = ref(true), desktopControl = ref(false), files = ref(false), ssh = ref(false), sshAccount = ref('')
@@ -202,6 +231,7 @@ function clearIdentity() { closeSsh(); ssh.value = false; sshAccount.value = '';
 async function load() {
   const attempt = ++generation; const user = auth.user?.id
   if (!user) { clearIdentity(); return }
+  if (direction.value === 'return') { loading.value = false; items.value = []; return }
   loading.value = true; error.value = ''; items.value = []
   try { const result = await api.get<{ items: DeviceShare[]; total: number }>(`/device-shares?direction=${direction.value}&page=${page.value}&per_page=20`)
     if (!alive || attempt !== generation || auth.user?.id !== user) return
@@ -237,8 +267,17 @@ async function revoke() {
   } catch (e) { if (alive && identity === identityGeneration && attempt === generation && auth.user?.id === user) { error.value = (e as Error).message; if ((e as { status?: number }).status === 409) { pendingRevoke.value = null; await load() } } }
   finally { if (alive && identity === identityGeneration && auth.user?.id === user) saving.value = false }
 }
-watch(() => route.query.direction, value => { if (value === 'received' || value === 'sent') direction.value = value })
-watch(direction, () => { closeSsh(); page.value = 1; void load() })
+watch(() => route.query.direction, value => {
+  if (value === 'received' || value === 'sent' || (value === 'return' && returnUser.value)) direction.value = value
+})
+watch(returnUser, user => {
+  initialShare.value = undefined
+  if (!user && direction.value === 'return') direction.value = 'received'
+}, { flush: 'sync' })
+watch(direction, value => {
+  if (value !== 'return') initialShare.value = undefined
+  closeSsh(); page.value = 1; void load()
+})
 watch(page, () => { void load() })
 watch([needsAccount, deviceId], () => { void loadAccounts() })
 watch(() => auth.user?.id, () => { clearIdentity(); owned.value = []; void load(); void loadOwned(); preselect() }, { immediate: true })

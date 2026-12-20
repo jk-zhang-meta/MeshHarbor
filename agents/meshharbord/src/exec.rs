@@ -1365,6 +1365,10 @@ pub(crate) const SENSITIVE_DAEMON_ENV_VARS: &[&str] = &[
     "MESHHARBOR_JWT_SECRET",
     "MESHHARBOR_AGENT_TOKEN",
     "MESHHARBOR_BOOTSTRAP_TOKEN",
+    // An inherited work-session handle must never reach another SSH,
+    // subsystem or RPC child. Only the SSH grant handler installs a fresh pair.
+    "MESHHARBOR_RETURN_CONTEXT",
+    "MESHHARBOR_RETURN_SERVER",
 ];
 
 /// Strip all long-lived daemon / HarborFabric credentials from a child command's

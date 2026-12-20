@@ -3689,6 +3689,22 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
         .await;
         assert_eq!(s, 200, "{decided}");
 
+        // Drain the private diagnostic pipe without ever echoing an approval,
+        // a credential or a terminal transcript into the test report.
+        let diagnostic = tokio::spawn(async move {
+            let mut last = "no known diagnostic";
+            while let Ok(Some(line)) = stderr_lines.next_line().await {
+                let lt = line.to_ascii_lowercase();
+                if let Some(reason) = ["permission denied", "connection reset", "invalid format",
+                    "host key verification failed","connection closed","handshake failed",
+                    "timed out","shared ssh","not accessible","no such file","refused",
+                    "could not resolve","bad owner","too long","load key","broken pipe",
+                    "http 403","unexpected eof","panicked"].into_iter().find(|s|lt.contains(s)) {
+                    last=reason;
+                }
+            }
+            last
+        });
         let mut stdout_buf = String::new();
         let mut stdout_reader = cli_nonce.stdout.take().unwrap();
         let status_nonce = tokio::time::timeout(Duration::from_secs(30), async {
@@ -3697,12 +3713,13 @@ async fn native_ssh_real_agent_and_cli_browser_approved_ssh_session_and_live_rev
         })
         .await
         .expect("real SSH nonce command timed out");
-        assert!(status_nonce.success(), "nonce stdout={stdout_buf}");
+        let diagnostic = tokio::time::timeout(Duration::from_secs(2),diagnostic).await.unwrap().unwrap();
+        assert!(status_nonce.success(), "nonce command exited {status_nonce} ({diagnostic})");
         let expected_nonce_marker = format!("MH_X17_REAL_SSH_NONCE_{nonce}");
         assert_eq!(
             stdout_buf.matches(&expected_nonce_marker).count(),
             1,
-            "stdout must contain exact remote SSH nonce once: {stdout_buf}"
+            "stdout must contain the exact remote SSH nonce once"
         );
 
         // Stage 2: "live" mode — real SSH session established, then terminated by live share revocation

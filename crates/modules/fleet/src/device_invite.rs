@@ -426,8 +426,8 @@ fn row_from_pg(row: &PgRow) -> Result<DeviceInviteRow, sqlx::Error> {
     })
 }
 
-async fn insert_invite_row(
-    pool: &sqlx::PgPool,
+async fn insert_invite_row<'a>(
+    pool: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
     row: &DeviceInviteRow,
 ) -> Result<(), sqlx::Error> {
     let features_val: Option<Value> = row
@@ -1844,6 +1844,19 @@ pub async fn redeem(
            AND access_until > $4 \
          RETURNING {SELECT_COLS}"
     );
+    let mut tx = match &attach_to {
+        Some((id, agent)) => {
+            meshharbor_core::containment::begin_invitation_exposure(
+                &state.core,
+                *id,
+                found.tenant_id,
+                agent.owner_user_id,
+            )
+            .await?
+        }
+        None => storage(state.core.db.pool().begin().await)?,
+    };
+    let now = now_ms_truncated();
     let won = storage(
         sqlx::query(&sql)
             .bind(found.id)
@@ -1857,7 +1870,7 @@ pub async fn redeem(
             .bind(features_json)
             .bind(next_agent_id)
             .bind(next_attached)
-            .fetch_optional(state.core.db.pool())
+            .fetch_optional(&mut *tx)
             .await,
     )?;
     let Some(pg_row) = won else {
@@ -1865,6 +1878,7 @@ pub async fn redeem(
         return Ok(invalid_code());
     };
     let row = storage(row_from_pg(&pg_row))?;
+    storage(tx.commit().await)?;
     invalidate_invite_cache(&state).await;
     // The inviter must still be allowed to add devices at the moment the
     // credential is minted (a revocation since the invitation wins).
@@ -2058,23 +2072,34 @@ pub async fn bind(
     state: &FleetState,
     invite_id: ObjectId,
     agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
 ) -> Result<bool, ApiError> {
+    let mut tx = meshharbor_core::containment::begin_invitation_exposure(
+        &state.core,
+        agent_id,
+        tenant_id,
+        owner_user_id,
+    )
+    .await?;
     let now = now_ms_truncated();
     let r = storage(
         sqlx::query(
             "UPDATE device_invites \
              SET state = $4, agent_id = $5 \
-             WHERE id = $1 AND state = $2 AND access_until > $3",
+             WHERE id = $1 AND state = $2 AND access_until > $3 AND tenant_id = $6",
         )
         .bind(invite_id)
         .bind(STATE_REDEEMED)
         .bind(now)
         .bind(STATE_ENROLLED)
         .bind(agent_id)
-        .execute(state.core.db.pool())
+        .bind(tenant_id)
+        .execute(&mut *tx)
         .await,
     )?;
     if r.rows_affected() == 1 {
+        storage(tx.commit().await)?;
         invalidate_invite_cache(state).await;
         Ok(true)
     } else {
@@ -3436,14 +3461,44 @@ pub async fn renew(
             "This invitation has ended; create a new one".into(),
         ));
     }
-    // A bound invite extends access to a specific device. Pin that same
-    // target in the write so a concurrent redemption cannot change its scope.
+    // A renewal can reactivate an expired exposure, including a redeemed
+    // invitation with host proofs but no bound enrollment. Every reference
+    // is in the same family via this invitation, so one live seed suffices.
     let target = row.agent_id.or(row.staged_agent_id);
-    if let Some(aid) = target {
-        grants::require(&state.core, tid, auth.user_id, aid, Capability::Share).await?;
+    let authority = grants::authorize_exposure(&state.core, tid, auth.user_id, target).await?;
+    let hosts: Value = storage(pg_row.try_get("hosts"))?;
+    let seeds: Vec<_> = match target {
+        Some(id) => vec![id],
+        None => row.hosts.iter().map(|h| h.agent_id).collect(),
+    };
+    let seed = if seeds.is_empty() {
+        None
     } else {
-        grants::require_manage(&state.core, tid, auth.user_id).await?;
-    }
+        let live: Option<(ObjectId, ObjectId, ObjectId)> = storage(
+            sqlx::query_as(
+                "SELECT id,tenant_id,owner_user_id FROM agents
+                 WHERE id=ANY($1) AND deleted_at IS NULL ORDER BY id LIMIT 1",
+            )
+            .bind(&seeds)
+            .fetch_optional(pool)
+            .await,
+        )?;
+        let Some((id, home, owner)) = live else {
+            return Err(ApiError::Conflict("Invitation device unavailable".into()));
+        };
+        if target.is_none()
+            && !row
+                .hosts
+                .iter()
+                .any(|h| h.agent_id == id && h.tenant_id == home)
+        {
+            return Err(ApiError::Conflict("Invitation host changed".into()));
+        }
+        Some((id, home, owner))
+    };
+    let mut locked =
+        meshharbor_core::containment::begin_authorized_invitation(&state.core, seed, &authority)
+            .await?;
     let now_dt = now_ms_truncated();
     let now = now_dt.timestamp_millis();
     let from = row.access_until.timestamp_millis().max(now);
@@ -3461,20 +3516,29 @@ pub async fn renew(
          SET access_until = $4, \
              renewals = renewals || $5::jsonb \
          WHERE id = $1 \
-           AND state <> $2 \
+           AND state = $2 \
            AND access_until = $3 \
-           AND COALESCE(agent_id, staged_agent_id) IS NOT DISTINCT FROM $6 \
+           AND agent_id IS NOT DISTINCT FROM $6 \
+           AND staged_agent_id IS NOT DISTINCT FROM $7 \
+           AND tenant_id = $8 AND hosts = $9 \
+           AND revocation_pending = $10 AND activation_pending = $11 AND removal_pending = $12 \
          RETURNING {SELECT_COLS}"
     );
     let updated = storage(
         sqlx::query(&upd_sql)
             .bind(iid)
-            .bind(STATE_ENDED)
+            .bind(&row.state)
             .bind(row.access_until)
             .bind(until_dt)
             .bind(renewal_arr)
-            .bind(target)
-            .fetch_optional(pool)
+            .bind(row.agent_id)
+            .bind(row.staged_agent_id)
+            .bind(tid)
+            .bind(hosts)
+            .bind(row.revocation_pending)
+            .bind(row.activation_pending)
+            .bind(row.removal_pending)
+            .fetch_optional(&mut *locked.tx)
             .await,
     )?;
     let Some(fresh_pg) = updated else {
@@ -3483,7 +3547,28 @@ pub async fn renew(
         ));
     };
     let fresh = storage(row_from_pg(&fresh_pg))?;
+    let changed = locked
+        .commit_renewal(row.access_until, fresh.access_until)
+        .await?;
     invalidate_invite_cache(&state).await;
+    for &(aid, home) in &changed {
+        crate::invalidate_agent_row_cluster(&state, home, aid).await;
+    }
+    // Refresh the entire set even when a previous notification failed.
+    let mut refresh_failed = false;
+    for (aid, home) in changed {
+        if let Err(error) = state.hooks.agent_access_changed(home, aid).await {
+            tracing::warn!(invite = %iid, agent = %aid, tenant = %home, error = %error,
+                "device-invite: renewed but containment refresh failed");
+            refresh_failed = true;
+        }
+    }
+    if refresh_failed {
+        return Err(ApiError::ServiceUnavailable(
+            "Invitation renewed. Host-family network refresh failed. Reload before retrying."
+                .into(),
+        ));
+    }
     tracing::info!(invite = %iid, tenant = %tid, user = %auth.user_id, until_ms = until,
         "device-invite: renewed");
     Ok(Json(row_view(&fresh)))
@@ -3506,7 +3591,7 @@ pub async fn create_bound(
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".into()))?;
-    grants::require(&state.core, tenant_id, by, agent_id, Capability::Share).await?;
+    let authority = grants::authorize_exposure(&state.core, tenant_id, by, Some(agent_id)).await?;
     if has_personal_access_owner(state, agent_id).await? {
         return Err(ApiError::Forbidden("A personal device must accept invitations on the host; an administrator cannot convert its owner-only profile".into()));
     }
@@ -3554,7 +3639,16 @@ pub async fn create_bound(
         projection_sync_pending: false,
         projection_sync_gen: 0,
     };
-    storage(insert_invite_row(state.core.db.pool(), &row).await)?;
+    // The staged row already participates in the exposure predicate. Check
+    // recovery and insert it in one transaction, before any overlay changes.
+    let mut locked = meshharbor_core::containment::begin_authorized_invitation(
+        &state.core,
+        Some((agent_id, tenant_id, agent.owner_user_id)),
+        &authority,
+    )
+    .await?;
+    storage(insert_invite_row(&mut *locked.tx, &row).await)?;
+    storage(locked.tx.commit().await)?;
     invalidate_invite_cache(state).await;
     Ok(row)
 }

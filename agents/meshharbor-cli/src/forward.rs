@@ -27,8 +27,8 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use meshharbor_id::ObjectId;
 use futures::{SinkExt, StreamExt};
+use meshharbor_id::ObjectId;
 use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -38,6 +38,39 @@ use tokio_tungstenite::{
 };
 
 type CliWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[allow(clippy::result_large_err)]
+fn ws_request(
+    url: &str,
+    bearer_auth: Option<&str>,
+) -> Result<tungstenite::http::Request<()>, tungstenite::Error> {
+    let mut req = url.into_client_request()?;
+    if let Some(tok) = bearer_auth {
+        let mut val = format!("Bearer {tok}")
+            .parse::<tungstenite::http::HeaderValue>()
+            .map_err(|_| {
+                tungstenite::Error::Io(std::io::Error::other("invalid authorization header"))
+            })?;
+        val.set_sensitive(true);
+        req.headers_mut().insert("Authorization", val);
+    }
+    Ok(req)
+}
+
+async fn connect_ws_direct(
+    request: tungstenite::http::Request<()>,
+    timeout: std::time::Duration,
+) -> Result<(CliWs, Response), tungstenite::Error> {
+    // fr-134: allowed — direct candidate, mandatory for a work session's fixed return origin.
+    tokio::time::timeout(timeout, connect_async(request))
+        .await
+        .map_err(|_| {
+            tungstenite::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "direct WS connect timed out",
+            ))
+        })?
+}
 
 /// FR-134 — dial a centre WebSocket (`role=tunnel-client` or shared SSH) along the management
 /// path ladder (persisted `management-path.json` + local `management_entries`), trying zone
@@ -51,32 +84,11 @@ async fn connect_ws_via_management_path(
     use meshharbor_node_core::management_path as mp;
     let local = mp::local_entries();
     let (order, _) = mp::candidates_for_url(url, &local);
-    let build_req = || -> Result<tungstenite::http::Request<()>, tungstenite::Error> {
-        let mut req = url.into_client_request()?;
-        if let Some(tok) = bearer_auth {
-            let val = format!("Bearer {tok}").parse().map_err(
-                |e: tungstenite::http::header::InvalidHeaderValue| {
-                    tungstenite::Error::Io(std::io::Error::other(e.to_string()))
-                },
-            )?;
-            req.headers_mut().insert("Authorization", val);
-        }
-        Ok(req)
-    };
     let mut last: Option<tungstenite::Error> = None;
     for candidate in order {
-        let req = build_req()?;
+        let req = ws_request(url, bearer_auth)?;
         let res = match candidate {
-            mp::Candidate::Direct => {
-                // fr-134: allowed — the CLI WS management-path dialer itself.
-                match tokio::time::timeout(per_attempt_timeout, connect_async(req)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(tungstenite::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "direct WS connect timed out",
-                    ))),
-                }
-            }
+            mp::Candidate::Direct => connect_ws_direct(req, per_attempt_timeout).await,
             mp::Candidate::Entry(entry) => {
                 let tcp = tokio::time::timeout(
                     per_attempt_timeout,
@@ -667,7 +679,39 @@ pub async fn run_shared_ssh_transport(
     let (socket, _) =
         connect_ws_via_management_path(&url, Some(&token), std::time::Duration::from_secs(8))
             .await
-            .context("shared SSH WS authorization")?;
+            .map_err(|_| anyhow::anyhow!("Shared SSH WebSocket authorization failed"))?;
+    drop(token);
+    run_embedded_ssh_transport(socket, agent, ready).await
+}
+
+/// The return request already pins its duration and target. The upgrade
+/// repeats only the originating ephemeral public key.
+pub(crate) async fn run_return_ssh_transport(
+    request_endpoint: String,
+    poll_token: String,
+    public_key: String,
+    agent: ObjectId,
+    ready: tunnel_core::driver::ListeningHook,
+) -> Result<SessionOutcome> {
+    let url = format!(
+        "{}?public_key={}",
+        derive_ws_url(&request_endpoint)?,
+        urlencoding_lite(&public_key)
+    );
+    let request = ws_request(&url, Some(&poll_token))
+        .map_err(|_| anyhow::anyhow!("Invalid return SSH WebSocket request"))?;
+    drop(poll_token);
+    let (socket, _) = connect_ws_direct(request, std::time::Duration::from_secs(8))
+        .await
+        .map_err(|_| anyhow::anyhow!("Return SSH WebSocket authorization failed"))?;
+    run_embedded_ssh_transport(socket, agent, ready).await
+}
+
+async fn run_embedded_ssh_transport(
+    socket: CliWs,
+    agent: ObjectId,
+    ready: tunnel_core::driver::ListeningHook,
+) -> Result<SessionOutcome> {
     let (mut writer, reader) = socket.split();
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(64);
     struct AbortWriter(tokio::task::JoinHandle<()>);

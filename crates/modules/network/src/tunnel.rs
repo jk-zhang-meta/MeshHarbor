@@ -2584,10 +2584,21 @@ pub async fn reconcile_tunnel_sessions(state: &NetworkState, tenant_id: ObjectId
 /// by-target index and push `TunnelTerminate` to each client. The pre-R3
 /// behaviour, now also the grace-expiry path.
 pub(crate) fn terminate_agent_sessions_now(state: &NetworkState, agent_id: ObjectId) {
-    let Some((_, session_ids)) = state.tunnel_sessions_by_target_agent.remove(&agent_id) else {
+    // The closing hook unbinds its exact sender first, then may await cleanup.
+    // A replacement can already have established new, independently approved
+    // SSH sessions. Keep their busy index intact. Snapshot IDs only, without
+    // holding the index lock across any registry lookups.
+    let Some(session_ids) = state.tunnel_sessions_by_target_agent.get(&agent_id)
+        .map(|ids| ids.value().clone()) else {
         return;
     };
     for sid in session_ids {
+        let pinned = state.shared_ssh_sessions.get(&sid)
+            .and_then(|s| s.connection.clone());
+        if pinned.is_some_and(|c| c.current(&state.fleet.rc_hub)) {
+            continue;
+        }
+        unindex_session_target(&state.tunnel_sessions_by_target_agent, agent_id, sid);
         state.tunnel_session_parties.remove(&sid);
         // Clone the tx out of the map guard before awaiting — holding a
         // DashMap ref across an await point can deadlock the shard.

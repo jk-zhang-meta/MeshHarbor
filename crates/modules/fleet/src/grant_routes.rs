@@ -12,7 +12,7 @@ use axum::{
 use meshharbor_core::{
     ApiError, Core,
     extractors::auth::AuthUser,
-    grants::{self, Capability, Check, Inventory, Policy, pairing, unavailable},
+    grants::{self, Check, Inventory, Policy, pairing, unavailable},
     rate_limit::RateLimiter,
 };
 use meshharbor_db::sqlx::{self, types::Json as DbJson};
@@ -250,37 +250,6 @@ pub async fn save(
     // Don't strand the owner. On edits, the approving source itself must
     // retain the ability to manage policy. The first save has no prior pair.
     let home = grants::authority_tenant(core, tid, uid)?;
-    let pins = grants::management_devices(core, tid).await?;
-    let mut recovery = false;
-    for d in e
-        .devices
-        .iter()
-        .filter(|d| d.owner_id == e.owner_id && !d.contained)
-    {
-        if pins.as_ref().is_some_and(|ids| !ids.contains(&d.id))
-            || (home == tid && e.pairing.paired_device_id.is_some_and(|id| id != d.id))
-        {
-            continue;
-        }
-        if p.can_pair(e.owner_id, d.id)
-            && p.evaluate(e.owner_id, d.id, d.id, 1, |_, _| {})
-                .allows(Capability::Manage)
-            && !meshharbor_core::containment::is_agent_contained(
-                core,
-                d.id,
-                meshharbor_id::now_ms_truncated(),
-            )
-            .await?
-        {
-            recovery = true;
-            break;
-        }
-    }
-    if !recovery {
-        return Err(ApiError::BadRequest(
-            "Keep Manage on the owner's own pairable device".into(),
-        ));
-    }
     let mut tx = core.db.pool().begin().await.map_err(unavailable)?;
     // Recheck ownership and serialize first activation with later changes.
     let locked:Option<ObjectId> = sqlx::query_scalar(
@@ -308,6 +277,28 @@ pub async fn save(
         pairing::keep_editor(&mut tx, tid, uid, rev, source).await?;
     }
     let revision = e.revision.checked_add(1).ok_or_else(stale)?;
+    // A share or invitation may have consumed a source since the editor read.
+    // Hold the same tenant lock as containment, including the first activation.
+    let approving_source = if home == tid {
+        e.pairing.paired_device_id
+    } else {
+        None
+    };
+    if !meshharbor_core::containment::owner_has_recovery_on(
+        core,
+        &mut tx,
+        tid,
+        e.owner_id,
+        &p,
+        revision,
+        approving_source,
+    )
+    .await?
+    {
+        return Err(ApiError::BadRequest(
+            "Keep Manage on the owner's own pairable device".into(),
+        ));
+    }
     sqlx::query(
         "INSERT INTO management_grants(tenant_id,revision,policy,updated_by)
          VALUES ($1,$2,$3,$4)

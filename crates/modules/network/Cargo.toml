@@ -61,6 +61,8 @@ futures.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# In-memory hub for scoped SSH work lifecycle and connection replacement tests.
+meshharbor-remote-control = { path = "../../remote_control", features = ["test-fixtures"] }
 # FR-115 P4a — the relay allowance tests' month boundary (UTC); the
 # arithmetic itself lives in `meshharbor-services::relay_allowance`.
 chrono.workspace = true

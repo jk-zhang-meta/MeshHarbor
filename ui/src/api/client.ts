@@ -275,15 +275,19 @@ async function request<T>(
     fetchHeaders['Content-Type'] = 'application/json'
   }
 
+  const returnAccess = /^\/return-access(?:\/|$)/.test(path)
+  const returnWrite = method === 'POST' && returnAccess
   const oneTimeCode = method === 'POST' &&
-    (path === '/platform/access' || /^\/tenant\/[^/]+\/grants\/pair$/.test(path))
+    (path === '/platform/access' || /^\/tenant\/[^/]+\/grants\/pair$/.test(path) ||
+      (returnWrite && path.endsWith('/approve')))
   const fetchInit: RequestInit = {
     method,
     headers: fetchHeaders,
     body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     ...(signal ? { signal } : {}),
-    // A redirect must never forward the view header or one-time code.
-    ...(platform || oneTimeCode ? { mode: 'same-origin', redirect: 'error' } : {}),
+    // A redirect must never forward the view header, return actor or one-time code.
+    ...(platform || oneTimeCode || returnAccess ? { mode: 'same-origin', redirect: 'error' } : {}),
+    ...(returnAccess ? { cache: 'no-store' } : {}),
   }
   const resp = await fetch(`${BASE_URL}${path}`, fetchInit)
   if (platform && view !== currentPlatformView()) throw abortError()
@@ -318,7 +322,11 @@ async function request<T>(
         // one. And the retry's own failure is handled as what it is (a 429
         // as a 429, a 403 as a 403), not as a failed session. #1788: a retry
         // throttled right after a SUCCESSFUL refresh used to log the user out.
-        if (outcome === 'ok') return request<T>(path, options, true, true, view)
+        if (outcome === 'ok') {
+          // A return rule or one-time approval requires an explicit choice in this session.
+          if (returnWrite) throw new ApiError(resp.status, data)
+          return request<T>(path, options, true, true, view)
+        }
         if (outcome === 'failed') {
           endSessionLocally()
           if (path === '/auth/logout') return request<T>(path, options, true, false)
@@ -393,7 +401,8 @@ export const api = {
   platformProfile: <T>() => request<T>('/auth/me', { verifyPlatform: true }),
   get: <T>(path: string, options?: Pick<RequestOptions, 'headers' | 'signal'>) =>
     options ? request<T>(path, options) : request<T>(path),
-  post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body }),
+  post: <T>(path: string, body?: unknown, options?: Pick<RequestOptions, 'signal' | 'headers'>) =>
+    request<T>(path, { method: 'POST', body, signal: options?.signal, headers: options?.headers }),
   put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
   delete: <T>(path: string) => request<T>(path, { method: 'DELETE' }),

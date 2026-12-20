@@ -630,14 +630,8 @@ pub async fn create(
             "Device owner no longer belongs to its organization".into(),
         ));
     }
-    grants::require(
-        core,
-        agent.tenant_id,
-        auth.user_id,
-        device,
-        Capability::Share,
-    )
-    .await?;
+    let authority =
+        grants::authorize_exposure(core, agent.tenant_id, auth.user_id, Some(device)).await?;
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
@@ -665,8 +659,11 @@ pub async fn create(
     let engaged = meshharbor_core::containment::engage_host_family_containment_for_share(
         core,
         device,
+        agent.tenant_id,
+        auth.user_id,
         "device_share",
         post_now,
+        &authority,
     )
     .await?;
     if let Some(fleet) = state.modules.fleet.as_ref() {
@@ -710,9 +707,7 @@ pub async fn create(
     // `restore-trust` during the network ack barrier above, and insert the
     // grant inside that same transaction.
     let id = meshharbor_core::containment::insert_share_grant_if_still_contained(
-        core,
-        &grant,
-        engaged.seed_epoch,
+        core, &grant, &engaged, &authority,
     )
     .await?;
     let dao = DeviceShareDao::new(&core.db);

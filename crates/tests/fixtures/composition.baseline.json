@@ -433,6 +433,34 @@
       "methods": "POST"
     },
     {
+      "path": "/api/return-access",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/return-access/rules",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/return-access/rules/{id}/approve",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/return-access/rules/{id}/revoke",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/return-access/ssh/requests",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/return-access/ssh/requests/{id}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/return-access/ssh/requests/{id}/ws",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/setup/diagnostics",
       "methods": "POST"
     },
@@ -6570,6 +6598,7 @@
     "rc:recording.activity",
     "rc:privacy.activity",
     "rc:ssh.activity",
+    "rc:ssh.return_work",
     "rc:ssh.grant_ack",
     "rc:bulk_v3.revalidate",
     "rc:agent.name.ack",
@@ -6810,6 +6839,7 @@
     "rc:ssh.activity": "network",
     "rc:ssh.grant_ack": "network",
     "rc:ssh.request": "network",
+    "rc:ssh.return_work": "network",
     "rc:terminate": "remote",
     "rc:tunnel.hello": "network",
     "rc:tunnel.ice": "network",

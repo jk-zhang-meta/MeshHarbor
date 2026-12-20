@@ -10,6 +10,9 @@
 //! All checks in this module are strictly **fail-closed**: any storage error
 //! returns `Err(ApiError::ServiceUnavailable(...))` and callers MUST deny.
 
+mod management;
+pub use management::owner_has_recovery_on;
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -711,6 +714,8 @@ async fn lock_host_family_rows_in_tx(
 async fn begin_locked_host_family_tx<'a>(
     core: &'a Core,
     seed_agent_id: ObjectId,
+    voluntary: Option<(ObjectId, ObjectId)>,
+    authority: Option<(&grants::ExposureAuthority, &[(ObjectId, ObjectId)])>,
 ) -> Result<
     (
         sqlx::Transaction<'a, sqlx::Postgres>,
@@ -727,9 +732,27 @@ async fn begin_locked_host_family_tx<'a>(
             .await
             .map_err(|_| storage_unavailable("Could not begin containment transaction"))?;
         let family_ids = collect_host_family_agent_ids_on(&mut tx, seed_agent_id).await?;
+        let homes = if voluntary.is_some() || authority.is_some() {
+            management::lock_homes(&mut tx, &family_ids, authority.map(|(auth, _)| auth)).await?
+        } else {
+            Vec::new()
+        };
         let locked = lock_host_family_rows_in_tx(&mut tx, &family_ids).await?;
         let verified_ids = collect_host_family_agent_ids_on(&mut tx, seed_agent_id).await?;
         if verified_ids == family_ids {
+            if let Some((auth, published)) = authority {
+                // A share may have just contained its own paired source.
+                // Limit that exception to this committed family and home.
+                let just_contained: Vec<_> = locked
+                    .iter()
+                    .filter(|m| m.external_contained && published.contains(&(m.id, m.tenant_id)))
+                    .map(|m| m.id)
+                    .collect();
+                management::recheck_authority(core, &mut tx, &homes, auth, &just_contained).await?;
+            }
+            if let Some(expected) = voluntary {
+                management::guard(core, &mut tx, &homes, &locked, seed_agent_id, expected).await?;
+            }
             return Ok((tx, family_ids, locked));
         }
         let _ = tx.rollback().await;
@@ -753,8 +776,20 @@ pub async fn check_infrastructure_role_conflict(
     if agent_ids.is_empty() {
         return Ok(());
     }
+    let mut conn = core
+        .db
+        .pool()
+        .acquire()
+        .await
+        .map_err(|_| storage_unavailable("Could not verify device infrastructure roles"))?;
+    check_infrastructure_role_conflict_on(&mut conn, agent_ids).await
+}
+
+async fn check_infrastructure_role_conflict_on(
+    conn: &mut sqlx::PgConnection,
+    agent_ids: &[ObjectId],
+) -> Result<(), ApiError> {
     let err_msg = "Could not verify device infrastructure roles";
-    let pool = core.db.pool();
 
     let mut snap = InfrastructureRoleSnapshot::default();
 
@@ -774,7 +809,7 @@ pub async fn check_infrastructure_role_conflict(
          WHERE id = ANY($1) AND deleted_at IS NULL",
     )
     .bind(agent_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| storage_unavailable(err_msg))?;
     snap.peer_relay_serve = agent_row
@@ -799,7 +834,7 @@ pub async fn check_infrastructure_role_conflict(
            AND deleted_at IS NULL",
     )
     .bind(agent_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| storage_unavailable(err_msg))?;
     snap.is_exit_node = overlay_row
@@ -823,7 +858,7 @@ pub async fn check_infrastructure_role_conflict(
          )",
     )
     .bind(agent_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| storage_unavailable(err_msg))?;
 
@@ -838,7 +873,7 @@ pub async fn check_infrastructure_role_conflict(
          )",
     )
     .bind(agent_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| storage_unavailable(err_msg))?;
 
@@ -853,7 +888,7 @@ pub async fn check_infrastructure_role_conflict(
          )",
     )
     .bind(agent_ids)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| storage_unavailable(err_msg))?;
 
@@ -1094,6 +1129,94 @@ pub(crate) fn verify_host_family_still_contained_for_share(
     Ok(())
 }
 
+/// Keep these locks until the invitation first references this enrollment.
+/// Post-commit reconciliation is intentionally unconditional, even if an older
+/// invitation, self-link or a concurrent security action has already exposed it.
+pub async fn begin_invitation_exposure(
+    core: &Core,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, ApiError> {
+    let (tx, _, _) =
+        begin_locked_host_family_tx(core, agent_id, Some((tenant_id, owner_user_id)), None).await?;
+    Ok(tx)
+}
+
+/// The invitation write and any renewed containment share the same lock set.
+pub struct AuthorizedInvitation<'a> {
+    pub tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    live_family: Vec<ObjectId>,
+}
+
+impl AuthorizedInvitation<'_> {
+    /// Commit a successful renewal CAS. Reactivation must persist ReceiveOnly
+    /// on every live enrollment, including historical links which the current
+    /// invitation does not list directly. Active extensions preserve epochs.
+    pub async fn commit_renewal(
+        mut self,
+        previous_until: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<(ObjectId, ObjectId)>, ApiError> {
+        let now = now_ms_truncated();
+        if until <= now {
+            return Err(ApiError::Conflict("Renewal expired before commit".into()));
+        }
+        let changed = if previous_until <= now && !self.live_family.is_empty() {
+            check_infrastructure_role_conflict_on(&mut self.tx, &self.live_family).await?;
+            AgentDao::mark_external_contained_with_mode_on(
+                &mut *self.tx,
+                &self.live_family,
+                "device_invite_renew",
+                now,
+                ContainmentUpdateMode::OnlyIfUncontained,
+            )
+            .await
+            .map_err(|_| storage_unavailable("Could not persist renewed containment"))?
+        } else {
+            Vec::new()
+        };
+        self.tx
+            .commit()
+            .await
+            .map_err(|_| storage_unavailable("Could not commit invitation renewal"))?;
+        Ok(changed)
+    }
+}
+
+/// Guard an administrator's conversion or renewal. A redeemed invitation can
+/// already link a host in another home before an enrollment is bound.
+pub async fn begin_authorized_invitation<'a>(
+    core: &'a Core,
+    seed: Option<(ObjectId, ObjectId, ObjectId)>,
+    authority: &grants::ExposureAuthority,
+) -> Result<AuthorizedInvitation<'a>, ApiError> {
+    if let Some(target) = authority.target
+        && !seed.is_some_and(|(id, tid, _)| target == id && tid == authority.tenant)
+    {
+        return Err(grants::denied());
+    }
+    if let Some((id, tid, owner)) = seed {
+        let (tx, _, members) =
+            begin_locked_host_family_tx(core, id, Some((tid, owner)), Some((authority, &[])))
+                .await?;
+        let live_family = members
+            .into_iter()
+            .filter(|m| m.deleted_at.is_none())
+            .map(|m| m.id)
+            .collect();
+        return Ok(AuthorizedInvitation { tx, live_family });
+    }
+    // An unbound invitation still needs a first-policy activation fence.
+    let mut tx = core.db.pool().begin().await.map_err(grants::unavailable)?;
+    let homes = management::lock_homes(&mut tx, &[], Some(authority)).await?;
+    management::recheck_authority(core, &mut tx, &homes, authority, &[]).await?;
+    Ok(AuthorizedInvitation {
+        tx,
+        live_family: Vec::new(),
+    })
+}
+
 /// Engage host-family containment for a new `device_share_grants` creation and
 /// return the exact committed `seed_epoch` so [`insert_share_grant_if_still_contained`]
 /// can verify under the same ordered `FOR UPDATE` lock that no concurrent
@@ -1101,11 +1224,25 @@ pub(crate) fn verify_host_family_still_contained_for_share(
 pub async fn engage_host_family_containment_for_share(
     core: &Core,
     seed_agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
     reason: &str,
     now: DateTime<Utc>,
+    authority: &grants::ExposureAuthority,
 ) -> Result<EngagedContainmentSnapshot, ApiError> {
-    let (mut tx, family_ids, _locked_members) =
-        begin_locked_host_family_tx(core, seed_agent_id).await?;
+    if authority.tenant != tenant_id
+        || authority.actor != owner_user_id
+        || authority.target != Some(seed_agent_id)
+    {
+        return Err(grants::denied());
+    }
+    let (mut tx, family_ids, _locked_members) = begin_locked_host_family_tx(
+        core,
+        seed_agent_id,
+        Some((tenant_id, owner_user_id)),
+        Some((authority, &[])),
+    )
+    .await?;
     let check_now = now.max(now_ms_truncated());
     let updated_with_epochs = AgentDao::mark_external_contained_with_epochs_on(
         &mut *tx,
@@ -1158,15 +1295,36 @@ pub async fn engage_host_family_containment_for_share(
 pub async fn insert_share_grant_if_still_contained(
     core: &Core,
     grant: &DeviceShareGrant,
-    expected_seed_epoch: u64,
+    snapshot: &EngagedContainmentSnapshot,
+    authority: &grants::ExposureAuthority,
 ) -> Result<ObjectId, ApiError> {
-    let (mut tx, _family_ids, locked_members) =
-        begin_locked_host_family_tx(core, grant.device_id).await?;
+    if authority.tenant != grant.tenant_id
+        || authority.actor != grant.owner_user_id
+        || authority.target != Some(grant.device_id)
+    {
+        return Err(grants::denied());
+    }
+    let (mut tx, _family_ids, locked_members) = begin_locked_host_family_tx(
+        core,
+        grant.device_id,
+        None,
+        Some((authority, &snapshot.pairs)),
+    )
+    .await?;
     verify_host_family_still_contained_for_share(
         grant.device_id,
-        expected_seed_epoch,
+        snapshot.seed_epoch,
         &locked_members,
     )?;
+    if !locked_members.iter().any(|m| {
+        m.id == grant.device_id
+            && m.tenant_id == grant.tenant_id
+            && m.owner_user_id == grant.owner_user_id
+    }) {
+        return Err(ApiError::Conflict(
+            "Device ownership changed during sharing".into(),
+        ));
+    }
     if grant.expires_at <= now_ms_truncated() {
         let _ = tx.rollback().await;
         return Err(ApiError::BadRequest(
@@ -1235,7 +1393,7 @@ pub async fn restore_host_family_trust(
 ) -> Result<HostFamilyTrustRestoreResult, ApiError> {
     let authorized = authorize_restoration(core, seed_agent_id, caller_user_id).await?;
     let (mut tx, family_ids, locked_members) =
-        begin_locked_host_family_tx(core, seed_agent_id).await?;
+        begin_locked_host_family_tx(core, seed_agent_id, None, None).await?;
     let check_now = now.max(now_ms_truncated());
     let has_active_exposure =
         has_active_external_exposure_on(&mut tx, &family_ids, check_now).await?;
@@ -1304,7 +1462,7 @@ pub async fn reconcile_self_link_containment(
     now: DateTime<Utc>,
 ) -> Result<Vec<(ObjectId, ObjectId)>, ApiError> {
     let (mut tx, family_ids, _locked_members) =
-        begin_locked_host_family_tx(core, seed_agent_id).await?;
+        begin_locked_host_family_tx(core, seed_agent_id, None, None).await?;
     let check_now = now.max(now_ms_truncated());
     let has_active_exposure =
         has_active_external_exposure_on(&mut tx, &family_ids, check_now).await?;
@@ -1338,7 +1496,7 @@ async fn engage_host_family_containment_with_mode(
     mode: ContainmentUpdateMode,
 ) -> Result<Vec<(ObjectId, ObjectId)>, ApiError> {
     let (mut tx, family_ids, locked_members) =
-        begin_locked_host_family_tx(core, seed_agent_id).await?;
+        begin_locked_host_family_tx(core, seed_agent_id, None, None).await?;
     let check_now = now.max(now_ms_truncated());
     if mode == ContainmentUpdateMode::OnlyIfUncontained {
         let has_active_exposure =

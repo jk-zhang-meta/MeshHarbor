@@ -6,7 +6,7 @@ use meshharbor_core::grants::{self, Capability};
 use reqwest::RequestBuilder;
 use std::net::SocketAddr;
 
-async fn request_json(request: RequestBuilder) -> Value {
+pub(super) async fn request_json(request: RequestBuilder) -> Value {
     request
         .send()
         .await
@@ -22,7 +22,7 @@ async fn status(request: RequestBuilder) -> u16 {
     request.send().await.unwrap().status().as_u16()
 }
 
-async fn personal_source(
+pub(super) async fn personal_source(
     app: &TestApp,
     tenant: ObjectId,
     owner: &Actor,
@@ -63,7 +63,7 @@ async fn personal_source(
     (id, source["agent_token"].as_str().unwrap().to_owned())
 }
 
-async fn pair(app: &TestApp, tenant: ObjectId, user: &Actor, agent: &str) -> String {
+pub(super) async fn pair(app: &TestApp, tenant: ObjectId, user: &Actor, agent: &str) -> String {
     let issued = request_json(app.auth_post("/api/agent/self/grants/pair", agent)).await;
     let response = app
         .auth_post(&format!("/api/tenant/{tenant}/grants/pair"), &user.token)
@@ -86,32 +86,12 @@ async fn pair(app: &TestApp, tenant: ObjectId, user: &Actor, agent: &str) -> Str
     cookie.to_owned()
 }
 
-#[tokio::test]
-async fn managed_share_requires_the_named_recipients_own_pairing_and_live_grant() {
-    let mut f = fixture().await;
-    let remote = f
-        .app
-        .state
-        .tenants
-        .create(
-            "Recipient home".into(),
-            "recipient-home".into(),
-            f.recipient.id,
-        )
-        .await
-        .unwrap()
-        .id
-        .unwrap();
-    let (trusted, admin_agent) = personal_source(
-        &f.app,
-        f.tenant,
-        &f.owner,
-        &["share", "desktop_view", "desktop_control"],
-    )
-    .await;
-    let (personal, recipient_agent) =
-        personal_source(&f.app, remote, &f.recipient, &["desktop_view", "files"]).await;
-
+pub(super) async fn compose_homes(
+    f: &mut Fixture,
+    remote: ObjectId,
+    trusted: ObjectId,
+    personal: ObjectId,
+) -> tokio::task::JoinSet<()> {
     // Recompose all modules with the freshly enrolled identities on this test's schema.
     let app = &mut f.app;
     app.settings.stats.platform_admins = Some(f.owner.id.to_hex());
@@ -141,6 +121,37 @@ async fn managed_share_requires_the_named_recipients_own_pairing_and_live_grant(
         .await
         .unwrap();
     });
+    server
+}
+
+#[tokio::test]
+async fn managed_share_requires_the_named_recipients_own_pairing_and_live_grant() {
+    let mut f = fixture().await;
+    let remote = f
+        .app
+        .state
+        .tenants
+        .create(
+            "Recipient home".into(),
+            "recipient-home".into(),
+            f.recipient.id,
+        )
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let (trusted, admin_agent) = personal_source(
+        &f.app,
+        f.tenant,
+        &f.owner,
+        &["share", "desktop_view", "desktop_control"],
+    )
+    .await;
+    let (personal, recipient_agent) =
+        personal_source(&f.app, remote, &f.recipient, &["desktop_view", "files"]).await;
+
+    let mut server = compose_homes(&mut f, remote, trusted, personal).await;
+    let app = &f.app;
     let admin = pair(app, f.tenant, &f.owner, &admin_agent).await;
     let recipient = pair(app, remote, &f.recipient, &recipient_agent).await;
     let share = || {
@@ -291,4 +302,5 @@ async fn managed_recipient_keeps_its_home_ceiling_for_a_share_from_an_unmanaged_
     assert!(!bound.allows(Capability::DesktopControl));
 }
 
+mod lockout;
 mod native_approval;

@@ -1396,6 +1396,7 @@ fn handle_offline_ssh_grant(
             two_factor_code,
             org_id: Some(ctx.org_key.clone()),
             principal_id: None,
+            return_context: None,
             // Offline P2P grants have no live server revocation channel; do not
             // open persistent resumable sessions on offline grants.
             resume_allowed: Some(false),

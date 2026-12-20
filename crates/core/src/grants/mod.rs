@@ -3,6 +3,7 @@
 //! A transport or platform role never supplies an initiating device.
 //! The absence of an enrolled policy is distinct from an unavailable decision.
 mod domain;
+pub(crate) use domain::management_pins;
 pub use domain::{authority_tenant, management_devices};
 mod policy;
 #[cfg(test)]
@@ -145,18 +146,25 @@ pub async fn configured(core: &Core, tid: ObjectId) -> bool {
         .unwrap_or(true)
 }
 
-/// Both the authenticated agent and the browser path use this same live
-/// enrollment check. Administrative roles cannot override quarantine.
-async fn live_source(core: &Core, tid: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
-    let found: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM agents a
+/// The last-manager guard also uses this enrollment predicate under row locks.
+pub(crate) const LIVE_SOURCE: &str = "SELECT a.machine_id FROM agents a
          JOIN tenants t ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived
          JOIN tenant_members m ON m.user_id = a.owner_user_id AND m.tenant_id = t.id AND NOT m.is_pending
          JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL
          WHERE a.id = $1 AND a.tenant_id = $2 AND a.owner_user_id = $3 AND a.deleted_at IS NULL
          AND btrim(a.machine_id)<>'' AND a.status IN ('online','offline')
-         AND NOT a.external_contained AND NOT a.ephemeral)"
-    ).bind(source).bind(tid).bind(actor).fetch_one(core.db.pool()).await.unwrap_or(false);
+         AND NOT a.external_contained AND NOT a.ephemeral";
+
+/// Both the authenticated agent and the browser path use this same live
+/// enrollment check. Administrative roles cannot override quarantine.
+async fn live_source(core: &Core, tid: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
+    let found = sqlx::query_scalar::<_, String>(LIVE_SOURCE)
+        .bind(source)
+        .bind(tid)
+        .bind(actor)
+        .fetch_optional(core.db.pool())
+        .await
+        .is_ok_and(|row| row.is_some());
     found
         && matches!(
             crate::containment::is_agent_contained(core, source, now_ms_truncated()).await,
@@ -298,5 +306,101 @@ pub async fn require(
         Ok(())
     } else {
         Err(denied())
+    }
+}
+
+/// A decision for one voluntary exposure. An absent revision is meaningful:
+/// the first policy activation must also invalidate an earlier legacy decision.
+pub struct ExposureAuthority {
+    pub(crate) tenant: ObjectId,
+    pub(crate) actor: ObjectId,
+    pub(crate) target: Option<ObjectId>,
+    pub(crate) home: ObjectId,
+    revision: Option<i64>,
+    proof: Option<String>,
+}
+
+pub async fn authorize_exposure(
+    core: &Core,
+    tenant: ObjectId,
+    actor: ObjectId,
+    target: Option<ObjectId>,
+) -> Result<ExposureAuthority, ApiError> {
+    let home = authority_tenant(core, tenant, actor)?;
+    let decision = check(core, tenant, actor, None, target, None).await;
+    let required = if target.is_some() {
+        Capability::Share
+    } else {
+        Capability::Manage
+    };
+    if !decision.allows(required) {
+        return Err(denied());
+    }
+    Ok(ExposureAuthority {
+        tenant,
+        actor,
+        target,
+        home,
+        revision: decision.revision(),
+        proof: current_digest(home),
+    })
+}
+
+impl ExposureAuthority {
+    /// The caller already holds the tenant and authority-home rows. Lock the
+    /// exact revision and browser proofs before the first exposure. Publication
+    /// follows containment, which can itself invalidate the original pairing.
+    pub(crate) async fn recheck(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        just_contained: &[ObjectId],
+    ) -> Result<Option<ObjectId>, ApiError> {
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM management_grants WHERE tenant_id=$1 FOR SHARE",
+        )
+        .bind(self.home)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        if revision != self.revision || self.proof != current_digest(self.home) {
+            return Err(denied());
+        }
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        let proof = self.proof.as_deref().ok_or_else(denied)?;
+        let source = self.lock_pair(tx, proof, revision, just_contained).await?;
+        if self.home != self.tenant {
+            let confirmation = platform::current_record(self.home).ok_or_else(denied)?;
+            if self
+                .lock_pair(tx, &confirmation, revision, just_contained)
+                .await?
+                != source
+                || !platform::active_for(self.actor)
+            {
+                return Err(denied());
+            }
+        }
+        Ok(Some(source))
+    }
+
+    async fn lock_pair(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        proof: &str,
+        revision: i64,
+        just_contained: &[ObjectId],
+    ) -> Result<ObjectId, ApiError> {
+        let (source, _): (ObjectId, i64) = sqlx::query_as(pairing::LOCK_EXPOSURE_PAIR)
+            .bind(proof)
+            .bind(self.home)
+            .bind(self.actor)
+            .bind(revision)
+            .bind(just_contained)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(denied)?;
+        Ok(source)
     }
 }

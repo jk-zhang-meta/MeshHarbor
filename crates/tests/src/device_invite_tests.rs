@@ -1971,7 +1971,7 @@ async fn capability_refresh_faults_remain_pending_and_retry_from_durable_activat
     assert_eq!(done["enrollment_removed"], true);
 }
 
-async fn access_test_node(
+pub(crate) async fn access_test_node(
     app: &TestApp,
     tid: meshharbor_id::ObjectId,
     aid: meshharbor_id::ObjectId,

@@ -2946,6 +2946,7 @@ async fn connect_once(
     // locally-gathered ICE candidates and state-change terminates here;
     // the main loop flushes them to the WS.
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ClientMsg>(PEER_OUTBOUND_CAP);
+    let return_work = crate::ssh::ReturnWorkOutbox::new(&outbound_tx);
     if ctx.is_primary && !ctx.unenrolled {
         remote_cfg
             .names
@@ -3949,7 +3950,12 @@ async fn connect_once(
                     }
                     _ => {}
                 }
-                if let Err(e) = send_msg(&mut ws, &outbound_msg).await {
+                let sent = if matches!(&outbound_msg, ClientMsg::ReturnWork { .. }) {
+                    send_return_work(&mut ws, &return_work, &outbound_msg).await
+                } else {
+                    send_msg(&mut ws, &outbound_msg).await
+                };
+                if let Err(e) = sent {
                     match outbound_msg {
                         ClientMsg::VpnUsageReport { records, .. } => {
                             if let Some(vpn) = ctx.vpn.as_ref() {
@@ -4409,6 +4415,7 @@ async fn connect_once(
                     &mut tunnel_peers,
                     &mut tunnel_quic_peers,
                     &outbound_tx,
+                    &return_work,
                     tunnel_reap_tx,
                     &mut pending_quic_setups,
                     quic_setup_tx,
@@ -4613,6 +4620,7 @@ async fn connect_once(
                                 &mut tunnel_peers,
                                 &mut tunnel_quic_peers,
                                 &outbound_tx,
+                                &return_work,
                                 tunnel_reap_tx,
                                 &mut pending_quic_setups,
                                 quic_setup_tx,
@@ -4951,6 +4959,7 @@ async fn handle_server_msg(
         Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
     >,
     outbound_tx: &mpsc::Sender<ClientMsg>,
+    return_work: &crate::ssh::ReturnWorkOutbox,
     // #1754 — handed (cloned) to every tunnel peer built here, so it can
     // report its client gone to the reap arm.
     tunnel_reap_tx: &crate::tunnel::reap::ReapSender,
@@ -5389,7 +5398,7 @@ async fn handle_server_msg(
                         activity: crate::ssh::ActivitySink::new(agent_cfg, outbound_tx.clone()),
                         lifecycle: Some(crate::ssh::ActivitySink::always(outbound_tx.clone())),
                     };
-                    shared_ssh.note(session_id, setup, agent_cfg, services)
+                    shared_ssh.note(session_id, setup, agent_cfg, services, return_work)
                         && shared_leases.note_ssh(session_id, descriptor)
                 }
                 #[cfg(not(feature = "ssh-server"))]
@@ -8085,6 +8094,7 @@ async fn handle_server_msg(
             two_factor_code,
             resume_allowed,
             principal_id,
+            return_context,
             bulk_v3_allowed,
             bulk_v3_grant,
         } => {
@@ -8117,6 +8127,7 @@ async fn handle_server_msg(
                     two_factor_code: two_factor_code.map(|c| c.as_str().to_string()),
                     org_id: Some(agent_cfg.org_runtime_key()),
                     principal_id,
+                    return_context: return_context.map(|context| (context, return_work.clone())),
                     resume_allowed: Some(resume_allowed),
                     bulk_v3_allowed: effective_v3_allowed,
                     bulk_v3_grant: effective_v3_grant,
@@ -9172,6 +9183,37 @@ async fn reply_for_session(
             .map_err(|_| anyhow::anyhow!("delegation queue closed")),
         None => send_msg(ws, msg).await,
     }
+}
+
+/// Wait for WS capacity before resolving the marker. A stalled writer must
+/// never pre-serialize a heartbeat which may outlive the process it describes.
+pub(crate) async fn send_return_work<S>(
+    ws: &mut S,
+    outbox: &crate::ssh::ReturnWorkOutbox,
+    marker: &ClientMsg,
+) -> Result<()>
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    use std::pin::Pin;
+    tokio::time::timeout(WS_SEND_TIMEOUT, async {
+        std::future::poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx))
+            .await
+            .context("waiting for SSH work writer")?;
+        let Some(sent) = outbox.dispatch(marker, |current| -> Result<()> {
+            let json = serde_json::to_string(&current).context("serialising SSH work")?;
+            Pin::new(&mut *ws)
+                .start_send(Message::text(json))
+                .context("writing SSH work")
+        }) else {
+            return Ok(());
+        };
+        sent?;
+        ws.flush().await.context("flushing SSH work")
+    })
+    .await
+    .context("SSH work writer stalled")?
 }
 
 async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {

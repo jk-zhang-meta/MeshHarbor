@@ -14,7 +14,7 @@ import DevicesView from '@/views/devices/DevicesView.vue'
 import DeviceInvitations from '@/views/devices/DeviceInvitations.vue'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn() }, ApiError: class extends Error {} }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 'owner' } }) }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 'a'.repeat(24) }, isAuthenticated: true }) }))
 vi.mock('@/stores/role', () => ({ useRoleStore: () => ({ roles: [], fetchRoles: vi.fn() }) }))
 vi.mock('@/stores/agents', () => ({ useAgentStore: () => ({ agents: [] }) }))
 vi.mock('@/components/admin/AgentsSection.vue', () => ({ default: { template: '<div data-testid="fleet" />' } }))
@@ -67,6 +67,22 @@ afterEach(() => {
 })
 
 describe('device invitations and one-device account sharing', () => {
+  it('links directly from temporary invitations to personal SSH return access', async () => {
+    const { w, router } = await open('/tenant/org/devices?tab=temporary')
+    vi.mocked(api.get).mockResolvedValue({ actor_id: 'a'.repeat(24), sources: [], targets: [], rules: [] })
+    await w.get('[data-testid="invite-return"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'account', direction: 'return' })
+    expect(w.find('[data-testid="ssh-return-access"]').exists()).toBe(true)
+    expect(api.get).toHaveBeenCalledWith('/return-access', {
+      signal: expect.any(AbortSignal), headers: { 'X-MeshHarbor-Return-Actor': 'a'.repeat(24) },
+    })
+    expect(api.post).not.toHaveBeenCalled()
+    await w.get('[data-testid="devices-tab-fleet"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({}))
+    expect(w.find('[data-testid="ssh-return-access"]').exists()).toBe(false)
+  })
+
   it('opens the legacy organization link with the right tenant, then changes direction without creating anything', async () => {
     const { w, router } = await open('/tenant/org/devices?tab=temporary')
     expect(w.get('[data-testid="invite-device"]').text()).toContain('Invite a device to Studio')

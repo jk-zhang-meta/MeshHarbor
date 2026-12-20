@@ -17,6 +17,7 @@
 //!   mh peers  [--json] [--display-name] [NAME…]   # peers + connection types (LocalAPI)
 //!   mh devices [--json]    # the devices this one may see, server-listed (LocalAPI)
 //!   mh grants pair [--tenant ID] [--json] # one-time code for a local enrollment
+//!   mh return-ssh [--session-secs N] [-- COMMAND...]
 //!   mh flows  [--json]     # active forwards / SOCKS5 (LocalAPI)
 
 use anyhow::{Context, Result, bail};
@@ -79,6 +80,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// From a shared SSH work session, ask the recipient to approve one SSH
+    /// connection to a device they select in their own signed-in browser.
+    ReturnSsh {
+        /// Requested lifetime in seconds, from 1 to 3600.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        session_secs: u64,
+        /// Optional remote command. Omit it for an interactive shell.
+        #[arg(last = true, value_name = "COMMAND")]
+        args: Vec<String>,
+    },
     /// SSH to one explicitly shared device, using the approved recipient account.
     /// No org enrollment, overlay membership or OS SSH server is required.
     /// SSH itself retains the selected OS account's powers, not a sandbox.
@@ -966,18 +977,33 @@ where
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
-    // FR-135 — the device's `use_system_proxy`, where this user can read the device config;
-    // otherwise `MESHHARBOR_USE_SYSTEM_PROXY=1`. Every client below is built after this.
-    meshharbor_node_core::http_client::read_device_opt_in();
-
     let cli = Cli::parse_from(args);
+    // Keep shell stdout byte-for-byte for both legs. These commands also
+    // carry private, short-lived approvals, so do not install transport
+    // tracing even if the host's default log level is verbose.
+    if !matches!(cli.command, Command::ReturnSsh { .. } | Command::ShareSsh { .. }) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .try_init();
+    }
+    // A return request runs inside someone else's SSH work session. Its
+    // authority and server must never come from that machine's CLI config.
+    if !matches!(cli.command, Command::ReturnSsh { .. }) {
+        meshharbor_node_core::http_client::read_device_opt_in();
+    }
     match cli.command {
+        Command::ReturnSsh { session_secs, args } => {
+            if cli.config.is_some() {
+                bail!("return-ssh uses only this SSH work session and does not accept --config");
+            }
+            match crate::return_ssh::run(session_secs, &args).await? {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            }
+        }
         Command::Enroll {
             server,
             token,
@@ -1438,6 +1464,33 @@ fn hostname_lossy() -> String {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn return_ssh_accepts_only_a_bounded_lifetime_and_a_remote_command() {
+        let parse = |tail: &[&str]| {
+            Cli::try_parse_from(["mh", "return-ssh"].into_iter().chain(tail.iter().copied()))
+        };
+        assert!(
+            matches!(parse(&[]).unwrap().command, Command::ReturnSsh {session_secs:900,args} if args.is_empty())
+        );
+        assert!(
+            matches!(parse(&["--session-secs", "3600", "--", "printf", "-v"]).unwrap().command,
+            Command::ReturnSsh {session_secs:3600,args} if args == ["printf","-v"])
+        );
+        assert!(parse(&["--session-secs", "1"]).is_ok());
+        for tail in [
+            &["--session-secs", "0"][..],
+            &["--session-secs", "3601"],
+            &["--server", "https://example.invalid"],
+            &["--login"],
+            &["--context", "unused"],
+            &["--access-token-file", "unused"],
+            &["--resume"],
+            &["unapproved-target"],
+        ] {
+            assert!(parse(tail).is_err());
+        }
+    }
 
     #[test]
     fn parses_forward() {
@@ -2245,7 +2298,9 @@ mod tests {
     #[test]
     fn vpn_and_exit_subcommands_parse_correctly() {
         assert!(matches!(
-            Cli::try_parse_from(["mh", "vpn", "status"]).unwrap().command,
+            Cli::try_parse_from(["mh", "vpn", "status"])
+                .unwrap()
+                .command,
             Command::Vpn {
                 action: crate::vpncmd::VpnAction::Status { json: false }
             }

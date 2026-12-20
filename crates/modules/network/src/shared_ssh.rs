@@ -16,7 +16,7 @@ use meshharbor_core::{
     AgentCtx, ApiError,
     control_cache::RevocationEvent,
     device_share::{SharedDeviceAccess, authorize_grant},
-    grants::{self, BrowserProof, Capability},
+    grants::{self, BrowserProof},
 };
 use meshharbor_db::models::{DeviceShareOperation, NativeSshAuthorization, NativeSshPairing};
 use meshharbor_id::{ObjectId, now_ms_truncated};
@@ -37,6 +37,7 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Clone)]
 pub(crate) enum SessionAuthority {
+    Return(Arc<crate::return_access::Permit>),
     Account(SharedLogin),
     NativeGrant {
         row: Box<meshharbor_db::models::NativeSshAuthorization>,
@@ -63,6 +64,7 @@ pub(crate) struct SharedSshSession {
     pub revision: u32,
     pub session_end_ms: i64,
     pub authority: SessionAuthority,
+    pub(crate) connection: Option<meshharbor_mod_fleet::hub::ControlConnection>,
     // A lease challenge arrives over the target's socket, outside the upgrade.
     browser: Option<BrowserProof>,
     pub lease: SharedSessionLease,
@@ -155,10 +157,7 @@ pub(crate) async fn authorization_policy(
                 None
             }
             SshSource::Login(_) => {
-                let source = grants::share_ceiling(&state.core, user, &access).await;
-                if !source.allows(Capability::Ssh) {
-                    return Err(grants::denied());
-                }
+                grants::shared_login::ssh_revision(&state.core, user, &access).await?;
                 None
             }
         };
@@ -561,7 +560,64 @@ async fn audit_live_revocation_once(
         crate::native_ssh_authorization::record_audit(state, event).await;
     }
 }
+impl SharedSshSession {
+    fn connected(&self, state: &NetworkState) -> bool {
+        match &self.authority {
+            SessionAuthority::Return(p) => self.connection.is_some() && p.connected(state),
+            _ => self
+                .connection
+                .as_ref()
+                .is_none_or(|c| c.current(&state.fleet.rc_hub)),
+        }
+    }
+
+    fn accepts(&self, state: &NetworkState, ctx: &AgentCtx) -> bool {
+        self.device == ctx.agent_id
+            && self.tenant_id == ctx.tenant_id
+            && self.connection.as_ref().is_none_or(|c| c.matches(ctx))
+            && self.connected(state)
+    }
+
+    fn enqueue(
+        &self,
+        state: &NetworkState,
+        msg: ServerMsg,
+    ) -> meshharbor_remote_control::error::Result<()> {
+        let hub = &state.fleet.rc_hub;
+        if let Some(connection) = &self.connection {
+            return connection.send(hub, msg);
+        }
+        if matches!(self.authority, SessionAuthority::Return(_)) {
+            return Err(meshharbor_remote_control::error::Error::AgentOffline(
+                self.device.to_hex(),
+            ));
+        }
+        hub.send_to_agent(self.device, msg)
+    }
+
+    fn send(&self, state: &NetworkState, msg: ServerMsg) -> bool {
+        self.connected(state) && self.enqueue(state, msg).is_ok()
+    }
+}
+
 async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
+    if let SessionAuthority::Return(p) = &s.authority {
+        return s.session_end_ms > now_ms_truncated().timestamp_millis()
+            && p.device == s.device
+            && p.actor() == s.recipient
+            && p.id == s.grant
+            && p.tenant == s.tenant_id
+            && p.policy == s.policy
+            && p.valid(state).await;
+    }
+    parent_valid(state, s).await
+}
+
+pub(crate) async fn parent_valid(state: &NetworkState, s: &SharedSshSession) -> bool {
+    grants::with_browser(s.browser.clone(), original_valid(state, s)).await && s.connected(state)
+}
+
+async fn original_valid(state: &NetworkState, s: &SharedSshSession) -> bool {
     let now_ms = now_ms_truncated().timestamp_millis();
     if now_ms >= s.session_end_ms {
         if let SessionAuthority::NativeGrant { row, expires_at_ms } = &s.authority {
@@ -570,6 +626,7 @@ async fn valid(state: &NetworkState, s: &SharedSshSession) -> bool {
         return false;
     }
     let source = match &s.authority {
+        SessionAuthority::Return(_) => return false,
         SessionAuthority::Account(login) => {
             let claims = &login.claims;
             if (now_ms / 1000) >= claims.exp
@@ -618,7 +675,8 @@ fn terminate(state: &NetworkState, sid: ObjectId, s: &SharedSshSession) {
         reason: CloseReason::IoError,
     };
     let _ = s.outbound.try_send(msg.clone());
-    let _ = state.fleet.rc_hub.send_to_agent(s.device, msg);
+    // The parent may already have gone away. Notify only the original target.
+    let _ = s.enqueue(state, msg);
 }
 
 /// 0.5.0 — Force-disconnect a live shared SSH bridge on this pod, fenced to
@@ -638,10 +696,11 @@ pub(crate) async fn prepared(state: &NetworkState, ctx: &AgentCtx, sid: ObjectId
     let Some(s) = state.shared_ssh_sessions.get(&sid).map(|e| e.clone()) else {
         return;
     };
-    if s.device != ctx.agent_id || s.tenant_id != ctx.tenant_id {
+    let mut prepared = s.prepared.lock().await;
+    if !s.accepts(state, ctx) {
         return;
     }
-    if let Some(tx) = s.prepared.lock().await.take() {
+    if let Some(tx) = prepared.take() {
         let _ = tx.send(accepted);
     }
 }
@@ -657,8 +716,7 @@ pub(crate) async fn renew(
     let Some(s) = state.shared_ssh_sessions.get(&sid).map(|e| e.clone()) else {
         return;
     };
-    if s.device != ctx.agent_id
-        || s.tenant_id != ctx.tenant_id
+    if !s.accepts(state, ctx)
         || s.grant != grant
         || s.lease.lease_epoch != epoch
         || challenge == 0
@@ -675,19 +733,24 @@ pub(crate) async fn renew(
         terminate(state, sid, &s);
         return;
     }
-    if !state.shared_ssh_sessions.contains_key(&sid) {
+    if !state.shared_ssh_sessions.contains_key(&sid) || !s.accepts(state, ctx) {
         return;
     }
-    let _ = ctx.tx.try_send(ServerMsg::SharedSshLeaseRenewal {
+    let ack = ServerMsg::SharedSshLeaseRenewal {
         session_id: sid,
         grant_id: grant,
         lease_epoch: epoch,
         challenge_id: challenge,
-    });
+    };
+    if s.connection.is_some() {
+        let _ = s.send(state, ack);
+    } else {
+        let _ = ctx.tx.try_send(ack);
+    }
 }
 async fn run(
     state: NetworkState,
-    mut socket: WebSocket,
+    socket: WebSocket,
     auth: SessionAuth,
     grant: ObjectId,
     q: ConnectQuery,
@@ -735,6 +798,118 @@ async fn run(
             expires_at_ms: session_end_ms,
         },
     };
+    let Some(account) = shared_account(&access.grant) else {
+        return;
+    };
+    deliver(
+        state,
+        socket,
+        _slot,
+        Dispatch {
+            sid,
+            authority,
+            user,
+            grant,
+            session_end_ms,
+            session_secs,
+            account,
+            public_key: q.public_key,
+            tenant_id: access.agent.tenant_id,
+            device: access.grant.device_id,
+            owner: access.grant.owner_user_id,
+            revision: access.grant.revision,
+            policy: access.agent.ssh_policy,
+        },
+    )
+    .await;
+}
+
+pub(crate) async fn run_return(
+    state: NetworkState,
+    socket: WebSocket,
+    permit: Arc<crate::return_access::Permit>,
+    public_key: String,
+    requested: u64,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) {
+    if !permit.valid(&state).await {
+        return;
+    }
+    let Some((session_end_ms, session_secs)) = compute_anchored_session_end(
+        now_ms_truncated().timestamp_millis(),
+        permit.until,
+        requested,
+    ) else {
+        return;
+    };
+    let user = permit.actor();
+    deliver(
+        state,
+        socket,
+        slot,
+        Dispatch {
+            sid: ObjectId::new(),
+            user,
+            grant: permit.id,
+            session_end_ms,
+            session_secs,
+            account: permit.account.clone(),
+            public_key,
+            tenant_id: permit.tenant,
+            device: permit.device,
+            owner: user,
+            revision: 0,
+            policy: permit.policy.clone(),
+            authority: SessionAuthority::Return(permit),
+        },
+    )
+    .await;
+}
+
+struct Dispatch {
+    sid: ObjectId,
+    authority: SessionAuthority,
+    user: ObjectId,
+    grant: ObjectId,
+    session_end_ms: i64,
+    session_secs: u64,
+    account: String,
+    public_key: String,
+    tenant_id: ObjectId,
+    device: ObjectId,
+    owner: ObjectId,
+    revision: u32,
+    policy: SshPolicy,
+}
+
+async fn deliver(
+    state: NetworkState,
+    mut socket: WebSocket,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    d: Dispatch,
+) {
+    let Dispatch {
+        sid,
+        authority,
+        user,
+        grant,
+        session_end_ms,
+        session_secs,
+        account,
+        public_key,
+        tenant_id,
+        device,
+        owner,
+        revision,
+        policy,
+    } = d;
+    let start_now_ms = now_ms_truncated().timestamp_millis();
+    let is_return = matches!(authority, SessionAuthority::Return(_));
+    let source = if is_return {
+        "return_ssh"
+    } else {
+        "device_share"
+    };
     let (out, mut rx) = mpsc::channel(64);
     let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
     let lease = SharedSessionLease {
@@ -744,19 +919,24 @@ async fn run(
         account: None,
     };
     let ssh_grant_id = ObjectId::new().to_hex();
+    let connection = match &authority {
+        SessionAuthority::Return(p) => Some(p.connection.clone()),
+        _ => state.fleet.rc_hub.control_connection(device, tenant_id),
+    };
     let s = SharedSshSession {
+        connection,
         id: sid,
-        tenant_id: access.agent.tenant_id,
+        tenant_id,
         ssh_grant_id: ssh_grant_id.clone(),
         authority,
         browser: grants::current_browser(),
-        device: access.grant.device_id,
+        device,
         recipient: user,
         grant,
-        revision: access.grant.revision,
+        revision,
         session_end_ms,
         lease: lease.clone(),
-        policy: access.agent.ssh_policy.clone(),
+        policy,
         outbound: out.clone(),
         last_challenge: Arc::new(AtomicU64::new(0)),
         prepared: Arc::new(Mutex::new(Some(prepared_tx))),
@@ -784,11 +964,13 @@ async fn run(
         .entry(s.device)
         .or_default()
         .insert(sid);
-    let (_, spec) = access.agent.ssh_policy.split();
-    let Some(account) = shared_account(&access.grant) else {
-        return;
-    };
+    let (_, spec) = s.policy.clone().split();
+    let (return_context, _work) =
+        crate::return_access::shared_context(&state, &s, &account).unzip();
     let caller = match &s.authority {
+        SessionAuthority::Return(_) => {
+            format!("recipient {user} / return SSH {grant} / user {account}")
+        }
         SessionAuthority::Account(_) => format!("approved recipient {user} / share {grant}"),
         SessionAuthority::NativeGrant { row, .. } => {
             format!(
@@ -799,11 +981,12 @@ async fn run(
     };
     let setup = SharedSshSetup {
         device_id: s.device,
-        owner_user_id: access.grant.owner_user_id,
+        owner_user_id: owner,
+        return_context,
         recipient_user_id: user,
         shared_lease: lease.clone(),
         ssh_grant_id: ssh_grant_id.clone(),
-        public_key: q.public_key,
+        public_key,
         caller,
         account_mode: SshAccountMode::Named,
         account: Some(account),
@@ -819,12 +1002,12 @@ async fn run(
     };
     let audit = meshharbor_remote_control::models::SshAuditEvent {
         id: None,
-        tenant_id: access.agent.tenant_id,
+        tenant_id,
         agent_id: s.device,
         user_id: user,
         origin_agent_id: None,
         grant_id: Some(setup.ssh_grant_id.clone()),
-        source: "device_share".into(),
+        source: source.into(),
         session_id: Some(sid),
         caller: setup.caller.clone(),
         account_mode: Some(setup.account_mode.wire().into()),
@@ -833,18 +1016,13 @@ async fn run(
         denied: None,
         ran_as: Some("embedded_shared_stream".into()),
     };
-    if state
-        .fleet
-        .rc_hub
-        .send_to_agent(
-            s.device,
-            ServerMsg::SharedSshSetup {
-                session_id: sid,
-                setup,
-            },
-        )
-        .is_err()
-    {
+    if !s.send(
+        &state,
+        ServerMsg::SharedSshSetup {
+            session_id: sid,
+            setup,
+        },
+    ) {
         if let SessionAuthority::NativeGrant { row, .. } = &s.authority {
             let mut event = crate::native_ssh_authorization::audit_from_row(
                 row,
@@ -875,7 +1053,10 @@ async fn run(
         }
         return;
     }
-    let _ = state.ssh_audit.record(audit.clone()).await;
+    let recorded = state.ssh_audit.record(audit.clone()).await;
+    if is_return && (recorded.is_err() || !valid(&state, &s).await) {
+        return;
+    }
     let now = now_ms_truncated();
     let Some(remaining_secs) = remaining_secs_until(session_end_ms, now.timestamp_millis()) else {
         return;
@@ -885,14 +1066,14 @@ async fn run(
         .rc_hub
         .note_ssh_grant_issued(meshharbor_mod_fleet::hub::LiveSshSessionInfo {
             key: ssh_grant_id.clone(),
-            tenant_id: access.agent.tenant_id,
+            tenant_id,
             agent_id: s.device,
             user_id: Some(user),
             origin_agent_id: None,
             grant_id: Some(ssh_grant_id.clone()),
             shared_session_id: Some(sid),
-            share_grant_id: Some(grant),
-            source: "device_share".into(),
+            share_grant_id: (!is_return).then_some(grant),
+            source: source.into(),
             caller: audit.caller,
             account_mode: audit.account_mode,
             ran_as: audit.ran_as,
@@ -912,6 +1093,10 @@ async fn run(
     let mut revocations = state.core.control_cache.revocation_tx.subscribe();
     loop {
         tokio::select! {
+            _ = async {
+                if let SessionAuthority::Return(p) = &s.authority {p.closed().await}
+                else {std::future::pending::<()>().await}
+            } => break,
             rev = revocations.recv() => {
                 let relevant = match rev {
                     Ok(RevocationEvent::UserRevoked { user_id }) => user_id == s.recipient,
@@ -938,17 +1123,17 @@ async fn run(
                     ClientMsg::TunnelHello {..}=>{},
                     ClientMsg::TunnelOpen {agent_id,transport,derp_pubkey,open_nonce} if !opened && agent_id==s.device && transport=="webrtc-dc-v1" && derp_pubkey.is_none()=> {
                         opened=true;
-                        let ice=meshharbor_remote_control::turn_creds::ice_servers_for(&meshharbor_remote_control::turn_creds::charged(&sid.to_hex(),&access.agent.tenant_id.to_hex()),state.turn_map.cfg_for(None));
+                        let ice=meshharbor_remote_control::turn_creds::ice_servers_for(&meshharbor_remote_control::turn_creds::charged(&sid.to_hex(),&tenant_id.to_hex()),state.turn_map.cfg_for(None));
                         let m=ServerMsg::TunnelOpened {session_id:sid,transport:"webrtc-dc-v1".into(),dc_pool_size:8,sctp_rwnd_bytes:8*1024*1024,ice_servers:ice,quic_auth_token:None,open_nonce};
                         if out.try_send(m).is_err(){break;}
                     }
                     ClientMsg::TunnelSdpOffer {session_id,sdp} if opened && !offered && session_id==sid=> {
                         offered=true;
-                        if state.fleet.rc_hub.send_to_agent(s.device,ServerMsg::TunnelSdpOffer {session_id:sid,sdp,shared_lease:Some(lease.clone())}).is_err(){break;}
+                        if !s.send(&state,ServerMsg::TunnelSdpOffer {session_id:sid,sdp,shared_lease:Some(lease.clone())}){break;}
                     }
-                    ClientMsg::TunnelIce {session_id,candidate} if offered && session_id==sid=> {if state.fleet.rc_hub.send_to_agent(s.device,ServerMsg::TunnelIce {session_id:sid,candidate}).is_err(){break;}}
-                    ClientMsg::SharedSshConnect {session_id,flow_id} if offered && flow.is_none() && session_id==sid=> {flow=Some(flow_id);if state.fleet.rc_hub.send_to_agent(s.device,ServerMsg::SharedSshForward {session_id:sid,flow_id}).is_err(){break;}}
-                    ClientMsg::TcpHalfClose {session_id,flow_id,direction} if flow==Some(flow_id) && session_id==sid=> {let _=state.fleet.rc_hub.send_to_agent(s.device,ServerMsg::TcpHalfClose {session_id:sid,flow_id,direction});}
+                    ClientMsg::TunnelIce {session_id,candidate} if offered && session_id==sid=> {if !s.send(&state,ServerMsg::TunnelIce {session_id:sid,candidate}){break;}}
+                    ClientMsg::SharedSshConnect {session_id,flow_id} if offered && flow.is_none() && session_id==sid=> {flow=Some(flow_id);if !s.send(&state,ServerMsg::SharedSshForward {session_id:sid,flow_id}){break;}}
+                    ClientMsg::TcpHalfClose {session_id,flow_id,direction} if flow==Some(flow_id) && session_id==sid=> {if !s.send(&state,ServerMsg::TcpHalfClose {session_id:sid,flow_id,direction}){break;}}
                     ClientMsg::TcpClosed {session_id,..}|ClientMsg::TunnelTerminate {session_id,..} if session_id==sid=>break,
                     // No overlay join, device/netmap registration, UDP, arbitrary TCP,
                     // second flow, cross-account onward share, or SSH lease from user.
@@ -976,7 +1161,8 @@ pub(crate) fn agent_frame_allowed(state: &NetworkState, ctx: &AgentCtx, msg: &Cl
         state
             .shared_ssh_sessions
             .get(&sid)
-            .map(|s| s.device == ctx.agent_id && s.tenant_id == ctx.tenant_id)
+            .map(|s| s.value().clone())
+            .map(|s| s.accepts(state, ctx))
     })
     .unwrap_or(true)
 }

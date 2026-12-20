@@ -523,7 +523,8 @@ pub async fn enroll_agent(
         .control_cache
         .invalidate_agent_row(tid, agent_id);
     if let Some(inv) = &invite {
-        let bound = crate::device_invite::bind(&state, inv.id, agent_id).await;
+        let bound =
+            crate::device_invite::bind(&state, inv.id, agent_id, tid, agent.owner_user_id).await;
         if !matches!(bound, Ok(true)) {
             // Revoked meanwhile, or unrecordable: the row must not survive as
             // an ordinary device.

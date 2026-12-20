@@ -1255,6 +1255,12 @@ pub enum ClientMsg {
         allowed: bool,
     },
 
+    /// Work-process lifetime on this authenticated agent connection. Sent
+    /// only for a grant carrying a return context. Never buffer across a
+    /// reconnect and never include the context, account, or command text.
+    #[serde(rename = "rc:ssh.return_work")]
+    ReturnWork { grant_id: String, active: bool },
+
     /// FR-83 — the target's answer to a [`ServerMsg::SshGrant`]: whether the
     /// grant can now be redeemed.
     ///
@@ -2720,6 +2726,7 @@ impl ClientMsg {
             ClientMsg::RpcExecRequest { .. } => "rc:rpc.request",
             ClientMsg::SshRequest { .. } => "rc:ssh.request",
             ClientMsg::SshActivity { .. } => "rc:ssh.activity",
+            ClientMsg::ReturnWork { .. } => "rc:ssh.return_work",
             ClientMsg::RecordingActivity { .. } => "rc:recording.activity",
             ClientMsg::PrivacyActivity { .. } => "rc:privacy.activity",
             ClientMsg::SshGrantAck { .. } => "rc:ssh.grant_ack",
@@ -2854,6 +2861,7 @@ impl ClientMsg {
             | ClientMsg::DerpTicketRequest { .. }
             | ClientMsg::SshRequest { .. }
             | ClientMsg::SshActivity { .. }
+            | ClientMsg::ReturnWork { .. }
             | ClientMsg::SshGrantAck { .. }
             | ClientMsg::BulkV3Revalidate { .. }
             | ClientMsg::KeyRotated { .. }
@@ -2930,6 +2938,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:rpc.request", Owner::Fleet),
     ("rc:ssh.request", Owner::Network),
     ("rc:ssh.activity", Owner::Network),
+    ("rc:ssh.return_work", Owner::Network),
     ("rc:ssh.grant_ack", Owner::Network),
     ("rc:bulk_v3.revalidate", Owner::Network),
     ("rc:agent.config_status", Owner::Fleet),
@@ -3116,6 +3125,10 @@ mod namespace_tests {
                 grant_id: "g1".into(),
                 refused: None,
             },
+            ClientMsg::ReturnWork {
+                grant_id: "g1".into(),
+                active: true,
+            },
             ClientMsg::BulkV3Revalidate {
                 request_id: "rv1".into(),
                 ssh_grant_id: "g1".into(),
@@ -3249,6 +3262,18 @@ pub enum TwoFactorOp {
     Disable { code: crate::models::Confidential },
 }
 
+/// Opaque handle for starting a request from one live inbound SSH session.
+/// This is neither an account credential nor permission to open a connection.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(transparent)]
+pub struct ReturnContext(pub String);
+
+impl std::fmt::Debug for ReturnContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnContext([redacted])")
+    }
+}
+
 /// Target-bound stream specification received only on the authenticated agent WS.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SharedSshSetup {
@@ -3267,6 +3292,8 @@ pub struct SharedSshSetup {
     pub consent_mode: Option<ConsentMode>,
     pub expires_at_ms: u64,
     pub session_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_context: Option<ReturnContext>,
 }
 
 /// Messages the server sends.
@@ -4140,6 +4167,10 @@ pub enum ServerMsg {
         /// revocations match reliably even if display names change or collide.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         principal_id: Option<String>,
+        /// Present only for an eligible inbound invitation. Never forwarded
+        /// to a return connection or exposed on the caller's response.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_context: Option<ReturnContext>,
         /// v7.9.0 (§4.6) — explicit positive server authorization for Bulk V3
         /// (`HarborFabric` authenticated split-TCP trunk). Absent defaults to
         /// `false`; never infer positive authorization from absence.
@@ -12807,6 +12838,55 @@ mod fr130_wire_tests {
             serde_json::from_str(&contained_peer_json).unwrap();
         assert!(decoded_contained_peer.reply_only_peer);
         assert_eq!(decoded_contained_peer.origin_exposure_epoch, Some(7));
+    }
+
+    #[test]
+    fn ssh_return_context_work_frame_has_no_context_or_account() {
+        for active in [true, false] {
+            let msg = ClientMsg::ReturnWork {
+                grant_id: "parent".into(),
+                active,
+            };
+            let wire = serde_json::to_value(msg).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({
+                    "t": "rc:ssh.return_work", "grant_id": "parent", "active": active
+                })
+            );
+            assert!(matches!(serde_json::from_value::<ClientMsg>(wire).unwrap(),
+                ClientMsg::ReturnWork { grant_id, active: seen } if grant_id == "parent" && seen == active
+            ));
+        }
+    }
+
+    #[test]
+    fn ssh_return_context_is_optional_transparent_and_redacted() {
+        let mut wire = serde_json::json!({
+            "t": "rc:ssh.grant",
+            "grant_id": "parent",
+            "public_key": "test",
+            "caller": "recipient",
+            "account_mode": "named",
+            "account": "work",
+            "expires_at_ms": 1_800_000_030_000u64,
+            "session_secs": 3600
+        });
+        let legacy = serde_json::from_value::<ServerMsg>(wire.clone()).unwrap();
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("return_context")
+                .is_none()
+        );
+        let handle = "ab".repeat(32);
+        wire["return_context"] = serde_json::json!(handle);
+        let parent = serde_json::from_value::<ServerMsg>(wire).unwrap();
+        assert!(!format!("{parent:?}").contains(&handle));
+        assert_eq!(
+            serde_json::to_value(parent).unwrap()["return_context"],
+            handle
+        );
     }
 
     #[test]
