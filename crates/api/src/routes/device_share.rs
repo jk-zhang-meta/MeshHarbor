@@ -659,8 +659,8 @@ pub async fn create(
     // VPN nodes/gateways, managed-forward ingress, public-ingress edges), and
     // persistently place the entire host family into ReceiveOnly containment
     // BEFORE inserting or returning the grant.
-    let family_ids = meshharbor_core::containment::collect_host_family_agent_ids(core, device)
-        .await?;
+    let family_ids =
+        meshharbor_core::containment::collect_host_family_agent_ids(core, device).await?;
     meshharbor_core::containment::check_infrastructure_role_conflict(core, &family_ids).await?;
     let engaged = meshharbor_core::containment::engage_host_family_containment_for_share(
         core,
@@ -842,14 +842,7 @@ pub async fn check(
     // Match the live service gates using the recipient's authenticated
     // identity. A share does not delegate the owner's trusted source.
     if !matches!(operation, DeviceShareOperation::TcpConnect(_)) {
-        let ceiling = grants::access(
-            &core,
-            access.grant.tenant_id,
-            auth.user_id,
-            None,
-            access.grant.device_id,
-        )
-        .await;
+        let ceiling = grants::share_ceiling(&core, auth.user_id, &access).await;
         if !permits_shared_operation(ceiling, operation) {
             return Err(grants::denied());
         }
@@ -1148,7 +1141,10 @@ mod tests {
             from_millis(1_000_499),
         );
         assert_eq!(live_view.device_name.as_deref(), Some("gpu-node-01"));
-        assert_eq!(live_view.device_display_name.as_deref(), Some("Lab GPU Box"));
+        assert_eq!(
+            live_view.device_display_name.as_deref(),
+            Some("Lab GPU Box")
+        );
         assert_eq!(live_view.device_os.as_deref(), Some("linux"));
         assert_eq!(live_view.device_version.as_deref(), Some("7.5.0"));
         assert_eq!(live_view.device_presence.as_deref(), Some("online"));

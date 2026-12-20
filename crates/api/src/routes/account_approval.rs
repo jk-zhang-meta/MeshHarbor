@@ -49,12 +49,17 @@ pub async fn status(
 fn require_owner(core: &Core, auth: &AuthUser) -> Result<ObjectId, ApiError> {
     let owner = meshharbor_core::admission::owner_id(&core.settings.auth.account_approval)?
         .ok_or_else(|| ApiError::NotFound("Account approval not enabled".into()))?;
-    if owner != auth.user_id {
+    if owner != auth.user_id || !operator_scope(core, auth.user_id) {
         return Err(ApiError::Forbidden(
             "Only the configured approval owner may review accounts".into(),
         ));
     }
     Ok(owner)
+}
+
+fn operator_scope(core: &Core, user: ObjectId) -> bool {
+    core.settings.auth.management_domain.is_none()
+        || meshharbor_core::guards::is_platform_admin(core, user)
 }
 
 #[derive(Serialize)]
@@ -73,7 +78,7 @@ pub async fn access(
     let owner = meshharbor_core::admission::owner_id(policy)?;
     Ok(Json(ApprovalAccess {
         enabled: policy.enabled,
-        is_owner: owner == Some(auth.user_id),
+        is_owner: owner == Some(auth.user_id) && operator_scope(&core, auth.user_id),
     }))
 }
 

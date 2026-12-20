@@ -1573,6 +1573,7 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }

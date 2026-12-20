@@ -189,7 +189,7 @@ pub(crate) async fn scope_for_request(
     if access.grant.device_id != *agent_id || !within_grant(&access.grant, *permissions) {
         return Err("Share does not permit this device and requested services".into());
     }
-    if !grants::access(&state.core, access.agent.tenant_id, user, None, *agent_id)
+    if !grants::share_ceiling(&state.core, user, &access)
         .await
         .permits_session(*permissions)
     {
@@ -320,13 +320,7 @@ pub(crate) async fn live_scope_valid(
         if a.grant.device_id != scope.device
             || !grants::with_browser(
                 scope.browser.clone(),
-                grants::access(
-                    &state.core,
-                    a.agent.tenant_id,
-                    scope.recipient,
-                    None,
-                    scope.device,
-                ),
+                grants::share_ceiling(&state.core, scope.recipient, &a),
             )
             .await
             .permits_session(scope.asked)
@@ -548,14 +542,7 @@ pub async fn device(
     let mut a = authorize_metadata_view(&state.core, auth.user_id, g.device_id, Some(id)).await?;
     // Narrow the local response before deriving the displayed expiry. An
     // operation the recipient cannot use must not contribute a deadline.
-    let access = grants::access(
-        &state.core,
-        a.agent.tenant_id,
-        auth.user_id,
-        None,
-        g.device_id,
-    )
-    .await;
+    let access = grants::share_ceiling(&state.core, auth.user_id, &a).await;
     let p = &mut a.grant.permissions;
     p.ssh &= access.allows(grants::Capability::Ssh);
     p.desktop_view &= access.permits_session(Permissions::VIEW);

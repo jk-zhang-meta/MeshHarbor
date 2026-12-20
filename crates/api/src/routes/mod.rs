@@ -6,6 +6,7 @@
 // proxies, logs, crashes) is the `fleet` module's (P5a). What is left here is
 // core's, `remote`'s and `network`'s, until their own PRs.
 pub mod account_approval;
+pub mod platform_access;
 pub mod auth;
 pub mod background_task;
 pub mod capabilities;

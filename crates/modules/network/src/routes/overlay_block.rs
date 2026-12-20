@@ -398,7 +398,7 @@ async fn require_block_operator(
     user_id: ObjectId,
     op: &str,
 ) -> Result<(), ApiError> {
-    if state.platform_admins.contains(&user_id) {
+    if meshharbor_core::guards::is_platform_admin(&state.core,user_id) {
         warn!(
             admin = %user_id, tenant = %tid, %op,
             "overlay blocks: platform operator acting on a tenant"
@@ -1001,7 +1001,7 @@ pub async fn reclaim(
     auth: AuthUser,
     Json(body): Json<ReclaimRequest>,
 ) -> Result<Json<ReclaimResponse>, ApiError> {
-    if !state.platform_admins.contains(&auth.user_id) {
+    if !meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
     let min_age_days = body.min_age_days.unwrap_or(DEFAULT_RECLAIM_MIN_AGE_DAYS);
@@ -1197,7 +1197,7 @@ pub async fn reconcile_hosts(
     Path(tenant_id): Path<String>,
     Json(body): Json<ReconcileHostsRequest>,
 ) -> Result<Json<ReconcileHostsResponse>, ApiError> {
-    if !state.platform_admins.contains(&auth.user_id) {
+    if !meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
     let tid = ObjectId::parse_str(&tenant_id)
@@ -1416,7 +1416,7 @@ pub async fn orphans(
     auth: AuthUser,
     Json(body): Json<OrphanRequest>,
 ) -> Result<Json<OrphanResponse>, ApiError> {
-    if !state.platform_admins.contains(&auth.user_id) {
+    if !meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
 

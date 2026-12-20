@@ -1396,16 +1396,22 @@ impl Ingress {
                     true,
                     None,
                 )
-            } else if g.reply_only_peers.contains(&self.peer) {
+            } else if let Some(&allow_routed_replies) = g.reply_only_peers.get(&self.peer) {
                 // External-Access Zero-Trust Containment (`reply_only_peer`):
                 // UNCONDITIONALLY enforce strict reply-only ingress regardless of
                 // `OverlayAclMode` (`Off`/`Warn`/`Enforce`) and regardless of
                 // `RpfMode` (`Off`/`Warn`/`Enforce`), across IPv4, IPv6, TUN,
                 // and userspace netstack.
-                let src_ok = g.router.is_exact_peer_src(&self.peer, src);
+                // A manager can initiate through an approved subnet, exit or
+                // service gateway. Require both route ownership and a tracked
+                // reply. Ordinary guest isolation always requires the exact IP.
+                let exact = g.router.is_exact_peer_src(&self.peer, src);
+                let src_ok = exact
+                    || (allow_routed_replies
+                        && g.router.rpf_check(&self.peer, src) == RpfVerdict::Allow);
                 let dst_self = g.scope.has_self_ip() && g.scope.is_self_dst(routing_dst);
-                if src_ok
-                    && dst_self
+                if dst_self
+                    && src_ok
                     && super::ingress::strict_reply_admitted(packet, &g.flows, mono_ms_now())
                 {
                     return (true, false);
@@ -1835,7 +1841,8 @@ struct SendState {
     /// External-Access Zero-Trust Containment: peers marked `reply_only_peer == true`
     /// in the netmap. Enforced unconditionally regardless of `OverlayAclMode` and
     /// `RpfMode`: only strict replies to locally-initiated outbound flows pass.
-    reply_only_peers: std::collections::HashSet<[u8; 32]>,
+    /// The value is true only for tracked replies through approved routes.
+    reply_only_peers: HashMap<[u8; 32], bool>,
     /// External-Access Zero-Trust Containment: last observed `origin_exposure_epoch`
     /// per peer public key, used to invalidate stale `ReplyFlows` on epoch bump.
     peer_exposure_epochs: HashMap<[u8; 32], u64>,
@@ -2141,7 +2148,7 @@ impl WgSender {
             scope: LocalScope::default(),
             ingress_acls: HashMap::new(),
             ingress_acls_preview: HashMap::new(),
-            reply_only_peers: std::collections::HashSet::new(),
+            reply_only_peers: HashMap::new(),
             peer_exposure_epochs: HashMap::new(),
             flows: Default::default(),
             peers: HashMap::new(),
@@ -2284,7 +2291,7 @@ impl SendState {
         {
             return;
         }
-        if self.reply_only_peers.contains(peer)
+        if self.reply_only_peers.contains_key(peer)
             || self.ingress_acls.contains_key(peer)
             || self.ingress_acls_preview.contains_key(peer)
         {
@@ -6838,8 +6845,7 @@ impl WgDevice {
     ) {
         let mut table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
         let mut preview_table: HashMap<[u8; 32], Arc<CompiledRules>> = HashMap::new();
-        let mut reply_only_peers: std::collections::HashSet<[u8; 32]> =
-            std::collections::HashSet::new();
+        let mut reply_only_peers = HashMap::new();
         let mut peer_exposure_epochs: HashMap<[u8; 32], u64> = HashMap::new();
         let mut peer_ips: HashMap<[u8; 32], Ipv4Addr> = HashMap::new();
         let mut disco_authorized: std::collections::HashSet<[u8; 32]> =
@@ -6858,7 +6864,7 @@ impl WgDevice {
                 peer_exposure_epochs.insert(pk, ep);
             }
             if p.reply_only_peer {
-                reply_only_peers.insert(pk);
+                reply_only_peers.insert(pk, p.allow_routed_replies);
                 // Force an empty rule set (`Some(&[])`) regardless of any
                 // tenant ACL posture so `note_outbound` and rule diagnostics
                 // always treat this peer as strictly reply-only.
@@ -6876,12 +6882,12 @@ impl WgDevice {
         // `reply_only_peer == true` OR whose `origin_exposure_epoch` increased.
         let mut invalidated_pks: Vec<[u8; 32]> = Vec::new();
         let mut invalidated_ips: Vec<IpAddr> = Vec::new();
-        for &pk in reply_only_peers
-            .iter()
-            .chain(peer_exposure_epochs.keys())
-        {
-            let newly_reply_only =
-                reply_only_peers.contains(&pk) && !g.reply_only_peers.contains(&pk);
+        for &pk in reply_only_peers.keys().chain(peer_exposure_epochs.keys()) {
+            let newly_reply_only = reply_only_peers.get(&pk).is_some_and(|&routed| {
+                g.reply_only_peers
+                    .get(&pk)
+                    .is_none_or(|&old_routed| old_routed && !routed)
+            });
             let prev_epoch = g.peer_exposure_epochs.get(&pk).copied().unwrap_or(0);
             let next_epoch = peer_exposure_epochs.get(&pk).copied().unwrap_or(0);
             if (newly_reply_only || next_epoch > prev_epoch) && !invalidated_pks.contains(&pk) {
@@ -8895,6 +8901,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -9105,6 +9112,7 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         peers_map.insert(np.node_id, np);
@@ -9824,6 +9832,90 @@ mod tests {
                 .is_ok(),
             "with no compiled rules only the coarse scope applies"
         );
+    }
+
+    #[tokio::test]
+    async fn managed_direction_requires_route_and_local_flow_even_with_rpf_off() {
+        use super::super::router::Cidr;
+        let manager = WgKeypair::generate();
+        let gateway = WgKeypair::generate();
+        let pk = gateway.public.to_bytes();
+        let local = Ipv4Addr::new(100, 64, 0, 1);
+        let peer = Ipv4Addr::new(100, 64, 0, 2);
+        let vip = Ipv4Addr::new(100, 127, 0, 33);
+        let lan = Ipv4Addr::new(10, 20, 0, 8);
+        let via_exit = Ipv4Addr::new(198, 51, 100, 8);
+        let (mut dev, _rx) = WgDevice::new(manager.secret.clone());
+        dev.set_local_scope(Some(local), &["192.168.5.0/24".into()]);
+        dev.set_rpf_mode(RpfMode::Off);
+        dev.send.0.write().unwrap().router.upsert(peer, pk);
+        dev.set_service_routes(HashMap::from([(vip, vec![pk])]));
+        dev.set_peer_subnets(
+            pk,
+            &[
+                Cidr::parse("10.20.0.0/16").unwrap(),
+                Cidr::parse("128.0.0.0/1").unwrap(),
+            ],
+        );
+        let ingress = dev.ingress_for(pk, Arc::default(), Arc::default());
+        let mut row = netmap_peer_for(&gateway, peer);
+        row.reply_only_peer = true;
+        row.allow_routed_replies = true;
+        row.ingress_rules = Some(Vec::new());
+        let apply = |dev: &mut WgDevice, row: &meshharbor_remote_control::signaling::NetmapPeer| {
+            dev.sync_peer_ingress(&HashMap::from([(row.node_id, row.clone())]));
+        };
+        apply(&mut dev, &row);
+        let permit = |src: Ipv4Addr, dst: Ipv4Addr, flags| {
+            ingress.permits(
+                src.into(),
+                &synthetic_l4(src, dst, false, (443, 50001), flags),
+            )
+        };
+        let initiate = |dev: &WgDevice, remote| {
+            let packet = synthetic_l4(local, remote, false, (50001, 443), 0x02);
+            dev.send.0.read().unwrap().note_outbound(&pk, &packet);
+        };
+        for remote in [peer, vip, lan, via_exit] {
+            assert!(
+                !permit(remote, local, 0x12),
+                "unsolicited reply from {remote}"
+            );
+            initiate(&dev, remote);
+            assert!(permit(remote, local, 0x12), "tracked reply from {remote}");
+            assert!(!permit(remote, local, 0x02), "new SYN from {remote}");
+            assert!(!permit(remote, Ipv4Addr::new(192, 168, 5, 1), 0x10));
+        }
+        let unrelated = Ipv4Addr::new(10, 30, 0, 9);
+        initiate(&dev, unrelated);
+        assert!(
+            !permit(unrelated, local, 0x12),
+            "source outside the approved routes"
+        );
+        apply(&mut dev, &row);
+        assert!(
+            permit(lan, local, 0x10),
+            "routine refresh preserves replies"
+        );
+
+        // A more specific route moves to another authenticated peer.
+        // A matching local flow cannot authorize the old exit to reply.
+        let other = WgKeypair::generate().public.to_bytes();
+        dev.set_peer_subnets(other, &[Cidr::parse("198.51.100.0/24").unwrap()]);
+        assert!(!permit(via_exit, local, 0x10));
+        dev.set_peer_subnets(other, &[]);
+
+        // The same peer becomes a guest. Even a still-installed route and a
+        // fresh local flow cannot authorize replies from behind that peer.
+        row.allow_routed_replies = false;
+        apply(&mut dev, &row);
+        assert!(!permit(peer, local, 0x10), "old flows were discarded");
+        for remote in [vip, lan, via_exit] {
+            initiate(&dev, remote);
+            assert!(!permit(remote, local, 0x12));
+        }
+        initiate(&dev, peer);
+        assert!(permit(peer, local, 0x12));
     }
 
     /// Stage 2 External-Access Zero-Trust Containment:

@@ -657,6 +657,7 @@ pub async fn handoff_issue(
     let pairing = match asked {
         None => None,
         Some((tid, asked)) => {
+            let tid = grants::authority_tenant(&state.core, tid, user_id)?;
             // Keyed on the authenticated account alone: the organization is
             // still the caller's claim here. Not a 403, which the Desktop
             // reads as "pair and ask again".
@@ -789,7 +790,10 @@ pub async fn handoff_consume(
     let spec = TargetSpec::from_row(&row)?;
     let pairing = match (form.pairing_token.as_deref(), &spec) {
         (None, _) => None,
-        (Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((*tenant_id, token)),
+        (Some(token), TargetSpec::Remote { tenant_id, .. }) => Some((
+            grants::authority_tenant(&state.core, *tenant_id, row.user_id)?,
+            token,
+        )),
         (Some(_), _) => {
             return Err(ApiError::Unauthorized("Invalid handoff pairing".into()));
         }
@@ -904,7 +908,7 @@ pub async fn handoff_complete(
     let spec = TargetSpec::from_row(&row)?;
     let verified = verify_target(&state, caller_user_id, &spec).await?;
     let user = state.users.find_by_id(caller_user_id).await?;
-    let is_platform_admin = state.platform_admins.contains(&caller_user_id);
+    let is_platform_admin = meshharbor_core::guards::is_platform_admin(&state.core,caller_user_id);
 
     let body = CompleteResponse {
         user: UserResponse::of(user, is_platform_admin),

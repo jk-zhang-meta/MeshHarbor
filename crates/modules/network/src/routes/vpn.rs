@@ -96,6 +96,8 @@ async fn require_vpn_admin(
             "VPN admin permission (owner, ADMINISTRATOR, or MANAGE_AGENTS) required".to_string(),
         ));
     }
+    // Keep ordinary VPN use independent of the paired management plane.
+    meshharbor_core::grants::require_manage(&state.core, tenant_id, user_id).await?;
     Ok(tenant)
 }
 

@@ -160,7 +160,7 @@ async fn connect_agent(app: &TestApp, token: &str, machine: &str, rpc: &[&str]) 
 }
 
 /// [`connect_agent`] for a device of another OS (FR-97 P5a).
-async fn connect_agent_os(
+pub(crate) async fn connect_agent_os(
     app: &TestApp,
     token: &str,
     machine: &str,

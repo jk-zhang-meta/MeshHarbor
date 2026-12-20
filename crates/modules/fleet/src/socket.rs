@@ -2285,8 +2285,8 @@ async fn handle_agent_socket_with_agent(
 ///   [`crate::agent_exec::authorize`]). Without it, one compromised laptop
 ///   would inherit its owner's exec rights across the whole fleet.
 ///
-/// Cross-tenant is impossible by construction: the target is resolved WITHIN
-/// `tenant_id`, which is this socket's own enrollment.
+/// Only an authenticated, pinned operator can qualify a target with the
+/// destination tenant. A plain name always resolves inside this enrollment.
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_exec_request(
     state: &FleetState,
@@ -2339,7 +2339,7 @@ async fn handle_agent_exec_request(
 
     // Target by hex id, else by device name — an operator types `winhost-a`,
     // not an ObjectId.
-    let agent = match resolve_exec_target(state, tenant_id, &target).await {
+    let agent = match resolve_operator_target(state, &origin, &target).await {
         Some(a) => a,
         None => {
             let _ = reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
@@ -2369,8 +2369,10 @@ async fn handle_agent_exec_request(
         cwd: None,
         two_factor_code,
     };
-    let res = crate::agent_exec::dispatch(state, tenant_id, &agent, &caller, &body).await;
-    let offline_cap = if res.outcome.error.is_none()
+    // Attribute the request, target-side checks and audit to the target
+    // organization. A cross-organization session is online-only.
+    let res = crate::agent_exec::dispatch(state, agent.tenant_id, &agent, &caller, &body).await;
+    let offline_cap = if agent.tenant_id == tenant_id && res.outcome.error.is_none()
         && !meshharbor_core::grants::configured(&state.core, tenant_id).await
     {
         maybe_mint_exec_offline_cap(state, tenant_id, origin_agent_id, &agent, &caller.display)
@@ -2541,6 +2543,34 @@ async fn record_config_report(
     {
         warn!(%agent_id, %e, "config report write failed");
     }
+}
+
+/// For explicitly linked platform administration only, an operator can
+/// qualify a target by its exact organization/device pair. A lookup cannot
+/// import names, network membership or offline authority across organizations.
+/// Dispatch still checks origin, device policy and current grants independently.
+async fn resolve_operator_target(
+    state: &FleetState,
+    origin: &Agent,
+    target: &str,
+) -> Option<Agent> {
+    use meshharbor_core::grants::{self, Capability};
+    let Some((org, device)) = target.split_once('/')
+        .filter(|(org, device)| org.len() == 24 && device.len() == 24) else {
+        return resolve_exec_target(state, origin.tenant_id, target).await;
+    };
+    let tid = ObjectId::parse_str(org).ok()?;
+    let aid = ObjectId::parse_str(device).ok()?;
+    let user = origin.owner_user_id;
+    let source = origin.id?;
+    if tid == origin.tenant_id
+        || !grants::platform::operator(&state.core,user,Some(source)).await
+        || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
+        || !grants::access(&state.core, tid, user, Some(source), aid).await.allows(Capability::Exec)
+    {
+        return None;
+    }
+    state.agents.find_live_in_tenant(tid, aid).await.ok()
 }
 
 /// Resolve an exec target within one org: hex agent id first, then an

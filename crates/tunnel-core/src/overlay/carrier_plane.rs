@@ -4312,6 +4312,7 @@ mod tests {
             kwg_ip: None,
             backbone_only,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         let p_cold = mk_peer(&cold_kp, "100.64.0.2", false);

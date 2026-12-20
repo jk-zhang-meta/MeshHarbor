@@ -100,6 +100,18 @@ pub async fn redeem(
     actor: ObjectId,
     input: &str,
 ) -> Result<(String, ObjectId, i64), ApiError> {
+    exchange(core, tid, actor, input, None).await
+}
+
+/// A short confirmation consumes a fresh code from the very same device.
+/// Its namespaced record cannot be presented as a normal browser pairing.
+pub(super) async fn exchange(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    input: &str,
+    confirming: Option<(ObjectId, String)>,
+) -> Result<(String, ObjectId, i64), ApiError> {
     let code = normalize(input).ok_or_else(denied)?;
     let pending = digest(&code);
     // Don't hold a pooled connection while checking live membership and
@@ -122,6 +134,13 @@ pub async fn redeem(
         return Err(denied());
     }
     let token = secret();
+    let (stored, ttl) = match &confirming {
+        None => (digest(&token), PAIR_SECONDS),
+        Some((device, base)) if *device == id => {
+            (platform::record(base, &digest(&token)), platform::SECONDS)
+        }
+        _ => return Err(denied()),
+    };
     let mut tx = core.db.pool().begin().await.map_err(unavailable)?;
     let expires: i64 = sqlx::query_scalar(
         "UPDATE management_pairings p SET digest=$4, pending=FALSE,
@@ -142,15 +161,36 @@ pub async fn redeem(
     .bind(pending)
     .bind(tid)
     .bind(actor)
-    .bind(digest(&token))
-    .bind(f64::from(PAIR_SECONDS))
+    .bind(stored)
+    .bind(f64::from(ttl))
     .bind(id)
     .bind(revision)
     .fetch_optional(&mut *tx)
     .await
     .map_err(unavailable)?
     .ok_or_else(denied)?;
-    if let Some(old) = current_digest(tid) {
+    if let Some((_, base)) = &confirming {
+        let ok = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM management_pairings WHERE digest=$1
+              AND tenant_id=$2 AND user_id=$3 AND agent_id=$4 AND revision=$5
+              AND expires_at>now() AND NOT pending FOR SHARE)",
+        )
+        .bind(base)
+        .bind(tid)
+        .bind(actor)
+        .bind(id)
+        .bind(revision)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if !ok {
+            return Err(denied());
+        }
+        if let Some(previous) = platform::current_record(tid) {
+            sqlx::query("DELETE FROM management_pairings WHERE digest=$1 AND tenant_id=$2 AND user_id=$3 AND NOT pending")
+                .bind(previous).bind(tid).bind(actor).execute(&mut *tx).await.map_err(unavailable)?;
+        }
+    } else if let Some(old) = current_digest(tid) {
         sqlx::query(
             "DELETE FROM management_pairings WHERE digest=$1 AND user_id=$2 AND tenant_id=$3 AND NOT pending",
         )
@@ -179,7 +219,16 @@ pub(super) async fn resolve(
     actor: ObjectId,
     revision: i64,
 ) -> Option<(ObjectId, i64)> {
-    let proof = current_digest(tid)?;
+    resolve_digest(core, tid, actor, revision, current_digest(tid)?).await
+}
+
+pub(super) async fn resolve_digest(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    revision: i64,
+    proof: String,
+) -> Option<(ObjectId, i64)> {
     sqlx::query_as(
         "SELECT p.agent_id, floor(extract(epoch from p.expires_at))::bigint
          FROM management_pairings p JOIN agents a ON a.id=p.agent_id AND a.tenant_id=p.tenant_id

@@ -396,7 +396,7 @@ pub async fn authorize(
     caller: &Caller,
     shell: &str,
 ) -> Result<(), ExecDenyReason> {
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+    let is_padmin = meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
     if !is_padmin
         && !crate::device_invite::allows_feature(
             state,
@@ -648,7 +648,7 @@ pub async fn dispatch(
         }
         Ok(()) => {
             let is_padmin =
-                meshharbor_core::guards::is_platform_admin(&state.core, caller.user_id);
+                meshharbor_core::grants::platform::operator(&state.core, caller.user_id, caller.origin_agent_id).await;
             let consent_mode = if is_padmin {
                 effective_exec_consent_mode(
                     true,
@@ -876,7 +876,9 @@ async fn run_via_service(
     // grace back out, and what is left is the prompt.
     let prompt =
         deadline.saturating_sub(std::time::Duration::from_millis(timeout_ms) + RESULT_GRACE);
-    let claim_by_ms = now_ms + ms(prompt + CLAIM_WINDOW);
+    // Pending rows are dated at authorization start for the exposure-epoch
+    // check. Database or network latency must not extend their claim window.
+    let claim_by_ms = authorization_started.timestamp_millis() + ms(prompt + CLAIM_WINDOW);
     let row = ExecPending {
         id: None,
         request_id: request_id.to_string(),

@@ -106,7 +106,20 @@ async fn member(
 }
 
 async fn editor(core: &Core, tid: ObjectId, uid: ObjectId) -> Result<Editor, ApiError> {
-    member(core, tid, uid, true).await?;
+    let home = grants::authority_tenant(core, tid, uid)?;
+    let owner_id =
+        if home == tid {
+            member(core, tid, uid, true).await?;
+            uid
+        } else {
+            // Only a confirmed platform operator may edit another owner's
+            // policy. Sharing a device never grants access to its tenant.
+            grants::require_manage(core, tid, uid).await?;
+            sqlx::query_scalar::<_,ObjectId>(
+            "SELECT owner_id FROM tenants WHERE id=$1 AND NOT is_archived AND deleted_at IS NULL"
+        ).bind(tid).fetch_optional(core.db.pool()).await.map_err(unavailable)?
+            .ok_or_else(grants::denied)?
+        };
     let (revision, policy) = grants::load(core, tid)
         .await?
         .map(|(r, p)| (r, Some(p)))
@@ -147,11 +160,23 @@ async fn editor(core: &Core, tid: ObjectId, uid: ObjectId) -> Result<Editor, Api
         owner_id,
     })
     .collect();
-    let pairing = PairStatus::from_pair(pairing::status(core, tid, uid, revision).await);
+    let pairing = if home == tid {
+        PairStatus::from_pair(pairing::status(core, tid, uid, revision).await)
+    } else {
+        let (rev, _) = grants::load(core, home).await?.ok_or_else(grants::denied)?;
+        let (device, until) = pairing::status(core, home, uid, rev)
+            .await
+            .ok_or_else(grants::denied)?;
+        let step = grants::platform::status(core, uid)
+            .await?
+            .expires_at
+            .ok_or_else(grants::denied)?;
+        PairStatus::from_pair(Some((device, until.min(step))))
+    };
     let can_write = grants::can_manage(core, tid, uid).await;
     Ok(Editor {
         revision,
-        owner_id: uid,
+        owner_id,
         users,
         devices,
         policy,
@@ -224,17 +249,21 @@ pub async fn save(
     }
     // Don't strand the owner. On edits, the approving source itself must
     // retain the ability to manage policy. The first save has no prior pair.
+    let home = grants::authority_tenant(core, tid, uid)?;
+    let pins = grants::management_devices(core, tid).await?;
     let mut recovery = false;
     for d in e
         .devices
         .iter()
-        .filter(|d| d.owner_id == uid && !d.contained)
+        .filter(|d| d.owner_id == e.owner_id && !d.contained)
     {
-        if e.pairing.paired_device_id.is_some_and(|id| id != d.id) {
+        if pins.as_ref().is_some_and(|ids| !ids.contains(&d.id))
+            || (home == tid && e.pairing.paired_device_id.is_some_and(|id| id != d.id))
+        {
             continue;
         }
-        if p.can_pair(uid, d.id)
-            && p.evaluate(uid, d.id, d.id, 1, |_, _| {})
+        if p.can_pair(e.owner_id, d.id)
+            && p.evaluate(e.owner_id, d.id, d.id, 1, |_, _| {})
                 .allows(Capability::Manage)
             && !meshharbor_core::containment::is_agent_contained(
                 core,
@@ -258,7 +287,7 @@ pub async fn save(
         "SELECT t.id FROM tenants t JOIN tenant_members m ON m.tenant_id=t.id AND m.user_id=t.owner_id
          WHERE t.id=$1 AND t.owner_id=$2 AND NOT t.is_archived AND NOT m.is_pending
             AND t.deleted_at IS NULL FOR UPDATE OF t,m"
-    ).bind(tid).bind(uid).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+    ).bind(tid).bind(e.owner_id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
     if locked.is_none() {
         return Err(grants::denied());
     }
@@ -271,7 +300,10 @@ pub async fn save(
     if prior.unwrap_or(0) != e.revision {
         return Err(stale());
     }
-    if let Some(rev) = prior {
+    if home != tid {
+        let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
+        grants::platform::lock_editor(&mut tx, home, uid, source).await?;
+    } else if let Some(rev) = prior {
         let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
         pairing::keep_editor(&mut tx, tid, uid, rev, source).await?;
     }

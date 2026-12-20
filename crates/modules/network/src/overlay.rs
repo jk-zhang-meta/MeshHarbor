@@ -28,7 +28,7 @@
 //! tenant+network-scoped query, so the cross-tenant gate is structural);
 //! Phase 4 swaps in `policy::evaluate_overlay`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2307,7 +2307,7 @@ async fn handle_overlay_join(
     }
 
     let self_fact = containment_fact_for(&self_node, &containment);
-    let has_contained_in_tenant = containment.values().any(|f| f.contained);
+    let has_contained_in_tenant = containment.facts.values().any(|f| f.contained);
 
     // Overlay ACL — refresh the DERP relay allow table off the join path.
     // On unchanged routine reconnects where the network already has a live
@@ -2463,8 +2463,7 @@ async fn handle_overlay_join(
                     peer,
                     &self_node,
                     verdict,
-                    peer_fact.contained,
-                    self_fact.contained,
+                    &containment,
                 );
                 (vec![u], vec![])
             }
@@ -3034,7 +3033,7 @@ async fn try_complete_join_netmap(
         return JoinCompletionOutcome::Retry;
     };
     let self_fact = containment_fact_for(&self_node, &containment);
-    let has_contained_in_tenant = containment.values().any(|f| f.contained);
+    let has_contained_in_tenant = containment.facts.values().any(|f| f.contained);
     let ShapedNetmap {
         acl,
         self_src: joiner_src,
@@ -3147,8 +3146,7 @@ async fn try_complete_join_netmap(
                     peer,
                     &self_node,
                     verdict,
-                    peer_fact.contained,
-                    self_fact.contained,
+                    &containment,
                 );
                 (vec![u], vec![])
             }
@@ -6360,8 +6358,7 @@ fn build_consolidated_tenant_refan_deliveries(
                         recipient,
                         other,
                         verdict,
-                        recipient_fact.contained,
-                        other_fact.contained,
+                        &ctx.containment,
                     );
                     upserts.push(u);
                 }
@@ -6747,9 +6744,14 @@ pub(crate) async fn on_management_grants_changed(
     Ok(())
 }
 
+async fn refresh_management_paths(state: &NetworkState, tenant_id: ObjectId) -> bool {
+    let tunnels = crate::tunnel::reconcile_tunnel_sessions(state, tenant_id).await;
+    repush_full_netmap_for_tenant_checked(state, tenant_id).await && tunnels
+}
+
 async fn refresh_management_grants(state: &NetworkState, tenant_id: ObjectId) -> bool {
     state.core.control_cache.tenants.invalidate(&tenant_id);
-    if repush_full_netmap_for_tenant_checked(state, tenant_id).await {
+    if refresh_management_paths(state, tenant_id).await {
         return true;
     }
     warn!(%tenant_id, "overlay: failed to deliver management grant netmaps");
@@ -6761,7 +6763,7 @@ async fn refresh_management_grants(state: &NetworkState, tenant_id: ObjectId) ->
             for delay in [1, 2, 4, 8, 16] {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 invalidate_tenant_overlay_caches(&state, tenant_id);
-                if repush_full_netmap_for_tenant_checked(&state, tenant_id).await {
+                if refresh_management_paths(&state, tenant_id).await {
                     state
                         .overlay_caches
                         .grants_retry_inflight
@@ -7002,7 +7004,7 @@ struct FanBatchContext {
     peer_sources: HashMap<ObjectId, OverlaySource>,
     batch_zones: HashMap<ObjectId, Option<meshharbor_core::business_authority::BusinessZone>>,
     reach: HashMap<ObjectId, bool>,
-    containment: HashMap<ObjectId, ContainmentFact>,
+    containment: TenantContainment,
 }
 
 impl FanBatchContext {
@@ -7270,8 +7272,7 @@ async fn fan_upsert_shaped_with_context(
                     peer,
                     node,
                     verdict,
-                    peer_fact.contained,
-                    node_fact.contained,
+                    containment,
                 );
                 (vec![u], vec![])
             }
@@ -7322,8 +7323,7 @@ async fn fan_upsert_shaped_with_context(
                     node,
                     peer,
                     rev_verdict,
-                    node_fact.contained,
-                    peer_fact.contained,
+                    containment,
                 );
                 reverse_rows.push(r);
             } else if (iso == business_isolation::Mode::Enforce || node_fact.contained)
@@ -7481,8 +7481,7 @@ async fn fan_pair_rows(
             a,
             b,
             server_relay_verdict(state, a, b),
-            a_fact.contained,
-            b_fact.contained,
+            &containment,
         );
         withdraw_prefer_relay(&mut row, prefer);
         send_to_node(
@@ -7527,8 +7526,7 @@ async fn fan_pair_rows(
             b,
             a,
             server_relay_verdict(state, b, a),
-            b_fact.contained,
-            a_fact.contained,
+            &containment,
         );
         withdraw_prefer_relay(&mut row, prefer);
         send_to_node(
@@ -9203,7 +9201,7 @@ async fn shape_full_netmap_with_preloaded(
     preloaded_zones: Option<
         &HashMap<ObjectId, Option<meshharbor_core::business_authority::BusinessZone>>,
     >,
-    preloaded_containment: Option<&HashMap<ObjectId, ContainmentFact>>,
+    preloaded_containment: Option<&TenantContainment>,
 ) -> ShapedNetmap {
     let acl = load_acl(state, self_node.tenant_id).await;
     let self_src = match (self_node.id, preloaded_sources) {
@@ -9339,8 +9337,7 @@ async fn shape_full_netmap_with_preloaded(
                 self_node,
                 n,
                 server_relay_verdict(state, self_node, n),
-                self_fact.contained,
-                peer_fact.contained,
+                containment,
             );
             peers.push(p);
         }
@@ -9505,24 +9502,40 @@ fn peer_identity_required(acl: &AclCtx, recipient: &OverlayNode, peer: &OverlayN
         || peer.temporary.is_some()
 }
 
+/// One authority snapshot per full map, join or delta batch. Device identity
+/// comes from the authenticated node reference, independent of owner and roles.
+#[derive(Default)]
+struct TenantContainment {
+    facts: HashMap<ObjectId, ContainmentFact>,
+    management_devices: BTreeSet<ObjectId>,
+}
+
+pub(crate) fn is_management_device(devices: &BTreeSet<ObjectId>, node: &NodeRef) -> bool {
+    matches!(node, NodeRef::Agent { agent_id } if devices.contains(agent_id))
+}
+
 async fn load_tenant_containment(
     state: &NetworkState,
     tenant_id: ObjectId,
-) -> Result<HashMap<ObjectId, ContainmentFact>, meshharbor_core::ApiError> {
-    meshharbor_core::containment::contained_agents_in_tenant(
+) -> Result<TenantContainment, meshharbor_core::ApiError> {
+    let facts = meshharbor_core::containment::contained_agents_in_tenant(
         &state.core,
         tenant_id,
         now_ms_truncated(),
     )
-    .await
+    .await?;
+    let management_devices = meshharbor_core::grants::management_devices(&state.core, tenant_id)
+        .await?
+        .unwrap_or_default();
+    Ok(TenantContainment {
+        facts,
+        management_devices,
+    })
 }
 
-fn containment_fact_for(
-    node: &OverlayNode,
-    containment: &HashMap<ObjectId, ContainmentFact>,
-) -> ContainmentFact {
+fn containment_fact_for(node: &OverlayNode, containment: &TenantContainment) -> ContainmentFact {
     let mut fact = match &node.node_ref {
-        NodeRef::Agent { agent_id } => containment.get(agent_id).copied().unwrap_or_default(),
+        NodeRef::Agent { agent_id } => containment.facts.get(agent_id).copied().unwrap_or_default(),
         NodeRef::TunnelClient { .. } => ContainmentFact::default(),
     };
     if node.temporary.is_some() {
@@ -9838,8 +9851,7 @@ fn stamp_row_with_containment(
     recipient: &OverlayNode,
     peer: &OverlayNode,
     verdict: Option<RelayStrategyWire>,
-    recipient_contained: bool,
-    peer_contained: bool,
+    containment: &TenantContainment,
 ) {
     stamp_verdict(p, verdict);
     stamp_prefer_relay(
@@ -9852,7 +9864,41 @@ fn stamp_row_with_containment(
     let adv = peer
         .id
         .and_then(|peer_id| state.org_relay.kwg_advert(peer.network_id, peer_id));
-    stamp_kwg_advert_with_containment(p, recipient, peer, adv, recipient_contained, peer_contained);
+    finish_peer_access(p, recipient, peer, adv, containment);
+}
+
+/// Restrict only rows that survived the existing ACL, zone and invite checks.
+/// Both ends retain the WireGuard transport for manager-initiated flows.
+/// A kernel fast lane would bypass the userspace stateful ingress check.
+fn finish_peer_access(
+    p: &mut NetmapPeer,
+    recipient: &OverlayNode,
+    peer: &OverlayNode,
+    adv: Option<meshharbor_remote_control::signaling::KwgFastlaneAdvert>,
+    containment: &TenantContainment,
+) {
+    let recipient_manager =
+        is_management_device(&containment.management_devices, &recipient.node_ref);
+    let peer_manager = is_management_device(&containment.management_devices, &peer.node_ref);
+    let recipient_contained = containment_fact_for(recipient, containment).contained;
+    let peer_contained = containment_fact_for(peer, containment).contained;
+    if recipient_manager && !peer_manager {
+        p.reply_only_peer = true;
+        p.allow_routed_replies = !recipient_contained && !peer_contained;
+        p.ingress_rules = Some(Vec::new());
+        p.ingress_rules_preview = None;
+    } else if peer_manager && !recipient_manager {
+        p.routes.clear();
+        p.supports_p2pctl = false;
+    }
+    stamp_kwg_advert_with_containment(
+        p,
+        recipient,
+        peer,
+        adv.filter(|_| recipient_manager == peer_manager),
+        recipient_contained,
+        peer_contained,
+    );
 }
 
 /// Stamp `(kwg_pubkey, kwg_port, kwg_ip)` onto a shaped peer row, including
@@ -10334,6 +10380,7 @@ fn to_netmap_peer(node: &OverlayNode, reachable: bool) -> NetmapPeer {
         kwg_port: None,
         kwg_ip: None,
         reply_only_peer: false,
+        allow_routed_replies: false,
         origin_exposure_epoch: None,
     }
 }
@@ -10771,7 +10818,7 @@ struct PreloadedTenantRepush {
     join_blocks: meshharbor_remote_control::models::BlockList,
     offline_caps: (Vec<String>, Option<u64>, Option<u64>),
     name_projections: HashMap<ObjectId, (String, Option<i64>)>,
-    containment: HashMap<ObjectId, ContainmentFact>,
+    containment: TenantContainment,
 }
 
 async fn load_name_projections_for_network(
@@ -12902,6 +12949,81 @@ mod tests {
     }
 
     #[test]
+    fn managed_direction_preserves_approved_routes_and_containment_across_acl_modes() {
+        let owner = ObjectId::new();
+        let source = temp_src(Some(owner), vec![]);
+        let manager_id = ObjectId::new();
+        let mut manager = node("manager", "100.64.0.1");
+        manager.node_ref = NodeRef::Agent {
+            agent_id: manager_id,
+        };
+        manager.supports_p2pctl = true;
+        manager.approved_routes = vec!["10.90.0.0/16".into()];
+        manager.advertised_routes = manager.approved_routes.clone();
+        let mut router = node("router", "100.64.0.2");
+        router.id = Some(ObjectId::new());
+        router.approved_routes = vec!["10.20.0.0/16".into()];
+        router.advertised_routes = router.approved_routes.clone();
+        let ordinary = node("ordinary", "100.64.0.3");
+        let mut dedicated = ordinary.clone();
+        dedicated.node_ref = NodeRef::TunnelClient {
+            tunnel_client_id: manager_id,
+        };
+        let guest = temporary_node(owner, vec![]);
+        let policy = TenantContainment {
+            management_devices: BTreeSet::from([manager_id]),
+            ..Default::default()
+        };
+        for acl in acl_modes() {
+            let shape = |to: &OverlayNode, from: &OverlayNode, policy: &TenantContainment| {
+                let mut row = shape_peer_with_containment(
+                    &acl,
+                    to,
+                    &source,
+                    from,
+                    Some(&source),
+                    true,
+                    Zones::OFF,
+                    containment_fact_for(to, policy),
+                    containment_fact_for(from, policy),
+                )
+                .unwrap();
+                let adv = meshharbor_remote_control::signaling::KwgFastlaneAdvert {
+                    pubkey: "test".into(),
+                    port: 51822,
+                    ip: "100.126.0.9".into(),
+                };
+                finish_peer_access(&mut row, to, from, Some(adv), policy);
+                row
+            };
+            let prior = shape(&manager, &router, &TenantContainment::default());
+            let inbound = shape(&manager, &router, &policy);
+            assert!(inbound.reply_only_peer && inbound.allow_routed_replies);
+            assert_eq!(inbound.ingress_rules, Some(Vec::new()));
+            assert_eq!(inbound.ingress_rules_preview, None);
+            assert!(inbound.kwg_ip.is_none());
+            assert_eq!(inbound.routes, router.approved_routes);
+            assert_eq!(inbound.endpoints, prior.endpoints);
+            assert_eq!(inbound.supports_derp, prior.supports_derp);
+            assert!(!prior.reply_only_peer);
+            let outbound = shape(&router, &manager, &policy);
+            let prior = shape(&router, &manager, &TenantContainment::default());
+            assert_eq!(outbound.ingress_rules, prior.ingress_rules);
+            assert!(!outbound.reply_only_peer && !outbound.supports_p2pctl);
+            assert!(outbound.routes.is_empty() && outbound.kwg_ip.is_none());
+            assert!(shape(&manager, &dedicated, &policy).reply_only_peer);
+            assert_eq!(
+                shape(&ordinary, &router, &policy),
+                shape(&ordinary, &router, &TenantContainment::default())
+            );
+            let received = shape(&manager, &guest, &policy);
+            assert!(received.reply_only_peer && !received.allow_routed_replies);
+            let anonymous = shape(&guest, &manager, &policy);
+            assert!(anonymous.name.is_empty() && anonymous.agent_id.is_none());
+        }
+    }
+
+    #[test]
     fn personal_profile_denies_other_owners_inbound_without_temporary_origin_rules() {
         let owner = ObjectId::new();
         let mut target = node("personal", "100.64.0.9");
@@ -13591,7 +13713,7 @@ mod tests {
             peer_sources: HashMap::new(),
             batch_zones: HashMap::new(),
             reach: HashMap::new(),
-            containment: HashMap::new(),
+            containment: TenantContainment::default(),
         };
         assert!(ctx.matches_revision(7));
         assert!(!ctx.matches_revision(8));

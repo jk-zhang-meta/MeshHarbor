@@ -6306,12 +6306,15 @@ pub struct NetmapPeer {
     /// fast-lane IPv4 (verified server-side against `peer.overlay_ip`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kwg_ip: Option<String>,
-    /// External-Access Zero-Trust Containment: `true` when this peer is
-    /// persistently contained (`DeviceTrust::ReceiveOnly`). Receiving peers
-    /// MUST enforce reply-only L3 ingress, reject offline capabilities from it,
-    /// and never pair with it on kernel WireGuard fast-lane.
+    /// Accept only replies to locally initiated flows from this peer.
+    /// Also rejects offline capabilities and kernel WireGuard fast lanes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply_only_peer: bool,
+    /// A management device may receive tracked replies from authorized
+    /// routed or service addresses behind this peer. Meaningful only with
+    /// `reply_only_peer`. Absent for guests. Older clients remain stricter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_routed_replies: bool,
     /// External-Access Zero-Trust Containment: peer's current exposure epoch
     /// (`agents.external_exposure_epoch`). Receiving peers reject any offline
     /// capability minted with `origin_exposure_epoch < origin_exposure_epoch`.
@@ -10453,6 +10456,7 @@ mod tests {
                 kwg_port: None,
                 kwg_ip: None,
                 reply_only_peer: false,
+                allow_routed_replies: false,
                 origin_exposure_epoch: None,
             }],
             epoch: 7,
@@ -10463,6 +10467,7 @@ mod tests {
         // `null`: a pre-P4 node's netmap shape has to stay byte-identical, and
         // `None` (no ACL) must never be confused with `Some([])` (denied).
         assert!(!s.contains("ingress_rules"));
+        assert!(!s.contains("allow_routed_replies"));
         // Both node_id AND the populated agent_id are bare hex on the wire (no
         // $oid) — the latter locks the `option_oid_hex` serde (a bare
         // `Option<ObjectId>` must never leak Extended JSON `{"$oid":…}`, the B1 trap).
@@ -10492,11 +10497,22 @@ mod tests {
         let mut m3 = m.clone();
         if let ServerMsg::OverlayNetmap { peers, .. } = &mut m3 {
             peers[0].ingress_rules = Some(Vec::new());
+            peers[0].reply_only_peer = true;
+            peers[0].allow_routed_replies = true;
+            let mut legacy = serde_json::to_value(&peers[0]).unwrap();
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("allow_routed_replies");
+            let old: NetmapPeer = serde_json::from_value(legacy).unwrap();
+            assert!(old.reply_only_peer && !old.allow_routed_replies);
+            assert_eq!(old.ingress_rules, Some(Vec::new()));
         }
         let back3: ServerMsg = serde_json::from_str(&serde_json::to_string(&m3).unwrap()).unwrap();
         let ServerMsg::OverlayNetmap { peers, .. } = &back3 else {
             panic!("wrong variant");
         };
+        assert!(peers[0].reply_only_peer && peers[0].allow_routed_replies);
         assert_eq!(
             peers[0].ingress_rules.as_deref(),
             Some(&[][..]),

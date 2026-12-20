@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Real loopback HTTP + isolated Mongo grant lifecycle; no agent or production host.
+mod managed;
+
 use crate::fixtures::test_app::TestApp;
 use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant};
 use meshharbor_id::{ObjectId, from_millis, now_ms_truncated};

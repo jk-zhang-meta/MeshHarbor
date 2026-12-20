@@ -247,6 +247,7 @@ pub struct ServiceCompileContext<'a> {
     pub iso: business_isolation::Mode,
     pub lines: &'a business_isolation::Lines,
     pub temporary_agent_ids: &'a HashSet<ObjectId>,
+    pub management_devices: &'a BTreeSet<ObjectId>,
     pub gateway_capable_agent_ids: &'a HashSet<ObjectId>,
     /// Active (enabled, non-expired) Public Ingress forwarding edges keyed by
     /// `service_id`, each entry storing `(edge_node_id, edge_overlay_ipv4)`.
@@ -335,8 +336,14 @@ pub fn consumer_can_reach_service_gateway(
     iso: business_isolation::Mode,
     lines: &business_isolation::Lines,
     temporary_agent_ids: &HashSet<ObjectId>,
+    management_devices: &BTreeSet<ObjectId>,
     now: DateTime<Utc>,
 ) -> bool {
+    if crate::overlay::is_management_device(management_devices, &gateway.node_ref)
+        && !crate::overlay::is_management_device(management_devices, &consumer.node_ref)
+    {
+        return false;
+    }
     if is_node_temporary(consumer, temporary_agent_ids)
         || is_node_temporary(gateway, temporary_agent_ids)
     {
@@ -463,7 +470,9 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
             let is_gw = backend.gateway_node_id == recipient_id;
             if is_gw {
                 recipient_is_gateway = true;
-            } else if recipient_is_designated_ingress_edge {
+            } else if recipient_is_designated_ingress_edge
+                && !crate::overlay::is_management_device(ctx.management_devices, &gw_node.node_ref)
+            {
                 // Designated Edge Ingress forwarding node for an active route
                 // receives the overlay VIP -> gateway endpoint mapping so it
                 // can dial the service strictly over the encrypted overlay.
@@ -492,6 +501,7 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
                     ctx.iso,
                     ctx.lines,
                     ctx.temporary_agent_ids,
+                    ctx.management_devices,
                     ctx.now,
                 ) {
                     continue;
@@ -561,14 +571,21 @@ pub fn compile_service_map_for_node(ctx: &ServiceCompileContext<'_>) -> Option<S
                         ctx.iso,
                         ctx.lines,
                         ctx.temporary_agent_ids,
+                        ctx.management_devices,
                         ctx.now,
                     ) {
                         ips.insert(peer.overlay_ip.clone());
                     }
                 }
             }
-            for (_, edge_ip) in &active_ingress_edges {
-                ips.insert((*edge_ip).to_string());
+            // Public forwarding identities are never management devices.
+            if !crate::overlay::is_management_device(
+                ctx.management_devices,
+                &ctx.recipient.node_ref,
+            ) {
+                for (_, edge_ip) in &active_ingress_edges {
+                    ips.insert((*edge_ip).to_string());
+                }
             }
             ips.into_iter().collect()
         } else {
@@ -619,6 +636,7 @@ pub struct TenantServiceSnapshot {
     pub iso: business_isolation::Mode,
     pub lines: business_isolation::Lines,
     pub temporary_agent_ids: HashSet<ObjectId>,
+    pub management_devices: BTreeSet<ObjectId>,
     pub gateway_capable_agent_ids: HashSet<ObjectId>,
     pub public_ingress_edges: HashMap<ObjectId, Vec<(ObjectId, String)>>,
     pub reach: HashMap<ObjectId, bool>,
@@ -674,6 +692,11 @@ impl TenantServiceSnapshot {
         let Some(network_id) = network.id else {
             return Ok(None);
         };
+        let management_devices =
+            meshharbor_core::grants::management_devices(&state.core, tenant_id)
+                .await
+                .map_err(|e| format!("management device check failed: {e}"))?
+                .unwrap_or_default();
         let mut temporary_agent_ids =
             meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
                 &state.fleet,
@@ -775,6 +798,7 @@ impl TenantServiceSnapshot {
             iso,
             lines,
             temporary_agent_ids,
+            management_devices,
             gateway_capable_agent_ids,
             public_ingress_edges,
             reach,
@@ -815,12 +839,28 @@ impl TenantServiceSnapshot {
             iso: self.iso,
             lines: &self.lines,
             temporary_agent_ids: &self.temporary_agent_ids,
+            management_devices: &self.management_devices,
             gateway_capable_agent_ids: &self.gateway_capable_agent_ids,
             public_ingress_edges: &self.public_ingress_edges,
             revision: self.revision,
             now: self.now,
         };
         compile_service_map_for_node(&ctx)
+    }
+
+    /// Agent routes must not fall back to an administrator's view when
+    /// a managed caller has no live overlay identity. Keep the legacy
+    /// no-node listing for organizations without management devices.
+    pub(crate) fn agent_endpoints(
+        &self,
+        svc: &OverlayService,
+        viewer: Option<&OverlayNode>,
+    ) -> Option<Vec<ResolvedEndpointView>> {
+        if viewer.is_none() && !self.management_devices.is_empty() {
+            return None;
+        }
+        let endpoints = self.visible_endpoints_for(svc, viewer);
+        (viewer.is_none() || !endpoints.is_empty()).then_some(endpoints)
     }
 
     /// Resolve visible endpoints for HTTP views. When `viewer` is `Some(node)`
@@ -888,6 +928,7 @@ impl TenantServiceSnapshot {
                     self.iso,
                     &self.lines,
                     &self.temporary_agent_ids,
+                    &self.management_devices,
                     self.now,
                 ) {
                     continue;
@@ -1648,6 +1689,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines_off,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_ingress,
             revision: 7,
@@ -1691,6 +1733,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines_off,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_ingress,
             revision: 7,
@@ -1733,6 +1776,7 @@ mod tests {
                 iso: business_isolation::Mode::Off,
                 lines: &lines_off,
                 temporary_agent_ids: &temporary_agent_ids,
+                management_devices: &BTreeSet::new(),
                 gateway_capable_agent_ids: &gateway_capable,
                 public_ingress_edges: &empty_ingress,
                 revision: 7,
@@ -1756,6 +1800,7 @@ mod tests {
                 iso: business_isolation::Mode::Off,
                 lines: &lines_off,
                 temporary_agent_ids: &temporary_agent_ids,
+                management_devices: &BTreeSet::new(),
                 gateway_capable_agent_ids: &gateway_capable,
                 public_ingress_edges: &empty_ingress,
                 revision: 7,
@@ -1869,6 +1914,7 @@ mod tests {
             iso: business_isolation::Mode::Enforce,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_ingress,
             revision: 9,
@@ -1897,6 +1943,7 @@ mod tests {
             iso: business_isolation::Mode::Enforce,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_ingress,
             revision: 9,
@@ -1925,6 +1972,7 @@ mod tests {
             iso: business_isolation::Mode::Enforce,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_ingress,
             revision: 9,
@@ -2030,6 +2078,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: lines_off,
             temporary_agent_ids,
+            management_devices: BTreeSet::new(),
             gateway_capable_agent_ids: HashSet::from([agent_id_of(&gw_ok)]),
             public_ingress_edges: HashMap::new(),
             reach,
@@ -2054,6 +2103,43 @@ mod tests {
         let admin_views = snap.visible_endpoints_for(&svc, None);
         assert!(admin_views[0].online && admin_views[0].gateway_capable);
         assert!(!admin_views[1].online && !admin_views[1].gateway_capable);
+
+        // Manager protection follows the physical gateway, including for
+        // consumers with the same owner and designated public ingress edges.
+        assert!(snap.agent_endpoints(&svc, None).is_some());
+        snap.management_devices.insert(agent_id_of(&gw_ok));
+        assert!(snap.agent_endpoints(&svc, None).is_none());
+        assert_eq!(snap.visible_endpoints_for(&svc, None).len(), 2);
+        assert!(snap.agent_endpoints(&svc, Some(&gw_ok)).is_some());
+        snap.public_ingress_edges.insert(
+            svc.id.unwrap(),
+            vec![(consumer.id.unwrap(), consumer.overlay_ip.clone())],
+        );
+        let ServerMsg::OverlayServiceMap { services, .. } =
+            snap.compile_for_node(&consumer).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(services.is_empty());
+        assert!(
+            snap.visible_endpoints_for(&svc, Some(&consumer))
+                .iter()
+                .all(|b| b.gateway_node_id != gw_ok.id.unwrap())
+        );
+        let ServerMsg::OverlayServiceMap { services, .. } = snap.compile_for_node(&gw_ok).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(services[0].allowed_source_ips, [gw_ok.overlay_ip.clone()]);
+        snap.public_ingress_edges.clear();
+        snap.management_devices.insert(agent_id_of(&consumer));
+        let ServerMsg::OverlayServiceMap { services, .. } =
+            snap.compile_for_node(&consumer).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(services[0].endpoints[0].gateway_node_id, gw_ok.id.unwrap());
+        snap.management_devices.clear();
 
         // Simulate `gw_ok` downgrading (`supports_service_gateway = false`):
         snap.gateway_capable_agent_ids.clear();
@@ -2175,6 +2261,7 @@ mod tests {
             iso: business_isolation::Mode::Enforce,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &ingress_edges,
             revision: 12,
@@ -2209,6 +2296,7 @@ mod tests {
             iso: business_isolation::Mode::Enforce,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &ingress_edges,
             revision: 12,
@@ -2240,6 +2328,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &ingress_edges,
             revision: 12,
@@ -2272,6 +2361,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_edges,
             revision: 13,
@@ -2357,6 +2447,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_edges,
             revision: 14,
@@ -2386,6 +2477,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &temporary_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_edges,
             revision: 14,
@@ -2477,6 +2569,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &restricted_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_edges,
             revision: 15,
@@ -2502,6 +2595,7 @@ mod tests {
             iso: business_isolation::Mode::Off,
             lines: &lines,
             temporary_agent_ids: &restricted_agent_ids,
+            management_devices: &BTreeSet::new(),
             gateway_capable_agent_ids: &gateway_capable,
             public_ingress_edges: &empty_edges,
             revision: 15,

@@ -402,7 +402,16 @@ pub fn peer_authority_narrowed(old: &NetmapPeer, new: &NetmapPeer) -> bool {
     if !old.backbone_only && new.backbone_only {
         return true;
     }
-    if !old.reply_only_peer && new.reply_only_peer {
+    // The initiating side can lose a fast lane or control endpoint without
+    // any change to its own ingress rules. Persist that withdrawal immediately.
+    if (old.supports_p2pctl && !new.supports_p2pctl)
+        || (old.kwg_pubkey.is_some() && new.kwg_pubkey.is_none())
+    {
+        return true;
+    }
+    if new.reply_only_peer
+        && (!old.reply_only_peer || (old.allow_routed_replies && !new.allow_routed_replies))
+    {
         return true;
     }
     if new.origin_exposure_epoch.unwrap_or(0) > old.origin_exposure_epoch.unwrap_or(0) {
@@ -663,6 +672,7 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -974,7 +984,35 @@ mod tests {
         let mut peer_ro = peer_normal.clone();
         peer_ro.reply_only_peer = true;
         assert!(peer_authority_narrowed(&peer_normal, &peer_ro));
-        assert!(delta_is_authority_reducing(&old_map, &[peer_ro], &[]));
+        assert!(delta_is_authority_reducing(
+            &old_map,
+            std::slice::from_ref(&peer_ro),
+            &[]
+        ));
+
+        let mut routed = peer_ro.clone();
+        routed.allow_routed_replies = true;
+        let routed_map = HashMap::from([(routed.node_id, routed.clone())]);
+        let guest_map = HashMap::from([(peer_ro.node_id, peer_ro.clone())]);
+        assert!(is_authority_reducing(
+            &net_normal,
+            &routed_map,
+            &net_normal,
+            &guest_map
+        ));
+        assert!(delta_is_authority_reducing(
+            &routed_map,
+            std::slice::from_ref(&peer_ro),
+            &[]
+        ));
+        assert!(!peer_authority_narrowed(&peer_ro, &routed));
+
+        let mut fast = peer_normal.clone();
+        fast.kwg_pubkey = Some("key".into());
+        assert!(peer_authority_narrowed(&fast, &peer_normal));
+        let mut controller = peer_normal.clone();
+        controller.supports_p2pctl = true;
+        assert!(peer_authority_narrowed(&controller, &peer_normal));
 
         let mut peer_ep1 = peer_normal.clone();
         peer_ep1.origin_exposure_epoch = Some(1);

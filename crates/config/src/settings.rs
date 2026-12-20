@@ -1241,6 +1241,10 @@ pub struct AccountApprovalSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AuthSettings {
+    /// Optional deployment-bound map of owners to management organizations
+    /// and source devices. Missing means strictly tenant-local grants.
+    #[serde(default)]
+    pub management_domain: Option<String>,
     #[serde(default)]
     pub account_approval: AccountApprovalSettings,
     /// X17 browser-approved native SSH authorization endpoints only. Default
@@ -1304,6 +1308,7 @@ impl Default for AuthSettings {
     fn default() -> Self {
         Self {
             auto_verify: false,
+            management_domain: None,
             account_approval: AccountApprovalSettings::default(),
             native_share_ssh_authorization_enabled: false,
             native_device_login_enabled: false,

@@ -9930,6 +9930,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         let base = mk(
@@ -10352,6 +10353,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -10559,6 +10561,7 @@ mod tests {
             kwg_ip: None,
                 backbone_only: false,
                 reply_only_peer: false,
+                allow_routed_replies: false,
                 origin_exposure_epoch: None,
             },
         );
@@ -13864,6 +13867,7 @@ mod tests {
             kwg_ip: None,
                 backbone_only: false,
                 reply_only_peer: false,
+                allow_routed_replies: false,
                 origin_exposure_epoch: None,
             }
         }
@@ -14135,6 +14139,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -14800,6 +14805,7 @@ mod tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
 
@@ -15197,6 +15203,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -15381,6 +15388,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         let strs: Vec<String> = exit_peer_allowed_ips(&exit)
@@ -17648,6 +17656,7 @@ mod org_upgrade_tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }
@@ -18928,6 +18937,7 @@ mod org_upgrade_tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         let mk_net = |rev: u64| OverlayNetworkInfo {
@@ -19440,6 +19450,7 @@ mod org_upgrade_tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
         let peer_revoked = NetmapPeer {
@@ -19475,6 +19486,7 @@ mod org_upgrade_tests {
             kwg_port: None,
             kwg_ip: None,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         };
 
@@ -20294,6 +20306,7 @@ mod org_upgrade_tests {
                 kwg_ip: None,
                 backbone_only: false,
                 reply_only_peer: false,
+                allow_routed_replies: false,
                 origin_exposure_epoch: None,
             },
         );

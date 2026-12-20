@@ -13,10 +13,11 @@ use meshharbor_services::dao::base::DaoError;
 
 use crate::{Core, error::ApiError, extractors::auth::AuthUser};
 
-/// True when `user_id` is in the platform-operator allowlist
-/// (`MESHHARBOR__STATS__PLATFORM_ADMINS`).
+/// Managed deployments require a separately confirmed, explicitly selected
+/// platform request. A personal session has no implicit operator role.
 pub fn is_platform_admin(core: &Core, user_id: ObjectId) -> bool {
     core.platform_admins.contains(&user_id)
+        && (core.settings.auth.management_domain.is_none() || crate::grants::platform::active_for(user_id))
 }
 
 /// Pure check that a tenant row exists and is active (neither soft-deleted nor

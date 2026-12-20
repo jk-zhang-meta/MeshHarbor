@@ -426,7 +426,7 @@ async fn trusted_login_binds_an_existing_own_device_without_reopening_service_ve
     .bind(format!("test-code-hash-{}", linked_id.to_hex()))
     .bind(access_until)
     .bind(now)
-    .bind(json!([{"agent_id": primary_id.to_hex(), "tenant_id": tenant_id.to_hex()}]))
+    .bind(json!([{"agent_id": primary_id.to_hex(), "tenant_id": tenant_id.to_hex(), "linked_at": now}]))
     .execute(app.db.pool())
     .await
     .unwrap();

@@ -141,7 +141,7 @@ pub(crate) async fn authorization_policy(
     tokio::time::timeout(Duration::from_secs(3),async {
         let access=authorize_grant(&state.core,user,grant,DeviceShareOperation::Ssh).await?;
         let a=&access.agent;
-        let source = grants::access(&state.core, a.tenant_id, user, None, access.grant.device_id).await;
+        let source = grants::share_ceiling(&state.core, user, &access).await;
         if !source.allows(Capability::Ssh) {
             return Err(grants::denied());
         }

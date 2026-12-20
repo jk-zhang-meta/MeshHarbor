@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Optional, deployment-pinned trust for separately owned organizations.
+//! Owners cannot add links in the grant editor. Ordinary membership, network
+//! access and inventory are never inherited by a share recipient.
+use super::*;
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Domain {
+    administrator: ObjectId,
+    homes: BTreeMap<ObjectId, Home>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Home {
+    tenant: ObjectId,
+    devices: BTreeSet<ObjectId>,
+}
+
+pub(super) struct Link {
+    pub home: ObjectId,
+    owner: Option<ObjectId>,
+    devices: BTreeSet<ObjectId>,
+}
+
+impl Link {
+    pub async fn valid(
+        &self,
+        core: &Core,
+        target: ObjectId,
+        actor: ObjectId,
+        source: ObjectId,
+    ) -> bool {
+        self.devices.contains(&source)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
+                 WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
+                 AND t.id=$3 AND NOT t.is_archived AND t.deleted_at IS NULL
+                 AND ($4::text IS NULL OR (t.owner_id=$4 AND EXISTS (
+                     SELECT 1 FROM management_grants g WHERE g.tenant_id=t.id))))",
+            )
+            .bind(self.home)
+            .bind(actor)
+            .bind(target)
+            .bind(self.owner)
+            .fetch_one(core.db.pool())
+            .await
+            .unwrap_or(false)
+    }
+}
+
+fn domain(core: &Core) -> Result<Option<Domain>, ApiError> {
+    let Some(raw) = core.settings.auth.management_domain.as_deref() else {
+        return Ok(None);
+    };
+    let d: Domain = serde_json::from_str(raw).map_err(|_| denied())?;
+    let mut tenants = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    if !core.platform_admins.contains(&d.administrator)
+        || !d.homes.contains_key(&d.administrator)
+        || !d.homes.values().all(|h| {
+            tenants.insert(h.tenant)
+                && !h.devices.is_empty()
+                && h.devices.iter().all(|id| sources.insert(*id))
+        })
+    {
+        return Err(denied());
+    }
+    Ok(Some(d))
+}
+
+pub(super) fn managed(core: &Core, tid: ObjectId) -> Result<bool, ApiError> {
+    Ok(domain(core)?.is_some_and(|d| d.homes.values().any(|h| h.tenant == tid)))
+}
+
+/// Direct operator access only applies with a pinned home source and a live
+/// destination. A recipient always needs a separate, named device grant.
+/// The latter must already have passed the device-share PDP.
+pub(super) fn link(
+    core: &Core,
+    target: ObjectId,
+    actor: ObjectId,
+    shared_by: Option<ObjectId>,
+) -> Result<Option<Link>, ApiError> {
+    let Some(mut d) = domain(core)? else {
+        return Ok(None);
+    };
+    let Some(home) = d.homes.remove(&actor) else {
+        return Ok(None);
+    };
+    if home.tenant == target {
+        return Ok(None);
+    }
+    let owner = d
+        .homes
+        .iter()
+        .find_map(|(&id, h)| (h.tenant == target).then_some(id));
+    match shared_by {
+        None if actor == d.administrator => (),
+        Some(sharer) if Some(sharer) == owner => (),
+        _ if owner.is_none() => return Ok(None),
+        _ => return Err(denied()),
+    }
+    Ok(Some(Link {
+        home: home.tenant,
+        owner,
+        devices: home.devices,
+    }))
+}
+
+/// Resolve a direct administrator's proof scope from server configuration.
+/// A browser-supplied destination can never choose the source authority.
+pub fn authority_tenant(
+    core: &Core,
+    target: ObjectId,
+    actor: ObjectId,
+) -> Result<ObjectId, ApiError> {
+    Ok(link(core, target, actor, None)?.map_or(target, |link| link.home))
+}
+
+/// Destination protection is independent of a manager's online status. A
+/// stale tenant pin fails closed rather than turning its devices into peers.
+pub async fn management_devices(
+    core: &Core,
+    tid: ObjectId,
+) -> Result<Option<BTreeSet<ObjectId>>, ApiError> {
+    let Some(d) = domain(core)? else {
+        return Ok(None);
+    };
+    let Some((owner, home)) = d.homes.into_iter().find(|(_, h)| h.tenant == tid) else {
+        return Ok(None);
+    };
+    let valid = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND NOT is_archived AND deleted_at IS NULL)"
+    ).bind(tid).bind(owner).fetch_one(core.db.pool()).await.map_err(unavailable)?;
+    if !valid {
+        return Err(denied());
+    }
+    Ok(Some(home.devices))
+}
+
+pub(super) fn administrator(core: &Core, actor: ObjectId) -> Result<Option<ObjectId>, ApiError> {
+    Ok(domain(core)?
+        .filter(|d| actor == d.administrator)
+        .map(|d| d.homes[&actor].tenant))
+}
+
+pub(super) fn pinned(core: &Core, home: ObjectId, actor: ObjectId, source: ObjectId) -> bool {
+    domain(core).is_ok_and(|d| {
+        d.is_some_and(|d| {
+            d.homes
+                .get(&actor)
+                .is_some_and(|h| h.tenant == home && h.devices.contains(&source))
+        })
+    })
+}

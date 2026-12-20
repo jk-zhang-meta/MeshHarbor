@@ -87,7 +87,7 @@ fn build_cors_layer(origins: &[String], frontend_url: &str) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT, axum::http::HeaderName::from_static(meshharbor_core::grants::platform::HEADER)])
         .allow_credentials(true)
 }
 
@@ -296,6 +296,9 @@ pub fn build_router(state: AppState) -> Router {
     // Compose API
     let api = Router::new()
         .route("/capabilities", get(routes::capabilities::get))
+        .route("/platform/access", get(routes::platform_access::get)
+            .post(routes::platform_access::confirm)
+            .delete(routes::platform_access::leave))
         .route("/cluster/status", get(routes::cluster::status))
         .nest("/auth", auth_routes)
         .nest("/user", user_routes)
@@ -417,8 +420,8 @@ pub fn build_router(state: AppState) -> Router {
 
     let rate_limited_api = Router::new()
         .nest("/api", api)
-        .layer(axum::middleware::from_fn(
-            meshharbor_core::grants::scope_browser,
+        .layer(axum::middleware::from_fn_with_state(
+            state.core.clone(), meshharbor_core::grants::scope_browser,
         ))
         .layer(axum::middleware::from_fn_with_state(
             api_rate_limit_state,

@@ -37,6 +37,10 @@ impl Access {
             bits: 0,
         }
     }
+    pub(super) fn applications_only(mut self) -> Self {
+        self.bits &= !(1 << Capability::Manage as u16 | 1 << Capability::Share as u16);
+        self
+    }
     pub fn revision(self) -> Option<i64> {
         self.revision
     }
@@ -246,16 +250,32 @@ impl Policy {
         source: ObjectId,
         destination: ObjectId,
         revision: i64,
+        hit: impl FnMut(usize, &Grant),
+    ) -> Access {
+        self.decide(actor, source, Some(destination), revision, hit)
+    }
+
+    // A foreign target is never matched against a local device or tag.
+    // Only an explicit all-device rule can authorize a linked scope.
+    pub(super) fn decide(
+        &self,
+        actor: ObjectId,
+        source: ObjectId,
+        destination: Option<ObjectId>,
+        revision: i64,
         mut hit: impl FnMut(usize, &Grant),
     ) -> Access {
         let mut decision = Access::deny(revision);
         let tagged = self.tags.values().any(|devices| devices.contains(&source));
-        let dst_device = format!("device:{destination}");
+        let dst_device = destination.map(|id| format!("device:{id}"));
         for (index, rule) in self.grants.iter().enumerate() {
             if self.source_matches(rule, actor, source, tagged)
-                && rule.dst.iter().any(|s| {
-                    s == &dst_device || s == "autogroup:devices" || self.matches_tag(s, destination)
-                })
+                && (rule.dst.contains("autogroup:devices")
+                    || destination.is_some_and(|id| {
+                        rule.dst
+                            .iter()
+                            .any(|s| Some(s) == dst_device.as_ref() || self.matches_tag(s, id))
+                    }))
             {
                 for cap in &rule.app {
                     decision.bits |= 1 << *cap as u16;

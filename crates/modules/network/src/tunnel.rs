@@ -40,6 +40,7 @@ use meshharbor_remote_control::{
         RejectKind, ServerMsg,
     },
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
@@ -730,6 +731,15 @@ impl Originator {
             Principal::TunnelClient(_) => None,
         }
     }
+    fn node_ref(&self) -> NodeRef {
+        match self.principal {
+            Principal::TunnelClient(tunnel_client_id) => NodeRef::TunnelClient { tunnel_client_id },
+            Principal::Agent(agent_id) | Principal::Session { agent_id, .. } => {
+                NodeRef::Agent { agent_id }
+            }
+        }
+    }
+
     /// Stable id for log lines, regardless of principal kind.
     fn log_id(&self) -> ObjectId {
         match self.principal {
@@ -737,6 +747,28 @@ impl Originator {
             | Principal::Agent(id)
             | Principal::Session { agent_id: id, .. } => id,
         }
+    }
+}
+
+fn management_target_denied(
+    devices: &BTreeSet<ObjectId>,
+    origin: &NodeRef,
+    target: ObjectId,
+) -> bool {
+    devices.contains(&target) && !crate::overlay::is_management_device(devices, origin)
+}
+
+async fn management_tunnel_refusal(
+    state: &NetworkState,
+    orig: &Originator,
+    target: ObjectId,
+) -> Option<&'static str> {
+    match meshharbor_core::grants::management_devices(&state.core, orig.tenant_id).await {
+        Ok(Some(devices)) if management_target_denied(&devices, &orig.node_ref(), target) => {
+            Some("management_device_protected")
+        }
+        Err(_) => Some("management_direction_unverified"),
+        _ => None,
     }
 }
 
@@ -815,6 +847,21 @@ async fn handle_tunnel_open(
                 session_id: None,
                 code: "agent_unavailable".into(),
                 message: "agent is quarantined or deleted".into(),
+                open_nonce: open_nonce.clone(),
+            },
+        )
+        .await;
+        return None;
+    }
+
+    // Enforce before transport setup or a rehome can affect the target.
+    if let Some(reason) = management_tunnel_refusal(state, orig, agent_id).await {
+        send_msg(
+            &orig.outbound_tx,
+            ServerMsg::Error {
+                session_id: None,
+                code: reason.into(),
+                message: "tunnel direction is not authorized".into(),
                 open_nonce: open_nonce.clone(),
             },
         )
@@ -904,7 +951,7 @@ async fn handle_tunnel_open(
     // auth already gated it at connect and the Hub closes a deleted
     // agent's socket, but re-checking at the origination entry point stops
     // a mid-session quarantine from spawning a fresh tunnel.
-    if let Principal::Agent(origin_id) = orig.principal {
+    if let Some(origin_id) = orig.origin_agent_id() {
         let origin_contained = match meshharbor_core::containment::is_agent_contained(
             &state.core,
             origin_id,
@@ -956,14 +1003,7 @@ async fn handle_tunnel_open(
     // carrier: the two devices must be in one zone (#21). Only management
     // traffic to the center itself is exempt. No cross-border line applies: a
     // line is an overlay org-relay session, which this tunnel never rides.
-    let origin_ref = match orig.principal {
-        Principal::TunnelClient(id) => NodeRef::TunnelClient {
-            tunnel_client_id: id,
-        },
-        Principal::Agent(id) | Principal::Session { agent_id: id, .. } => {
-            NodeRef::Agent { agent_id: id }
-        }
-    };
+    let origin_ref = orig.node_ref();
     let verified_eligibility_gen = tunnel_eligibility_generation(state);
     if crate::business_isolation::refuses_parties(
         state,
@@ -1426,14 +1466,7 @@ async fn handle_forward_request(
         .get(&s.tunnel_session_id)
         .map(|e| e.value().3);
     if verified_gen != Some(cur_gen) {
-        let origin_ref = match orig.principal {
-            Principal::TunnelClient(id) => NodeRef::TunnelClient {
-                tunnel_client_id: id,
-            },
-            Principal::Agent(id) | Principal::Session { agent_id: id, .. } => {
-                NodeRef::Agent { agent_id: id }
-            }
-        };
+        let origin_ref = orig.node_ref();
         if crate::business_isolation::refuses_parties(
             state,
             (orig.tenant_id, &origin_ref),
@@ -1483,7 +1516,7 @@ async fn handle_forward_request(
     // to the inviter; it originates none. As a TARGET it takes flows from
     // the inviter (or a member of one of the invitation's roles) only.
     // Fails CLOSED on an unreadable store, independently of the issuance flag.
-    if let Some(why) = temporary_flow_refusal(state, s, orig).await {
+    if let Some(why) = device_flow_refusal(state, s, orig).await {
         audit_tcp_reject(
             state,
             s,
@@ -2488,7 +2521,15 @@ pub async fn reconcile_tunnel_sessions(state: &NetworkState, tenant_id: ObjectId
         );
         return false;
     }
-    if iso == crate::business_isolation::Mode::Off && !topo.has_network_zones() {
+    let devices = match meshharbor_core::grants::management_devices(&state.core, tenant_id).await {
+        Ok(devices) => devices.unwrap_or_default(),
+        Err(e) => {
+            warn!(%tenant_id, %e, "tunnel reconcile: management direction unverified");
+            return false;
+        }
+    };
+    let check_zones = iso != crate::business_isolation::Mode::Off || topo.has_network_zones();
+    if !check_zones && devices.is_empty() {
         return true;
     }
     let active: Vec<(ObjectId, ObjectId, NodeRef, ObjectId)> = state
@@ -2501,14 +2542,16 @@ pub async fn reconcile_tunnel_sessions(state: &NetworkState, tenant_id: ObjectId
         let target_ref = NodeRef::Agent {
             agent_id: target_agent_id,
         };
-        if !crate::business_isolation::refuses_parties_with_lines(
-            state,
-            &topo,
-            (orig_tid, &orig_ref),
-            (orig_tid, &target_ref),
-            "tunnel_reconcile",
-        )
-        .await
+        if !management_target_denied(&devices, &orig_ref, target_agent_id)
+            && (!check_zones
+                || !crate::business_isolation::refuses_parties_with_lines(
+                    state,
+                    &topo,
+                    (orig_tid, &orig_ref),
+                    (orig_tid, &target_ref),
+                    "tunnel_reconcile",
+                )
+                .await)
         {
             continue;
         }
@@ -2699,19 +2742,17 @@ pub fn ws_upgrade_tunnel_client(
     })
 }
 
-/// Why a flow touching a temporary device is refused, or `None` to go on.
-async fn temporary_flow_refusal(
+/// Revalidate each TCP/UDP flow, even on an already-open tunnel.
+async fn device_flow_refusal(
     state: &NetworkState,
     s: &TunnelSession,
     orig: &Originator,
 ) -> Option<&'static str> {
     use meshharbor_mod_fleet::device_invite::grant_for_agent;
-    let origin_agent = match orig.principal {
-        Principal::Agent(id) => Some(id),
-        Principal::Session { agent_id, .. } => Some(agent_id),
-        Principal::TunnelClient(_) => None,
-    };
-    if let Some(id) = origin_agent {
+    if let Some(reason) = management_tunnel_refusal(state, orig, s.agent_id).await {
+        return Some(reason);
+    }
+    if let Some(id) = orig.origin_agent_id() {
         match grant_for_agent(&state.fleet, id).await {
             Ok(None) => {}
             Ok(Some(_)) => return Some("temporary_device_origin"),
@@ -2765,6 +2806,50 @@ async fn temporary_flow_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_direction_tunnel_uses_device_identity_for_every_principal() {
+        let manager = ObjectId::new();
+        let target = ObjectId::new();
+        let ordinary = ObjectId::new();
+        let devices = BTreeSet::from([manager, target]);
+        let (outbound_tx, _rx) = mpsc::channel(1);
+        let mut orig = Originator {
+            principal: Principal::Agent(manager),
+            tenant_id: ObjectId::new(),
+            owner_user_id: ObjectId::new(),
+            client_version: String::new(),
+            client_os: OsKind::Linux,
+            outbound_tx,
+            dialed_tid: None,
+            conn_established_ms: 0,
+        };
+        for (source, blocked) in [
+            (Principal::Agent(manager), false),
+            (Principal::Agent(ordinary), true),
+            (
+                Principal::Session {
+                    session_id: manager,
+                    agent_id: ordinary,
+                },
+                true,
+            ),
+            (
+                Principal::Session {
+                    session_id: ordinary,
+                    agent_id: manager,
+                },
+                false,
+            ),
+            (Principal::TunnelClient(manager), true),
+        ] {
+            orig.principal = source;
+            let origin = orig.node_ref();
+            assert_eq!(management_target_denied(&devices, &origin, target), blocked);
+            assert!(!management_target_denied(&devices, &origin, ordinary));
+            assert!(!management_target_denied(&BTreeSet::new(), &origin, target));
+        }
+    }
 
     #[test]
     fn authority_cannot_upgrade_an_old_token_to_the_current_generation() {

@@ -195,6 +195,7 @@ mod tests {
             kwg_ip: None,
             backbone_only: false,
             reply_only_peer: false,
+            allow_routed_replies: false,
             origin_exposure_epoch: None,
         }
     }

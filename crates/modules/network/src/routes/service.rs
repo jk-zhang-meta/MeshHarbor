@@ -576,10 +576,9 @@ pub async fn list_self(
     let mut rows = Vec::new();
 
     for svc in &snapshot.services {
-        let endpoints = snapshot.visible_endpoints_for(svc, viewer);
-        if viewer.is_some() && endpoints.is_empty() {
+        let Some(endpoints) = snapshot.agent_endpoints(svc, viewer) else {
             continue;
-        }
+        };
         let local_backend = caller_node_id
             .and_then(|nid| TenantServiceSnapshot::find_backend_target_for_node(svc, nid))
             .or_else(|| {
@@ -641,10 +640,9 @@ pub async fn get_self(
         .find(|s| s.name == name)
         .ok_or_else(|| ApiError::NotFound(format!("service '{name}' not found")))?;
 
-    let endpoints = snapshot.visible_endpoints_for(svc, maybe_node.as_ref());
-    if maybe_node.is_some() && endpoints.is_empty() {
-        return Err(ApiError::NotFound(format!("service '{name}' not found")));
-    }
+    let endpoints = snapshot
+        .agent_endpoints(svc, maybe_node.as_ref())
+        .ok_or_else(|| ApiError::NotFound(format!("service '{name}' not found")))?;
 
     Ok(Json(ServiceDetailResponse {
         service_id: svc.id.map(|id| id.to_hex()).unwrap_or_default(),

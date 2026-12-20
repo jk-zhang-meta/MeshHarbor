@@ -2,13 +2,16 @@
 //! Additional, tenant-scoped admission ceiling for interactive management.
 //! A transport or platform role never supplies an initiating device.
 //! The absence of an enrolled policy is distinct from an unavailable decision.
+mod domain;
+pub use domain::{authority_tenant, management_devices};
 mod policy;
 #[cfg(test)]
 mod tests;
 pub use policy::{Access, Capability, Check, Inventory, Policy};
 mod claims;
 pub mod pairing;
-pub use claims::{recheck, stamp, stamp_ssh_session};
+pub mod platform;
+pub use claims::{ClaimKind, claim_kind, recheck, stamp, stamp_ssh_session};
 
 use crate::{ApiError, Core};
 use meshharbor_db::sqlx::{self, types::Json};
@@ -17,7 +20,11 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 /// Never serialized to a controller frame or accepted as a caller-supplied ID.
 #[derive(Clone)]
-pub struct BrowserProof(Arc<BTreeMap<ObjectId, String>>);
+pub struct BrowserProof(
+    Arc<BTreeMap<ObjectId, String>>,
+    Option<String>,
+    Option<(ObjectId, i64)>,
+);
 tokio::task_local! { static BROWSER: Option<BrowserProof>; }
 
 pub fn current_browser() -> Option<BrowserProof> {
@@ -31,16 +38,26 @@ pub async fn with_browser<T>(browser: Option<BrowserProof>, future: impl Future<
 /// The proof one pairing token carries for its organization. A lookup key
 /// only: every use still resolves the live pairing row and current grant.
 pub fn browser_for_token(tid: ObjectId, token: &str) -> BrowserProof {
-    BrowserProof(Arc::new([(tid, pairing::digest(token))].into()))
+    BrowserProof(Arc::new([(tid, pairing::digest(token))].into()), None, None)
 }
 
 pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserProof> {
     let mut proofs = BTreeMap::new();
+    let mut platform_cookie = None;
     for raw in headers.get_all(axum::http::header::COOKIE) {
         for field in raw.to_str().ok()?.split(';') {
             let Some((name, value)) = field.trim().split_once('=') else {
                 continue;
             };
+            if name == platform::COOKIE {
+                if value.len() != 64
+                    || !value.bytes().all(|c| c.is_ascii_hexdigit())
+                    || platform_cookie.replace(pairing::digest(value)).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
             let Some(suffix) = name.strip_prefix(pairing::COOKIE_PREFIX) else {
                 continue;
             };
@@ -59,7 +76,7 @@ pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserPr
             }
         }
     }
-    (!proofs.is_empty()).then(|| BrowserProof(Arc::new(proofs)))
+    (!proofs.is_empty()).then(|| BrowserProof(Arc::new(proofs), platform_cookie, None))
 }
 
 fn current_digest(tid: ObjectId) -> Option<String> {
@@ -67,10 +84,32 @@ fn current_digest(tid: ObjectId) -> Option<String> {
 }
 
 pub async fn scope_browser(
+    axum::extract::State(core): axum::extract::State<Core>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    with_browser(browser_from_headers(req.headers()), next.run(req)).await
+    use crate::extractors::auth::VerifiedClaims;
+    use axum::response::IntoResponse;
+    let browser = browser_from_headers(req.headers());
+    let view = req.headers().get_all(platform::HEADER);
+    if view.iter().next().is_none() || req.uri().path() == "/api/platform/access" {
+        return with_browser(browser, next.run(req)).await;
+    }
+    if view.iter().count() != 1 || view.iter().next().is_none_or(|v| v != "platform") {
+        return denied().into_response();
+    }
+    let Some(actor) = req
+        .extensions()
+        .get::<VerifiedClaims>()
+        .and_then(VerifiedClaims::user_claims)
+        .and_then(|claims| ObjectId::parse_str(&claims.sub).ok())
+    else {
+        return denied().into_response();
+    };
+    let Ok(verified) = platform::activate(&core, actor, browser).await else {
+        return denied().into_response();
+    };
+    with_browser(Some(verified), next.run(req)).await
 }
 
 pub fn unavailable(_: sqlx::Error) -> ApiError {
@@ -94,6 +133,9 @@ pub async fn load(core: &Core, tid: ObjectId) -> Result<Option<(i64, Policy)>, A
 }
 
 pub async fn configured(core: &Core, tid: ObjectId) -> bool {
+    if domain::managed(core, tid).unwrap_or(true) {
+        return true;
+    }
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM management_grants WHERE tenant_id = $1)")
         .bind(tid)
         .fetch_one(core.db.pool())
@@ -127,43 +169,112 @@ pub async fn access(
     origin: Option<ObjectId>,
     target: ObjectId,
 ) -> Access {
-    let (revision, policy) = match load(core, tid).await {
+    check(core, tid, actor, origin, Some(target), None).await
+}
+
+/// This is an additional source ceiling on an already authorized share.
+/// Its decision is never a membership, a grant to a different device, or
+/// permission to ask for capabilities beyond the live share.
+pub async fn share_ceiling(
+    core: &Core,
+    actor: ObjectId,
+    access: &crate::device_share::SharedDeviceAccess,
+) -> Access {
+    let grant = &access.grant;
+    if grant.recipient_user_id != actor
+        || grant.tenant_id != access.agent.tenant_id
+        || grant.owner_user_id != access.agent.owner_user_id
+        || Some(grant.device_id) != access.agent.id
+        || !grant.live_at(now_ms_truncated())
+    {
+        return Access::deny(-1);
+    }
+    check(
+        core,
+        grant.tenant_id,
+        actor,
+        None,
+        Some(grant.device_id),
+        Some(grant.owner_user_id),
+    )
+    .await
+}
+
+async fn check(
+    core: &Core,
+    tid: ObjectId,
+    actor: ObjectId,
+    origin: Option<ObjectId>,
+    target: Option<ObjectId>,
+    shared_by: Option<ObjectId>,
+) -> Access {
+    let Ok(link) = domain::link(core, tid, actor, shared_by) else {
+        return Access::deny(-1);
+    };
+    let home = link.as_ref().map_or(tid, |l| l.home);
+    let (revision, policy) = match load(core, home).await {
         Ok(Some(value)) => value,
-        Ok(None) => return Access::LEGACY,
-        Err(_) => return Access::deny(-1),
+        Ok(None) if link.is_none() && matches!(domain::managed(core, tid), Ok(false)) => {
+            return Access::LEGACY;
+        }
+        _ => return Access::deny(-1),
     };
     let source = match origin {
         Some(id) => id,
-        None => match pairing::resolve(core, tid, actor, revision).await {
+        None => match pairing::resolve(core, home, actor, revision).await {
             Some((id, _)) => id,
             None => return Access::deny(revision),
         },
     };
-    let target_live: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)"
-    ).bind(target).bind(tid).fetch_one(core.db.pool()).await.unwrap_or(false);
-    if !target_live || !live_source(core, tid, actor, source).await {
+    if let Some(id) = target {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)"
+        ).bind(id).bind(tid).fetch_one(core.db.pool()).await.unwrap_or(false);
+        if !live {
+            return Access::deny(revision);
+        }
+    }
+    if !live_source(core, home, actor, source).await {
         return Access::deny(revision);
     }
-    policy.evaluate(actor, source, target, revision, |_, _| {})
+    let pinned = domain::pinned(core, home, actor, source);
+    // In a managed home a source cannot acquire device administration by
+    // changing its local policy or by being listed under an equivalent tag.
+    if matches!(domain::managed(core, home), Ok(true)) && !pinned {
+        if target.is_none()
+            || link.is_some()
+            || management_devices(core, tid).await.map_or(true, |ids| {
+                ids.is_some_and(|ids| target.is_some_and(|id| ids.contains(&id)))
+            })
+        {
+            return Access::deny(revision);
+        }
+        return policy
+            .evaluate(actor, source, target.unwrap_or(source), revision, |_, _| {})
+            .applications_only();
+    }
+    if let Some(link) = link {
+        if origin.is_none() && shared_by.is_none() && !platform::still_active(core, actor).await {
+            return Access::deny(revision);
+        }
+        if !policy.can_pair(actor, source) || !link.valid(core, tid, actor, source).await {
+            return Access::deny(revision);
+        }
+        let ceiling = policy.decide(actor, source, None, revision, |_, _| {});
+        if shared_by.is_none() && !ceiling.allows(Capability::Manage) {
+            return Access::deny(revision);
+        }
+        return ceiling;
+    }
+    policy.evaluate(actor, source, target.unwrap_or(source), revision, |_, _| {})
 }
 
-/// Administrative changes spanning a tenant require a management grant to
-/// the caller's own approved device as well as the route's prior roles.
+/// Administrative changes spanning a tenant require management authority
+/// from an approved browser in addition to the route's prior roles.
 pub async fn can_manage(core: &Core, tid: ObjectId, actor: ObjectId) -> bool {
-    match load(core, tid).await {
-        Ok(None) => true,
-        Ok(Some((revision, policy))) => {
-            let Some((source, _)) = pairing::resolve(core, tid, actor, revision).await else {
-                return false;
-            };
-            live_source(core, tid, actor, source).await
-                && policy
-                    .evaluate(actor, source, source, revision, |_, _| {})
-                    .allows(Capability::Manage)
-        }
-        Err(_) => false,
-    }
+    check(core, tid, actor, None, None, None)
+        .await
+        .allows(Capability::Manage)
 }
 
 pub async fn require_manage(core: &Core, tid: ObjectId, actor: ObjectId) -> Result<(), ApiError> {

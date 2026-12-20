@@ -64,6 +64,9 @@ pub struct WsParams {
     /// only for `role=agent`; checked by the fleet module before anything reads the origin.
     #[serde(default)]
     pub entry: Option<String>,
+    /// Explicit user interface intent only. This carries no authority.
+    #[serde(default)]
+    pub view: Option<String>,
 }
 
 /// Validate a claimed affinity `tid` against a token-derived tenant id.

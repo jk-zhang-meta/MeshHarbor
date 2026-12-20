@@ -397,6 +397,10 @@
       "methods": "DELETE,GET,HEAD"
     },
     {
+      "path": "/api/platform/access",
+      "methods": "DELETE,GET,HEAD,POST"
+    },
+    {
       "path": "/api/public-ingress/edges",
       "methods": "GET,HEAD"
     },

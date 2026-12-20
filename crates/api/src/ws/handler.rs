@@ -71,7 +71,10 @@ pub async fn ws_upgrade(
             // Browser. Prefer the query token while older bundles are still
             // cached and still sending it; otherwise the session cookie.
             match params.token {
-                Some(t) => ws_upgrade_user(state, t, params.tid, headers, ws).await,
+                Some(_) if params.view.is_some() => {
+                    forbidden("platform view requires a browser session")
+                }
+                Some(t) => ws_upgrade_user(state, t, params.tid, false, headers, ws).await,
                 None => {
                     let Some(t) = session_cookie(&headers) else {
                         return unauthorized("no session");
@@ -91,7 +94,15 @@ pub async fn ws_upgrade(
                     if !origin_is_ours(&state, &headers) {
                         return forbidden("origin not permitted for cookie auth");
                     }
-                    ws_upgrade_user(state, t, params.tid, headers, ws).await
+                    ws_upgrade_user(
+                        state,
+                        t,
+                        params.tid,
+                        params.view.as_deref() == Some("platform"),
+                        headers,
+                        ws,
+                    )
+                    .await
                 }
             }
         }
@@ -140,6 +151,7 @@ async fn ws_upgrade_user(
     state: AppState,
     token: String,
     tid: Option<String>,
+    platform: bool,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -169,6 +181,15 @@ async fn ws_upgrade_user(
         return err.into_response();
     }
 
+    let mut browser = meshharbor_core::grants::browser_from_headers(&headers);
+    if platform {
+        let Ok(verified) =
+            meshharbor_core::grants::platform::activate(&state.core, user_id, browser).await
+        else {
+            return forbidden("platform confirmation required");
+        };
+        browser = Some(verified);
+    }
     // S6 — user JWTs carry no tenant claim, so a present `tid` is
     // validated against `tenant_members`. Rejecting a non-member claim
     // matters: `tid` is attacker-choosable in the URL, and accepting an
@@ -177,10 +198,13 @@ async fn ws_upgrade_user(
     // membership — but it would poison the co-location guarantee).
     if let Some(t) = &tid {
         let tenant_ok = match ObjectId::parse_str(t) {
-            Ok(tenant_oid) => meshharbor_core::guards::require_member_or_platform_admin(
-                &state.core,
-                tenant_oid,
-                user_id,
+            Ok(tenant_oid) => meshharbor_core::grants::with_browser(
+                browser.clone(),
+                meshharbor_core::guards::require_member_or_platform_admin(
+                    &state.core,
+                    tenant_oid,
+                    user_id,
+                ),
             )
             .await
             .is_ok(),
@@ -210,8 +234,6 @@ async fn ws_upgrade_user(
         state.settings.app.rate_limit_trusted_hops,
     );
     let analytics_tenant = tid.as_deref().and_then(|t| ObjectId::parse_str(t).ok());
-    let browser = meshharbor_core::grants::browser_from_headers(&headers);
-
     ws.max_message_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
@@ -316,7 +338,10 @@ async fn handle_socket(
                         // (zero DB queries per frame). Live revocation is driven
                         // instantaneously (<10 ms) by `control_cache.revocation_tx`
                         // and backed by the 5 s cache/reconciler watchdog below.
-                        if claims.exp <= chrono::Utc::now().timestamp() {
+                        if claims.exp <= chrono::Utc::now().timestamp()
+                            || (meshharbor_core::grants::platform::selected()
+                                && !meshharbor_core::grants::platform::still_active(&state.core,user_id).await)
+                        {
                             break;
                         }
                         handle_client_message(
@@ -374,7 +399,10 @@ async fn handle_socket(
                         }
                     }
                     _ = tick.tick() => {
-                        if admission_revoked(&state.core, &claims).await {
+                        if admission_revoked(&state.core, &claims).await
+                            || (meshharbor_core::grants::platform::selected()
+                                && !meshharbor_core::grants::platform::still_active(&state.core,user_id).await)
+                        {
                             return;
                         }
                     }

@@ -634,3 +634,551 @@ async fn management_grants_tenant_isolation_expiry_and_revisioned_service_handof
         .unwrap();
     assert!(!grants::recheck(core, tid, dest, Capability::Exec, "cmd-next").await);
 }
+
+#[tokio::test]
+async fn management_grants_managed_organizations_bind_cross_admin_to_personal_source() {
+    use meshharbor_db::sqlx;
+    let app = TestApp::spawn().await;
+    let primary = app.seed_tenant_users("platform-home").await;
+    let legacy = app.seed_tenant_users("unconfigured-org").await;
+    let legacy_host = enrol(&app, &legacy, "legacy-host").await;
+    let other = app.seed_tenant_users("managed-account").await;
+    let local = enrol(&app, &primary, "admin-personal").await;
+    let edge = enrol(&app, &primary, "admin-worker").await;
+    let mac = enrol(&app, &other, "personal-mac").await;
+    let target = enrol(&app, &other, "managed-worker").await;
+    for (org, src, dst) in [(&primary, &local, &edge), (&other, &mac, &target)] {
+        let mut p = policy(&org.admin.id, &src.agent_id, &dst.agent_id);
+        p["grants"][0]["app"] = json!(["manage", "exec", "ssh", "desktop_view", "files"]);
+        let r = app
+            .auth_put(
+                &format!("/api/tenant/{}/grants", org.tenant_id),
+                &org.admin.access_token,
+            )
+            .json(&json!({"revision":0,"policy":p}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let id = |s: &str| ObjectId::parse_str(s).unwrap();
+    let (home, remote) = (id(&primary.tenant_id), id(&other.tenant_id));
+    let (admin, owner) = (id(&primary.admin.id), id(&other.admin.id));
+    let (trusted, untrusted, personal, dest) = (
+        id(&local.agent_id),
+        id(&edge.agent_id),
+        id(&mac.agent_id),
+        id(&target.agent_id),
+    );
+    let (legacy_tid, legacy_admin, legacy_id) = (
+        id(&legacy.tenant_id),
+        id(&legacy.admin.id),
+        id(&legacy_host.agent_id),
+    );
+    let mut core = app.state.core.clone();
+    core.platform_admins = std::sync::Arc::new([admin].into());
+    let operator = &primary.admin.access_token;
+    let root = format!("/api/tenant/{home}/grants");
+    let cookie = proof(&redeem(&app, &root, operator, &issue(&app, &local).await).await);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", cookie.parse().unwrap());
+    let browser = grants::browser_from_headers(&headers);
+    use Capability::*;
+    assert!(
+        !grants::access(&core, remote, admin, Some(trusted), dest)
+            .await
+            .allows(Exec)
+    );
+    core.settings.auth.management_domain = Some(
+        json!({
+            "administrator":admin,
+            "homes":{
+                (admin.to_hex()):{"tenant":home,"devices":[trusted]},
+                (owner.to_hex()):{"tenant":remote,"devices":[personal]}
+            }
+        })
+        .to_string(),
+    );
+    assert!(
+        grants::access(&core, remote, admin, Some(trusted), dest)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, remote, admin, Some(trusted), dest)
+            .await
+            .allows(Clipboard)
+    );
+    assert!(
+        !grants::access(&core, remote, admin, Some(untrusted), dest)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, remote, admin, Some(personal), dest)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, remote, admin, None, dest)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, remote, admin, Some(trusted), untrusted)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        grants::access(&core, remote, owner, Some(personal), dest)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, home, owner, Some(personal), trusted)
+            .await
+            .allows(Exec)
+    );
+    assert!(
+        !grants::access(&core, home, admin, Some(untrusted), trusted)
+            .await
+            .allows(Exec)
+    );
+    assert!(!grants::can_manage(&core, remote, admin).await);
+    // A lasting personal pairing alone must never authorize a foreign action.
+    assert!(!grants::with_browser(browser.clone(), grants::can_manage(&core, remote, admin)).await);
+    let code = issue(&app, &local).await;
+    let (token, status) = grants::with_browser(
+        browser.clone(),
+        grants::platform::confirm(&core, admin, code["code"].as_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(status.active && status.paired);
+    headers.insert(
+        "cookie",
+        format!("{cookie}; {}={token}", grants::platform::COOKIE)
+            .parse()
+            .unwrap(),
+    );
+    let browser = Some(
+        grants::platform::activate(&core, admin, grants::browser_from_headers(&headers))
+            .await
+            .unwrap(),
+    );
+    grants::with_browser(browser.clone(), async {
+        assert!(grants::can_manage(&core, remote, admin).await);
+        assert!(!grants::can_manage(&core, remote, owner).await);
+        assert!(
+            grants::access(&core, remote, admin, None, dest)
+                .await
+                .allows(DesktopView)
+        );
+        assert!(grants::stamp(&core, remote, admin, None, dest, Exec, "managed-web").await);
+    })
+    .await;
+    assert!(
+        grants::stamp(
+            &core,
+            remote,
+            admin,
+            Some(trusted),
+            dest,
+            Ssh,
+            "managed-cli"
+        )
+        .await
+    );
+    assert!(grants::recheck(&core, remote, dest, Ssh, "managed-cli").await);
+    assert!(grants::recheck(&core, remote, dest, Exec, "managed-web").await);
+    assert!(!grants::recheck(&core, remote, personal, Exec, "managed-web").await);
+    assert!(!grants::recheck(&core, home, dest, Ssh, "managed-cli").await);
+    // The receiving service is in an unconfigured tenant. Its own legacy
+    // users keep their grants, but the platform session is always pinned.
+    assert!(
+        grants::stamp(
+            &core,
+            legacy_tid,
+            legacy_admin,
+            None,
+            legacy_id,
+            Exec,
+            "legacy-local"
+        )
+        .await
+    );
+    assert!(
+        grants::stamp_ssh_session(
+            &core,
+            legacy_tid,
+            admin,
+            Some(trusted),
+            legacy_id,
+            "operator-ssh",
+            60
+        )
+        .await
+    );
+    assert!(grants::recheck(&core, legacy_tid, legacy_id, Exec, "legacy-local").await);
+    assert!(grants::recheck(&core, legacy_tid, legacy_id, Ssh, "operator-ssh").await);
+    assert!(!grants::recheck(&core, legacy_tid, legacy_id, Exec, "operator-ssh").await);
+    sqlx::query("UPDATE agents SET external_contained=TRUE,external_exposure_epoch=external_exposure_epoch+1 WHERE id=$1")
+        .bind(trusted).execute(app.pool()).await.unwrap();
+    assert!(!grants::recheck(&core, legacy_tid, legacy_id, Ssh, "operator-ssh").await);
+    assert!(grants::recheck(&core, legacy_tid, legacy_id, Exec, "legacy-local").await);
+    assert!(!grants::recheck(&core, remote, dest, Ssh, "managed-cli").await);
+    assert!(!grants::recheck(&core, remote, dest, Exec, "managed-web").await);
+    assert!(!grants::with_browser(browser, grants::can_manage(&core, remote, admin)).await);
+    assert!(
+        !grants::access(&core, remote, admin, Some(trusted), dest)
+            .await
+            .allows(Exec)
+    );
+}
+
+async fn recompose_platform(
+    app: &mut TestApp,
+    admin: &crate::fixtures::seed::SeededTenant,
+    personal: &[&str],
+) -> tokio::task::JoinSet<()> {
+    use meshharbor_api::{build_router, state::AppState};
+    let user = &admin.admin.id;
+    app.settings.stats.platform_admins = Some(user.clone());
+    app.settings.auth.management_domain = Some(
+        json!({
+            "administrator":user,
+            "homes":{(user):{"tenant":admin.tenant_id,"devices":personal}}
+        })
+        .to_string(),
+    );
+    app.state = Box::pin(AppState::new(app.db.clone(), app.settings.clone()))
+        .await
+        .unwrap();
+    let router = build_router(app.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.addr = listener.local_addr().unwrap();
+    app.base_url = format!("http://{}", app.addr);
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    server
+}
+
+async fn management_policy(
+    app: &TestApp,
+    home: &crate::fixtures::seed::SeededTenant,
+    src: &AgentConfig,
+    other: &AgentConfig,
+    server: &AgentConfig,
+) {
+    let mut p = policy(&home.admin.id, &src.agent_id, &server.agent_id);
+    p["postures"]["posture:approved"]["devices"] = json!([src.agent_id, other.agent_id]);
+    p["grants"][0]["app"] = json!(["manage", "exec", "ssh", "desktop_view", "files"]);
+    let r = app
+        .auth_put(
+            &format!("/api/tenant/{}/grants", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .json(&json!({"revision":0,"policy":p}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn management_grants_platform_browser_needs_fresh_same_device_confirmation_and_explicit_view()
+{
+    use grants::platform::{COOKIE, HEADER};
+    let mut app = TestApp::spawn().await;
+    let home = app.seed_tenant_users("operator-home").await;
+    let other = app.seed_tenant_users("other-owner").await;
+    let src = enrol(&app, &home, "workstation").await;
+    let second = enrol(&app, &home, "laptop").await;
+    let edge = enrol(&app, &home, "worker").await;
+    let foreign = enrol(&app, &other, "elsewhere").await;
+    let foreign_mac = enrol(&app, &other, "other-mac").await;
+    management_policy(&app, &home, &src, &second, &edge).await;
+    let mut server = recompose_platform(&mut app, &home, &[&src.agent_id, &second.agent_id]).await;
+    let owner = &home.admin.access_token;
+    let scope = "/api/platform/access";
+    let root = format!("/api/tenant/{}/grants", home.tenant_id);
+    let stats = "/api/admin/stats/orgs";
+    let direct = format!("/api/tenant/{}/agent/{}", other.tenant_id, foreign.agent_id);
+    let check =
+        |path: &str, token: &str, cookie: &str| app.auth_get(path, token).header("cookie", cookie);
+    let send = |code: &Value, cookie: &str| {
+        app.auth_post(scope, owner)
+            .header("cookie", cookie)
+            .json(&json!({"code":code["code"]}))
+    };
+    let mode = |cookie: &str| check(stats, owner, cookie).header(HEADER, "platform");
+    let status: Value = check(scope, owner, "")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["eligible"], true);
+    assert_eq!(status["tenant_id"], home.tenant_id);
+    assert_eq!(status["paired"], false);
+    assert_eq!(status["active"], false);
+    let first = issue(&app, &src).await;
+    let vpn = format!("/api/tenant/{}/vpn/admin/nodes", home.tenant_id);
+    assert_eq!(check(&vpn, owner, "").send().await.unwrap().status(), 403);
+    assert_eq!(send(&first, "").send().await.unwrap().status(), 403);
+    let cookie = proof(&redeem(&app, &root, owner, &first).await);
+    assert_eq!(send(&first, &cookie).send().await.unwrap().status(), 403);
+    assert_eq!(
+        check(&vpn, owner, &cookie).send().await.unwrap().status(),
+        200
+    );
+    let wrong = issue(&app, &second).await;
+    assert_eq!(send(&wrong, &cookie).send().await.unwrap().status(), 403);
+    assert_eq!(
+        check(stats, owner, &cookie).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(mode(&cookie).send().await.unwrap().status(), 403);
+    let next = issue(&app, &src).await;
+    let r = send(&next, &cookie).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(
+        set.starts_with(COOKIE)
+            && set.contains("Max-Age=900")
+            && set.contains("HttpOnly")
+            && set.contains("SameSite=Strict")
+            && set.contains("Secure")
+    );
+    let step = set.split(';').next().unwrap();
+    let both = format!("{cookie}; {step}");
+    assert_eq!(send(&next, &cookie).send().await.unwrap().status(), 403);
+    assert_eq!(mode(step).send().await.unwrap().status(), 403);
+    assert_eq!(
+        mode(&format!("{both}; {step}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(mode(&both).send().await.unwrap().status(), 200);
+    assert_eq!(
+        check(stats, owner, &both).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(
+        check(&direct, owner, &both).send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        check(&direct, owner, &both)
+            .header(HEADER, "platform")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        check(stats, &other.admin.access_token, &both)
+            .header(HEADER, "platform")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let user: Value = check("/api/auth/me", owner, &both)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user["is_platform_admin"], false);
+    let user: Value = check("/api/auth/me", owner, &both)
+        .header(HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user["is_platform_admin"], true);
+    let foreign_editor = format!("/api/tenant/{}/grants", other.tenant_id);
+    assert_eq!(
+        check(&foreign_editor, owner, &both)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let response = check(&foreign_editor, owner, &both)
+        .header(HEADER, "platform")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let editor: Value = response.json().await.unwrap();
+    assert_eq!(editor["owner_id"], other.admin.id);
+    assert_eq!(editor["can_write"], true);
+    // Exercise the actual gateway's cookie-only path (no refresh cookie on
+    // an ordinary request) rather than a bearer set by a native client.
+    let workspace = reqwest::Client::new()
+        .get(format!("{}{stats}", app.base_url))
+        .header("cookie", format!("access_token={owner}; ; {both}"))
+        .header(HEADER, "platform")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(workspace.status(), 200);
+    let foreign_policy = policy(&other.admin.id, &foreign_mac.agent_id, &foreign.agent_id);
+    for revision in [0, 1] {
+        let save = || {
+            app.auth_put(&foreign_editor, owner)
+                .header("cookie", &both)
+                .json(&json!({"revision":revision,"policy":foreign_policy}))
+        };
+        assert_eq!(save().send().await.unwrap().status(), 403);
+        let response = save().header(HEADER, "platform").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let after: Value = response.json().await.unwrap();
+        assert_eq!(after["revision"], revision + 1);
+        assert_eq!(after["owner_id"], other.admin.id);
+        assert_eq!(after["paired_device_id"], src.agent_id);
+    }
+    let membership: i64 = meshharbor_db::sqlx::query_scalar(
+        "SELECT count(*) FROM tenant_members WHERE tenant_id=$1 AND user_id=$2",
+    )
+    .bind(&other.tenant_id)
+    .bind(&home.admin.id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(membership, 0);
+    assert_eq!(mode(&both).send().await.unwrap().status(), 200);
+    assert_eq!(
+        app.auth_delete(scope, owner)
+            .header("cookie", &both)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(mode(&both).send().await.unwrap().status(), 403);
+    let status: Value = check(scope, owner, &both)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["paired"], true);
+    assert_eq!(status["active"], false);
+    let r = send(&issue(&app, &src).await, &cookie)
+        .send()
+        .await
+        .unwrap();
+    let both = format!(
+        "{cookie}; {}",
+        r.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+    );
+    assert_eq!(mode(&both).send().await.unwrap().status(), 200);
+    meshharbor_db::sqlx::query(
+        "UPDATE management_pairings SET expires_at=now() WHERE digest LIKE 'platform:%'",
+    )
+    .execute(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(mode(&both).send().await.unwrap().status(), 403);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn management_grants_cross_account_cli_requires_fully_qualified_destination_and_device() {
+    use crate::{exec_service_tests::connect_agent_os, tunnel_tests::read_until};
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+    let mut app = TestApp::spawn().await;
+    let home = app.seed_tenant_users("cli-home").await;
+    let other = app.seed_tenant_users("cli-remote").await;
+    let local = enrol(&app, &home, "operator").await;
+    let ordinary = enrol(&app, &home, "ordinary").await;
+    let sibling = enrol(&app, &home, "sibling").await;
+    let mut target = enrol(&app, &other, "managed-server").await;
+    for cfg in [&local, &ordinary] {
+        set_device_policy(
+            &app,
+            &home,
+            &cfg.agent_id,
+            json!({"mode":"on","can_originate":true}),
+        )
+        .await;
+    }
+    management_policy(&app, &home, &local, &sibling, &ordinary).await;
+    let mut server =
+        recompose_platform(&mut app, &home, &[&local.agent_id, &sibling.agent_id]).await;
+    target.exec_enabled = true;
+    target.server_url = app.base_url.clone();
+    target.ws_url = None;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = spawn_agent(target.clone(), stop_rx);
+    wait_online(&app, &other, &target.agent_id).await;
+    let path = format!("{}/{}", other.tenant_id, target.agent_id);
+    for (config, requested, allowed) in [
+        (&ordinary, &path, false),
+        (&local, &target.agent_id, false),
+        (&local, &path, true),
+    ] {
+        let mut ws = connect_agent_os(
+            &app,
+            &config.agent_token,
+            &config.machine_id,
+            "linux",
+            &["exec"],
+        )
+        .await;
+        wait_online(&app, &home, &config.agent_id).await;
+        ws.send(Message::Text(
+            json!({"t":"rc:rpc.request","request_id":"invoke",
+            "target":requested,"shell":"","command":echo_hello(),"timeout_ms":5000})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let response = read_until(&mut ws, "rc:rpc.response")
+            .await
+            .expect("operator response");
+        assert_eq!(response["request_id"], "invoke");
+        assert!(response["offline_cap"].is_null());
+        if allowed {
+            assert!(response["error"].is_null(), "{:?}", response["error"]);
+            assert_eq!(response["stdout"].as_str().unwrap().trim(), "hello");
+        } else {
+            assert!(response["error"].is_string());
+            assert!(response.get("stdout").is_none());
+            assert!(response.get("exit_code").is_none());
+        }
+        ws.close(None).await.unwrap();
+    }
+    let _ = stop_tx.send(true);
+    task.abort();
+    server.shutdown().await;
+}
