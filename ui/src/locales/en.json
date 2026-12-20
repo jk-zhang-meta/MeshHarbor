@@ -2077,7 +2077,7 @@
       "sshAuthorized": "Owner-authorized SSH recipient",
       "sshAuthorizationEnded": "SSH authorization ended",
       "unconfirmed": "The share was created, but the server did not confirm the additional SSH authorization. Check your sent shares before trying again.",
-      "authorizeHint": "The paired owner can invite this account without changing organization membership or the device’s SSH caller list. This requires management and sharing permissions and enabled SSH. All other policies still apply. Authorization ends on expiry or revocation.",
+      "authorizeHint": "You must own the device and its organization and use a paired browser with Manage, Share and SSH permissions. SSH must be enabled. This approval leaves organization membership and the SSH caller list unchanged. Other policies still apply. Approval ends when this share expires or is revoked.",
       "needSshOnly": "Select SSH only to clear desktop and file permissions.",
       "needTimeLimit": "Choose a time limit of at least one minute. Permanent shares are ineligible.",
       "needDetails": "Select a Linux or macOS device you own, then enter the recipient and a valid device account.",
