@@ -2,6 +2,7 @@
 use super::*;
 
 mod authority;
+mod ssh_recipient;
 
 async fn expect(request: RequestBuilder, status: u16) {
     let response = request.send().await.unwrap();
@@ -460,7 +461,22 @@ async fn migration_preserves_existing_shares_and_repeated_runs_do_not_reactivate
     db.run_migrations().await.unwrap();
     assert_eq!(r.list().await, before);
     let rule = r.grant().await;
+    // A 7.16 share already referenced by a rule does not gain a new
+    // permission or change its serialized authority on migration.
+    sqlx::query(&format!(
+        r#"ALTER TABLE "{schema}".device_share_grants DROP COLUMN ssh_recipient_authorized"#
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
     db.run_migrations().await.unwrap();
+    let approved: bool =
+        sqlx::query_scalar("SELECT ssh_recipient_authorized FROM device_share_grants WHERE id=$1")
+            .bind(r.share)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(!approved);
     let live = r.list().await;
     assert_eq!(live["rules"][0]["id"], rule.to_hex());
     assert_eq!(live["rules"][0]["available"], true);

@@ -49,6 +49,9 @@ pub struct CreateShare {
     /// The device account an SSH share runs as. Required with `permissions.ssh`, refused without.
     #[serde(default)]
     pub ssh_account: Option<String>,
+    /// Separately authorize this recipient for this finite SSH-only share.
+    #[serde(default)]
+    pub authorize_ssh_recipient: bool,
 }
 /// FR-139 — live GPU summary carried by default on shared GPU server rows.
 #[derive(Serialize, Clone)]
@@ -70,6 +73,8 @@ pub struct ShareView {
     pub expires_at_ms: i64,
     pub revoked_at_ms: Option<i64>,
     pub revision: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_recipient_authorized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_account: Option<String>,
     /// Display names, resolved when the record is read; absent once the row is gone. The ids
@@ -113,6 +118,7 @@ impl From<DeviceShareGrant> for ShareView {
             expires_at_ms: g.expires_at.timestamp_millis(),
             revoked_at_ms: g.revoked_at.map(|d| d.timestamp_millis()),
             revision: g.revision,
+            ssh_recipient_authorized: g.ssh_recipient_authorized,
             ssh_account: g.ssh_account,
             device_name: None,
             device_display_name: None,
@@ -456,6 +462,13 @@ fn expires_at_ms(body: &CreateShare, now_ms: i64) -> Result<i64, ApiError> {
         })
 }
 fn validate(body: &mut CreateShare) -> Result<(), ApiError> {
+    if body.authorize_ssh_recipient
+        && (body.permanent || !body.permissions.ssh_only() || !body.tcp_ports.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "Recipient approval requires an expiring SSH-only share without TCP ports".into(),
+        ));
+    }
     match (body.permanent, body.expires_in_secs) {
         (true, None) | (false, Some(1..)) => {}
         _ => {
@@ -595,26 +608,23 @@ pub async fn create(
     if !owner.is_verified {
         return Err(ApiError::Forbidden("Device owner must verify email".into()));
     }
-    let recipient = match (by_id, named_login) {
+    let recipient_user = match (by_id, named_login) {
         (Some(id), _) => {
             let user = core.users.find_by_id(id).await?;
             meshharbor_core::device_share::require_recipient(&user)?;
-            id
+            user
         }
-        (None, Some(login)) => {
-            let user = named_recipient(core, &login).await?;
-            let id = user
-                .id
-                .ok_or_else(|| ApiError::Internal("recipient row without an id".into()))?;
-            if id == auth.user_id {
-                return Err(ApiError::BadRequest(
-                    "A share must name another account".into(),
-                ));
-            }
-            id
-        }
+        (None, Some(login)) => named_recipient(core, &login).await?,
         (None, None) => unreachable!("one recipient form was required above"),
     };
+    let recipient = recipient_user
+        .id
+        .ok_or_else(|| ApiError::Internal("recipient row without an id".into()))?;
+    if recipient == auth.user_id {
+        return Err(ApiError::BadRequest(
+            "A share must name another account".into(),
+        ));
+    }
     let tenant = core.tenants.find_by_id(agent.tenant_id).await?;
     if tenant.deleted_at.is_some() || tenant.is_archived {
         return Err(ApiError::Forbidden(
@@ -634,6 +644,37 @@ pub async fn create(
         grants::authorize_exposure(core, agent.tenant_id, auth.user_id, Some(device)).await?;
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
+    if body.authorize_ssh_recipient {
+        if !authority.can_authorize_ssh_recipient() || tenant.owner_id != auth.user_id {
+            return Err(grants::denied());
+        }
+        if expires_at.timestamp_millis() >= DeviceShareGrant::PERMANENT_EXPIRES_AT_MS {
+            return Err(ApiError::BadRequest(
+                "Choose a finite SSH share lifetime".into(),
+            ));
+        }
+        if !tenant.settings.remote_ssh_enabled
+            || tenant.settings.mfa_required
+            || recipient_user.is_mfa_enabled
+            || !meshharbor_core::device_share::permits_ssh_recipient(&agent, recipient)
+        {
+            return Err(ApiError::Forbidden(
+                "The device or organization does not permit shared SSH for this recipient".into(),
+            ));
+        }
+    } else if body.permissions.ssh {
+        let (gates, _) = agent.ssh_policy.clone().split();
+        if !gates.allowed_role_ids.is_empty() {
+            return Err(ApiError::Forbidden(
+                "External SSH shares cannot use organization roles".into(),
+            ));
+        }
+        if !gates.allows_caller(&recipient, &[]) {
+            return Err(ApiError::Conflict(
+                "The SSH caller list excludes this recipient. Choose SSH only and approve this recipient for this share".into(),
+            ));
+        }
+    }
     if let Some(ceiling) = meshharbor_core::device_share::invite_ceiling_for_owner(
         core,
         device,
@@ -643,6 +684,11 @@ pub async fn create(
     )
     .await?
     {
+        if body.authorize_ssh_recipient {
+            return Err(ApiError::Forbidden(
+                "An invitation cannot grant additional SSH callers".into(),
+            ));
+        }
         expires_at =
             ceiling.verify_and_clamp_share(&body.permissions, &body.tcp_ports, expires_at)?;
     }
@@ -701,6 +747,7 @@ pub async fn create(
         revoked_at: None,
         revision: 0,
         ssh_account: body.ssh_account,
+        ssh_recipient_authorized: body.authorize_ssh_recipient,
     };
     // R3-#5: Reacquire the ordered host-family FOR UPDATE lock, verify that
     // containment and `seed_epoch` were NOT concurrently cleared by
@@ -876,6 +923,7 @@ mod tests {
             tcp_ports: vec![22, 22],
             expires_in_secs: Some(60),
             permanent: false,
+            authorize_ssh_recipient: false,
             ssh_account: Some("alice".into()),
         }
     }
@@ -1006,6 +1054,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: None,
+            ssh_recipient_authorized: false,
         };
         let view = ShareView::from(grant);
         assert!(view.device_display_name.is_none());
@@ -1087,6 +1136,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: None,
+            ssh_recipient_authorized: false,
         };
 
         let mut agent_map = HashMap::new();

@@ -13,7 +13,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    async fn launch(r: &ReturnAccess, source: bool, cli: &Path) -> Self {
+    async fn launch(r: &ReturnAccess, source: bool, cli: &Path, owner_only: bool) -> Self {
         let app = &r.f.app;
         let (tenant, user, browser, name, uid) = if source {
             (r.f.tenant, &r.f.owner, &r.admin_cookie, "worker", 65521)
@@ -50,7 +50,10 @@ impl Endpoint {
         let pin = meshharbord::ssh::host_public_key(&cfg);
         sqlx::query("UPDATE agents SET ssh_policy=ssh_policy || $2::jsonb WHERE id=$1")
             .bind(id)
-            .bind(json!({"mode":"on","account_mode":"daemon","consent_mode":"auto"}))
+            .bind(
+                json!({"mode":"on","account_mode":"daemon","consent_mode":"auto",
+                "allowed_user_ids": if owner_only {vec![user.id]} else {vec![]}}),
+            )
             .execute(app.db.pool())
             .await
             .unwrap();
@@ -177,22 +180,45 @@ impl Endpoint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Linux bubblewrap, isolated Unix identities and MESHHARBOR_TEST_MH_BIN"]
 async fn shared_shell_to_recipient_uses_two_real_cli_connections() {
+    shared_shell_flow(None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Linux bubblewrap, isolated Unix identities and MESHHARBOR_TEST_MH_BIN"]
+async fn owner_only_device_can_share_a_named_ssh_account_and_return_to_one_target() {
+    shared_shell_flow(Some("worker")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Linux bubblewrap, isolated Unix identities and MESHHARBOR_TEST_MH_BIN"]
+async fn explicit_root_source_does_not_select_root_on_the_return_target() {
+    shared_shell_flow(Some("root")).await
+}
+
+async fn shared_shell_flow(approved: Option<&str>) {
+    let scoped = approved.is_some();
     let cli =
         std::path::PathBuf::from(std::env::var_os("MESHHARBOR_TEST_MH_BIN").expect("built mh"));
     assert!(cli.is_absolute() && cli.is_file());
     let r = Box::pin(with_homes(false)).await;
     let app = &r.f.app;
     assert!(app.settings.turn.url.is_none() && app.settings.turn.worker_urls.is_none());
-    let source = Box::pin(Endpoint::launch(&r, true, &cli)).await;
-    let target = Box::pin(Endpoint::launch(&r, false, &cli)).await;
+    // Model a pre-existing owner-only device. An unrelated live policy
+    // restriction also issues a temporary stop for all sessions.
+    let source = Box::pin(Endpoint::launch(&r, true, &cli, scoped)).await;
+    let target = Box::pin(Endpoint::launch(&r, false, &cli, false)).await;
     let perform = async {
+        let mut data = json!({"device_id":source.id,"recipient_user_id":r.f.recipient.id,
+            "permissions":{"ssh":true},"ssh_account":approved.unwrap_or("worker"),"expires_in_secs":600});
+        if scoped {
+            let stored = AgentDao::new(&app.db).find_by_id(source.id).await.unwrap();
+            assert_eq!(stored.ssh_policy.allowed_user_ids, vec![r.f.owner.id]);
+            data["authorize_ssh_recipient"] = json!(true);
+        }
         let share = id(&request_json(
             app.auth_post("/api/device-shares", &r.f.owner.token)
                 .header("cookie", &r.admin_cookie)
-                .json(
-                    &json!({"device_id":source.id,"recipient_user_id":r.f.recipient.id,
-                "permissions":{"ssh":true},"ssh_account":"worker","expires_in_secs":600}),
-                ),
+                .json(&data),
         )
         .await["id"]);
         let rule = id(
@@ -201,7 +227,14 @@ async fn shared_shell_to_recipient_uses_two_real_cli_connections() {
             .await["id"],
         );
         let home = tempfile::tempdir().unwrap();
-        let command = r#"test "$(id -un)" = worker && test "$(id -u)" = 65521 && exec /opt/mh return-ssh --session-secs 60 -- 'test -z "$MESHHARBOR_RETURN_CONTEXT$MESHHARBOR_RETURN_SERVER" && test "$(id -un)" = builder && test "$(id -u)" = 65522 && printf MH_NESTED_OK'"#;
+        let (name, uid) = match approved {
+            Some("root") => ("root", 0),
+            Some("worker") | None => ("worker", 65521),
+            _ => unreachable!("fixture has no other identities"),
+        };
+        let command = format!(
+            r#"test "$(id -un)" = {name} && test "$(id -u)" = {uid} && exec /opt/mh return-ssh --session-secs 60 -- 'test -z "$MESHHARBOR_RETURN_CONTEXT$MESHHARBOR_RETURN_SERVER" && test "$(id -un)" = builder && test "$(id -u)" = 65522 && printf MH_NESTED_OK'"#
+        );
         let mut client = Command::new(&cli)
             .env_clear()
             .current_dir(home.path())
@@ -219,7 +252,7 @@ async fn shared_shell_to_recipient_uses_two_real_cli_connections() {
                 "--session-secs",
                 "120",
                 "--",
-                command,
+                &command,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

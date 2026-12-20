@@ -1698,6 +1698,31 @@ the user explicitly exits (`exit`, `Ctrl-D`, or double `Ctrl-C` during recovery)
 
 ## 9. Recipient-approved SSH return access
 
+### Sharing an SSH account with someone outside the caller list
+
+In the account's sharing page, choose the device and recipient, select
+**SSH only**, enter the local account and an expiry, then allow that recipient
+for this share. Only the verified device and organization owner can add this
+permission, from a paired management browser with Share, Manage and SSH rights.
+The user named in the share can open a shell as the selected account. Selecting
+`root` gives the full privileges of that account if the host permits it.
+On WSL these can include mounted Windows files and Windows interoperability.
+Separate file, desktop and port grants stay off. A shell can still access
+anything the operating system allows that account to access.
+
+`POST /api/device-shares` accepts the optional boolean
+`authorize_ssh_recipient`. A successful explicit approval returns
+`ssh_recipient_authorized: true` on that share only. Omission preserves the
+ordinary caller check. An excluded caller receives no implicit permission.
+Previous shares keep their original scope. The owner can revoke this approval
+by revoking the share. An SSH user-list edit does not manage this separate grant.
+The organization and device SSH switches, device access list, required roles,
+local policy, approval and session checks still apply. A temporary SSH stop
+after a policy restriction can delay a connection for up to two minutes.
+Sharing leaves the host in receive-only mode until trust is separately restored.
+
+### Authorizing the return connection
+
 A recipient can create a rule in the personal account view for a specific
 incoming SSH share or enrolled device invitation. A rule names exactly one
 recipient-owned device and a non-root OS account. The controller, the source
@@ -1749,9 +1774,12 @@ a least-privileged target login and separate management credentials. The
 target user can run any command its OS permissions allow. A trusted platform
 administrator's existing authority is independent of this feature.
 
-The Linux feature test `native-shared-ssh-composed` includes an opt-in
-`shared_shell_to_recipient_uses_two_real_cli_connections` case. Run that
-case explicitly with `--ignored --exact`, an absolute path to the matching
+The Linux feature test `native-shared-ssh-composed` includes opt-in cases
+for ordinary sharing, a preconfigured owner-only list, and an explicit root
+source with a non-root destination. Run the `work::composed::nested::` group
+with `--ignored`, an absolute path to the matching
 `mh` binary in `MESHHARBOR_TEST_MH_BIN`, and Bubblewrap available to the
 disposable test runner. It uses two private mount and PID namespaces, separate
-fixture users and a loopback control server. No host account is created.
+fixture users and a loopback control server. WebRTC needs a non-loopback
+address, which an isolated virtual Ethernet pair can provide without an
+external route. No host account is created.

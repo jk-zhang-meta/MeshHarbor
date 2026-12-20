@@ -36,6 +36,7 @@ pub(super) struct Source {
     pub policy: SshAuthority,
     pub revision: u32,
     pub account: Option<String>,
+    approved_recipient: bool,
     pub family: Vec<ObjectId>,
     pub until: DateTime<Utc>,
     pub stamp: Stamp,
@@ -97,7 +98,8 @@ async fn endpoint(
     let (roles, role_state) = if shared {
         // A recipient can only rely on the individual SSH share, never on
         // role grants in the sender's organization.
-        if gates.mode != SshMode::On || !gates.allows_caller(&actor, &[]) {
+        // authorize_grant checked the same caller list as the SSH session.
+        if gates.mode != SshMode::On {
             return Err(denied());
         }
         (Vec::new(), Value::Null)
@@ -226,7 +228,7 @@ pub(super) async fn source(
     kind: &str,
     source_id: ObjectId,
 ) -> Result<Source, ApiError> {
-    let (agent, revision, account, until, authority, policy) = match kind {
+    let (agent, revision, account, approved_recipient, until, authority, policy) = match kind {
         "share" => {
             let access = device_share::authorize_grant(
                 &state.core,
@@ -250,6 +252,7 @@ pub(super) async fn source(
                 access.agent,
                 g.revision,
                 g.ssh_account.clone(),
+                g.ssh_recipient_authorized,
                 access.effective_expires_at,
                 authority,
                 policy,
@@ -320,6 +323,7 @@ pub(super) async fn source(
                 agent,
                 revision as u32,
                 None,
+                false,
                 until.min(allowed_until),
                 scope,
                 SshAuthority {
@@ -355,6 +359,7 @@ pub(super) async fn source(
         policy,
         revision,
         account,
+        approved_recipient,
         family,
         until,
         stamp,
@@ -477,6 +482,7 @@ pub(super) async fn current<'e>(
                     SELECT 1 FROM device_share_grants s
                     WHERE s.id=r.source_id AND s.device_id=r.device_id AND s.recipient_user_id=r.actor_id
                       AND s.tenant_id=$8 AND s.owner_user_id=$9 AND s.revision=$10 AND s.ssh_account=$11
+                      AND s.ssh_recipient_authorized=$21
                       AND s.permissions @> '{"ssh":true}' AND s.revoked_at IS NULL AND s.expires_at>=r.expires_at))
               OR (r.source_kind='invite' AND EXISTS (
                     SELECT 1 FROM device_invites i
@@ -494,6 +500,7 @@ pub(super) async fn current<'e>(
         .bind(target_proof).bind(source.policy.home).bind(source.policy.revision)
         .bind(source_proof).bind(route).bind(member).bind(member_rev)
         .bind(SSH_ROLES).bind(json!(caps.map(RpcCap::wire)))
+        .bind(source.approved_recipient)
         .fetch_one(db).await.map_err(unavailable)?;
     if live { Ok(()) } else { Err(denied()) }
 }
@@ -544,6 +551,7 @@ mod tests {
             },
             revision: 1,
             account: Some("guest".into()),
+            approved_recipient: false,
             family: vec![rule.device],
             until: rule.expires,
             stamp: stamp(),

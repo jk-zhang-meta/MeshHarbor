@@ -329,6 +329,7 @@ pub struct ExposureAuthority {
     pub(crate) home: ObjectId,
     revision: Option<i64>,
     proof: Option<String>,
+    can_authorize_ssh_recipient: bool,
 }
 
 pub async fn authorize_exposure(
@@ -354,10 +355,21 @@ pub async fn authorize_exposure(
         home,
         revision: decision.revision(),
         proof: current_digest(home),
+        can_authorize_ssh_recipient: target.is_some()
+            && home == tenant
+            && decision.revision().is_some_and(|r| r > 0)
+            && decision.allows(Capability::Manage)
+            && decision.allows(Capability::Ssh),
     })
 }
 
 impl ExposureAuthority {
+    /// A share-only delegation or a legacy unrestricted decision is not
+    /// authority to add a caller. Both commits recheck this exact proof.
+    pub fn can_authorize_ssh_recipient(&self) -> bool {
+        self.can_authorize_ssh_recipient && self.proof.is_some()
+    }
+
     /// The caller already holds the tenant and authority-home rows. Lock the
     /// exact revision and browser proofs before the first exposure. Publication
     /// follows containment, which can itself invalidate the original pairing.

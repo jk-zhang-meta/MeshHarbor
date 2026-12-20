@@ -78,6 +78,10 @@ pub(super) async fn setup() -> ReturnAccess {
 }
 
 async fn with_homes(pinned: bool) -> ReturnAccess {
+    with_sender_permissions(pinned, &["share", "manage", "ssh"]).await
+}
+
+async fn with_sender_permissions(pinned: bool, apps: &[&str]) -> ReturnAccess {
     let mut f = fixture_with_settings(|s| {
         s.auth.management_domain = None;
         s.stats.platform_admins = None;
@@ -139,8 +143,7 @@ async fn with_homes(pinned: bool) -> ReturnAccess {
     let (device, source_agent) = enroll(app, &sender, "shared-host", "alice", 11).await;
     f.device = device;
     let (target, target_agent) = enroll(app, &receiver, "home-host", "bob", 22).await;
-    let (trusted, sender_token) =
-        personal_source(app, f.tenant, &f.owner, &["share", "manage", "ssh"]).await;
+    let (trusted, sender_token) = personal_source(app, f.tenant, &f.owner, apps).await;
     let (personal, recipient_token) =
         personal_source(app, home, &f.recipient, &["manage", "ssh"]).await;
     let server = if pinned {

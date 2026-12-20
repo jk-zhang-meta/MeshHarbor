@@ -181,7 +181,8 @@ pub(crate) async fn authorization_policy(
         if !matches!(a.os, OsKind::Linux | OsKind::Macos) {return Err(deny("SSH sharing is available for Linux and macOS devices"));}
         let (gates,_)=a.ssh_policy.clone().split();
         if crate::routes::agent_ssh::routes_ssh_via_service(state,a,SshAccountMode::Named,false) {return Err(deny("This device policy requires its SYSTEM-service SSH bridge, which sharing does not yet support"));}
-        if gates.mode!=SshMode::On || !gates.allows_caller(&user,&[]) {return Err(deny("The device's SSH policy does not permit this recipient"));}
+        // authorize_grant checked the user and role lists against this exact share.
+        if gates.mode!=SshMode::On {return Err(deny("The device's SSH policy does not permit this recipient"));}
         // A role-only allowlist does not turn an external recipient into a member.
         let p=&a.access_policy;
         if (!p.allowed_user_ids.is_empty()||!p.allowed_role_ids.is_empty())&&!p.allowed_user_ids.contains(&user) {return Err(deny("The device access allowlist does not permit this recipient"));}

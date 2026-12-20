@@ -10,7 +10,9 @@ use meshharbor_db::{
     sqlx::{self, Row, postgres::PgRow},
 };
 use meshharbor_id::{ObjectId, now_ms_truncated};
-use meshharbor_remote_control::models::{Agent, AgentStatus, DeviceAccessFeatures};
+use meshharbor_remote_control::models::{
+    Agent, AgentStatus, DeviceAccessFeatures, OsKind, SshMode,
+};
 use meshharbor_services::dao::{agent::AgentDao, base::PgDaoHelpers, device_share::DeviceShareDao};
 use serde::Deserialize;
 
@@ -555,6 +557,20 @@ pub async fn authorize_metadata_view(
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Device share authorization timed out".into()))?
 }
+/// A named share may supply only the SSH user identity. The device-wide
+/// access list and every other gate remain independent of that grant.
+pub fn permits_ssh_recipient(agent: &Agent, recipient: ObjectId) -> bool {
+    let (gates, _) = agent.ssh_policy.clone().split();
+    let access = &agent.access_policy;
+    agent.deleted_at.is_none()
+        && matches!(agent.status, AgentStatus::Online | AgentStatus::Offline)
+        && matches!(agent.os, OsKind::Linux | OsKind::Macos)
+        && gates.mode == SshMode::On
+        && gates.allowed_role_ids.is_empty()
+        && ((access.allowed_user_ids.is_empty() && access.allowed_role_ids.is_empty())
+            || access.allowed_user_ids.contains(&recipient))
+}
+
 pub struct SharedDeviceAccess {
     pub grant: DeviceShareGrant,
     pub agent: Agent,
@@ -639,6 +655,30 @@ async fn authorize_inner(
             let invite_ceiling =
                 invite_ceiling_for_owner(core, device, agent.tenant_id, grant.owner_user_id, now)
                     .await?;
+            if grant.ssh_recipient_authorized {
+                // Never offer this authority to a device-only operation or
+                // to a different grant, even for the same two accounts.
+                if !grant.valid_ssh_recipient_scope()
+                    || (operation.is_some() && grant_id.is_none())
+                    || invite_ceiling.is_some()
+                    || agent.owner_user_id != tenant.owner_id
+                    || !agent.external_contained
+                    || agent.external_exposure_epoch == 0
+                    || !tenant.settings.remote_ssh_enabled
+                    || !permits_ssh_recipient(&agent, recipient)
+                {
+                    continue;
+                }
+            } else if operation == Some(DeviceShareOperation::Ssh)
+                && !agent
+                    .ssh_policy
+                    .clone()
+                    .split()
+                    .0
+                    .allows_caller(&recipient, &[])
+            {
+                continue;
+            }
             let effective_expires_at = match (&invite_ceiling, operation) {
                 (Some(ceiling), Some(op)) => {
                     let Some(op_until) = ceiling.deadline_for(op).filter(|&until| until > now)
@@ -1000,6 +1040,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: Some("alice".into()),
+            ssh_recipient_authorized: false,
         };
         assert_eq!(ceiling.deadline_for_grant(&grant), None);
         grant.permissions.desktop_view = true;

@@ -699,6 +699,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: None,
+            ssh_recipient_authorized: false,
         };
         g.permissions.files_read = true;
         assert!(!within_grant(&g, Permissions::FILES));
@@ -756,6 +757,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: Some("alice".into()),
+            ssh_recipient_authorized: false,
         };
 
         // 1. Invite narrowed to files-only (plus longer SSH): MUST NOT lock out files

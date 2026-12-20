@@ -153,7 +153,7 @@ async fn authorized_scope_with_expiry(
         return Err(refused());
     }
     let os = serde_json::to_value(access.agent.os).map_err(|_| refused())?;
-    let security = json!({
+    let mut security = json!({
         "recipient_security_rev": recipient_security_rev,
         "recipient_approval": serde_json::to_value(&recipient.account_approval).map_err(|_| refused())?,
         "recipient_verified": recipient.is_verified,
@@ -183,6 +183,10 @@ async fn authorized_scope_with_expiry(
         "bootstrap_owner_id": state.settings.auth.account_approval.owner_user_id.clone(),
         "max_session_secs": ssh_limits::MAX_SESSION_SECS as i64,
     });
+    // Bind this explicit approval without changing pre-existing scopes.
+    if access.grant.ssh_recipient_authorized {
+        security["ssh_recipient_authorized"] = json!(true);
+    }
     Ok(NativeSshScope {
         device_id: access.grant.device_id,
         tenant_id: access.grant.tenant_id,

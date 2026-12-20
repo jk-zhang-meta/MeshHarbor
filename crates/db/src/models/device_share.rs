@@ -19,6 +19,13 @@ pub struct DeviceSharePermissions {
     pub files_write: bool,
 }
 impl DeviceSharePermissions {
+    pub fn ssh_only(&self) -> bool {
+        self == &Self {
+            ssh: true,
+            ..Self::default()
+        }
+    }
+
     pub fn any(&self) -> bool {
         self.ssh || self.desktop_view || self.desktop_control || self.files_read || self.files_write
     }
@@ -48,6 +55,10 @@ pub struct DeviceShareGrant {
     /// the daemon's root). `None` on a row from before the choice existed, which shared SSH refuses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_account: Option<String>,
+    /// The verified owner explicitly added this caller to this SSH grant.
+    /// False is omitted to keep existing return-access authority stamps stable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_recipient_authorized: bool,
 }
 /// A portable POSIX account name (`useradd`'s default rule, at most 32 bytes): what a share may
 /// name. Anything else is refused before it can reach a device as an account to become.
@@ -67,6 +78,14 @@ impl DeviceShareGrant {
     /// maximum lifetime (operator, 2026-11-22); the owner ends it by revoking.
     pub const PERMANENT_EXPIRES_AT_MS: i64 = 253_402_300_799_000;
     pub const MAX_TCP_PORTS: usize = 32;
+    pub fn valid_ssh_recipient_scope(&self) -> bool {
+        self.permissions.ssh_only()
+            && self.tcp_ports.is_empty()
+            && self.owner_user_id != self.recipient_user_id
+            && self.expires_at > self.created_at
+            && self.expires_at.timestamp_millis() < Self::PERMANENT_EXPIRES_AT_MS
+            && self.ssh_account.as_deref().is_some_and(valid_share_account)
+    }
     pub fn live_at(&self, now: DateTime<Utc>) -> bool {
         self.revoked_at.is_none() && self.created_at <= now && now < self.expires_at
     }
@@ -138,6 +157,7 @@ mod tests {
             revoked_at: None,
             revision: 0,
             ssh_account: Some("alice".into()),
+            ssh_recipient_authorized: false,
         };
         assert!(g.allows(DeviceShareOperation::Ssh));
         assert!(g.allows(DeviceShareOperation::TcpConnect(22)));

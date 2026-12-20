@@ -482,10 +482,18 @@ impl AgentDao {
 
     /// Look up any agent row (live or tombstone) by primary key.
     pub async fn find_by_id(&self, id: ObjectId) -> DaoResult<Agent> {
+        Self::find_by_id_on(self.db.pool(), id).await
+    }
+
+    /// Read policy on the same connection as an existing row lock.
+    pub async fn find_by_id_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        id: ObjectId,
+    ) -> DaoResult<Agent> {
         let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE id = $1");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(exec)
             .await
             .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;

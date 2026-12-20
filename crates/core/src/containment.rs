@@ -1301,10 +1301,12 @@ pub async fn insert_share_grant_if_still_contained(
     if authority.tenant != grant.tenant_id
         || authority.actor != grant.owner_user_id
         || authority.target != Some(grant.device_id)
+        || (grant.ssh_recipient_authorized
+            && (!authority.can_authorize_ssh_recipient() || !grant.valid_ssh_recipient_scope()))
     {
         return Err(grants::denied());
     }
-    let (mut tx, _family_ids, locked_members) = begin_locked_host_family_tx(
+    let (mut tx, family_ids, locked_members) = begin_locked_host_family_tx(
         core,
         grant.device_id,
         None,
@@ -1330,6 +1332,38 @@ pub async fn insert_share_grant_if_still_contained(
         return Err(ApiError::BadRequest(
             "Share expiration elapsed before grant could be committed".into(),
         ));
+    }
+    if grant.ssh_recipient_authorized {
+        // The network refresh released the first lock. Re-read the device
+        // and organization inside this second, ordered critical section.
+        let current = AgentDao::find_by_id_on(&mut *tx, grant.device_id).await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM tenants t JOIN users u ON u.id=$3
+               WHERE t.id=$1 AND t.owner_id=$2 AND t.deleted_at IS NULL AND NOT t.is_archived
+                 AND t.settings @> '{\"remote_ssh_enabled\":true}'::jsonb
+                 AND NOT (t.settings @> '{\"mfa_required\":true}'::jsonb)
+                 AND u.deleted_at IS NULL AND u.is_verified AND NOT u.is_mfa_enabled
+                 AND u.account_approval->>'state'='approved')",
+        )
+        .bind(grant.tenant_id)
+        .bind(grant.owner_user_id)
+        .bind(grant.recipient_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(grants::unavailable)?;
+        let invited: bool = sqlx::query_scalar(ACTIVE_INVITE_EXPOSURE_SQL)
+            .bind(&family_ids)
+            .bind(now_ms_truncated())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(grants::unavailable)?;
+        if invited
+            || !eligible
+            || !crate::device_share::permits_ssh_recipient(&current, grant.recipient_user_id)
+        {
+            return Err(grants::denied());
+        }
     }
     let id = DeviceShareDao::insert_on(&mut *tx, grant).await?;
     tx.commit()

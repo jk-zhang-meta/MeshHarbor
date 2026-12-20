@@ -255,6 +255,7 @@ fn share_grant(f: &Fixture) -> DeviceShareGrant {
         revoked_at: None,
         revision: 0,
         ssh_account: None,
+        ssh_recipient_authorized: false,
     }
 }
 

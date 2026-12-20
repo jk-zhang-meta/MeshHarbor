@@ -17,7 +17,7 @@ use super::base::{
 const SELECT_COLS: &str = "\
     id, device_id, tenant_id, owner_user_id, recipient_user_id, \
     permissions, tcp_ports, created_at, expires_at, revoked_at, \
-    revision, ssh_account";
+    revision, ssh_account, ssh_recipient_authorized";
 
 pub struct DeviceShareDao {
     db: Database,
@@ -49,8 +49,8 @@ impl DeviceShareDao {
             "INSERT INTO device_share_grants \
              (id, device_id, tenant_id, owner_user_id, recipient_user_id, \
               permissions, tcp_ports, created_at, expires_at, revoked_at, \
-              revision, ssh_account) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+              revision, ssh_account, ssh_recipient_authorized) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(id)
         .bind(grant.device_id)
@@ -64,6 +64,7 @@ impl DeviceShareDao {
         .bind(grant.revoked_at)
         .bind(revision)
         .bind(grant.ssh_account.as_deref())
+        .bind(grant.ssh_recipient_authorized)
         .execute(exec)
         .await
         .map_err(map_pg_err)?;
@@ -486,5 +487,8 @@ fn row_to_grant(row: &PgRow) -> DaoResult<DeviceShareGrant> {
         revoked_at,
         revision,
         ssh_account,
+        ssh_recipient_authorized: row
+            .try_get("ssh_recipient_authorized")
+            .map_err(map_pg_err)?,
     })
 }
