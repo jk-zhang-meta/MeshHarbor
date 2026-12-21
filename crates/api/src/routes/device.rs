@@ -2205,6 +2205,7 @@ mod tests {
             revision: 0,
             ssh_account: Some("dev".to_string()),
             ssh_recipient_authorized: false,
+            trusted_share: false,
         }
     }
 

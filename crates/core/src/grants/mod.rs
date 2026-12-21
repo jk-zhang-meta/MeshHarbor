@@ -464,6 +464,7 @@ pub struct ExposureAuthority {
     proof: Option<String>,
     trusted_workspace: bool,
     can_authorize_ssh_recipient: bool,
+    can_authorize_trusted_share: bool,
 }
 
 pub async fn authorize_exposure(
@@ -496,6 +497,10 @@ pub async fn authorize_exposure(
             && decision.revision().is_some_and(|r| r > 0)
             && decision.allows(Capability::Manage)
             && decision.allows(Capability::Ssh),
+        can_authorize_trusted_share: target.is_some()
+            && home == tenant
+            && decision.allows(Capability::Manage)
+            && decision.allows(Capability::Share),
     })
 }
 
@@ -504,6 +509,14 @@ impl ExposureAuthority {
     /// authority to add a caller. Both commits recheck this exact proof.
     pub fn can_authorize_ssh_recipient(&self) -> bool {
         self.can_authorize_ssh_recipient && (self.proof.is_some() || self.trusted_workspace)
+    }
+
+    /// Owner authority to grant a trusted share that preserves infrastructure
+    /// roles and skips ReceiveOnly containment. On managed organizations this
+    /// requires a live management proof or trusted operator workspace.
+    pub fn can_authorize_trusted_share(&self) -> bool {
+        self.can_authorize_trusted_share
+            && (self.revision.is_none() || self.proof.is_some() || self.trusted_workspace)
     }
 
     /// The caller already holds the tenant and authority-home rows. Lock the

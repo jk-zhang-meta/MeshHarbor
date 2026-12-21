@@ -452,6 +452,9 @@ pub(super) async fn current<'e>(
                     SELECT 1 FROM agents s WHERE s.machine_id=a.machine_id AND s.deleted_at IS NULL
                     AND (s.external_contained OR EXISTS (
                       SELECT 1 FROM device_share_grants d WHERE d.device_id=s.id AND d.revoked_at IS NULL
+                       AND NOT (d.trusted_share AND EXISTS (
+                         SELECT 1 FROM tenants dt WHERE dt.id=d.tenant_id AND dt.owner_id=d.owner_user_id
+                           AND dt.deleted_at IS NULL AND NOT dt.is_archived))
                        AND d.created_at<=clock_timestamp() AND d.expires_at>clock_timestamp())
                     OR EXISTS (
                       SELECT 1 FROM device_invites i WHERE (i.agent_id=s.id OR i.staged_agent_id=s.id

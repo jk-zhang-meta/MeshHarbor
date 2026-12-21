@@ -59,6 +59,10 @@ pub struct DeviceShareGrant {
     /// False is omitted to keep existing return-access authority stamps stable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ssh_recipient_authorized: bool,
+    /// The verified owner explicitly trusts this recipient: skips ReceiveOnly
+    /// containment and infrastructure-role conflict blocking on this device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_share: bool,
 }
 /// A portable POSIX account name (`useradd`'s default rule, at most 32 bytes): what a share may
 /// name. Anything else is refused before it can reach a device as an account to become.
@@ -158,6 +162,7 @@ mod tests {
             revision: 0,
             ssh_account: Some("alice".into()),
             ssh_recipient_authorized: false,
+            trusted_share: false,
         };
         assert!(g.allows(DeviceShareOperation::Ssh));
         assert!(g.allows(DeviceShareOperation::TcpConnect(22)));

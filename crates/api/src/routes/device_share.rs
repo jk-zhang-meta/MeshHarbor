@@ -52,6 +52,10 @@ pub struct CreateShare {
     /// Separately authorize this recipient for this finite SSH-only share.
     #[serde(default)]
     pub authorize_ssh_recipient: bool,
+    /// Explicitly trust this recipient: preserves active infrastructure roles
+    /// (relay/VPN/router) and does not engage ReceiveOnly containment.
+    #[serde(default)]
+    pub trusted_share: bool,
 }
 /// FR-139 — live GPU summary carried by default on shared GPU server rows.
 #[derive(Serialize, Clone)]
@@ -75,6 +79,8 @@ pub struct ShareView {
     pub revision: u32,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ssh_recipient_authorized: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_share: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_account: Option<String>,
     /// Display names, resolved when the record is read; absent once the row is gone. The ids
@@ -119,6 +125,7 @@ impl From<DeviceShareGrant> for ShareView {
             revoked_at_ms: g.revoked_at.map(|d| d.timestamp_millis()),
             revision: g.revision,
             ssh_recipient_authorized: g.ssh_recipient_authorized,
+            trusted_share: g.trusted_share,
             ssh_account: g.ssh_account,
             device_name: None,
             device_display_name: None,
@@ -642,6 +649,11 @@ pub async fn create(
     }
     let authority =
         grants::authorize_exposure(core, agent.tenant_id, auth.user_id, Some(device)).await?;
+    if body.trusted_share
+        && (!authority.can_authorize_trusted_share() || tenant.owner_id != auth.user_id)
+    {
+        return Err(grants::denied());
+    }
     let now = now_ms_truncated();
     let mut expires_at = from_millis(expires_at_ms(&body, now.timestamp_millis())?);
     if body.authorize_ssh_recipient {
@@ -684,6 +696,11 @@ pub async fn create(
     )
     .await?
     {
+        if body.trusted_share {
+            return Err(ApiError::Forbidden(
+                "An invited device cannot create a trusted share".into(),
+            ));
+        }
         if body.authorize_ssh_recipient {
             return Err(ApiError::Forbidden(
                 "An invitation cannot grant additional SSH callers".into(),
@@ -694,46 +711,6 @@ pub async fn create(
     }
     let post_now = now_ms_truncated();
     ensure_share_still_live(expires_at, post_now)?;
-    // External-Access Zero-Trust Containment: refuse sharing active
-    // infrastructure nodes (org/backbone relays, subnet routers, exit nodes,
-    // VPN nodes/gateways, managed-forward ingress, public-ingress edges), and
-    // persistently place the entire host family into ReceiveOnly containment
-    // BEFORE inserting or returning the grant.
-    let family_ids =
-        meshharbor_core::containment::collect_host_family_agent_ids(core, device).await?;
-    meshharbor_core::containment::check_infrastructure_role_conflict(core, &family_ids).await?;
-    let engaged = meshharbor_core::containment::engage_host_family_containment_for_share(
-        core,
-        device,
-        agent.tenant_id,
-        auth.user_id,
-        "device_share",
-        post_now,
-        &authority,
-    )
-    .await?;
-    if let Some(fleet) = state.modules.fleet.as_ref() {
-        for &(aid, tid) in &engaged.pairs {
-            meshharbor_mod_fleet::invalidate_agent_row_cluster(fleet, tid, aid).await;
-        }
-    }
-    for &(aid, tid) in &engaged.pairs {
-        core.hooks
-            .agent_access_changed(tid, aid)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    agent = %aid,
-                    tenant = %tid,
-                    error = %e,
-                    "device_share: containment network refresh failed; refusing share"
-                );
-                ApiError::ServiceUnavailable(
-                    "Could not enforce external containment across the network; please retry"
-                        .into(),
-                )
-            })?;
-    }
     let grant = DeviceShareGrant {
         id: None,
         device_id: device,
@@ -748,15 +725,61 @@ pub async fn create(
         revision: 0,
         ssh_account: body.ssh_account,
         ssh_recipient_authorized: body.authorize_ssh_recipient,
+        trusted_share: body.trusted_share,
     };
-    // R3-#5: Reacquire the ordered host-family FOR UPDATE lock, verify that
-    // containment and `seed_epoch` were NOT concurrently cleared by
-    // `restore-trust` during the network ack barrier above, and insert the
-    // grant inside that same transaction.
-    let id = meshharbor_core::containment::insert_share_grant_if_still_contained(
-        core, &grant, &engaged, &authority,
-    )
-    .await?;
+    let id = if body.trusted_share {
+        meshharbor_core::containment::insert_trusted_share_grant(core, &grant, &authority).await?
+    } else {
+        // External-Access Zero-Trust Containment: refuse sharing active
+        // infrastructure nodes (org/backbone relays, subnet routers, exit nodes,
+        // VPN nodes/gateways, managed-forward ingress, public-ingress edges), and
+        // persistently place the entire host family into ReceiveOnly containment
+        // BEFORE inserting or returning the grant.
+        let family_ids =
+            meshharbor_core::containment::collect_host_family_agent_ids(core, device).await?;
+        meshharbor_core::containment::check_infrastructure_role_conflict(core, &family_ids)
+            .await?;
+        let engaged = meshharbor_core::containment::engage_host_family_containment_for_share(
+            core,
+            device,
+            agent.tenant_id,
+            auth.user_id,
+            "device_share",
+            post_now,
+            &authority,
+        )
+        .await?;
+        if let Some(fleet) = state.modules.fleet.as_ref() {
+            for &(aid, tid) in &engaged.pairs {
+                meshharbor_mod_fleet::invalidate_agent_row_cluster(fleet, tid, aid).await;
+            }
+        }
+        for &(aid, tid) in &engaged.pairs {
+            core.hooks
+                .agent_access_changed(tid, aid)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        agent = %aid,
+                        tenant = %tid,
+                        error = %e,
+                        "device_share: containment network refresh failed; refusing share"
+                    );
+                    ApiError::ServiceUnavailable(
+                        "Could not enforce external containment across the network; please retry"
+                            .into(),
+                    )
+                })?;
+        }
+        // R3-#5: Reacquire the ordered host-family FOR UPDATE lock, verify that
+        // containment and `seed_epoch` were NOT concurrently cleared by
+        // `restore-trust` during the network ack barrier above, and insert the
+        // grant inside that same transaction.
+        meshharbor_core::containment::insert_share_grant_if_still_contained(
+            core, &grant, &engaged, &authority,
+        )
+        .await?
+    };
     let dao = DeviceShareDao::new(&core.db);
     let stored = dao.find_by_id(id).await?;
     Ok(Json(named(&state, vec![stored]).await?.remove(0)))
@@ -924,6 +947,7 @@ mod tests {
             expires_in_secs: Some(60),
             permanent: false,
             authorize_ssh_recipient: false,
+            trusted_share: false,
             ssh_account: Some("alice".into()),
         }
     }
@@ -1055,6 +1079,7 @@ mod tests {
             revision: 0,
             ssh_account: None,
             ssh_recipient_authorized: false,
+            trusted_share: false,
         };
         let view = ShareView::from(grant);
         assert!(view.device_display_name.is_none());
@@ -1071,6 +1096,7 @@ mod tests {
             "device_presence",
             "device_last_seen_at",
             "device_deleted",
+            "trusted_share",
         ] {
             assert!(
                 serialized.get(omitted).is_none(),
@@ -1137,6 +1163,7 @@ mod tests {
             revision: 0,
             ssh_account: None,
             ssh_recipient_authorized: false,
+            trusted_share: false,
         };
 
         let mut agent_map = HashMap::new();

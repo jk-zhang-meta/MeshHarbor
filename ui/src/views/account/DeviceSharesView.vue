@@ -65,6 +65,14 @@
             {{ $t('mh.shares.authorizeHint') }}
           </div>
         </div>
+        <div class="mb-4">
+          <v-checkbox v-model="trustedShare" data-testid="share-trusted-share" hide-details
+            autocomplete="off" :disabled="saving" :label="$t('mh.shares.trustedShare')" />
+          <p class="text-body-2 mt-1">{{ $t('mh.shares.trustedShareHint') }}</p>
+          <v-alert v-if="trustedShare" type="warning" variant="tonal" density="compact" class="mt-2" data-testid="share-trusted-warning">
+            {{ $t('mh.shares.trustedShareWarning') }}
+          </v-alert>
+        </div>
         <v-alert type="info" variant="tonal" class="mb-3">{{ $t('mh.shares.formNote') }}</v-alert>
         <v-alert type="warning" variant="tonal" class="mb-3" data-testid="share-manager-warning">
           {{ $t('mh.returnSsh.shareWarning') }}
@@ -86,11 +94,14 @@
         <small v-if="s.permissions.ssh && s.ssh_recipient_authorized === true" class="d-block" data-testid="share-ssh-authorized">
           {{ shareLive(s, now) ? $t('mh.shares.sshAuthorized') : $t('mh.shares.sshAuthorizationEnded') }}
         </small>
+        <small v-if="s.trusted_share === true" class="d-block text-warning" data-testid="share-trusted-badge">
+          {{ $t('mh.shares.trustedShareBadge') }}
+        </small>
       </td>
       <td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
         <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
         <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
-        <v-btn v-if="returnUser && direction === 'received' && s.permissions.ssh" size="small"
+        <v-btn v-if="returnUser && direction === 'received' && s.permissions.ssh && !s.trusted_share" size="small"
           class="ml-2 text-none" data-testid="shared-return-open" :disabled="!shareLive(s, now)" @click="openReturn(s)">
           {{ $t('mh.returnSsh.title') }}
         </v-btn>
@@ -216,7 +227,7 @@ interface OwnedDevice { id: string; name: string; display_name?: string | null; 
 const owned = ref<OwnedDevice[]>([]), ownedLoading = ref(false), panel = ref<string | undefined>(startSharing ? 'share' : undefined)
 const ownedChoices = computed(() => owned.value.map(d => ({ title: `${deviceLabel(d) || d.id} (${deviceStatusLabel(d.status)})`, value: d.id })))
 const OBJECT_ID = /^[a-f\d]{24}$/i
-const authorizeRecipient = ref(false), unconfirmed = ref(false)
+const authorizeRecipient = ref(false), trustedShare = ref(false), unconfirmed = ref(false)
 const authorizationHintId = useId()
 function selectSshOnly() {
   desktopView.value = desktopControl.value = files.value = false
@@ -231,7 +242,7 @@ const authorizationBlock = computed(() => {
   return ''
 })
 watch([deviceId, recipientId, sshAccount, amount, unit, ssh, desktopView, desktopControl, files,
-  panel, direction, () => auth.user?.id, () => auth.isAuthenticated], () => { authorizeRecipient.value = false }, { flush: 'sync' })
+  panel, direction, () => auth.user?.id, () => auth.isAuthenticated], () => { authorizeRecipient.value = false; trustedShare.value = false }, { flush: 'sync' })
 async function loadOwned() {
   const user = auth.user?.id; if (!user) return
   const identity = identityGeneration; ownedLoading.value = true
@@ -271,7 +282,7 @@ async function openSsh(share: DeviceShare) {
   finally { if (alive && attempt === sshGeneration && identity === identityGeneration && auth.user?.id === user) sshLoading.value = false }
 }
 let generation = 0, identityGeneration = 0, alive = true
-function clearIdentity() { closeSsh(); ssh.value = false; sshAccount.value = ''; identityGeneration++; generation++; items.value = []; total.value = 0; error.value = ''; pendingRevoke.value = null; deviceId.value = ''; recipientId.value = ''; saving.value = false; loading.value = false }
+function clearIdentity() { closeSsh(); ssh.value = false; sshAccount.value = ''; trustedShare.value = false; identityGeneration++; generation++; items.value = []; total.value = 0; error.value = ''; pendingRevoke.value = null; deviceId.value = ''; recipientId.value = ''; saving.value = false; loading.value = false }
 async function load() {
   const attempt = ++generation; const user = auth.user?.id
   if (!user) { clearIdentity(); return }
@@ -295,7 +306,7 @@ async function create() {
   const withAccount = needsAccount.value
   if (withAccount && !SHARE_ACCOUNT.test(account)) { error.value = t(ssh.value ? 'mh.shares.sshAccountInvalid' : 'mh.shares.filesAccountInvalid'); return }
   if (authorizeRecipient.value && authorizationBlock.value) { error.value = authorizationBlock.value; return }
-  const user = auth.user.id, identity = identityGeneration, attempt = generation, requested = authorizeRecipient.value
+  const user = auth.user.id, identity = identityGeneration, attempt = generation, requested = authorizeRecipient.value, trusted = trustedShare.value
   saving.value = true; error.value = ''; unconfirmed.value = false
   try {
     const created = await api.post<DeviceShare>('/device-shares', {
@@ -303,9 +314,11 @@ async function create() {
       permissions: { ssh: ssh.value, desktop_view: desktopView.value, desktop_control: desktopView.value && desktopControl.value, files_read: files.value, files_write: files.value },
       tcp_ports: [], ...lifetime, ...(withAccount ? { ssh_account: account } : {}),
       ...(requested ? { authorize_ssh_recipient: true } : {}),
+      ...(trusted ? { trusted_share: true } : {}),
     })
     if (!alive || identity !== identityGeneration || auth.user?.id !== user) return
     authorizeRecipient.value = false
+    trustedShare.value = false
     unconfirmed.value = requested && created?.ssh_recipient_authorized !== true
     if (attempt !== generation) return
     panel.value = undefined

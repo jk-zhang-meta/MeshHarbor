@@ -655,6 +655,16 @@ async fn authorize_inner(
             let invite_ceiling =
                 invite_ceiling_for_owner(core, device, agent.tenant_id, grant.owner_user_id, now)
                     .await?;
+            if grant.trusted_share
+                && (agent.owner_user_id != tenant.owner_id
+                    || agent.is_guest
+                    || agent.ephemeral
+                    || invite_ceiling.is_some()
+                    || crate::grants::management_pins(core, agent.tenant_id)?
+                        .is_some_and(|(_, devs)| devs.contains(&device)))
+            {
+                continue;
+            }
             if grant.ssh_recipient_authorized {
                 // Never offer this authority to a device-only operation or
                 // to a different grant, even for the same two accounts.
@@ -662,8 +672,8 @@ async fn authorize_inner(
                     || (operation.is_some() && grant_id.is_none())
                     || invite_ceiling.is_some()
                     || agent.owner_user_id != tenant.owner_id
-                    || !agent.external_contained
-                    || agent.external_exposure_epoch == 0
+                    || (!grant.trusted_share
+                        && (!agent.external_contained || agent.external_exposure_epoch == 0))
                     || !tenant.settings.remote_ssh_enabled
                     || !permits_ssh_recipient(&agent, recipient)
                 {
@@ -1041,6 +1051,7 @@ mod tests {
             revision: 0,
             ssh_account: Some("alice".into()),
             ssh_recipient_authorized: false,
+            trusted_share: false,
         };
         assert_eq!(ceiling.deadline_for_grant(&grant), None);
         grant.permissions.desktop_view = true;

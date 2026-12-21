@@ -22,6 +22,7 @@ const MANAGED_INTAKE_SQL: &str = include_str!("../migrations/0005_managed_intake
 const MANAGEMENT_CONSENT_SQL: &str = include_str!("../migrations/0006_management_consent.sql");
 const SHARE_SSH_RECIPIENT_SQL: &str = include_str!("../migrations/0007_share_ssh_recipient.sql");
 const GUEST_AGENTS_SQL: &str = include_str!("../migrations/0008_guest_agents.sql");
+const TRUSTED_DEVICE_SHARE_SQL: &str = include_str!("../migrations/0009_trusted_device_share.sql");
 
 /// Single-block invariant index name toggled by [`Database::ensure_multi_block_index`].
 pub const OVERLAY_BLOCKS_SINGLE_ASSIGNED_INDEX: &str = "uq_overlay_blocks_single_assigned";
@@ -358,6 +359,14 @@ impl Database {
                 };
                 let res = match res {
                     Ok(_) => sqlx::raw_sql(GUEST_AGENTS_SQL).execute(&mut *conn).await,
+                    Err(e) => Err(e),
+                };
+                let res = match res {
+                    Ok(_) => {
+                        sqlx::raw_sql(TRUSTED_DEVICE_SHARE_SQL)
+                            .execute(&mut *conn)
+                            .await
+                    }
                     Err(e) => Err(e),
                 };
                 let _ = sqlx::query("RESET client_min_messages")

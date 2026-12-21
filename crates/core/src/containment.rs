@@ -342,6 +342,16 @@ const EXPOSED_MACHINE_IDS: &str = "
               AND g.revoked_at IS NULL
               AND g.created_at <= $2
               AND g.expires_at > $2
+              AND NOT (
+                  g.trusted_share
+                  AND EXISTS (
+                      SELECT 1 FROM tenants t
+                      WHERE t.id = g.tenant_id
+                        AND t.owner_id = g.owner_user_id
+                        AND t.deleted_at IS NULL
+                        AND NOT t.is_archived
+                  )
+              )
         )
         OR EXISTS (
             SELECT 1 FROM device_invites di
@@ -401,7 +411,7 @@ pub async fn is_agent_contained(
     }
 
     if DeviceShareDao::new(&core.db)
-        .has_active_for_device(agent_id, now)
+        .has_active_untrusted_for_device(agent_id, now)
         .await
         .map_err(|_| storage_unavailable(err_msg))?
     {
@@ -526,14 +536,24 @@ pub async fn contained_agents_in_tenant(
         return Ok(facts);
     }
 
-    // Active device_share_grants for any agent in this tenant.
+    // Active containment-enforcing device_share_grants for any agent in this tenant.
     let shared_rows = sqlx::query(
-        "SELECT DISTINCT device_id \
-         FROM device_share_grants \
-         WHERE device_id = ANY($1) \
-           AND revoked_at IS NULL \
-           AND created_at <= $2 \
-           AND expires_at > $2",
+        "SELECT DISTINCT g.device_id \
+         FROM device_share_grants g \
+         WHERE g.device_id = ANY($1) \
+           AND g.revoked_at IS NULL \
+           AND g.created_at <= $2 \
+           AND g.expires_at > $2 \
+           AND NOT ( \
+               g.trusted_share \
+               AND EXISTS ( \
+                   SELECT 1 FROM tenants t \
+                   WHERE t.id = g.tenant_id \
+                     AND t.owner_id = g.owner_user_id \
+                     AND t.deleted_at IS NULL \
+                     AND NOT t.is_archived \
+               ) \
+           )",
     )
     .bind(&all_ids)
     .bind(now)
@@ -665,7 +685,7 @@ async fn has_active_external_exposure_on(
         return Ok(false);
     }
     let err_msg = "Could not verify active external exposure state";
-    if DeviceShareDao::has_active_for_devices_on(&mut *conn, agent_ids, now)
+    if DeviceShareDao::has_active_untrusted_for_devices_on(&mut *conn, agent_ids, now)
         .await
         .map_err(|_| storage_unavailable(err_msg))?
     {
@@ -1418,6 +1438,190 @@ pub async fn insert_share_grant_if_still_contained(
             .map_err(grants::unavailable)?;
         if invited
             || !eligible
+            || !crate::device_share::permits_ssh_recipient(&current, grant.recipient_user_id)
+        {
+            return Err(grants::denied());
+        }
+    }
+    let id = DeviceShareDao::insert_on(&mut *tx, grant).await?;
+    tx.commit()
+        .await
+        .map_err(|_| storage_unavailable("Could not commit device share grant"))?;
+    Ok(id)
+}
+
+/// Atomically insert an owner-authorized trusted share grant (`trusted_share = true`)
+/// under the ordered host-family lock without engaging ReceiveOnly containment or
+/// blocking on active infrastructure roles (relay/VPN/router).
+///
+/// Still enforces:
+/// - live management/exposure authority recheck inside the transaction,
+/// - active non-deleted, non-quarantined, non-guest, non-ephemeral device owned by `grant.owner_user_id`,
+/// - no cross-tenant / cross-owner live sibling enrollments on the same physical host,
+/// - no pinned management device or active/pairable management controller in the host family,
+/// - live tenant ownership (`tenants.owner_id = grant.owner_user_id`), non-pending owner membership,
+///   and active verified recipient inside the transaction,
+/// - absence of any active/pending device invitation across the host family,
+/// - full in-transaction eligibility check when `ssh_recipient_authorized` is set.
+pub async fn insert_trusted_share_grant(
+    core: &Core,
+    grant: &DeviceShareGrant,
+    authority: &grants::ExposureAuthority,
+) -> Result<ObjectId, ApiError> {
+    if !grant.trusted_share
+        || authority.tenant != grant.tenant_id
+        || authority.actor != grant.owner_user_id
+        || authority.target != Some(grant.device_id)
+        || !authority.can_authorize_trusted_share()
+        || (grant.ssh_recipient_authorized
+            && (!authority.can_authorize_ssh_recipient() || !grant.valid_ssh_recipient_scope()))
+    {
+        return Err(grants::denied());
+    }
+    let (mut tx, family_ids, locked_members) =
+        begin_locked_host_family_tx(core, grant.device_id, None, Some((authority, &[]))).await?;
+    let mut seed_present = false;
+    let mut live_ids: Vec<ObjectId> = Vec::new();
+    for m in &locked_members {
+        if m.deleted_at.is_some() {
+            continue;
+        }
+        if m.id == grant.device_id {
+            seed_present = true;
+        }
+        // P1-1: Never waive containment across a physical host shared with
+        // another tenant or owner.
+        if m.tenant_id != grant.tenant_id || m.owner_user_id != grant.owner_user_id {
+            return Err(ApiError::Conflict(
+                "Physical host has another enrollment belonging to a different tenant or owner; \
+                 cannot create a trusted share"
+                    .into(),
+            ));
+        }
+        // P0-1: Never allow trusted-sharing a pinned management controller.
+        if grants::management_pins(core, m.tenant_id)?
+            .is_some_and(|(_, devs)| devs.contains(&m.id))
+        {
+            return Err(ApiError::Forbidden(
+                "Pinned management devices cannot be shared as trusted shares".into(),
+            ));
+        }
+        live_ids.push(m.id);
+    }
+    if !seed_present {
+        return Err(ApiError::Conflict(
+            "Device ownership changed during sharing".into(),
+        ));
+    }
+    // P0-1: Never allow trusted-sharing an active/pending paired management source.
+    let has_active_pairing: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM management_pairings \
+             WHERE agent_id = ANY($1) AND expires_at > NOW() \
+         )",
+    )
+    .bind(&live_ids)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(grants::unavailable)?;
+    if has_active_pairing {
+        return Err(ApiError::Forbidden(
+            "Active paired management devices cannot be shared as trusted shares".into(),
+        ));
+    }
+    let mgmt_policy: Option<(i64, sqlx::types::Json<grants::Policy>)> = sqlx::query_as(
+        "SELECT revision, policy FROM management_grants WHERE tenant_id = $1 FOR SHARE",
+    )
+    .bind(grant.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(grants::unavailable)?;
+    if let Some((_, sqlx::types::Json(policy))) = mgmt_policy
+        && live_ids
+            .iter()
+            .any(|&aid| policy.can_pair(grant.owner_user_id, aid))
+    {
+        return Err(ApiError::Forbidden(
+            "Management-grant source devices cannot be shared as trusted shares".into(),
+        ));
+    }
+    let current = AgentDao::find_by_id_on(&mut *tx, grant.device_id).await?;
+    if current.deleted_at.is_some()
+        || current.is_guest
+        || current.ephemeral
+        || current.status == meshharbor_remote_control::models::AgentStatus::Quarantined
+    {
+        return Err(ApiError::Forbidden(
+            "Only an active permanent device owned by you may be shared as trusted".into(),
+        ));
+    }
+    if grant.expires_at <= now_ms_truncated() {
+        let _ = tx.rollback().await;
+        return Err(ApiError::BadRequest(
+            "Share expiration elapsed before grant could be committed".into(),
+        ));
+    }
+    // P1-2: Unconditionally recheck tenant ownership, active non-pending owner
+    // membership, and verified/admitted recipient inside the transaction.
+    let approval_required = core.settings.auth.account_approval.enabled;
+    let bootstrap_owner = core
+        .settings
+        .auth
+        .account_approval
+        .owner_user_id
+        .as_deref()
+        .unwrap_or("");
+    let parties_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 \
+             FROM tenants t \
+             JOIN tenant_members m ON m.tenant_id = t.id AND m.user_id = $2 AND NOT m.is_pending \
+             JOIN users owner_u ON owner_u.id = $2 AND owner_u.deleted_at IS NULL AND owner_u.is_verified \
+             JOIN users recip_u ON recip_u.id = $3 AND recip_u.deleted_at IS NULL AND recip_u.is_verified \
+             WHERE t.id = $1 AND t.owner_id = $2 AND t.deleted_at IS NULL AND NOT t.is_archived \
+               AND (NOT $4 OR recip_u.id = $5 OR recip_u.account_approval->>'state' = 'approved') \
+               AND (NOT $4 OR owner_u.id = $5 OR owner_u.account_approval->>'state' = 'approved') \
+         )",
+    )
+    .bind(grant.tenant_id)
+    .bind(grant.owner_user_id)
+    .bind(grant.recipient_user_id)
+    .bind(approval_required)
+    .bind(bootstrap_owner)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(grants::unavailable)?;
+    if !parties_ok {
+        return Err(grants::denied());
+    }
+    let invited: bool = sqlx::query_scalar(ACTIVE_INVITE_EXPOSURE_SQL)
+        .bind(&family_ids)
+        .bind(now_ms_truncated())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(grants::unavailable)?;
+    if invited {
+        return Err(ApiError::Forbidden(
+            "An invited device cannot create a trusted share".into(),
+        ));
+    }
+    if grant.ssh_recipient_authorized {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM tenants t JOIN users u ON u.id=$3
+               WHERE t.id=$1 AND t.owner_id=$2 AND t.deleted_at IS NULL AND NOT t.is_archived
+                 AND t.settings @> '{\"remote_ssh_enabled\":true}'::jsonb
+                 AND NOT (t.settings @> '{\"mfa_required\":true}'::jsonb)
+                 AND u.deleted_at IS NULL AND u.is_verified AND NOT u.is_mfa_enabled
+                 AND u.account_approval->>'state'='approved')",
+        )
+        .bind(grant.tenant_id)
+        .bind(grant.owner_user_id)
+        .bind(grant.recipient_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(grants::unavailable)?;
+        if !eligible
             || !crate::device_share::permits_ssh_recipient(&current, grant.recipient_user_id)
         {
             return Err(grants::denied());

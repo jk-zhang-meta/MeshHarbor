@@ -9,6 +9,8 @@ export interface DeviceShare {
   ssh_account?: string
   /** Owner consent for this SSH recipient only. Other access checks still apply. */
   ssh_recipient_authorized?: boolean
+  /** Owner explicitly trusts this recipient: preserves relay/VPN roles and skips ReceiveOnly containment. */
+  trusted_share?: boolean
   /** Display names resolved by the server when it reads the record; ids stay the identity. */
   device_name?: string; device_display_name?: string; owner_username?: string; recipient_username?: string
   /** FR-139 — GPU server identity & live summary carried by default on shares. */

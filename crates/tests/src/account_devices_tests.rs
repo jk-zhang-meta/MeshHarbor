@@ -299,6 +299,7 @@ async fn grant(
         revision: u32::from(revoked),
         ssh_account: Some("alice".into()),
         ssh_recipient_authorized: false,
+        trusted_share: false,
     };
     let perms_json = serde_json::to_value(&g.permissions).unwrap();
     let tcp_ports: Vec<i32> = g.tcp_ports.iter().map(|&p| i32::from(p)).collect();

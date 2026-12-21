@@ -57,6 +57,12 @@ pub struct EnrollmentTokenResponse {
     pub relay_server: bool,
     /// FR-139 — automatically mark the enrolled device as a GPU server.
     pub gpu_server: bool,
+    /// Echoed when a platform administrator minted this token for another member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    /// Echoed when this token bootstraps personal-device SSH/Exec defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_device: bool,
 }
 
 /// Optional body for `POST …/agent/enroll-token`. The dashboard (and every
@@ -75,6 +81,14 @@ pub struct EnrollmentTokenRequest {
     /// FR-139 — automatically mark the enrolled device as a GPU server.
     #[serde(default)]
     pub gpu_server: bool,
+    /// Platform-admin only: enroll the resulting device under another verified,
+    /// admitted member of `tenant_id` (headless provisioning).
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    /// Bootstrap personal-device SSH/Exec defaults and `personal_access_owner_id`
+    /// for the device owner on initial enrollment.
+    #[serde(default)]
+    pub personal_device: bool,
 }
 
 impl EnrollmentTokenRequest {
@@ -138,14 +152,85 @@ pub async fn issue_enrollment_token(
     let anchor = requested.anchor;
     let relay_server = requested.relay_server;
     let gpu_server = requested.gpu_server;
-    let (token, jti) = state.auth.issue_enrollment_token_with_options(
+    let personal_device = requested.personal_device;
+    let requested_owner = match requested
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            ObjectId::parse_str(raw)
+                .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?,
+        ),
+        None => None,
+    };
+    let target_owner = requested_owner.unwrap_or(auth.user_id);
+    if target_owner != auth.user_id {
+        if !meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+            return Err(ApiError::Forbidden(
+                "Only platform administrators may mint enrollment tokens for another user"
+                    .to_string(),
+            ));
+        }
+        if anchor || relay_server {
+            return Err(ApiError::BadRequest(
+                "Delegated enrollment tokens cannot be combined with anchor or relay_server"
+                    .to_string(),
+            ));
+        }
+        let user = state.core.users.find_by_id(target_owner).await?;
+        if user.deleted_at.is_some() || !user.is_verified {
+            return Err(ApiError::Forbidden(
+                "Target device owner account is unavailable".to_string(),
+            ));
+        }
+        meshharbor_core::admission::require_user(&state.core, &user, None)?;
+        let active_member = state
+            .tenants
+            .find_member(tid, target_owner)
+            .await?
+            .is_some_and(|m| !m.is_pending);
+        if !active_member {
+            return Err(ApiError::Forbidden(
+                "Target device owner is not an active member of this organization".to_string(),
+            ));
+        }
+    }
+    if personal_device {
+        if !meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id) {
+            return Err(ApiError::Forbidden(
+                "Only platform administrators may mint headless personal-device enrollment tokens"
+                    .to_string(),
+            ));
+        }
+        if anchor || relay_server {
+            return Err(ApiError::BadRequest(
+                "personal_device enrollment tokens cannot be combined with anchor or relay_server"
+                    .to_string(),
+            ));
+        }
+    }
+    let (token, jti) = state.auth.issue_enrollment_token_for_owner(
         auth.user_id,
+        requested_owner,
         tid,
         ENROLLMENT_TTL_SECS,
         anchor,
         relay_server,
         gpu_server,
+        personal_device,
     )?;
+    if target_owner != auth.user_id {
+        tracing::info!(
+            tenant = %tid,
+            admin = %auth.user_id,
+            owner = %target_owner,
+            %jti,
+            personal_device,
+            "fleet: platform admin minted delegated user enrollment token"
+        );
+    }
     // FR-102 P3 — the issuance on record (the jti, never the token), so the
     // digest can say how many tokens were minted and how many enrolled.
     // Best-effort: a ledger that could not answer must not cost the admin
@@ -177,6 +262,10 @@ pub async fn issue_enrollment_token(
         anchor,
         relay_server,
         gpu_server,
+        owner_user_id: requested_owner
+            .filter(|&o| o != auth.user_id)
+            .map(|o| o.to_hex()),
+        personal_device,
     }))
 }
 
@@ -274,10 +363,53 @@ pub async fn enroll_agent(
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id claim".to_string()))?;
     let admin_uid = ObjectId::parse_str(&claims.sub)
         .map_err(|_| ApiError::BadRequest("Invalid admin user id claim".to_string()))?;
+    let owner_uid = match claims.owner_user_id.as_deref() {
+        Some(raw) => ObjectId::parse_str(raw)
+            .map_err(|_| ApiError::BadRequest("Invalid owner_user_id claim".to_string()))?,
+        None => admin_uid,
+    };
 
     // A signed delegation cannot outlive its issuer's admission. Check before
     // consuming either a single-use token or an ephemeral enrollment key.
     meshharbor_core::admission::authorize_user_id(&state.core, admin_uid, None).await?;
+    if owner_uid != admin_uid || claims.personal_device {
+        if !state.core.platform_admins.contains(&admin_uid) {
+            return Err(ApiError::Forbidden(
+                "Issuer is no longer an authorized platform administrator".to_string(),
+            ));
+        }
+        if claims.anchor || claims.relay_server {
+            return Err(ApiError::Forbidden(
+                "Delegated or headless personal-device tokens cannot carry anchor or relay claims"
+                    .to_string(),
+            ));
+        }
+    }
+    if owner_uid != admin_uid {
+        if is_ephemeral {
+            return Err(ApiError::Forbidden(
+                "Ephemeral enrollment keys cannot assign another owner".to_string(),
+            ));
+        }
+        meshharbor_core::admission::authorize_user_id(&state.core, owner_uid, None).await?;
+        let target_user = state.core.users.find_by_id(owner_uid).await?;
+        if target_user.deleted_at.is_some() || !target_user.is_verified {
+            return Err(ApiError::Forbidden(
+                "Target device owner account is unavailable".to_string(),
+            ));
+        }
+        let active_member = state
+            .tenants
+            .find_member(tid, owner_uid)
+            .await?
+            .is_some_and(|m| !m.is_pending);
+        if !active_member {
+            return Err(ApiError::Forbidden(
+                "Target device owner is no longer an active member of this organization"
+                    .to_string(),
+            ));
+        }
+    }
 
     // An archived org accepts no devices — including back into an existing
     // row, which is what makes archiving a throwaway org actually final
@@ -299,8 +431,8 @@ pub async fn enroll_agent(
         return enroll_agent_ephemeral(&state, tid, admin_uid, &claims.jti, body).await;
     }
 
-    let personal_device =
-        crate::device_login::is_personal_enrollment(&state, &claims.jti, tid, admin_uid).await?;
+    let personal_device = claims.personal_device
+        || crate::device_login::is_personal_enrollment(&state, &claims.jti, tid, admin_uid).await?;
 
     // Temporary devices — a token minted by an invitation's redemption
     // enrolls a NEW device only, bound to that invitation. The lookup fails
@@ -308,6 +440,11 @@ pub async fn enroll_agent(
     // invitation issuance must never allow an already-redeemed invite token to
     // enroll as an ordinary, organization-wide device.
     let invite = crate::device_invite::redeemed_for_jti(&state, &claims.jti).await?;
+    if invite.is_some() && (owner_uid != admin_uid || claims.personal_device) {
+        return Err(ApiError::Forbidden(
+            "Invitation tokens cannot delegate owner or personal-device claims".to_string(),
+        ));
+    }
     if let Some(inv) = &invite {
         // A no-code request was approved for exactly what the operator saw.
         // Reject mismatched metadata before claiming the token or creating an
@@ -466,7 +603,7 @@ pub async fn enroll_agent(
         })?;
         if personal_owner
             .flatten()
-            .is_some_and(|owner| owner != admin_uid || a.owner_user_id != owner)
+            .is_some_and(|owner| owner != owner_uid || a.owner_user_id != owner)
         {
             return Err(ApiError::Forbidden(
                 "Only the personal device owner may re-enroll this machine".into(),
@@ -474,16 +611,32 @@ pub async fn enroll_agent(
         }
     }
     let is_new = existing.is_none();
-    if personal_device
+    if owner_uid != admin_uid
         && let Some(a) = &existing
-        && (a.owner_user_id != admin_uid
-            || crate::device_invite::grant_for_agent(&state, a.id.unwrap_or_default())
-                .await?
-                .is_some())
+        && a.owner_user_id != owner_uid
     {
         return Err(ApiError::Forbidden(
-            "Personal login cannot take over another owner or temporary device".into(),
+            "Delegated enrollment cannot take over a device owned by another user".into(),
         ));
+    }
+    if personal_device
+        && let Some(a) = &existing
+    {
+        let aid = a.id.unwrap_or_default();
+        if a.owner_user_id != owner_uid
+            || crate::device_invite::grant_for_agent(&state, aid)
+                .await?
+                .is_some()
+        {
+            return Err(ApiError::Forbidden(
+                "Personal login cannot take over another owner or temporary device".into(),
+            ));
+        }
+        // P1-5: Never convert an active org relay/VPN/router into a personal device.
+        let family =
+            meshharbor_core::containment::collect_host_family_agent_ids(&state.core, aid).await?;
+        meshharbor_core::containment::check_infrastructure_role_conflict(&state.core, &family)
+            .await?;
     }
     if existing.is_none() {
         let tenant = state.tenants.find_by_id(tid).await?;
@@ -553,7 +706,12 @@ pub async fn enroll_agent(
         Some(a) => {
             let id =
                 a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
-            AgentDao::rehydrate_from_enrollment_tx(
+            if owner_uid != admin_uid && a.owner_user_id != owner_uid {
+                return Err(ApiError::Forbidden(
+                    "Delegated enrollment cannot take over a device owned by another user".into(),
+                ));
+            }
+            let revived = AgentDao::rehydrate_from_enrollment_tx(
                 &mut tx,
                 id,
                 &body.machine_name,
@@ -563,7 +721,13 @@ pub async fn enroll_agent(
                 managed_reenrollment.then_some(&a),
                 Some(&claims.jti),
             )
-            .await?
+            .await?;
+            if owner_uid != admin_uid && revived.owner_user_id != owner_uid {
+                return Err(ApiError::Forbidden(
+                    "Delegated enrollment cannot take over a device owned by another user".into(),
+                ));
+            }
+            revived
         }
         None => {
             // Re-inspect `(tid, machine_id)` under the machine advisory lock:
@@ -602,7 +766,7 @@ pub async fn enroll_agent(
             match AgentDao::create_on(
                 &mut *tx,
                 tid,
-                admin_uid,
+                owner_uid,
                 body.machine_name,
                 body.machine_id.clone(),
                 body.os,
@@ -658,13 +822,13 @@ pub async fn enroll_agent(
             "consent_mode": "auto",
         });
         if personal_device {
-            let owner_arr = serde_json::json!([admin_uid.to_hex()]);
+            let owner_arr = serde_json::json!([owner_uid.to_hex()]);
             ssh_patch["allowed_user_ids"] = owner_arr.clone();
             ssh_patch["account_mode"] = serde_json::json!("daemon");
             exec_patch["allowed_user_ids"] = owner_arr;
             exec_patch["run_as"] = serde_json::json!("system");
         }
-        let personal_owner = personal_device.then_some(admin_uid);
+        let personal_owner = personal_device.then_some(owner_uid);
         let initialized = sqlx::query(
             "UPDATE agents \
              SET ssh_policy = ssh_policy || $3::jsonb, \
@@ -674,7 +838,7 @@ pub async fn enroll_agent(
              WHERE id = $1 AND owner_user_id = $2",
         )
         .bind(agent_id)
-        .bind(admin_uid)
+        .bind(owner_uid)
         .bind(ssh_patch)
         .bind(exec_patch)
         .bind(personal_owner)
@@ -699,7 +863,7 @@ pub async fn enroll_agent(
              WHERE id = $1 AND owner_user_id = $2",
         )
         .bind(agent_id)
-        .bind(admin_uid)
+        .bind(owner_uid)
         .bind(now_ms_truncated())
         .execute(&mut *tx)
         .await
@@ -3366,6 +3530,18 @@ mod enrollment_token_request_tests {
         let request =
             EnrollmentTokenRequest::from_body(&headers, br#"{"relay_server":true}"#).unwrap();
         assert!(request.relay_server && !request.anchor);
+        assert!(request.owner_user_id.is_none() && !request.personal_device);
+
+        let delegated = EnrollmentTokenRequest::from_body(
+            &headers,
+            br#"{"owner_user_id":"6b1fcf38f9f295f0871442ae","personal_device":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delegated.owner_user_id.as_deref(),
+            Some("6b1fcf38f9f295f0871442ae")
+        );
+        assert!(delegated.personal_device && !delegated.anchor && !delegated.relay_server);
     }
 
     #[test]

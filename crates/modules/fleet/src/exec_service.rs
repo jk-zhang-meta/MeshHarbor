@@ -123,6 +123,12 @@ pub async fn anchor(
     Json(body): Json<AnchorRequest>,
 ) -> Result<Json<AnchorResponse>, ApiError> {
     let claims = state.auth.verify_enrollment_token(&body.enrollment_token)?;
+    if claims.owner_user_id.is_some() || claims.personal_device {
+        return Err(ApiError::Forbidden(
+            "Delegated or personal-device enrollment tokens cannot anchor a SYSTEM service"
+                .to_string(),
+        ));
+    }
     let tid = ObjectId::parse_str(&claims.tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id claim".to_string()))?;
     let admin_uid = ObjectId::parse_str(&claims.sub)

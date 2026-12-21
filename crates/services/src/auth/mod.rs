@@ -100,6 +100,15 @@ pub struct EnrollmentClaims {
     /// device invitations).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_server: bool,
+    /// Optional target device owner when a platform administrator mints a
+    /// headless enrollment token on behalf of an active member of `tenant_id`.
+    /// When absent, the enrolled device is owned by `sub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    /// When `true`, bootstrap the enrolled device with personal-device SSH/Exec
+    /// policies and `personal_access_owner_id` bound to the device owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_device: bool,
 }
 
 /// Claims carried by a remote-control agent token (aud = agent).
@@ -546,6 +555,33 @@ impl AuthService {
         relay_server: bool,
         gpu_server: bool,
     ) -> Result<(String, String), AuthError> {
+        self.issue_enrollment_token_for_owner(
+            admin_user_id,
+            None,
+            tenant_id,
+            ttl_secs,
+            anchor,
+            relay_server,
+            gpu_server,
+            false,
+        )
+    }
+
+    /// Mint a single-use enrollment token, optionally designating a verified
+    /// target `owner_user_id` (platform-admin headless provisioning) and/or
+    /// `personal_device` bootstrap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_enrollment_token_for_owner(
+        &self,
+        admin_user_id: ObjectId,
+        owner_user_id: Option<ObjectId>,
+        tenant_id: ObjectId,
+        ttl_secs: u64,
+        anchor: bool,
+        relay_server: bool,
+        gpu_server: bool,
+        personal_device: bool,
+    ) -> Result<(String, String), AuthError> {
         let now = Utc::now();
         let jti = uuid_v4_hex();
         let claims = EnrollmentClaims {
@@ -559,6 +595,8 @@ impl AuthService {
             anchor,
             relay_server,
             gpu_server,
+            owner_user_id: owner_user_id.filter(|&o| o != admin_user_id).map(|o| o.to_hex()),
+            personal_device,
         };
         let token = encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))?;
@@ -598,6 +636,8 @@ impl AuthService {
             anchor: false,
             relay_server: false,
             gpu_server: false,
+            owner_user_id: None,
+            personal_device: false,
         };
         encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))
@@ -614,9 +654,16 @@ impl AuthService {
         let claims = self.decode_any::<EnrollmentClaims>(token, &self.validation())?;
         match claims.token_type {
             TokenType::Enrollment => Ok((claims, false)),
-            TokenType::EphemeralEnrollment if !claims.relay_server => Ok((claims, true)),
+            TokenType::EphemeralEnrollment
+                if !claims.relay_server
+                    && claims.owner_user_id.is_none()
+                    && !claims.personal_device =>
+            {
+                Ok((claims, true))
+            }
             TokenType::EphemeralEnrollment => Err(AuthError::InvalidToken(
-                "Ephemeral enrollment cannot grant relay-server approval".to_string(),
+                "Ephemeral enrollment cannot grant relay-server, delegated owner, or personal-device claims"
+                    .to_string(),
             )),
             _ => Err(AuthError::InvalidToken(
                 "Not an enrollment token".to_string(),

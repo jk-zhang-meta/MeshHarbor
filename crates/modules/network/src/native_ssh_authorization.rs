@@ -187,6 +187,9 @@ async fn authorized_scope_with_expiry(
     if access.grant.ssh_recipient_authorized {
         security["ssh_recipient_authorized"] = json!(true);
     }
+    if access.grant.trusted_share {
+        security["trusted_share"] = json!(true);
+    }
     Ok(NativeSshScope {
         device_id: access.grant.device_id,
         tenant_id: access.grant.tenant_id,

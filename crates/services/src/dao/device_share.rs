@@ -17,7 +17,7 @@ use super::base::{
 const SELECT_COLS: &str = "\
     id, device_id, tenant_id, owner_user_id, recipient_user_id, \
     permissions, tcp_ports, created_at, expires_at, revoked_at, \
-    revision, ssh_account, ssh_recipient_authorized";
+    revision, ssh_account, ssh_recipient_authorized, trusted_share";
 
 pub struct DeviceShareDao {
     db: Database,
@@ -49,8 +49,8 @@ impl DeviceShareDao {
             "INSERT INTO device_share_grants \
              (id, device_id, tenant_id, owner_user_id, recipient_user_id, \
               permissions, tcp_ports, created_at, expires_at, revoked_at, \
-              revision, ssh_account, ssh_recipient_authorized) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+              revision, ssh_account, ssh_recipient_authorized, trusted_share) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(id)
         .bind(grant.device_id)
@@ -65,6 +65,7 @@ impl DeviceShareDao {
         .bind(revision)
         .bind(grant.ssh_account.as_deref())
         .bind(grant.ssh_recipient_authorized)
+        .bind(grant.trusted_share)
         .execute(exec)
         .await
         .map_err(map_pg_err)?;
@@ -136,6 +137,43 @@ impl DeviceShareDao {
     }
 
     /// Return `true` iff `device_id` has at least one currently active
+    /// (unrevoked, unexpired) share grant that enforces external containment
+    /// at `now`. Owner-authorized `trusted_share` grants waive containment only
+    /// while the grantor remains the active organization owner.
+    pub async fn has_active_untrusted_for_device(
+        &self,
+        device_id: ObjectId,
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM device_share_grants g \
+                 WHERE g.device_id = $1 \
+                   AND g.revoked_at IS NULL \
+                   AND g.created_at <= $2 \
+                   AND g.expires_at > $2 \
+                   AND NOT ( \
+                       g.trusted_share \
+                       AND EXISTS ( \
+                           SELECT 1 FROM tenants t \
+                           WHERE t.id = g.tenant_id \
+                             AND t.owner_id = g.owner_user_id \
+                             AND t.deleted_at IS NULL \
+                             AND NOT t.is_archived \
+                       ) \
+                   ) \
+             )",
+        )
+        .bind(device_id)
+        .bind(now)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(exists)
+    }
+
+    /// Return `true` iff `device_id` has at least one currently active
     /// (unrevoked, unexpired) share grant at `now`.
     pub async fn has_active_for_device(
         &self,
@@ -168,6 +206,48 @@ impl DeviceShareDao {
         now: DateTime<Utc>,
     ) -> DaoResult<bool> {
         Self::has_active_for_devices_on(self.db.pool(), device_ids, now).await
+    }
+
+    /// Executor-generic variant checking ONLY containment-enforcing active share
+    /// grants (treating `trusted_share = TRUE` as waiving containment only while
+    /// the grantor remains the active organization owner).
+    pub async fn has_active_untrusted_for_devices_on<'e, E>(
+        exec: E,
+        device_ids: &[ObjectId],
+        now: DateTime<Utc>,
+    ) -> DaoResult<bool>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if device_ids.is_empty() {
+            return Ok(false);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM device_share_grants g \
+                 WHERE g.device_id = ANY($1) \
+                   AND g.revoked_at IS NULL \
+                   AND g.created_at <= $2 \
+                   AND g.expires_at > $2 \
+                   AND NOT ( \
+                       g.trusted_share \
+                       AND EXISTS ( \
+                           SELECT 1 FROM tenants t \
+                           WHERE t.id = g.tenant_id \
+                             AND t.owner_id = g.owner_user_id \
+                             AND t.deleted_at IS NULL \
+                             AND NOT t.is_archived \
+                       ) \
+                   ) \
+             )",
+        )
+        .bind(device_ids)
+        .bind(now)
+        .fetch_one(exec)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(exists)
     }
 
     /// Executor-generic variant of [`DeviceShareDao::has_active_for_devices`]
@@ -490,5 +570,6 @@ fn row_to_grant(row: &PgRow) -> DaoResult<DeviceShareGrant> {
         ssh_recipient_authorized: row
             .try_get("ssh_recipient_authorized")
             .map_err(map_pg_err)?,
+        trusted_share: row.try_get("trusted_share").map_err(map_pg_err)?,
     })
 }
