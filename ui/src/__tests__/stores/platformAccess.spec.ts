@@ -157,4 +157,69 @@ describe('managed platform access', () => {
     expect(auth.platformActive).toBe(false)
     expect(currentPlatformView()).toBeNull()
   })
+
+  it('auto-activates platform mode for trusted_workspace and refreshes rolling expires_at in place without revoking or breaking object identity', async () => {
+    const initialExp = now + 86_400
+    const rolledExp = initialExp + 30
+    vi.mocked(api.get).mockResolvedValueOnce({
+      ...active,
+      expires_at: initialExp,
+      trusted_workspace: true,
+    })
+
+    await auth.refreshPlatformAccess()
+    const initialView = currentPlatformView()
+    expect(auth.platformActive).toBe(true)
+    expect(auth.isPlatformAdmin).toBe(true)
+    expect(auth.platformAccess?.trusted_workspace).toBe(true)
+    expect(initialView).toEqual({ tenantId: 'org', userId: 'operator', expiresAt: initialExp, trusted: true })
+    expect(api.post).not.toHaveBeenCalled()
+
+    // 30s rolling recheck returns a newer expires_at -> stays active, mutates expiresAt IN PLACE (same === identity), never calls platformRevoked.
+    vi.mocked(api.get).mockResolvedValueOnce({
+      ...active,
+      expires_at: rolledExp,
+      trusted_workspace: true,
+    })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(auth.platformActive).toBe(true)
+    expect(auth.isPlatformAdmin).toBe(true)
+    expect(auth.platformAccess?.expires_at).toBe(rolledExp)
+    expect(currentPlatformView()).toBe(initialView)
+    expect(currentPlatformView()).toEqual({ tenantId: 'org', userId: 'operator', expiresAt: rolledExp, trusted: true })
+    expect(platformHistoryHint()).toEqual({ tenantId: 'org', userId: 'operator', expiresAt: rolledExp, trusted: true })
+    expect(ws.disconnect).not.toHaveBeenCalled()
+    expect(appPath).not.toHaveBeenCalled()
+  })
+
+  it('revokes non-trusted platform access when expires_at changes on recheck', async () => {
+    await enter()
+    vi.mocked(api.get).mockResolvedValueOnce({
+      ...active,
+      expires_at: active.expires_at + 60,
+      trusted_workspace: false,
+    })
+    window.dispatchEvent(new Event('mh:platform-recheck'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(auth.platformActive).toBe(false)
+    expect(currentPlatformView()).toBeNull()
+    expect(ws.disconnect).toHaveBeenCalled()
+  })
+
+  it('restores a trusted_workspace history hint smoothly even when expires_at has rolled forward', async () => {
+    const rolledExp = now + 86_430
+    vi.mocked(api.get).mockResolvedValueOnce({
+      ...active,
+      expires_at: rolledExp,
+      trusted_workspace: true,
+    })
+    const ok = await auth.restorePlatform({
+      tenantId: 'org',
+      userId: 'operator',
+      expiresAt: now + 86_400,
+    })
+    expect(ok).toBe(true)
+    expect(auth.platformActive).toBe(true)
+    expect(currentPlatformView()?.expiresAt).toBe(rolledExp)
+  })
 })

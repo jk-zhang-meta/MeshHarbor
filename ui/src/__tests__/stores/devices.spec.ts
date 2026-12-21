@@ -312,4 +312,35 @@ describe('devices store', () => {
     expect(await pB).toBe(true)
     expect(s.items.map((r) => r.id)).toEqual(['b1'])
   })
+
+  it('parses platform_admin_active (true / false / omitted -> null) and resets on tenant switch', async () => {
+    const s = useDeviceStore()
+    expect(s.platformAdminActive).toBeNull()
+
+    mockApi.get.mockResolvedValueOnce(envelope([makeRow()], { platform_admin_active: true }))
+    await s.fetchDevices('ten_a')
+    expect(s.platformAdminActive).toBe(true)
+
+    mockApi.get.mockResolvedValueOnce(envelope([makeRow()], { platform_admin_active: false }))
+    await s.fetchDevices('ten_a')
+    expect(s.platformAdminActive).toBe(false)
+
+    // Omitted by older servers / legacy mocks -> null.
+    mockApi.get.mockResolvedValueOnce(envelope([makeRow()]))
+    await s.fetchDevices('ten_a')
+    expect(s.platformAdminActive).toBeNull()
+
+    // Switching tenants resets platformAdminActive to null while the new tenant loads.
+    mockApi.get.mockResolvedValueOnce(envelope([makeRow()], { platform_admin_active: true }))
+    await s.fetchDevices('ten_a')
+    expect(s.platformAdminActive).toBe(true)
+
+    let resolveTenantB!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (resolveTenantB = r)))
+    const pB = s.fetchDevices('ten_b')
+    expect(s.platformAdminActive).toBeNull()
+    resolveTenantB(envelope([makeRow({ tenant_id: 'ten_b' })], { platform_admin_active: false }))
+    await pB
+    expect(s.platformAdminActive).toBe(false)
+  })
 })

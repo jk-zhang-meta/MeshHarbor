@@ -54,8 +54,8 @@ use crate::extractors::auth_agent::HostAuthAgent;
 #[cfg(feature = "network")]
 use crate::routes::device::client_row;
 use crate::routes::device::{
-    DeviceListQuery, DeviceRow, agent_row, apply_query, compute_device_facets, invite_windows,
-    parse_query,
+    AccessFilter, DeviceListQuery, DeviceRow, agent_row, apply_query, compute_device_facets,
+    invite_windows, parse_query,
 };
 use crate::routes::stats::{BuiltMesh, build_mesh, disabled_payload, to_payload};
 use crate::state::AppState;
@@ -529,6 +529,17 @@ pub async fn devices(
     }
 
     let facets = compute_device_facets(&rows);
+    // Scheme A: Default `/api/agent/self/devices` (Desktop Companion & `mh devices`)
+    // excludes Guest devices except self — even on pinned management devices.
+    // Explicit `?access=guest` returns Guest devices ONLY for pinned management
+    // callers (`caller_can_see_guests`); non-management and Guest callers get 0.
+    if query.access == Some(AccessFilter::Guest) {
+        if !caller_can_see_guests {
+            rows.retain(|r| !r.is_guest);
+        }
+    } else {
+        rows.retain(|r| !r.is_guest || r.id == self_hex);
+    }
     let page = apply_query(rows, &query);
     let visible = reach_by_node.len();
     tracing::debug!(
@@ -564,6 +575,7 @@ pub async fn devices(
                 tags: r.tags,
                 reachable,
                 ephemeral: r.ephemeral,
+                is_guest: r.is_guest,
                 invite: r.invite,
                 public_ip: r.public_ip,
                 physical_public_ip: r.physical_public_ip,

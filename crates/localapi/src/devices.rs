@@ -64,7 +64,7 @@ pub struct DevicesQuery {
     /// `online` | `stale` | `offline` | `unhealthy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<String>,
-    /// `owned` | `invited` | `ephemeral`.
+    /// `owned` | `guest` | `invited` | `ephemeral`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
     /// `linux` | `windows` | `macos` | `android` | `ios`.
@@ -208,6 +208,13 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub ephemeral: bool,
+    /// Auto-enrolled fresh Guest device. Serialised only when true.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_guest: bool,
     /// Present only for a device in the org through a live invitation: when
     /// it joined and when its access ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,6 +563,7 @@ mod tests {
             tags: vec!["lab".into()],
             reachable: true,
             ephemeral: false,
+            is_guest: false,
             invite: None,
             is_self: false,
             public_ip: None,
@@ -701,6 +709,28 @@ mod tests {
         assert!(row.display_name.is_none());
         assert!(row.tags.is_empty());
         assert!(row.reachable);
+        assert!(!row.is_guest);
+
+        // `is_guest` tolerates explicit `null`, omits when false, serialises when true.
+        let null_guest: DeviceRowLite =
+            serde_json::from_str(r#"{"kind":"agent","id":"x","name":"n","is_guest":null}"#)
+                .unwrap();
+        assert!(!null_guest.is_guest);
+        assert!(
+            !serde_json::to_string(&null_guest)
+                .unwrap()
+                .contains("is_guest")
+        );
+
+        let mut guest_row = self::row();
+        guest_row.is_guest = true;
+        let guest_json = serde_json::to_string(&guest_row).unwrap();
+        assert!(guest_json.contains(r#""is_guest":true"#), "{guest_json}");
+        assert!(
+            serde_json::from_str::<DeviceRowLite>(&guest_json)
+                .unwrap()
+                .is_guest
+        );
 
         // A page from an older server: no overlay / acl_mode / self_node_id.
         let old: DevicesPage = serde_json::from_str(

@@ -61,6 +61,35 @@ impl CliTransport {
     }
 }
 
+/// `--access` values accepted by `mh devices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lowercase")]
+enum CliDeviceAccess {
+    Owned,
+    Guest,
+    Invited,
+    Ephemeral,
+}
+
+impl CliDeviceAccess {
+    fn as_word(self) -> &'static str {
+        match self {
+            CliDeviceAccess::Owned => "owned",
+            CliDeviceAccess::Guest => "guest",
+            CliDeviceAccess::Invited => "invited",
+            CliDeviceAccess::Ephemeral => "ephemeral",
+        }
+    }
+}
+
+fn resolve_device_access(access: Option<CliDeviceAccess>, guest: bool) -> Option<String> {
+    if guest {
+        Some("guest".to_string())
+    } else {
+        access.map(|a| a.as_word().to_string())
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "mh", version, about, long_about = None)]
 struct Cli {
@@ -295,6 +324,7 @@ enum Command {
     /// it with this device's own credentials (FR-84).
     ///
     ///   mh devices
+    ///   mh devices --guest
     ///   mh devices -q build --sort last_seen_at --desc
     Devices {
         /// Enrollment to list (`meshharbord org ls`; `primary` for the scalar
@@ -305,6 +335,12 @@ enum Command {
         /// MagicDNS), matched by the server.
         #[arg(short = 'q', long = "query")]
         q: Option<String>,
+        /// Filter by enrollment access type: owned | guest | invited | ephemeral.
+        #[arg(long, value_enum, value_name = "ACCESS")]
+        access: Option<CliDeviceAccess>,
+        /// Shorthand for `--access guest` (list auto-enrolled Guest devices).
+        #[arg(long, conflicts_with = "access")]
+        guest: bool,
         /// Sort key: name | kind | os | status | version | overlay_ip |
         /// magic_dns | last_seen_at. Default: online first, then name.
         #[arg(long)]
@@ -1156,6 +1192,8 @@ where
         Command::Devices {
             org,
             q,
+            access,
+            guest,
             sort,
             desc,
             page,
@@ -1165,6 +1203,7 @@ where
             localclient::devices(localclient::DevicesArgs {
                 org,
                 q,
+                access: resolve_device_access(access, guest),
                 sort,
                 desc,
                 page,
@@ -1789,6 +1828,8 @@ mod tests {
             Command::Devices {
                 org,
                 q,
+                access,
+                guest,
                 sort,
                 desc,
                 page,
@@ -1797,6 +1838,8 @@ mod tests {
             } => {
                 assert_eq!(org.as_deref(), Some("acme"));
                 assert_eq!(q.as_deref(), Some("build box"));
+                assert_eq!(access, None);
+                assert!(!guest);
                 assert_eq!(sort.as_deref(), Some("last_seen_at"));
                 assert!(desc);
                 assert_eq!((page, per_page), (2, 10));
@@ -1808,14 +1851,16 @@ mod tests {
             Command::Devices {
                 org,
                 q,
+                access,
+                guest,
                 sort,
                 desc,
                 page,
                 per_page,
                 fmt,
             } => {
-                assert!(org.is_none() && q.is_none() && sort.is_none());
-                assert!(!desc && !fmt.json);
+                assert!(org.is_none() && q.is_none() && access.is_none() && sort.is_none());
+                assert!(!guest && !desc && !fmt.json);
                 assert_eq!((page, per_page), (1, 50));
             }
             other => panic!("expected Devices, got {other:?}"),
@@ -2426,5 +2471,59 @@ mod tests {
                 action: crate::vpncmd::ExitAction::Status { json: true }
             }
         ));
+    }
+
+    #[test]
+    fn devices_access_and_guest_flags_parse_and_conflict_cleanly() {
+        // Default: no access filter.
+        match Cli::try_parse_from(["mh", "devices"]).unwrap().command {
+            Command::Devices { access, guest, .. } => {
+                assert_eq!(access, None);
+                assert!(!guest);
+                assert_eq!(resolve_device_access(access, guest), None);
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        // `--guest` shorthand maps to `Some("guest")`.
+        match Cli::try_parse_from(["mh", "devices", "--guest"])
+            .unwrap()
+            .command
+        {
+            Command::Devices { access, guest, .. } => {
+                assert_eq!(access, None);
+                assert!(guest);
+                assert_eq!(
+                    resolve_device_access(access, guest).as_deref(),
+                    Some("guest")
+                );
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        // Every explicit `--access` value parses and forwards verbatim.
+        for (raw, expected) in [
+            ("owned", CliDeviceAccess::Owned),
+            ("guest", CliDeviceAccess::Guest),
+            ("invited", CliDeviceAccess::Invited),
+            ("ephemeral", CliDeviceAccess::Ephemeral),
+        ] {
+            match Cli::try_parse_from(["mh", "devices", "--access", raw])
+                .unwrap()
+                .command
+            {
+                Command::Devices { access, guest, .. } => {
+                    assert_eq!(access, Some(expected));
+                    assert!(!guest);
+                    assert_eq!(resolve_device_access(access, guest).as_deref(), Some(raw));
+                }
+                other => panic!("expected Devices, got {other:?}"),
+            }
+        }
+
+        // Invalid `--access` value is rejected, and `--guest` conflicts with `--access`.
+        assert!(Cli::try_parse_from(["mh", "devices", "--access", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "devices", "--guest", "--access", "owned"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "devices", "--guest", "--access", "guest"]).is_err());
     }
 }

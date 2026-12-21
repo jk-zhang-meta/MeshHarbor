@@ -185,4 +185,67 @@ describe('platform workspace entry through the real router and layout', () => {
     expect(api.platformProfile).not.toHaveBeenCalled()
     expect(currentPlatformView()).toBeNull()
   })
+
+  it('auto-activates trusted_workspace on /?platform=1 with zero dialogs and hides exit/pairing chrome', async () => {
+    paired = verified = true
+    const trustedExp = Math.floor(Date.now() / 1000) + 86_400
+    const origGet = vi.mocked(api.get).getMockImplementation()!
+    vi.mocked(api.get).mockImplementation(async (path) => {
+      if (path === '/platform/access') {
+        return {
+          eligible: true,
+          tenant_id: managedOrg,
+          paired: true,
+          active: true,
+          expires_at: trustedExp,
+          trusted_workspace: true,
+        }
+      }
+      return origGet(path)
+    })
+
+    const page = await open('/?platform=1')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe(`/tenant/${managedOrg}/devices`))
+    expect(useAuthStore().platformActive).toBe(true)
+    expect(currentPlatformView()?.tenantId).toBe(managedOrg)
+    expect(page.find('[data-testid="platform-access"]').exists()).toBe(false)
+    expect(page.find('[data-testid="browser-pairing"]').exists()).toBe(false)
+    expect(page.find('[data-testid="platform-exit"]').exists()).toBe(false)
+    expect(page.find('[data-testid="platform-active"]').exists()).toBe(false)
+    expect(page.find('[data-testid="pair-browser-menu"]').exists()).toBe(false)
+    expect(page.get('[data-testid="nav-devices"]').text()).toContain('All devices')
+    expect(page.find('[data-testid="account-approval-nav"]').exists()).toBe(true)
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('auto-activates trusted_workspace on bare / without ?platform=1 and allows /observability directly', async () => {
+    paired = verified = true
+    const trustedExp = Math.floor(Date.now() / 1000) + 86_400
+    const origGet = vi.mocked(api.get).getMockImplementation()!
+    vi.mocked(api.get).mockImplementation(async (path) => {
+      if (path === '/platform/access') {
+        return {
+          eligible: true,
+          tenant_id: managedOrg,
+          paired: true,
+          active: true,
+          expires_at: trustedExp,
+          trusted_workspace: true,
+        }
+      }
+      return origGet(path)
+    })
+
+    const page = await open('/')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe(`/tenant/${managedOrg}/devices`))
+    expect(useAuthStore().platformActive).toBe(true)
+    expect(page.find('[data-testid="platform-access"]').exists()).toBe(false)
+    expect(page.find('[data-testid="platform-exit"]').exists()).toBe(false)
+
+    await router.push('/observability')
+    expect(router.currentRoute.value.name).toBe('observability')
+    // Navigating to /my-devices inside trusted_workspace redirects back to all devices rather than exiting.
+    await router.push('/my-devices')
+    expect(router.currentRoute.value.path).toBe(`/tenant/${managedOrg}/devices`)
+  })
 })

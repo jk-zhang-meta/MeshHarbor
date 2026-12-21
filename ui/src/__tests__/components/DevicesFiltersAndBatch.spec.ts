@@ -12,7 +12,8 @@ import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useAgentStore } from '@/stores/agents'
 import { useCapabilitiesStore } from '@/stores/capabilities'
-import { useDeviceStore, type DeviceListFacets, type DeviceRow } from '@/stores/devices'
+import { useDeviceStore, type DeviceListFacets, type DeviceOwnerFacet, type DeviceRow } from '@/stores/devices'
+import { pairing } from '@/composables/useBrowserPairing'
 import AgentsSection from '@/components/admin/AgentsSection.vue'
 import en from '@/locales/en.json'
 import zhCN from '@/locales/zh-CN.json'
@@ -67,6 +68,7 @@ let wrapper: VueWrapper | null = null
 afterEach(() => {
   wrapper?.unmount()
   wrapper = null
+  pairing.open = false
   document.body.innerHTML = ''
 })
 
@@ -135,9 +137,12 @@ function makeRow(overrides: Partial<DeviceRow> = {}): DeviceRow {
 async function mountAgentsSection(opts: {
   admin?: boolean
   platformAdmin?: boolean
+  platformActive?: boolean
+  platformAdminActive?: boolean
   withApp?: boolean
   initialQuery?: Record<string, string>
   rows?: DeviceRow[]
+  owners?: DeviceOwnerFacet[]
   facets?: DeviceListFacets
 }) {
   const pinia = createPinia()
@@ -150,6 +155,9 @@ async function mountAgentsSection(opts: {
     display_name: 'Admin',
     is_platform_admin: Boolean(opts.platformAdmin),
   } as never
+  if (typeof opts.platformActive === 'boolean') {
+    auth.platformActive = opts.platformActive
+  }
 
   const tenantStore = useTenantStore()
   tenantStore.myPermissions = opts.admin ? ADMINISTRATOR : DEFAULT_MEMBER
@@ -171,6 +179,7 @@ async function mountAgentsSection(opts: {
     }),
   ]
   const facets = opts.facets ?? makeFacets()
+  const owners = opts.owners ?? [{ user_id: 'u-admin', email: 'admin@example.com', count: rows.length }]
 
   mockApi.get.mockImplementation(async (url: string) => {
     if (url.startsWith(`/tenant/${TID}/device?`)) {
@@ -180,8 +189,11 @@ async function mountAgentsSection(opts: {
         page: 1,
         per_page: 50,
         total_pages: 1,
-        owners: [{ user_id: 'u-admin', email: 'admin@example.com', count: rows.length }],
+        owners,
         facets,
+        ...(typeof opts.platformAdminActive === 'boolean'
+          ? { platform_admin_active: opts.platformAdminActive }
+          : {}),
       }
     }
     if (url === `/tenant/${TID}/device-invite`) {
@@ -892,5 +904,281 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     deleteItem.click()
     await flushPromises()
     expect(document.body.textContent).toContain('Remove this device from the organization?')
+  })
+
+  it('gates Guest chip, Guest access option, and Scope filter on platform_admin_active and never renders pair-management-browser-chip', async () => {
+    // Account Management view (platform_admin_active: false): hide Guest & Scope controls, no intrusive pairing chip.
+    const accountView = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      platformAdminActive: false,
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 3 },
+        ],
+      }),
+    })
+    expect(accountView.wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
+    expect(accountView.wrapper.find('[data-testid="pair-management-browser-chip"]').exists()).toBe(false)
+
+    await accountView.wrapper.find('[data-testid="device-more-filters-btn"]').trigger('click')
+    await flushPromises()
+    expect(
+      accountView.wrapper
+        .findAllComponents(components.VSelect)
+        .some((c) => c.attributes('data-testid') === 'filter-select-scope'),
+    ).toBe(false)
+    const accountAccessSelect = accountView.wrapper
+      .findAllComponents(components.VSelect)
+      .find((c) => c.attributes('data-testid') === 'filter-select-access')
+    expect(accountAccessSelect).toBeDefined()
+    const accountAccessItems = accountAccessSelect!.props('items') as Array<{ value: string }>
+    expect(accountAccessItems.some((opt) => opt.value === 'guest')).toBe(false)
+    accountView.wrapper.unmount()
+
+    // Platform Ops view (platform_admin_active: true): show Guest & Scope controls, still no pairing chip.
+    const platformView = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      platformActive: true,
+      platformAdminActive: true,
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 3 },
+        ],
+      }),
+    })
+    expect(platformView.wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
+    expect(platformView.wrapper.find('[data-testid="pair-management-browser-chip"]').exists()).toBe(false)
+
+    await platformView.wrapper.find('[data-testid="device-more-filters-btn"]').trigger('click')
+    await flushPromises()
+    expect(
+      platformView.wrapper
+        .findAllComponents(components.VSelect)
+        .some((c) => c.attributes('data-testid') === 'filter-select-scope'),
+    ).toBe(true)
+    const platformAccessSelect = platformView.wrapper
+      .findAllComponents(components.VSelect)
+      .find((c) => c.attributes('data-testid') === 'filter-select-access')
+    const platformAccessItems = platformAccessSelect!.props('items') as Array<{ value: string }>
+    expect(platformAccessItems.some((opt) => opt.value === 'guest')).toBe(true)
+  })
+
+  it('keeps Guest access and Account owner filters mutually exclusive in both directions', async () => {
+    const { wrapper: w, router } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      platformActive: true,
+      platformAdminActive: true,
+      initialQuery: { owner: 'u-admin' },
+      owners: [
+        { user_id: 'u-admin', email: 'admin@example.com', display_name: 'Admin', count: 2 },
+        { user_id: 'u-bob', email: 'bob@example.com', display_name: 'Bob', count: 1 },
+      ],
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 2 },
+        ],
+      }),
+    })
+
+    // 1. Clicking Guest quick chip while gridOwner is active clears owner and sends access=guest without owner_user_id.
+    mockApi.get.mockClear()
+    await w.find('[data-testid="facet-chip-guest"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBe('guest')
+      expect(router.currentRoute.value.query.owner).toBeUndefined()
+    })
+    await flushPromises()
+    const guestCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(guestCall).toContain('access=guest')
+    expect(guestCall).not.toContain('owner_user_id=')
+
+    // 2. Symmetrically, selecting an account while access=guest is active clears access=guest and sends owner_user_id.
+    mockApi.get.mockClear()
+    const ownerAutocomplete = w
+      .findAllComponents(components.VAutocomplete)
+      .find((c) => c.attributes('data-testid') === 'device-owner-filter')
+    expect(ownerAutocomplete).toBeDefined()
+    ownerAutocomplete!.vm.$emit('update:modelValue', 'u-bob')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.owner).toBe('u-bob')
+      expect(router.currentRoute.value.query.access).toBeUndefined()
+    })
+    await flushPromises()
+    const ownerCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(ownerCall).toContain('owner_user_id=u-bob')
+    expect(ownerCall).not.toContain('access=guest')
+  })
+
+  it('reloads devices automatically on pairing.generation or auth.platformActive changes and clears guest filter when deactivated', async () => {
+    let serverPlatformActive = true
+    const { wrapper: w, router } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      platformActive: true,
+      platformAdminActive: true,
+      initialQuery: { access: 'guest' },
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 2 },
+        ],
+      }),
+    })
+
+    const origImpl = mockApi.get.getMockImplementation() as ((url: string) => Promise<unknown>)
+    mockApi.get.mockImplementation(async (url: string) => {
+      if (url.startsWith(`/tenant/${TID}/device?`)) {
+        return {
+          items: [makeRow()],
+          total: 1,
+          page: 1,
+          per_page: 50,
+          total_pages: 1,
+          owners: [{ user_id: 'u-admin', email: 'admin@example.com', count: 1 }],
+          facets: makeFacets(),
+          platform_admin_active: serverPlatformActive,
+        }
+      }
+      return origImpl(url)
+    })
+
+    // 1. Incrementing pairing.generation triggers an immediate device reload.
+    mockApi.get.mockClear()
+    pairing.generation += 1
+    await flushPromises()
+    expect(
+      mockApi.get.mock.calls.some(([url]) => String(url).startsWith(`/tenant/${TID}/device?`)),
+    ).toBe(true)
+    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
+
+    // 2. Exiting Platform Ops (auth.platformActive -> false) triggers reload and clears active access=guest filter.
+    mockApi.get.mockClear()
+    serverPlatformActive = false
+    useAuthStore().platformActive = false
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBeUndefined()
+    })
+    await flushPromises()
+    const deviceUrls = mockApi.get.mock.calls
+      .map(([url]) => String(url))
+      .filter((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(deviceUrls.length).toBeGreaterThanOrEqual(2)
+    expect(deviceUrls[deviceUrls.length - 1]).not.toContain('access=guest')
+    expect(w.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
+  })
+
+  it('preserves ?access=guest deep link during cold-load hydration until server authoritatively confirms or denies (P2 #7)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    // Simulate cold load before /auth/me & /platform/access hydrate (user is null, platformAdminActive is null).
+    auth.user = null
+    auth.platformAccess = null
+    auth.platformActive = false
+
+    const tenantStore = useTenantStore()
+    tenantStore.myPermissions = ADMINISTRATOR
+    tenantStore.isOwner = true
+    vi.spyOn(tenantStore, 'ensureMyMembership').mockResolvedValue()
+
+    const caps = useCapabilitiesStore()
+    caps.modules = ['fleet', 'network', 'remote'] as never
+
+    let resolveInitialDeviceFetch!: (v: unknown) => void
+    let callCount = 0
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.startsWith(`/tenant/${TID}/device?`)) {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise((r) => {
+            resolveInitialDeviceFetch = r
+          })
+        }
+        return Promise.resolve({
+          items: [makeRow({ id: '66f000000000000000000901', name: 'guest-deep-link', is_guest: true })],
+          total: 1,
+          page: 1,
+          per_page: 50,
+          total_pages: 1,
+          owners: [],
+          facets: makeFacets({ access: [{ value: 'guest', count: 1 }] }),
+          platform_admin_active: true,
+        })
+      }
+      return Promise.resolve({ items: [], total: 0 })
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/tenant/:tenantId/devices', name: 'devices', component: { template: '<div />' } },
+        { path: '/tenant/:tenantId/agent/:agentId/remote', name: 'agent-remote', component: { template: '<div />' } },
+        { path: '/tenant/:tenantId/gpu', name: 'gpu', component: { template: '<div />' } },
+      ],
+    })
+    await router.push({ path: `/tenant/${TID}/devices`, query: { access: 'guest' } })
+    await router.isReady()
+
+    vi.spyOn(useAgentStore(), 'fetchAgents').mockResolvedValue()
+
+    wrapper = mount(AgentsSection, {
+      props: { tenantId: TID },
+      global: { plugins: [pinia, vuetify, router] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // While auth.user & platformAdminActive are unresolved, ?access=guest MUST NOT be cleared!
+    expect(router.currentRoute.value.query.access).toBe('guest')
+
+    // PersonalWeb trusted_workspace resolves and activates before/while initial pre-platform fetch resolves.
+    auth.platformAccess = {
+      eligible: true,
+      tenant_id: TID,
+      paired: true,
+      active: true,
+      expires_at: Math.floor(Date.now() / 1000) + 86_400,
+      trusted_workspace: true,
+    }
+    resolveInitialDeviceFetch({
+      items: [],
+      total: 0,
+      page: 1,
+      per_page: 50,
+      total_pages: 1,
+      owners: [],
+      facets: makeFacets(),
+      platform_admin_active: false,
+    })
+    await flushPromises()
+    // Still preserved because trusted_workspace activation is in progress.
+    expect(router.currentRoute.value.query.access).toBe('guest')
+
+    auth.user = {
+      id: 'u-admin',
+      username: 'admin',
+      email: 'admin@example.com',
+      display_name: 'Admin',
+      is_platform_admin: true,
+    } as never
+    auth.platformActive = true
+    await flushPromises()
+
+    expect(router.currentRoute.value.query.access).toBe('guest')
+    const deviceUrls = mockApi.get.mock.calls
+      .map(([url]) => String(url))
+      .filter((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(deviceUrls[deviceUrls.length - 1]).toContain('access=guest')
+    expect(wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(true)
   })
 })

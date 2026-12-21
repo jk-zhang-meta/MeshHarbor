@@ -45,7 +45,7 @@
 
     <ManagedDevicesSection
       v-if="activeTab === 'managed' && managedView"
-      :key="`${managedView.userId}:${managedView.tenantId}:${managedView.expiresAt}`"
+      :key="`${managedView.userId}:${managedView.tenantId}:${managedView.trusted ? 'trusted' : managedView.expiresAt}`"
     />
     <DeviceInvitations v-else-if="activeTab === 'temporary'" @updated="onTemporaryUpdated" />
     <agents-section v-else :tenant-id="tenantId" />
@@ -88,9 +88,10 @@ const managedView = computed(() => {
   if (!auth.platformActive || !auth.isPlatformAdmin || !auth.isAuthenticated || auth.leavingPlatform ||
     !hasActiveAccess(auth.platformAccess)) return null
   const view = currentPlatformView()
-  return view && view.userId === auth.user?.id && view.tenantId === tenantId.value &&
-    view.tenantId === auth.platformAccess?.tenant_id && view.expiresAt === auth.platformAccess.expires_at
-    ? view : null
+  if (!view || view.userId !== auth.user?.id || view.tenantId !== tenantId.value ||
+    view.tenantId !== auth.platformAccess?.tenant_id) return null
+  if (view.trusted && auth.platformAccess?.trusted_workspace === true) return view
+  return view.expiresAt === auth.platformAccess.expires_at ? view : null
 })
 
 const activeTab = computed(() => {

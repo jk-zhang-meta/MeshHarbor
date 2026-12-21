@@ -182,6 +182,14 @@ async fn ws_upgrade_user(
     }
 
     let mut browser = meshharbor_core::grants::browser_from_headers(&headers);
+    if let Some(trusted) = meshharbor_core::grants::trusted_workspace_browser(
+        &state.core,
+        &headers,
+        user_id,
+        browser.clone(),
+    ) {
+        browser = Some(trusted);
+    }
     if platform {
         let Ok(verified) =
             meshharbor_core::grants::platform::activate(&state.core, user_id, browser).await
@@ -401,7 +409,7 @@ async fn handle_socket(
                     _ = tick.tick() => {
                         if admission_revoked(&state.core, &claims).await
                             || (meshharbor_core::grants::platform::selected()
-                                && !meshharbor_core::grants::platform::still_active(&state.core,user_id).await)
+                                && !meshharbor_core::grants::platform::watchdog_active(&state.core, user_id).await)
                         {
                             return;
                         }

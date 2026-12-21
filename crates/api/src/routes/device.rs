@@ -331,6 +331,9 @@ pub(crate) fn compute_owner_facets(
     };
 
     for row in rows {
+        if row.is_guest {
+            continue;
+        }
         let device_key = (row.kind, row.id.as_str());
         if !row.owner_user_id.is_empty()
             && seen_devices
@@ -414,15 +417,19 @@ pub(crate) fn compute_owner_facets(
 }
 
 /// Filter assembled device rows by `owner_user_id` before pagination, matching
-/// devices owned by `owner_user_id` as well as devices actively shared to them
-/// (populated only in the platform-admin cross-tenant view).
+/// non-guest devices owned by `owner_user_id` as well as devices actively
+/// shared to them (populated only in the platform-admin cross-tenant view).
+/// Guest rows are ALWAYS excluded when an explicit owner filter is active so
+/// selecting the super-admin's personal account never mixes Guests in.
 pub(crate) fn filter_rows_by_owner(
     mut rows: Vec<DeviceRow>,
     owner_user_id: Option<&str>,
 ) -> Vec<DeviceRow> {
     if let Some(owner) = owner_user_id {
         rows.retain(|r| {
-            r.owner_user_id == owner || r.shared_with_user_ids.iter().any(|uid| uid == owner)
+            !r.is_guest
+                && (r.owner_user_id == owner
+                    || r.shared_with_user_ids.iter().any(|uid| uid == owner))
         });
     }
     rows
@@ -459,8 +466,15 @@ pub async fn list_devices(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
+    let is_padmin =
+        meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
+    meshharbor_core::guards::require_member_or_active_admin(
+        &state.core,
+        tid,
+        auth.user_id,
+        is_padmin,
+    )
+    .await?;
     let Some(fleet) = state.modules.fleet.as_ref() else {
         return Err(ApiError::ServiceUnavailable(
             "the fleet module is not mounted on this server".to_string(),
@@ -469,7 +483,6 @@ pub async fn list_devices(
 
     let query = parse_query(&params)?;
     let kind_filter = query.kind.clone();
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
     let cross_tenant = resolve_device_list_scope(is_padmin, params.scope.as_deref())?;
     let owner_filter: Option<String> = params
         .owner_user_id
@@ -760,6 +773,7 @@ pub async fn list_devices(
         "total_pages": page.total_pages,
         "owners": owners,
         "facets": facets,
+        "platform_admin_active": is_padmin,
     })))
 }
 
@@ -2424,6 +2438,25 @@ mod tests {
         let mgmt_page = apply_query(all.iter().map(clone_row).collect(), &q_mgmt);
         assert_eq!(mgmt_page.total, 1);
         assert_eq!(mgmt_page.items[0].id, "d1");
+
+        // Owner facets and explicit owner filtering MUST exclude Guest rows,
+        // while unfiltered default (`None`) keeps Guest rows visible.
+        let owner_facets = compute_owner_facets(&all, &HashMap::new(), "u1");
+        assert_eq!(owner_facets.len(), 1);
+        assert_eq!(owner_facets[0].user_id, "u1");
+        assert_eq!(
+            owner_facets[0].count, 3,
+            "Guest row d2 must not inflate u1 owner facet count"
+        );
+        let u1_filtered = filter_rows_by_owner(all.iter().map(clone_row).collect(), Some("u1"));
+        assert_eq!(u1_filtered.len(), 3);
+        assert!(
+            u1_filtered.iter().all(|r| !r.is_guest),
+            "selecting owner u1 must exclude Guest devices"
+        );
+        let unfiltered = filter_rows_by_owner(all, None);
+        assert_eq!(unfiltered.len(), 4);
+        assert!(unfiltered.iter().any(|r| r.is_guest));
     }
 
     fn clone_row(r: &DeviceRow) -> DeviceRow {

@@ -1053,8 +1053,9 @@ impl DaemonState {
             .is_some_and(|r| Self::is_enrollment_temporary(&markers, &r.agent_id, r.primary))
     }
 
-    /// Defense-in-depth self-only DevicesPage for temporary invitations: never
-    /// exposes any inviter device, overlay IP, or org name.
+    /// Defense-in-depth self-only DevicesPage for temporary invitations /
+    /// ReceiveOnly Guest containment: never exposes any peer device, overlay
+    /// IP, or org name, and honors `query.access` before pagination.
     fn temporary_devices_page(
         &self,
         org: &str,
@@ -1065,6 +1066,8 @@ impl DaemonState {
         let label = org.trim();
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
+        let self_is_guest = is_primary && self.is_guest_only();
+        let self_is_invited = !self_is_guest && self.is_org_label_temporary(org);
         let view = if is_primary {
             self.overlay.borrow().clone()
         } else {
@@ -1106,7 +1109,27 @@ impl DaemonState {
                     .as_deref()
                     .is_some_and(|ip| ip.to_ascii_lowercase().contains(n))
         });
-        let items = if matches && !self_id.is_empty() {
+        let access = query
+            .access
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        // Mirror server-side ReceiveOnly / Guest access filtering:
+        // - `guest`: 0 items (a Guest or invited caller never lists Guest rows)
+        // - `invited`: keep only for temporary-invited callers (not Guest)
+        // - `owned`: 0 items (neither invited nor Guest is owned)
+        // - `ephemeral`: keep only if this enrollment is ephemeral
+        // - `None`: keep the self row as before
+        let matches_access = match access.as_deref() {
+            None => true,
+            Some("guest") => false,
+            Some("invited") => self_is_invited,
+            Some("owned") => false,
+            Some("ephemeral") => self.ephemeral,
+            Some(_) => false,
+        };
+        let rows = if matches && matches_access && !self_id.is_empty() {
             vec![DeviceRowLite {
                 kind: "agent".into(),
                 id: self_id,
@@ -1128,30 +1151,64 @@ impl DaemonState {
                 tags: Vec::new(),
                 reachable: true,
                 ephemeral: self.ephemeral,
+                is_guest: self_is_guest,
                 is_self: true,
                 ..Default::default()
             }]
         } else {
             Vec::new()
         };
-        let total = items.len() as u64;
+        let total = rows.len() as u64;
         let per_page = if query.per_page == 0 {
             50
         } else {
             query.per_page.clamp(1, 100)
         };
+        let page = query.page.max(1);
+        let total_pages = if total == 0 {
+            1
+        } else {
+            total.div_ceil(per_page)
+        };
+        let start = ((page - 1) * per_page) as usize;
+        let items: Vec<DeviceRowLite> = rows
+            .into_iter()
+            .skip(start)
+            .take(per_page as usize)
+            .collect();
         DevicesPage {
             org: Self::resolved_org_label(org),
             items,
             total,
-            page: query.page.max(1),
+            page,
             per_page,
-            total_pages: 1,
+            total_pages,
             overlay: "ok".into(),
             acl_mode: "unknown".into(),
             self_node_id: None,
             org_name: None,
             facets: None,
+        }
+    }
+
+    /// Filter a synthesized offline `DeviceRowLite` by `query.access` matching
+    /// server Scheme A semantics:
+    /// - `None`: exclude non-self Guest rows (default view)
+    /// - `"guest"`: match ONLY `is_guest`
+    /// - `"owned"`: exclude `is_guest`, `ephemeral`, and `invite`
+    /// - `"invited"`: match `invite.is_some()`
+    /// - `"ephemeral"`: match `ephemeral`
+    fn offline_row_matches_access(
+        row: &tunnel_core::localapi::DeviceRowLite,
+        access: Option<&str>,
+    ) -> bool {
+        match access {
+            None => !row.is_guest || row.is_self,
+            Some("guest") => row.is_guest,
+            Some("owned") => !row.is_guest && !row.ephemeral && row.invite.is_none(),
+            Some("invited") => row.invite.is_some(),
+            Some("ephemeral") => row.ephemeral,
+            Some(_) => false,
         }
     }
 
@@ -1281,6 +1338,7 @@ impl DaemonState {
         let label = org.trim();
         let is_primary =
             label.is_empty() || label.eq_ignore_ascii_case(crate::config::PRIMARY_ORG_LABEL);
+        let self_is_guest = is_primary && self.is_guest_only();
         let is_temporary = self.is_org_label_temporary(org);
         let view = if is_primary {
             self.overlay.borrow().clone()
@@ -1289,7 +1347,7 @@ impl DaemonState {
             views.iter().find(|(l, _)| l == label)?.1.borrow().clone()
         };
 
-        let direct_peers: Vec<PeerInfo> = if is_temporary {
+        let direct_peers: Vec<PeerInfo> = if is_temporary || self_is_guest {
             Vec::new()
         } else {
             view.peers
@@ -1347,6 +1405,7 @@ impl DaemonState {
                 tags: Vec::new(),
                 reachable: true,
                 ephemeral: self.ephemeral,
+                is_guest: self_is_guest,
                 is_self: true,
                 ..Default::default()
             });
@@ -1416,10 +1475,19 @@ impl DaemonState {
                 tags: Vec::new(),
                 reachable: true,
                 ephemeral: false,
+                is_guest: false,
                 is_self: false,
                 ..Default::default()
             });
         }
+
+        let access = query
+            .access
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        rows.retain(|r| Self::offline_row_matches_access(r, access.as_deref()));
 
         let total = rows.len() as u64;
         let per_page = if query.per_page == 0 {
@@ -12891,6 +12959,323 @@ mod tests {
             }
             other => panic!("expected Invitations, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_devices_pages_populate_is_guest_and_filter_by_access() {
+        use meshharbor_node_core::device_invite::{self, TemporaryInfo};
+        use tunnel_core::localapi::{DeviceInviteWindow, DeviceRowLite, DevicesQuery};
+
+        let dir = tempfile::tempdir().unwrap();
+        let guest_cfg_path = dir.path().join("guest-config.toml");
+        let mut guest_cfg = crate::config::test_fixture();
+        guest_cfg.machine_name = "guest-fallback-host".into();
+        guest_cfg.agent_id = "682300000000000000000095".into();
+        guest_cfg.tenant_id = "6823000000000000000000ab".into();
+        guest_cfg.agent_token = "guest-tok-fallback".into();
+        guest_cfg.guest_enrollment = true;
+        crate::config::save(&guest_cfg_path, &guest_cfg).unwrap();
+
+        let (_guest_tx, guest_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.9.5".into()),
+            ..Default::default()
+        });
+        let guest_state = DaemonState::new(
+            guest_cfg.agent_id.clone(),
+            guest_cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(guest_cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            guest_rx,
+            consent_broker("guest-fallback"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(guest_cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_guest_enrollment(guest_cfg.is_guest_only());
+
+        // 1. temporary_devices_page on a Guest device:
+        //    - access=None keeps the self row with is_guest=true
+        //    - access=guest / owned / invited / ephemeral all return 0 items
+        let guest_default = guest_state.temporary_devices_page("", &DevicesQuery::default());
+        assert_eq!(guest_default.total, 1);
+        assert_eq!(guest_default.items.len(), 1);
+        assert!(guest_default.items[0].is_self);
+        assert!(guest_default.items[0].is_guest);
+
+        for filter in ["guest", "owned", "invited", "ephemeral"] {
+            let filtered = guest_state.temporary_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some(filter.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                filtered.total, 0,
+                "guest temporary_devices_page must return 0 for access={filter}"
+            );
+            assert!(filtered.items.is_empty());
+        }
+
+        // 2. temporary_devices_page on a temporary-invited (non-Guest) device:
+        //    - access=None and access=invited keep self (with is_guest=false)
+        //    - access=guest and access=owned return 0 items
+        let inv_cfg_path = dir.path().join("invite-config.toml");
+        let mut inv_cfg = crate::config::test_fixture();
+        inv_cfg.machine_name = "invited-host".into();
+        inv_cfg.agent_id = "682300000000000000000096".into();
+        inv_cfg.tenant_id = "6823000000000000000000ac".into();
+        inv_cfg.agent_token = "inv-tok".into();
+        crate::config::save(&inv_cfg_path, &inv_cfg).unwrap();
+        device_invite::write_marker_for(
+            &inv_cfg_path,
+            &inv_cfg.agent_id,
+            true,
+            Some(&TemporaryInfo {
+                access_until_ms: 1_900_000_000_000,
+                inviter: "Admin".into(),
+                org: "Lab".into(),
+                grants: vec![],
+            }),
+        )
+        .unwrap();
+        let (_inv_tx, inv_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.9.6".into()),
+            ..Default::default()
+        });
+        let inv_state = DaemonState::new(
+            inv_cfg.agent_id.clone(),
+            inv_cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(inv_cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            inv_rx,
+            consent_broker("inv-fallback"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(inv_cfg_path, Arc::new(tokio::sync::Mutex::new(())));
+
+        let inv_default = inv_state.temporary_devices_page("", &DevicesQuery::default());
+        assert_eq!(inv_default.total, 1);
+        assert!(!inv_default.items[0].is_guest);
+        let inv_invited = inv_state.temporary_devices_page(
+            "",
+            &DevicesQuery {
+                access: Some("invited".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(inv_invited.total, 1);
+        assert!(!inv_invited.items[0].is_guest);
+        for filter in ["guest", "owned"] {
+            let empty = inv_state.temporary_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some(filter.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                empty.total, 0,
+                "invited temporary_devices_page must return 0 for access={filter}"
+            );
+        }
+
+        // 3. synthesize_offline_devices_page on a normal owned device:
+        //    - access=None and access=owned return self + direct peer (is_guest=false)
+        //    - access=guest / invited / ephemeral return 0 items (no owned leakage)
+        let owned_cfg_path = dir.path().join("owned-config.toml");
+        let mut owned_cfg = crate::config::test_fixture();
+        owned_cfg.machine_name = "owned-laptop".into();
+        owned_cfg.agent_id = "682300000000000000000097".into();
+        owned_cfg.tenant_id = "6823000000000000000000ad".into();
+        owned_cfg.agent_token = "owned-tok".into();
+        crate::config::save(&owned_cfg_path, &owned_cfg).unwrap();
+        let (_own_tx, own_rx) = watch::channel(OverlayView {
+            self_ip: Some("100.64.9.7".into()),
+            peers: vec![PeerInfo {
+                node_id: "node-peer-1".into(),
+                name: "peer-box".into(),
+                org: String::new(),
+                overlay_ip: Some("100.64.9.8".into()),
+                overlay_ip6: None,
+                online: true,
+                connection: ConnectionType::Direct,
+                upgrading: false,
+                stalled: false,
+                rtt_ms: Some(5),
+                last_seen_ms: None,
+                agent_id: Some("682300000000000000000098".into()),
+                relay_local: None,
+                relay_dst: None,
+                relay_kind: None,
+                relay_transport: None,
+                relay_server: None,
+                why: None,
+                probes: Vec::new(),
+                debug: None,
+            }],
+            ..Default::default()
+        });
+        let owned_state = DaemonState::new(
+            owned_cfg.agent_id.clone(),
+            owned_cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(owned_cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(false)),
+            own_rx,
+            consent_broker("owned-offline"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(owned_cfg_path, Arc::new(tokio::sync::Mutex::new(())));
+
+        let off_default = owned_state
+            .synthesize_offline_devices_page("", &DevicesQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(off_default.total, 2);
+        assert!(off_default.items.iter().all(|r| !r.is_guest));
+
+        let off_guest = owned_state
+            .synthesize_offline_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some("guest".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_guest.total, 0);
+        assert!(off_guest.items.is_empty());
+
+        let off_owned = owned_state
+            .synthesize_offline_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some("owned".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_owned.total, 2);
+
+        // 4. synthesize_offline_devices_page on a Guest device stamps is_guest=true
+        //    on its self row and matches access=None and access=guest while excluding owned.
+        let guest_off_default = guest_state
+            .synthesize_offline_devices_page("", &DevicesQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(guest_off_default.total, 1);
+        assert!(guest_off_default.items[0].is_self);
+        assert!(guest_off_default.items[0].is_guest);
+
+        let guest_off_guest = guest_state
+            .synthesize_offline_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some("guest".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_off_guest.total, 1);
+        assert!(guest_off_guest.items[0].is_guest);
+
+        let guest_off_owned = guest_state
+            .synthesize_offline_devices_page(
+                "",
+                &DevicesQuery {
+                    access: Some("owned".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_off_owned.total, 0);
+
+        // 5. Scheme A invariant: offline_row_matches_access excludes non-self Guest rows
+        //    under access=None, includes them only under access=guest, and separates
+        //    owned / invited / ephemeral cleanly.
+        let owned_row = DeviceRowLite {
+            name: "owned".into(),
+            ..Default::default()
+        };
+        let self_guest_row = DeviceRowLite {
+            name: "self-guest".into(),
+            is_self: true,
+            is_guest: true,
+            ..Default::default()
+        };
+        let peer_guest_row = DeviceRowLite {
+            name: "peer-guest".into(),
+            is_self: false,
+            is_guest: true,
+            ..Default::default()
+        };
+        let invited_row = DeviceRowLite {
+            name: "invited".into(),
+            invite: Some(DeviceInviteWindow {
+                joined_at: "2026-01-01T00:00:00Z".into(),
+                access_until: "2026-02-01T00:00:00Z".into(),
+            }),
+            ..Default::default()
+        };
+        let ephemeral_row = DeviceRowLite {
+            name: "ephemeral".into(),
+            ephemeral: true,
+            ..Default::default()
+        };
+
+        assert!(DaemonState::offline_row_matches_access(&owned_row, None));
+        assert!(DaemonState::offline_row_matches_access(
+            &self_guest_row,
+            None
+        ));
+        assert!(!DaemonState::offline_row_matches_access(
+            &peer_guest_row,
+            None
+        ));
+        assert!(DaemonState::offline_row_matches_access(
+            &peer_guest_row,
+            Some("guest")
+        ));
+        assert!(!DaemonState::offline_row_matches_access(
+            &owned_row,
+            Some("guest")
+        ));
+        assert!(DaemonState::offline_row_matches_access(
+            &owned_row,
+            Some("owned")
+        ));
+        assert!(!DaemonState::offline_row_matches_access(
+            &peer_guest_row,
+            Some("owned")
+        ));
+        assert!(!DaemonState::offline_row_matches_access(
+            &invited_row,
+            Some("owned")
+        ));
+        assert!(!DaemonState::offline_row_matches_access(
+            &ephemeral_row,
+            Some("owned")
+        ));
+        assert!(DaemonState::offline_row_matches_access(
+            &invited_row,
+            Some("invited")
+        ));
+        assert!(DaemonState::offline_row_matches_access(
+            &ephemeral_row,
+            Some("ephemeral")
+        ));
     }
 
     #[tokio::test]

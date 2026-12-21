@@ -5,6 +5,7 @@ export interface PlatformView {
   userId: string
   tenantId: string
   expiresAt: number
+  trusted?: boolean
 }
 
 let selected: PlatformView | null = null
@@ -26,7 +27,7 @@ export function rememberPlatformView() {
   const view = currentPlatformView()
   if (!view && !state?.mhPlatformView) return
   try {
-    window.history.replaceState({ ...state, mhPlatformView: view }, '')
+    window.history.replaceState({ ...state, mhPlatformView: view ? { ...view } : null }, '')
   } catch {
     // Storage restrictions only disable restoration after a reload.
   }
@@ -35,4 +36,16 @@ export function rememberPlatformView() {
 export function selectPlatformView(view: PlatformView | null) {
   selected = view
   rememberPlatformView()
+}
+
+// Rolling trusted-workspace renewals extend expiry in place so in-flight API
+// requests and file-copy sessions keep their `view === currentPlatformView()`
+// identity without spurious AbortErrors or remounts.
+export function renewPlatformViewExpiry(expiresAt: number): boolean {
+  if (!selected || selected.trusted !== true || !Number.isFinite(expiresAt) || expiresAt * 1000 <= Date.now()) {
+    return false
+  }
+  selected.expiresAt = expiresAt
+  rememberPlatformView()
+  return true
 }

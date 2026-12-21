@@ -7,7 +7,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import { api } from '@/api/client'
-import { selectPlatformView } from '@/api/platformView'
+import { renewPlatformViewExpiry, selectPlatformView } from '@/api/platformView'
 import { setLocale } from '@/plugins/i18n'
 import { useAuthStore } from '@/stores/auth'
 import DevicesView from '@/views/devices/DevicesView.vue'
@@ -238,5 +238,28 @@ describe('platform device requests', () => {
     expect(w.text()).not.toContain('Office Mac')
     expect(w.text()).not.toContain('status changed')
     expect(api.get).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not remount ManagedDevicesSection or drop an open confirmation dialog across trusted-workspace rolling expiry renewals (P1 #1)', async () => {
+    const initialExp = Math.floor(Date.now() / 1000) + 86_400
+    const rolledExp = initialExp + 30
+    selectPlatformView({ userId: 'operator', tenantId: 'org', expiresAt: initialExp, trusted: true })
+    Object.assign(auth, {
+      user: { id: 'operator' }, isPlatformAdmin: true, isAuthenticated: true, platformActive: true,
+      platformAccess: { eligible: true, paired: true, active: true, tenant_id: 'org', expires_at: initialExp, trusted_workspace: true },
+    })
+
+    const w = await open('managed')
+    expect(api.get).toHaveBeenCalledTimes(1)
+    await w.get('[data-testid="managed-approve"]').trigger('click')
+    expect(w.find('[data-testid="managed-confirm"]').exists()).toBe(true)
+
+    // Rolling expiry renewal updates both PlatformView (in place) and platformAccess.expires_at without remounting!
+    expect(renewPlatformViewExpiry(rolledExp)).toBe(true)
+    auth.platformAccess = { ...auth.platformAccess!, expires_at: rolledExp }
+    await flushPromises()
+
+    expect(api.get).toHaveBeenCalledTimes(1)
+    expect(w.find('[data-testid="managed-confirm"]').exists()).toBe(true)
   })
 })

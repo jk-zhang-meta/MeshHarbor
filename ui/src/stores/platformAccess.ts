@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { onScopeDispose, ref, type Ref } from 'vue'
 import { api } from '@/api/client'
-import { currentPlatformView, selectPlatformView, type PlatformView } from '@/api/platformView'
+import {
+  currentPlatformView,
+  renewPlatformViewExpiry,
+  selectPlatformView,
+  type PlatformView,
+} from '@/api/platformView'
 import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { useWsStore } from '@/stores/ws'
 import { appPath } from '@/utils/deployment'
@@ -13,6 +18,7 @@ export interface PlatformAccess {
   paired: boolean
   active: boolean
   expires_at: number | null
+  trusted_workspace?: boolean
 }
 
 export function hasActiveAccess(access: PlatformAccess | null) {
@@ -75,6 +81,12 @@ export function usePlatformAccess(user: Ref<User | null>) {
     window.location.replace(appPath(target))
   }
 
+  function scheduleExpiry(expiresAt: number) {
+    clearTimeout(expiry)
+    const delay = Math.min(Math.max(0, expiresAt * 1000 - Date.now()), 2_147_483_647)
+    expiry = setTimeout(platformRevoked, delay)
+  }
+
   async function refreshPlatformAccess() {
     const id = user.value?.id
     if (!id || leavingPlatform.value) return null
@@ -83,12 +95,37 @@ export function usePlatformAccess(user: Ref<User | null>) {
       const access = await api.get<PlatformAccess>(endpoint)
       if (attempt !== generation || id !== user.value?.id) return null
       const view = currentPlatformView()
-      if (platformActive.value && (!hasActiveAccess(access) || view?.userId !== id ||
-        view.tenantId !== access.tenant_id || view.expiresAt !== access.expires_at)) {
-        platformRevoked()
-        return null
+      if (platformActive.value) {
+        const validBase =
+          hasActiveAccess(access) &&
+          view?.userId === id &&
+          view.tenantId === access.tenant_id &&
+          Boolean(access.tenant_id) &&
+          Boolean(access.expires_at)
+        const rollingTrusted = validBase && access.trusted_workspace === true && view?.trusted === true
+        if (!validBase || (!rollingTrusted && view!.expiresAt !== access.expires_at)) {
+          platformRevoked()
+          return null
+        }
+        if (rollingTrusted && view!.expiresAt !== access.expires_at) {
+          if (!renewPlatformViewExpiry(access.expires_at!)) {
+            platformRevoked()
+            return null
+          }
+          scheduleExpiry(access.expires_at!)
+        }
+        platformAccess.value = access
+        return access
       }
       platformAccess.value = access
+      if (
+        access.trusted_workspace === true &&
+        hasActiveAccess(access) &&
+        !platformActive.value &&
+        !leavingPlatform.value
+      ) {
+        await activate(access)
+      }
       return access
     } catch {
       if (attempt === generation) {
@@ -118,7 +155,10 @@ export function usePlatformAccess(user: Ref<User | null>) {
     if (generation !== attempt || user.value?.id !== id || effective?.id !== id ||
       effective.is_platform_admin !== true || !hasActiveAccess(access)) return false
     selectPlatformView({
-      userId: id, tenantId: access.tenant_id, expiresAt: access.expires_at,
+      userId: id,
+      tenantId: access.tenant_id,
+      expiresAt: access.expires_at,
+      ...(access.trusted_workspace === true ? { trusted: true } : {}),
     })
     platformAccess.value = access
     user.value = effective
@@ -127,7 +167,8 @@ export function usePlatformAccess(user: Ref<User | null>) {
     const ws = useWsStore()
     ws.setTenantAffinity(access.tenant_id)
     ws.forceRedial()
-    expiry = setTimeout(platformRevoked, access.expires_at * 1000 - Date.now())
+    scheduleExpiry(access.expires_at)
+    clearInterval(recheck)
     recheck = setInterval(checkAccess, 30_000)
     window.addEventListener('mh:session-ended', sessionEnded)
     window.addEventListener('mh:platform-recheck', checkAccess)
@@ -140,6 +181,9 @@ export function usePlatformAccess(user: Ref<User | null>) {
   async function restorePlatform(hint: PlatformView) {
     if (hint.userId !== user.value?.id || platformActive.value) return false
     const access = await refreshPlatformAccess()
+    if (platformActive.value && access?.trusted_workspace === true && access.tenant_id === hint.tenantId) {
+      return true
+    }
     return access?.tenant_id === hint.tenantId && access.expires_at === hint.expiresAt && activate(access)
   }
 

@@ -64,7 +64,7 @@ pub async fn ssh(
     // cannot silently select another authority at the same numeric revision.
     let browser = digest
         .as_ref()
-        .map(|key| BrowserProof(Arc::new([(home, key.clone())].into()), None, None));
+        .map(|key| BrowserProof(Arc::new([(home, key.clone())].into()), None, None, false));
     let decision = with_browser(browser, shared_login::ssh_authority(core, actor, access)).await?;
     if decision.home != home || decision.selection != selected.selection {
         return Err(denied());

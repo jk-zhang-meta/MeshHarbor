@@ -1239,12 +1239,19 @@ pub struct AccountApprovalSettings {
     pub owner_user_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct AuthSettings {
     /// Optional deployment-bound map of owners to management organizations
     /// and source devices. Missing means strictly tenant-local grants.
     #[serde(default)]
     pub management_domain: Option<String>,
+    /// Shared secret injected by a trusted operator reverse proxy (e.g.
+    /// PersonalWeb `:57006` after `auth_request`) via
+    /// `X-MeshHarbor-Platform-Proxy-Secret` to enter Platform Ops directly for
+    /// the configured super-admin without browser pairing. Ignored unless
+    /// trimmed length >= 32 characters. Redacted in `Debug`.
+    #[serde(default)]
+    pub trusted_platform_proxy_secret: Option<String>,
     #[serde(default)]
     pub account_approval: AccountApprovalSettings,
     /// X17 browser-approved native SSH authorization endpoints only. Default
@@ -1304,6 +1311,57 @@ pub struct AuthSettings {
     pub reconcile_managed_roles: bool,
 }
 
+impl AuthSettings {
+    /// Returns the trimmed trusted platform proxy secret ONLY when configured
+    /// with at least 32 characters so empty or short values never activate it.
+    pub fn active_trusted_platform_proxy_secret(&self) -> Option<&str> {
+        self.trusted_platform_proxy_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 32)
+    }
+}
+
+impl std::fmt::Debug for AuthSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSettings")
+            .field("management_domain", &self.management_domain)
+            .field(
+                "trusted_platform_proxy_secret",
+                &if self
+                    .trusted_platform_proxy_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    "<redacted>"
+                } else {
+                    "<unset>"
+                },
+            )
+            .field("account_approval", &self.account_approval)
+            .field(
+                "native_share_ssh_authorization_enabled",
+                &self.native_share_ssh_authorization_enabled,
+            )
+            .field(
+                "native_device_login_enabled",
+                &self.native_device_login_enabled,
+            )
+            .field(
+                "native_device_invite_enabled",
+                &self.native_device_invite_enabled,
+            )
+            .field(
+                "native_device_move_enabled",
+                &self.native_device_move_enabled,
+            )
+            .field("guest_enrollment_enabled", &self.guest_enrollment_enabled)
+            .field("auto_verify", &self.auto_verify)
+            .field("reconcile_managed_roles", &self.reconcile_managed_roles)
+            .finish()
+    }
+}
+
 /// ⚠️ Hand-written, NOT derived. `AuthSettings` carries a field whose serde
 /// default is `true`, and a derived `Default` would answer `false` for it —
 /// two "defaults" that disagree, where one of them is reached by config
@@ -1315,6 +1373,7 @@ impl Default for AuthSettings {
         Self {
             auto_verify: false,
             management_domain: None,
+            trusted_platform_proxy_secret: None,
             account_approval: AccountApprovalSettings::default(),
             native_share_ssh_authorization_enabled: false,
             native_device_login_enabled: false,
@@ -2327,6 +2386,25 @@ mod growth_settings_tests {
         assert!(set.purestat_configured());
         let late: GrowthSettings = toml::from_str("digest_hour_utc = 25").unwrap();
         assert_eq!(late.digest_hour(), 6, "out of range reads as the default");
+    }
+
+    #[test]
+    fn trusted_platform_proxy_secret_requires_32_chars_and_redacts_in_debug() {
+        let mut auth = super::AuthSettings::default();
+        assert_eq!(auth.active_trusted_platform_proxy_secret(), None);
+        assert!(format!("{auth:?}").contains("<unset>"));
+
+        for short in ["", "   ", "0123456789abcdef0123456789abcde"] {
+            auth.trusted_platform_proxy_secret = Some(short.to_string());
+            assert_eq!(auth.active_trusted_platform_proxy_secret(), None, "{short:?}");
+        }
+
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        auth.trusted_platform_proxy_secret = Some(format!("  {secret}  "));
+        assert_eq!(auth.active_trusted_platform_proxy_secret(), Some(secret));
+        let dbg = format!("{auth:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(secret), "secret must never appear in Debug output");
     }
 }
 

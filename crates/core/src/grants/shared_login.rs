@@ -209,7 +209,7 @@ pub async fn authorize(
     }
     let key = record(proof.grant_id, proof.revision, &proof.nonce);
     let home = home(core, actor, access).await?.id;
-    let scoped = BrowserProof(Arc::new([(home, key)].into()), None, None);
+    let scoped = BrowserProof(Arc::new([(home, key)].into()), None, None, false);
     let decision = with_browser(Some(scoped), ssh_revision(core, actor, access)).await?;
     if decision.is_some() {
         Ok(())

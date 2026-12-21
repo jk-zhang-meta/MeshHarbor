@@ -248,7 +248,7 @@
             data-testid="account-approval-nav"
           />
           <v-list-item
-            v-if="auth.platformActive"
+            v-if="auth.platformActive && !isTrustedWorkspace"
             prepend-icon="mdi-exit-to-app"
             :title="t('mh.platformAccess.exit')"
             data-testid="platform-exit"
@@ -280,7 +280,7 @@
 
       <template #append>
         <v-btn
-          v-if="auth.platformActive"
+          v-if="auth.platformActive && !isTrustedWorkspace"
           prepend-icon="mdi-shield-check-outline"
           color="primary"
           variant="tonal"
@@ -348,7 +348,7 @@
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-account" :title="t('mh.layout.profile')" @click="goToProfile" />
             <v-list-item
-              v-if="tenantId"
+              v-if="tenantId && !isTrustedWorkspace"
               prepend-icon="mdi-devices"
               :title="t('mh.pairing.title')"
               data-testid="pair-browser-menu"
@@ -565,7 +565,9 @@ function toggleTheme() {
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
+const isTrustedWorkspace = computed(() => Boolean(auth.platformAccess?.trusted_workspace))
 const showPlatform = ref(false)
+const checkingPlatformEntry = ref(false)
 const pairingTenantId = computed(() =>
   showPlatform.value ? auth.platformAccess?.tenant_id ?? '' : tenantId.value,
 )
@@ -602,22 +604,54 @@ watch(tenantId, () => { if (!showPlatform.value) pairing.open = false })
 watch(() => pairing.generation, () => {
   if (!showPlatform.value) void auth.refreshPlatformAccess()
 })
-watch([() => auth.user?.id, () => route.query.platform], ([id, requested]) => {
+watch([() => auth.user?.id, () => route.query.platform], async ([id, requested]) => {
   if (!id || requested !== '1') return
   const query = { ...route.query }
   delete query.platform
   void router.replace({ query, hash: route.hash })
-  if (!auth.platformActive) openPlatform()
+  if (auth.platformActive) {
+    if ((route.name === 'my-devices' || route.name === 'dashboard') && auth.platformAccess?.tenant_id) {
+      platformEntered(auth.platformAccess.tenant_id)
+    }
+    return
+  }
+  checkingPlatformEntry.value = true
+  try {
+    const access = auth.platformAccess ?? await auth.refreshPlatformAccess()
+    if (auth.user?.id !== id) return
+    if (auth.platformActive && access?.tenant_id) {
+      platformEntered(access.tenant_id)
+      return
+    }
+    openPlatform()
+  } finally {
+    checkingPlatformEntry.value = false
+  }
 }, { immediate: true })
 watch([() => auth.user?.id, () => auth.platformActive, () => auth.platformAccess?.eligible], ([id, active, eligible]) => {
   accountApproval.reset()
   if (!id || !auth.isAuthenticated || auth.leavingPlatform) return
-  if (!active && !showPlatform.value && !auth.platformAccess) {
+  if (!active && !showPlatform.value && !checkingPlatformEntry.value && !auth.platformAccess) {
     void auth.refreshPlatformAccess()
   } else if ((active || eligible === false) && route.name !== 'account-approval') {
     void accountApproval.loadAccess(id)
   }
 }, { immediate: true })
+watch(
+  () => auth.platformActive,
+  (active) => {
+    if (!active || !auth.platformAccess?.trusted_workspace) return
+    showPlatform.value = false
+    pairing.open = false
+    if (
+      auth.platformAccess.tenant_id &&
+      (route.name === 'my-devices' || route.name === 'dashboard')
+    ) {
+      platformEntered(auth.platformAccess.tenant_id)
+    }
+  },
+  { immediate: true },
+)
 
 useRouteTenantSync(route)
 

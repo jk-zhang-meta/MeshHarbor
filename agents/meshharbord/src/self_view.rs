@@ -1390,6 +1390,7 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         tags,
         reachable,
         ephemeral,
+        is_guest,
         invite,
         is_self,
         public_ip,
@@ -1430,6 +1431,7 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         tags,
         reachable,
         ephemeral,
+        is_guest,
         invite: invite.map(|w| DeviceInviteWindow {
             joined_at: w.joined_at,
             access_until: w.access_until,
@@ -1494,6 +1496,7 @@ mod tests {
             tags: vec!["lab".into(), "prod".into()],
             reachable: true,
             ephemeral: true,
+            is_guest: true,
             invite: Some(meshharbor_remote_control::models::InviteWindow {
                 joined_at: "2026-09-20T09:00:00Z".into(),
                 access_until: "2026-10-20T09:00:00Z".into(),
@@ -1549,6 +1552,7 @@ mod tests {
                 tags: vec!["lab".into(), "prod".into()],
                 reachable: true,
                 ephemeral: true,
+                is_guest: true,
                 invite: Some(DeviceInviteWindow {
                     joined_at: "2026-09-20T09:00:00Z".into(),
                     access_until: "2026-10-20T09:00:00Z".into(),
@@ -1802,6 +1806,14 @@ mod tests {
             ..Default::default()
         };
         assert!(query_params(&blank).unwrap().is_empty());
+        let guest = DevicesQuery {
+            access: Some("guest".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            query_params(&guest).unwrap(),
+            vec![("access", "guest".to_string())]
+        );
     }
 
     // ── against a real socket ──────────────────────────────────────────

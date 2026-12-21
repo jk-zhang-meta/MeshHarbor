@@ -3469,6 +3469,9 @@ pub struct VisibleDeviceRow {
     /// FR-51 — enrolled as temporary. Serialised only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// Auto-enrolled fresh Guest device. Serialised only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_guest: bool,
     /// Present only for a device in this org through a live invitation: when
     /// it joined and when its access ends. Omitted by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3579,6 +3582,7 @@ mod visible_device_tests {
             tags: vec!["prod".into()],
             reachable: true,
             ephemeral: false,
+            is_guest: false,
             invite: None,
             is_self: false,
             public_ip: None,

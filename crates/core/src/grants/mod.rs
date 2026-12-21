@@ -15,6 +15,7 @@ pub mod pairing;
 pub mod platform;
 pub mod shared_login;
 pub use claims::{ClaimKind, claim_kind, recheck, stamp, stamp_ssh_session};
+pub use platform::TRUSTED_PROXY_HEADER;
 
 use crate::{ApiError, Core};
 use meshharbor_db::sqlx::{self, types::Json};
@@ -27,11 +28,18 @@ pub struct BrowserProof(
     Arc<BTreeMap<ObjectId, String>>,
     Option<String>,
     Option<(ObjectId, i64)>,
+    bool,
 );
 impl BrowserProof {
     /// Compare only the original platform confirmation and home pairing.
     /// A separate independent tenant pairing does not change this identity.
     pub fn same_platform(&self, other: &Self, home: ObjectId) -> bool {
+        if self.3 || other.3 {
+            return self.3
+                && other.3
+                && self.2.is_some()
+                && self.2.map(|(id, _)| id) == other.2.map(|(id, _)| id);
+        }
         self.2.is_some() && self.2 == other.2
             && self.1.is_some() && self.1 == other.1
             && self.0.contains_key(&home)
@@ -52,7 +60,66 @@ pub async fn with_browser<T>(browser: Option<BrowserProof>, future: impl Future<
 /// The proof one pairing token carries for its organization. A lookup key
 /// only: every use still resolves the live pairing row and current grant.
 pub fn browser_for_token(tid: ObjectId, token: &str) -> BrowserProof {
-    BrowserProof(Arc::new([(tid, pairing::digest(token))].into()), None, None)
+    BrowserProof(
+        Arc::new([(tid, pairing::digest(token))].into()),
+        None,
+        None,
+        false,
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub fn trusted_proxy_header_matches(core: &Core, headers: &axum::http::HeaderMap) -> bool {
+    let Some(expected) = core.settings.auth.active_trusted_platform_proxy_secret() else {
+        return false;
+    };
+    let mut vals = headers.get_all(platform::TRUSTED_PROXY_HEADER).iter();
+    let Some(first) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    constant_time_eq(first.as_bytes(), expected.as_bytes())
+}
+
+/// Elevate `existing` to a trusted operator workspace proof ONLY when the
+/// deployment's `trusted_platform_proxy_secret` (>= 32 chars) matches a single
+/// `x-meshharbor-platform-proxy-secret` header AND `actor` is the configured
+/// super-admin (`domain::administrator(core, actor)`).
+pub fn trusted_workspace_browser(
+    core: &Core,
+    headers: &axum::http::HeaderMap,
+    actor: ObjectId,
+    existing: Option<BrowserProof>,
+) -> Option<BrowserProof> {
+    if !trusted_proxy_header_matches(core, headers) {
+        return None;
+    }
+    if !matches!(domain::administrator(core, actor), Ok(Some(_))) {
+        return None;
+    }
+    let expiry = chrono::Utc::now().timestamp() + platform::TRUSTED_WORKSPACE_SECONDS;
+    let (pairings, platform_cookie) = match existing {
+        Some(BrowserProof(p, c, _, _)) => (p, c),
+        None => (Arc::new(BTreeMap::new()), None),
+    };
+    Some(BrowserProof(
+        pairings,
+        platform_cookie,
+        Some((actor, expiry)),
+        true,
+    ))
 }
 
 pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserProof> {
@@ -90,7 +157,7 @@ pub fn browser_from_headers(headers: &axum::http::HeaderMap) -> Option<BrowserPr
             }
         }
     }
-    (!proofs.is_empty()).then(|| BrowserProof(Arc::new(proofs), platform_cookie, None))
+    (!proofs.is_empty()).then(|| BrowserProof(Arc::new(proofs), platform_cookie, None, false))
 }
 
 fn current_digest(tid: ObjectId) -> Option<String> {
@@ -104,7 +171,17 @@ pub async fn scope_browser(
 ) -> axum::response::Response {
     use crate::extractors::auth::VerifiedClaims;
     use axum::response::IntoResponse;
-    let browser = browser_from_headers(req.headers());
+    let mut browser = browser_from_headers(req.headers());
+    let actor = req
+        .extensions()
+        .get::<VerifiedClaims>()
+        .and_then(VerifiedClaims::user_claims)
+        .and_then(|claims| ObjectId::parse_str(&claims.sub).ok());
+    if let Some(uid) = actor
+        && let Some(trusted) = trusted_workspace_browser(&core, req.headers(), uid, browser.clone())
+    {
+        browser = Some(trusted);
+    }
     let view = req.headers().get_all(platform::HEADER);
     if view.iter().next().is_none() || req.uri().path() == "/api/platform/access" {
         return with_browser(browser, next.run(req)).await;
@@ -112,12 +189,7 @@ pub async fn scope_browser(
     if view.iter().count() != 1 || view.iter().next().is_none_or(|v| v != "platform") {
         return denied().into_response();
     }
-    let Some(actor) = req
-        .extensions()
-        .get::<VerifiedClaims>()
-        .and_then(VerifiedClaims::user_claims)
-        .and_then(|claims| ObjectId::parse_str(&claims.sub).ok())
-    else {
+    let Some(actor) = actor else {
         return denied().into_response();
     };
     let Ok(verified) = platform::activate(&core, actor, browser).await else {
@@ -229,6 +301,47 @@ async fn check(
     target: Option<ObjectId>,
     shared_by: Option<ObjectId>,
 ) -> Access {
+    if origin.is_none()
+        && shared_by.is_none()
+        && platform::is_trusted_workspace_for(core, actor)
+    {
+        let Ok(Some(home)) = domain::administrator(core, actor) else {
+            return Access::deny(-1);
+        };
+        let tenant_active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
+             WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
+               AND t.id=$3 AND NOT t.is_archived AND t.deleted_at IS NULL)",
+        )
+        .bind(home)
+        .bind(actor)
+        .bind(tid)
+        .fetch_one(core.db.pool())
+        .await
+        .unwrap_or(false);
+        if !tenant_active {
+            return Access::deny(-1);
+        }
+        if let Some(id) = target {
+            let target_ok = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL)",
+            )
+            .bind(id)
+            .bind(tid)
+            .fetch_one(core.db.pool())
+            .await
+            .unwrap_or(false);
+            if !target_ok {
+                return Access::deny(-1);
+            }
+        }
+        let revision = load(core, home)
+            .await
+            .ok()
+            .flatten()
+            .map_or(1, |(rev, _)| rev);
+        return Access::allow_all(revision);
+    }
     let Ok(link) = domain::link(core, tid, actor, shared_by) else {
         return Access::deny(-1);
     };
@@ -349,6 +462,7 @@ pub struct ExposureAuthority {
     pub(crate) home: ObjectId,
     revision: Option<i64>,
     proof: Option<String>,
+    trusted_workspace: bool,
     can_authorize_ssh_recipient: bool,
 }
 
@@ -368,6 +482,7 @@ pub async fn authorize_exposure(
     if !decision.allows(required) {
         return Err(denied());
     }
+    let trusted_workspace = platform::is_trusted_workspace_for(core, actor);
     Ok(ExposureAuthority {
         tenant,
         actor,
@@ -375,6 +490,7 @@ pub async fn authorize_exposure(
         home,
         revision: decision.revision(),
         proof: current_digest(home),
+        trusted_workspace,
         can_authorize_ssh_recipient: target.is_some()
             && home == tenant
             && decision.revision().is_some_and(|r| r > 0)
@@ -387,7 +503,7 @@ impl ExposureAuthority {
     /// A share-only delegation or a legacy unrestricted decision is not
     /// authority to add a caller. Both commits recheck this exact proof.
     pub fn can_authorize_ssh_recipient(&self) -> bool {
-        self.can_authorize_ssh_recipient && self.proof.is_some()
+        self.can_authorize_ssh_recipient && (self.proof.is_some() || self.trusted_workspace)
     }
 
     /// The caller already holds the tenant and authority-home rows. Lock the
@@ -398,6 +514,25 @@ impl ExposureAuthority {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         just_contained: &[ObjectId],
     ) -> Result<Option<ObjectId>, ApiError> {
+        if self.trusted_workspace {
+            if !platform::active_for(self.actor) || !current_browser().is_some_and(|p| p.3) {
+                return Err(denied());
+            }
+            let ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tenants t JOIN users u ON u.id=t.owner_id
+                 WHERE t.id=$1 AND t.owner_id=$2 AND t.deleted_at IS NULL AND NOT t.is_archived
+                   AND u.deleted_at IS NULL FOR SHARE OF t,u)",
+            )
+            .bind(self.home)
+            .bind(self.actor)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            if !ok {
+                return Err(denied());
+            }
+            return Ok(None);
+        }
         let revision: Option<i64> = sqlx::query_scalar(
             "SELECT revision FROM management_grants WHERE tenant_id=$1 FOR SHARE",
         )

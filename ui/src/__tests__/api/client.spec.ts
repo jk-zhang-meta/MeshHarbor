@@ -15,7 +15,7 @@ vi.mock('@/composables/useSnackbar', () => ({
 }))
 
 import { api, ApiError } from '@/api/client'
-import { selectPlatformView } from '@/api/platformView'
+import { currentPlatformView, renewPlatformViewExpiry, selectPlatformView } from '@/api/platformView'
 import router from '@/plugins/router'
 
 const mockRouter = vi.mocked(router)
@@ -75,6 +75,29 @@ describe('api client', () => {
       selectPlatformView({ ...view, expiresAt: Date.now() / 1000 - 1 })
       await api.get('/admin/stats/orgs')
       expect(marker()).toBeNull()
+    })
+
+    it('keeps in-flight platform requests alive across in-place trusted-workspace expiry renewal (P1 #1)', async () => {
+      const initialExp = Math.floor(Date.now() / 1000) + 86_400
+      const rolledExp = initialExp + 30
+      selectPlatformView({ userId: 'u', tenantId: 't', expiresAt: initialExp, trusted: true })
+      const initialView = currentPlatformView()
+
+      let resolveFetch!: (res: ReturnType<typeof mockJsonResponse>) => void
+      mockFetch.mockImplementationOnce(() => new Promise(r => { resolveFetch = r }))
+
+      const inFlight = api.get<{ ok: boolean }>('/tenant/t/device')
+      expect(renewPlatformViewExpiry(rolledExp)).toBe(true)
+      expect(currentPlatformView()).toBe(initialView)
+      expect(currentPlatformView()?.expiresAt).toBe(rolledExp)
+
+      resolveFetch(mockJsonResponse(200, { ok: true }))
+      await expect(inFlight).resolves.toEqual({ ok: true })
+      expect(new Headers(mockFetch.mock.calls[0][1].headers).get('x-meshharbor-view')).toBe('platform')
+
+      // Non-trusted views refuse in-place renewal.
+      selectPlatformView({ userId: 'u', tenantId: 't', expiresAt: initialExp })
+      expect(renewPlatformViewExpiry(rolledExp)).toBe(false)
     })
 
     it.each(['/platform/access', '/tenant/t/grants/pair', '/return-access/rules/111111111111111111111111/approve'])('does not echo a rejected one-time code from %s', async path => {

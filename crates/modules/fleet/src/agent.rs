@@ -1803,10 +1803,16 @@ pub async fn list_agents(
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
 
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
+    let is_padmin =
+        meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
+    meshharbor_core::guards::require_member_or_active_admin(
+        &state.core,
+        tid,
+        auth.user_id,
+        is_padmin,
+    )
+    .await?;
 
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
     let cross_tenant = resolve_agent_list_scope(is_padmin, params.scope.as_deref())?;
     let owner_oid = params
         .owner_user_id
@@ -1870,6 +1876,7 @@ pub async fn list_agents(
         "page": page.page,
         "per_page": page.per_page,
         "total_pages": page.total_pages,
+        "platform_admin_active": is_padmin,
     })))
 }
 
@@ -1883,9 +1890,15 @@ pub async fn get_agent(
     let aid = ObjectId::parse_str(&agent_id)
         .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
-    meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
-        .await?;
-    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let is_padmin =
+        meshharbor_core::grants::platform::operator(&state.core, auth.user_id, None).await;
+    meshharbor_core::guards::require_member_or_active_admin(
+        &state.core,
+        tid,
+        auth.user_id,
+        is_padmin,
+    )
+    .await?;
 
     // LIVE: a removed device is a 404 here exactly as it is absent from the
     // listing (#1821 — this GET answered 200 with the whole tombstone).

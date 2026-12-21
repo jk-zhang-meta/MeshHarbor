@@ -67,17 +67,48 @@ afterEach(() => {
 })
 
 describe('device invitations and one-device account sharing', () => {
-  it('links directly from temporary invitations to personal SSH return access', async () => {
+  it('links directly from temporary invitations to personal SSH return access with a persistent 3-column top bar', async () => {
     const { w, router } = await open('/tenant/org/devices?tab=temporary')
     vi.mocked(api.get).mockResolvedValue({ actor_id: 'a'.repeat(24), sources: [], targets: [], rules: [] })
+    expect(w.get('[data-testid="invite-device"]').attributes('aria-pressed')).toBe('true')
+    expect(w.get('[data-testid="invite-account"]').attributes('aria-pressed')).toBe('false')
+    expect(w.get('[data-testid="invite-return"]').attributes('aria-pressed')).toBe('false')
+
     await w.get('[data-testid="invite-return"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'account', direction: 'return' }))
     await flushPromises()
-    expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'account', direction: 'return' })
+    expect(w.find('[data-testid="invite-return"]').exists()).toBe(true)
+    expect(w.get('[data-testid="invite-return"]').attributes('aria-pressed')).toBe('true')
+    expect(w.get('[data-testid="invite-account"]').attributes('aria-pressed')).toBe('false')
+    expect(w.get('[data-testid="invite-device"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-testid="share-return-tab"]').exists()).toBe(false)
+    expect(w.find('[data-testid="share-received-tab"]').exists()).toBe(false)
     expect(w.find('[data-testid="ssh-return-access"]').exists()).toBe(true)
     expect(api.get).toHaveBeenCalledWith('/return-access', {
       signal: expect.any(AbortSignal), headers: { 'X-MeshHarbor-Return-Actor': 'a'.repeat(24) },
     })
     expect(api.post).not.toHaveBeenCalled()
+
+    // Switching from SSH return to Account sharing highlights invite-account, keeps invite-return visible, re-opens the share form (P2 #8), and avoids duplicate sub-tab.
+    vi.mocked(api.get).mockResolvedValue({ items: [], total: 0 })
+    await w.get('[data-testid="invite-account"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'account' }))
+    await flushPromises()
+    expect(w.get('[data-testid="invite-account"]').attributes('aria-pressed')).toBe('true')
+    expect(w.get('[data-testid="invite-return"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-testid="ssh-return-access"]').exists()).toBe(false)
+    expect(w.find('[data-testid="share-received-tab"]').exists()).toBe(true)
+    expect(w.find('[data-testid="share-return-tab"]').exists()).toBe(false)
+    expect(w.find('[data-testid="share-recipient-id"]').exists()).toBe(true)
+    expect(api.get).toHaveBeenCalledWith('/device-shares?direction=sent&page=1&per_page=20')
+
+    // Switching back to device invites works cleanly without jumping.
+    await w.get('[data-testid="invite-device"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ tab: 'temporary', invite: 'device' }))
+    await flushPromises()
+    expect(w.get('[data-testid="invite-device"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-testid="invite-return"]').exists()).toBe(true)
+
     await w.get('[data-testid="devices-tab-fleet"]').trigger('click')
     await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({}))
     expect(w.find('[data-testid="ssh-return-access"]').exists()).toBe(false)

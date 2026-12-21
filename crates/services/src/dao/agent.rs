@@ -1001,20 +1001,22 @@ impl AgentDao {
         };
         let (total, rows) = match owner_user_id {
             Some(owner) => {
-                let count_sql = format!(
+                // Explicit owner filtering ALWAYS excludes Guest devices so
+                // selecting the super-admin's personal account never mixes
+                // Guests into their personal device list.
+                let total: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2{guest_clause}"
-                );
-                let total: i64 = sqlx::query_scalar(&count_sql)
-                    .bind(tenant_id)
-                    .bind(owner)
-                    .fetch_one(self.db.pool())
-                    .await
-                    .map_err(map_pg_err)?;
+                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2 AND NOT is_guest",
+                )
+                .bind(tenant_id)
+                .bind(owner)
+                .fetch_one(self.db.pool())
+                .await
+                .map_err(map_pg_err)?;
 
                 let sql = format!(
                     "SELECT {AGENT_SELECT_COLS} FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2{guest_clause} \
+                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2 AND NOT is_guest \
                      ORDER BY created_at DESC, id DESC \
                      LIMIT $3 OFFSET $4"
                 );
@@ -1208,6 +1210,7 @@ impl AgentDao {
                 let total: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM agents \
                      WHERE deleted_at IS NULL \
+                       AND NOT is_guest \
                        AND owner_user_id = $1 \
                        AND tenant_id IN ( \
                            SELECT id FROM tenants WHERE deleted_at IS NULL AND is_archived IS NOT TRUE \
@@ -1221,6 +1224,7 @@ impl AgentDao {
                 let sql = format!(
                     "SELECT {AGENT_SELECT_COLS} FROM agents \
                      WHERE deleted_at IS NULL \
+                       AND NOT is_guest \
                        AND owner_user_id = $1 \
                        AND tenant_id IN ( \
                            SELECT id FROM tenants WHERE deleted_at IS NULL AND is_archived IS NOT TRUE \

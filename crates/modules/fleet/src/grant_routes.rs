@@ -161,7 +161,27 @@ async fn editor(core: &Core, tid: ObjectId, uid: ObjectId) -> Result<Editor, Api
     })
     .collect();
     let pairing = if home == tid {
-        PairStatus::from_pair(pairing::status(core, tid, uid, revision).await)
+        let existing = pairing::status(core, tid, uid, revision).await;
+        if existing.is_none() && grants::platform::is_trusted_workspace_for(core, uid) {
+            let until = grants::platform::status(core, uid).await?.expires_at;
+            PairStatus {
+                paired: until.is_some(),
+                paired_device_id: None,
+                paired_until: until,
+            }
+        } else {
+            PairStatus::from_pair(existing)
+        }
+    } else if grants::platform::is_trusted_workspace_for(core, uid) {
+        let until = grants::platform::status(core, uid)
+            .await?
+            .expires_at
+            .ok_or_else(grants::denied)?;
+        PairStatus {
+            paired: true,
+            paired_device_id: None,
+            paired_until: Some(until),
+        }
     } else {
         let (rev, _) = grants::load(core, home).await?.ok_or_else(grants::denied)?;
         let (device, until) = pairing::status(core, home, uid, rev)
@@ -270,11 +290,19 @@ pub async fn save(
         return Err(stale());
     }
     if home != tid {
-        let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
-        grants::platform::lock_editor(&mut tx, home, uid, source).await?;
+        if grants::platform::is_trusted_workspace_for(core, uid) {
+            grants::platform::lock_trusted_editor(&mut tx, home, uid).await?;
+        } else {
+            let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
+            grants::platform::lock_editor(&mut tx, home, uid, source).await?;
+        }
     } else if let Some(rev) = prior {
-        let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
-        pairing::keep_editor(&mut tx, tid, uid, rev, source).await?;
+        if grants::platform::is_trusted_workspace_for(core, uid) {
+            grants::platform::lock_trusted_editor(&mut tx, home, uid).await?;
+        } else {
+            let source = e.pairing.paired_device_id.ok_or_else(grants::denied)?;
+            pairing::keep_editor(&mut tx, tid, uid, rev, source).await?;
+        }
     }
     let revision = e.revision.checked_add(1).ok_or_else(stale)?;
     // A share or invitation may have consumed a source since the editor read.

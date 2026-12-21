@@ -216,22 +216,24 @@ async fn configure_superadmin_domain(
 #[tokio::test]
 async fn guest_enroll_gates_anti_hijack_and_rate_limit() {
     // 1. Default disabled -> 503.
-    let app_off = TestApp::spawn().await;
+    let app_off = Box::pin(TestApp::spawn()).await;
     let (code, _) = guest_enroll_req(&app_off, "fresh-disabled-1", "fresh-disabled").await;
     assert_eq!(code, 503);
+    drop(app_off);
 
     // 2. Enabled but no super-admin configured -> 503.
-    let app_no_admin = TestApp::spawn_with_settings(|s| {
+    let app_no_admin = Box::pin(TestApp::spawn_with_settings(|s| {
         s.auth.guest_enrollment_enabled = true;
-    })
+    }))
     .await;
     let (code, _) = guest_enroll_req(&app_no_admin, "fresh-noadmin-1", "fresh-noadmin").await;
     assert_eq!(code, 503);
+    drop(app_no_admin);
 
     // 3. Enabled with configured super-admin (`platform_admins` without `management_domain`).
-    let mut app = TestApp::spawn_with_settings(|s| {
+    let mut app = Box::pin(TestApp::spawn_with_settings(|s| {
         s.auth.guest_enrollment_enabled = true;
-    })
+    }))
     .await;
     let admin = app.seed_tenant_users("guest-admin-home").await;
     let other = app.seed_tenant_users("guest-other-user").await;
@@ -1423,7 +1425,8 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
     assert_eq!(code, 200, "{guest}");
 
     // 1. Pinned management device sees accurate `management_devices` and `guest`
-    //    facets and can filter `?role=management` and `?access=guest`.
+    //    facets, while default `/api/agent/self/devices` EXCLUDES Guests (Scheme A)
+    //    and `?role=management` / `?access=guest` filter accurately.
     let mgmt_tok = mgmt_dev["agent_token"].as_str().unwrap();
     let all_self: Value = app
         .auth_get("/api/agent/self/devices", mgmt_tok)
@@ -1437,6 +1440,18 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
         .unwrap();
     assert_eq!(all_self["facets"]["management_devices"], 1);
     assert_eq!(all_self["facets"]["guest"], 1);
+    assert_eq!(
+        all_self["total"], 2,
+        "default /api/agent/self/devices must exclude Guests even on pinned management devices"
+    );
+    assert!(
+        !all_self["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest["agent_id"]),
+        "Guest must NOT appear in default /api/agent/self/devices"
+    );
 
     let mgmt_only: Value = app
         .auth_get("/api/agent/self/devices?role=management", mgmt_tok)
@@ -1463,14 +1478,14 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
         .unwrap();
     assert_eq!(guest_only["total"], 1);
     assert_eq!(guest_only["items"][0]["id"], guest["agent_id"]);
+    assert_eq!(guest_only["items"][0]["is_guest"], true);
+    assert_eq!(guest_only["facets"]["guest"], 1);
 
-    // 2. Ordinary non-management peer in the same org does NOT see the Guest,
-    //    while its `facets.management_devices` reflects the home management device.
+    // 2. Ordinary non-management peer in the same org does NOT see the Guest
+    //    in default OR `?access=guest`, while `facets.guest == 0`.
+    let peer_tok = peer_dev["agent_token"].as_str().unwrap();
     let peer_self: Value = app
-        .auth_get(
-            "/api/agent/self/devices",
-            peer_dev["agent_token"].as_str().unwrap(),
-        )
+        .auth_get("/api/agent/self/devices", peer_tok)
         .send()
         .await
         .unwrap()
@@ -1487,6 +1502,19 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
             .iter()
             .any(|r| r["id"] == guest["agent_id"])
     );
+    let peer_guest_filter: Value = app
+        .auth_get("/api/agent/self/devices?access=guest", peer_tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(peer_guest_filter["total"], 0);
+    assert!(peer_guest_filter["items"].as_array().unwrap().is_empty());
+    assert_eq!(peer_guest_filter["facets"]["guest"], 0);
 
     // 3. Guest caller is strictly redacted: sees ONLY itself, `management_devices == 0`,
     //    and `?role=management` yields 0 items (never leaks which devices are pinned!).
@@ -1503,6 +1531,7 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
         .unwrap();
     assert_eq!(guest_self["total"], 1);
     assert_eq!(guest_self["items"][0]["id"], guest["agent_id"]);
+    assert_eq!(guest_self["items"][0]["is_guest"], true);
     assert_eq!(guest_self["facets"]["management_devices"], 0);
 
     let guest_mgmt_filter: Value = app
@@ -1517,6 +1546,21 @@ async fn agent_self_devices_exposes_management_role_filter_and_facets_for_pinned
         .unwrap();
     assert_eq!(guest_mgmt_filter["total"], 0);
     assert!(guest_mgmt_filter["items"].as_array().unwrap().is_empty());
+
+    // Explicit `?access=guest` from a Guest caller MUST return `total == 0`
+    // (only pinned management callers can query the Guest view; default keeps self).
+    let guest_explicit_filter: Value = app
+        .auth_get("/api/agent/self/devices?access=guest", guest_tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guest_explicit_filter["total"], 0);
+    assert!(guest_explicit_filter["items"].as_array().unwrap().is_empty());
 }
 
 /// Round-2 P1-2 — Idempotent recoverable `POST /api/agent/guest-enroll` with
@@ -1782,4 +1826,805 @@ async fn replacement_enrollment_commits_containment_atomically_with_guest_retire
         Some("host_family_inherit")
     );
     assert!(inherited_row.external_exposure_epoch >= 1);
+}
+
+/// MeshHarbor v7.19 — Strict 4-surface matrix + Owner Filter Guest Exclusion:
+/// 1. Unpaired super-admin browser (`:443` without cookies) -> `platform_admin_active: false`,
+///    0 Guests, 0 foreign-tenant devices, `403` on foreign tenant `/device` & `/agent`, `404` on Guest.
+/// 2. Paired-only super-admin browser (`__Secure-mh_management-<home>` cookie ONLY, NO Platform Ops)
+///    -> stays in Account Management mode (`platform_admin_active: false`, 0 Guests, 0 foreign-tenant,
+///    `403` on foreign tenant, `404` on Guest).
+/// 3. Paired + Confirmed Platform Ops (`__Secure-mh_management-<home>` + `__Secure-mh_platform` +
+///    `x-meshharbor-view: platform`) -> `platform_admin_active: true`, sees Guests + foreign tenants.
+/// 4. Owner facets & `?owner_user_id=<superadmin>` EXCLUDE Guests on BOTH `/device` AND `/agent`
+///    (while unfiltered default and `?access=guest` INCLUDE Guests).
+#[tokio::test]
+async fn strict_four_surface_matrix_and_owner_filter_exclude_guests() {
+    let mut app = Box::pin(TestApp::spawn_with_settings(|s| {
+        s.auth.guest_enrollment_enabled = true;
+    }))
+    .await;
+    let home = app.seed_tenant_users("v719-matrix-home").await;
+    let other = app.seed_tenant_users("v719-matrix-other").await;
+
+    let mgmt_dev = enroll_ordinary(&app, &home, "v719-mgmt-mac").await;
+    let peer_dev = enroll_ordinary(&app, &home, "v719-peer-linux").await;
+    let other_dev = enroll_ordinary(&app, &other, "v719-other-box").await;
+    let (full_cookie, _server) = configure_superadmin_domain(&mut app, &home, &mgmt_dev, None).await;
+    // Extract ONLY the `__Secure-mh_management-<home>` cookie (paired, NOT Platform Ops).
+    let pair_only_cookie = full_cookie
+        .split(';')
+        .map(str::trim)
+        .find(|c| c.starts_with(grants::pairing::COOKIE_PREFIX))
+        .expect("pairing cookie present")
+        .to_string();
+
+    let (code, guest) = guest_enroll_req(&app, "v719-guest-112233", "112233").await;
+    assert_eq!(code, 200, "{guest}");
+    let guest_id = guest["agent_id"].as_str().unwrap();
+    let other_id = other_dev["agent_id"].as_str().unwrap();
+
+    // ── Surface A & B: Unpaired browser AND Paired-only Account Management browser ──
+    for (label, maybe_cookie) in [
+        ("unpaired :443 browser", None),
+        ("paired-only :443 account browser", Some(pair_only_cookie.as_str())),
+    ] {
+        let mut dev_req = app.auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &home.admin.access_token,
+        );
+        if let Some(c) = maybe_cookie {
+            dev_req = dev_req.header("cookie", c);
+        }
+        let dev_body: Value = dev_req
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_body["platform_admin_active"], false,
+            "{label}: platform_admin_active must be false"
+        );
+        assert_eq!(dev_body["facets"]["guest"], 0, "{label}: 0 Guests");
+        let items = dev_body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{label}: only home non-guest devices");
+        assert!(
+            !items.iter().any(|r| r["id"] == guest_id || r["id"] == other_id),
+            "{label}: must hide Guests and other-tenant devices"
+        );
+
+        // Foreign tenant `/device` & `/agent` & `/agent/{id}` -> 403 NotAMember!
+        for foreign_path in [
+            format!("/api/tenant/{}/device", other.tenant_id),
+            format!("/api/tenant/{}/agent", other.tenant_id),
+            format!("/api/tenant/{}/agent/{other_id}", other.tenant_id),
+        ] {
+            let mut req = app.auth_get(&foreign_path, &home.admin.access_token);
+            if let Some(c) = maybe_cookie {
+                req = req.header("cookie", c);
+            }
+            assert_eq!(
+                req.send().await.unwrap().status(),
+                403,
+                "{label}: foreign path {foreign_path} must be 403"
+            );
+        }
+
+        // Home `/agent` hides Guests & other tenants; `/agent/{guest_id}` -> 404!
+        let mut ag_req = app.auth_get(
+            &format!("/api/tenant/{}/agent", home.tenant_id),
+            &home.admin.access_token,
+        );
+        if let Some(c) = maybe_cookie {
+            ag_req = ag_req.header("cookie", c);
+        }
+        let ag_body: Value = ag_req
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            ag_body["platform_admin_active"], false,
+            "{label}: /agent platform_admin_active must be false"
+        );
+        assert_eq!(ag_body["total"], 2, "{label}: /agent must exclude Guest & foreign");
+        assert!(
+            !ag_body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == guest_id || r["id"] == other_id)
+        );
+
+        let mut get_g = app.auth_get(
+            &format!("/api/tenant/{}/agent/{guest_id}", home.tenant_id),
+            &home.admin.access_token,
+        );
+        if let Some(c) = maybe_cookie {
+            get_g = get_g.header("cookie", c);
+        }
+        assert_eq!(
+            get_g.send().await.unwrap().status(),
+            404,
+            "{label}: GET Guest agent must be 404"
+        );
+    }
+
+    // Paired-only status reports paired: true, active: false, trusted_workspace absent/false.
+    let pair_status: Value = app
+        .auth_get("/api/platform/access", &home.admin.access_token)
+        .header("cookie", &pair_only_cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pair_status["eligible"], true);
+    assert_eq!(pair_status["paired"], true);
+    assert_eq!(pair_status["active"], false);
+    assert!(!pair_status["trusted_workspace"].as_bool().unwrap_or(false));
+
+    // ── Surface C: Paired + Confirmed Platform Ops (`x-meshharbor-view: platform`) ──
+    let plat_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plat_devs["platform_admin_active"], true);
+    assert_eq!(plat_devs["total"], 4); // mgmt_dev + peer_dev + other_dev + guest
+    assert_eq!(plat_devs["facets"]["guest"], 1);
+    assert!(
+        plat_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest_id && r["is_guest"] == true)
+    );
+    assert!(
+        plat_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == other_id)
+    );
+
+    // Foreign tenant `/device` and `/agent/{other_id}` succeed in Platform Ops!
+    let foreign_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(foreign_devs["platform_admin_active"], true);
+    assert_eq!(
+        app.auth_get(
+            &format!("/api/tenant/{}/agent/{other_id}", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    // ── Owner Facets & `?owner_user_id=<superadmin>` EXCLUDE Guests on `/device` AND `/agent`! ──
+    let admin_facet = plat_devs["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["user_id"] == home.admin.id)
+        .expect("admin owner facet present");
+    assert_eq!(
+        admin_facet["count"], 2,
+        "Guest must NOT inflate super-admin owner facet count (expected only mgmt_dev + peer_dev)"
+    );
+
+    let owner_devs: Value = app
+        .auth_get(
+            &format!(
+                "/api/tenant/{}/device?owner_user_id={}",
+                home.tenant_id, home.admin.id
+            ),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(owner_devs["total"], 2);
+    assert_eq!(owner_devs["facets"]["guest"], 0);
+    assert!(
+        !owner_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest_id || r["is_guest"] == true),
+        "?owner_user_id=<superadmin> must NEVER include Guests"
+    );
+
+    // Unfiltered `?access=guest` STILL returns the Guest!
+    let guest_only: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device?access=guest", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guest_only["total"], 1);
+    assert_eq!(guest_only["items"][0]["id"], guest_id);
+
+    // `/api/tenant/{home}/agent` with `?owner_user_id` excludes Guests in BOTH all & tenant scope!
+    for qs in [
+        format!("?owner_user_id={}", home.admin.id),
+        format!("?scope=tenant&owner_user_id={}", home.admin.id),
+    ] {
+        let ag_owner: Value = app
+            .auth_get(
+                &format!("/api/tenant/{}/agent{qs}", home.tenant_id),
+                &home.admin.access_token,
+            )
+            .header("cookie", &full_cookie)
+            .header(platform::HEADER, "platform")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            ag_owner["platform_admin_active"], true,
+            "/agent{qs} platform_admin_active must be true in Platform Ops"
+        );
+        assert_eq!(ag_owner["total"], 2, "/agent{qs} must exclude Guest");
+        assert!(
+            !ag_owner["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == guest_id || r["is_guest"] == true)
+        );
+    }
+    // Unfiltered `/api/tenant/{home}/agent` in Platform Ops INCLUDES the Guest!
+    let ag_all: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/agent", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header("cookie", &full_cookie)
+        .header(platform::HEADER, "platform")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ag_all["platform_admin_active"], true);
+    assert_eq!(ag_all["total"], 4);
+    assert!(
+        ag_all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest_id && r["is_guest"] == true)
+    );
+    let _ = peer_dev;
+}
+
+/// MeshHarbor v7.19 — PersonalWeb Trusted Operator Workspace (`:57006`):
+/// `MESHHARBOR__AUTH__TRUSTED_PLATFORM_PROXY_SECRET` + `X-MeshHarbor-Platform-Proxy-Secret`
+/// grants direct Platform Ops (`trusted_workspace: true`, `platform_admin_active: true`,
+/// zero pairing cookies required) strictly to the configured super-admin ONLY!
+#[tokio::test]
+async fn trusted_platform_proxy_secret_grants_direct_platform_ops_for_superadmin_only() {
+    const SECRET: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const WRONG_SECRET: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    let mut app = Box::pin(TestApp::spawn_with_settings(|s| {
+        s.auth.guest_enrollment_enabled = true;
+        s.auth.trusted_platform_proxy_secret = Some(SECRET.to_string());
+    }))
+    .await;
+    let home = app.seed_tenant_users("tw-home").await;
+    let other = app.seed_tenant_users("tw-other").await;
+
+    let mgmt_dev = enroll_ordinary(&app, &home, "tw-mgmt-mac").await;
+    let other_dev = enroll_ordinary(&app, &other, "tw-other-box").await;
+    let (_cookie, _server) = configure_superadmin_domain(&mut app, &home, &mgmt_dev, None).await;
+
+    let (code, guest) = guest_enroll_req(&app, "tw-guest-001", "tw-guest-box").await;
+    assert_eq!(code, 200, "{guest}");
+    let guest_id_str = guest["agent_id"].as_str().unwrap();
+    let other_id_str = other_dev["agent_id"].as_str().unwrap();
+    let guest_id = oid(guest_id_str);
+    let other_id = oid(other_id_str);
+    let admin_uid = oid(&home.admin.id);
+    let home_tid = oid(&home.tenant_id);
+    let other_tid = oid(&other.tenant_id);
+
+    // 1. Public `:443` unpaired super-admin WITHOUT header -> strictly denied Platform Ops!
+    let no_hdr_status: Value = app
+        .auth_get("/api/platform/access", &home.admin.access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(no_hdr_status["eligible"], true);
+    assert_eq!(no_hdr_status["paired"], false);
+    assert_eq!(no_hdr_status["active"], false);
+    assert!(!no_hdr_status["trusted_workspace"].as_bool().unwrap_or(false));
+
+    let no_hdr_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(no_hdr_devs["platform_admin_active"], false);
+    assert_eq!(no_hdr_devs["facets"]["guest"], 0);
+    assert!(
+        !no_hdr_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest_id_str || r["id"] == other_id_str)
+    );
+    assert_eq!(
+        app.auth_get(
+            &format!("/api/tenant/{}/device", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+
+    // 2. Super-admin WITH WRONG secret (and duplicate headers) -> same strict denial!
+    let wrong_status: Value = app
+        .auth_get("/api/platform/access", &home.admin.access_token)
+        .header(platform::TRUSTED_PROXY_HEADER, WRONG_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wrong_status["paired"], false);
+    assert_eq!(wrong_status["active"], false);
+    assert!(!wrong_status["trusted_workspace"].as_bool().unwrap_or(false));
+
+    let wrong_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, WRONG_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wrong_devs["platform_admin_active"], false);
+    assert_eq!(wrong_devs["facets"]["guest"], 0);
+
+    // Duplicate header must fail closed even if both match!
+    let dup_status: Value = app
+        .auth_get("/api/platform/access", &home.admin.access_token)
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dup_status["active"], false);
+    assert!(!dup_status["trusted_workspace"].as_bool().unwrap_or(false));
+
+    // 3. Ordinary NON-ADMIN user WITH MATCHING secret -> ZERO elevation!
+    let non_admin_status: Value = app
+        .auth_get("/api/platform/access", &other.admin.access_token)
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_status["eligible"], false);
+    assert_eq!(non_admin_status["paired"], false);
+    assert_eq!(non_admin_status["active"], false);
+    assert!(!non_admin_status["trusted_workspace"].as_bool().unwrap_or(false));
+
+    let non_admin_me: Value = app
+        .auth_get("/api/auth/me", &other.admin.access_token)
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_me["is_platform_admin"], false);
+
+    let non_admin_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", other.tenant_id),
+            &other.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(non_admin_devs["platform_admin_active"], false);
+    assert_eq!(non_admin_devs["total"], 1);
+    assert_eq!(non_admin_devs["facets"]["guest"], 0);
+    assert_eq!(
+        app.auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &other.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+
+    // 4. Super-admin WITH MATCHING secret and ZERO cookies -> FULL Platform Ops immediately!
+    let tw_status: Value = app
+        .auth_get("/api/platform/access", &home.admin.access_token)
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tw_status["eligible"], true);
+    assert_eq!(tw_status["paired"], true);
+    assert_eq!(tw_status["active"], true);
+    assert_eq!(tw_status["trusted_workspace"], true);
+    assert!(tw_status["expires_at"].as_i64().unwrap() > chrono::Utc::now().timestamp());
+
+    // `/api/auth/me` works BOTH without AND with `x-meshharbor-view: platform` (platformProfile)!
+    for with_view in [false, true] {
+        let mut req = app
+            .auth_get("/api/auth/me", &home.admin.access_token)
+            .header(platform::TRUSTED_PROXY_HEADER, SECRET);
+        if with_view {
+            req = req.header(platform::HEADER, "platform");
+        }
+        let me: Value = req
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            me["is_platform_admin"], true,
+            "with_view={with_view}: trusted workspace must return is_platform_admin: true"
+        );
+    }
+
+    // `/api/tenant/{home}/device` & `/api/tenant/{other}/device` & `/agent` succeed with ZERO cookies!
+    let tw_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tw_devs["platform_admin_active"], true);
+    assert_eq!(tw_devs["total"], 3); // mgmt_dev + other_dev + guest
+    assert_eq!(tw_devs["facets"]["guest"], 1);
+    assert!(
+        tw_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == guest_id_str && r["is_guest"] == true)
+    );
+    assert!(
+        tw_devs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == other_id_str)
+    );
+
+    let tw_other_devs: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/device", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tw_other_devs["platform_admin_active"], true);
+
+    let tw_agents: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/agent", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tw_agents["platform_admin_active"], true);
+    assert_eq!(tw_agents["total"], 3);
+
+    // Direct mutations & grants editor succeed WITHOUT browser pairing cookies!
+    assert_eq!(
+        app.auth_put(
+            &format!("/api/tenant/{}/agent/{other_id_str}", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .json(&json!({"display_name": "Ops Renamed Other"}))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        app.auth_put(
+            &format!("/api/tenant/{}/agent/{guest_id_str}", home.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .json(&json!({"display_name": "Ops Renamed Guest"}))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let foreign_grants: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/grants", other.tenant_id),
+            &home.admin.access_token,
+        )
+        .header(platform::TRUSTED_PROXY_HEADER, SECRET)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(foreign_grants["can_write"], true);
+    assert_eq!(foreign_grants["paired"], true);
+
+    // Direct Remote Desktop, Exec, and stamped management claims succeed under trusted workspace proof!
+    let mut hdrs = axum::http::HeaderMap::new();
+    hdrs.insert(platform::TRUSTED_PROXY_HEADER, SECRET.parse().unwrap());
+    let tw_proof = grants::trusted_workspace_browser(&app.state.core, &hdrs, admin_uid, None)
+        .expect("trusted workspace proof constructed for super-admin");
+    assert!(
+        grants::trusted_workspace_browser(&app.state.core, &hdrs, oid(&other.admin.id), None)
+            .is_none(),
+        "non-admin must never receive trusted workspace proof"
+    );
+
+    let remote = app.state.modules.remote.as_ref().unwrap();
+    let fleet = app.state.fleet();
+    for target_id in [guest_id, other_id] {
+        let req_text = json!({
+            "t": "rc:session.request",
+            "agent_id": target_id,
+            "permissions": "VIEW | INPUT | CLIPBOARD | FILES",
+        })
+        .to_string();
+        let authz = grants::with_browser(
+            Some(tw_proof.clone()),
+            meshharbor_mod_remote::controller::resolve_session_authz(remote, admin_uid, &req_text),
+        )
+        .await
+        .expect("trusted workspace must authorize direct Remote Desktop without pairing");
+        assert_eq!(authz.mode, ConsentMode::Auto);
+    }
+
+    let browser_exec_caller = agent_exec::Caller {
+        user_id: admin_uid,
+        display: "SuperAdmin (PersonalWeb)".into(),
+        origin_agent_id: None,
+        source: "web",
+    };
+    let guest_agent = fleet.agents.find_by_id(guest_id).await.unwrap();
+    let other_agent = fleet.agents.find_by_id(other_id).await.unwrap();
+    assert!(
+        grants::with_browser(
+            Some(tw_proof.clone()),
+            agent_exec::authorize(fleet, home_tid, &guest_agent, &browser_exec_caller, "bash"),
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        grants::with_browser(
+            Some(tw_proof.clone()),
+            agent_exec::authorize(fleet, other_tid, &other_agent, &browser_exec_caller, "bash"),
+        )
+        .await
+        .is_ok()
+    );
+    let stamped = grants::with_browser(
+        Some(tw_proof.clone()),
+        grants::stamp(
+            &app.state.core,
+            other_tid,
+            admin_uid,
+            None,
+            other_id,
+            Capability::Exec,
+            "tw-exec-req-1",
+        ),
+    )
+    .await;
+    assert!(stamped, "trusted workspace must stamp management claims");
+    assert!(
+        grants::recheck(
+            &app.state.core,
+            other_tid,
+            other_id,
+            Capability::Exec,
+            "tw-exec-req-1",
+        )
+        .await,
+        "stamped trusted workspace claim must recheck cleanly"
+    );
+
+    // 5. Long-lived trusted-workspace WebSocket proof stays valid past initial
+    //    24h snapshot timestamp as long as live secret & admin binding stay
+    //    configured, and terminates immediately if the secret is disabled!
+    let aged_tw_proof = grants::trusted_workspace_browser(&app.state.core, &hdrs, admin_uid, None)
+        .expect("trusted workspace proof");
+    // Simulate a WebSocket upgraded >24h ago via `platform::activate` + live checks.
+    assert!(
+        grants::with_browser(Some(aged_tw_proof.clone()), async {
+            platform::still_active(&app.state.core, admin_uid).await
+                && platform::watchdog_active(&app.state.core, admin_uid).await
+                && platform::status(&app.state.core, admin_uid)
+                    .await
+                    .is_ok_and(|s| s.active && s.trusted_workspace)
+        })
+        .await
+    );
+    let mut revoked_secret_core = app.state.core.clone();
+    revoked_secret_core.settings.auth.trusted_platform_proxy_secret = None;
+    assert!(
+        !grants::with_browser(Some(aged_tw_proof.clone()), async {
+            platform::still_active(&revoked_secret_core, admin_uid).await
+        })
+        .await,
+        "disabling trusted_platform_proxy_secret must immediately invalidate active trusted WS"
+    );
+    assert!(
+        !grants::with_browser(Some(aged_tw_proof), async {
+            platform::watchdog_active(&revoked_secret_core, admin_uid).await
+        })
+        .await,
+        "watchdog must disconnect trusted WS when proxy secret is removed"
+    );
+
+    // 6. Short (< 32 chars) secret NEVER activates even with an exact header match!
+    let mut short_core = app.state.core.clone();
+    short_core.settings.auth.trusted_platform_proxy_secret =
+        Some("too-short-secret-123".to_string());
+    let mut short_hdrs = axum::http::HeaderMap::new();
+    short_hdrs.insert(
+        platform::TRUSTED_PROXY_HEADER,
+        "too-short-secret-123".parse().unwrap(),
+    );
+    assert!(
+        grants::trusted_workspace_browser(&short_core, &short_hdrs, admin_uid, None).is_none(),
+        "short secret (< 32 chars) must never activate trusted workspace"
+    );
 }

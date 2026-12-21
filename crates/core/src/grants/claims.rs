@@ -79,6 +79,31 @@ async fn stamp_for(
         return false;
     };
     let proof = platform::claim(home).filter(|_| origin.is_none());
+    if origin.is_none() && proof.as_deref() == Some(platform::TRUSTED_WORKSPACE_CLAIM) {
+        return sqlx::query(
+            "WITH expired AS (DELETE FROM management_claims WHERE expires_at <= now())
+             INSERT INTO management_claims
+             (tenant_id,target_id,capability,request_id,user_id,browser_digest,revision,expires_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,now()+make_interval(secs => $8)
+             FROM tenants h
+             JOIN tenants t ON t.id=$1 AND t.deleted_at IS NULL AND NOT t.is_archived
+             JOIN agents a ON a.id=$2 AND a.tenant_id=t.id AND a.deleted_at IS NULL
+             WHERE h.id=$9 AND h.owner_id=$5 AND h.deleted_at IS NULL AND NOT h.is_archived
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tid)
+        .bind(target)
+        .bind(format!("{cap:?}"))
+        .bind(key)
+        .bind(actor)
+        .bind(proof)
+        .bind(revision)
+        .bind(ttl as f64)
+        .bind(home)
+        .execute(core.db.pool())
+        .await
+        .is_ok_and(|res| res.rows_affected() == 1);
+    }
     // Keep the store bounded even on deployments without a background job.
     let q = "WITH expired AS (DELETE FROM management_claims WHERE expires_at <= now())
              INSERT INTO management_claims

@@ -441,10 +441,11 @@ router.beforeEach(async (to, from) => {
   const personal = ['my-devices', 'device-shares', 'shared-remote', 'device-login'].includes(String(to.name))
   const view = currentPlatformView()
   if (view && (personal || !to.meta.auth)) {
-    if (to.query.platform === '1' && to.name === 'my-devices') {
+    const auth = useAuthStore()
+    if (to.name === 'my-devices' && (to.query.platform === '1' || auth.platformAccess?.trusted_workspace === true)) {
       return { name: 'devices', params: { tenantId: view.tenantId } }
     }
-    await useAuthStore().exitPlatform(sanitizeRedirect(to.fullPath) ?? '/my-devices')
+    await auth.exitPlatform(sanitizeRedirect(to.fullPath) ?? '/my-devices')
     return false
   }
   if (!to.meta.auth) return
@@ -462,7 +463,12 @@ router.beforeEach(async (to, from) => {
   const home = { name: 'my-devices', query: to.query.platform === '1' ? { platform: '1' } : {} }
   if (!auth.user) return home
   if (hint && !await auth.restorePlatform(hint)) return home
-  if (to.name === 'observability' && !auth.isPlatformAdmin) return home
+  if (to.name === 'observability') {
+    if (!auth.isPlatformAdmin && !auth.platformAccess) {
+      await auth.refreshPlatformAccess()
+    }
+    if (!auth.isPlatformAdmin) return home
+  }
   if (to.name === 'account-approval') {
     const status = auth.platformAccess ?? await auth.refreshPlatformAccess()
     if (!status || (status.eligible && !auth.platformActive)) return home

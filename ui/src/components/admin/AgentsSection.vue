@@ -223,7 +223,7 @@
               </div>
               <div class="d-flex flex-column ga-3">
                 <v-select
-                  v-if="isPlatformAdmin"
+                  v-if="isPlatformAdminActive"
                   v-model="gridScope"
                   :items="scopeOptions"
                   item-title="title"
@@ -370,7 +370,7 @@
           <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.owned }}</span>
         </v-chip>
         <v-chip
-          v-if="showGuestFilter"
+          v-if="isPlatformAdminActive"
           size="small"
           :variant="gridAccess === 'guest' ? 'flat' : 'tonal'"
           :color="gridAccess === 'guest' ? 'warning' : ((guestFacetCount ?? 0) > 0 ? 'warning' : undefined)"
@@ -2275,6 +2275,7 @@ import DeviceEditDialog, { type EditableDevice } from '@/components/admin/Device
 import DeviceNameSyncStatus from '@/components/admin/DeviceNameSyncStatus.vue'
 import { sameNameSyncSnapshot, type NameSync } from '@/utils/nameSync'
 import { usePolling } from '@/composables/usePolling'
+import { pairing } from '@/composables/useBrowserPairing'
 import DeviceActionsMenu, { type DeviceAction } from './DeviceActionsMenu.vue'
 import DeviceSettingsDrawer from './DeviceSettingsDrawer.vue'
 import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
@@ -2298,6 +2299,18 @@ const tenantStore = useTenantStore()
 const peerRelayStore = usePeerRelaysStore()
 const networkZonesStore = useNetworkZonesStore()
 const isPlatformAdmin = computed(() => Boolean(auth.user?.is_platform_admin))
+const isPlatformAdminActive = computed(() => {
+  if (deviceStore.platformAdminActive !== null) return deviceStore.platformAdminActive
+  return isPlatformAdmin.value
+})
+const guestFilterConfirmedDisallowed = computed(() => {
+  if (deviceStore.platformAdminActive === true) return false
+  if (auth.isAuthenticated && auth.platformAccess === null) return false
+  if (auth.platformAccess?.trusted_workspace === true && !auth.platformActive) return false
+  if (deviceStore.platformAdminActive === false) return true
+  if (!auth.user) return false
+  return !isPlatformAdmin.value
+})
 const mayManageAgents = computed(() =>
   isPlatformAdmin.value || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
 )
@@ -2431,7 +2444,7 @@ const activeFilterCount = computed(() => {
   if (gridZone.value) n += 1
   if (gridTag.value) n += 1
   if (gridOwner.value) n += 1
-  if (isPlatformAdmin.value && gridScope.value === 'tenant') n += 1
+  if (isPlatformAdminActive.value && gridScope.value === 'tenant') n += 1
   return n
 })
 
@@ -2439,7 +2452,11 @@ function togglePresenceChip(val: DevicePresenceFilter) {
   gridPresence.value = gridPresence.value === val ? null : val
 }
 function toggleAccessChip(val: DeviceAccessFilter) {
-  gridAccess.value = gridAccess.value === val ? null : val
+  const next = gridAccess.value === val ? null : val
+  gridAccess.value = next
+  if (next === 'guest' && gridOwner.value) {
+    gridOwner.value = null
+  }
 }
 function toggleRoleChip(val: DeviceRoleFilter) {
   gridRole.value = gridRole.value === val ? null : val
@@ -2484,10 +2501,6 @@ const managementFacetCount = computed<number | null>(() => {
   return null
 })
 
-const showGuestFilter = computed(
-  () => isPlatformAdmin.value || (guestFacetCount.value ?? 0) > 0 || gridAccess.value === 'guest',
-)
-
 const showManagementQuickChip = computed(
   () =>
     isPlatformAdmin.value ||
@@ -2505,7 +2518,7 @@ const accessOptions = computed(() => {
   const items: Array<{ title: string; value: DeviceAccessFilter }> = [
     { title: trOr('mh.dev.filters.owned', 'Owned', '自有'), value: 'owned' },
   ]
-  if (showGuestFilter.value) {
+  if (isPlatformAdminActive.value) {
     const guestLabel = trOr('mh.dev.filters.guest', 'Guest', '访客设备')
     items.push({
       title: guestFacetCount.value !== null ? `${guestLabel} (${guestFacetCount.value})` : guestLabel,
@@ -2630,7 +2643,17 @@ watch(
     gridTag,
     gridScope,
   ],
-  () => {
+  ([owner, , access], [prevOwner, , prevAccess]) => {
+    if (!syncingFiltersFromRoute) {
+      if (access === 'guest' && prevAccess !== 'guest' && owner) {
+        gridOwner.value = null
+        return
+      }
+      if (owner && owner !== prevOwner && access === 'guest') {
+        gridAccess.value = null
+        return
+      }
+    }
     selectedDeviceIds.value = []
     if (!syncingFiltersFromRoute) {
       const nextQuery: Record<string, unknown> = { ...route.query }
@@ -2644,7 +2667,7 @@ watch(
         ['country', gridCountry.value || undefined],
         ['zone', gridZone.value || undefined],
         ['tag', gridTag.value || undefined],
-        ['scope', isPlatformAdmin.value && gridScope.value === 'tenant' ? 'tenant' : undefined],
+        ['scope', isPlatformAdminActive.value && gridScope.value === 'tenant' ? 'tenant' : undefined],
       ]
       let changed = false
       for (const [k, v] of pairs) {
@@ -2662,6 +2685,22 @@ watch(
     else fetchGrid()
   },
 )
+
+watch(
+  [isPlatformAdmin, () => auth.platformActive, () => pairing.generation],
+  ([admin, active, gen], [prevAdmin, prevActive, prevGen]) => {
+    if ((admin && !prevAdmin) || (active && !prevActive) || gen !== prevGen) {
+      deviceStore.platformAdminActive = null
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(guestFilterConfirmedDisallowed, (disallowed) => {
+  if (disallowed && gridAccess.value === 'guest') {
+    gridAccess.value = null
+  }
+})
 
 // Keep selected IDs restricted to rows currently visible on the active page.
 watch(
@@ -2859,7 +2898,7 @@ async function confirmBatchRevokeInvites() {
 }
 
 const showOwnerFilter = computed(
-  () => isPlatformAdmin.value || deviceStore.owners.length > 1 || Boolean(gridOwner.value),
+  () => isPlatformAdminActive.value || deviceStore.owners.length > 1 || Boolean(gridOwner.value),
 )
 
 function formatOwnerFacetTitle(o: DeviceOwnerFacet): string {
@@ -2976,7 +3015,7 @@ function currentGridQueryKey(): string {
     gridDir.value || '',
     gridKind.value,
     gridOwner.value || '',
-    isPlatformAdmin.value ? gridScope.value : '',
+    isPlatformAdminActive.value ? gridScope.value : '',
     gridPresence.value || '',
     gridAccess.value || '',
     gridOs.value || '',
@@ -3012,7 +3051,7 @@ async function fetchGrid(): Promise<boolean> {
       dir: gridDir.value,
       kind: gridKind.value === 'both' ? undefined : gridKind.value,
       ownerUserId: gridOwner.value || undefined,
-      scope: isPlatformAdmin.value ? gridScope.value : undefined,
+      scope: isPlatformAdminActive.value ? gridScope.value : undefined,
       presence: gridPresence.value || undefined,
       access: gridAccess.value || undefined,
       os: gridOs.value || undefined,
@@ -4396,6 +4435,9 @@ function loadNetworkStores(tid: string) {
 onMounted(() => {
   window.addEventListener('ws:reconnected', onAgentsWsReconnected)
   document.addEventListener('visibilitychange', onAgentsVisibilityChange)
+  if (guestFilterConfirmedDisallowed.value && gridAccess.value === 'guest') {
+    gridAccess.value = null
+  }
   // The GRID's own fetch fires from @update:options on mount; the cards have
   // no such event, so below md the first page is fetched here.
   if (mobile.value) fetchGrid()
@@ -4408,12 +4450,21 @@ onMounted(() => {
   agentStore.fetchReleases()
 })
 
-watch(isPlatformAdmin, (admin, prev) => {
-  if (admin && !prev && props.tenantId) {
-    agentStore.fetchAgents(props.tenantId, { scope: 'all' })
-    fetchGrid()
-  }
-})
+watch(
+  [isPlatformAdmin, () => auth.platformActive, () => pairing.generation],
+  ([admin, active, gen], [prevAdmin, prevActive, prevGen]) => {
+    if (agentsSectionDisposed || !props.tenantId) return
+    const becameAdmin = admin && !prevAdmin
+    const platformToggled = active !== prevActive
+    const pairingChanged = gen !== prevGen
+    if (!becameAdmin && !platformToggled && !pairingChanged) return
+    void agentStore.fetchAgents(
+      props.tenantId,
+      becameAdmin || active ? { scope: 'all' } : undefined,
+    )
+    void fetchGrid()
+  },
+)
 
 watch(() => props.tenantId, (tid) => {
   settingsDrawerOpen.value = false

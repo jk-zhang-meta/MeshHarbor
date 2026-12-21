@@ -152,6 +152,7 @@ interface DeviceListResponse {
   total_pages: number
   owners?: DeviceOwnerFacet[]
   facets?: DeviceListFacets | null
+  platform_admin_active?: boolean
 }
 
 export interface DeviceFetchOpts {
@@ -178,6 +179,7 @@ export const useDeviceStore = defineStore('devices', () => {
   const items = ref<DeviceRow[]>([])
   const owners = ref<DeviceOwnerFacet[]>([])
   const facets = ref<DeviceListFacets | null>(null)
+  const platformAdminActive = ref<boolean | null>(null)
   const total = ref(0)
   const page = ref(1)
   const perPage = ref(25)
@@ -189,6 +191,7 @@ export const useDeviceStore = defineStore('devices', () => {
   const presenceDirtySeq = ref(0)
   // Monotonic guard: a slow page-1 response must not clobber page-2 rows.
   let fetchSeq = 0
+  let lastFetchedTenantId: string | null = null
 
   // O(1) lookup maps over reactive grid rows (only rebuild when rows/ids/kinds change).
   const agentRowById = computed(() => {
@@ -213,11 +216,15 @@ export const useDeviceStore = defineStore('devices', () => {
     if (currentTidAtStart !== null && currentTidAtStart !== tenantId) {
       return false
     }
+    if (lastFetchedTenantId !== null && lastFetchedTenantId !== tenantId) {
+      platformAdminActive.value = null
+    }
+    lastFetchedTenantId = tenantId
     loading.value = true
     error.value = null
     const seq = ++fetchSeq
     const isStaleFetch = () => {
-      if (seq !== fetchSeq) return true
+      if (seq !== fetchSeq || lastFetchedTenantId !== tenantId) return true
       const currentTid = tenantStore.current?.id ?? null
       return currentTid !== null && currentTid !== tenantId
     }
@@ -260,6 +267,8 @@ export const useDeviceStore = defineStore('devices', () => {
       })
       owners.value = Array.isArray(data.owners) ? data.owners : []
       facets.value = data.facets ?? null
+      platformAdminActive.value =
+        typeof data.platform_admin_active === 'boolean' ? data.platform_admin_active : null
       total.value = data.total
       page.value = data.page
       perPage.value = data.per_page
@@ -317,6 +326,7 @@ export const useDeviceStore = defineStore('devices', () => {
     items,
     owners,
     facets,
+    platformAdminActive,
     total,
     page,
     perPage,

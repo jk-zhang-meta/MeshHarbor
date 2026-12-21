@@ -405,5 +405,49 @@ describe('a recipient\'s file transfers run as a chosen account, never as root',
     wrapper = mount(DeviceSharesView, { props: { embedded: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
     await flushPromises()
     expect(wrapper.find('h1').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="share-return-tab"]').exists()).toBe(true)
+  })
+  it('hides the duplicate return sub-tab when hideReturnTab=true and syncs route.query on per-row return click', async () => {
+    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
+      actor_id: auth.user!.id,
+      sources: [{ id: grant, device_id: device, name: 'SSH box', kind: 'share', expires_at_ms: Date.now() + 60000 }],
+      targets: [{ id: '5'.repeat(24), name: 'My PC', os: 'linux', online: true }], rules: [],
+    } : path.startsWith('/account/devices') ? ownedPage : { items: [shared()], total: 1 })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DeviceSharesView }, { path: '/device-shares/:shareId/remote', name: 'shared-remote', component: { template: '<div />' } }] })
+    await router.push('/?invite=account&direction=received'); await router.isReady()
+    wrapper = mount(DeviceSharesView, { props: { embedded: true, hideReturnTab: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="share-return-tab"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="shared-return-open"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.query.direction).toBe('return'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="return-source"]').text()).toContain('SSH box')
+  })
+  it('activates SSH return mode on cold load once auth.user / returnUser hydrates asynchronously (P1 #4)', async () => {
+    auth.user = null
+    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
+      actor_id: '444444444444444444444444',
+      sources: [],
+      targets: [],
+      rules: [],
+    } : path.startsWith('/account/devices') ? ownedPage : { items: [], total: 0 })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DeviceSharesView }, { path: '/device-shares/:shareId/remote', name: 'shared-remote', component: { template: '<div />' } }] })
+    await router.push('/?invite=account&direction=return'); await router.isReady()
+    wrapper = mount(DeviceSharesView, { props: { embedded: true, hideReturnTab: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ssh-return-access"]').exists()).toBe(false)
+
+    // Async /auth/me hydration flips returnUser from '' -> user id; view immediately switches to SshReturnAccess.
+    auth.user = { id: '444444444444444444444444' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ssh-return-access"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(false)
+    expect(api.get).toHaveBeenCalledWith('/return-access', {
+      signal: expect.any(AbortSignal),
+      headers: { 'X-MeshHarbor-Return-Actor': '444444444444444444444444' },
+    })
+    expect(api.get).not.toHaveBeenCalledWith(expect.stringContaining('/device-shares?direction=received'))
   })
 })

@@ -570,11 +570,25 @@ pub struct DevicesArgs {
     /// primary.
     pub org: Option<String>,
     pub q: Option<String>,
+    /// Optional enrollment access filter (`owned` | `guest` | `invited` | `ephemeral`).
+    pub access: Option<String>,
     pub sort: Option<String>,
     pub desc: bool,
     pub page: u64,
     pub per_page: u64,
     pub json: bool,
+}
+
+fn devices_query(args: &DevicesArgs) -> localapi::DevicesQuery {
+    localapi::DevicesQuery {
+        page: args.page,
+        per_page: args.per_page,
+        q: args.q.clone(),
+        access: args.access.clone(),
+        sort: args.sort.clone(),
+        dir: args.desc.then(|| "desc".to_string()),
+        ..Default::default()
+    }
 }
 
 /// `mh devices` — FR-84 D5b: the devices this device's private network
@@ -621,14 +635,7 @@ pub(crate) async fn resolve_default_org(
 
 pub async fn devices(args: DevicesArgs) -> Result<()> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
-    let query = localapi::DevicesQuery {
-        page: args.page,
-        per_page: args.per_page,
-        q: args.q.clone(),
-        sort: args.sort.clone(),
-        dir: args.desc.then(|| "desc".to_string()),
-        ..Default::default()
-    };
+    let query = devices_query(&args);
     let org = resolve_default_org(&mut client, args.org.as_deref()).await;
     let page = client
         .devices(&org, &query)
@@ -642,7 +649,8 @@ pub async fn devices(args: DevicesArgs) -> Result<()> {
     // when the peer read fails.
     let peers = client.peers().await.unwrap_or_default();
     let peers = peers_of_org(peers, &page.org);
-    let searched = args.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let searched = args.q.as_deref().is_some_and(|q| !q.trim().is_empty())
+        || args.access.as_deref().is_some_and(|a| !a.trim().is_empty());
     print_devices(&page, &peers, searched);
     Ok(())
 }
@@ -3819,9 +3827,7 @@ fn print_devices(page: &localapi::DevicesPage, peers: &[PeerInfo], searched: boo
     }
 }
 
-/// The name a person reads: the admin's display name, else the machine name,
-/// and a marker on the row that is this device.
-fn device_name(r: &localapi::DeviceRowLite) -> String {
+fn device_name_parts(r: &localapi::DeviceRowLite) -> (String, String) {
     let base = r
         .display_name
         .as_deref()
@@ -3832,11 +3838,58 @@ fn device_name(r: &localapi::DeviceRowLite) -> String {
     } else {
         base.to_string()
     };
-    if r.is_self {
-        format!("{base} (this device)")
-    } else {
-        base
+    let mut suffix = String::new();
+    if r.is_guest {
+        suffix.push_str(" [guest]");
     }
+    if r.is_self {
+        suffix.push_str(" (this device)");
+    }
+    (base, suffix)
+}
+
+/// The name a person reads: the admin's display name, else the machine name,
+/// with `[guest]` for auto-enrolled Guest devices and a marker on the row that
+/// is this device.
+fn device_name(r: &localapi::DeviceRowLite) -> String {
+    let (base, suffix) = device_name_parts(r);
+    format!("{base}{suffix}")
+}
+
+/// Fit `device_name(r)` into `max_w` characters without clipping the
+/// `[guest]` / `(this device)` suffix on long hostnames.
+fn fit_device_name(r: &localapi::DeviceRowLite, max_w: usize) -> String {
+    let (base, suffix) = device_name_parts(r);
+    let base_len = base.chars().count();
+    let suffix_len = suffix.chars().count();
+    if base_len + suffix_len <= max_w {
+        return format!("{base}{suffix}");
+    }
+    if suffix_len == 0 {
+        return base
+            .chars()
+            .take(max_w.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    if suffix_len >= max_w {
+        let trimmed = suffix.trim_start();
+        if trimmed.chars().count() <= max_w {
+            return trimmed.to_string();
+        }
+        return trimmed
+            .chars()
+            .take(max_w.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    let avail_base = max_w - suffix_len;
+    let truncated_base = if avail_base == 1 {
+        "…".to_string()
+    } else {
+        base.chars().take(avail_base - 1).collect::<String>() + "…"
+    };
+    format!("{truncated_base}{suffix}")
 }
 
 /// The local peer behind a listed device: by overlay node id, else by the
@@ -3853,14 +3906,7 @@ fn fmt_device_row(r: &localapi::DeviceRowLite, peer: Option<&PeerInfo>, name_w: 
         "stale" => '◐',
         _ => '○',
     };
-    let mut name = device_name(r);
-    if name.chars().count() > name_w {
-        name = name
-            .chars()
-            .take(name_w.saturating_sub(1))
-            .collect::<String>()
-            + "…";
-    }
+    let name = fit_device_name(r, name_w);
     let dns = r
         .magic_dns_fqdn
         .as_deref()
@@ -5140,6 +5186,71 @@ mod devices_tests {
         assert_eq!(device_name(&r), "bravo-box", "a blank label is no label");
         r.is_self = true;
         assert_eq!(device_name(&r), "bravo-box (this device)");
+    }
+
+    /// Guest rows carry an unambiguous `[guest]` badge in the rendered table,
+    /// and `DevicesArgs.access` forwards verbatim to `localapi::DevicesQuery`.
+    #[test]
+    fn guest_devices_render_tag_and_forward_access_filter() {
+        let mut r = row("fresh-laptop");
+        r.is_guest = true;
+        assert_eq!(device_name(&r), "fresh-laptop [guest]");
+        let line = fmt_device_row(&r, None, 24);
+        assert!(line.contains("fresh-laptop [guest]"), "{line}");
+
+        r.display_name = Some("Lobby Kiosk".into());
+        assert_eq!(device_name(&r), "Lobby Kiosk [guest]");
+
+        r.is_self = true;
+        assert_eq!(device_name(&r), "Lobby Kiosk [guest] (this device)");
+
+        let q = devices_query(&DevicesArgs {
+            access: Some("guest".into()),
+            page: 2,
+            per_page: 25,
+            desc: true,
+            ..Default::default()
+        });
+        assert_eq!(q.access.as_deref(), Some("guest"));
+        assert_eq!(q.page, 2);
+        assert_eq!(q.per_page, 25);
+        assert_eq!(q.dir.as_deref(), Some("desc"));
+    }
+
+    /// A long hostname never clips the `[guest]` or `(this device)` suffix
+    /// within the 34-char NAME column budget.
+    #[test]
+    fn long_guest_and_self_hostnames_preserve_suffix_within_34_chars() {
+        let mut r = row("guest-workstation-with-a-very-long-hostname45");
+        assert_eq!(r.name.chars().count(), 45);
+        r.is_guest = true;
+
+        let fitted = fit_device_name(&r, 34);
+        assert!(
+            fitted.chars().count() <= 34,
+            "expected <= 34 chars, got {} ({fitted:?})",
+            fitted.chars().count()
+        );
+        assert!(fitted.ends_with("… [guest]"), "{fitted:?}");
+
+        let line = fmt_device_row(&r, None, 34);
+        assert!(line.contains(&fitted), "{line}");
+        assert!(line.contains("… [guest]"), "{line}");
+
+        // Self + Guest together also stay within 34 chars with both suffixes intact.
+        r.is_self = true;
+        let fitted_both = fit_device_name(&r, 34);
+        assert!(fitted_both.chars().count() <= 34, "{fitted_both:?}");
+        assert!(
+            fitted_both.ends_with("… [guest] (this device)"),
+            "{fitted_both:?}"
+        );
+
+        // Self-only long hostname keeps `(this device)` intact as well.
+        r.is_guest = false;
+        let fitted_self = fit_device_name(&r, 34);
+        assert!(fitted_self.chars().count() <= 34, "{fitted_self:?}");
+        assert!(fitted_self.ends_with("… (this device)"), "{fitted_self:?}");
     }
 
     /// CONN comes from THIS node's live peer view, joined by overlay node id

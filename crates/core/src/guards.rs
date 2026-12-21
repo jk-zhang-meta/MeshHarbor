@@ -103,15 +103,17 @@ pub(crate) fn decide_member_or_platform_admin(
     Ok(())
 }
 
-/// Tenant membership gate that allows platform admins across any active
-/// (non-deleted, non-archived) tenant while keeping regular callers strictly
+/// Tenant membership gate that allows a caller already verified as holding an
+/// active platform-management posture (`is_padmin == true`) across any active
+/// (non-deleted, non-archived) tenant while keeping all other callers strictly
 /// scoped to tenants they belong to.
-pub async fn require_member_or_platform_admin(
+pub async fn require_member_or_active_admin(
     state: &Core,
     tenant_id: ObjectId,
     user_id: ObjectId,
+    is_padmin: bool,
 ) -> Result<(), ApiError> {
-    if is_platform_admin(state, user_id) {
+    if is_padmin {
         let tenant = match state.tenants.find_by_id(tenant_id).await {
             Ok(t) => Some(t),
             Err(DaoError::NotFound) => None,
@@ -121,6 +123,18 @@ pub async fn require_member_or_platform_admin(
     }
     let is_member = state.tenants.is_member(tenant_id, user_id).await?;
     decide_member_or_platform_admin(false, None, is_member)
+}
+
+/// Tenant membership gate that allows platform admins across any active
+/// (non-deleted, non-archived) tenant while keeping regular callers strictly
+/// scoped to tenants they belong to.
+pub async fn require_member_or_platform_admin(
+    state: &Core,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+) -> Result<(), ApiError> {
+    require_member_or_active_admin(state, tenant_id, user_id, is_platform_admin(state, user_id))
+        .await
 }
 
 /// Pure decision helper shared by [`effective_member_permissions`] and

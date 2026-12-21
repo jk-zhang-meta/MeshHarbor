@@ -6,7 +6,10 @@ use super::*;
 
 pub const COOKIE: &str = "__Secure-mh_platform";
 pub const HEADER: &str = "x-meshharbor-view";
+pub const TRUSTED_PROXY_HEADER: &str = "x-meshharbor-platform-proxy-secret";
 pub const SECONDS: u32 = 15 * 60;
+pub(super) const TRUSTED_WORKSPACE_SECONDS: i64 = 86_400;
+pub(super) const TRUSTED_WORKSPACE_CLAIM: &str = "trusted-workspace";
 
 pub fn cookie(token: &str, ttl: u32) -> String {
     format!("{COOKIE}={token}; Path=/; Max-Age={ttl}; HttpOnly; Secure; SameSite=Strict")
@@ -28,6 +31,25 @@ pub struct Status {
     pub paired: bool,
     pub active: bool,
     pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_workspace: bool,
+}
+
+/// Returns `true` ONLY when the current request entered through a configured
+/// trusted operator proxy (`x-meshharbor-platform-proxy-secret`), the proxy
+/// secret is still configured (>= 32 chars), AND `actor` is still the
+/// configured super-admin (`domain::administrator(core, actor)`).
+///
+/// Evaluated against live config rather than the initial upgrade snapshot
+/// timestamp so long-lived trusted-workspace WebSockets track rolling session
+/// validity and disconnect immediately if the secret or admin binding changes.
+pub fn is_trusted_workspace_for(core: &Core, actor: ObjectId) -> bool {
+    core.settings
+        .auth
+        .active_trusted_platform_proxy_secret()
+        .is_some()
+        && current_browser().is_some_and(|p| p.3 && p.2.is_some_and(|(id, _)| id == actor))
+        && matches!(domain::administrator(core, actor), Ok(Some(_)))
 }
 
 async fn manager(
@@ -73,8 +95,26 @@ pub async fn status(core: &Core, actor: ObjectId) -> Result<Status, ApiError> {
         paired: false,
         active: false,
         expires_at: None,
+        trusted_workspace: false,
     };
     let Some(home) = home else { return Ok(status) };
+    if is_trusted_workspace_for(core, actor) {
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND deleted_at IS NULL AND NOT is_archived)",
+        )
+        .bind(home)
+        .bind(actor)
+        .fetch_one(core.db.pool())
+        .await
+        .map_err(unavailable)?;
+        if valid {
+            status.paired = true;
+            status.active = true;
+            status.expires_at = Some(chrono::Utc::now().timestamp() + TRUSTED_WORKSPACE_SECONDS);
+            status.trusted_workspace = true;
+        }
+        return Ok(status);
+    }
     let Some((device, revision)) = manager(core, home, actor, None).await else {
         return Ok(status);
     };
@@ -115,6 +155,7 @@ pub async fn confirm(
             paired: true,
             active: true,
             expires_at: Some(expiry),
+            trusted_workspace: false,
         },
     ))
 }
@@ -145,6 +186,21 @@ pub async fn activate(
     proof: Option<BrowserProof>,
 ) -> Result<BrowserProof, ApiError> {
     let mut proof = proof.ok_or_else(denied)?;
+    if proof.3
+        && core
+            .settings
+            .auth
+            .active_trusted_platform_proxy_secret()
+            .is_some()
+        && matches!(domain::administrator(core, actor), Ok(Some(_)))
+        && proof.2.is_some_and(|(id, _)| id == actor)
+    {
+        proof.2 = Some((
+            actor,
+            chrono::Utc::now().timestamp() + TRUSTED_WORKSPACE_SECONDS,
+        ));
+        return Ok(proof);
+    }
     let expiry = with_browser(Some(proof.clone()), status(core, actor))
         .await?
         .expires_at
@@ -154,9 +210,11 @@ pub async fn activate(
 }
 
 pub fn active_for(actor: ObjectId) -> bool {
-    current_browser()
-        .and_then(|p| p.2)
-        .is_some_and(|(id, expiry)| id == actor && chrono::Utc::now().timestamp() < expiry)
+    current_browser().is_some_and(|p| {
+        p.2.is_some_and(|(id, expiry)| {
+            id == actor && (p.3 || chrono::Utc::now().timestamp() < expiry)
+        })
+    })
 }
 
 pub fn selected() -> bool {
@@ -164,6 +222,17 @@ pub fn selected() -> bool {
 }
 
 pub async fn still_active(core: &Core, actor: ObjectId) -> bool {
+    if is_trusted_workspace_for(core, actor) {
+        return true;
+    }
+    active_for(actor) && status(core, actor).await.is_ok_and(|s| s.active)
+}
+
+/// Live watchdog check for long-lived WebSocket connections: validates both
+/// in-memory proof eligibility (live secret + super-admin binding for trusted
+/// workspace, or unexpired confirmation for standard platform mode) AND live
+/// database state (home tenant active / pairing not revoked).
+pub async fn watchdog_active(core: &Core, actor: ObjectId) -> bool {
     active_for(actor) && status(core, actor).await.is_ok_and(|s| s.active)
 }
 
@@ -174,6 +243,9 @@ pub async fn operator(core: &Core, actor: ObjectId, origin: Option<ObjectId>) ->
         return crate::guards::is_platform_admin(core, actor);
     }
     let Some(source) = origin else {
+        if is_trusted_workspace_for(core, actor) {
+            return true;
+        }
         return still_active(core, actor).await;
     };
     let Ok(Some(home)) = domain::administrator(core, actor) else {
@@ -185,6 +257,9 @@ pub async fn operator(core: &Core, actor: ObjectId, origin: Option<ObjectId>) ->
 /// Server-created continuation records contain only lookup digests. Both the
 /// original enrollment and short confirmation remain independently revocable.
 pub(super) fn claim(tid: ObjectId) -> Option<String> {
+    if current_browser().is_some_and(|p| p.3 && p.2.is_some()) {
+        return Some(TRUSTED_WORKSPACE_CLAIM.to_string());
+    }
     if selected() {
         current_record(tid)
     } else {
@@ -198,17 +273,67 @@ pub(super) async fn restore(
     actor: ObjectId,
     value: String,
 ) -> Option<BrowserProof> {
+    if value == TRUSTED_WORKSPACE_CLAIM {
+        core.settings.auth.active_trusted_platform_proxy_secret()?;
+        let admin_home = domain::administrator(core, actor).ok()??;
+        if admin_home != home {
+            return None;
+        }
+        return Some(BrowserProof(
+            Arc::new(BTreeMap::new()),
+            None,
+            Some((actor, chrono::Utc::now().timestamp() + 60)),
+            true,
+        ));
+    }
     if let Some(rest) = value.strip_prefix("platform:") {
         let (base, second) = rest.split_once(':')?;
         let proof = BrowserProof(
             Arc::new([(home, base.to_string())].into()),
             Some(second.to_string()),
             None,
+            false,
         );
         activate(core, actor, Some(proof)).await.ok()
     } else {
-        Some(BrowserProof(Arc::new([(home, value)].into()), None, None))
+        Some(BrowserProof(
+            Arc::new([(home, value)].into()),
+            None,
+            None,
+            false,
+        ))
     }
+}
+
+/// Transaction lock for policy edits initiated from a trusted operator
+/// workspace (no browser pairing cookie required; verifies live home tenant
+/// ownership under row locks).
+pub async fn lock_trusted_editor(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    home: ObjectId,
+    actor: ObjectId,
+) -> Result<(), ApiError> {
+    if !active_for(actor) || !current_browser().is_some_and(|p| p.3) {
+        return Err(denied());
+    }
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM tenants t
+            JOIN users u ON u.id=t.owner_id AND u.deleted_at IS NULL
+            JOIN tenant_members m ON m.user_id=u.id AND m.tenant_id=t.id AND NOT m.is_pending
+            WHERE t.id=$1 AND t.owner_id=$2 AND t.deleted_at IS NULL AND NOT t.is_archived
+            FOR SHARE OF t,u,m
+        )",
+    )
+    .bind(home)
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    if !ok || !active_for(actor) {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 /// Keep the operator's existing home proofs stable across a foreign policy
@@ -255,4 +380,39 @@ pub async fn lock_editor(
         return Err(denied());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn trusted_workspace_active_for_outlives_initial_snapshot_while_standard_expires() {
+        let admin = ObjectId::new();
+        let other = ObjectId::new();
+        let expired = chrono::Utc::now().timestamp() - 3600;
+
+        let aged_trusted = BrowserProof(Arc::new(BTreeMap::new()), None, Some((admin, expired)), true);
+        with_browser(Some(aged_trusted), async {
+            assert!(
+                active_for(admin),
+                "trusted workspace proof must not expire on the initial 24h snapshot timestamp"
+            );
+            assert!(
+                !active_for(other),
+                "trusted workspace proof must remain bound to its authenticated actor"
+            );
+        })
+        .await;
+
+        let expired_standard =
+            BrowserProof(Arc::new(BTreeMap::new()), None, Some((admin, expired)), false);
+        with_browser(Some(expired_standard), async {
+            assert!(
+                !active_for(admin),
+                "standard 15m platform confirmation must still expire strictly on its deadline"
+            );
+        })
+        .await;
+    }
 }

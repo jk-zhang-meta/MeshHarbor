@@ -9,9 +9,9 @@
     >
       <v-btn
         class="text-none"
-        :variant="deviceSelected ? 'tonal' : 'outlined'"
-        :color="deviceSelected ? 'primary' : undefined"
-        :aria-pressed="deviceSelected"
+        :variant="activeSection === 'device' ? 'tonal' : 'outlined'"
+        :color="activeSection === 'device' ? 'primary' : undefined"
+        :aria-pressed="activeSection === 'device'"
         prepend-icon="mdi-monitor-arrow-down-variant"
         data-testid="invite-device"
         @click="choose('device')"
@@ -20,27 +20,35 @@
       </v-btn>
       <v-btn
         class="text-none"
-        :variant="deviceSelected ? 'outlined' : 'tonal'"
-        :color="deviceSelected ? undefined : 'primary'"
-        :aria-pressed="!deviceSelected"
+        :variant="activeSection === 'account' ? 'tonal' : 'outlined'"
+        :color="activeSection === 'account' ? 'primary' : undefined"
+        :aria-pressed="activeSection === 'account'"
         prepend-icon="mdi-account-arrow-right-outline"
         data-testid="invite-account"
         @click="choose('account')"
       >
         {{ t('mh.deviceInvitations.account') }}
       </v-btn>
-      <v-btn v-if="deviceSelected && returnUser" variant="outlined" class="text-none"
-        data-testid="invite-return" prepend-icon="mdi-console" @click="choose('return')">
+      <v-btn
+        v-if="returnUser"
+        class="text-none"
+        :variant="activeSection === 'return' ? 'tonal' : 'outlined'"
+        :color="activeSection === 'return' ? 'primary' : undefined"
+        :aria-pressed="activeSection === 'return'"
+        prepend-icon="mdi-console"
+        data-testid="invite-return"
+        @click="choose('return')"
+      >
         {{ t('mh.returnSsh.title') }}
       </v-btn>
     </div>
     <TemporaryDevicesSection
-      v-if="organization && deviceSelected"
+      v-if="organization && activeSection === 'device'"
       :key="`${auth.user?.id}:${organization.id}`"
       :tenant-id="organization.id"
       @updated="emit('updated', $event)"
     />
-    <DeviceSharesView v-else embedded />
+    <DeviceSharesView v-else embedded :hide-return-tab="Boolean(organization)" />
   </section>
 </template>
 
@@ -81,11 +89,16 @@ const deviceSelected = computed(() => {
   return invite === 'device' || (invite !== 'account' && tab === 'temporary')
 })
 
-function choose(invite: 'device' | 'account' | 'return') {
-  if (deviceSelected.value === (invite === 'device')) return
+const activeSection = computed<'device' | 'account' | 'return'>(() => {
+  if (returnUser.value && route.query.direction === 'return') return 'return'
+  return deviceSelected.value ? 'device' : 'account'
+})
+
+function choose(next: 'device' | 'account' | 'return') {
+  if (activeSection.value === next) return
   const query = { ...route.query }
-  query.invite = invite === 'return' ? 'account' : invite
-  if (invite === 'return') query.direction = 'return'
+  query.invite = next === 'return' ? 'account' : next
+  if (next === 'return') query.direction = 'return'
   else delete query.direction
   delete query.share_device
   void router.replace({ query })

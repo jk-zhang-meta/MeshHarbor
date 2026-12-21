@@ -37,6 +37,12 @@ impl Access {
             bits: 0,
         }
     }
+    pub(super) const fn allow_all(revision: i64) -> Self {
+        Self {
+            revision: Some(revision),
+            bits: u16::MAX,
+        }
+    }
     pub(super) fn applications_only(mut self) -> Self {
         self.bits &= !(1 << Capability::Manage as u16 | 1 << Capability::Share as u16);
         self
