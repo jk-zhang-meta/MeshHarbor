@@ -1,596 +1,803 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-// A local fake DOM and a deterministic Tauri transport. No WebView or daemon.
+//
+// Regression suite for v7.18 Desktop Companion Cleanup:
+//  1. Zero manual approval / consent popups or cards in Welcome tour, Overview, or Onboarding
+//  2. Clean 5-step Welcome tour (device -> network -> files -> login -> done) preserving #view-welcome
+//  3. Background auto-enrolled Guest mode (status.is_guest === true, personal_enrolled === false)
+//     across app.js, overview.js, onboarding.js, and welcome.js in EN + zh-CN
 'use strict';
+
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const front = path.join(__dirname, '../src/front');
-const { MESSAGES } = require(path.join(front, 'i18n.js'));
-const html = fs.readFileSync(path.join(front, 'index.html'), 'utf8');
-const read = 'cmd_management_status', write = 'cmd_set_management';
-const offer = 'cmd_management_offer', request = 'cmd_request_management';
-const poll = 'cmd_poll_management', cancel = 'cmd_cancel_management';
-const proposed = {
-  device_name: 'Example PC', operator: 'Example operator', server_url: 'https://example.invalid',
-  revision: 'revision-1',
-};
-const enrollment = {
-  ...proposed, agent_id: '1'.repeat(24), tenant_id: '2'.repeat(24),
-  kind: 'account', active: false, can_enable: true, can_withdraw: false, cleanup_pending: false,
-};
-const tick = () => new Promise(resolve => setImmediate(resolve));
 
-class Element {
-  constructor(tag) {
-    this.tag = tag;
-    this.checked = this.disabled = this.hidden = false;
+const frontDir = path.join(__dirname, '../src/front');
+const html = fs.readFileSync(path.join(frontDir, 'index.html'), 'utf8');
+const welcomeSrc = fs.readFileSync(path.join(frontDir, 'welcome.js'), 'utf8');
+const { MESSAGES } = require(path.join(frontDir, 'i18n.js'));
+
+class FakeClassList {
+  constructor(el) {
+    this.el = el;
+    this.set = new Set();
+  }
+  add(...names) {
+    for (const n of names) if (n) this.set.add(n);
+    this.el._syncClassName();
+  }
+  remove(...names) {
+    for (const n of names) this.set.delete(n);
+    this.el._syncClassName();
+  }
+  toggle(name, force) {
+    const next = force === undefined ? !this.set.has(name) : Boolean(force);
+    if (next) this.set.add(name);
+    else this.set.delete(name);
+    this.el._syncClassName();
+    return next;
+  }
+  contains(name) {
+    return this.set.has(name);
+  }
+}
+
+class FakeElement {
+  constructor(tag, id) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = id || '';
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.textContent = '';
+    this.style = {};
     this.dataset = {};
+    this.attrs = {};
     this.children = [];
     this.events = {};
-    this.text = '';
+    this.classList = new FakeClassList(this);
+    this._className = '';
   }
-  get textContent() { return this.text + this.children.map(c => c.textContent).join(' '); }
-  set textContent(value) { this.text = String(value); this.children = []; }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.text = ''; this.children = children; }
-  addEventListener(name, callback) { this.events[name] = callback; }
-  setAttribute(name, value) { this[name] = value; }
+  _syncClassName() {
+    this._className = [...this.classList.set].join(' ');
+  }
+  get className() {
+    return this._className;
+  }
+  set className(val) {
+    this._className = String(val || '');
+    this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+  }
+  getAttribute(k) {
+    if (k === 'class') return this._className;
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+  setAttribute(k, v) {
+    if (k === 'class') this.className = v;
+    else this.attrs[k] = String(v);
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+  }
+  append(...nodes) {
+    for (const n of nodes) this.children.push(n);
+  }
+  appendChild(node) {
+    this.children.push(node);
+    return node;
+  }
+  insertBefore(node) {
+    this.children.unshift(node);
+    return node;
+  }
+  replaceChildren(...nodes) {
+    this.children = [...nodes];
+  }
+  addEventListener(name, fn) {
+    (this.events[name] = this.events[name] || []).push(fn);
+  }
+  click() {
+    for (const fn of this.events.click || []) fn({ target: this, preventDefault() {}, stopPropagation() {} });
+  }
+  matches() {
+    return false;
+  }
   focus() {}
-  all() { return [this, ...this.children.flatMap(c => c.all())]; }
-  async fire(name) { this.events[name](); await tick(); }
+  querySelector() {
+    return null;
+  }
+  querySelectorAll() {
+    return [];
+  }
+  closest() {
+    return null;
+  }
 }
 
-async function page(respond, lang = 'en') {
-  const elements = {}, events = {}, listeners = {}, calls = [], timers = new Map(), leases = [];
-  let clock = Date.UTC(2026, 0, 1), nextTimer = 0, refreshes = 0, mode = 'idle';
-  for (const id of ['ov-management', 'mg-refresh', 'mg-feedback', 'mg-list']) {
-    assert.ok(html.includes('id="' + id + '"'));
-    elements[id] = new Element('div');
+async function flush(n = 10) {
+  for (let i = 0; i < n; i += 1) {
+    await new Promise((r) => setImmediate(r));
   }
-  const document = {
-    hidden: false, createElement: tag => new Element(tag),
-    addEventListener: (name, cb) => { events[name] = cb; },
-  };
-  const api = {
-    $: id => elements[id], on: (key, cb) => { listeners[key] = cb; },
-    currentView: () => 'overview', appMode: () => mode, get: () => null,
-    fmtLocaleDateTime: value => new Date(value).toISOString(),
-    parseGuiError: error => error?.code ? error : null,
-    validateDefaultServerUrl(value) {
-      const url = new URL(value);
-      return { ok: !url.username && !url.password && !url.search && !url.hash };
-    },
-    setLifecycleLease(...args) { leases.push(args); },
-    refreshAccountState: () => { refreshes++; }, refreshStatus() {}, refreshDeviceView() {},
-    invoke(name, body) {
-      const arg = body && JSON.parse(JSON.stringify(body));
-      calls.push([name, arg]);
-      return respond(name, arg, clock);
-    },
-  };
-  const i18n = { t: (key, params) => MESSAGES[lang][key].replace(/\{(\w+)\}/g, (_, k) => params[k]) };
-  vm.runInNewContext(fs.readFileSync(path.join(front, 'management.js'), 'utf8'), {
-    window: { MeshHarbor: api, MeshHarborI18n: i18n }, document, URL,
-    Date: class extends Date { static now() { return clock; } },
-    setTimeout(cb, ms) { timers.set(++nextTimer, { cb, at: clock + ms }); return nextTimer; },
-    clearTimeout(id) { timers.delete(id); },
-  });
-  events.DOMContentLoaded();
-  await tick();
-  const root = elements['mg-list'];
-  const button = (name, index = 0) => root.all().filter(el => el.dataset.action === name)[index];
-  const click = async (name, index) => {
-    const control = button(name, index);
-    assert.ok(control && !control.disabled, 'expected enabled ' + name);
-    await control.fire('click');
-  };
-  return {
-    root, calls, listeners, events, document, timers, button, click, leases, setMode: value => { mode = value; },
-    refreshes: () => refreshes, feedback: () => elements['mg-feedback'].textContent,
-    async check() {
-      const box = root.all().find(el => el.type === 'checkbox');
-      assert.equal(box.checked, false);
-      box.checked = true;
-      await box.fire('change');
-    },
-    async advance(ms) {
-      clock += ms;
-      for (const [id, item] of [...timers]) {
-        if (item.at > clock) continue;
-        timers.delete(id);
-        item.cb();
-      }
-      await tick();
-    },
-  };
 }
 
-test('opening or refreshing an upgraded device grants nothing, and a stale review cannot grant access', async () => {
-  const p = await page(() => ({ enrollments: [enrollment] }));
-  assert.deepEqual(p.calls.map(c => c[0]), [read]);
-  for (const value of [proposed.server_url, proposed.operator, proposed.device_name]) {
-    assert.ok(p.root.textContent.includes(value));
+function createHarness(invokeHandler, initialHash = '#/overview') {
+  const byId = new Map();
+  const docEvents = {};
+  const winEvents = {};
+  const navLinks = {};
+  const wlProgressItems = [];
+  const wlStepNodes = [];
+
+  for (const v of ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']) {
+    const a = new FakeElement('a');
+    a.dataset.view = v;
+    navLinks[v] = a;
   }
-  await p.click('review');
-  const old = p.button('enable');
-  assert.equal(old.disabled, true);
-  await old.fire('click');
-  await p.check();
-  assert.equal(old.disabled, false);
-  p.listeners.identityReset();
-  await tick();
-  await old.fire('click');
-  assert.ok(p.calls.every(c => c[0] === read));
-});
-
-test('an exact local selection is required, then revocation takes one click on that enrollment', async () => {
-  const second = { ...enrollment, kind: 'invite', agent_id: '3'.repeat(24), revision: 'second' };
-  let active = false;
-  const p = await page((name, body) => {
-    if (name === write) active = body.enabled;
-    return { enrollments: [{ ...enrollment, can_enable: false }, { ...second, active }] };
-  });
-  assert.equal(p.button('review', 1), undefined);
-  await p.click('review');
-  await p.check();
-  await p.click('enable');
-  assert.equal(active, true);
-  await p.click('revoke');
-  assert.equal(active, false);
-  assert.deepEqual(p.calls.filter(c => c[0] === write), [true, false].map(enabled => [write, {
-    agentId: second.agent_id, tenantId: second.tenant_id, serverUrl: second.server_url,
-    revision: second.revision, enabled,
-  }]));
-});
-
-test('only a verified empty status offers managed enrollment, never an unavailable or malformed response', async () => {
-  for (const result of [null, {}, { enrollments: [null] }, { enrollments: [enrollment] }]) {
-    const p = await page(() => result);
-    assert.equal(p.button('offer'), undefined);
-    assert.equal(p.calls.length, 1);
+  for (const stepName of ['device', 'network', 'files', 'login', 'done']) {
+    const li = new FakeElement('li');
+    li.dataset.step = stepName;
+    wlProgressItems.push(li);
+    const div = new FakeElement('div');
+    div.dataset.step = stepName;
+    div.hidden = true;
+    wlStepNodes.push(div);
   }
-  const p = await page(() => { throw new Error('untrusted detail'); });
-  assert.equal(p.button('offer'), undefined);
-  assert.ok(!p.feedback().includes('untrusted detail'));
-});
 
-test('a suspended authorization can be withdrawn and pending cleanup can only retry withdrawal', async () => {
-  for (const lang of ['en', 'zh-CN']) {
-    let cleanup = false, ended = false;
-    const p = await page((name, body) => {
-      if (name === write) {
-        assert.equal(body.enabled, false);
-        if (!cleanup) {
-          cleanup = true;
-          throw new Error('cleanup still pending');
-        }
-        ended = true;
-      }
-      const selected = ended ? enrollment : {
-        ...enrollment, operator: 'Previously accepted operator', can_withdraw: true,
-        can_enable: false, cleanup_pending: cleanup,
-      };
-      return { enrollments: [selected] };
-    }, lang);
-    assert.ok(p.root.textContent.includes('Previously accepted operator'));
-    assert.ok(p.button('revoke'));
-    assert.equal(p.button('review'), undefined);
-    assert.ok(p.root.textContent.includes(MESSAGES[lang]['mg.suspended']));
-    await p.click('revoke');
-    assert.ok(p.root.textContent.includes(MESSAGES[lang]['mg.cleanupPending']));
-    assert.equal(p.button('review'), undefined);
-    assert.equal(p.button('enable'), undefined);
-    assert.equal(p.button('retry-withdraw').textContent, MESSAGES[lang]['mg.retryWithdrawal']);
-    assert.equal(p.calls.filter(c => c[0] === write).length, 1);
-    await p.click('retry-withdraw');
-    assert.deepEqual(p.calls.filter(c => c[0] === write).map(c => c[1].enabled), [false, false]);
-    assert.ok(p.button('review'));
+  function ensureId(id, tag = 'div') {
+    if (!byId.has(id)) byId.set(id, new FakeElement(tag, id));
+    return byId.get(id);
   }
-});
 
-test('unavailable enrollments are counted without hiding verified rows or implying standby', async () => {
-  for (const lang of ['en', 'zh-CN']) {
-    const p = await page(() => ({ enrollments: [enrollment], unavailable_count: 2 }), lang);
-    assert.ok(p.root.textContent.includes(MESSAGES[lang]['mg.partial'].replace('{count}', '2')));
-    assert.ok(p.button('review'));
-    await p.click('review');
-    assert.ok(p.root.textContent.includes(MESSAGES[lang]['mg.partial'].replace('{count}', '2')));
-    const unknown = await page(() => ({ enrollments: [], unavailable_count: 2 }), lang);
-    assert.equal(unknown.button('offer'), undefined);
-    assert.ok(unknown.root.textContent.includes(MESSAGES[lang]['mg.partial'].replace('{count}', '2')));
-    for (const invalid of [-1, 1.5, '0', null]) {
-      const bad = await page(() => ({enrollments: [], unavailable_count: invalid}), lang);
-      assert.equal(bad.button('offer'), undefined);
-    }
-  }
-});
-
-test('the dedicated registration review discloses its term and early withdrawal', async () => {
-  for (const lang of ['en', 'zh-CN']) {
-    const p = await page(standalone(() => ({})), lang);
-    await p.click('offer');
-    assert.match(p.root.textContent, /3 × 365/);
-    assert.match(p.root.textContent, lang === 'en' ? /revoke.*at any time/i : /随时.*撤销/);
-    for (const kind of ['managed', 'account', 'invite']) {
-      const active = await page(() => ({ enrollments: [{ ...enrollment, active: true, kind }] }), lang);
-      assert.ok(active.root.textContent.includes(MESSAGES[lang]['mg.withdraw']));
-      assert.equal(active.root.textContent.includes(MESSAGES[lang]['mg.managedExit']), kind === 'managed');
-    }
-  }
-});
-
-function standalone(respond, lifetime = 10000) {
-  return (name, body, now) => {
-    if (name === read) return { enrollments: [] };
-    if (name === offer) return proposed;
-    if (name === request) return { request_id: 'private-request', expires_at: new Date(now + lifetime).toISOString() };
-    return respond(name, body);
-  };
-}
-
-test('standby needs explicit informed opt-in and operator approval, with bounded polling', async () => {
-  let count = 0;
-  const p = await page(standalone(() => ({ state: ++count === 1 ? 'waiting' : 'enrolled' })), 'zh-CN');
-  await p.click('offer');
-  assert.equal(p.button('request').disabled, true);
-  assert.ok(p.root.textContent.includes(proposed.operator));
-  assert.ok(p.root.textContent.includes(proposed.server_url));
-  assert.deepEqual(p.calls.map(c => c[0]), [read, offer]);
-  await p.check();
-  await p.click('request');
-  assert.deepEqual(p.calls.at(-1), [request, {
-    serverUrl: proposed.server_url, revision: proposed.revision, deviceName: proposed.device_name,
-  }]);
-  assert.ok(!p.root.textContent.includes('private-request'));
-  await p.advance(2999);
-  assert.equal(count, 0);
-  await p.advance(1);
-  assert.equal(count, 1);
-  await p.advance(3000);
-  assert.equal(count, 2);
-  assert.equal(p.timers.size, 0);
-  assert.equal(p.refreshes(), 1);
-  assert.deepEqual(p.leases, [['login_interactive', true, 'management'], ['login_interactive', false, 'management']]);
-  assert.equal(p.calls.at(-1)[0], read);
-});
-
-test('pending requests show only a valid matching reference and keep the unformatted ID for commands', async () => {
-  const id = 'abcdef123456abcdef123456';
-  const reference = 'abcdef-123456-abcdef-123456';
-  for (const lang of ['en', 'zh-CN']) {
-    for (const value of [id, id.toUpperCase(), id.slice(1), id + 'f', id + '\n', 'x'.repeat(24)]) {
-      const transport = standalone(name => ({ state: name === cancel ? 'cancelled' : 'waiting' }));
-      const p = await page((name, body, now) => {
-        const result = transport(name, body, now);
-        if (name === request) result.request_id = value;
-        return result;
-      }, lang);
-      await p.click('offer');
-      await p.check();
-      await p.click('request');
-      const label = lang === 'en' ? 'Request ID' : '申请编号';
-      assert.equal(p.root.textContent.includes(label), value === id);
-      assert.equal(p.root.textContent.includes(reference), value === id);
-      assert.ok(!p.root.textContent.includes(value));
-      if (value === id) {
-        await p.advance(3000);
-        assert.ok(p.root.textContent.includes(reference));
-        await p.click('cancel');
-        assert.deepEqual(p.calls.filter(([cmd]) => [poll, cancel].includes(cmd)),
-          [[poll, { requestId: id }], [cancel, { requestId: id }]]);
-        assert.ok(!p.root.textContent.includes(reference));
-      }
-    }
-  }
-});
-
-test('a request can be cancelled before approval without a late poll changing the result', async () => {
-  let finish;
-  const p = await page(standalone(name => name === poll
-    ? new Promise(resolve => { finish = resolve; }) : { state: 'cancelled' }));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  await p.advance(3000);
-  await p.click('cancel');
-  finish({ state: 'enrolled' });
-  await tick();
-  assert.deepEqual(p.calls.find(c => c[0] === cancel), [cancel, { requestId: 'private-request' }]);
-  assert.equal(p.refreshes(), 0);
-  assert.equal(p.timers.size, 0);
-  assert.ok(p.button('offer'));
-});
-
-test('the 600-second deadline waits for an in-flight native decision, without re-polling', async () => {
-  for (const state of ['enrolled', 'cancelled', 'waiting', undefined]) {
-    let reply;
-    const p = await page(standalone(() => new Promise(resolve => { reply = resolve; }), 600000));
-    await p.click('offer');
-    await p.check();
-    await p.click('request');
-    await p.advance(597000);
-    if (state === 'cancelled') await p.click('cancel');
-    await p.advance(3000);
-    assert.equal(p.leases.at(-1)[1], true, 'the deadline must not discard a pending response');
-    assert.equal(p.button('offer'), undefined);
-    reply({ state });
-    await tick();
-    assert.equal(p.refreshes(), state === 'enrolled' ? 1 : 0);
-    assert.match(p.feedback(), state === 'enrolled' ? /approved/ : state === 'cancelled' ?
-      /cancelled/ : state === 'waiting' ? /expired/ : /Could not confirm/);
-    assert.equal(p.calls.filter(c => c[0] === poll).length, 1);
-    assert.equal(p.leases.at(-1)[1], false);
-    assert.equal(p.timers.size, 0);
-  }
-});
-
-test('an expired request stops even if the operator service is unavailable', async () => {
-  const p = await page(standalone(() => { throw new Error('private-request'); }));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  await p.advance(3000);
-  assert.ok(!p.feedback().includes('private-request'));
-  assert.ok(p.button('retry'));
-  await p.advance(6000);
-  assert.equal(p.calls.filter(c => c[0] === poll).length, 1, 'no repeated native prompts');
-  await p.advance(1000);
-  assert.equal(p.timers.size, 0);
-  assert.equal(p.refreshes(), 0);
-  assert.ok(p.button('offer'));
-});
-
-test('unverified administrative approval never retries or exposes service errors', async () => {
-  const denied = () => { throw { operation: 'management', code: 'ADMIN_REQUIRED', message: 'internal-only' }; };
-  for (const lang of ['en', 'zh-CN']) {
-    const p = await page(standalone(denied), lang);
-    await p.click('offer');
-    await p.check();
-    await p.click('request');
-    await p.advance(3000);
-    assert.equal(p.feedback(), MESSAGES[lang]['mg.requiresSystem']);
-    assert.ok(p.button('cancel'));
-    p.events['meshharbor:lang']();
-    await p.advance(3000);
-    assert.equal(p.feedback(), MESSAGES[lang]['mg.requiresSystem']);
-    assert.equal(p.calls.filter(([cmd]) => cmd === poll).length, 1);
-    const existing = await page(name => name === write ? denied() : { enrollments: [enrollment] }, lang);
-    await existing.click('review');
-    await existing.check();
-    await existing.click('enable');
-    assert.equal(existing.feedback(), MESSAGES[lang]['mg.requiresSystem']);
-  }
-});
-
-test('a saved change pending service restart is not success, failure or a cancellable application', async () => {
-  const saved = () => { throw { operation: 'management_restart', code: 'SERVICE_BUSY', message: 'internal-only' }; };
-  const p = await page(standalone(saved));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  await p.advance(3000);
-  assert.equal(p.feedback(), MESSAGES.en['mg.restartPending']);
-  assert.equal(p.button('cancel'), undefined);
-  assert.equal(p.button('retry'), undefined);
-  assert.equal(p.refreshes(), 0);
-  assert.equal(p.timers.size, 0);
-  assert.deepEqual(p.leases.at(-1), ['login_interactive', false, 'management']);
-  const revoked = await page(name => name === write ? saved() :
-    { enrollments: [{ ...enrollment, kind: 'managed', active: true, can_withdraw: true }] });
-  await revoked.click('revoke');
-  assert.equal(revoked.feedback(), MESSAGES.en['mg.restartPending']);
-  assert.deepEqual(revoked.calls.map(([cmd]) => cmd), [read, write]);
-  const waiting = await page(saved);
-  assert.equal(waiting.feedback(), MESSAGES.en['mg.restartPending']);
-  assert.equal(waiting.button('offer'), undefined);
-});
-
-test('a failed native prompt pauses until explicit retry, and server rejection is final', async () => {
-  let attempts = 0;
-  const p = await page(standalone(() => {
-    if (++attempts === 1) throw new Error('native request declined');
-    return { state: attempts === 2 ? 'waiting' : 'rejected' };
-  }));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  await p.advance(3000);
-  assert.ok(p.button('retry'));
-  p.events['meshharbor:lang']();
-  await p.advance(3000);
-  assert.equal(attempts, 1);
-  await p.click('retry');
-  assert.equal(attempts, 2);
-  assert.equal(p.button('retry'), undefined);
-  await p.advance(3000);
-  assert.equal(attempts, 3);
-  assert.equal(p.timers.size, 0);
-  assert.equal(p.refreshes(), 0);
-  assert.match(p.feedback(), /declined/);
-});
-
-test('an uncertain cancellation cannot consume approval, including after hide and restore', async () => {
-  let attempts = 0;
-  const p = await page(standalone(() => {
-    if (++attempts === 1) throw new Error('lost response');
-    return { state: 'cancelled' };
-  }));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  await p.click('cancel');
-  p.document.hidden = true;
-  p.events.visibilitychange();
-  await p.advance(3000);
-  p.document.hidden = false;
-  p.events.visibilitychange();
-  await p.advance(3000);
-  assert.equal(p.button('retry'), undefined);
-  assert.equal(p.calls.filter(c => c[0] === poll).length, 0);
-  await p.click('cancel');
-  assert.equal(attempts, 2);
-  assert.equal(p.timers.size, 0);
-  assert.equal(p.leases.at(-1)[1], false);
-});
-
-test('hidden requests keep the cancellation context but cannot poll or outlive expiry', async () => {
-  const p = await page(standalone(() => ({ state: 'waiting' })));
-  await p.click('offer');
-  await p.check();
-  await p.click('request');
-  p.document.hidden = true;
-  p.events.visibilitychange();
-  await p.advance(5000);
-  assert.equal(p.leases.at(-1)[1], true);
-  assert.equal(p.calls.filter(c => c[0] === poll).length, 0);
-  await p.advance(5000);
-  assert.equal(p.timers.size, 0);
-  assert.equal(p.leases.at(-1)[1], false);
-  p.document.hidden = false;
-  p.events.visibilitychange();
-  await tick();
-  assert.ok(p.button('offer'));
-});
-
-test('invalid operator identity, URL and revision never present an approval action', async () => {
-  for (const invalid of [
-    { operator: '' }, { operator: 'X\u202eOperator' }, { revision: '' },
-    { server_url: 'https://example.invalid/?detail=redacted' }, { server_url: 'http://example.invalid' },
+  for (const id of [
+    'brand-version', 'conn-indicator', 'conn-dot', 'conn-label',
+    'sidebar-account', 'sb-signin-btn', 'sb-invited-badge', 'sb-account-wrap', 'sb-account-btn',
+    'sb-account-avatar', 'sb-account-label', 'sb-account-menu', 'sb-account-menu-email',
+    'sb-profiles-header', 'sb-profiles-list', 'sb-add-account-btn', 'sb-switch-btn',
+    'sb-manage-profiles-btn', 'sb-signout-btn', 'sb-account-progress', 'sb-account-progress-text',
+    'sb-approval-manual', 'sb-approval-code', 'sb-approval-url', 'sb-approval-copy-url',
+    'sb-approval-copy-code', 'sb-approval-copy-feedback', 'sb-switch-cancel',
+    'sb-account-notice', 'sb-account-error',
+    'sb-signout-modal', 'sb-signout-title', 'sb-signout-account', 'sb-signout-body',
+    'sb-signout-error', 'sb-signout-confirm', 'sb-signout-manage-invites', 'sb-signout-cancel',
+    'ov-idle-hero', 'ov-idle-signin-btn', 'ov-idle-join-btn', 'ov-idle-prefs-btn',
+    'ov-idle-saved-profiles', 'ov-idle-saved-list',
+    'ov-not-enrolled', 'ov-invited-only', 'ov-guest-title', 'ov-guest-subtitle',
+    'ov-guest-status-chip', 'ov-guest-signin-note', 'ov-guest-join-btn', 'ov-guest-signin-btn',
+    'ov-btn-signin-own', 'ov-attention', 'ov-reauth-title', 'ov-reauth-org-body',
+    'ov-reauth-signin-btn', 'ov-reauth-switch-btn', 'ov-reauth-signout-btn', 'ov-attention-details',
+    'ov-attention-msg', 'ov-attention-path', 'ov-attention-reenroll', 'ov-attention-retire',
+    'ov-attention-action-msg', 'ov-grant-system', 'ov-btn-grant-system', 'ov-grant-system-msg',
+    'ov-permissions', 'ov-invites-card', 'ov-invites-list', 'ov-invites-chip', 'ov-btn-manage-invites',
+    'ov-device-card', 'ov-enc-card', 'ov-files-card', 'ov-exit-card',
+    'ov-enrolled-chip', 'ov-server', 'ov-app-version', 'ov-service', 'ov-name',
+    'ov-link', 'ov-daemon-version', 'ov-ip', 'ov-counts-label', 'ov-counts',
+    'ov-dns-label', 'ov-dns', 'ov-open-web-actions', 'ov-btn-open-web',
+    'ov-btn-onboard', 'ov-files-open', 'ov-files-change', 'ov-files-default',
+    'btn-check-update', 'btn-apply-update', 'ov-update-banner-btn', 'action-output',
+    'login-card', 'login-reenroll-note', 'login-device-name-field', 'device-name',
+    'btn-login', 'login-pending', 'enroll-result',
+    'ob-switch-card', 'ob-switch-chip', 'ob-switch-account-info', 'btn-switch-account',
+    'btn-ob-signout', 'ob-switch-pending',
+    'join-card', 'join-code', 'join-device-name', 'join-feedback',
+    'btn-join', 'join-pending', 'join-progress',
+    'held-card', 'held-invitations-warn', 'held-invitations', 'refresh-invitations',
+    'wl-dev-enrolled', 'wl-dev-unenrolled', 'wl-dev-unenrolled-title', 'wl-dev-unenrolled-body',
+    'wl-dev-name', 'wl-dev-server', 'wl-dev-offline',
+    'wl-btn-next', 'wl-btn-back', 'wl-btn-skip', 'wl-btn-enroll', 'wl-btn-invite', 'wl-btn-net-enable',
+    'wl-btn-apply', 'wl-login-toggle', 'wl-login-note', 'wl-login-label', 'wl-login-result',
+    'wl-btn-files-open', 'wl-btn-files-change', 'wl-btn-files-default', 'wl-files-path',
+    'wl-files-actions', 'wl-files-note', 'wl-files-result',
+    'wl-net-user', 'wl-net-state', 'wl-net-user-title', 'wl-net-user-text', 'wl-net-result',
+    'wl-sum-network', 'wl-sum-login', 'wl-pending', 'wl-pending-text', 'wl-pending-result',
   ]) {
-    const p = await page(name => name === read ? { enrollments: [] } : { ...proposed, ...invalid });
-    await p.click('offer');
-    assert.equal(p.button('request'), undefined);
-    assert.deepEqual(p.calls.map(c => c[0]), [read, offer]);
+    ensureId(id);
   }
-});
+  ensureId('sb-signout-modal').hidden = true;
+  ensureId('sb-account-menu').hidden = true;
+  ensureId('sb-account-wrap').hidden = true;
+  ensureId('sb-invited-badge').hidden = true;
+  ensureId('ov-invited-only').hidden = true;
+  ensureId('ov-invites-card').hidden = true;
+  ensureId('ov-attention').hidden = true;
+  ensureId('ov-not-enrolled').hidden = true;
+  ensureId('wl-dev-unenrolled').className = 'banner banner-warn';
 
-test('an operator selection is cleared when the server changes or the overview is hidden', async () => {
-  for (const event of ['meshharbor:default-server', 'visibilitychange']) {
-    const p = await page(standalone(() => ({ state: 'waiting' })));
-    await p.click('offer');
-    await p.check();
-    const previous = p.button('request');
-    if (event === 'visibilitychange') p.document.hidden = true;
-    p.events[event]();
-    await tick();
-    await previous.fire('click');
-    assert.equal(p.calls.filter(c => c[0] === request).length, 0);
-    assert.equal(p.leases.length, 0);
+  for (const v of ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding', 'welcome']) {
+    const sec = ensureId('view-' + v, 'section');
+    sec.hidden = true;
   }
-});
 
-test('a managed device can revoke even when new grants are blocked, and a conflicting result is not success', async () => {
-  const item = { ...enrollment, kind: 'managed', active: true, can_enable: false };
-  const p = await page(() => ({ enrollments: [item] }));
-  assert.equal(p.button('offer'), undefined);
-  await p.click('revoke');
-  assert.match(p.feedback(), /Could not confirm/);
-  assert.equal(p.calls.filter(c => c[0] === write).length, 1);
-});
+  const location = { hash: initialHash };
+  const body = new FakeElement('body');
+  const docEl = new FakeElement('html');
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    visibilityState: 'visible',
+    activeElement: null,
+    body,
+    documentElement: docEl,
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (text) => ({ text, data: text }),
+    querySelector: (sel) => {
+      const m = /^#nav a\[data-view="([a-z]+)"\]$/.exec(sel);
+      if (m) return navLinks[m[1]] || null;
+      return null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '#nav a[data-view]') return Object.values(navLinks);
+      if (sel === '#wl-progress li') return wlProgressItems;
+      if (sel === '#view-welcome .wl-step') return wlStepNodes;
+      return [];
+    },
+    addEventListener: (name, fn) => {
+      (docEvents[name] = docEvents[name] || []).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of docEvents[ev.type] || []) fn(ev);
+    },
+  };
 
-test('only a management-only registration can disappear after a successful revocation', async () => {
-  for (const kind of ['managed', 'account', 'invite']) {
-    const p = await page(name => ({ enrollments: name === write ? [] : [{ ...enrollment, kind, active: true }] }));
-    await p.click('revoke');
-    assert.match(p.feedback(), kind === 'managed' ? /revoked/ : /Could not confirm/);
-  }
-});
-
-test('a later identity reset defeats stale status replies and a signed-in account cannot enter the anonymous flow', async () => {
-  let finish;
-  const p = await page(() => new Promise(resolve => { finish = resolve; }));
-  p.listeners.identityReset();
-  finish({ enrollments: [enrollment] });
-  await tick();
-  assert.equal(p.root.textContent, '');
-  p.setMode('signedIn');
-  p.listeners.auth();
-  finish({ enrollments: [] });
-  await tick();
-  assert.equal(p.button('offer'), undefined);
-  assert.ok(p.calls.every(c => c[0] === read));
-});
-
-test('daemon changes during a delayed status read suppress the obsolete reply and coalesce one fresh read', async () => {
-  for (const fail of [false, true]) {
-    const replies = [];
-    const p = await page(() => new Promise((resolve, reject) => replies.push({ resolve, reject })));
-    const change = detail => p.events['meshharbor:daemon-events']({ detail });
-    change({ config: true });
-    change({ reconnected: true });
-    change({ config: true });
-    assert.equal(p.calls.length, 1, 'one in-flight status read');
-    if (fail) replies[0].reject(new Error('stale transport error'));
-    else replies[0].resolve({ enrollments: [enrollment] });
-    await tick();
-    assert.equal(p.button('review'), undefined, 'never offer access against a superseded identity');
-    assert.deepEqual(p.calls.map(([name]) => name), [read, read]);
-    replies[1].resolve({ enrollments: [{ ...enrollment, operator: 'Current operator', active: true, can_withdraw: true }] });
-    await tick();
-    assert.ok(p.button('revoke'));
-    assert.ok(p.root.textContent.includes('Current operator'));
-    assert.ok(!p.root.textContent.includes(enrollment.operator));
-    assert.equal(p.calls.length, 2);
-  }
-});
-
-test('daemon changes during a delayed write refresh both rows without repeating the mutation', async () => {
-  const second = { ...enrollment, agent_id: '3'.repeat(24), operator: 'Earlier operator' };
-  const updated = { ...second, operator: 'Current operator', active: true, can_withdraw: true, revision: 'new' };
-  for (const enabled of [true, false]) {
-    for (const fail of [false, true]) {
-      let writeReply, freshReply;
-      const before = { ...enrollment, active: !enabled, can_withdraw: !enabled };
-      const after = { ...enrollment, active: enabled, can_withdraw: enabled };
-      const p = await page(name => {
-        if (name === write) return new Promise((resolve, reject) => { writeReply = { resolve, reject }; });
-        if (!writeReply) return { enrollments: [before, second] };
-        return new Promise(resolve => { freshReply = resolve; });
-      });
-      if (enabled) {
-        await p.click('review');
-        await p.check();
-        await p.click('enable');
-      } else {
-        await p.click('revoke');
+  const storage = new Map();
+  const calls = [];
+  const win = {
+    document: doc,
+    location,
+    history: { replaceState(_s, _t, url) { location.hash = url; } },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    __TAURI__: {
+      core: {
+        invoke: async (cmd, payload) => {
+          calls.push([cmd, payload]);
+          return invokeHandler(cmd, payload);
+        },
+      },
+      event: {
+        listen: async () => () => {},
+      },
+    },
+    CustomEvent: class CustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init ? init.detail : undefined;
       }
-      for (const detail of [{ config: true }, { reconnected: true }, { config: true }]) {
-        p.events['meshharbor:daemon-events']({ detail });
+    },
+    Event: class Event {
+      constructor(type) {
+        this.type = type;
       }
-      assert.deepEqual(p.calls.map(([name]) => name), [read, write]);
-      if (fail) writeReply.reject(new Error('obsolete service reply'));
-      else writeReply.resolve({ enrollments: [after, second] });
-      await tick();
-      assert.deepEqual(p.calls.map(([name]) => name), [read, write, read]);
-      assert.ok(!p.root.textContent.includes(second.operator));
-      assert.equal(p.button('review'), undefined);
-      freshReply({ enrollments: [fail ? before : after, updated] });
-      await tick();
-      const row = p.root.children[1];
-      assert.ok(row.textContent.includes(updated.operator));
-      assert.ok(row.all().some(el => el.dataset.action === 'revoke'));
-      assert.ok(!p.root.textContent.includes(second.operator));
-      assert.deepEqual(p.calls.map(([name]) => name), [read, write, read]);
-      assert.equal(p.calls[1][1].agentId, before.agent_id);
-      assert.equal(p.calls[1][1].enabled, enabled);
-    }
-  }
-});
+    },
+    Element: FakeElement,
+    addEventListener: (name, fn) => {
+      (winEvents[name] = winEvents[name] || []).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of winEvents[ev.type] || []) fn(ev);
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 9999,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    isFinite,
+    navigator: { language: 'en-US', languages: ['en-US'] },
+  };
+  win.window = win;
+  win.globalThis = win;
 
-test('the two language versions disclose the operator scope and leave ordinary invitations separate', () => {
-  assert.match(html, /src="management\.js"/);
-  for (const id of ['join-card', 'login-card', 'ob-switch-card']) {
-    const start = html.indexOf('id="' + id + '"');
-    assert.ok(start >= 0 && html.slice(start, start + 1600).includes('data-i18n="mg.onboarding"'));
+  const ctx = vm.createContext(win);
+  for (const file of ['i18n.js', 'app.js', 'overview.js', 'onboarding.js', 'welcome.js']) {
+    vm.runInContext(fs.readFileSync(path.join(frontDir, file), 'utf8'), ctx, { filename: file });
   }
+
+  return {
+    win,
+    doc,
+    byId,
+    navLinks,
+    wlProgressItems,
+    wlStepNodes,
+    calls,
+    fireDomReady() {
+      for (const fn of docEvents.DOMContentLoaded || []) fn();
+    },
+  };
+}
+
+test('manual platform-management and Welcome consent approval UI are removed cleanly', () => {
+  // Overview & Onboarding have no manual platform-management approval card or nag copy.
+  assert.equal(fs.existsSync(path.join(frontDir, 'management.js')), false, 'management.js must be removed');
+  assert.equal(html.includes('id="ov-management"'), false, 'Overview must not include #ov-management');
+  assert.equal(html.includes('src="management.js"'), false, 'index.html must not load management.js');
+  assert.equal(html.includes('data-i18n="mg.onboarding"'), false, 'Onboarding must not show manual management nag');
+
+  // Welcome tour preserves #view-welcome for vmtest but has no consent approval step.
+  assert.ok(html.includes('id="view-welcome"'), '#view-welcome section must remain intact');
+  assert.equal(html.includes('data-step="consent"'), false, 'Welcome tour must not contain a consent step');
+  assert.equal(html.includes('id="wl-consent-ask"'), false, 'Welcome tour must not contain #wl-consent-ask');
+  assert.equal(html.includes('id="wl-sum-consent"'), false, 'Welcome summary must not show consent approval');
+  assert.equal(welcomeSrc.includes("'consent'"), false, 'welcome.js STEPS must not include consent');
+  assert.equal(welcomeSrc.includes('auto_grant_session'), false, 'welcome.js must not prompt for auto_grant_session');
+
   for (const lang of ['en', 'zh-CN']) {
-    const scope = MESSAGES[lang]['mg.scope'];
-    const terms = lang === 'en' ? ['paired', 'SSH', 'commands', 'read and write files', 'control the desktop', 'clipboard',
-      'without asking', 'local service switches', 'revoke'] :
-      ['已配对', 'SSH', '执行命令', '读写文件', '控制桌面', '剪贴板', '不再逐次询问', '本机服务开关', '撤销管理授权'];
-    for (const term of terms) assert.ok(scope.includes(term));
+    assert.equal(Object.keys(MESSAGES[lang]).some((k) => k.startsWith('mg.')), false, `${lang}: mg.* keys removed`);
+    assert.equal(Object.keys(MESSAGES[lang]).some((k) => k.startsWith('wl.consent.')), false, `${lang}: wl.consent.* keys removed`);
+    assert.equal(Object.prototype.hasOwnProperty.call(MESSAGES[lang], 'wl.step.consent'), false);
+    assert.ok(MESSAGES[lang]['guest.modeChip'], `${lang}: guest.modeChip must exist`);
+    assert.ok(MESSAGES[lang]['guest.autoSignInAction'], `${lang}: guest.autoSignInAction must exist`);
+    assert.ok(MESSAGES[lang]['guest.autoJoinAction'], `${lang}: guest.autoJoinAction must exist`);
   }
+});
+
+test('Welcome tour walks 5 clean steps (device -> network -> files -> login -> done) with Guest mode support', async () => {
+  const configWrites = [];
+  let firstRunDone = false;
+  const h = createHarness(async (cmd, payload) => {
+    switch (cmd) {
+      case 'cmd_launch_intent': return { view: 'welcome' };
+      case 'cmd_desktop_state': return { first_run_done: false, platform: 'linux', macos_privileged_half: false };
+      case 'cmd_account_state': return null;
+      case 'cmd_status':
+        return {
+          enrolled: true,
+          personal_enrolled: false,
+          has_invitations: false,
+          is_guest: true,
+          device_name: 'fresh-guest-pc',
+          server_url: 'https://www.itachi.fans/meshharbor',
+          agent_version: '7.18.0',
+          service_running: true,
+          service_kind: 'scmService',
+        };
+      case 'cmd_device_view':
+        return {
+          available: true,
+          status: { connected: true, is_guest: true, personal_enrolled: false, name: 'fresh-guest-pc', orgs: [] },
+          peers: [],
+        };
+      case 'cmd_config_entries': return [];
+      case 'cmd_config_set':
+        configWrites.push(payload);
+        return { key: payload.key, value: payload.value, restart_required: false };
+      case 'cmd_files_dir_view': return { available: true, supported: true, effective: '/home/user/Downloads', configured: null };
+      case 'cmd_autostart_get': return { supported: true, enabled: true, note: '' };
+      case 'cmd_first_run_done':
+        firstRunDone = true;
+        return null;
+      default: return null;
+    }
+  }, '#/welcome');
+
+  h.fireDomReady();
+  await flush();
+
+  const activeStep = () => h.wlStepNodes.find((n) => !n.hidden)?.dataset.step;
+  assert.equal(h.win.MeshHarbor.currentView(), 'welcome');
+  assert.equal(activeStep(), 'device');
+
+  // Step 1 reflects background Guest mode calmly (not a warning banner) with EN/zh-CN parity.
+  assert.equal(h.byId.get('wl-dev-enrolled').hidden, true);
+  assert.equal(h.byId.get('wl-dev-unenrolled').hidden, false);
+  assert.equal(h.byId.get('wl-dev-unenrolled').classList.contains('banner-guest'), true);
+  assert.equal(h.byId.get('wl-dev-unenrolled').classList.contains('banner-warn'), false);
+  assert.equal(h.byId.get('wl-dev-unenrolled-title').textContent, 'Connected in Guest mode');
+
+  h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+  await flush();
+  assert.equal(h.byId.get('wl-dev-unenrolled-title').textContent, '访客模式已就绪');
+  h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+  await flush();
+
+  // Walk Next through all 5 steps: device -> network -> files -> login -> done -> overview.
+  const visited = [activeStep()];
+  for (let i = 0; i < 4; i += 1) {
+    h.byId.get('wl-btn-next').click();
+    await flush();
+    visited.push(activeStep());
+  }
+  assert.deepEqual(visited, ['device', 'network', 'files', 'login', 'done']);
+  assert.equal(configWrites.length, 0, 'Welcome tour must never write consent config automatically');
+
+  h.byId.get('wl-btn-next').click();
+  await flush();
+  assert.equal(firstRunDone, true);
+  assert.equal(h.win.MeshHarbor.currentView(), 'overview');
+});
+
+test('Background auto-enrolled Guest mode renders clean Apple-native Guest UI without errors or traps', async () => {
+  const h = createHarness(async (cmd) => {
+    switch (cmd) {
+      case 'cmd_launch_intent': return null;
+      case 'cmd_account_state': return null;
+      case 'cmd_status':
+        return {
+          enrolled: true,
+          personal_enrolled: false,
+          has_invitations: false,
+          is_guest: true,
+          agent_id: '660000000000000000000001',
+          tenant_id: '660000000000000000000002',
+          server_url: 'https://www.itachi.fans/meshharbor',
+          device_name: 'new-office-pc',
+          agent_version: '7.18.0',
+          service_running: true,
+          service_kind: 'scmService',
+        };
+      case 'cmd_device_view':
+        return {
+          available: true,
+          status: {
+            node_id: '660000000000000000000001',
+            name: 'new-office-pc',
+            version: '7.18.0',
+            connected: true,
+            is_guest: true,
+            personal_enrolled: false,
+            orgs: [],
+          },
+          peers: [],
+        };
+      case 'cmd_invitations': return { own_account: false, grants: [] };
+      case 'cmd_rc_sessions': return [];
+      case 'cmd_update_status': return { stage: 'idle', current: '7.18.0' };
+      default: return null;
+    }
+  }, '#/overview');
+
+  h.fireDomReady();
+  await flush();
+
+  assert.equal(h.win.MeshHarbor.appMode(), 'guest');
+  assert.equal(h.doc.body.dataset.appMode, 'guest');
+  assert.equal(h.win.MeshHarbor.isPersonalSignedIn(), false);
+  assert.equal(h.win.MeshHarbor.isGuestMode(), true);
+  assert.equal(h.win.MeshHarbor.isAutoGuestMode(), true);
+
+  // Overview Guest card shows crisp Guest status chip + Sign in & Accept invite buttons, no error banner.
+  assert.equal(h.byId.get('ov-invited-only').hidden, false);
+  assert.equal(h.byId.get('ov-attention').hidden, true);
+  assert.equal(h.byId.get('ov-not-enrolled').hidden, true);
+  assert.equal(h.byId.get('ov-device-card').hidden, true);
+  assert.equal(h.byId.get('ov-invites-card').hidden, true, 'auto-guest with 0 invitations hides empty invites card');
+  assert.equal(h.byId.get('ov-guest-title').textContent, 'Guest Mode');
+  assert.equal(h.byId.get('ov-guest-status-chip').textContent, 'Guest');
+  assert.equal(h.byId.get('ov-guest-signin-note').hidden, true);
+  assert.equal(h.byId.get('ov-guest-signin-btn').textContent, 'Sign in');
+  assert.equal(h.byId.get('ov-guest-signin-btn').className, 'primary');
+  assert.equal(h.byId.get('ov-guest-join-btn').textContent, 'Accept invite');
+
+  // Sidebar displays clean Guest chip/dot and Sign in button.
+  assert.equal(h.byId.get('sb-signin-btn').hidden, false);
+  assert.equal(h.byId.get('sb-invited-badge').hidden, false);
+  assert.equal(h.byId.get('sb-invited-badge').textContent, 'Guest');
+  assert.equal(h.byId.get('conn-dot').className, 'dot dot-guest');
+  assert.equal(h.byId.get('conn-label').textContent, 'Guest');
+
+  // Protected views redirect cleanly back to overview.
+  for (const v of ['devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings']) {
+    h.win.MeshHarbor.navigate(v);
+    await flush();
+    assert.equal(h.win.MeshHarbor.currentView(), 'overview', `guest mode must redirect ${v} -> overview`);
+  }
+
+  // Live EN -> zh-CN switching translates all Guest mode labels.
+  h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+  await flush();
+  assert.equal(h.byId.get('ov-guest-title').textContent, '访客模式');
+  assert.equal(h.byId.get('ov-guest-status-chip').textContent, '访客模式');
+  assert.equal(h.byId.get('ov-guest-signin-btn').textContent, '登录账号');
+  assert.equal(h.byId.get('ov-guest-join-btn').textContent, '接受邀请');
+  assert.equal(h.byId.get('sb-invited-badge').textContent, '访客模式');
+  assert.equal(h.byId.get('conn-label').textContent, '访客模式');
+
+  // One-click Sign in & Accept invite entrypoints route directly to Onboarding login / join.
+  h.byId.get('ov-guest-signin-btn').click();
+  await flush();
+  assert.equal(h.win.MeshHarbor.currentView(), 'onboarding');
+  assert.equal(h.win.MeshHarbor.currentQuery().get('focus'), 'login');
+  assert.equal(h.byId.get('login-card').hidden, false);
+  assert.equal(h.byId.get('ob-switch-card').hidden, true);
+
+  h.win.MeshHarbor.navigate('overview');
+  await flush();
+  h.byId.get('ov-guest-join-btn').click();
+  await flush();
+  assert.equal(h.win.MeshHarbor.currentView(), 'onboarding');
+  assert.equal(h.win.MeshHarbor.currentQuery().get('focus'), 'join');
+  assert.equal(h.byId.get('join-card').hidden, false);
+});
+
+test('Guest mode stays safe when auth snapshot says idle or personal_enrolled is omitted', async () => {
+  const h = createHarness(async (cmd) => {
+    if (cmd === 'cmd_account_state') {
+      return {
+        revision: 1,
+        auth_epoch: 1,
+        phase: 'ready',
+        mode: 'idle',
+        signed_in: false,
+        invitations_count: 0,
+        status: {
+          enrolled: true,
+          is_guest: true,
+          has_invitations: false,
+          service_running: true,
+        },
+      };
+    }
+    if (cmd === 'cmd_device_view') {
+      return {
+        available: true,
+        status: { connected: true, is_guest: true, orgs: [] },
+        peers: [],
+      };
+    }
+    if (cmd === 'cmd_invitations') return { own_account: false, grants: [] };
+    if (cmd === 'cmd_rc_sessions') return [];
+    return null;
+  }, '#/overview');
+
+  h.fireDomReady();
+  await flush();
+
+  assert.equal(h.win.MeshHarbor.isPersonalSignedIn(), false);
+  assert.equal(h.win.MeshHarbor.appMode(), 'guest');
+  assert.equal(h.byId.get('ov-invited-only').hidden, false);
+  assert.equal(h.byId.get('ov-guest-status-chip').textContent, 'Guest');
+});
+
+test('Guest mode copy never falsely claims Connected while connecting or offline (Overview + Welcome, EN + zh-CN)', async () => {
+  for (const scenario of [
+    {
+      name: 'connecting',
+      dv: { available: true, status: { connected: false, is_guest: true, personal_enrolled: false, orgs: [] }, peers: [] },
+      expectChipEn: 'Guest · Connecting…',
+      expectChipZh: '访客模式 · 连接中…',
+      expectWlTitleEn: 'Guest mode (connecting…)',
+      expectWlTitleZh: '访客模式（连接中…）',
+    },
+    {
+      name: 'offline',
+      dv: { available: false, reason: 'daemon_unreachable', status: null, peers: [] },
+      expectChipEn: 'Service offline',
+      expectChipZh: '服务未运行',
+      expectWlTitleEn: 'Guest mode (service offline)',
+      expectWlTitleZh: '访客模式（服务未运行）',
+    },
+  ]) {
+    const h = createHarness(async (cmd) => {
+      switch (cmd) {
+        case 'cmd_launch_intent': return null;
+        case 'cmd_account_state': return null;
+        case 'cmd_desktop_state': return { first_run_done: false, platform: 'linux', macos_privileged_half: false };
+        case 'cmd_status':
+          return {
+            enrolled: true,
+            personal_enrolled: false,
+            has_invitations: false,
+            is_guest: true,
+            device_name: 'offline-guest-pc',
+            agent_version: '7.18.0',
+            service_running: scenario.name === 'connecting',
+            service_kind: 'scmService',
+          };
+        case 'cmd_device_view': return scenario.dv;
+        case 'cmd_invitations': return { own_account: false, grants: [] };
+        case 'cmd_rc_sessions': return [];
+        case 'cmd_config_entries': return [];
+        default: return null;
+      }
+    }, '#/overview');
+
+    h.fireDomReady();
+    await flush();
+
+    // Overview: chip + subtitle are connection-accurate and NEVER claim "connected".
+    assert.equal(h.byId.get('ov-guest-status-chip').textContent, scenario.expectChipEn, `${scenario.name}: EN chip`);
+    assert.equal(
+      /\bconnected\b/i.test(h.byId.get('ov-guest-subtitle').textContent),
+      false,
+      `${scenario.name}: EN overview subtitle must not claim connected (got: ${h.byId.get('ov-guest-subtitle').textContent})`,
+    );
+
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('ov-guest-status-chip').textContent, scenario.expectChipZh, `${scenario.name}: zh-CN chip`);
+    assert.equal(
+      h.byId.get('ov-guest-subtitle').textContent.includes('以访客模式运行'),
+      false,
+      `${scenario.name}: zh-CN overview subtitle must not claim running/connected`,
+    );
+
+    // Welcome Step 1: title + body are connection-accurate and NEVER claim "Connected" / "已就绪".
+    h.win.MeshHarborI18n.setLang('en', { syncNative: false });
+    h.win.MeshHarbor.navigate('welcome');
+    await flush();
+    assert.equal(h.byId.get('wl-dev-unenrolled-title').textContent, scenario.expectWlTitleEn, `${scenario.name}: EN welcome title`);
+    assert.equal(
+      /\bconnected\b/i.test(h.byId.get('wl-dev-unenrolled-title').textContent),
+      false,
+      `${scenario.name}: EN welcome title must not claim connected`,
+    );
+    assert.equal(
+      /\bconnected\b/i.test(h.byId.get('wl-dev-unenrolled-body').textContent),
+      false,
+      `${scenario.name}: EN welcome body must not claim connected`,
+    );
+
+    h.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+    await flush();
+    assert.equal(h.byId.get('wl-dev-unenrolled-title').textContent, scenario.expectWlTitleZh, `${scenario.name}: zh-CN welcome title`);
+    assert.equal(
+      h.byId.get('wl-dev-unenrolled-title').textContent.includes('已就绪'),
+      false,
+      `${scenario.name}: zh-CN welcome title must not claim 已就绪 while ${scenario.name}`,
+    );
+  }
+});
+
+test('Guest retirement to standby clears stale cached deviceView immediately across Welcome and Overview', async () => {
+  // Path A: cmd_status poll transitions Guest -> standby while deviceView was cached as connected Guest.
+  let currentStatus = {
+    enrolled: true,
+    personal_enrolled: false,
+    has_invitations: false,
+    is_guest: true,
+    device_name: 'retiring-guest-pc',
+    agent_version: '7.18.0',
+    service_running: true,
+    service_kind: 'scmService',
+  };
+  let dvCalls = 0;
+  const hStatus = createHarness(async (cmd) => {
+    switch (cmd) {
+      case 'cmd_launch_intent': return null;
+      case 'cmd_account_state': return null;
+      case 'cmd_desktop_state': return { first_run_done: false, platform: 'linux', macos_privileged_half: false };
+      case 'cmd_status': return currentStatus;
+      case 'cmd_device_view':
+        dvCalls += 1;
+        return {
+          available: true,
+          status: { connected: true, is_guest: true, personal_enrolled: false, name: 'retiring-guest-pc', orgs: [] },
+          peers: [],
+        };
+      case 'cmd_invitations': return { own_account: false, grants: [] };
+      case 'cmd_rc_sessions': return [];
+      case 'cmd_config_entries': return [];
+      default: return null;
+    }
+  }, '#/welcome');
+
+  hStatus.fireDomReady();
+  await flush();
+
+  // Initially cached as connected Guest.
+  assert.equal(hStatus.win.MeshHarbor.appMode(), 'guest');
+  assert.equal(hStatus.win.MeshHarbor.isGuestMode(), true);
+  assert.ok(hStatus.win.MeshHarbor.get('deviceView')?.status?.is_guest === true);
+  assert.equal(hStatus.byId.get('wl-dev-unenrolled-title').textContent, 'Connected in Guest mode');
+  const dvCallsBeforeRetirement = dvCalls;
+
+  // Guest retires to standby without any new deviceView response!
+  currentStatus = {
+    enrolled: false,
+    personal_enrolled: false,
+    has_invitations: false,
+    is_guest: false,
+    device_name: '',
+    agent_version: '7.18.0',
+    service_running: true,
+    service_kind: 'scmService',
+  };
+  await hStatus.win.MeshHarbor.refreshStatus();
+  await flush();
+
+  assert.equal(dvCalls, dvCallsBeforeRetirement, 'standby must not trigger another deviceView poll');
+  assert.equal(hStatus.win.MeshHarbor.get('deviceView'), null, 'stale Guest deviceView must be cleared on retirement');
+  assert.equal(hStatus.win.MeshHarbor.isGuestMode(), false);
+  assert.equal(hStatus.win.MeshHarbor.appMode(), 'idle');
+  assert.equal(hStatus.byId.get('wl-dev-unenrolled-title').textContent, 'Not signed in yet');
+  assert.equal(hStatus.byId.get('wl-dev-unenrolled').classList.contains('banner-guest'), false);
+  assert.equal(hStatus.byId.get('wl-dev-unenrolled').classList.contains('banner-warn'), true);
+  assert.equal(hStatus.byId.get('ov-idle-hero').hidden, false);
+  assert.equal(hStatus.byId.get('ov-invited-only').hidden, true);
+  assert.equal(hStatus.byId.get('conn-label').textContent, 'Not signed in');
+  assert.equal(hStatus.byId.get('sb-invited-badge').hidden, true);
+
+  hStatus.win.MeshHarborI18n.setLang('zh-CN', { syncNative: false });
+  await flush();
+  assert.equal(hStatus.byId.get('wl-dev-unenrolled-title').textContent, '尚未登录');
+
+  // Path B: authoritative auth snapshot transitions Guest -> idle while stale Guest deviceView is cached.
+  const hAuth = createHarness(async (cmd) => {
+    switch (cmd) {
+      case 'cmd_launch_intent': return null;
+      case 'cmd_account_state':
+        return {
+          revision: 1,
+          auth_epoch: 1,
+          phase: 'ready',
+          mode: 'guest',
+          signed_in: false,
+          invitations_count: 0,
+          status: {
+            enrolled: true,
+            personal_enrolled: false,
+            has_invitations: false,
+            is_guest: true,
+            service_running: true,
+          },
+        };
+      case 'cmd_device_view':
+        return {
+          available: true,
+          status: { connected: true, is_guest: true, personal_enrolled: false, orgs: [] },
+          peers: [],
+        };
+      case 'cmd_invitations': return { own_account: false, grants: [] };
+      case 'cmd_rc_sessions': return [];
+      case 'cmd_config_entries': return [];
+      case 'cmd_desktop_state': return { first_run_done: false, platform: 'linux', macos_privileged_half: false };
+      default: return null;
+    }
+  }, '#/welcome');
+
+  hAuth.fireDomReady();
+  await flush();
+  assert.equal(hAuth.win.MeshHarbor.appMode(), 'guest');
+  assert.equal(hAuth.byId.get('wl-dev-unenrolled-title').textContent, 'Connected in Guest mode');
+  assert.ok(hAuth.win.MeshHarbor.get('deviceView')?.status?.is_guest === true);
+
+  // Push standby auth snapshot (without embedded deviceView) -> must leave Guest immediately!
+  hAuth.win.MeshHarbor.applyAuthSnapshot({
+    revision: 2,
+    auth_epoch: 1,
+    phase: 'ready',
+    mode: 'idle',
+    signed_in: false,
+    invitations_count: 0,
+    status: {
+      enrolled: false,
+      personal_enrolled: false,
+      has_invitations: false,
+      is_guest: false,
+      service_running: true,
+    },
+  });
+  await flush();
+
+  assert.equal(hAuth.win.MeshHarbor.get('deviceView'), null, 'auth snapshot leaving Guest must clear cached deviceView');
+  assert.equal(hAuth.win.MeshHarbor.isGuestMode(), false);
+  assert.equal(hAuth.win.MeshHarbor.appMode(), 'idle');
+  assert.equal(hAuth.byId.get('wl-dev-unenrolled-title').textContent, 'Not signed in yet');
+  assert.equal(hAuth.byId.get('ov-idle-hero').hidden, false);
+  assert.equal(hAuth.byId.get('ov-invited-only').hidden, true);
+  assert.equal(hAuth.byId.get('conn-label').textContent, 'Not signed in');
 });

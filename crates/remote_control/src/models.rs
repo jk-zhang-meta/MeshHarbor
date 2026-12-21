@@ -2135,6 +2135,12 @@ pub struct Agent {
     /// permanent, so enabling the reaper can never touch an existing fleet.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Fresh-device auto-guest enrollment attached to the super-admin's home
+    /// tenant in strict `ReceiveOnly` containment. Hidden from non-platform-admins
+    /// and automatically retired when the same `machine_id` enrolls into a real
+    /// account or invitation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_guest: bool,
     /// FR-51 — per-device inactivity deadline override, in seconds. `None` =
     /// the server default (`rc.ephemeral_default_ttl_secs`). Clamped to the
     /// 60 s floor at READ time by the reaper, not at write time, so a bad
@@ -3382,6 +3388,8 @@ pub struct DeviceListFacets {
     #[serde(default)]
     pub owned: u64,
     #[serde(default)]
+    pub guest: u64,
+    #[serde(default)]
     pub invited: u64,
     #[serde(default)]
     pub ephemeral: u64,
@@ -3395,6 +3403,8 @@ pub struct DeviceListFacets {
     pub relay_nodes: u64,
     #[serde(default)]
     pub gpu_servers: u64,
+    #[serde(default)]
+    pub management_devices: u64,
     #[serde(default)]
     pub outdated: u64,
     #[serde(default)]

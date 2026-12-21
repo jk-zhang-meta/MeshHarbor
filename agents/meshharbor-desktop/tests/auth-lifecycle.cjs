@@ -260,9 +260,10 @@ function createHarness(invokeHandler, initialHash) {
     'tn-node', 'tn-custom-node', 'tn-local', 'tn-remote', 'tn-transport', 'tn-id',
     'tn-submit', 'tn-cancel', 'tn-form-error', 'tn-flows-card', 'tn-flows-body',
     'account-devices', 'account-received', 'account-sent', 'account-error',
-    'wl-dev-enrolled', 'wl-dev-unenrolled', 'wl-dev-name', 'wl-dev-server', 'wl-dev-offline',
-    'wl-btn-next', 'wl-btn-back', 'wl-btn-skip', 'wl-btn-enroll', 'wl-btn-net-enable',
-    'wl-consent-ask', 'wl-btn-apply', 'wl-login-toggle', 'wl-btn-files-open',
+    'wl-dev-enrolled', 'wl-dev-unenrolled', 'wl-dev-unenrolled-title', 'wl-dev-unenrolled-body',
+    'wl-dev-name', 'wl-dev-server', 'wl-dev-offline',
+    'wl-btn-next', 'wl-btn-back', 'wl-btn-skip', 'wl-btn-enroll', 'wl-btn-invite', 'wl-btn-net-enable',
+    'wl-btn-apply', 'wl-login-toggle', 'wl-btn-files-open',
     'wl-btn-files-change', 'wl-btn-files-default', 'wl-net-user', 'wl-net-state',
     'wl-net-user-title', 'wl-net-user-text', 'wl-pending', 'wl-pending-text',
   ]) {

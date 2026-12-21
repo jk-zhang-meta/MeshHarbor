@@ -13,7 +13,8 @@ use axum::{
 };
 use meshharbor_db::models::role::permissions;
 use meshharbor_id::{DateTimeExt, DbDateTime as DateTime, ObjectId, from_millis, now_ms_truncated};
-use meshharbor_remote_control::models::{AccessPolicy, AgentStatus, InstallInfo, OsKind};
+use meshharbor_remote_control::models::{AccessPolicy, Agent, AgentStatus, InstallInfo, OsKind};
+use meshharbor_services::dao::agent::AgentDao;
 use meshharbor_services::dao::base::PaginationParams;
 use meshharbor_services::quota;
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,41 @@ pub struct EnrollResponse {
     pub personal_device: bool,
 }
 
+/// Post-commit teardown for Guest device rows that were retired atomically
+/// inside an enrollment transaction: releases overlay leases / sessions via
+/// lifecycle hooks, disconnects live WS sockets without exit-7 goodbye, and
+/// evicts control & GPU caches. MUST only be called AFTER `tx.commit()`!
+async fn finalize_retired_guests(state: &FleetState, retired: Vec<Agent>) {
+    for guest in retired {
+        let Some(gid) = guest.id else {
+            continue;
+        };
+        if let Err(e) = state
+            .hooks
+            .agent_removed(guest.tenant_id, gid, &guest.machine_id, "guest_retired")
+            .await
+        {
+            tracing::warn!(
+                agent = %gid,
+                tenant = %guest.tenant_id,
+                error = %e,
+                "enroll: overlay/session cleanup for retired guest failed"
+            );
+        }
+        // Kick without `AgentDeleted` goodbye so the enrolling daemon transitions
+        // cleanly into its new enrollment without stopping on exit 7.
+        crate::removal::kick(state, gid, false).await;
+        crate::invalidate_agent_cluster(state, guest.tenant_id, gid).await;
+        state.gpu.invalidate_agent(gid);
+        tracing::info!(
+            agent = %gid,
+            tenant = %guest.tenant_id,
+            machine_id = %guest.machine_id,
+            "enroll: retired prior guest enrollment for transitioning machine"
+        );
+    }
+}
+
 /// POST /api/agent/enroll — public (no user JWT); authenticates via the
 /// enrollment token instead. Creates or rehydrates the Agent row and returns
 /// a long-lived agent JWT.
@@ -311,12 +347,16 @@ pub async fn enroll_agent(
     // rehydrate a former-temporary `agent_id` that later gets hard-deleted by
     // `is_pure_invite_temporary_agent`.
     let mut purge_stale_temp_tombstone: Option<ObjectId> = None;
-    if let Some(a) = &existing
-        && a.deleted_at.is_some()
-    {
+    if let Some(a) = &existing {
         let aid =
             a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
-        if crate::device_invite::is_stale_former_temporary_tombstone(&state, aid).await? {
+        if a.is_guest {
+            // Active or tombstoned Guest rows for `machine_id` are retired and
+            // purged atomically inside the machine-enrollment transaction below.
+            existing = None;
+        } else if a.deleted_at.is_some()
+            && crate::device_invite::is_stale_former_temporary_tombstone(&state, aid).await?
+        {
             purge_stale_temp_tombstone = Some(aid);
             existing = None;
         }
@@ -490,94 +530,122 @@ pub async fn enroll_agent(
     // an older agent must not downgrade it); a new row records `unknown`
     // when nothing was said.
     let install = body.install.as_ref().map(InstallInfo::clamped);
+    let selected = if personal_device {
+        Some(meshharbor_remote_control::models::DeviceAccessFeatures::all())
+    } else {
+        invite.as_ref().and_then(|i| i.features)
+    };
+
+    // Execute guest retirement, same-tenant guest/stale tombstone purge,
+    // replacement agent insert/rehydrate, invitation + management-consent
+    // binding, and policy flags inside ONE PostgreSQL transaction serialized
+    // by the shared per-`machine_id` advisory lock. Any failure rolls back the
+    // entire transaction so a prior Guest enrollment is never lost.
+    let mut tx = state.core.db.pool().begin().await.map_err(|_| {
+        ApiError::ServiceUnavailable("Could not begin enrollment transaction".into())
+    })?;
+    crate::guest_enroll::lock_machine_enrollment_tx(&mut tx, &body.machine_id).await?;
+    let retired_guests =
+        AgentDao::retire_active_guests_by_machine_id_on(&mut *tx, &body.machine_id).await?;
+
+    let mut purged_tombstone_ids: Vec<ObjectId> = Vec::new();
     let agent = match existing {
         Some(a) => {
             let id =
                 a.id.ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
-            state
-                .agents
-                .rehydrate_from_enrollment(
-                    id,
-                    &body.machine_name,
-                    body.os,
-                    &body.agent_version,
-                    install.as_ref(),
-                    managed_reenrollment.then_some(&a),
-                    Some(&claims.jti),
-                )
-                .await?
+            AgentDao::rehydrate_from_enrollment_tx(
+                &mut tx,
+                id,
+                &body.machine_name,
+                body.os,
+                &body.agent_version,
+                install.as_ref(),
+                managed_reenrollment.then_some(&a),
+                Some(&claims.jti),
+            )
+            .await?
         }
         None => {
-            if let Some(stale_id) = purge_stale_temp_tombstone {
-                if !state
-                    .agents
-                    .hard_delete_tombstone_by_id(tid, stale_id)
-                    .await?
-                {
+            // Re-inspect `(tid, machine_id)` under the machine advisory lock:
+            // purges any retired Guest tombstone in `tid` (including one minted
+            // by a racing `guest-enroll` between pre-flight and lock acquisition)
+            // or a pre-validated stale former-temporary tombstone.
+            if let Some(current_in_tenant) =
+                AgentDao::find_by_tenant_and_machine_on(&mut *tx, tid, &body.machine_id).await?
+            {
+                let cur_id = current_in_tenant
+                    .id
+                    .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+                let can_purge = (current_in_tenant.is_guest
+                    && current_in_tenant.deleted_at.is_some())
+                    || (purge_stale_temp_tombstone == Some(cur_id)
+                        && current_in_tenant.deleted_at.is_some());
+                if can_purge {
+                    if !AgentDao::hard_delete_tombstone_by_id_on(&mut *tx, tid, cur_id).await? {
+                        return Err(ApiError::Conflict(
+                            "This machine's previous enrollment changed concurrently; please retry"
+                                .to_string(),
+                        ));
+                    }
+                    purged_tombstone_ids.push(cur_id);
+                } else {
                     return Err(ApiError::Conflict(
-                        "This machine's previous enrollment changed concurrently; please retry"
-                            .to_string(),
+                        "This machine's enrollment changed concurrently; please retry".to_string(),
                     ));
                 }
-                state
-                    .core
-                    .control_cache
-                    .invalidate_agent_row(tid, stale_id);
-                tracing::info!(
-                    tenant = %tid,
-                    agent = %stale_id,
-                    machine_id = %body.machine_id,
-                    "device-invite: purged stale former-temporary tombstone before re-enrollment"
-                );
+            } else if purge_stale_temp_tombstone.is_some() {
+                return Err(ApiError::Conflict(
+                    "This machine's previous enrollment changed concurrently; please retry"
+                        .to_string(),
+                ));
             }
-            state
-                .agents
-                .create(
-                    tid,
-                    admin_uid,
-                    body.machine_name,
-                    body.machine_id,
-                    body.os,
-                    body.agent_version,
-                    String::new(), // agent_token_hash unused in JWT-only scheme
-                    install,
-                )
-                .await?
+            match AgentDao::create_on(
+                &mut *tx,
+                tid,
+                admin_uid,
+                body.machine_name,
+                body.machine_id.clone(),
+                body.os,
+                body.agent_version,
+                String::new(), // agent_token_hash unused in JWT-only scheme
+                install,
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(meshharbor_services::dao::base::DaoError::DuplicateKey { .. }) => {
+                    return Err(ApiError::Conflict(
+                        "This machine's enrollment changed concurrently; please retry".to_string(),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     };
 
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
-    state
-        .core
-        .control_cache
-        .invalidate_agent_row(tid, agent_id);
+
     if let Some(inv) = &invite {
-        let bound =
-            crate::device_invite::bind(&state, inv.id, agent_id, tid, agent.owner_user_id).await;
-        if !matches!(bound, Ok(true)) {
-            // Revoked meanwhile, or unrecordable: the row must not survive as
-            // an ordinary device.
-            if let Err(e) =
-                crate::removal::remove_agent_device(&state, &agent, "temporary_unbound").await
-            {
-                tracing::warn!(agent = %agent_id, error = %e, "device-invite: could not remove an unbound temporary device");
-            }
-            return Err(match bound {
-                Ok(_) => ApiError::Forbidden("This invitation was revoked".to_string()),
-                Err(e) => e,
-            });
+        let bound = crate::device_invite::bind_in_tx(
+            &state,
+            &mut tx,
+            inv.id,
+            agent_id,
+            tid,
+            agent.owner_user_id,
+        )
+        .await?;
+        if !bound {
+            // Revoked or expired meanwhile: rolling back `tx` drops both the
+            // new agent row AND any Guest retirement cleanly.
+            return Err(ApiError::Forbidden(
+                "This invitation was revoked".to_string(),
+            ));
         }
-        tracing::info!(agent = %agent_id, invite = %inv.id, tenant = %tid,
-            "device-invite: temporary device enrolled");
     }
     // Bootstrap only a newly created device. Re-login must preserve local/admin vetoes.
-    let selected = if personal_device {
-        Some(meshharbor_remote_control::models::DeviceAccessFeatures::all())
-    } else {
-        invite.as_ref().and_then(|i| i.features)
-    };
     if is_new && selected.is_some() {
         let mut ssh_patch = serde_json::json!({
             "mode": "on",
@@ -611,7 +679,7 @@ pub async fn enroll_agent(
         .bind(exec_patch)
         .bind(personal_owner)
         .bind(now_ms_truncated())
-        .execute(state.core.db.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|_| {
             ApiError::ServiceUnavailable("Could not initialize device access profile".into())
@@ -633,7 +701,7 @@ pub async fn enroll_agent(
         .bind(agent_id)
         .bind(admin_uid)
         .bind(now_ms_truncated())
-        .execute(state.core.db.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|_| {
             ApiError::ServiceUnavailable("Could not bind existing personal device".into())
@@ -643,43 +711,99 @@ pub async fn enroll_agent(
                 "Device changed during personal login".into(),
             ));
         }
-        state
-            .hooks
-            .agent_access_changed(tid, agent_id)
-            .await
-            .map_err(|_| {
-                ApiError::ServiceUnavailable(
-                    "Personal device saved but network refresh failed".into(),
-                )
-            })?;
     }
     // Only the signed, single-use credential grants this policy. The narrow
     // update preserves endpoints and fails closed against removal/generation
-    // changes. A failed write can leave an ordinary row and a consumed token;
-    // it must NEVER return an apparently successful agent credential.
+    // changes.
     if claims.relay_server {
-        let granted = state
-            .agents
-            .grant_relay_server(tid, agent_id, agent.token_gen)
-            .await?;
+        let granted =
+            AgentDao::grant_relay_server_on(&mut *tx, tid, agent_id, agent.token_gen).await?;
         if !granted {
             return Err(ApiError::ServiceUnavailable(
                 "Device changed during relay enrollment; request a fresh enrollment token".into(),
             ));
         }
-        tracing::info!(tenant = %tid, agent = %agent_id, admin = %admin_uid,
-            jti = %claims.jti, "fleet: signed enrollment approved relay serving");
     }
     // FR-139 — single-use enroll tokens and temporary device invites carrying
     // `gpu_server = true` mark the device as a GPU server immediately on enroll
     // (fail closed if the write fails or misses the live row).
     if claims.gpu_server || invite.as_ref().is_some_and(|i| i.gpu_server) {
-        let marked = state.agents.set_gpu_server(tid, agent_id, true).await?;
+        let marked = AgentDao::set_gpu_server_on(&mut *tx, tid, agent_id, true).await?;
         if !marked {
             return Err(ApiError::ServiceUnavailable(
                 "Device changed while stamping GPU server flag; retry enrollment".into(),
             ));
         }
+    }
+    // A re-enrollment replaces this value under the enrollment lock. Record
+    // the initial enrolling JTI atomically before commit (no-op if
+    // `management_consent::bind` already populated it).
+    if is_new {
+        let _ = AgentDao::record_enrollment_on(&mut *tx, agent_id, &claims.jti).await?;
+    }
+
+    // External-Access Zero-Trust Containment — run INSIDE the same PostgreSQL
+    // transaction BEFORE commit so durable containment state commits or rolls
+    // back atomically with guest retirement, agent creation, and invite binding.
+    let contained_pairs = meshharbor_core::containment::apply_enrollment_containment_in_tx(
+        &mut tx,
+        agent_id,
+        invite.is_some(),
+        now_ms_truncated(),
+    )
+    .await?;
+
+    // FR-103 — mint the agent JWT BEFORE committing so ZERO fallible `?`
+    // steps remain after `tx.commit()` that could abort credential delivery.
+    let agent_token = state.auth.issue_agent_token(
+        agent_id,
+        tid,
+        agent.token_gen,
+        Some(state.settings.rc.agent_token_ttl_secs),
+    )?;
+
+    tx.commit().await.map_err(|_| {
+        ApiError::ServiceUnavailable("Could not commit device enrollment".into())
+    })?;
+
+    // ── Post-commit best-effort side effects ONLY (NO fallible `?`!) ────────
+    for stale_id in purged_tombstone_ids {
+        state
+            .core
+            .control_cache
+            .invalidate_agent_row(tid, stale_id);
+        tracing::info!(
+            tenant = %tid,
+            agent = %stale_id,
+            machine_id = %body.machine_id,
+            "enroll: purged stale/guest tombstone before replacement enrollment"
+        );
+    }
+    finalize_retired_guests(&state, retired_guests).await;
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tid, agent_id);
+    if let Some(inv) = &invite {
+        crate::device_invite::invalidate_invite_cache(&state).await;
+        tracing::info!(agent = %agent_id, invite = %inv.id, tenant = %tid,
+            "device-invite: temporary device enrolled");
+    }
+    if personal_device && !is_new
+        && let Err(e) = state.hooks.agent_access_changed(tid, agent_id).await
+    {
+        tracing::warn!(
+            tenant = %tid,
+            agent = %agent_id,
+            error = %e,
+            "enroll: post-commit personal-device network refresh failed"
+        );
+    }
+    if claims.relay_server {
+        tracing::info!(tenant = %tid, agent = %agent_id, admin = %admin_uid,
+            jti = %claims.jti, "fleet: signed enrollment approved relay serving");
+    }
+    if claims.gpu_server || invite.as_ref().is_some_and(|i| i.gpu_server) {
         tracing::info!(tenant = %tid, agent = %agent_id, admin = %admin_uid,
             "fr-139: enrollment credential marked device as gpu_server");
     }
@@ -689,57 +813,18 @@ pub async fn enroll_agent(
             .set_public_ip_if_missing(tid, agent_id, &ip.to_string())
             .await;
     }
-    // External-Access Zero-Trust Containment:
-    // - Every device-invite enrollment persistently places the ENTIRE physical
-    //   host family (the new invited enrollment AND any sibling enrollments
-    //   sharing `machine_id` or `device_invites.hosts`) into ReceiveOnly
-    //   containment (`external_contained = TRUE`, `can_originate = false`).
-    // - Any fresh enrollment on a host that already has a contained sibling
-    //   inherits containment immediately (overriding personal_device
-    //   `can_originate = true`).
-    let now_contain = now_ms_truncated();
-    let should_contain = invite.is_some()
-        || meshharbor_core::containment::is_agent_contained(&state.core, agent_id, now_contain)
-            .await?;
-    if should_contain {
-        let contained_pairs = if invite.is_some() {
-            meshharbor_core::containment::engage_host_family_containment(
-                &state.core,
-                agent_id,
-                "device_invite_enroll",
-                now_contain,
-            )
-            .await?
-        } else {
-            // Inheriting containment from an already-contained sibling only
-            // transitions newly uncontained enrollments so already-contained
-            // siblings keep their exposure epoch and active `A -> B` flows.
-            meshharbor_core::containment::ensure_host_family_containment(
-                &state.core,
-                agent_id,
-                "host_family_inherit",
-                now_contain,
-            )
-            .await?
-        };
-        for &(cid, ctid) in &contained_pairs {
-            crate::invalidate_agent_row_cluster(&state, ctid, cid).await;
-        }
-        for &(cid, ctid) in &contained_pairs {
-            if let Err(e) = state.hooks.agent_access_changed(ctid, cid).await {
-                tracing::warn!(
-                    agent = %cid,
-                    tenant = %ctid,
-                    error = %e,
-                    "enroll: host-family containment refresh failed"
-                );
-            }
-        }
+    for &(cid, ctid) in &contained_pairs {
+        crate::invalidate_agent_row_cluster(&state, ctid, cid).await;
     }
-    // A re-enrollment replaces this value under the enrollment lock. Never
-    // overwrite a newer registration on a delayed write after that commit.
-    if is_new && let Err(e) = state.agents.record_enrollment(agent_id, &claims.jti).await {
-        tracing::warn!(agent = %agent_id, error = %e, "enroll: could not record the enrolling token");
+    for &(cid, ctid) in &contained_pairs {
+        if let Err(e) = state.hooks.agent_access_changed(ctid, cid).await {
+            tracing::warn!(
+                agent = %cid,
+                tenant = %ctid,
+                error = %e,
+                "enroll: host-family containment refresh failed"
+            );
+        }
     }
     crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;
     // FR-102 P3 — the redemption, on the issuance row (an upsert from the
@@ -759,15 +844,6 @@ pub async fn enroll_agent(
     {
         tracing::warn!(agent = %agent_id, error = %e, "fr-102: could not record the token redemption");
     }
-    // FR-103 — at the row's CURRENT generation. A row revived after a removal
-    // has a higher one than before, so the token minted here is accepted and
-    // every token from before the removal is not.
-    let agent_token = state.auth.issue_agent_token(
-        agent_id,
-        tid,
-        agent.token_gen,
-        Some(state.settings.rc.agent_token_ttl_secs),
-    )?;
 
     Ok(Json(EnrollResponse {
         agent_id: agent_id.to_hex(),
@@ -844,20 +920,41 @@ async fn enroll_agent_ephemeral(
 
     // FR-102 P3 — the same install claim as the standard path records.
     let install = body.install.as_ref().map(InstallInfo::clamped);
-    let agent = match state
-        .agents
-        .create_ephemeral(
-            tid,
-            admin_uid,
-            body.machine_name,
-            body.machine_id,
-            body.os,
-            body.agent_version,
-            key_id,
-            key.ephemeral_ttl_secs,
-            install,
-        )
-        .await
+
+    // Serialize against `guest-enroll` / `enroll_agent` on the same physical
+    // machine and retire any prior Guest row atomically with the ephemeral
+    // insert so a failure (e.g. duplicate key or GPU stamp miss) rolls back
+    // without losing the prior Guest enrollment.
+    let mut tx = state.core.db.pool().begin().await.map_err(|_| {
+        ApiError::ServiceUnavailable("Could not begin ephemeral enrollment transaction".into())
+    })?;
+    crate::guest_enroll::lock_machine_enrollment_tx(&mut tx, &body.machine_id).await?;
+    let retired_guests =
+        AgentDao::retire_active_guests_by_machine_id_on(&mut *tx, &body.machine_id).await?;
+    let mut purged_guest_id: Option<ObjectId> = None;
+    if let Some(prev) =
+        AgentDao::find_by_tenant_and_machine_on(&mut *tx, tid, &body.machine_id).await?
+        && prev.is_guest
+        && prev.deleted_at.is_some()
+        && let Some(prev_id) = prev.id
+        && AgentDao::hard_delete_tombstone_by_id_on(&mut *tx, tid, prev_id).await?
+    {
+        purged_guest_id = Some(prev_id);
+    }
+
+    let agent = match AgentDao::create_ephemeral_on(
+        &mut *tx,
+        tid,
+        admin_uid,
+        body.machine_name,
+        body.machine_id,
+        body.os,
+        body.agent_version,
+        key_id,
+        key.ephemeral_ttl_secs,
+        install,
+    )
+    .await
     {
         Ok(a) => a,
         Err(meshharbor_services::dao::base::DaoError::DuplicateKey { .. }) => {
@@ -872,22 +969,67 @@ async fn enroll_agent_ephemeral(
     let agent_id = agent
         .id
         .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
-    state
-        .core
-        .control_cache
-        .invalidate_agent_row(tid, agent_id);
 
     // FR-139 — reusable enrollment keys tagged with `gpu_server = true` mark
     // every ephemeral device they mint as a GPU server (fail closed on miss).
     if key.gpu_server {
-        let marked = state.agents.set_gpu_server(tid, agent_id, true).await?;
+        let marked = AgentDao::set_gpu_server_on(&mut *tx, tid, agent_id, true).await?;
         if !marked {
             return Err(ApiError::ServiceUnavailable(
                 "Ephemeral device could not be marked as a GPU server".into(),
             ));
         }
     }
-    crate::invalidate_agent_row_cluster(&state, tid, agent_id).await;
+
+    // Inherit host-family containment inside the same transaction if another
+    // live non-guest enrollment on this physical machine is already contained.
+    let contained_pairs = meshharbor_core::containment::apply_enrollment_containment_in_tx(
+        &mut tx,
+        agent_id,
+        false,
+        now_ms_truncated(),
+    )
+    .await?;
+
+    // FR-103 — mint the agent JWT BEFORE committing so ZERO fallible `?`
+    // steps remain after `tx.commit()` that could abort credential delivery.
+    let agent_token = state.auth.issue_agent_token(
+        agent_id,
+        tid,
+        agent.token_gen,
+        Some(state.settings.rc.agent_token_ttl_secs),
+    )?;
+
+    tx.commit().await.map_err(|_| {
+        ApiError::ServiceUnavailable("Could not commit ephemeral enrollment".into())
+    })?;
+
+    // ── Post-commit best-effort side effects ONLY (NO fallible `?`!) ────────
+    if let Some(prev_id) = purged_guest_id {
+        state
+            .core
+            .control_cache
+            .invalidate_agent_row(tid, prev_id);
+    }
+    finalize_retired_guests(state, retired_guests).await;
+    for &(cid, ctid) in &contained_pairs {
+        crate::invalidate_agent_row_cluster(state, ctid, cid).await;
+    }
+    for &(cid, ctid) in &contained_pairs {
+        if let Err(e) = state.hooks.agent_access_changed(ctid, cid).await {
+            tracing::warn!(
+                agent = %cid,
+                tenant = %ctid,
+                error = %e,
+                "enroll-ephemeral: host-family containment refresh failed"
+            );
+        }
+    }
+    state
+        .core
+        .control_cache
+        .invalidate_agent_row(tid, agent_id);
+    crate::invalidate_agent_row_cluster(state, tid, agent_id).await;
 
     // Control 4 — the per-use audit row: the record that outlives the device
     // row (which will hard-delete). Best-effort — the atomic claim above is
@@ -905,14 +1047,6 @@ async fn enroll_agent_ephemeral(
         "fr-51: ephemeral device enrolled"
     );
 
-    // FR-103 — at the row's generation. An ephemeral row is always new
-    // (never rehydrated), so that is 0; reading it keeps the rule in one place.
-    let agent_token = state.auth.issue_agent_token(
-        agent_id,
-        tid,
-        agent.token_gen,
-        Some(state.settings.rc.agent_token_ttl_secs),
-    )?;
     Ok(Json(EnrollResponse {
         agent_id: agent_id.to_hex(),
         tenant_id: tid.to_hex(),
@@ -1016,12 +1150,19 @@ pub async fn self_unenroll(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // A TEMPORARY device (an invitation's) may leave too: ending its access
     // early is the person-at-the-machine's call, the same as the deadline.
-    let temporary = if agent.agent.ephemeral || !state.settings.auth.native_device_invite_enabled {
+    // A Guest device (`is_guest = true`) may also retire itself cleanly (for
+    // example after transitioning into an invitation with a fresh isolated
+    // random `machine_id`). Ordinary permanent account devices stay strictly
+    // refused (403).
+    let temporary = if agent.agent.ephemeral
+        || agent.agent.is_guest
+        || !state.settings.auth.native_device_invite_enabled
+    {
         None
     } else {
         crate::device_invite::grant_for_agent(&state, agent.agent_id).await?
     };
-    if !agent.agent.ephemeral && temporary.is_none() {
+    if !agent.agent.ephemeral && !agent.agent.is_guest && temporary.is_none() {
         return Err(ApiError::Forbidden(
             PERMANENT_SELF_REMOVAL_REFUSAL.to_string(),
         ));
@@ -1040,7 +1181,8 @@ pub async fn self_unenroll(
     tracing::info!(
         tenant_id = %agent.tenant_id, agent_id = %agent.agent_id, name = %agent.agent.name,
         overlay_released = released.is_some(), temporary = temporary.is_some(),
-        "fr-51: ephemeral device unenrolled itself"
+        is_guest = agent.agent.is_guest,
+        "fr-51: self-unenroll completed"
     );
     Ok(Json(serde_json::json!({
         "removed": true,
@@ -1096,6 +1238,9 @@ pub struct AgentResponse {
     /// its inactivity TTL, and removal is final (hard delete, no tombstone).
     /// The grid badges it so an operator is never surprised by the vanishing.
     pub ephemeral: bool,
+    /// Auto-enrolled fresh Guest device (visible only to platform admins).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_guest: bool,
     /// FR-51 P4 — the per-device inactivity deadline override, for the badge
     /// tooltip. Absent = the server default applies (and on a permanent
     /// device the field is meaningless and always absent).
@@ -1687,7 +1832,7 @@ pub async fn list_agents(
     } else {
         state
             .agents
-            .list_for_tenant_filtered(tid, owner_oid, &pagination)
+            .list_for_tenant_filtered_guests(tid, owner_oid, is_padmin, &pagination)
             .await?
     };
 
@@ -1740,10 +1885,14 @@ pub async fn get_agent(
 
     meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, auth.user_id)
         .await?;
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
 
     // LIVE: a removed device is a 404 here exactly as it is absent from the
     // listing (#1821 — this GET answered 200 with the whole tombstone).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if agent.is_guest && !is_padmin {
+        return Err(ApiError::NotFound("Agent not found".to_string()));
+    }
     let zones = load_tenant_zones(&state, tid).await;
     let redis_fresh = agent_presence_batch(&state, std::slice::from_ref(&agent)).await;
     let fresh = agent.id.map(|i| redis_fresh.contains(&i)).unwrap_or(false);
@@ -1821,7 +1970,11 @@ pub async fn update_agent(
     // device is a 404 here, like a bogus id. The setters filter on the live
     // row as well, so a removal between this read and those writes cannot
     // land one on the tombstone either.
-    state.agents.find_live_in_tenant(tid, aid).await?;
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let existing_agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if existing_agent.is_guest && !is_padmin {
+        return Err(ApiError::NotFound("Agent not found".to_string()));
+    }
     grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
     // Validate display_name up front before mutating any other field so a
     // duplicate or invalid display_name never leaves a partial update.
@@ -1979,7 +2132,11 @@ pub async fn delete_agent(
     // removal time, now lost), re-fire the holders' hooks against a node
     // that was already released, and report `deleted: true` for something
     // somebody else removed earlier.
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if agent.is_guest && !is_padmin {
+        return Err(ApiError::NotFound("Agent not found".to_string()));
+    }
     grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
 
     // FR-51 — ONE removal sequence, shared with the ephemeral reaper
@@ -2117,7 +2274,11 @@ pub async fn trigger_agent_update(
 
     // Tenant-scope the target (404 for a foreign agent id) — LIVE, because an
     // update order for a removed device has nowhere to go (#1821).
+    let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if agent.is_guest && !is_padmin {
+        return Err(ApiError::NotFound("Agent not found".to_string()));
+    }
     grants::require(&state.core, tid, auth.user_id, aid, Capability::Manage).await?;
 
     // FR-2: refuse a stale pin that would downgrade, unless forced.
@@ -2515,6 +2676,7 @@ fn to_agent_response(
         keep_busy: a.keep_busy,
         status: a.status,
         ephemeral: a.ephemeral,
+        is_guest: a.is_guest,
         ephemeral_ttl_secs: a.ephemeral_ttl_secs,
         is_online,
         last_seen_at: fmt_dt(a.last_seen_at),
@@ -2594,6 +2756,11 @@ pub async fn restore_trust(
         return Err(ApiError::Forbidden("Organization is unavailable".into()));
     }
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    if agent.is_guest {
+        return Err(ApiError::Conflict(
+            "Guest devices remain receive-only until enrolled into an account".into(),
+        ));
+    }
     if !is_padmin {
         if agent.owner_user_id != auth.user_id {
             return Err(ApiError::Forbidden(
@@ -3240,6 +3407,7 @@ mod geo_serialization_tests {
             keep_busy: None,
             status: AgentStatus::Online,
             ephemeral: false,
+            is_guest: false,
             ephemeral_ttl_secs: None,
             presence: AgentPresence::Online,
             is_online: true,

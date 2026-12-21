@@ -81,6 +81,9 @@ pub mod gpu_clock;
 /// vendor backends (NVML/AMD/Intel/Apple/PDH/fake), supervisor, and loopback
 /// Prometheus `/metrics`.
 pub mod gpu_sampler;
+/// MeshHarbor v7.18 — Fresh-device automatic Guest enrollment, mid-flight race
+/// guards, and super-admin revocation retirement (`guest_revoked`).
+pub mod guest_enroll;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;

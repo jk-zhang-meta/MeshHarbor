@@ -241,7 +241,7 @@ pub async fn lock_editor(
            AND m.security_rev IS NOT DISTINCT FROM p.member_rev
            AND a.machine_id=p.machine_id AND a.token_gen=p.token_gen
            AND a.external_exposure_epoch=p.exposure_epoch
-           AND a.deleted_at IS NULL AND NOT a.ephemeral AND NOT a.external_contained
+           AND a.deleted_at IS NULL AND NOT a.ephemeral AND NOT a.external_contained AND NOT a.is_guest
            AND a.status IN ('online','offline') FOR SHARE OF p,g,t,a,u,m",
     )
     .bind(home)

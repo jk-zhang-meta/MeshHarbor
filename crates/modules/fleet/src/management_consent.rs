@@ -432,6 +432,35 @@ pub async fn epoch(state: &FleetState, agent_id: ObjectId) -> Result<String, Api
     Ok(decision(state, agent_id).await?.1)
 }
 
+/// Verify that the target device is live, not quarantined, and belongs to an
+/// active (non-deleted, non-archived) organization.
+async fn target_is_manageable(state: &FleetState, agent_id: ObjectId) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM agents a
+             JOIN tenants t ON t.id = a.tenant_id
+             WHERE a.id = $1
+               AND a.deleted_at IS NULL
+               AND a.status <> 'quarantined'
+               AND t.deleted_at IS NULL
+               AND NOT t.is_archived
+         )",
+    )
+    .bind(agent_id)
+    .fetch_one(state.core.db.pool())
+    .await
+    .unwrap_or(false)
+}
+
+/// Super-admin direct management authority:
+/// - When `management_domain` is configured: strictly requires the configured
+///   administrator acting from a pinned live management device (`origin`) OR an
+///   active confirmed management browser (`platform::still_active`), targeting
+///   any live non-quarantined device in an active tenant (including Guest
+///   devices and other accounts' devices — no per-device opt-in required).
+/// - When `management_domain` is unset: delegates to `legacy_operator` plus the
+///   same live-target check.
 pub async fn operator(
     state: &FleetState,
     agent_id: ObjectId,
@@ -439,10 +468,11 @@ pub async fn operator(
     origin: Option<ObjectId>,
 ) -> bool {
     if state.core.settings.auth.management_domain.is_none() {
-        return legacy_operator(state, agent_id, user_id).await;
+        return legacy_operator(state, agent_id, user_id).await
+            && target_is_manageable(state, agent_id).await;
     }
     grants::platform::operator(&state.core, user_id, origin).await
-        && authorized(state, agent_id).await.unwrap_or(false)
+        && target_is_manageable(state, agent_id).await
 }
 
 pub async fn get(

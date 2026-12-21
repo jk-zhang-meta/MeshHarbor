@@ -196,6 +196,9 @@ pub struct DaemonState {
     /// config). Surfaces in `status()` so `mh status` can say the device
     /// removes itself.
     ephemeral: bool,
+    /// MeshHarbor v7.18 — true when the primary enrollment loaded at startup is
+    /// an automatic Guest enrollment (`cfg.is_guest_only()`).
+    guest_enrollment: bool,
     /// FR-27 — live remote-control sessions, written by every signalling
     /// loop through its `ViewerIndicator`. `None` in tests and in any daemon
     /// shape that never runs signalling.
@@ -300,6 +303,10 @@ pub struct DaemonState {
     observer_running: Arc<Mutex<bool>>,
     /// Dropped when `DaemonState` drops so any active event observer exits immediately.
     observer_stop: watch::Sender<bool>,
+    /// MeshHarbor v7.18 (P1-5) — shared enrollment coordination gate between
+    /// standby Guest auto-enrollment and LocalAPI enrollment mutations so Guest
+    /// auto-enroll never cancels or races an in-flight user enrollment.
+    enrollment_gate: Option<crate::guest_enroll::EnrollmentGate>,
 }
 
 /// FR-84 D3 — what the `RestartDaemon` verb needs from `run_cmd`: who
@@ -602,6 +609,7 @@ impl DaemonState {
             remote_config: None,
             self_view: None,
             ephemeral: false,
+            guest_enrollment: false,
             #[cfg(feature = "recording")]
             recorder: None,
             restart: None,
@@ -618,6 +626,7 @@ impl DaemonState {
             event_admission: EventAdmission::default(),
             observer_running: Arc::new(Mutex::new(false)),
             observer_stop: watch::channel(false).0,
+            enrollment_gate: None,
         }
     }
 
@@ -891,6 +900,21 @@ impl DaemonState {
     /// style like `with_config_persist`, so `new()`'s arg list stays put).
     pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
         self.ephemeral = ephemeral;
+        self
+    }
+
+    /// MeshHarbor v7.18 — stamp whether the primary enrollment loaded at
+    /// startup is an automatic Guest enrollment (`cfg.is_guest_only()`).
+    pub fn with_guest_enrollment(mut self, guest_enrollment: bool) -> Self {
+        self.guest_enrollment = guest_enrollment;
+        self
+    }
+
+    /// MeshHarbor v7.18 (P1-5) — attach the shared standby enrollment gate so
+    /// LocalAPI enrollment transitions serialize cleanly with background Guest
+    /// auto-enrollment.
+    pub fn with_enrollment_gate(mut self, gate: crate::guest_enroll::EnrollmentGate) -> Self {
+        self.enrollment_gate = Some(gate);
         self
     }
 
@@ -1226,6 +1250,11 @@ impl DaemonState {
         if Self::is_enrollment_temporary(&self.temporary_markers(), &agent_id, http.primary) {
             return Err(Response::Error {
                 message: "grant pairing is unavailable for a temporary guest enrollment".into(),
+            });
+        }
+        if http.primary && self.guest_enrollment {
+            return Err(Response::Error {
+                message: "grant pairing is unavailable for a guest enrollment".into(),
             });
         }
         Ok(PairingEnrollment {
@@ -1957,18 +1986,45 @@ impl LocalApiState for DaemonState {
         false
     }
 
+    fn is_guest_only(&self) -> bool {
+        let primary_retired = self.is_primary_retired();
+        let node_id = self.current_node_id();
+        let markers = self.temporary_markers();
+        let has_secondary_orgs = self
+            .orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .is_some_and(|rows| rows.iter().any(|r| !r.primary));
+        let is_temp_primary = Self::is_enrollment_temporary(&markers, &node_id, true);
+        !primary_retired
+            && !node_id.is_empty()
+            && self.guest_enrollment
+            && !has_secondary_orgs
+            && !is_temp_primary
+    }
+
     fn status(&self) -> NodeStatus {
         let primary_retired = self.is_primary_retired();
         let node_id = self.current_node_id();
         let tenant_id = self.current_tenant_id();
         let connected = !primary_retired && self.connected.load(Ordering::Relaxed);
         let markers = self.temporary_markers();
+        let has_secondary_orgs = self
+            .orgs
+            .as_ref()
+            .and_then(|o| o.lock().ok())
+            .is_some_and(|rows| rows.iter().any(|r| !r.primary));
+        let is_temp_primary = Self::is_enrollment_temporary(&markers, &node_id, true);
+        let is_guest = !primary_retired
+            && !node_id.is_empty()
+            && self.guest_enrollment
+            && !has_secondary_orgs
+            && !is_temp_primary;
         let (personal_enrolled, config_generation) = match self.config_persist.as_ref() {
             Some(_) => {
                 if node_id.is_empty() || primary_retired {
                     (Some(false), None)
                 } else {
-                    let is_temp = Self::is_enrollment_temporary(&markers, &node_id, true);
                     let live_generation = self.primary_http_registry.as_ref().and_then(|reg| {
                         let rows = reg.lock().unwrap_or_else(|p| p.into_inner());
                         let primary = rows.iter().find(|r| r.primary)?;
@@ -1979,12 +2035,18 @@ impl LocalApiState for DaemonState {
                         )
                     });
                     match live_generation.or_else(|| self.startup_config_generation.clone()) {
-                        Some(generation) => (Some(!is_temp), Some(generation)),
+                        Some(generation) => (Some(!is_temp_primary && !is_guest), Some(generation)),
                         None => (Some(false), None),
                     }
                 }
             }
-            None => (None, None),
+            None => {
+                if is_guest {
+                    (Some(false), None)
+                } else {
+                    (None, None)
+                }
+            }
         };
         let primary_org_key = crate::config::AgentConfig::runtime_org_key(
             tenant_id.as_deref().unwrap_or(""),
@@ -2073,6 +2135,8 @@ impl LocalApiState for DaemonState {
             connected,
             // FR-51 P4 — the primary enrollment's nature, stamped at startup.
             ephemeral: !primary_retired && self.ephemeral,
+            // MeshHarbor v7.18 — automatic Guest enrollment status.
+            is_guest,
             // FR-129 / FR-133 — whether two-factor is switched on locally.
             two_factor: Some(meshharbor_node_core::two_factor::active()),
             // P5/S4 — exit-node routing status the overlay runtime published.
@@ -2413,7 +2477,7 @@ impl LocalApiState for DaemonState {
         let markers = self.temporary_markers();
         let primary_temporary = Self::is_enrollment_temporary(&markers, &node_id, true);
         let primary_connected = !primary_retired && self.connected.load(Ordering::Relaxed);
-        let mut peers = if primary_retired || primary_temporary {
+        let mut peers = if primary_retired || primary_temporary || self.guest_enrollment {
             Vec::new()
         } else {
             let mut p = self.overlay.borrow().peers.clone();
@@ -4154,6 +4218,10 @@ impl LocalApiState for DaemonState {
         if self.is_receive_only() {
             return tunnel_core::localapi::receive_only_refused();
         }
+        let _enroll_guard = match self.enrollment_gate.as_ref() {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
         let _guard = self.feature_transition.lock().await;
         self.accept_management(code, device_name, server).await
     }
@@ -4165,9 +4233,18 @@ impl LocalApiState for DaemonState {
         features: Option<&serde_json::Value>,
         server: Option<&str>,
     ) -> Response {
-        if self.is_receive_only() {
+        // MeshHarbor v7.18 (P1-7) — a live Guest daemon runs under strict
+        // `ReceiveOnly` containment, yet local invitation acceptance
+        // (`JoinInvite`) must remain permitted so the user can transition
+        // cleanly from Guest -> Invitation via Desktop or `mh join`.
+        // Non-guest contained devices remain strictly refused.
+        if self.is_receive_only() && !self.is_guest_only() {
             return tunnel_core::localapi::receive_only_refused();
         }
+        let _enroll_guard = match self.enrollment_gate.as_ref() {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4324,6 +4401,10 @@ impl LocalApiState for DaemonState {
         if self.is_receive_only() {
             return tunnel_core::localapi::receive_only_refused();
         }
+        let _enroll_guard = match self.enrollment_gate.as_ref() {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -4560,6 +4641,10 @@ impl LocalApiState for DaemonState {
         if self.is_receive_only() {
             return tunnel_core::localapi::receive_only_refused();
         }
+        let _enroll_guard = match self.enrollment_gate.as_ref() {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
         let Some((path, lock)) = self.config_persist.as_ref() else {
             return Response::Error {
                 message: "this daemon has no authoritative config".into(),
@@ -8905,7 +8990,11 @@ pub async fn sign_out_personal_checked_at_config(
         let markers = device_invite::read_markers(config_path);
         let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
             || markers.contains_key(device_invite::PRIMARY_KEY);
-        if cfg.is_standby() || cfg.agent_token.trim().is_empty() || is_temp_primary {
+        if cfg.is_standby()
+            || cfg.agent_token.trim().is_empty()
+            || is_temp_primary
+            || cfg.guest_enrollment
+        {
             return Ok((
                 PersonalSignOutOutcome {
                     signed_out: true,
@@ -9139,8 +9228,10 @@ async fn preflight_sign_out_clear_guest(
         let markers = device_invite::read_markers(config_path);
         let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
             || markers.contains_key(device_invite::PRIMARY_KEY);
-        let has_personal_primary =
-            !cfg.is_standby() && !cfg.agent_token.trim().is_empty() && !is_temp_primary;
+        let has_personal_primary = !cfg.is_standby()
+            && !cfg.agent_token.trim().is_empty()
+            && !is_temp_primary
+            && !cfg.guest_enrollment;
 
         if has_personal_primary {
             if sign_out_expectation_stale(&cfg, expected) {
@@ -9244,8 +9335,10 @@ async fn commit_sign_out_clear_guest(
         let markers = device_invite::read_markers(config_path);
         let is_temp_primary = (!cfg.agent_id.is_empty() && markers.contains_key(&cfg.agent_id))
             || markers.contains_key(device_invite::PRIMARY_KEY);
-        let has_personal_primary =
-            !cfg.is_standby() && !cfg.agent_token.trim().is_empty() && !is_temp_primary;
+        let has_personal_primary = !cfg.is_standby()
+            && !cfg.agent_token.trim().is_empty()
+            && !is_temp_primary
+            && !cfg.guest_enrollment;
         if has_personal_primary {
             if sign_out_expectation_stale(&cfg, expected) {
                 return Ok((
@@ -9483,6 +9576,7 @@ pub fn list_invitations_at_config(
     let cfg = crate::config::load(&config_path.to_path_buf())?;
     let markers = device_invite::read_markers(config_path);
     let own_account = !cfg.is_standby()
+        && !cfg.guest_enrollment
         && !cfg.agent_id.is_empty()
         && !(markers.contains_key(&cfg.agent_id)
             || markers.contains_key(device_invite::PRIMARY_KEY));
@@ -9660,6 +9754,39 @@ fn persist_invitation(
     Ok(())
 }
 
+type JoinInvitePrimarySnapshot = (bool, String, String, Option<String>);
+type JoinInviteExpectedPrimary = (bool, JoinInvitePrimarySnapshot);
+
+/// Verify that when `join_invite_at_config` planned to keep an existing
+/// permanent/non-guest primary enrollment on disk, the live config re-read
+/// under `device_invite::with_config_lock` still has that exact same primary
+/// identity and generation (unless that primary was explicitly confirmed dead
+/// and retired in memory).
+fn validate_join_invite_locked_primary(
+    config_path: &std::path::Path,
+    pre_snapshot: Option<&JoinInviteExpectedPrimary>,
+    confirmed_dead_primary: bool,
+    current: Option<&crate::config::AgentConfig>,
+) -> anyhow::Result<()> {
+    let Some((was_guest, expected_snap)) = pre_snapshot else {
+        return Ok(());
+    };
+    if *was_guest || expected_snap.0 || confirmed_dead_primary {
+        return Ok(());
+    }
+    match current {
+        Some(cur) if cur.primary_identity_snapshot() == *expected_snap => Ok(()),
+        Some(_) => anyhow::bail!(
+            "primary enrollment in {} changed concurrently while invitation acceptance was in flight; refusing to write",
+            config_path.display()
+        ),
+        None => anyhow::bail!(
+            "existing primary enrollment in {} disappeared concurrently while invitation acceptance was in flight; refusing to write",
+            config_path.display()
+        ),
+    }
+}
+
 /// Redeem and apply a temporary invitation against `config_path` (used by both
 /// LocalAPI `Request::JoinInvite` and the offline `meshharbord join` fallback).
 ///
@@ -9707,8 +9834,12 @@ pub async fn join_invite_at_config(
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        crate::config::read_if_present(&config_path.to_path_buf())
+        crate::config::read_strict_if_present(config_path)
+            .context("reading existing config before joining invitation")?
     };
+    let pre_snapshot: Option<JoinInviteExpectedPrimary> = existing
+        .as_ref()
+        .map(|c| (c.is_guest_only(), c.primary_identity_snapshot()));
     let allow_plaintext = existing.as_ref().is_some_and(|c| c.allow_plaintext_server);
     let raw_server = match (
         server_override.map(str::trim).filter(|s| !s.is_empty()),
@@ -9755,7 +9886,10 @@ pub async fn join_invite_at_config(
     // renewal or promotion): probe the server authoritatively first, and defer
     // actual retirement until AFTER the new invitation has been redeemed and
     // enrolled cleanly.
-    if let Some(cfg) = existing.as_ref().filter(|c| !c.is_standby()) {
+    if let Some(cfg) = existing
+        .as_ref()
+        .filter(|c| !c.is_standby() && !c.is_guest_only())
+    {
         let now_ms = unix_now_ms() as i64;
         let primary_marker = markers
             .get(&cfg.agent_id)
@@ -9890,7 +10024,7 @@ pub async fn join_invite_at_config(
     };
 
     let mut needs_restart = false;
-    let (agent_id, spawned_secondary, fresh_primary) = {
+    let (agent_id, spawned_secondary, fresh_primary, prior_guest) = {
         // Hold `write_lock` AND the cross-process config file lock across
         // in-memory dead-enrollment retirement + temporary marker write +
         // replacement save + history append so `temporary.json` is ALWAYS
@@ -9900,9 +10034,16 @@ pub async fn join_invite_at_config(
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let (agent_id, spawned_secondary, is_fresh_primary, set_needs_restart, had_retired) =
-            device_invite::with_config_lock(config_path, || -> anyhow::Result<_> {
-                let mut current = crate::config::read_if_present(&config_path.to_path_buf());
+        let (
+            agent_id,
+            spawned_secondary,
+            is_fresh_primary,
+            set_needs_restart,
+            had_retired,
+            prior_guest,
+        ) = device_invite::with_config_lock(config_path, || -> anyhow::Result<_> {
+                let mut current = crate::config::read_strict_if_present(config_path)
+                    .context("re-reading config under lock before saving invitation")?;
                 let mut retired: Vec<(String, bool)> = Vec::new();
                 // Helper: remove a confirmed-dead enrollment IN MEMORY only if
                 // its exact `(agent_id, agent_token)` still matches `current`.
@@ -9970,6 +10111,22 @@ pub async fn join_invite_at_config(
                     retire_in_memory(dead_aid, dead_tok, dead_primary);
                 }
 
+                validate_join_invite_locked_primary(
+                    config_path,
+                    pre_snapshot.as_ref(),
+                    confirmed_dead_primary.is_some(),
+                    current.as_ref(),
+                )?;
+
+                let prior_guest = if fresh_enrollment.is_some() {
+                    current
+                        .as_ref()
+                        .filter(|c| c.is_guest_only())
+                        .map(|c| (c.server_url.clone(), c.agent_token.clone()))
+                } else {
+                    None
+                };
+
                 let (
                     agent_id,
                     primary,
@@ -9979,7 +10136,9 @@ pub async fn join_invite_at_config(
                     set_needs_restart,
                 ) = if let Some(fresh) = fresh_enrollment {
                     let enrolled_aid = fresh.agent_id.clone();
-                    let had_existing_enrollment = current.as_ref().is_some_and(|c| !c.is_standby());
+                    let had_existing_enrollment = current
+                        .as_ref()
+                        .is_some_and(|c| !c.is_standby() && !c.is_guest_only());
                     let (mut cfg, _outcome) =
                         crate::enrollment::apply_enrollment(current, fresh, None, false)?;
                     if !had_existing_enrollment {
@@ -10050,6 +10209,7 @@ pub async fn join_invite_at_config(
                     is_fresh_primary,
                     set_needs_restart,
                     had_retired,
+                    prior_guest,
                 ))
             })?;
 
@@ -10059,8 +10219,24 @@ pub async fn join_invite_at_config(
         if had_retired {
             cleared_stale_local = true;
         }
-        (agent_id, spawned_secondary, is_fresh_primary)
+        (agent_id, spawned_secondary, is_fresh_primary, prior_guest)
     };
+
+    // P1 #3 — Because invitation enrollments mint a fresh random `machine_id`,
+    // server-side retirement by incoming `machine_id` cannot match the prior
+    // Guest row. Retire the prior Guest row best-effort AFTER the new
+    // invitation config is atomically persisted on disk, and prune any retired
+    // Guest `.receive_only` disk markers so the replacement daemon starts clean.
+    if let Some((guest_server, guest_token)) = prior_guest {
+        #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+        crate::overlay_cache::reconcile_receive_only_markers_from_config(config_path);
+        if let Err(e) = crate::enrollment::self_unenroll(&guest_server, &guest_token).await {
+            tracing::debug!(
+                error = %e,
+                "join_invite: best-effort self-unenroll of prior guest row did not succeed"
+            );
+        }
+    }
 
     if !fresh_primary {
         link_history_for_config(config_path).await;
@@ -12666,6 +12842,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guest_status_reports_is_guest_true_connected_and_not_personal_enrolled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "guest-host".into();
+        cfg.agent_id = "682300000000000000000091".into();
+        cfg.tenant_id = "6823000000000000000000aa".into();
+        cfg.agent_token = "guest-tok-live".into();
+        cfg.guest_enrollment = true;
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let consent = crate::consent::ConsentBroker::new(
+            crate::consent::Mode::AutoGrant,
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let state = DaemonState::new(
+            cfg.agent_id.clone(),
+            cfg.machine_name.clone(),
+            DaemonMode::Service,
+            Some(cfg.tenant_id.clone()),
+            Arc::new(AtomicBool::new(true)),
+            ov_rx,
+            consent,
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            RttCache::default(),
+        )
+        .with_startup_config_generation(cfg.primary_config_generation())
+        .with_config_persist(cfg_path, Arc::new(tokio::sync::Mutex::new(())))
+        .with_guest_enrollment(cfg.is_guest_only());
+
+        let st = state.status();
+        assert!(st.is_guest);
+        assert!(st.connected);
+        assert_eq!(st.personal_enrolled, Some(false));
+        assert_eq!(st.node_id, cfg.agent_id);
+
+        match state.invitations_list().await {
+            Response::Invitations(info) => {
+                assert!(
+                    !info.own_account,
+                    "guest enrollment must not report own_account=true"
+                );
+                assert!(info.grants.is_empty());
+            }
+            other => panic!("expected Invitations, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn join_invite_at_config_from_guest_only_replaces_guest_primary() {
+        use meshharbor_node_core::device_invite;
+        use meshharbor_remote_control::models::DeviceAccessFeatures;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let mut guest = crate::config::test_fixture();
+        guest.server_url = server_url.clone();
+        guest.tenant_id = "tid-guest-auto".into();
+        guest.agent_id = "aid-guest-auto".into();
+        guest.agent_token = "tok-guest-auto".into();
+        guest.machine_name = "guest-box".into();
+        guest.allow_plaintext_server = true;
+        guest.guest_enrollment = true;
+        guest.ssh_enabled = true;
+        crate::config::save(&cfg_path, &guest).unwrap();
+
+        let unenroll_auth = Arc::new(Mutex::new(None::<String>));
+        let unenroll_auth_srv = unenroll_auth.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) =
+                    if first_line.starts_with("POST /api/native/device-invite/preview") {
+                        (
+                            "200 OK",
+                            r#"{"inviter":"Alice","org":"Acme","tenant_id":"tid-invite","access_until_ms":9999999999999,"features_supported":true}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/native/device-invite/redeem") {
+                        (
+                            "200 OK",
+                            r#"{"invite_id":"abcdef0123456789abcdef02","device_proof":"proof-1","enrollment_token":"enroll-tok-inv","tenant_id":"tid-invite","inviter":"Alice","org":"Acme","access_until_ms":9999999999999,"attached":false,"features":{"desktop_view":true,"desktop_control":false,"clipboard":false,"files":false,"ssh":false,"exec":false,"network":false},"features_revision":1}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/agent/enroll") {
+                        (
+                            "200 OK",
+                            r#"{"agent_id":"aid-invite-new","tenant_id":"tid-invite","agent_token":"tok-invite-new","ephemeral":false,"personal_device":false}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /api/agent/self/unenroll") {
+                        let auth = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("authorization")
+                                    .then(|| v.trim().to_string())
+                            });
+                        *unenroll_auth_srv.lock().unwrap() = auth;
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let selected = DeviceAccessFeatures {
+            desktop_view: true,
+            desktop_control: false,
+            clipboard: false,
+            files: false,
+            ssh: false,
+            exec: false,
+            network: false,
+        };
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let outcome = join_invite_at_config(
+            &cfg_path,
+            Some(&lock),
+            "1234-5678",
+            None,
+            selected,
+            Some(&server_url),
+            true,
+        )
+        .await
+        .unwrap();
+        server_task.abort();
+
+        assert_eq!(
+            unenroll_auth.lock().unwrap().as_deref(),
+            Some("Bearer tok-guest-auto"),
+            "Guest -> Invite transition must call /api/agent/self/unenroll with the prior Guest token"
+        );
+
+        assert!(outcome.fresh_primary);
+        assert!(outcome.needs_restart);
+        assert_eq!(outcome.agent_id, "aid-invite-new");
+
+        let after = crate::config::load(&cfg_path).unwrap();
+        assert!(!after.guest_enrollment);
+        assert!(!after.guest_revoked);
+        assert_eq!(after.agent_id, "aid-invite-new");
+        assert_eq!(after.tenant_id, "tid-invite");
+        assert!(
+            after.orgs.is_empty(),
+            "invitation join on Guest must replace Guest primary cleanly"
+        );
+        assert!(
+            !after.ssh_enabled,
+            "invitation features must override Guest's ssh_enabled=true"
+        );
+        assert!(after.overlay_enabled);
+        let markers = device_invite::read_markers(&cfg_path);
+        assert!(markers.contains_key("aid-invite-new"));
+    }
+
+    #[tokio::test]
     async fn sign_out_personal_c_to_a_enters_standby_removes_prev_and_is_idempotent() {
         let _adm_guard = ReloadAdmissionGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
@@ -12742,6 +13097,14 @@ mod tests {
         assert!(after.overlay_exit_node.is_none());
         assert!(after.name_sync.is_none());
         assert!(!after.ephemeral);
+        assert!(
+            after.guest_revoked,
+            "explicit sign-out must mark guest_revoked=true so standby stays quiet across restart"
+        );
+        assert!(
+            !crate::guest_enroll::should_auto_enroll_with_env(&after, &cfg_path, false),
+            "signed-out standby config must not auto-enroll as Guest"
+        );
 
         // Second call is idempotent and does not request another restart.
         match state.sign_out_personal(None, None, None).await {
@@ -17812,5 +18175,250 @@ mod tests {
         crate::overlay_cache::clear_receive_only_for_org(&cfg_path, &org_key);
         assert!(!state.is_receive_only());
         assert_eq!(state.peers().len(), 1);
+    }
+
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    #[tokio::test]
+    async fn live_receive_only_guest_daemon_allows_join_invite_while_blocking_outbound() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let guest_tenant = format!("tid-guest-live-{}", meshharbor_id::ObjectId::new().to_hex());
+        let guest_agent = "507f1f77bcf86cd799439088".to_string();
+        let guest_org_key =
+            crate::config::AgentConfig::runtime_org_key(&guest_tenant, &guest_agent);
+
+        let mut guest = crate::config::test_fixture();
+        guest.server_url = server_url.clone();
+        guest.tenant_id = guest_tenant.clone();
+        guest.agent_id = guest_agent.clone();
+        guest.agent_token = "tok-guest-live-ro".into();
+        guest.machine_name = "guest-ro-box".into();
+        guest.allow_plaintext_server = true;
+        guest.guest_enrollment = true;
+        guest.ssh_enabled = true;
+        guest.exec_enabled = true;
+        guest.overlay_enabled = true;
+        crate::config::save(&cfg_path, &guest).unwrap();
+
+        let unenroll_auth = Arc::new(Mutex::new(None::<String>));
+        let unenroll_auth_srv = unenroll_auth.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line
+                    .starts_with("POST /api/native/device-invite/preview")
+                {
+                    (
+                        "200 OK",
+                        r#"{"inviter":"Bob","org":"Lab","tenant_id":"tid-invite-live","access_until_ms":9999999999999,"features_supported":true}"#
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/native/device-invite/redeem") {
+                    (
+                        "200 OK",
+                        r#"{"invite_id":"abcdef0123456789abcdef99","device_proof":"proof-live","enrollment_token":"enroll-tok-live","tenant_id":"tid-invite-live","inviter":"Bob","org":"Lab","access_until_ms":9999999999999,"attached":false,"features":{"desktop_view":true,"desktop_control":false,"clipboard":false,"files":false,"ssh":false,"exec":false,"network":false},"features_revision":1}"#
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/agent/enroll") {
+                    (
+                        "200 OK",
+                        r#"{"agent_id":"507f1f77bcf86cd799439099","tenant_id":"tid-invite-live","agent_token":"tok-invite-live","ephemeral":false,"personal_device":false}"#
+                            .to_string(),
+                    )
+                } else if first_line.starts_with("POST /api/agent/self/unenroll") {
+                    let auth = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    });
+                    *unenroll_auth_srv.lock().unwrap() = auth;
+                    ("200 OK", r#"{"ok":true}"#.to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let connected = Arc::new(AtomicBool::new(true));
+        let (_overlay_tx, overlay_rx) = watch::channel(OverlayView::default());
+        let state = Arc::new(
+            DaemonState::new(
+                guest_agent.clone(),
+                "guest-ro-box".into(),
+                DaemonMode::Service,
+                Some(guest_tenant.clone()),
+                connected,
+                overlay_rx,
+                consent_broker("guest-ro-join-invite"),
+                None,
+                crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                RttCache::default(),
+            )
+            .with_config_persist(cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+            .with_guest_enrollment(true),
+        );
+
+        // Engage ReceiveOnly containment exactly as live signaling does for Guests.
+        crate::p2pctl::set_org_receive_only(&guest_org_key, true);
+        crate::overlay_cache::purge_and_suspend_receive_only(
+            &cfg_path,
+            &guest_org_key,
+            &guest_tenant,
+        );
+        assert!(state.is_receive_only());
+        assert!(state.is_guest_only());
+
+        // Drive real LocalAPI wire dispatch over duplex stream with an
+        // authorized local admin/console peer.
+        let (client, server_side) = tokio::io::duplex(64 * 1024);
+        let dyn_state: Arc<dyn LocalApiState> = state.clone();
+        let peer = tunnel_core::localapi::ClientPeer {
+            uid: Some(0),
+            elevated: Some(true),
+            ..tunnel_core::localapi::ClientPeer::UNKNOWN
+        };
+        let serve_task = tokio::spawn(async move {
+            let _ = tunnel_core::localapi::serve_connection_as(
+                server_side,
+                dyn_state.as_ref(),
+                peer,
+            )
+            .await;
+        });
+
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut lines = BufReader::new(rd).lines();
+
+        // 1. Outbound verbs remain strictly blocked by ReceiveOnly containment.
+        let exec_req = serde_json::to_string(&tunnel_core::localapi::Request::ExecRemote {
+            node: "prod".into(),
+            shell: "sh".into(),
+            command: "id".into(),
+            timeout_ms: 1000,
+            two_factor_code: None,
+        })
+        .unwrap();
+        wr.write_all(format!("{exec_req}\n").as_bytes()).await.unwrap();
+        wr.flush().await.unwrap();
+        let exec_resp: Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        match exec_resp {
+            Response::Error { message } => assert!(
+                message.contains(tunnel_core::localapi::RECEIVE_ONLY_ERROR_CODE),
+                "outbound exec must stay blocked on ReceiveOnly Guest: {message}"
+            ),
+            other => panic!("expected receive-only refusal for ExecRemote, got {other:?}"),
+        }
+
+        // 2. JoinInvite succeeds over LocalAPI on the live ReceiveOnly Guest daemon!
+        let join_req = serde_json::to_string(&tunnel_core::localapi::Request::JoinInvite {
+            code: "1234-5678".into(),
+            device_name: None,
+            features: Some(serde_json::json!({"desktop_view": true})),
+            server: Some(server_url.clone()),
+        })
+        .unwrap();
+        wr.write_all(format!("{join_req}\n").as_bytes()).await.unwrap();
+        wr.flush().await.unwrap();
+        let join_resp: Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        match join_resp {
+            Response::JoinInviteResult(res) => {
+                assert_eq!(res.agent_id, "507f1f77bcf86cd799439099");
+                assert!(res.restart_needed, "Guest -> Invite must request reload");
+            }
+            other => panic!("expected JoinInviteResult on ReceiveOnly Guest, got {other:?}"),
+        }
+
+        drop(wr);
+        drop(lines);
+        let _ = serve_task.await;
+        server_task.abort();
+
+        // Clean up process-global p2pctl test state.
+        crate::p2pctl::set_org_receive_only(&guest_org_key, false);
+
+        assert_eq!(
+            unenroll_auth.lock().unwrap().as_deref(),
+            Some("Bearer tok-guest-live-ro"),
+            "live ReceiveOnly Guest -> Invite must retire the prior Guest row"
+        );
+        let saved = crate::config::load(&cfg_path).unwrap();
+        assert!(!saved.guest_enrollment);
+        assert!(!saved.guest_revoked);
+        assert_eq!(saved.agent_id, "507f1f77bcf86cd799439099");
+        assert_eq!(saved.tenant_id, "tid-invite-live");
+        assert!(
+            !crate::overlay_cache::is_any_receive_only(&cfg_path),
+            "retired Guest .receive_only marker on disk must be reconciled after Guest -> Invite"
+        );
+    }
+
+    #[test]
+    fn validate_join_invite_locked_primary_rejects_concurrent_signout_or_replacement() {
+        let p = std::path::Path::new("/tmp/join-invite-guard.toml");
+
+        let mut primary_a = crate::config::test_fixture();
+        primary_a.server_url = "https://a.example".into();
+        primary_a.agent_id = "aid-personal-a".into();
+        primary_a.agent_token = "tok-personal-a".into();
+
+        let mut primary_b = primary_a.clone();
+        primary_b.agent_token = "tok-personal-b".into();
+
+        let mut standby = primary_a.clone();
+        standby.clear_for_standby();
+
+        let mut guest = primary_a.clone();
+        guest.guest_enrollment = true;
+
+        let snap_primary_a = (false, primary_a.primary_identity_snapshot());
+        // Unchanged permanent primary -> allowed.
+        assert!(
+            validate_join_invite_locked_primary(p, Some(&snap_primary_a), false, Some(&primary_a))
+                .is_ok()
+        );
+        // Concurrent sign-out to standby -> rejected.
+        assert!(
+            validate_join_invite_locked_primary(p, Some(&snap_primary_a), false, Some(&standby))
+                .is_err()
+        );
+        // Concurrent config deletion -> rejected.
+        assert!(
+            validate_join_invite_locked_primary(p, Some(&snap_primary_a), false, None).is_err()
+        );
+        // Concurrent token/account replacement -> rejected.
+        assert!(
+            validate_join_invite_locked_primary(p, Some(&snap_primary_a), false, Some(&primary_b))
+                .is_err()
+        );
+        // Explicitly confirmed dead temporary primary retired -> allowed.
+        assert!(validate_join_invite_locked_primary(p, Some(&snap_primary_a), true, None).is_ok());
+        // Pre-HTTP Guest or Standby or absent -> allowed.
+        let snap_guest = (true, guest.primary_identity_snapshot());
+        assert!(
+            validate_join_invite_locked_primary(p, Some(&snap_guest), false, Some(&standby))
+                .is_ok()
+        );
+        assert!(validate_join_invite_locked_primary(p, None, false, Some(&primary_a)).is_ok());
     }
 }

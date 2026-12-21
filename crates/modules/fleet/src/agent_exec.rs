@@ -411,6 +411,9 @@ async fn authorize_target(
         state, agent_id, caller.user_id, caller.origin_agent_id,
     )
     .await;
+    if agent.is_guest && !is_padmin {
+        return Err(ExecDenyReason::CallerNotAllowed);
+    }
     if !is_padmin && !grants::authority_tenant(&state.core, tenant_id, caller.user_id)
         .is_ok_and(|home| home == tenant_id)
     {
@@ -1138,10 +1141,13 @@ pub async fn exec_bulk(
         // silently paginating here would make "--all" quietly mean "the first
         // 20 devices", which is exactly the kind of unannounced cap that
         // makes a sweep look complete when it isn't.
+        let is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
         let page = state
             .agents
-            .list_for_tenant(
+            .list_for_tenant_filtered_guests(
                 tid,
+                None,
+                is_padmin,
                 &PaginationParams {
                     page: 1,
                     per_page: (MAX_BULK_TARGETS + 1) as u64,

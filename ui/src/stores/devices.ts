@@ -22,7 +22,7 @@ import type { InviteWindow } from '@/utils/inviteWindow'
 
 export type DevicePresence = 'online' | 'stale' | 'offline'
 export type DevicePresenceFilter = 'online' | 'stale' | 'offline' | 'unhealthy'
-export type DeviceAccessFilter = 'owned' | 'invited' | 'ephemeral'
+export type DeviceAccessFilter = 'owned' | 'guest' | 'invited' | 'ephemeral'
 export type DeviceOsFilter = 'linux' | 'windows' | 'macos' | 'android' | 'ios'
 export type DeviceRoleFilter =
   | 'vpn_exit'
@@ -32,6 +32,7 @@ export type DeviceRoleFilter =
   | 'gpu'
   | 'overlay'
   | 'no_overlay'
+  | 'management'
 export type DeviceVersionStateFilter = 'outdated' | 'current'
 
 export interface DeviceOwnerFacet {
@@ -54,6 +55,7 @@ export interface DeviceListFacets {
   stale: number
   offline: number
   owned: number
+  guest?: number
   invited: number
   ephemeral: number
   vpn_nodes: number
@@ -61,6 +63,7 @@ export interface DeviceListFacets {
   vpn_entries: number
   relay_nodes: number
   gpu_servers: number
+  management_devices?: number
   outdated: number
   with_overlay: number
   without_overlay: number
@@ -68,6 +71,8 @@ export interface DeviceListFacets {
   country_counts: FacetBucket[]
   zone_counts: FacetBucket[]
   tag_counts: FacetBucket[]
+  /** Optional bucketed access counts (e.g. `{ value: 'guest', count }`) returned when Guest devices exist. */
+  access?: FacetBucket[]
 }
 
 export interface DeviceRow {
@@ -133,6 +138,10 @@ export interface DeviceRow {
   vpn_role?: 'entry' | 'exit' | 'both' | string | null
   is_relay?: boolean
   is_outdated?: boolean
+  /** Super-admin only: true for Guest devices; omitted/false otherwise. */
+  is_guest?: boolean
+  /** True for devices pinned as management devices in `management_domain`; omitted/false otherwise. */
+  is_management_device?: boolean
 }
 
 interface DeviceListResponse {

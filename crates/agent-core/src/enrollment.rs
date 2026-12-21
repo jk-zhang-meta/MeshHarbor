@@ -338,6 +338,8 @@ fn enrolled_config(inputs: EnrollInputs<'_>, server_url: String, body: EnrollRes
         // FR-51 — the server's answer, not the caller's flag: the credential
         // decides what was minted, and the config must not disagree.
         ephemeral: body.ephemeral,
+        guest_enrollment: false,
+        guest_revoked: false,
         encoder_preference: crate::config::EncoderPreferenceChoice::default(),
         update_check_interval_h: None,
         localapi_pipe_pool: None,
@@ -709,7 +711,7 @@ pub fn apply_enrollment(
         return Ok((fresh, EnrollOutcome::FreshPrimary));
     };
 
-    if existing.is_standby() {
+    if existing.is_standby() || existing.is_guest_only() {
         return Ok((
             preserve_operator_config(fresh, existing),
             EnrollOutcome::FreshPrimary,
@@ -880,6 +882,32 @@ pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> Ag
     } else {
         None
     };
+    let upgrading_guest = existing.is_guest_only();
+    let exec_enabled = if upgrading_guest {
+        fresh.exec_enabled
+    } else {
+        existing.exec_enabled
+    };
+    let ssh_enabled = if upgrading_guest {
+        fresh.ssh_enabled || !existing.ssh_authorized_keys.is_empty()
+    } else {
+        existing.ssh_enabled
+    };
+    let overlay_enabled = if upgrading_guest {
+        fresh.overlay_enabled
+    } else {
+        existing.overlay_enabled
+    };
+    let overlay_wg_secret_key = if upgrading_guest {
+        None
+    } else {
+        existing.overlay_wg_secret_key.clone()
+    };
+    let overlay_wg_key_epoch = if upgrading_guest {
+        0
+    } else {
+        existing.overlay_wg_key_epoch
+    };
     AgentConfig {
         server_url: fresh.server_url,
         ws_url: fresh.ws_url,
@@ -889,9 +917,35 @@ pub fn preserve_operator_config(fresh: AgentConfig, existing: AgentConfig) -> Ag
         machine_id: fresh.machine_id,
         machine_name,
         name_sync,
+        guest_enrollment: fresh.guest_enrollment,
+        guest_revoked: fresh.guest_revoked,
+        exec_enabled,
+        ssh_enabled,
+        overlay_enabled,
+        overlay_wg_secret_key,
+        overlay_wg_key_epoch,
         overlay_exit_node,
         config_schema_version: fresh.config_schema_version,
         ..existing
+    }
+}
+
+/// Return `Some((prior_server_url, prior_agent_token))` when replacing an
+/// active Guest-only primary with `fresh` where EITHER `machine_id` OR
+/// normalized `server_url` differs (so the destination server cannot
+/// auto-retire the prior Guest row by matching `machine_id`).
+pub fn orphan_guest_to_unenroll(
+    prior: Option<&AgentConfig>,
+    fresh: &AgentConfig,
+) -> Option<(String, String)> {
+    let old = prior.filter(|c| c.is_guest_only())?;
+    let same_mid = !old.machine_id.trim().is_empty() && old.machine_id == fresh.machine_id;
+    let same_server = normalize_server_url(&old.server_url)
+        .eq_ignore_ascii_case(&normalize_server_url(&fresh.server_url));
+    if same_mid && same_server {
+        None
+    } else {
+        Some((old.server_url.clone(), old.agent_token.clone()))
     }
 }
 
@@ -932,7 +986,7 @@ pub fn apply_service_install_defaults(cfg: &mut AgentConfig) {
 /// loopback (the integration `TestApp` binds `http://127.0.0.1:<port>`). Forcing
 /// TLS there just breaks the enroll POST with a `wrong version number` SSL error.
 /// A remote host (the production case) is still upgraded.
-fn normalize_server_url(raw: &str) -> String {
+pub fn normalize_server_url(raw: &str) -> String {
     // FR-101 P1b — the same rule every reader of a server URL applies now
     // (`meshharbor_remote_control::server_url`), which reads the URL as
     // reqwest will: `HTTP:meshharbor.itachi.fans` is plaintext too. No plaintext escape
@@ -1681,5 +1735,86 @@ mod tests {
         assert_eq!(entry.agent_id, "aid-invite");
         assert_eq!(entry.machine_id.as_deref(), Some("mid-invite"));
         assert!(cfg.validate_orgs().is_empty(), "{:?}", cfg.validate_orgs());
+    }
+
+    #[test]
+    fn apply_enrollment_from_guest_only_replaces_primary_and_clears_guest_flags() {
+        let mut guest = crate::config::test_fixture();
+        guest.server_url = "https://mh.example".into();
+        guest.tenant_id = "guest-tenant".into();
+        guest.agent_id = "guest-aid".into();
+        guest.agent_token = "guest-tok".into();
+        guest.guest_enrollment = true;
+        guest.ssh_enabled = true;
+        guest.ssh_host_key = Some("-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n".into());
+        guest.exec_enabled = true;
+        guest.overlay_enabled = true;
+        guest.overlay_wg_secret_key = Some("guest-wg-key".into());
+        guest.overlay_wg_key_epoch = 2;
+        assert!(guest.is_guest_only());
+
+        // Personal account login: replaces primary, clears guest_enrollment,
+        // preserves SSH host key, resets Guest WG keypair, and applies personal defaults.
+        let mut personal = fresh_for("https://mh.example", "user-tenant", "user-tok");
+        personal.ssh_enabled = true;
+        personal.exec_enabled = true;
+        let (merged, outcome) =
+            apply_enrollment(Some(guest.clone()), personal, None, false).unwrap();
+        assert_eq!(outcome, EnrollOutcome::FreshPrimary);
+        assert_eq!(merged.tenant_id, "user-tenant");
+        assert_eq!(merged.agent_token, "user-tok");
+        assert!(merged.orgs.is_empty());
+        assert!(!merged.guest_enrollment);
+        assert!(!merged.guest_revoked);
+        assert!(merged.ssh_enabled);
+        assert!(merged.exec_enabled);
+        assert!(merged.overlay_wg_secret_key.is_none());
+        assert_eq!(merged.overlay_wg_key_epoch, 0);
+        assert_eq!(merged.ssh_host_key, guest.ssh_host_key);
+
+        // Ordinary org enrollment (non-personal): replaces primary, clears
+        // guest_enrollment, and does NOT silently inherit Guest's ssh/exec/overlay=true.
+        let mut org_enroll = fresh_for("https://mh.example", "org-tenant", "org-tok");
+        org_enroll.ssh_enabled = false;
+        org_enroll.exec_enabled = false;
+        org_enroll.overlay_enabled = false;
+        let (merged_org, outcome_org) =
+            apply_enrollment(Some(guest.clone()), org_enroll, None, false).unwrap();
+        assert_eq!(outcome_org, EnrollOutcome::FreshPrimary);
+        assert_eq!(merged_org.tenant_id, "org-tenant");
+        assert!(merged_org.orgs.is_empty());
+        assert!(!merged_org.guest_enrollment);
+        assert!(!merged_org.ssh_enabled);
+        assert!(!merged_org.exec_enabled);
+        assert!(!merged_org.overlay_enabled);
+
+        // Cross-server or distinct-machine_id Guest replacement returns orphan to unenroll.
+        let same_srv_same_mid = fresh_for("https://mh.example/", "user-tenant", "user-tok");
+        assert_eq!(
+            orphan_guest_to_unenroll(Some(&guest), &same_srv_same_mid),
+            None
+        );
+        let other_srv_same_mid = fresh_for("https://other.example", "user-tenant", "user-tok");
+        assert_eq!(
+            orphan_guest_to_unenroll(Some(&guest), &other_srv_same_mid),
+            Some(("https://mh.example".into(), "guest-tok".into()))
+        );
+        let mut same_srv_diff_mid = fresh_for("https://mh.example", "user-tenant", "user-tok");
+        same_srv_diff_mid.machine_id = "different-mid".into();
+        assert_eq!(
+            orphan_guest_to_unenroll(Some(&guest), &same_srv_diff_mid),
+            Some(("https://mh.example".into(), "guest-tok".into()))
+        );
+
+        // Revoked standby config cleared on explicit user enrollment.
+        let mut revoked = crate::config::test_fixture();
+        revoked.clear_for_standby();
+        revoked.guest_revoked = true;
+        let fresh = fresh_for("https://mh.example", "user-tenant", "user-tok-2");
+        let (reclaimed, outcome_reclaimed) =
+            apply_enrollment(Some(revoked), fresh, None, false).unwrap();
+        assert_eq!(outcome_reclaimed, EnrollOutcome::FreshPrimary);
+        assert!(!reclaimed.guest_enrollment);
+        assert!(!reclaimed.guest_revoked);
     }
 }

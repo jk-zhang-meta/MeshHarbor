@@ -1337,6 +1337,9 @@ async fn resolve_session_authz_with_origin(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
+    if agent.is_guest && !is_padmin {
+        return Err(grant_sessions::DENIED.into());
+    }
 
     // 0.5.0 — Admin silent monitoring (watch + optional takeover of an active
     // remote control session). Requires org ADMINISTRATOR or both
@@ -1677,6 +1680,9 @@ async fn resolve_file_child_policy_snapshot(
                 tenant.security_revision(),
                 agent.access_policy_revision(),
             );
+        }
+        if agent.is_guest {
+            return None;
         }
         if tenant.settings.rc_session.files == RcFeaturePolicy::Off {
             return None;
@@ -2048,7 +2054,13 @@ pub(crate) async fn resume_gate(
             None
         },
     };
-    if managed || agent.owner_user_id == controller_user_id {
+    if managed {
+        return allow;
+    }
+    if agent.is_guest {
+        return ResumeGate::Deny(grant_sessions::DENIED.into());
+    }
+    if agent.owner_user_id == controller_user_id {
         return allow;
     }
     // A temporary device: only the people its invitation allows, as at a

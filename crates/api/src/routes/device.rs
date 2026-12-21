@@ -74,13 +74,13 @@ pub struct DeviceListQuery {
     /// `online` | `stale` | `offline` | `unhealthy` (`stale` or `offline`).
     #[serde(default)]
     pub presence: Option<String>,
-    /// `owned` | `invited` | `ephemeral`.
+    /// `owned` | `guest` | `invited` | `ephemeral`.
     #[serde(default)]
     pub access: Option<String>,
     /// `linux` | `windows` | `macos` | `android` | `ios` (case-insensitive).
     #[serde(default)]
     pub os: Option<String>,
-    /// `vpn_exit` | `vpn_entry` | `vpn` | `relay` | `gpu` | `overlay` | `no_overlay`.
+    /// `vpn_exit` | `vpn_entry` | `vpn` | `relay` | `gpu` | `management` | `overlay` | `no_overlay`.
     #[serde(default)]
     pub role: Option<String>,
     /// `outdated` | `current` (semver comparison against server `CARGO_PKG_VERSION`).
@@ -230,6 +230,12 @@ pub struct DeviceRow {
     pub gpu_server: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_outdated: bool,
+    /// Super-admin only: true for auto-enrolled fresh Guest devices; omitted otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_guest: bool,
+    /// True for devices pinned as management devices in `management_domain`; omitted otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_management_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_inventory: Option<meshharbor_remote_control::gpu::GpuInventory>,
 }
@@ -482,7 +488,7 @@ pub async fn list_devices(
     let mut zones_by_tenant: HashMap<ObjectId, Vec<NetworkZone>> = HashMap::new();
     let mut dns_domain_by_tenant: HashMap<ObjectId, String> = HashMap::new();
 
-    let (agents, clients, nodes, mut invites): (
+    let (mut agents, clients, nodes, mut invites): (
         Vec<Agent>,
         Vec<TunnelClient>,
         Vec<OverlayNode>,
@@ -636,6 +642,15 @@ pub async fn list_devices(
         (agents, clients, nodes, invites)
     };
 
+    // Hide Guest agents from non-platform-admins (super-admin platform view only).
+    agents.retain(|a| !a.is_guest || is_padmin);
+
+    // Resolve pinned management devices across all visible active tenants.
+    let mut management_device_ids: HashSet<ObjectId> = HashSet::new();
+    for tenant in tenants_by_id.values() {
+        management_device_ids.extend(management_device_ids_for_tenant(&state.core, tenant));
+    }
+
     // Platform-admin cross-tenant view only: load active (unrevoked, unexpired)
     // device share grants in ONE batched query so Account Filter includes devices
     // actively shared to a user. Non-admins never receive share annotations.
@@ -711,6 +726,7 @@ pub async fn list_devices(
         let dns_domain = dns_domain_by_tenant.get(&row_tid).map(String::as_str);
         let mut row = agent_row(fleet, zones, a, presence, is_online, node, dns_domain);
         row.invite = aid.and_then(|i| invites.remove(&i));
+        row.is_management_device = aid.is_some_and(|i| management_device_ids.contains(&i));
         if let Some(recipients) = aid.and_then(|i| share_recipients_by_device.get(&i)) {
             row.shared_with_user_ids = recipients.iter().map(ObjectId::to_hex).collect();
         }
@@ -813,6 +829,21 @@ async fn invite_windows_batch(
     }
 }
 
+/// Pinned management device IDs for an active (non-deleted, non-archived)
+/// tenant, shared by both `/api/tenant/{tid}/device` and `/api/agent/self/devices`.
+pub(crate) fn management_device_ids_for_tenant(
+    core: &meshharbor_core::Core,
+    tenant: &meshharbor_db::models::Tenant,
+) -> std::collections::BTreeSet<ObjectId> {
+    if tenant.deleted_at.is_some() || tenant.is_archived {
+        return std::collections::BTreeSet::new();
+    }
+    let Some(tid) = tenant.id else {
+        return std::collections::BTreeSet::new();
+    };
+    meshharbor_core::grants::management_devices_for_active_tenant(core, tid, tenant.owner_id)
+}
+
 /// The tenant's invited devices → their access windows, for the "invited"
 /// badge. A decoration, so a storage failure lists the devices without it
 /// rather than failing the whole listing.
@@ -854,6 +885,7 @@ pub enum PresenceFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessFilter {
     Owned,
+    Guest,
     Invited,
     Ephemeral,
 }
@@ -865,6 +897,7 @@ pub enum RoleFilter {
     Vpn,
     Relay,
     Gpu,
+    Management,
     Overlay,
     NoOverlay,
 }
@@ -992,13 +1025,16 @@ pub fn compute_device_facets(rows: &[DeviceRow]) -> DeviceListFacets {
             AgentPresence::Stale => facets.stale += 1,
             AgentPresence::Offline => facets.offline += 1,
         }
+        if r.is_guest {
+            facets.guest += 1;
+        }
         if r.invite.is_some() {
             facets.invited += 1;
         }
         if r.ephemeral {
             facets.ephemeral += 1;
         }
-        if r.invite.is_none() && !r.ephemeral {
+        if r.invite.is_none() && !r.ephemeral && !r.is_guest {
             facets.owned += 1;
         }
         if let Some(role) = r.vpn_role.as_deref() {
@@ -1015,6 +1051,9 @@ pub fn compute_device_facets(rows: &[DeviceRow]) -> DeviceListFacets {
         }
         if r.gpu_server {
             facets.gpu_servers += 1;
+        }
+        if r.is_management_device {
+            facets.management_devices += 1;
         }
         if r.is_outdated {
             facets.outdated += 1;
@@ -1177,6 +1216,7 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
         None => None,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "owned" => Some(AccessFilter::Owned),
+            "guest" => Some(AccessFilter::Guest),
             "invited" => Some(AccessFilter::Invited),
             "ephemeral" => Some(AccessFilter::Ephemeral),
             _ => return Err(ApiError::BadRequest(format!("Unknown access: {raw}"))),
@@ -1211,6 +1251,7 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
             "vpn" => Some(RoleFilter::Vpn),
             "relay" => Some(RoleFilter::Relay),
             "gpu" => Some(RoleFilter::Gpu),
+            "management" => Some(RoleFilter::Management),
             "overlay" => Some(RoleFilter::Overlay),
             "no_overlay" => Some(RoleFilter::NoOverlay),
             _ => return Err(ApiError::BadRequest(format!("Unknown role: {raw}"))),
@@ -1313,7 +1354,8 @@ fn row_matches_filters(r: &DeviceRow, query: &DeviceQuery) -> bool {
     }
     if let Some(access) = query.access {
         let ok = match access {
-            AccessFilter::Owned => r.invite.is_none() && !r.ephemeral,
+            AccessFilter::Owned => r.invite.is_none() && !r.ephemeral && !r.is_guest,
+            AccessFilter::Guest => r.is_guest,
             AccessFilter::Invited => r.invite.is_some(),
             AccessFilter::Ephemeral => r.ephemeral,
         };
@@ -1333,6 +1375,7 @@ fn row_matches_filters(r: &DeviceRow, query: &DeviceQuery) -> bool {
             RoleFilter::Vpn => r.vpn_role.is_some(),
             RoleFilter::Relay => r.is_relay,
             RoleFilter::Gpu => r.gpu_server,
+            RoleFilter::Management => r.is_management_device,
             RoleFilter::Overlay => r.overlay_ip.is_some(),
             RoleFilter::NoOverlay => r.overlay_ip.is_none(),
         };
@@ -1554,6 +1597,8 @@ pub(crate) fn agent_row(
         is_relay,
         gpu_server: a.gpu_server,
         is_outdated,
+        is_guest: a.is_guest,
+        is_management_device: false,
         gpu_inventory: a.gpu_inventory,
     }
 }
@@ -1644,6 +1689,8 @@ pub(crate) fn client_row(
         is_relay: false,
         gpu_server: false,
         is_outdated,
+        is_guest: false,
+        is_management_device: false,
         gpu_inventory: None,
     }
 }
@@ -1837,6 +1884,8 @@ mod tests {
             is_relay: false,
             gpu_server: false,
             is_outdated: false,
+            is_guest: false,
+            is_management_device: false,
             gpu_inventory: None,
         }
     }
@@ -2312,6 +2361,69 @@ mod tests {
             json.get("shared_with_user_ids").is_none(),
             "empty shared_with_user_ids must be omitted for backwards compatibility"
         );
+        assert!(json.get("is_guest").is_none());
+        assert!(json.get("is_management_device").is_none());
+    }
+
+    #[test]
+    fn guest_access_and_management_role_filters_and_facets_work_accurately() {
+        let mut owned_row = sample_row("d1", "t1", Some("Home"), "u1", None, None);
+        owned_row.is_management_device = true;
+
+        let mut guest_row = sample_row("d2", "t1", Some("Home"), "u1", None, None);
+        guest_row.is_guest = true;
+
+        let mut invited_row = sample_row("d3", "t1", Some("Home"), "u1", None, None);
+        invited_row.invite = Some(InviteWindow {
+            joined_at: "2026-12-20T00:00:00Z".into(),
+            access_until: "2027-01-20T00:00:00Z".into(),
+        });
+
+        let mut ephemeral_row = sample_row("d4", "t1", Some("Home"), "u1", None, None);
+        ephemeral_row.ephemeral = true;
+
+        let guest_json = serde_json::to_value(&guest_row).unwrap();
+        assert_eq!(guest_json["is_guest"], true);
+        let mgmt_json = serde_json::to_value(&owned_row).unwrap();
+        assert_eq!(mgmt_json["is_management_device"], true);
+
+        let all = vec![owned_row, guest_row, invited_row, ephemeral_row];
+        let facets = compute_device_facets(&all);
+        assert_eq!(facets.total, 4);
+        assert_eq!(facets.owned, 1, "guest/invited/ephemeral must not count as owned");
+        assert_eq!(facets.guest, 1);
+        assert_eq!(facets.invited, 1);
+        assert_eq!(facets.ephemeral, 1);
+        assert_eq!(facets.management_devices, 1);
+
+        let q_guest = parse_query(&DeviceListQuery {
+            access: Some("guest".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(q_guest.access, Some(AccessFilter::Guest));
+        let guest_page = apply_query(all.iter().map(clone_row).collect(), &q_guest);
+        assert_eq!(guest_page.total, 1);
+        assert_eq!(guest_page.items[0].id, "d2");
+
+        let q_owned = parse_query(&DeviceListQuery {
+            access: Some("owned".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let owned_page = apply_query(all.iter().map(clone_row).collect(), &q_owned);
+        assert_eq!(owned_page.total, 1);
+        assert_eq!(owned_page.items[0].id, "d1");
+
+        let q_mgmt = parse_query(&DeviceListQuery {
+            role: Some("management".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(q_mgmt.role, Some(RoleFilter::Management));
+        let mgmt_page = apply_query(all.iter().map(clone_row).collect(), &q_mgmt);
+        assert_eq!(mgmt_page.total, 1);
+        assert_eq!(mgmt_page.items[0].id, "d1");
     }
 
     fn clone_row(r: &DeviceRow) -> DeviceRow {
@@ -2365,6 +2477,8 @@ mod tests {
             is_relay: r.is_relay,
             gpu_server: r.gpu_server,
             is_outdated: r.is_outdated,
+            is_guest: r.is_guest,
+            is_management_device: r.is_management_device,
             gpu_inventory: r.gpu_inventory.clone(),
         }
     }

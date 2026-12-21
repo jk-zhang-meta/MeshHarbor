@@ -8,10 +8,10 @@ use chrono::{DateTime, Utc};
 use meshharbor_db::{Database, sqlx};
 use meshharbor_id::ObjectId;
 use meshharbor_remote_control::models::{
-    AccessPolicy, Agent, AgentCaps, AgentStatus, ConfigReport, DesiredConfig, DeviceNameState,
-    DisplayInfo, ExecAnchor, ExecPolicy, ExternalAccessPolicy, InstallInfo, KeepBusyBrief,
-    KeyRotationOutcome, KeyRotationReport, KeyRotationRequest, OsKind, OverlayIdentity,
-    PeerRelayPolicy, SshPolicy, SshServiceEndpoint,
+    AccessPolicy, Agent, AgentCaps, AgentStatus, ConfigReport, ConsentMode, DesiredConfig,
+    DeviceNameState, DisplayInfo, ExecAnchor, ExecPolicy, ExternalAccessPolicy, InstallInfo,
+    KeepBusyBrief, KeyRotationOutcome, KeyRotationReport, KeyRotationRequest, OsKind,
+    OverlayIdentity, PeerRelayPolicy, SshPolicy, SshServiceEndpoint,
 };
 use sqlx::{Row, postgres::PgRow};
 
@@ -22,7 +22,7 @@ use super::base::{
 const AGENT_SELECT_COLS: &str = "\
     id, tenant_id, owner_user_id, enrolled_by, machine_id, \
     name, display_name, name_admin_set, name_sync_revision, name_sync_event_seq, \
-    name_sync, tags, ephemeral, ephemeral_ttl_secs, enroll_key_id, \
+    name_sync, tags, ephemeral, is_guest, ephemeral_ttl_secs, enroll_key_id, \
     enrolled_with_jti, os, arch, arch_emulated, agent_version, \
     companion_version, ssh_host_pubkey, peer_auth_key, agent_token_hash, token_gen, \
     token_exp, access_policy_rev, peer_relay_revision, status, last_seen_at, \
@@ -156,6 +156,33 @@ impl AgentDao {
         agent_token_hash: String,
         install: Option<InstallInfo>,
     ) -> DaoResult<Agent> {
+        Self::create_on(
+            self.db.pool(),
+            tenant_id,
+            owner_user_id,
+            name,
+            machine_id,
+            os,
+            agent_version,
+            agent_token_hash,
+            install,
+        )
+        .await
+    }
+
+    /// Transactional variant of [`Self::create`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        name: String,
+        machine_id: String,
+        os: OsKind,
+        agent_version: String,
+        agent_token_hash: String,
+        install: Option<InstallInfo>,
+    ) -> DaoResult<Agent> {
         let mut agent = Self::new_row(
             tenant_id,
             owner_user_id,
@@ -166,7 +193,7 @@ impl AgentDao {
             agent_token_hash,
             install,
         );
-        let id = self.insert(&agent).await?;
+        let id = Self::insert_on(exec, &agent).await?;
         agent.id = Some(id);
         Ok(agent)
     }
@@ -190,6 +217,35 @@ impl AgentDao {
         ttl_secs: Option<u64>,
         install: Option<InstallInfo>,
     ) -> DaoResult<Agent> {
+        Self::create_ephemeral_on(
+            self.db.pool(),
+            tenant_id,
+            owner_user_id,
+            name,
+            machine_id,
+            os,
+            agent_version,
+            key_id,
+            ttl_secs,
+            install,
+        )
+        .await
+    }
+
+    /// Transactional variant of [`Self::create_ephemeral`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_ephemeral_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        name: String,
+        machine_id: String,
+        os: OsKind,
+        agent_version: String,
+        key_id: ObjectId,
+        ttl_secs: Option<u64>,
+        install: Option<InstallInfo>,
+    ) -> DaoResult<Agent> {
         let mut agent = Self::new_row(
             tenant_id,
             owner_user_id,
@@ -203,13 +259,213 @@ impl AgentDao {
         agent.ephemeral = true;
         agent.ephemeral_ttl_secs = ttl_secs;
         agent.enroll_key_id = Some(key_id);
-        let id = self.insert(&agent).await?;
+        let id = Self::insert_on(exec, &agent).await?;
         agent.id = Some(id);
         Ok(agent)
     }
 
+    /// Create a fresh auto-enrolled Guest device in strict `ReceiveOnly`
+    /// containment (`is_guest = true`, `external_contained = true`,
+    /// `external_exposure_epoch = 1`, `ConsentMode::Auto` for owner/admin).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_guest(
+        &self,
+        agent_id: Option<ObjectId>,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        name: String,
+        machine_id: String,
+        os: OsKind,
+        arch: Option<String>,
+        agent_version: String,
+        agent_token_hash: String,
+        ssh_host_pubkey: Option<String>,
+        install: Option<InstallInfo>,
+    ) -> DaoResult<Agent> {
+        Self::create_guest_on(
+            self.db.pool(),
+            agent_id,
+            tenant_id,
+            owner_user_id,
+            name,
+            machine_id,
+            os,
+            arch,
+            agent_version,
+            agent_token_hash,
+            ssh_host_pubkey,
+            install,
+        )
+        .await
+    }
+
+    /// Transactional variant of [`Self::create_guest`] so fresh-device checks
+    /// and Guest row insertion run atomically under an advisory lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_guest_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        agent_id: Option<ObjectId>,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        name: String,
+        machine_id: String,
+        os: OsKind,
+        arch: Option<String>,
+        agent_version: String,
+        agent_token_hash: String,
+        ssh_host_pubkey: Option<String>,
+        install: Option<InstallInfo>,
+    ) -> DaoResult<Agent> {
+        let mut agent = Self::new_row(
+            tenant_id,
+            owner_user_id,
+            name,
+            machine_id,
+            os,
+            agent_version,
+            agent_token_hash,
+            install,
+        );
+        let now = agent.created_at;
+        agent.id = agent_id;
+        agent.is_guest = true;
+        agent.arch = arch.filter(|s| !s.trim().is_empty());
+        if let Some(pubkey) = ssh_host_pubkey.filter(|s| !s.trim().is_empty()) {
+            agent.ssh_host_pubkey = pubkey;
+        }
+        agent.external_contained = true;
+        agent.external_contained_at = Some(now);
+        agent.external_contained_reason = Some("guest_device".to_string());
+        agent.external_exposure_epoch = 1;
+        agent.access_policy = AccessPolicy {
+            consent_mode: Some(ConsentMode::Auto),
+            prompt_owner: Some(false),
+            ..AccessPolicy::default()
+        };
+        let id = Self::insert_on(exec, &agent).await?;
+        agent.id = Some(id);
+        Ok(agent)
+    }
+
+    /// Returns `true` if ANY active (`deleted_at IS NULL`) agent row exists for
+    /// `machine_id` across ALL tenants (normal, invited, ephemeral, or guest).
+    pub async fn has_active_for_machine_id(&self, machine_id: &str) -> DaoResult<bool> {
+        Self::has_active_for_machine_id_on(self.db.pool(), machine_id).await
+    }
+
+    /// Transactional variant of [`Self::has_active_for_machine_id`].
+    pub async fn has_active_for_machine_id_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        machine_id: &str,
+    ) -> DaoResult<bool> {
+        let trimmed = machine_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE machine_id = $1 AND deleted_at IS NULL)",
+        )
+        .bind(trimmed)
+        .fetch_one(exec)
+        .await
+        .map_err(map_pg_err)
+    }
+
+    /// Acquire the schema-scoped per-`machine_id` transaction advisory lock
+    /// shared across ALL enrollment paths (`guest-enroll`, `enroll_agent`, and
+    /// `enroll_agent_ephemeral`) so concurrent enrollments on the same physical
+    /// machine serialize cleanly.
+    pub async fn lock_machine_enrollment_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        machine_id: &str,
+    ) -> DaoResult<()> {
+        const LOCK_PREFIX: &str = "agent-enroll-machine:";
+        let trimmed = machine_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(
+                 hashtextextended($1 || current_schema()::text || ':' || $2, 0)
+             )",
+        )
+        .bind(LOCK_PREFIX)
+        .bind(trimmed)
+        .execute(exec)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    /// Atomically soft-delete every active (`deleted_at IS NULL`) Guest row for
+    /// `machine_id`, bumping `token_gen` so its old guest JWT is immediately
+    /// invalidated and returning the retired rows so the caller can disconnect
+    /// live sockets and release overlay nodes.
+    pub async fn retire_active_guests_by_machine_id(
+        &self,
+        machine_id: &str,
+    ) -> DaoResult<Vec<Agent>> {
+        Self::retire_active_guests_by_machine_id_on(self.db.pool(), machine_id).await
+    }
+
+    /// Clear the one-shot guest enrollment recovery nonce once a Guest agent
+    /// connects for the first time so its enrollment nonce can never be replayed.
+    pub async fn clear_guest_enroll_nonce(&self, agent_id: ObjectId) -> DaoResult<bool> {
+        let res = sqlx::query(
+            "UPDATE agents \
+             SET guest_enroll_nonce_hash = NULL, \
+                 guest_enroll_nonce_expires_at = NULL \
+             WHERE id = $1 \
+               AND is_guest = TRUE \
+               AND (guest_enroll_nonce_hash IS NOT NULL OR guest_enroll_nonce_expires_at IS NOT NULL)",
+        )
+        .bind(agent_id)
+        .execute(self.db.pool())
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Transactional variant of [`Self::retire_active_guests_by_machine_id`].
+    pub async fn retire_active_guests_by_machine_id_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        machine_id: &str,
+    ) -> DaoResult<Vec<Agent>> {
+        let trimmed = machine_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = meshharbor_id::now_ms_truncated();
+        let sql = format!(
+            "UPDATE agents \
+             SET deleted_at = $2, \
+                 status = 'unenrolled', \
+                 token_gen = token_gen + 1, \
+                 updated_at = $2 \
+             WHERE machine_id = $1 \
+               AND is_guest = TRUE \
+               AND deleted_at IS NULL \
+             RETURNING {AGENT_SELECT_COLS}"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(trimmed)
+            .bind(now)
+            .fetch_all(exec)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_agent).collect()
+    }
+
     /// Insert a fully constructed [`Agent`] row and return its [`ObjectId`].
     pub async fn insert(&self, agent: &Agent) -> DaoResult<ObjectId> {
+        Self::insert_on(self.db.pool(), agent).await
+    }
+
+    /// Transactional variant of [`Self::insert`].
+    pub async fn insert_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        agent: &Agent,
+    ) -> DaoResult<ObjectId> {
         let id = agent.id.unwrap_or_else(ObjectId::new);
         let name_sync_revision = agent.name_sync.as_ref().map_or(0, |s| s.revision);
         let name_sync_event_seq = agent.name_sync.as_ref().map_or(0, |s| s.event_seq);
@@ -289,7 +545,7 @@ impl AgentDao {
             "INSERT INTO agents (\
                 id, tenant_id, owner_user_id, enrolled_by, machine_id, \
                 name, display_name, name_admin_set, name_sync_revision, name_sync_event_seq, \
-                name_sync, tags, ephemeral, ephemeral_ttl_secs, enroll_key_id, \
+                name_sync, tags, ephemeral, is_guest, ephemeral_ttl_secs, enroll_key_id, \
                 enrolled_with_jti, os, arch, arch_emulated, agent_version, \
                 companion_version, ssh_host_pubkey, peer_auth_key, agent_token_hash, token_gen, \
                 token_exp, access_policy_rev, peer_relay_revision, status, last_seen_at, \
@@ -304,18 +560,18 @@ impl AgentDao {
              ) VALUES (\
                 $1, $2, $3, $4, $5, \
                 $6, $7, $8, $9, $10, \
-                $11, $12, $13, $14, $15, \
-                $16, $17, $18, $19, $20, \
-                $21, $22, $23, $24, $25, \
-                $26, $27, $28, $29, $30, \
-                $31, $32, $33, $34, $35, \
-                $36, $37, $38, $39, $40, \
-                $41, $42, $43, $44, $45, \
-                $46, $47, $48, $49, $50, \
-                $51, $52, $53, $54, $55, \
-                $56, $57, $58, $59, $60, \
-                $61, $62, $63, $64, $65, \
-                $66, $67, $68, $69\
+                $11, $12, $13, $14, $15, $16, \
+                $17, $18, $19, $20, $21, \
+                $22, $23, $24, $25, $26, \
+                $27, $28, $29, $30, $31, \
+                $32, $33, $34, $35, $36, \
+                $37, $38, $39, $40, $41, \
+                $42, $43, $44, $45, $46, \
+                $47, $48, $49, $50, $51, \
+                $52, $53, $54, $55, $56, \
+                $57, $58, $59, $60, $61, \
+                $62, $63, $64, $65, $66, \
+                $67, $68, $69, $70\
              )",
         )
         .bind(id)
@@ -331,6 +587,7 @@ impl AgentDao {
         .bind(name_sync_json)
         .bind(&agent.tags)
         .bind(agent.ephemeral)
+        .bind(agent.is_guest)
         .bind(ephemeral_ttl_secs)
         .bind(agent.enroll_key_id)
         .bind(agent.enrolled_with_jti.as_deref())
@@ -387,7 +644,7 @@ impl AgentDao {
         .bind(agent.created_at)
         .bind(agent.updated_at)
         .bind(agent.deleted_at)
-        .execute(self.db.pool())
+        .execute(exec)
         .await
         .map_err(map_pg_err)?;
 
@@ -422,6 +679,7 @@ impl AgentDao {
             name_sync: None,
             machine_id,
             ephemeral: false,
+            is_guest: false,
             ephemeral_ttl_secs: None,
             enroll_key_id: None,
             os,
@@ -519,13 +777,22 @@ impl AgentDao {
         tenant_id: ObjectId,
         machine_id: &str,
     ) -> DaoResult<Option<Agent>> {
+        Self::find_by_tenant_and_machine_on(self.db.pool(), tenant_id, machine_id).await
+    }
+
+    /// Transactional variant of [`Self::find_by_tenant_and_machine`].
+    pub async fn find_by_tenant_and_machine_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        machine_id: &str,
+    ) -> DaoResult<Option<Agent>> {
         let sql = format!(
             "SELECT {AGENT_SELECT_COLS} FROM agents WHERE tenant_id = $1 AND machine_id = $2"
         );
         let row = sqlx::query(&sql)
             .bind(tenant_id)
             .bind(machine_id)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(exec)
             .await
             .map_err(map_pg_err)?;
         row.as_ref().map(row_to_agent).transpose()
@@ -580,9 +847,37 @@ impl AgentDao {
         enrollment_jti: Option<&str>,
     ) -> DaoResult<Agent> {
         let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let updated = Self::rehydrate_from_enrollment_tx(
+            &mut tx,
+            agent_id,
+            name,
+            os,
+            agent_version,
+            install,
+            verified,
+            enrollment_jti,
+        )
+        .await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(updated)
+    }
+
+    /// Transactional variant of [`Self::rehydrate_from_enrollment`] so
+    /// rehydration participates in the caller's machine-enrollment transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rehydrate_from_enrollment_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        agent_id: ObjectId,
+        name: &str,
+        os: OsKind,
+        agent_version: &str,
+        install: Option<&InstallInfo>,
+        verified: Option<&Agent>,
+        enrollment_jti: Option<&str>,
+    ) -> DaoResult<Agent> {
         sqlx::query("SELECT id FROM agents WHERE id=$1 FOR UPDATE")
             .bind(agent_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;
@@ -595,7 +890,7 @@ impl AgentDao {
                             WHERE agent_id=$1 AND closing_revision IS NOT NULL)
                  OR EXISTS(SELECT 1 FROM device_invites i JOIN managed_intake_requests r
                     ON i.id=r.invite_id WHERE i.agent_id=$1 AND r.state='consumed' AND i.state='enrolled')",
-        ).bind(agent_id).fetch_one(&mut *tx).await.map_err(map_pg_err)?;
+        ).bind(agent_id).fetch_one(&mut **tx).await.map_err(map_pg_err)?;
         if blocked || (protected && (verified.is_none() || enrollment_jti.is_none())) {
             return Err(DaoError::NotFound);
         }
@@ -639,19 +934,26 @@ impl AgentDao {
             // after a legacy login. Routine token renewal never calls this.
             .bind(enrollment_jti.is_some())
             .bind(verified.and_then(|a| a.enrolled_with_jti.as_deref()))
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(map_pg_err)?
             .ok_or(DaoError::NotFound)?;
 
-        let updated = row_to_agent(&row)?;
-        tx.commit().await.map_err(map_pg_err)?;
-        Ok(updated)
+        row_to_agent(&row)
     }
 
     /// FR-104 — fill the initial enrollment once. A re-enrollment that
     /// committed first owns the current registration.
     pub async fn record_enrollment(&self, agent_id: ObjectId, jti: &str) -> DaoResult<bool> {
+        Self::record_enrollment_on(self.db.pool(), agent_id, jti).await
+    }
+
+    /// Transactional variant of [`Self::record_enrollment`].
+    pub async fn record_enrollment_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        agent_id: ObjectId,
+        jti: &str,
+    ) -> DaoResult<bool> {
         let now = meshharbor_id::now_ms_truncated();
         let res =
             sqlx::query("UPDATE agents SET enrolled_with_jti = $2, updated_at = $3
@@ -659,7 +961,7 @@ impl AgentDao {
                 .bind(agent_id)
                 .bind(jti)
                 .bind(now)
-                .execute(self.db.pool())
+                .execute(exec)
                 .await
                 .map_err(map_pg_err)?;
         Ok(res.rows_affected() > 0)
@@ -679,21 +981,40 @@ impl AgentDao {
         owner_user_id: Option<ObjectId>,
         params: &PaginationParams,
     ) -> DaoResult<PaginatedResult<Agent>> {
+        self.list_for_tenant_filtered_guests(tenant_id, owner_user_id, true, params)
+            .await
+    }
+
+    /// Paginated active agents for a tenant with explicit guest-visibility gate
+    /// so non-platform-admins never observe `is_guest = TRUE` rows or inflated totals.
+    pub async fn list_for_tenant_filtered_guests(
+        &self,
+        tenant_id: ObjectId,
+        owner_user_id: Option<ObjectId>,
+        include_guests: bool,
+        params: &PaginationParams,
+    ) -> DaoResult<PaginatedResult<Agent>> {
+        let guest_clause = if include_guests {
+            ""
+        } else {
+            " AND NOT is_guest"
+        };
         let (total, rows) = match owner_user_id {
             Some(owner) => {
-                let total: i64 = sqlx::query_scalar(
+                let count_sql = format!(
                     "SELECT COUNT(*) FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2",
-                )
-                .bind(tenant_id)
-                .bind(owner)
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(map_pg_err)?;
+                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2{guest_clause}"
+                );
+                let total: i64 = sqlx::query_scalar(&count_sql)
+                    .bind(tenant_id)
+                    .bind(owner)
+                    .fetch_one(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
 
                 let sql = format!(
                     "SELECT {AGENT_SELECT_COLS} FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2 \
+                     WHERE tenant_id = $1 AND deleted_at IS NULL AND owner_user_id = $2{guest_clause} \
                      ORDER BY created_at DESC, id DESC \
                      LIMIT $3 OFFSET $4"
                 );
@@ -708,18 +1029,19 @@ impl AgentDao {
                 (total, rows)
             }
             None => {
-                let total: i64 = sqlx::query_scalar(
+                let count_sql = format!(
                     "SELECT COUNT(*) FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL",
-                )
-                .bind(tenant_id)
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(map_pg_err)?;
+                     WHERE tenant_id = $1 AND deleted_at IS NULL{guest_clause}"
+                );
+                let total: i64 = sqlx::query_scalar(&count_sql)
+                    .bind(tenant_id)
+                    .fetch_one(self.db.pool())
+                    .await
+                    .map_err(map_pg_err)?;
 
                 let sql = format!(
                     "SELECT {AGENT_SELECT_COLS} FROM agents \
-                     WHERE tenant_id = $1 AND deleted_at IS NULL \
+                     WHERE tenant_id = $1 AND deleted_at IS NULL{guest_clause} \
                      ORDER BY created_at DESC, id DESC \
                      LIMIT $2 OFFSET $3"
                 );
@@ -965,11 +1287,13 @@ impl AgentDao {
             .map_err(map_pg_err)
     }
 
-    /// S5 — active (non-tombstoned) devices in the tenant, for the plan
-    /// device-cap check at enrollment.
+    /// S5 — active (non-tombstoned, non-guest) devices in the tenant, for the plan
+    /// device-cap check at enrollment. Auto-enrolled Guest devices do not consume
+    /// the super-admin home tenant's plan device quota.
     pub async fn count_active_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<u64> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agents WHERE tenant_id = $1 AND deleted_at IS NULL",
+            "SELECT COUNT(*) FROM agents \
+             WHERE tenant_id = $1 AND deleted_at IS NULL AND NOT is_guest",
         )
         .bind(tenant_id)
         .fetch_one(self.db.pool())
@@ -1214,6 +1538,8 @@ impl AgentDao {
                  status = 'online', \
                  last_seen_at = $11, \
                  updated_at = $11, \
+                 guest_enroll_nonce_hash = NULL, \
+                 guest_enroll_nonce_expires_at = NULL, \
                  arch = CASE WHEN $8 <> '' THEN $8 ELSE arch END, \
                  arch_emulated = CASE WHEN $8 <> '' THEN $9 ELSE arch_emulated END, \
                  name_sync_event_seq = name_sync_event_seq + 1, \
@@ -1451,6 +1777,16 @@ impl AgentDao {
         agent_id: ObjectId,
         gpu_server: bool,
     ) -> DaoResult<bool> {
+        Self::set_gpu_server_on(self.db.pool(), tenant_id, agent_id, gpu_server).await
+    }
+
+    /// Transactional variant of [`Self::set_gpu_server`].
+    pub async fn set_gpu_server_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        gpu_server: bool,
+    ) -> DaoResult<bool> {
         let now = meshharbor_id::now_ms_truncated();
         let res = sqlx::query(
             "UPDATE agents \
@@ -1461,7 +1797,7 @@ impl AgentDao {
         .bind(tenant_id)
         .bind(gpu_server)
         .bind(now)
-        .execute(self.db.pool())
+        .execute(exec)
         .await
         .map_err(map_pg_err)?;
         Ok(res.rows_affected() > 0)
@@ -1770,6 +2106,16 @@ impl AgentDao {
         agent_id: ObjectId,
         token_gen: u32,
     ) -> DaoResult<bool> {
+        Self::grant_relay_server_on(self.db.pool(), tenant_id, agent_id, token_gen).await
+    }
+
+    /// Transactional variant of [`Self::grant_relay_server`].
+    pub async fn grant_relay_server_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        token_gen: u32,
+    ) -> DaoResult<bool> {
         let now = meshharbor_id::now_ms_truncated();
         let res = sqlx::query(
             "UPDATE agents \
@@ -1785,7 +2131,7 @@ impl AgentDao {
         .bind(tenant_id)
         .bind(i64::from(token_gen))
         .bind(now)
-        .execute(self.db.pool())
+        .execute(exec)
         .await
         .map_err(map_pg_err)?;
         Ok(res.rows_affected() == 1)
@@ -2667,12 +3013,21 @@ impl AgentDao {
         tenant_id: ObjectId,
         agent_id: ObjectId,
     ) -> DaoResult<bool> {
+        Self::hard_delete_tombstone_by_id_on(self.db.pool(), tenant_id, agent_id).await
+    }
+
+    /// Transactional variant of [`Self::hard_delete_tombstone_by_id`].
+    pub async fn hard_delete_tombstone_by_id_on<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+    ) -> DaoResult<bool> {
         let res = sqlx::query(
             "DELETE FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NOT NULL",
         )
         .bind(agent_id)
         .bind(tenant_id)
-        .execute(self.db.pool())
+        .execute(exec)
         .await
         .map_err(map_pg_err)?;
         Ok(res.rows_affected() > 0)
@@ -2936,7 +3291,7 @@ impl AgentDao {
         Ok(updated.len() as u64)
     }
 
-    /// Return all live agent IDs (across all tenants) sharing a non-empty `machine_id`.
+    /// Return all live non-guest agent IDs (across all tenants) sharing a non-empty `machine_id`.
     pub async fn find_sibling_ids_by_machine_id(&self, machine_id: &str) -> DaoResult<Vec<ObjectId>> {
         let trimmed = machine_id.trim();
         if trimmed.is_empty() {
@@ -2944,7 +3299,7 @@ impl AgentDao {
         }
         let rows = sqlx::query(
             "SELECT id FROM agents \
-             WHERE machine_id = $1 AND deleted_at IS NULL \
+             WHERE machine_id = $1 AND deleted_at IS NULL AND NOT is_guest \
              ORDER BY id ASC",
         )
         .bind(trimmed)
@@ -3176,6 +3531,7 @@ fn row_to_agent(row: &PgRow) -> DaoResult<Agent> {
         name_admin_set: row.try_get("name_admin_set").map_err(map_pg_err)?,
         machine_id: row.try_get("machine_id").map_err(map_pg_err)?,
         ephemeral: row.try_get("ephemeral").map_err(map_pg_err)?,
+        is_guest: row.try_get("is_guest").map_err(map_pg_err)?,
         ephemeral_ttl_secs: ephemeral_ttl_i64.and_then(|v| u64::try_from(v).ok()),
         enroll_key_id: row.try_get("enroll_key_id").map_err(map_pg_err)?,
         os: parse_os_kind(&os_str)?,

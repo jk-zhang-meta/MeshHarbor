@@ -1437,8 +1437,8 @@ async fn login_cmd(
 
     let mut beside_invitations = false;
     if !replace
-        && config_path.exists()
-        && let Ok(cfg) = config::load(config_path)
+        && let Some(cfg) = config::read_strict_if_present(config_path)
+            .with_context(|| format!("reading existing config at {}", config_path.display()))?
     {
         let markers = device_invite::read_markers(config_path);
         match login_precheck_existing_config(
@@ -1486,7 +1486,8 @@ async fn login_cmd(
     // FR-133 — a move out of this config's organization: refused on a
     // protected or two-factor device (the system helper and `enroll_cmd`
     // check their own configs too).
-    if let Some(cfg) = config::read_if_present(config_path)
+    if let Some(cfg) = config::read_strict_if_present(config_path)
+        .with_context(|| format!("reading existing config at {}", config_path.display()))?
         && meshharbor_node_core::device_move::is_cross_org_replace(
             &cfg,
             &pending.server_url,
@@ -1534,8 +1535,9 @@ async fn login_cmd(
     } else {
         println!("Approved. Enrolling (user mode)…");
     }
-    let before = config::load(config_path).ok();
-    enroll_cmd(
+    let before = config::read_strict_if_present(config_path)
+        .with_context(|| format!("reading existing config at {}", config_path.display()))?;
+    let enrolled = enroll_cmd(
         config_path,
         EnrollOptions {
             server: &pending.server_url,
@@ -1555,28 +1557,43 @@ async fn login_cmd(
     )
     .await?;
     if beside_invitations {
-        let mut cfg = config::load(config_path).context("reading the config")?;
-        let known: Vec<String> = before
-            .map(|b| enrollments(&b).into_iter().map(|e| e.3).collect())
-            .unwrap_or_default();
-        if let Some(label) = cfg
-            .orgs
-            .iter()
-            .find(|o| !known.contains(&o.agent_id))
-            .map(|o| o.label.clone())
-        {
-            let markers = device_invite::read_markers(config_path);
-            let old_primary = cfg.agent_id.clone();
-            config::promote_keeping_mesh(&mut cfg, &label, None)?;
-            let _ = meshharbord::org_join::heal_netstack_ports(&mut cfg);
-            config::save(config_path, &cfg).context("saving the config")?;
-            if let Some(info) = markers.get(device_invite::PRIMARY_KEY) {
-                let _ =
-                    device_invite::write_marker_for(config_path, &old_primary, true, Some(info));
+        let promoted = device_invite::with_config_lock(config_path, || -> Result<bool> {
+            let mut cfg = config::read_strict_if_present(config_path)
+                .context("reading the config")?
+                .ok_or_else(|| anyhow::anyhow!("config disappeared after login enrollment"))?;
+            if let Some(label) = cfg
+                .orgs
+                .iter()
+                .find(|o| o.agent_id == enrolled.agent_id && o.tenant_id == enrolled.tenant_id)
+                .map(|o| o.label.clone())
+            {
+                let markers = device_invite::read_markers(config_path);
+                let old_primary = cfg.agent_id.clone();
+                config::promote_keeping_mesh(&mut cfg, &label, None)?;
+                let _ = meshharbord::org_join::heal_netstack_ports(&mut cfg);
+                config::save(config_path, &cfg).context("saving the config")?;
+                if let Some(info) = markers.get(device_invite::PRIMARY_KEY) {
+                    let _ = device_invite::write_marker_for(
+                        config_path,
+                        &old_primary,
+                        true,
+                        Some(info),
+                    );
+                }
+                Ok(true)
+            } else if cfg.agent_id == enrolled.agent_id && cfg.tenant_id == enrolled.tenant_id {
+                let _ = device_invite::write_marker_for(config_path, &cfg.agent_id, true, None);
+                Ok(false)
+            } else {
+                bail!(
+                    "newly enrolled personal identity ({}) was not found in {} after login; refusing to promote an unrelated org",
+                    enrolled.agent_id,
+                    config_path.display()
+                );
             }
+        })?;
+        if promoted {
             println!("Signed in. The invitations this machine holds are kept.");
-        } else if let Ok(cfg) = config::load(config_path) {
-            let _ = device_invite::write_marker_for(config_path, &cfg.agent_id, true, None);
         }
         link_history(config_path).await;
         restart_service_checked(config_path)
@@ -1635,7 +1652,7 @@ fn login_precheck_existing_config(
     promote_system: bool,
     is_system_path: bool,
 ) -> LoginPrecheck {
-    if replace || cfg.is_standby() {
+    if replace || cfg.is_standby() || cfg.is_guest_only() {
         return LoginPrecheck::Proceed {
             beside_invitations: false,
         };
@@ -1971,17 +1988,18 @@ async fn join_cmd(
         false,
     )
     .await?;
-    let service_result: Result<()> = if outcome.fresh_primary {
-        meshharbord::service::ensure_started()
-    } else if outcome.needs_restart {
-        restart_service_checked(config_path).await
-    } else if tunnel_core::localapi::connect().await.is_err() {
-        // Offline CLI attach (or fresh secondary while daemon is down): ensure
-        // the background service is actually started so the device comes online.
-        meshharbord::service::ensure_started()
-    } else {
-        Ok(())
-    };
+    let service_result: Result<()> =
+        if outcome.fresh_primary && tunnel_core::localapi::connect().await.is_err() {
+            meshharbord::service::ensure_started()
+        } else if outcome.needs_restart || outcome.fresh_primary {
+            restart_service_checked(config_path).await
+        } else if tunnel_core::localapi::connect().await.is_err() {
+            // Offline CLI attach (or fresh secondary while daemon is down): ensure
+            // the background service is actually started so the device comes online.
+            meshharbord::service::ensure_started()
+        } else {
+            Ok(())
+        };
     if let Err(e) = service_result {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
@@ -3321,6 +3339,7 @@ async fn daemon_main() -> Result<()> {
                 },
             )
             .await
+            .map(|_| ())
         }
         Command::Login {
             server,
@@ -4320,7 +4339,57 @@ struct EnrollOptions<'a> {
     starts_service_itself: bool,
 }
 
-async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
+/// Exact `(agent_id, tenant_id)` returned by [`enroll_cmd`] so callers such as
+/// `login_cmd` (`beside_invitations`) promote the exact newly enrolled org
+/// instead of guessing from a pre-enrollment snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnrolledIdentity {
+    agent_id: String,
+    tenant_id: String,
+}
+
+/// P1-4 — verify that the config re-read under `device_invite::with_config_lock`
+/// has not disappeared unexpectedly or switched to a different non-guest
+/// identity/generation while the enrollment HTTP call was in flight.
+///
+/// Concurrent Standby <-> Guest transitions are permitted when the pre-action
+/// config was absent, standby, or Guest-only so background Guest auto-enrollment
+/// never breaks an operator's interactive sign-in.
+type PrimaryIdentitySnapshot = (bool, String, String, Option<String>);
+type ExpectedEnrollmentSnapshot = (bool, PrimaryIdentitySnapshot);
+
+fn validate_locked_enrollment_transition(
+    config_path: &Path,
+    expected: Option<&ExpectedEnrollmentSnapshot>,
+    latest: Option<&config::AgentConfig>,
+) -> Result<()> {
+    match (expected, latest) {
+        (None, None) => Ok(()),
+        (None, Some(cur)) if cur.is_standby() || cur.is_guest_only() => Ok(()),
+        (None, Some(_)) => bail!(
+            "config at {} was concurrently enrolled while this enrollment was in flight; refusing to overwrite",
+            config_path.display()
+        ),
+        (Some(_), None) => bail!(
+            "existing config at {} disappeared while this enrollment was in flight; refusing to write",
+            config_path.display()
+        ),
+        (Some((was_guest, expected_snap)), Some(cur)) => {
+            if cur.primary_identity_snapshot() == *expected_snap {
+                return Ok(());
+            }
+            if (*was_guest || expected_snap.0) && (cur.is_guest_only() || cur.is_standby()) {
+                return Ok(());
+            }
+            bail!(
+                "config at {} changed concurrently while this enrollment was in flight; refusing to overwrite",
+                config_path.display()
+            );
+        }
+    }
+}
+
+async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<EnrolledIdentity> {
     let EnrollOptions {
         server,
         enrollment_token,
@@ -4368,12 +4437,15 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // present the SAME fingerprint so the server's `(tenant_id, machine_id)`
     // key recognises the box across orgs (and across the %PROGRAMDATA% vs
     // %APPDATA% path drift that re-enroll's rc.52 BLOCKER-6 guards against).
-    // FR-66: `read_if_present`, NOT `load(..).ok()`. A FIRST enrollment has no
-    // config by definition, and `load` announces a missing one as `the host
-    // must be re-enrolled` at ERROR — so enrolling a clean machine told the
-    // operator to re-enroll it, mid-enrollment. Behaviour is unchanged: absent
-    // still means "no machine_id to reuse".
-    let existing = config::read_if_present(&target_path);
+    // FR-66 + P1-4: strictly distinguish absent (`Ok(None)`) from unreadable or
+    // corrupt TOML (`Err`) BEFORE spending a single-use enrollment token, and
+    // capture the pre-action primary identity/generation snapshot for the
+    // locked write-time guard.
+    let existing = config::read_strict_if_present(&target_path)
+        .with_context(|| format!("reading existing config at {}", target_path.display()))?;
+    let expected_snapshot = existing
+        .as_ref()
+        .map(|c| (c.is_guest_only(), c.primary_identity_snapshot()));
     // FR-51 P3 — an ephemeral enrollment is a FRESH identity by definition:
     // folding it into an existing config would either hand this machine's
     // real device row a random fingerprint or hand the ephemeral row the
@@ -4404,7 +4476,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
                 cfg,
                 server,
                 enrollment_token,
-                |aid, prim| !is_temp(aid, prim),
+                |aid, prim| !(prim && cfg.guest_enrollment) && !is_temp(aid, prim),
             )
         })
     };
@@ -4484,26 +4556,84 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     )
     .await
     .context("enrollment failed")?;
-
-    // Multi-org P1 dispatch: fresh install → write as-is; same (server,
-    // tenant) as the primary or a `[[orgs]]` entry → refresh it in place
-    // (operator state preserved — rc.204 semantics); a NEW pair → APPEND a
-    // secondary org (with its own freshly minted WG key); `--replace` →
-    // legacy whole-primary rebind.
-    // FR-133 — the primary this rebind leaves behind, read before the merge
-    // consumes it. A temporary (invitation) primary is not moved: it leaves
-    // with `mh leave`.
-    let leaving = if replace {
-        let markers = meshharbor_node_core::device_invite::read_markers(&target_path);
-        existing.as_ref().and_then(|old| {
-            let temporary = markers.contains_key(&old.agent_id)
-                || markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY);
-            meshharbor_node_core::device_move::leaving_primary(old, &fresh, temporary)
-        })
-    } else {
-        None
+    let enrolled_identity = EnrolledIdentity {
+        agent_id: fresh.agent_id.clone(),
+        tenant_id: fresh.tenant_id.clone(),
     };
-    let (mut cfg, outcome) = enrollment::apply_enrollment(existing, fresh, label, replace)?;
+
+    // Multi-org P1 dispatch + P1 #4 cross-process lock: serialize the
+    // read-merge-save under `device_invite::with_config_lock` with strict I/O
+    // & identity/generation checks so concurrent writers or corrupt files can
+    // never be clobbered.
+    let (cfg, outcome, leaving, orphan_guest) =
+        meshharbor_node_core::device_invite::with_config_lock(&target_path, || -> Result<_> {
+            let latest_existing = config::read_strict_if_present(&target_path).with_context(
+                || format!("re-reading config at {} under lock", target_path.display()),
+            )?;
+            validate_locked_enrollment_transition(
+                &target_path,
+                expected_snapshot.as_ref(),
+                latest_existing.as_ref(),
+            )?;
+            // P1-8 — retire a prior Guest row whenever EITHER `machine_id` OR
+            // normalized `server_url` differs so cross-server Guest upgrades
+            // never leave an orphan Guest row on the old server.
+            let orphan_guest =
+                enrollment::orphan_guest_to_unenroll(latest_existing.as_ref(), &fresh);
+            // FR-133 — the primary this rebind leaves behind, read before the
+            // merge consumes it. A temporary (invitation) or Guest primary is
+            // not moved: temporary leaves with `mh leave`, Guest retires cleanly.
+            let leaving = if replace {
+                let markers = meshharbor_node_core::device_invite::read_markers(&target_path);
+                latest_existing.as_ref().and_then(|old| {
+                    let temporary = markers.contains_key(&old.agent_id)
+                        || markers.contains_key(meshharbor_node_core::device_invite::PRIMARY_KEY);
+                    meshharbor_node_core::device_move::leaving_primary(old, &fresh, temporary)
+                })
+            } else {
+                None
+            };
+            let (mut cfg, outcome) =
+                enrollment::apply_enrollment(latest_existing, fresh, label, replace)?;
+
+            if overlay {
+                meshharbord::org_join::apply_overlay_flag(&mut cfg, &outcome);
+            }
+            if relay_server {
+                meshharbord::org_join::apply_relay_server_flag(&mut cfg, &outcome);
+            }
+            // FR-99 decision 3 — a fresh Windows service install (`--machine-global`)
+            // starts at `lock_on_end = auto`; a refresh keeps what the device had.
+            if enrollment::takes_service_install_defaults(machine_global, &outcome) {
+                enrollment::apply_service_install_defaults(&mut cfg);
+            }
+
+            config::save(&target_path, &cfg).map_err(|e| {
+                if machine_global {
+                    anyhow::anyhow!(
+                        "{e}\n\nWriting the machine-global config requires an elevated \
+                         (Administrator) terminal. Re-run this command from an elevated \
+                         prompt — do not retry without --machine-global, that would write \
+                         a config the SystemContext service cannot read."
+                    )
+                } else {
+                    anyhow::anyhow!(e).context("saving config")
+                }
+            })?;
+            Ok((cfg, outcome, leaving, orphan_guest))
+        })?;
+
+    // P1-8 — when replacing a Guest primary on a different server or with a
+    // distinct `machine_id`, best-effort retire the prior Guest row AFTER the
+    // new enrollment config is atomically persisted on disk.
+    if let Some((guest_server, guest_token)) = orphan_guest
+        && let Err(e) = enrollment::self_unenroll(&guest_server, &guest_token).await
+    {
+        tracing::debug!(
+            error = %e,
+            "enroll: best-effort self-unenroll of prior guest row did not succeed"
+        );
+    }
 
     // FR-51 P3 — the CREDENTIAL decided what was minted; say so when it
     // disagrees with the flag. `--ephemeral` with a standard token has
@@ -4523,58 +4653,6 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
              key in the dashboard for a self-removing device."
         );
     }
-
-    // rc.52: a machine-global write needs admin (%PROGRAMDATA% +, on
-    // the installer path, an ACL-restricted parent dir). On a
-    // non-elevated shell `config::save` fails with ACCESS_DENIED —
-    // surface an actionable error rather than letting the operator
-    // think they enrolled. We must NOT fall back to %APPDATA%: a
-    // SystemContext worker would never find the config there and
-    // would crash-loop pre-logon (rc.51 Finding 3).
-    // `--overlay`: set BEFORE the save, so the first start already has it.
-    // Deliberately only ever turns it ON — an enrollment refresh on a host
-    // that already joined the mesh must not silently drop it back out (the
-    // same invariant `enrollment.rs` protects when merging an existing
-    // config).
-    //
-    // FR-49 — and it applies to the identity ACTUALLY ENROLLED. Before this it
-    // always set the primary's flag: `enroll --server B --token … --overlay` on
-    // a host already in org A appended B with `overlay_mode = off` and turned
-    // the mesh on for **A**. The flag read as granted and landed on the wrong
-    // org, which nothing then reported.
-    //
-    // ⚠️ A secondary gets `netstack`, not `tun`. `tun` gives the org an OS
-    // adapter of its own and needs `overlay_multi_org` + the same control plane
-    // (macOS included, FR-97 P1d), so a bare flag that installed OS routes could wedge
-    // a host — the one thing "never self-wedge" exists to prevent. `netstack`
-    // is a userspace stack behind a loopback SOCKS5 front: no TUN, no routes,
-    // no privilege. Anything else is the explicit `org overlay` verb.
-    if overlay {
-        meshharbord::org_join::apply_overlay_flag(&mut cfg, &outcome);
-    }
-    if relay_server {
-        meshharbord::org_join::apply_relay_server_flag(&mut cfg, &outcome);
-    }
-    // FR-90 P2h-1 — the archive replica's posture, before the first save. The
-    // preflight made this a fresh primary enrollment.
-    // FR-99 decision 3 — a fresh Windows service install (`--machine-global`)
-    // starts at `lock_on_end = auto`; a refresh keeps what the device had.
-    if enrollment::takes_service_install_defaults(machine_global, &outcome) {
-        enrollment::apply_service_install_defaults(&mut cfg);
-    }
-
-    config::save(&target_path, &cfg).map_err(|e| {
-        if machine_global {
-            anyhow::anyhow!(
-                "{e}\n\nWriting the machine-global config requires an elevated \
-                 (Administrator) terminal. Re-run this command from an elevated \
-                 prompt — do not retry without --machine-global, that would write \
-                 a config the SystemContext service cannot read."
-            )
-        } else {
-            anyhow::anyhow!(e).context("saving config")
-        }
-    })?;
     use enrollment::EnrollOutcome;
     let enrolled_agent_id = match &outcome {
         EnrollOutcome::RefreshedOrg { label } | EnrollOutcome::AppendedOrg { label } => cfg
@@ -4678,7 +4756,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         eprintln!();
         eprint!("{}", warning_message_for_user_context_enroll());
     }
-    Ok(())
+    Ok(enrolled_identity)
 }
 
 /// rc.53 Phase 7 predicate: should the `--machine-global` enroll
@@ -4730,13 +4808,14 @@ async fn re_enroll_cmd(
     enrollment_token: &str,
     org: Option<&str>,
 ) -> Result<()> {
-    if !config_path.exists() {
-        bail!(
-            "no existing config at {}; use `enroll` for first-time setup",
-            config_path.display()
-        );
-    }
-    let existing = config::load(config_path).context("loading existing config")?;
+    let existing = config::read_strict_if_present(config_path)
+        .with_context(|| format!("loading existing config at {}", config_path.display()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no existing config at {}; use `enroll` for first-time setup",
+                config_path.display()
+            )
+        })?;
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
     // config path; after rc.52 a SystemContext host's config lives at
@@ -4771,6 +4850,19 @@ async fn re_enroll_cmd(
             entry.agent_id.clone(),
         )
     };
+    let expected_primary_snap = existing.primary_identity_snapshot();
+    let expected_org_cred = (!is_primary)
+        .then(|| {
+            existing.find_org(org_label).map(|o| {
+                (
+                    o.server_url.clone(),
+                    o.tenant_id.clone(),
+                    o.agent_id.clone(),
+                    o.agent_token.clone(),
+                )
+            })
+        })
+        .flatten();
     tracing::info!(
         %machine_id,
         org = %org_label,
@@ -4806,20 +4898,54 @@ async fn re_enroll_cmd(
         );
     }
 
-    // Fold through the same dispatch as `enroll` — this lands on the
-    // refresh-in-place arms and (fixing a pre-multi-org gap) preserves
-    // operator state for the primary too, instead of writing the fresh
-    // default-everything config wholesale.
-    let (merged, _outcome) = enrollment::apply_enrollment(Some(existing), new_cfg, None, false)?;
-    let refreshed_agent_id = if is_primary {
-        merged.agent_id.clone()
-    } else {
-        merged
-            .find_org(org_label)
-            .map(|o| o.agent_id.clone())
-            .unwrap_or_default()
-    };
-    config::save(config_path, &merged).context("saving updated config")?;
+    // Fold through the same dispatch as `enroll` under the shared cross-process
+    // config lock with strict I/O + identity/generation checks so concurrent
+    // writers or corrupt files can never be overwritten (P1-4).
+    let refreshed_agent_id =
+        meshharbor_node_core::device_invite::with_config_lock(config_path, || -> Result<String> {
+            let latest_existing = config::read_strict_if_present(config_path)
+                .with_context(|| format!("re-reading config at {} under lock", config_path.display()))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "config at {} disappeared while re-enrollment was in flight; refusing to write",
+                        config_path.display()
+                    )
+                })?;
+            if latest_existing.primary_identity_snapshot() != expected_primary_snap {
+                bail!(
+                    "config at {} changed concurrently while re-enrollment was in flight; refusing to overwrite",
+                    config_path.display()
+                );
+            }
+            if let Some(ref expect_org) = expected_org_cred {
+                let cur_org = latest_existing.find_org(org_label).map(|o| {
+                    (
+                        o.server_url.clone(),
+                        o.tenant_id.clone(),
+                        o.agent_id.clone(),
+                        o.agent_token.clone(),
+                    )
+                });
+                if cur_org.as_ref() != Some(expect_org) {
+                    bail!(
+                        "org {org_label:?} in {} changed concurrently while re-enrollment was in flight; refusing to overwrite",
+                        config_path.display()
+                    );
+                }
+            }
+            let (merged, _outcome) =
+                enrollment::apply_enrollment(Some(latest_existing), new_cfg, None, false)?;
+            let refreshed_agent_id = if is_primary {
+                merged.agent_id.clone()
+            } else {
+                merged
+                    .find_org(org_label)
+                    .map(|o| o.agent_id.clone())
+                    .unwrap_or_default()
+            };
+            config::save(config_path, &merged).context("saving updated config")?;
+            Ok(refreshed_agent_id)
+        })?;
     if is_primary {
         notify::clear_all_attention();
     }
@@ -5199,6 +5325,7 @@ struct StartupConfigPlan {
     config_on_disk: bool,
     unenrolled_worker: bool,
     enter_standby: bool,
+    allow_guest_auto_enroll: bool,
 }
 
 /// Resolve the startup [`config::AgentConfig`] after attempting pending profile
@@ -5238,6 +5365,7 @@ fn resolve_startup_config(
             config_on_disk,
             unenrolled_worker: false,
             enter_standby: true,
+            allow_guest_auto_enroll: false,
         });
     }
 
@@ -5253,6 +5381,43 @@ fn resolve_startup_config(
         config_on_disk,
         unenrolled_worker,
         enter_standby,
+        allow_guest_auto_enroll: true,
+    })
+}
+
+/// P1 #4 — serialize startup config bookkeeping (schema migration, WG/SSH key
+/// minting, netstack port healing, crash-loop tracking, rollback attempt flag)
+/// under `device_invite::with_config_lock`, re-reading `config.toml` inside the
+/// lock and verifying the on-disk enrollment still matches the running
+/// `(agent_id, agent_token)` before writing. Returns `Ok(true)` if updated on
+/// disk, or `Ok(false)` if skipped (no change needed or a concurrent login /
+/// invite / Guest enrollment replaced the on-disk identity).
+fn persist_startup_config_update(
+    config_path: &std::path::Path,
+    expected_agent_id: &str,
+    expected_token: &str,
+    mutate: impl FnOnce(&mut config::AgentConfig) -> bool,
+) -> Result<bool> {
+    meshharbor_node_core::device_invite::with_config_lock(config_path, || {
+        let path = config_path.to_path_buf();
+        let Some(mut disk_cfg) = config::read_if_present(&path) else {
+            return Ok(false);
+        };
+        if disk_cfg.is_standby()
+            || disk_cfg.agent_id != expected_agent_id
+            || disk_cfg.agent_token != expected_token
+        {
+            tracing::info!(
+                path = %config_path.display(),
+                "startup config bookkeeping skipped: on-disk enrollment changed concurrently"
+            );
+            return Ok(false);
+        }
+        if !mutate(&mut disk_cfg) {
+            return Ok(false);
+        }
+        config::save(&path, &disk_cfg)?;
+        Ok(true)
     })
 }
 
@@ -5356,6 +5521,7 @@ async fn run_cmd(
         config_on_disk,
         unenrolled_worker,
         enter_standby,
+        allow_guest_auto_enroll,
     } = resolve_startup_config(config_path, supervised, recovery)?;
     if unenrolled_worker {
         tracing::info!(
@@ -5379,8 +5545,39 @@ async fn run_cmd(
     // (and this is not a delegated macOS GUI worker), or when pending profile
     // transition recovery failed, keep the daemon alive in Idle with LocalAPI
     // + person socket reachable instead of activating unrecovered credentials.
+    // On a fresh eligible host, standby runs automatic Guest enrollment and
+    // reloads straight into active mode in-process once `200 OK` is persisted.
     if enter_standby {
-        return run_standby_mode(config_path, &cfg, supervision, process_started, stop_event).await;
+        match run_standby_mode(
+            config_path,
+            &cfg,
+            supervision,
+            process_started,
+            stop_event,
+            allow_guest_auto_enroll,
+        )
+        .await?
+        {
+            StandbyExit::Shutdown(code) => return Ok(code),
+            StandbyExit::ReloadEnrolled => {
+                let reloaded = config::load(config_path)
+                    .context("loading config after standby guest enrollment")?;
+                if reloaded.is_standby() {
+                    tracing::warn!(
+                        path = %config_path.display(),
+                        "standby reload requested but config is still standby; exiting cleanly"
+                    );
+                    return Ok(None);
+                }
+                tracing::info!(
+                    path = %config_path.display(),
+                    agent_id = %reloaded.agent_id,
+                    is_guest = reloaded.is_guest_only(),
+                    "standby -> active transition: continuing into enrolled daemon runtime"
+                );
+                cfg = reloaded;
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -5489,13 +5686,20 @@ async fn run_cmd(
     // FR-43 P3 — an unenrolled worker migrates in memory only: it writes no
     // per-user file, so nothing on disk claims an enrollment that is not there.
     if config::migrate(&mut cfg) && !unenrolled_worker {
-        if let Err(e) = config::save(config_path, &cfg) {
-            tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
-        } else {
-            tracing::info!(
+        match persist_startup_config_update(
+            config_path,
+            &cfg.agent_id,
+            &cfg.agent_token,
+            config::migrate,
+        ) {
+            Ok(true) => tracing::info!(
                 schema_version = %config::CURRENT_SCHEMA_VERSION,
                 "config migrated and persisted"
-            );
+            ),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
+            }
         }
     }
 
@@ -5533,9 +5737,18 @@ async fn run_cmd(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     if cfg.overlay_enabled && cfg.overlay_wg_secret_key.is_none() {
         let kp = tunnel_core::overlay::WgKeypair::generate();
-        cfg.overlay_wg_secret_key = Some(kp.secret_base64());
-        match config::save(config_path, &cfg) {
-            Ok(()) => tracing::info!("overlay: generated + persisted node WireGuard key"),
+        let secret = kp.secret_base64();
+        cfg.overlay_wg_secret_key = Some(secret.clone());
+        match persist_startup_config_update(config_path, &cfg.agent_id, &cfg.agent_token, |disk| {
+            if disk.overlay_wg_secret_key.is_none() {
+                disk.overlay_wg_secret_key = Some(secret);
+                true
+            } else {
+                false
+            }
+        }) {
+            Ok(true) => tracing::info!("overlay: generated + persisted node WireGuard key"),
+            Ok(false) => {}
             Err(e) => tracing::warn!(error = %e, "overlay: failed to persist WG key"),
         }
     }
@@ -5545,7 +5758,12 @@ async fn run_cmd(
     // it gets the first free port now, persisted like the key above.
     #[cfg(feature = "overlay-netstack")]
     if meshharbord::org_join::heal_netstack_ports(&mut cfg)
-        && let Err(e) = config::save(config_path, &cfg)
+        && let Err(e) = persist_startup_config_update(
+            config_path,
+            &cfg.agent_id,
+            &cfg.agent_token,
+            meshharbord::org_join::heal_netstack_ports,
+        )
     {
         tracing::warn!(error = %e, "overlay: failed to persist the netstack orgs' SOCKS ports");
     }
@@ -5585,9 +5803,22 @@ async fn run_cmd(
         }
         match meshharbord::ssh::generate_host_key() {
             Ok(pem) => {
-                cfg.ssh_host_key = Some(pem);
-                match config::save(config_path, &cfg) {
-                    Ok(()) => tracing::info!("ssh: generated + persisted node SSH host key"),
+                cfg.ssh_host_key = Some(pem.clone());
+                match persist_startup_config_update(
+                    config_path,
+                    &cfg.agent_id,
+                    &cfg.agent_token,
+                    |disk| {
+                        if !meshharbord::ssh::stored_host_key_is_usable(disk) {
+                            disk.ssh_host_key = Some(pem);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                ) {
+                    Ok(true) => tracing::info!("ssh: generated + persisted node SSH host key"),
+                    Ok(false) => {}
                     Err(e) => {
                         cfg.ssh_host_key = None;
                         cfg.ssh_enabled = false;
@@ -5725,7 +5956,8 @@ async fn run_cmd(
     // FR-43 P3 — crash-loop bookkeeping and rollback belong to the root
     // daemon, which owns the bundle (and the updater) on a supervised Mac; the
     // unenrolled worker keeps no counter of its own and writes no file.
-    if cfg.last_run_unhealthy && !unenrolled_worker {
+    let had_previous_unhealthy = cfg.last_run_unhealthy;
+    if had_previous_unhealthy && !unenrolled_worker {
         config::record_crash_at(&mut cfg, now_unix);
         tracing::warn!(
             crash_count = cfg.crash_count,
@@ -5734,7 +5966,18 @@ async fn run_cmd(
     }
     if !unenrolled_worker {
         config::mark_run_starting(&mut cfg);
-        if let Err(e) = config::save(config_path, &cfg) {
+        if let Err(e) = persist_startup_config_update(
+            config_path,
+            &cfg.agent_id,
+            &cfg.agent_token,
+            |disk| {
+                if had_previous_unhealthy && disk.last_run_unhealthy {
+                    config::record_crash_at(disk, now_unix);
+                }
+                config::mark_run_starting(disk);
+                true
+            },
+        ) {
             tracing::warn!(error = %e, "could not persist crash-tracking state");
         }
     }
@@ -5763,7 +6006,15 @@ async fn run_cmd(
         // rollback fetch / install fails, the operator still gets
         // the attention sentinel below and can act manually.
         config::mark_rollback_attempted(&mut cfg);
-        let _ = config::save(config_path, &cfg);
+        let _ = persist_startup_config_update(
+            config_path,
+            &cfg.agent_id,
+            &cfg.agent_token,
+            |disk| {
+                config::mark_rollback_attempted(disk);
+                true
+            },
+        );
 
         let outcome = updater::pin_version(&target_tag).await;
         match outcome {
@@ -6547,6 +6798,8 @@ async fn run_cmd(
     .with_org_http(org_http.clone())
     // FR-51 P4 — surface the enrollment's nature in `mh status`.
     .with_ephemeral(cfg.ephemeral)
+    // MeshHarbor v7.18 — surface automatic Guest enrollment status in LocalAPI.
+    .with_guest_enrollment(cfg.is_guest_only())
     // Unified Smart Mesh VPN LocalAPI state.
     .with_vpn(vpn_mgr.clone());
     // FR-85 — the local recording verbs: this daemon launches `meshharbord
@@ -7536,28 +7789,36 @@ async fn run_cmd(
     Ok(restart_exit)
 }
 
+enum StandbyExit {
+    /// Normal exit from standby (OS stop, Ctrl-C, explicit restart, or update).
+    Shutdown(Option<i32>),
+    /// Background Guest auto-enrollment persisted a valid config.toml; reload
+    /// into active daemon mode in-process while keeping the instance lock held.
+    ReloadEnrolled,
+}
+
 /// Credential-free standby mode: binds LocalAPI (and `person_socket` on Unix
 /// system installs) so Desktop and CLI stay connected for sign-in, invitation
 /// acceptance, status, and updates, while starting ZERO signaling loops, ZERO
 /// overlay/TUN/netstack adapters, and ZERO DERP/TURN/tunnel/RC listeners.
+///
+/// On eligible fresh hosts, spawns background automatic Guest enrollment
+/// (`meshharbord::guest_enroll`) and transitions cleanly to active mode on
+/// `200 OK`.
 async fn run_standby_mode(
     config_path: &PathBuf,
     cfg: &config::AgentConfig,
     supervision: meshharbord::supervision::Supervision,
     process_started: std::time::Instant,
     stop_event: Option<&str>,
-) -> Result<Option<i32>> {
+    allow_guest_auto_enroll: bool,
+) -> Result<StandbyExit> {
     tracing::info!(
         path = %config_path.display(),
         supervisor = supervision.wire(),
         "meshharbord entering credential-free standby mode (zero active enrollments); \
          LocalAPI remains reachable"
     );
-
-    let fallbacks = config::env_fallbacks(cfg);
-    if !fallbacks.is_empty() {
-        tunnel_core::env::register_config_fallbacks(fallbacks);
-    }
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let cfg_write_lock: config::WriteLock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
@@ -7570,7 +7831,7 @@ async fn run_standby_mode(
 
     let auto_update_enabled = node_env("AUTO_UPDATE")
         .map(|v| !matches!(v.as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
+        .unwrap_or_else(|| cfg.auto_update.unwrap_or(true));
     let update_trigger_rx = updater::install_update_trigger(auto_update_enabled);
     // Strict Idle guarantee: do NOT spawn periodic `updater::run_periodic`
     // network polling while in standby/Idle. Keep only an on-demand trigger
@@ -7646,6 +7907,9 @@ async fn run_standby_mode(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     meshharbord::overlay_cache::reconcile_receive_only_markers_from_config(config_path);
 
+    let enrollment_gate: meshharbord::guest_enroll::EnrollmentGate =
+        std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
     let daemon_state = localapi_state::DaemonState::new(
         String::new(),
         display_name,
@@ -7658,21 +7922,47 @@ async fn run_standby_mode(
         tunnel_hub,
         rtt_cache,
     )
-    .with_config_persist(config_path.clone(), cfg_write_lock)
+    .with_config_persist(config_path.clone(), cfg_write_lock.clone())
     .with_overlay_view_tx(overlay_view_tx)
-    .with_restart(restart.clone());
+    .with_restart(restart.clone())
+    .with_enrollment_gate(enrollment_gate.clone());
+
+    let (guest_enrolled_tx, mut guest_enrolled_rx) = tokio::sync::watch::channel(false);
+    let guest_enroll_task = if allow_guest_auto_enroll
+        && meshharbord::guest_enroll::should_auto_enroll(cfg, config_path)
+    {
+        let path = config_path.clone();
+        let cfg_clone = cfg.clone();
+        let lock = cfg_write_lock.clone();
+        let gate = enrollment_gate.clone();
+        let shutdown = shutdown_rx.clone();
+        let enrolled = guest_enrolled_tx.clone();
+        Some(tokio::spawn(async move {
+            meshharbord::guest_enroll::run_standby_auto_enroll(
+                path,
+                cfg_clone,
+                lock,
+                gate,
+                shutdown,
+                enrolled,
+            )
+            .await;
+        }))
+    } else {
+        None
+    };
 
     let localapi_state: std::sync::Arc<dyn tunnel_core::localapi::LocalApiState> =
         std::sync::Arc::new(daemon_state);
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let person_socket_task = tokio::spawn(meshharbord::person_socket::run(
+    let mut person_socket_task = tokio::spawn(meshharbord::person_socket::run(
         localapi_state.clone(),
         shutdown_rx.clone(),
     ));
 
     let localapi_pipe_pool = tunnel_core::localapi::effective_pipe_pool(cfg.localapi_pipe_pool);
-    let localapi_task = tokio::spawn({
+    let mut localapi_task = tokio::spawn({
         let shutdown = shutdown_rx.clone();
         async move {
             if let Err(e) =
@@ -7685,7 +7975,19 @@ async fn run_standby_mode(
     });
 
     let mut os_initiated_stop = false;
+    let mut reload_enrolled = false;
     tokio::select! {
+        _ = async {
+            while !*guest_enrolled_rx.borrow() {
+                if guest_enrolled_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            tracing::info!("standby daemon transitioning to active mode after guest auto-enrollment");
+            reload_enrolled = true;
+            let _ = shutdown_tx.send(true);
+        }
         _ = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -7708,11 +8010,49 @@ async fn run_standby_mode(
     }
 
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), localapi_task).await;
+    let drain_timeout = if reload_enrolled {
+        std::time::Duration::from_secs(6)
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    let drain_localapi = async {
+        if tokio::time::timeout(drain_timeout, &mut localapi_task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("standby localapi listener did not exit within drain timeout; aborting");
+            localapi_task.abort();
+            let _ = localapi_task.await;
+        }
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), person_socket_task).await;
+    let drain_person = async {
+        if tokio::time::timeout(drain_timeout, &mut person_socket_task)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "standby person_socket listener did not exit within drain timeout; aborting"
+            );
+            person_socket_task.abort();
+            let _ = person_socket_task.await;
+        }
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::join!(drain_localapi, drain_person);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    drain_localapi.await;
+    if let Some(t) = guest_enroll_task {
+        t.abort();
+        let _ = t.await;
+    }
     if let Some(t) = upd_task {
         t.abort();
+        let _ = t.await;
+    }
+
+    if reload_enrolled && !os_initiated_stop && restart.accepted_exit_code().is_none() {
+        return Ok(StandbyExit::ReloadEnrolled);
     }
 
     #[cfg(target_os = "windows")]
@@ -7723,7 +8063,7 @@ async fn run_standby_mode(
     } else {
         None
     };
-    Ok(restart_exit)
+    Ok(StandbyExit::Shutdown(restart_exit))
 }
 
 async fn service_cmd(action: ServiceAction, config_path: &PathBuf) -> Result<()> {
@@ -10524,6 +10864,20 @@ mod tests {
             "plain `mh login` must proceed cleanly from standby without rejecting as already signed in"
         );
 
+        // Guest-only config proceeds cleanly as a fresh sign-in without `--replace`.
+        let mut guest = meshharbord::config::test_fixture();
+        guest.agent_id = "aid-guest-auto".into();
+        guest.agent_token = "tok-guest-auto".into();
+        guest.guest_enrollment = true;
+        assert!(guest.is_guest_only());
+        assert_eq!(
+            login_precheck_existing_config(&guest, &empty_markers, false, false, false),
+            LoginPrecheck::Proceed {
+                beside_invitations: false,
+            },
+            "plain `mh login` must proceed cleanly from Guest mode without requiring `--replace`"
+        );
+
         // Personal enrolled config on same scope rejects plain `mh login` without `--replace`.
         let mut personal = meshharbord::config::test_fixture();
         personal.agent_id = "aid-personal".into();
@@ -10625,11 +10979,275 @@ mod tests {
         )
         .expect("recovery error must enter safe standby instead of bailing");
         assert!(plan.enter_standby);
+        assert!(!plan.allow_guest_auto_enroll);
         assert!(!plan.unenrolled_worker);
         assert!(plan.cfg.is_standby());
         assert!(plan.cfg.agent_token.is_empty());
         assert_eq!(plan.cfg.machine_name, "workstation-1");
         // Disk config.toml remains untouched for operator/recovery inspection.
         assert_eq!(config::load(&cfg_path).unwrap().agent_id, "aid-a");
+    }
+
+    #[test]
+    fn startup_bookkeeping_refuses_to_overwrite_concurrently_replaced_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut running = config::test_fixture();
+        running.agent_id = "aid-guest".into();
+        running.agent_token = "tok-guest".into();
+        running.guest_enrollment = true;
+        running.last_run_unhealthy = false;
+        config::save(&cfg_path, &running).unwrap();
+
+        // Matching `(agent_id, agent_token)` updates cleanly under config lock.
+        let updated = persist_startup_config_update(
+            &cfg_path,
+            "aid-guest",
+            "tok-guest",
+            |disk| {
+                config::mark_run_starting(disk);
+                true
+            },
+        )
+        .unwrap();
+        assert!(updated);
+        assert!(config::load(&cfg_path).unwrap().last_run_unhealthy);
+
+        // Concurrent user login replaces config.toml on disk.
+        let mut user_cfg = config::test_fixture();
+        user_cfg.agent_id = "aid-user".into();
+        user_cfg.agent_token = "tok-user".into();
+        user_cfg.guest_enrollment = false;
+        user_cfg.last_run_unhealthy = false;
+        config::save(&cfg_path, &user_cfg).unwrap();
+
+        // Stale startup bookkeeping for old `(aid-guest, tok-guest)` must NOT
+        // overwrite the user's new enrollment on disk.
+        let skipped = persist_startup_config_update(
+            &cfg_path,
+            "aid-guest",
+            "tok-guest",
+            |disk| {
+                disk.crash_count = 99;
+                true
+            },
+        )
+        .unwrap();
+        assert!(!skipped, "stale bookkeeping must be skipped on identity mismatch");
+        let after = config::load(&cfg_path).unwrap();
+        assert_eq!(after.agent_id, "aid-user");
+        assert_eq!(after.agent_token, "tok-user");
+        assert_eq!(after.crash_count, 0);
+    }
+
+    #[tokio::test]
+    async fn enroll_cmd_cross_server_guest_replacement_retires_old_server_guest_with_same_machine_id()
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Server A: old server holding the prior Guest row.
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let old_server_url = format!("http://{old_addr}");
+        let old_unenroll_auth = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let old_unenroll_auth_srv = old_unenroll_auth.clone();
+        let old_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = old_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /api/agent/self/unenroll") {
+                    let auth = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    });
+                    *old_unenroll_auth_srv.lock().unwrap() = auth;
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Server B: new server receiving the user account enrollment.
+        let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let new_server_url = format!("http://{new_addr}");
+        let seen_mid = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_mid_srv = seen_mid.clone();
+        let new_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = new_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /api/agent/enroll") {
+                    if let Some((_, raw_body)) = req.split_once("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body)
+                    {
+                        *seen_mid_srv.lock().unwrap() = v
+                            .get("machine_id")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_string);
+                    }
+                    (
+                        "200 OK",
+                        r#"{"agent_id":"aid-new-org","tenant_id":"tid-new-org","agent_token":"tok-new-org","ephemeral":false,"personal_device":true}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut guest = config::test_fixture();
+        guest.server_url = old_server_url;
+        guest.tenant_id = "tid-old-guest".into();
+        guest.agent_id = "aid-old-guest".into();
+        guest.agent_token = "tok-old-guest".into();
+        guest.machine_id = "mid-shared-cross-server-001".into();
+        guest.guest_enrollment = true;
+        guest.ssh_enabled = true;
+        guest.exec_enabled = true;
+        guest.overlay_enabled = true;
+        config::save(&cfg_path, &guest).unwrap();
+
+        let enrolled = enroll_cmd(
+            &cfg_path,
+            EnrollOptions {
+                server: &new_server_url,
+                enrollment_token: "enroll-tok-server-b",
+                machine_name: "cross-server-box",
+                machine_global: false,
+                label: None,
+                replace: false,
+                ephemeral: false,
+                fresh_identity: false,
+                overlay: true,
+                relay_server: false,
+                install_method: None,
+                install_scope: None,
+                starts_service_itself: true,
+            },
+        )
+        .await
+        .expect("cross-server Guest replacement must succeed");
+
+        old_srv.abort();
+        new_srv.abort();
+
+        assert_eq!(enrolled.agent_id, "aid-new-org");
+        assert_eq!(enrolled.tenant_id, "tid-new-org");
+        assert_eq!(
+            seen_mid.lock().unwrap().as_deref(),
+            Some("mid-shared-cross-server-001"),
+            "machine_id is reused across servers, so old server must be explicitly retired"
+        );
+        assert_eq!(
+            old_unenroll_auth.lock().unwrap().as_deref(),
+            Some("Bearer tok-old-guest"),
+            "cross-server Guest replacement must call POST /api/agent/self/unenroll on the OLD server"
+        );
+
+        let saved = config::load(&cfg_path).unwrap();
+        assert!(!saved.guest_enrollment);
+        assert!(!saved.guest_revoked);
+        assert_eq!(saved.agent_id, "aid-new-org");
+        assert_eq!(saved.server_url, new_server_url);
+        assert!(saved.orgs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enroll_cmd_refuses_to_overwrite_corrupt_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let corrupt = "[[[corrupt toml";
+        std::fs::write(&cfg_path, corrupt).unwrap();
+
+        let err = enroll_cmd(
+            &cfg_path,
+            EnrollOptions {
+                server: "http://127.0.0.1:9",
+                enrollment_token: "tok",
+                machine_name: "box",
+                machine_global: false,
+                label: None,
+                replace: false,
+                ephemeral: false,
+                fresh_identity: false,
+                overlay: true,
+                relay_server: false,
+                install_method: None,
+                install_scope: None,
+                starts_service_itself: true,
+            },
+        )
+        .await
+        .expect_err("corrupt config.toml must be rejected before overwriting");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("reading existing config"),
+            "unexpected error message: {msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn validate_locked_enrollment_transition_enforces_identity_and_generation_guards() {
+        let p = Path::new("/tmp/fake-config.toml");
+
+        let mut user_a = config::test_fixture();
+        user_a.agent_id = "aid-user-a".into();
+        user_a.agent_token = "tok-user-a".into();
+        let mut user_b = user_a.clone();
+        user_b.agent_token = "tok-user-b".into();
+
+        let mut guest = config::test_fixture();
+        guest.agent_id = "aid-guest".into();
+        guest.agent_token = "tok-guest".into();
+        guest.guest_enrollment = true;
+
+        let mut standby = config::test_fixture();
+        standby.clear_for_standby();
+
+        // Absent -> Guest auto-enrolled mid-flight is allowed for user sign-in.
+        assert!(validate_locked_enrollment_transition(p, None, Some(&guest)).is_ok());
+        // Absent -> real concurrent user enrollment is rejected.
+        assert!(validate_locked_enrollment_transition(p, None, Some(&user_a)).is_err());
+        // Existing real user -> disappeared on disk is rejected.
+        let snap_a = (false, user_a.primary_identity_snapshot());
+        assert!(validate_locked_enrollment_transition(p, Some(&snap_a), None).is_err());
+        // Existing real user -> different token/generation is rejected.
+        assert!(validate_locked_enrollment_transition(p, Some(&snap_a), Some(&user_b)).is_err());
+        // Existing real user -> exact same snapshot succeeds.
+        assert!(validate_locked_enrollment_transition(p, Some(&snap_a), Some(&user_a)).is_ok());
+        // Existing Guest -> Guest rotated token or entered standby is allowed.
+        let snap_guest = (true, guest.primary_identity_snapshot());
+        assert!(validate_locked_enrollment_transition(p, Some(&snap_guest), Some(&standby)).is_ok());
+        // Existing Guest -> concurrent real user enrollment is rejected.
+        assert!(validate_locked_enrollment_transition(p, Some(&snap_guest), Some(&user_a)).is_err());
     }
 }

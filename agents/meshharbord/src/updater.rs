@@ -359,7 +359,11 @@ fn now_unix_secs() -> u64 {
 }
 
 fn current_update_owner() -> &'static str {
-    if UPDATE_TRIGGER.get().is_none() {
+    if UPDATE_TRIGGER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
         return "disabled";
     }
     if cfg!(target_os = "macos") {
@@ -4142,11 +4146,11 @@ pub(crate) fn resolve_check_interval_with(
 
 /// S1a — process-wide forced-update trigger. The WS handler
 /// (`rc:agent.update`) calls [`request_update_now`]; the periodic loop
-/// consumes the channel. A `OnceLock` (not a threaded parameter) so the
-/// signaling stack's signatures stay untouched — one updater per
-/// process makes the singleton honest.
-static UPDATE_TRIGGER: std::sync::OnceLock<tokio::sync::mpsc::Sender<Option<String>>> =
-    std::sync::OnceLock::new();
+/// consumes the channel. Stored behind a `RwLock<Option<...>>` so an
+/// in-process standby -> active transition cleanly replaces the standby
+/// receiver with the active periodic updater's receiver.
+static UPDATE_TRIGGER: std::sync::RwLock<Option<tokio::sync::mpsc::Sender<Option<String>>>> =
+    std::sync::RwLock::new(None);
 
 /// Set by [`apply_update_via_localapi`] right before sending a wake on
 /// [`UPDATE_TRIGGER`] so `run_periodic` distinguishes an explicit local user
@@ -4292,10 +4296,11 @@ pub fn install_update_trigger(
     auto_update_enabled: bool,
 ) -> Option<tokio::sync::mpsc::Receiver<Option<String>>> {
     if !auto_update_enabled {
+        *UPDATE_TRIGGER.write().unwrap_or_else(|e| e.into_inner()) = None;
         return None;
     }
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let _ = UPDATE_TRIGGER.set(tx);
+    *UPDATE_TRIGGER.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     Some(rx)
 }
 
@@ -4307,7 +4312,13 @@ pub fn install_update_trigger(
 /// trigger is installed in `run_cmd` before any signalling loop starts, so a
 /// hello always reads it settled.
 pub fn update_mode(is_primary: bool) -> &'static str {
-    update_mode_for(is_primary, UPDATE_TRIGGER.get().is_some())
+    update_mode_for(
+        is_primary,
+        UPDATE_TRIGGER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some(),
+    )
 }
 
 /// [`update_mode`] as a pure function of its two facts.
@@ -4326,10 +4337,11 @@ pub(crate) fn update_mode_for(is_primary: bool, takes_triggers: bool) -> &'stati
 /// nothing is listening (auto-update disabled, trigger not installed)
 /// or the small queue is full.
 pub fn request_update_now(pin: Option<String>) -> bool {
-    match UPDATE_TRIGGER.get() {
-        Some(tx) => tx.try_send(pin).is_ok(),
-        None => false,
-    }
+    UPDATE_TRIGGER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(pin).is_ok())
 }
 
 /// Act on a check outcome: log, and on `UpdateReady` spawn the

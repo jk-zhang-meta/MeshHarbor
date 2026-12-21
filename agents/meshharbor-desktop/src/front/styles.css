@@ -1464,63 +1464,6 @@ body[data-app-mode="reauthRequired"] #conn-indicator:hover:not(:disabled) {
   margin: 0;
 }
 
-/* Keep the local authorization separate from the sign-in and invitation forms. */
-body[data-app-mode="idle"] #ov-management {
-  max-width: 440px;
-  margin-inline: auto;
-}
-
-.management-card .mg-enrollment {
-  border-top: 1px solid var(--border);
-  padding-block: 12px 4px;
-}
-
-.management-card .mg-enrollment + .mg-enrollment {
-  margin-top: 8px;
-}
-
-.management-card .mg-identity {
-  display: grid;
-  grid-template-columns: minmax(88px, auto) minmax(0, 1fr);
-  gap: 5px 12px;
-  margin: 0;
-}
-
-.management-card .mg-identity dt {
-  color: var(--fg-muted);
-}
-
-.management-card .mg-identity dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.management-card .mg-ack {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px;
-  margin-top: 12px;
-  background: var(--primary-tint);
-  border-radius: var(--mh-radius);
-  cursor: pointer;
-}
-
-.management-card .mg-ack input {
-  flex: none;
-  margin: 2px 0 0;
-  width: 16px;
-  height: 16px;
-  accent-color: var(--primary);
-}
-
-.management-card .actions button {
-  white-space: normal;
-  min-height: 36px;
-  height: auto;
-}
-
 .status-note {
   margin: 8px 0 0;
 }
@@ -1614,6 +1557,10 @@ body[data-app-mode="idle"] #ov-management {
   background: var(--warn);
 }
 
+.dot-guest {
+  background: var(--guest-fg);
+}
+
 .dot-off,
 .mh-presence--offline .mh-presence__dot,
 .mh-presence__dot.mh-presence--offline {
@@ -1652,6 +1599,7 @@ body[data-app-mode="idle"] #ov-management {
 
 .banner-ok    { background: var(--ok-tint);    border-color: var(--ok-border); }
 .banner-warn  { background: var(--warn-tint);  border-color: var(--warn-border); }
+.banner-guest { background: var(--guest-tint); border-color: var(--guest-border); }
 .banner-error { background: var(--error-tint); border-color: var(--error-border); }
 
 .banner-body {

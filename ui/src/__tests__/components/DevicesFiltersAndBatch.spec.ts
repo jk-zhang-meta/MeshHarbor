@@ -135,6 +135,7 @@ function makeRow(overrides: Partial<DeviceRow> = {}): DeviceRow {
 async function mountAgentsSection(opts: {
   admin?: boolean
   platformAdmin?: boolean
+  withApp?: boolean
   initialQuery?: Record<string, string>
   rows?: DeviceRow[]
   facets?: DeviceListFacets
@@ -213,6 +214,21 @@ async function mountAgentsSection(opts: {
 
   const agentStore = useAgentStore()
   vi.spyOn(agentStore, 'fetchAgents').mockResolvedValue()
+
+  if (opts.withApp) {
+    const Host = {
+      components: { VApp: components.VApp, AgentsSection },
+      props: { tenantId: { type: String, required: true } },
+      template: '<VApp><AgentsSection :tenant-id="tenantId" /></VApp>',
+    }
+    wrapper = mount(Host, {
+      props: { tenantId: TID },
+      global: { plugins: [pinia, vuetify, router] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    return { wrapper: wrapper.findComponent(AgentsSection), router }
+  }
 
   wrapper = mount(AgentsSection, {
     props: { tenantId: TID },
@@ -567,5 +583,314 @@ describe('AgentsSection Two-Tier Filters, URL Sync & Admin Batch Actions', () =>
     document.body.querySelector<HTMLElement>('[data-testid="menu-remote-config"]')!.click()
     await flushPromises()
     expect(document.body.textContent).toContain('Device configuration — current-node')
+  })
+
+  it('renders Guest and Management Device badges with EN/zh-CN i18n parity and hides super-admin quick chips from non-admin members', async () => {
+    // Member without guest devices does not see Guest / Manager quick chips.
+    const memberMount = await mountAgentsSection({ admin: false, platformAdmin: false })
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-guest"]').exists()).toBe(false)
+    expect(memberMount.wrapper.find('[data-testid="facet-chip-management"]').exists()).toBe(false)
+    memberMount.wrapper.unmount()
+
+    // Super-admin sees Guest badge, Management Device badge, and live Guest facet count.
+    const { wrapper: w } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      rows: [
+        makeRow({
+          id: '66f000000000000000000301',
+          name: 'guest-kiosk',
+          is_guest: true,
+        }),
+        makeRow({
+          id: '66f000000000000000000302',
+          name: 'control-mac',
+          is_management_device: true,
+        }),
+        makeRow({
+          id: '66f000000000000000000303',
+          name: 'regular-node',
+        }),
+      ],
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 3 },
+        ],
+      }),
+    })
+
+    const guestBadges = w.findAll('[data-testid="device-guest-badge"]')
+    const managerBadges = w.findAll('[data-testid="device-manager-badge"]')
+    expect(guestBadges).toHaveLength(1)
+    expect(guestBadges[0]!.text()).toContain('Guest')
+    expect(managerBadges).toHaveLength(1)
+    expect(managerBadges[0]!.text()).toContain('Manager')
+
+    const guestQuickChip = w.find('[data-testid="facet-chip-guest"]')
+    const managerQuickChip = w.find('[data-testid="facet-chip-management"]')
+    expect(guestQuickChip.exists()).toBe(true)
+    expect(guestQuickChip.text()).toContain('Guest')
+    expect(guestQuickChip.text()).toContain('3')
+    expect(managerQuickChip.exists()).toBe(true)
+    expect(managerQuickChip.text()).toContain('Manager')
+
+    // Switch locale to zh-CN and verify localized badge and quick-filter copy.
+    setLocale('zh-CN')
+    await flushPromises()
+    expect(w.find('[data-testid="device-guest-badge"]').text()).toContain('访客')
+    expect(w.find('[data-testid="device-manager-badge"]').text()).toContain('管理设备')
+    expect(w.find('[data-testid="facet-chip-guest"]').text()).toContain('访客设备')
+    expect(w.find('[data-testid="facet-chip-management"]').text()).toContain('管理设备')
+  })
+
+  it('filters by access=guest via both quick-filter pill and filter-select-access dropdown, and resets cleanly', async () => {
+    const { wrapper: w, router } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      rows: [
+        makeRow({
+          id: '66f000000000000000000311',
+          name: 'guest-laptop',
+          is_guest: true,
+        }),
+      ],
+      facets: makeFacets({
+        access: [
+          { value: 'owned', count: 2 },
+          { value: 'guest', count: 2 },
+        ],
+      }),
+    })
+
+    // 1. Click 1-click Guest quick-filter pill -> passes access=guest to API & URL.
+    mockApi.get.mockClear()
+    await w.find('[data-testid="facet-chip-guest"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBe('guest')
+    })
+    await flushPromises()
+    const pillCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(pillCall).toContain('access=guest')
+    expect(w.find('[data-testid="device-more-filters-btn"]').text()).toContain('(1)')
+
+    // 2. Click Reset -> clears access=guest cleanly.
+    mockApi.get.mockClear()
+    await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBeUndefined()
+    })
+    await flushPromises()
+    const resetCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(resetCall).not.toContain('access=')
+
+    // 3. Open Filters popover, verify Guest option with live count in filter-select-access, and select 'guest'.
+    await w.find('[data-testid="device-more-filters-btn"]').trigger('click')
+    await flushPromises()
+    const accessSelect = w
+      .findAllComponents(components.VSelect)
+      .find((c) => c.attributes('data-testid') === 'filter-select-access')
+    expect(accessSelect).toBeDefined()
+    const accessItems = accessSelect!.props('items') as Array<{ title: string; value: string }>
+    const guestOption = accessItems.find((opt) => opt.value === 'guest')
+    expect(guestOption).toBeDefined()
+    expect(guestOption!.title).toContain('Guest')
+    expect(guestOption!.title).toContain('2')
+
+    mockApi.get.mockClear()
+    accessSelect!.vm.$emit('update:modelValue', 'guest')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBe('guest')
+    })
+    await flushPromises()
+    const dropdownCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(dropdownCall).toContain('access=guest')
+
+    // 4. Clicking All quick chip also clears access=guest cleanly.
+    await w.find('[data-testid="facet-chip-all"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.access).toBeUndefined()
+    })
+  })
+
+  it('filters by role=management via both quick-filter pill and filter-select-role dropdown and hydrates from URL', async () => {
+    const { wrapper: w, router } = await mountAgentsSection({
+      admin: true,
+      platformAdmin: true,
+      initialQuery: { access: 'guest', role: 'management' },
+      rows: [
+        makeRow({
+          id: '66f000000000000000000321',
+          name: 'ops-station',
+          is_management_device: true,
+        }),
+      ],
+    })
+
+    // Initial URL hydration passes both access=guest and role=management.
+    const initialCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(initialCall).toContain('access=guest')
+    expect(initialCall).toContain('role=management')
+
+    // Reset, then click Manager quick chip -> passes role=management.
+    await w.find('[data-testid="device-filters-reset-btn"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.role).toBeUndefined()
+    })
+    await flushPromises()
+
+    mockApi.get.mockClear()
+    await w.find('[data-testid="facet-chip-management"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.role).toBe('management')
+    })
+    await flushPromises()
+    const chipCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(chipCall).toContain('role=management')
+
+    // Toggle off via chip, then select via filter-select-role dropdown.
+    await w.find('[data-testid="facet-chip-management"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.role).toBeUndefined()
+    })
+    await flushPromises()
+
+    await w.find('[data-testid="device-more-filters-btn"]').trigger('click')
+    await flushPromises()
+    const roleSelect = w
+      .findAllComponents(components.VSelect)
+      .find((c) => c.attributes('data-testid') === 'filter-select-role')
+    expect(roleSelect).toBeDefined()
+    const roleItems = roleSelect!.props('items') as Array<{ title: string; value: string }>
+    expect(roleItems.some((opt) => opt.value === 'management' && opt.title.includes('Management Device'))).toBe(true)
+
+    mockApi.get.mockClear()
+    roleSelect!.vm.$emit('update:modelValue', 'management')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.query.role).toBe('management')
+    })
+    await flushPromises()
+    const dropdownCall = mockApi.get.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.startsWith(`/tenant/${TID}/device?`))
+    expect(dropdownCall).toContain('role=management')
+  })
+
+  it('keeps all inline management actions enabled and actionable on Guest devices for super-admin', async () => {
+    const GUEST_TID = '66f000000000000000000999'
+    const GUEST_AGENT_ID = '66f000000000000000000331'
+    const { wrapper: w } = await mountAgentsSection({
+      admin: false, // Even without tenant-local membership bit, platformAdmin grants full management.
+      platformAdmin: true,
+      withApp: true,
+      rows: [
+        makeRow({
+          id: GUEST_AGENT_ID,
+          tenant_id: GUEST_TID,
+          tenant_name: 'Guest Pool',
+          owner_user_id: 'u-guest-1',
+          owner_display_name: 'Guest User',
+          name: 'guest-workstation',
+          is_guest: true,
+          is_online: true,
+        }),
+      ],
+    })
+
+    const agentStore = useAgentStore()
+    agentStore.agents = [
+      {
+        id: GUEST_AGENT_ID,
+        tenant_id: GUEST_TID,
+        owner_user_id: 'u-guest-1',
+        name: 'guest-workstation',
+        machine_id: 'm-guest',
+        os: 'linux',
+        agent_version: '7.18.0',
+        status: 'online',
+        presence: 'online',
+        is_online: true,
+        is_guest: true,
+        last_seen_at: '2026-12-21T00:00:00Z',
+        access_policy: {
+          consent_mode: 'auto',
+          allowed_role_ids: [],
+          allowed_user_ids: [],
+          auto_terminate_idle_minutes: null,
+        },
+      } as never,
+    ]
+    await flushPromises()
+
+    // Guest badge renders on the row.
+    expect(w.find('[data-testid="device-guest-badge"]').exists()).toBe(true)
+
+    // Remote Desktop button (also entry for File Manager) is enabled and points to the guest device's tenant.
+    const connectBtn = w.find('a[aria-label="Connect to guest-workstation"]')
+    expect(connectBtn.exists()).toBe(true)
+    expect(connectBtn.attributes('aria-disabled')).not.toBe('true')
+    expect(connectBtn.attributes('href')).toBe(`/tenant/${GUEST_TID}/agent/${GUEST_AGENT_ID}/remote`)
+
+    // Actions menu exposes Details/Settings, Edit, Console/Exec, SSH policy, Exec policy, Remote Config, Delete.
+    const menuTrigger = w.find('button[aria-label="Actions for guest-workstation"]')
+    expect(menuTrigger.exists()).toBe(true)
+    await menuTrigger.trigger('click')
+    await flushPromises()
+
+    const menuItems = [...document.body.querySelectorAll('.v-list-item')] as HTMLElement[]
+    const titles = menuItems.map((el) => el.querySelector('.v-list-item-title')?.textContent?.trim() ?? '')
+    expect(titles).toContain('Device settings')
+    expect(titles).toContain('Edit name & tags')
+    expect(titles).toContain('Device console')
+    expect(titles).toContain('SSH policy')
+    expect(titles).toContain('Execution policy')
+    expect(titles).toContain('Device configuration')
+    expect(titles).toContain('Delete device')
+
+    // Click Device console (Exec) -> opens console dialog for the guest device.
+    menuItems.find((el) => el.textContent?.includes('Device console'))!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('guest-workstation')
+
+    // Re-open menu and click SSH policy -> opens SSH policy dialog for the guest device.
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-ssh-policy"]')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('SSH policy — guest-workstation')
+
+    // Re-open menu and click Execution policy -> opens Exec policy dialog for the guest device.
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-exec-policy"]')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('Execution policy — guest-workstation')
+
+    // Re-open menu and click Device settings -> opens settings drawer for the guest device.
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="menu-device-settings"]')!.click()
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="device-settings-drawer"]')).not.toBeNull()
+
+    // Re-open menu and click Delete device -> opens delete confirmation targeting the guest device.
+    await menuTrigger.trigger('click')
+    await flushPromises()
+    const deleteItem = ([...document.body.querySelectorAll('.v-list-item')] as HTMLElement[]).find((el) =>
+      el.textContent?.includes('Delete device'),
+    )!
+    deleteItem.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('Remove this device from the organization?')
   })
 })

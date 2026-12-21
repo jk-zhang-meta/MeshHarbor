@@ -11,7 +11,7 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, navigate, currentView, formatDisplayVersion } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, isPersonalSignedIn, isInvitedOnly, isGuestMode, hasActiveInvitations, isAutoGuestMode, navigate, currentView, formatDisplayVersion } = window.MeshHarbor;
   function formatUpdateVersion(raw) {
     if (!raw) return '';
     const stripped = String(raw).trim().replace(/^agent-v/i, '').trim();
@@ -61,7 +61,22 @@
   }
 
   function invitedOnlyNow(s) {
-    return Boolean(isInvitedOnly ? isInvitedOnly(s) : s && s.enrolled && s.personal_enrolled === false);
+    return Boolean(isInvitedOnly ? isInvitedOnly(s) : s && (s.is_guest || s.enrolled) && s.personal_enrolled === false);
+  }
+
+  function autoGuestNow(s) {
+    if (lastOverviewGrants.length > 0) return false;
+    if (typeof isAutoGuestMode === 'function') {
+      return Boolean(isAutoGuestMode(s));
+    }
+    const st = s !== undefined ? s : get('status');
+    const dv = get ? get('deviceView') : null;
+    const guest = typeof isGuestMode === 'function'
+      ? Boolean(isGuestMode(st, dv))
+      : Boolean((st && st.is_guest === true) || (dv && dv.status && dv.status.is_guest === true));
+    if (!guest) return false;
+    if (typeof hasActiveInvitations === 'function') return !hasActiveInvitations(st, dv);
+    return !(st && st.has_invitations === true);
   }
 
   let routesActive = null; // painted by tunnels.js via the shared event below
@@ -355,6 +370,107 @@
     if (!visible) hide($('ov-exit-card'));
   }
 
+  function autoGuestConnState(dv) {
+    const view = dv !== undefined ? dv : (get ? get('deviceView') : null);
+    if (!view) return 'connecting';
+    if (!view.available) return 'offline';
+    const st = view.status || {};
+    const tempOrgOnline =
+      Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
+    return tempOrgOnline || st.connected ? 'connected' : 'connecting';
+  }
+
+  function paintGuestCardChrome(autoGuest, dv) {
+    const guestTitle = $('ov-guest-title');
+    const guestSubtitle = $('ov-guest-subtitle');
+    const guestNote = $('ov-guest-signin-note');
+    const guestSignInBtn = $('ov-guest-signin-btn');
+    const guestJoinBtn = $('ov-guest-join-btn');
+    const guestChip = $('ov-guest-status-chip');
+    if (autoGuest) {
+      const connState = autoGuestConnState(dv);
+      if (guestTitle) guestTitle.textContent = t('guest.autoTitle', null, 'Guest Mode');
+      if (guestSubtitle) {
+        guestSubtitle.textContent =
+          connState === 'connected'
+            ? t(
+                'guest.autoSubtitle',
+                null,
+                'This device is connected in Guest mode. Sign in anytime to add it to your account, or accept an invitation code.',
+              )
+            : connState === 'offline'
+              ? t(
+                  'guest.autoSubtitleOffline',
+                  null,
+                  'This device is registered in Guest mode, but the background service is offline. Sign in to use your account or accept an invitation.',
+                )
+              : t(
+                  'guest.autoSubtitlePending',
+                  null,
+                  'This device is registered in Guest mode and connecting. Sign in to use your account or accept an invitation.',
+                );
+      }
+      if (guestNote) guestNote.hidden = true;
+      if (guestSignInBtn) {
+        guestSignInBtn.textContent = t('guest.autoSignInAction', null, 'Sign in');
+        guestSignInBtn.className = 'primary';
+      }
+      if (guestJoinBtn) {
+        guestJoinBtn.textContent = t('guest.autoJoinAction', null, 'Accept invite');
+        guestJoinBtn.className = 'secondary';
+      }
+      if (guestChip) {
+        guestChip.textContent =
+          connState === 'connected'
+            ? t('guest.modeChip', null, 'Guest')
+            : connState === 'offline'
+              ? t('conn.serviceOffline', null, 'Service offline')
+              : t('guest.autoConnecting', null, 'Guest · Connecting…');
+        guestChip.className =
+          connState === 'connected'
+            ? 'chip chip-guest'
+            : connState === 'offline'
+              ? 'chip chip-muted'
+              : 'chip chip-warn';
+      }
+    } else {
+      if (guestTitle) guestTitle.textContent = t('guest.title', null, 'Guest Access');
+      if (guestSubtitle) {
+        guestSubtitle.textContent = t(
+          'guest.subtitle',
+          null,
+          'This device currently has temporary access through an invitation.',
+        );
+      }
+      if (guestNote) {
+        guestNote.hidden = false;
+        guestNote.textContent = t(
+          'guest.signInConsequence',
+          null,
+          'Signing in will pause guest access and end guest sessions on this device.',
+        );
+      }
+      if (guestSignInBtn) {
+        guestSignInBtn.textContent = t('guest.signInAction', null, 'Sign in to account');
+        guestSignInBtn.className = 'tinted';
+      }
+      if (guestJoinBtn) {
+        guestJoinBtn.textContent = t('guest.joinAnother', null, 'Join with Invite Code');
+        guestJoinBtn.className = 'secondary';
+      }
+      if (guestChip) {
+        guestChip.className = 'chip chip-guest';
+      }
+    }
+    const chip = $('ov-enrolled-chip');
+    if (chip) {
+      chip.textContent = autoGuest
+        ? t('guest.modeChip', null, 'Guest')
+        : t('ov.device.invitedOnly', null, 'Invited-only');
+      chip.className = autoGuest ? 'chip chip-guest' : 'chip chip-warn';
+    }
+  }
+
   function paintStatus(s) {
     const mode = modeNow(s);
     const signedIn = mode === 'signedIn';
@@ -439,19 +555,8 @@
       show($('ov-invited-only'));
       setEnrolledCardsVisible(false);
       stopEncPoll();
-      setText(
-        'ov-guest-signin-note',
-        t(
-          'guest.signInConsequence',
-          null,
-          'Signing in will pause guest access and end guest sessions on this device.',
-        ),
-      );
-      const chip = $('ov-enrolled-chip');
-      if (chip) {
-        chip.textContent = t('ov.device.invitedOnly', null, 'Invited-only');
-        chip.className = 'chip chip-warn';
-      }
+      const autoGuest = autoGuestNow(s);
+      paintGuestCardChrome(autoGuest, get('deviceView'));
       const openWebActions = $('ov-open-web-actions');
       const openWebBtn = $('ov-btn-open-web');
       if (openWebActions) openWebActions.hidden = true;
@@ -691,10 +796,14 @@
       row.hidden = true;
       return;
     }
-    row.hidden = false;
     const statusEl = $('ov-guest-viewer-status') || (guestViewerEls ? guestViewerEls.status : null);
     const btn = $('ov-guest-disconnect-btn') || (guestViewerEls ? guestViewerEls.btn : null);
     const { visible, targets } = resolveGuestViewerSessions();
+    if (autoGuestNow() && visible.length === 0) {
+      row.hidden = true;
+      return;
+    }
+    row.hidden = false;
     if (visible.length > 0) {
       const first = visible[0];
       const who = (first && first.controller_name) || t('viewing.whoFallback', null, 'a remote operator');
@@ -794,7 +903,7 @@
       return;
     }
     if (!lastOverviewGrants.length) {
-      if (mode === 'guest') {
+      if (mode === 'guest' && !autoGuestNow()) {
         show(card);
         if (chip) chip.textContent = t('ov.invites.countChip', { n: 0 }, '0 active');
         list.replaceChildren();
@@ -1052,11 +1161,15 @@
       return;
     }
     const invitedOnly = mode === 'guest';
+    const autoGuest = invitedOnly && autoGuestNow();
+    if (invitedOnly) {
+      paintGuestCardChrome(autoGuest, dv);
+    }
     if (!dv.available) {
       setText('ov-link', t('ov.device.linkOffline', null, 'Service offline'));
       setText('ov-daemon-version', '—');
       setText('ov-ip', '—');
-      if (invitedOnly) {
+      if (invitedOnly && !autoGuest) {
         setText('ov-guest-status-chip', t('guest.offline', null, 'Invitation offline'));
       }
       paintExit(null);
@@ -1074,17 +1187,23 @@
       Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
     if (invitedOnly) {
       const guestOnline = tempOrgOnline || st.connected;
-      setText(
-        'ov-guest-status-chip',
-        guestOnline
-          ? t('guest.connected', null, 'Guest connected')
-          : t('guest.connecting', null, 'Connecting to invitation…'),
-      );
+      if (!autoGuest) {
+        setText(
+          'ov-guest-status-chip',
+          guestOnline
+            ? t('guest.connected', null, 'Guest connected')
+            : t('guest.connecting', null, 'Connecting to invitation…'),
+        );
+      }
       setText(
         'ov-link',
-        guestOnline
-          ? t('ov.device.linkInviteActive', null, 'Guest connected')
-          : t('ov.device.linkDisconnected', null, 'Disconnected'),
+        autoGuest
+          ? guestOnline
+            ? t('guest.modeChip', null, 'Guest')
+            : t('ov.device.linkDisconnected', null, 'Disconnected')
+          : guestOnline
+            ? t('ov.device.linkInviteActive', null, 'Guest connected')
+            : t('ov.device.linkDisconnected', null, 'Disconnected'),
       );
       setText('ov-ip', '—');
       paintExit(null);

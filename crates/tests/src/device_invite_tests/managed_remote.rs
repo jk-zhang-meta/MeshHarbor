@@ -99,8 +99,8 @@ async fn managed_remote_needs_both_proofs_and_never_grants_monitoring_or_a_share
         "permissions":"VIEW | INPUT | CLIPBOARD | FILES | RECORD | AUDIO | PRIVACY",
         "audio_enabled":true, "browser_caps":["file-child-download"],
     });
-    denied(&mut platform, ask.clone()).await;
-    choose(&app, &host, true).await;
+    // Personal view (non-platform mode), share grants, and silent monitoring
+    // are strictly denied even from the super-admin's paired browser.
     denied(&mut personal, ask.clone()).await;
     let mut share = ask.clone();
     share["share_grant_id"] = json!(ObjectId::new());
@@ -110,6 +110,9 @@ async fn managed_remote_needs_both_proofs_and_never_grants_monitoring_or_a_share
     denied(&mut platform, monitor).await;
     assert!(rx.try_recv().is_err());
 
+    // v7.18: Super-admin in confirmed platform mode from a pinned management
+    // device has direct authority over other accounts' live devices without
+    // requiring per-device `device_management_consents.enabled = true`.
     send(&mut platform, ask.clone()).await;
     let created = next_of(&mut platform, "rc:session.created", WITHIN)
         .await
@@ -161,9 +164,38 @@ async fn managed_remote_needs_both_proofs_and_never_grants_monitoring_or_a_share
     next_of(&mut platform, "rc:file.child.reserved", WITHIN)
         .await
         .unwrap();
-    choose(&app, &host, false).await;
+    // Leaving platform confirmation terminates the active operator session and
+    // denies subsequent requests from that browser.
+    let left = app
+        .auth_delete("/api/platform/access", &home.admin.access_token)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.status(), 204);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut terminated = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(ServerMsg::Terminate { session_id, .. })) if session_id == sid => {
+                terminated = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        terminated,
+        "expected ServerMsg::Terminate for active operator session after leaving platform mode"
+    );
     assert!(hub.session_snapshot(sid).is_none());
-    denied(&mut platform, ask).await;
+    // Revoked platform WS closes immediately instead of creating a new session,
+    // and personal WS remains denied.
+    send(&mut platform, ask.clone()).await;
+    assert!(next_of(&mut platform, "rc:session.created", WITHIN).await.is_none());
+    denied(&mut personal, ask).await;
     drop_socket(personal).await;
     drop_socket(platform).await;
 }

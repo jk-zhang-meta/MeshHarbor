@@ -185,16 +185,13 @@ pub async fn handle_agent_ssh_request(
         }
     };
 
-    let agent =
-        match meshharbor_mod_fleet::socket::resolve_exec_target(&state.fleet, tenant_id, &target)
-            .await
-        {
-            Some(a) => a,
-            None => {
-                let _ = reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
-                return;
-            }
-        };
+    let agent = match resolve_operator_ssh_target(state, &origin, &target).await {
+        Some(a) => a,
+        None => {
+            let _ = reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
+            return;
+        }
+    };
 
     let accountable = origin.owner_user_id;
 
@@ -213,9 +210,10 @@ pub async fn handle_agent_ssh_request(
         origin_agent_id: Some(origin_agent_id),
     };
 
+    let target_tenant_id = agent.tenant_id;
     let res = crate::routes::agent_ssh::dispatch(
         state,
-        tenant_id,
+        target_tenant_id,
         &agent,
         &caller,
         &public_key,
@@ -247,9 +245,10 @@ pub async fn handle_agent_ssh_request(
     } = res;
     // FR-139 — mint an offline SSH capability ONLY when:
     //   1. the online SSH grant succeeded (`error.is_none()`),
-    //   2. the tenant explicitly opted into `TenantSettings::offline_access`,
-    //   3. both origin and target have live overlay nodes in the same network.
-    let offline_cap = if error.is_none() {
+    //   2. the target is in the same organization (cross-org sessions are online-only),
+    //   3. the tenant explicitly opted into `TenantSettings::offline_access`,
+    //   4. both origin and target have live overlay nodes in the same network.
+    let offline_cap = if target_tenant_id == tenant_id && error.is_none() {
         maybe_mint_ssh_offline_cap(state, tenant_id, origin_agent_id, &agent, &caller.display).await
     } else {
         None
@@ -277,6 +276,38 @@ pub async fn handle_agent_ssh_request(
     if reply_tx.try_send(msg).is_err() {
         warn!(%origin_agent_id, %request_id, "rc:ssh.response undeliverable — origin WS gone");
     }
+}
+
+/// Resolve an SSH target for CLI `rc:ssh.request`: same-org lookup (including
+/// Guest devices in the super-admin's home organization) or fully qualified
+/// `<tenant_id>/<agent_id>` cross-org lookup strictly for verified super-admins
+/// acting from a pinned live management device.
+async fn resolve_operator_ssh_target(
+    state: &NetworkState,
+    origin: &meshharbor_remote_control::models::Agent,
+    target: &str,
+) -> Option<meshharbor_remote_control::models::Agent> {
+    use meshharbor_core::grants::{self, Capability};
+    let user = origin.owner_user_id;
+    let source = origin.id?;
+    if let Some((org, device)) = target
+        .split_once('/')
+        .filter(|(org, device)| org.len() == 24 && device.len() == 24)
+    {
+        let tid = ObjectId::parse_str(org).ok()?;
+        let aid = ObjectId::parse_str(device).ok()?;
+        if tid == origin.tenant_id
+            || !grants::platform::operator(&state.core, user, Some(source)).await
+            || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
+            || !grants::access(&state.core, tid, user, Some(source), aid)
+                .await
+                .allows(Capability::Ssh)
+        {
+            return None;
+        }
+        return state.fleet.agents.find_live_in_tenant(tid, aid).await.ok();
+    }
+    meshharbor_mod_fleet::socket::resolve_exec_target(&state.fleet, origin.tenant_id, target).await
 }
 
 /// v7.9.0 (§4.6) — handle an authenticated agent's `rc:bulk_v3.revalidate`

@@ -80,6 +80,17 @@ pub struct AgentConfig {
     /// permanent device, byte-for-byte today's behaviour.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// MeshHarbor v7.18 — true when this primary enrollment was created by
+    /// automatic Guest enrollment on a fresh unenrolled machine. Cleared on
+    /// account sign-in, invitation acceptance, or standby transition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_enrollment: bool,
+    /// MeshHarbor v7.18 — set when a super-admin permanently revokes/deletes
+    /// this device's Guest enrollment so standby stays quiet instead of
+    /// auto-re-enrolling in an infinite loop. Cleared on explicit user login
+    /// or invitation join.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_revoked: bool,
     /// Encoder preference: `auto` (default), `hardware`, or `software`.
     /// Can be overridden at launch by `MESHHARBORD_ENCODER` env var or
     /// `--encoder` CLI flag.
@@ -2416,6 +2427,7 @@ impl AgentConfig {
         // put two orgs on one listener.
         c.netstack_socks_port = org.netstack_socks_port;
         c.derived_org = true;
+        c.guest_enrollment = false;
         c.tunnel_routes = Vec::new();
         c.orgs = Vec::new();
         c
@@ -3200,6 +3212,8 @@ pub fn test_fixture() -> AgentConfig {
         machine_name: "host".into(),
         name_sync: None,
         ephemeral: false,
+        guest_enrollment: false,
+        guest_revoked: false,
         encoder_preference: EncoderPreferenceChoice::Auto,
         update_check_interval_h: None,
         localapi_pipe_pool: None,
@@ -4536,6 +4550,30 @@ fn remove_prev_with_sync(
     Ok(())
 }
 
+/// Strictly read `config.toml` from disk: returns `Ok(None)` ONLY when the
+/// file does not exist (`ErrorKind::NotFound`), `Ok(Some(cfg))` when it exists
+/// and parses cleanly, and `Err(_)` on any other I/O error or corrupt /
+/// NUL-truncated / unparseable TOML. Never falls back to `.prev` and never
+/// swallows read/parse failures as `None`.
+pub fn read_strict_if_present(path: &std::path::Path) -> Result<Option<AgentConfig>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            if !raw.is_empty() && raw.bytes().all(|b| b == 0) {
+                anyhow::bail!(
+                    "config at {} is {} bytes of NUL (truncated by an unclean shutdown)",
+                    path.display(),
+                    raw.len()
+                );
+            }
+            let cfg: AgentConfig = toml::from_str(&raw)
+                .with_context(|| format!("parsing config at {}", path.display()))?;
+            Ok(Some(cfg))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading config at {}", path.display())),
+    }
+}
+
 pub fn load(path: &PathBuf) -> Result<AgentConfig> {
     let err = match try_load(path) {
         Ok(cfg) => return Ok(cfg),
@@ -4748,6 +4786,18 @@ impl AgentConfig {
         !self.has_active_enrollment()
     }
 
+    /// True when this config holds ONLY an active automatic Guest primary
+    /// enrollment (non-standby, non-empty primary token, `guest_enrollment`,
+    /// and zero secondary `[[orgs]]` entries). Callers that have the config
+    /// path also treat temporary invitation markers in `temporary.json` as
+    /// non-guest-only (and accepting an invitation replaces Guest cleanly).
+    pub fn is_guest_only(&self) -> bool {
+        !self.is_standby()
+            && !self.agent_token.trim().is_empty()
+            && self.guest_enrollment
+            && self.orgs.is_empty()
+    }
+
     /// Deterministic, non-secret generation tag identifying this primary
     /// enrollment's exact `(agent_id, server_url, agent_token)` credential
     /// tuple (first 16 hex chars of SHA-256).
@@ -4789,6 +4839,17 @@ impl AgentConfig {
         Self::config_generation_for(&self.agent_id, &self.server_url, &self.agent_token)
     }
 
+    /// Snapshot of this config's primary enrollment identity & generation,
+    /// used to guard read→HTTP→write sequences against concurrent modifications.
+    pub fn primary_identity_snapshot(&self) -> (bool, String, String, Option<String>) {
+        (
+            self.is_standby(),
+            self.agent_id.clone(),
+            self.server_url.trim().trim_end_matches('/').to_string(),
+            self.primary_config_generation(),
+        )
+    }
+
     /// Clear all enrollment-owned credentials and runtime identity fields to
     /// produce a credential-free standby config while preserving machine-local
     /// operator preferences (`machine_name`, `machine_id`, `protected`, local
@@ -4805,6 +4866,16 @@ impl AgentConfig {
         self.overlay_exit_node = None;
         self.name_sync = None;
         self.ephemeral = false;
+        if self.guest_enrollment {
+            // Reset capabilities that were automatically enabled for Guest
+            // super-admin management so retiring a Guest into standby and later
+            // enrolling into an ordinary org never inherits Guest defaults.
+            self.exec_enabled = false;
+            self.ssh_enabled = false;
+            self.overlay_enabled = false;
+            self.ssh_authorized_keys.clear();
+        }
+        self.guest_enrollment = false;
         self.last_run_unhealthy = false;
     }
 
@@ -6893,5 +6964,52 @@ tenant_id = "tid2"
         save(&cfg_path, &loaded).expect("config::save must succeed after self-heal");
         // Calling heal again on the now-healthy dir must be a clean no-op.
         assert!(!heal_windows_per_user_config_acl_if_needed(&cfg_path));
+    }
+
+    #[test]
+    fn guest_enrollment_and_revoked_flags_roundtrip_and_clear_for_standby() {
+        let mut cfg = test_fixture();
+        assert!(!cfg.guest_enrollment);
+        assert!(!cfg.guest_revoked);
+        assert!(!cfg.is_guest_only());
+
+        cfg.guest_enrollment = true;
+        assert!(cfg.is_guest_only());
+
+        // Adding a secondary org means no longer guest-only.
+        let mut with_org = cfg.clone();
+        with_org.orgs.push(OrgEntry {
+            label: "acme".into(),
+            server_url: "https://acme.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-acme".into(),
+            agent_id: "aid-acme".into(),
+            tenant_id: "tid-acme".into(),
+            enabled: true,
+            overlay_mode: OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+            machine_id: None,
+        });
+        assert!(!with_org.is_guest_only());
+        // Derived org view never inherits guest_enrollment.
+        assert!(!with_org.for_org(&with_org.orgs[0]).guest_enrollment);
+
+        // Clearing for standby resets guest_enrollment while allowing caller to
+        // preserve or set guest_revoked.
+        cfg.clear_for_standby();
+        assert!(cfg.is_standby());
+        assert!(!cfg.guest_enrollment);
+        assert!(!cfg.is_guest_only());
+        cfg.guest_revoked = true;
+        let toml_text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AgentConfig = toml::from_str(&toml_text).unwrap();
+        assert!(parsed.is_standby());
+        assert!(!parsed.guest_enrollment);
+        assert!(parsed.guest_revoked);
     }
 }

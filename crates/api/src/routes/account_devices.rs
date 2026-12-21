@@ -124,7 +124,7 @@ pub async fn list(
              ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
          INNER JOIN tenants t \
              ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
-         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL \
+         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL AND NOT a.is_guest \
          ORDER BY a.id ASC \
          LIMIT $2 OFFSET $3",
     )
@@ -145,7 +145,7 @@ pub async fn list(
                  ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
              INNER JOIN tenants t \
                  ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
-             WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL",
+             WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL AND NOT a.is_guest",
         )
         .bind(auth.user_id)
         .fetch_one(core.db.pool())
@@ -408,7 +408,7 @@ pub async fn summary(State(core): State<Core>, auth: AuthUser) -> Result<Json<Su
              ON tm.tenant_id = a.tenant_id AND tm.user_id = $1 AND NOT tm.is_pending \
          INNER JOIN tenants t \
              ON t.id = a.tenant_id AND t.deleted_at IS NULL AND NOT t.is_archived \
-         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL",
+         WHERE a.owner_user_id = $1 AND a.deleted_at IS NULL AND NOT a.is_guest",
     )
     .bind(auth.user_id)
     .fetch_one(core.db.pool())

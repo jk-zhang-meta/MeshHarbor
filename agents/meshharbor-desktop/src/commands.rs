@@ -45,6 +45,10 @@ pub struct StatusReport {
     pub enrolled: bool,
     pub personal_enrolled: bool,
     pub has_invitations: bool,
+    /// True when the daemon is auto-enrolled in background Guest mode
+    /// (unauthenticated for any personal account).
+    #[serde(default)]
+    pub is_guest: bool,
     pub agent_id: Option<String>,
     pub tenant_id: Option<String>,
     pub server_url: Option<String>,
@@ -126,12 +130,20 @@ pub(crate) fn is_daemon_standby(node: &NodeStatus) -> bool {
     node.node_id.is_empty() && node.personal_enrolled == Some(false) && node.orgs.is_empty()
 }
 
-/// Whether a live daemon reports invited-only access (no personal enrollment,
-/// or its primary org is marked temporary). A standby daemon with no active
-/// enrollments is signed out (not invited-only).
+/// Read additive `is_guest` from [`NodeStatus`].
+pub(crate) fn node_status_is_guest(node: &NodeStatus) -> bool {
+    node.is_guest
+}
+
+/// Whether a live daemon reports invited-only or background guest access (no
+/// personal enrollment, or its primary org is marked temporary). A standby
+/// daemon with no active enrollments is signed out (not guest).
 pub(crate) fn is_node_invited_only(node: &NodeStatus) -> bool {
     if is_daemon_standby(node) {
         return false;
+    }
+    if node_status_is_guest(node) && node.personal_enrolled != Some(true) {
+        return true;
     }
     node.personal_enrolled == Some(false)
         || node
@@ -464,7 +476,7 @@ pub(crate) fn active_personal_device_id(node: &NodeStatus) -> Option<String> {
 
 /// Extract active personal `device_id` from a reconciled [`StatusReport`].
 pub(crate) fn status_personal_device_id(status: &StatusReport) -> Option<String> {
-    if !status.personal_enrolled {
+    if !status.personal_enrolled || status.is_guest {
         return None;
     }
     status
@@ -517,6 +529,7 @@ fn reconcile_status_with_daemon(
         report.enrolled = false;
         report.personal_enrolled = false;
         report.has_invitations = invites_info.is_some_and(|i| !i.grants.is_empty());
+        report.is_guest = false;
         report.agent_id = None;
         report.tenant_id = None;
         report.server_url = None;
@@ -531,6 +544,7 @@ fn reconcile_status_with_daemon(
             || status.orgs.iter().any(|o| o.temporary);
         report.personal_enrolled = false;
         report.has_invitations = has_inv;
+        report.is_guest = false;
         report.config_generation = None;
         if !has_inv {
             report.enrolled = false;
@@ -602,7 +616,11 @@ fn apply_daemon_invite_status(
         .iter()
         .find(|o| o.primary)
         .is_some_and(|o| o.temporary);
-    if let Some(pe) = status.personal_enrolled {
+    let daemon_is_guest = node_status_is_guest(status) && status.personal_enrolled != Some(true);
+    report.is_guest = daemon_is_guest;
+    if daemon_is_guest {
+        report.personal_enrolled = false;
+    } else if let Some(pe) = status.personal_enrolled {
         report.personal_enrolled = pe;
     } else if let Some(info) = invites_info {
         report.personal_enrolled = info.own_account;
@@ -618,7 +636,7 @@ fn apply_daemon_invite_status(
     if let Some(info) = invites_info {
         report.has_invitations = !info.grants.is_empty();
     } else if status.orgs.iter().any(|o| o.temporary)
-        || (status.personal_enrolled == Some(false) && report.enrolled)
+        || (status.personal_enrolled == Some(false) && report.enrolled && !daemon_is_guest)
     {
         report.has_invitations = true;
     }
@@ -626,28 +644,44 @@ fn apply_daemon_invite_status(
 
 /// Extract enrollment fields from an optional config file on disk.
 /// A credential-free standby config (`cfg.is_standby()`) is NEVER counted as
-/// enrolled or personally enrolled.
+/// enrolled or personally enrolled. A saved automatic Guest enrollment
+/// (`cfg.guest_enrollment` / `cfg.is_guest_only()`) is NEVER counted as
+/// personally enrolled even while the daemon is unreachable or restarting.
+#[allow(clippy::type_complexity)]
 fn status_fields_from_config(
     cfg_path: Option<&PathBuf>,
     raw_cfg: Option<&AgentConfig>,
-) -> (bool, bool, bool, Option<String>, Option<String>, Option<String>) {
+) -> (
+    bool,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let active_cfg = raw_cfg.filter(|c| !c.is_standby());
-    let (personal_enrolled, has_invitations) = match (cfg_path, active_cfg) {
-        (Some(path), Some(c)) => {
-            let markers = meshharbor_node_core::device_invite::read_markers(path);
+    let (personal_enrolled, has_invitations, is_guest) = match active_cfg {
+        Some(c) => {
+            let markers = cfg_path
+                .map(|path| meshharbor_node_core::device_invite::read_markers(path))
+                .unwrap_or_default();
             let primary_temp = is_marked_temporary(&markers, &c.agent_id, true);
             let has_creds = !c.server_url.trim().is_empty()
                 && !c.tenant_id.trim().is_empty()
                 && !c.agent_token.trim().is_empty();
             let has_inv = markers.values().any(|info| !info.each().is_empty());
-            (has_creds && !primary_temp, has_inv)
+            let is_guest = c.is_guest_only() && !primary_temp && !has_inv;
+            let personal = has_creds && !primary_temp && !c.guest_enrollment;
+            (personal, has_inv, is_guest)
         }
-        _ => (false, false),
+        None => (false, false, false),
     };
     (
         active_cfg.is_some(),
         personal_enrolled,
         has_invitations,
+        is_guest,
         active_cfg
             .map(|c| c.agent_id.clone())
             .filter(|s| !s.is_empty()),
@@ -670,7 +704,7 @@ fn status_report_with_known_service(known_service: Option<(String, bool)>) -> St
     let (service_kind, service_running) = known_service.unwrap_or_else(probe_service_state);
     let is_scm = service_kind == "scmService";
     let (cfg_path, raw_cfg) = load_optional_config(is_scm);
-    let (enrolled, personal_enrolled, has_invitations, agent_id, tenant_id, server_url) =
+    let (enrolled, personal_enrolled, has_invitations, is_guest, agent_id, tenant_id, server_url) =
         status_fields_from_config(cfg_path.as_ref(), raw_cfg.as_ref());
     // S1b — read BOTH sentinel locations (per-user + machine-global) and
     // parse message/reason; the old path-only read missed a SystemContext
@@ -683,6 +717,7 @@ fn status_report_with_known_service(known_service: Option<(String, bool)>) -> St
         enrolled,
         personal_enrolled,
         has_invitations,
+        is_guest,
         agent_id,
         tenant_id,
         server_url,
@@ -1623,7 +1658,7 @@ async fn upsert_active_profile_from_desktop(
             return None;
         }
         let cfg = config::load(&path).ok()?;
-        if cfg.is_standby() || cfg.agent_token.trim().is_empty() {
+        if cfg.is_standby() || cfg.guest_enrollment || cfg.agent_token.trim().is_empty() {
             return None;
         }
         let markers = meshharbor_node_core::device_invite::read_markers(&path);
@@ -1658,12 +1693,13 @@ pub(crate) fn compute_app_mode(
     signing_out: bool,
     guest_invite_count: usize,
 ) -> &'static str {
-    if status.personal_enrolled && needs_reauth && !signing_out {
+    if status.personal_enrolled && !status.is_guest && needs_reauth && !signing_out {
         "reauthRequired"
-    } else if status.personal_enrolled && !needs_reauth && !signing_out {
+    } else if status.personal_enrolled && !status.is_guest && !needs_reauth && !signing_out {
         "signedIn"
     } else if !signing_out
-        && (status.has_invitations
+        && (status.is_guest
+            || status.has_invitations
             || guest_invite_count > 0
             || (status.enrolled && !status.personal_enrolled))
     {
@@ -1800,7 +1836,7 @@ pub(crate) fn build_account_state_snapshot_detailed(
         status.attention.as_deref(),
         status.attention_reason.as_deref(),
     );
-    let signed_in = status.personal_enrolled && !signing_out && !needs_reauth;
+    let signed_in = status.personal_enrolled && !status.is_guest && !signing_out && !needs_reauth;
     let mode = compute_app_mode(&status, needs_reauth, signing_out, guest_invite_count).to_string();
     let connection_state = compute_connection_state(
         &mode,
@@ -1818,10 +1854,10 @@ pub(crate) fn build_account_state_snapshot_detailed(
         "ready".to_string()
     };
 
-    if signing_out {
+    if signing_out || status.is_guest {
         active_profile_id = None;
     }
-    if active_profile_id.is_none() && !signing_out {
+    if active_profile_id.is_none() && !signing_out && !status.is_guest {
         active_profile_id = saved_profiles
             .iter()
             .find(|p| p.active)
@@ -2752,8 +2788,9 @@ pub(crate) fn invitations_at(path: &PathBuf) -> Option<Invitations> {
         return None;
     }
     let markers = device_invite::read_markers(path);
-    let own_account =
-        !(markers.contains_key(&cfg.agent_id) || markers.contains_key(device_invite::PRIMARY_KEY));
+    let own_account = !cfg.guest_enrollment
+        && !(markers.contains_key(&cfg.agent_id)
+            || markers.contains_key(device_invite::PRIMARY_KEY));
     let mut grants = Vec::new();
     for (aid, info) in &markers {
         let aid = if aid == device_invite::PRIMARY_KEY {
@@ -3373,6 +3410,7 @@ pub async fn cmd_join(
             let mut snap = build_account_state_snapshot().await;
             snap.status.enrolled = true;
             snap.status.has_invitations = true;
+            snap.status.is_guest = false;
             if snap.status.agent_id.is_none() && !res.agent_id.is_empty() {
                 snap.status.agent_id = Some(res.agent_id.clone());
             }
@@ -4846,7 +4884,9 @@ fn primary_disk_fingerprint(cfg: &AgentConfig) -> Option<String> {
 fn probe_disk_personal_identity() -> PreEnrollIdentity {
     let is_scm = probe_service_state().0 == "scmService";
     let (_, raw_cfg) = load_optional_config(is_scm);
-    let active_cfg = raw_cfg.as_ref().filter(|c| !c.is_standby());
+    let active_cfg = raw_cfg
+        .as_ref()
+        .filter(|c| !c.is_standby() && !c.guest_enrollment);
     PreEnrollIdentity {
         agent_id: active_cfg
             .map(|c| c.agent_id.trim().to_string())
@@ -6572,6 +6612,112 @@ fn merge_and_promote_enrollment(
     Ok((cfg, outcome))
 }
 
+type UserPrimaryIdentitySnapshot = (bool, String, String, Option<String>);
+type ExpectedUserEnrollSnapshot = (bool, UserPrimaryIdentitySnapshot);
+
+/// Verify that the on-disk config re-read inside [`with_config_lock`] has not
+/// disappeared or changed to a different non-guest primary identity while the
+/// enrollment HTTP call was in flight. Concurrent Standby <-> Guest transitions
+/// are allowed when the pre-HTTP config was absent, standby, or Guest-only.
+fn validate_locked_user_enroll_transition(
+    config_path: &Path,
+    expected: Option<&ExpectedUserEnrollSnapshot>,
+    latest: Option<&AgentConfig>,
+) -> anyhow::Result<()> {
+    match (expected, latest) {
+        (None, None) => Ok(()),
+        (None, Some(cur)) if cur.is_standby() || cur.is_guest_only() => Ok(()),
+        (None, Some(_)) => anyhow::bail!(
+            "config at {} was concurrently enrolled while sign-in was in flight; refusing to overwrite",
+            config_path.display()
+        ),
+        (Some(_), None) => anyhow::bail!(
+            "existing config at {} disappeared while sign-in was in flight; refusing to write",
+            config_path.display()
+        ),
+        (Some((was_guest, expected_snap)), Some(cur)) => {
+            if cur.primary_identity_snapshot() == *expected_snap {
+                return Ok(());
+            }
+            if (*was_guest || expected_snap.0) && (cur.is_guest_only() || cur.is_standby()) {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "config at {} changed concurrently while sign-in was in flight; refusing to overwrite",
+                config_path.display()
+            );
+        }
+    }
+}
+
+/// Collect any prior Guest-only enrollment (from either the in-lock disk config
+/// or the pre-HTTP snapshot if distinct) that the destination server cannot
+/// auto-retire because `machine_id` or normalized `server_url` differs.
+fn collect_orphan_guests_for_user_enroll(
+    latest_disk: Option<&AgentConfig>,
+    pre_http_existing: Option<&AgentConfig>,
+    fresh_cfg: &AgentConfig,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for candidate in [latest_disk, pre_http_existing] {
+        if let Some((srv, tok)) = enrollment::orphan_guest_to_unenroll(candidate, fresh_cfg) {
+            let norm_srv = enrollment::normalize_server_url(&srv);
+            if !out
+                .iter()
+                .any(|(s, t)| enrollment::normalize_server_url(s) == norm_srv && t == &tok)
+            {
+                out.push((srv, tok));
+            }
+        }
+    }
+    out
+}
+
+/// Serialize user-mode enrollment re-read, transition check, merge, and atomic
+/// save under [`meshharbor_node_core::device_invite::with_config_lock`].
+fn persist_user_enrollment_locked(
+    path: &PathBuf,
+    pre_http_existing: Option<&AgentConfig>,
+    expected_snapshot: Option<&ExpectedUserEnrollSnapshot>,
+    fresh_cfg: AgentConfig,
+    replace: bool,
+) -> Result<
+    (
+        AgentConfig,
+        enrollment::EnrollOutcome,
+        Option<meshharbor_node_core::device_move::LeavingPrimary>,
+        Vec<(String, String)>,
+    ),
+    String,
+> {
+    meshharbor_node_core::device_invite::with_config_lock(path, || {
+        let latest_disk = config::read_strict_if_present(path)
+            .map_err(|e| anyhow::anyhow!("Re-reading existing config: {e}"))?;
+        validate_locked_user_enroll_transition(path, expected_snapshot, latest_disk.as_ref())?;
+        let latest_markers = meshharbor_node_core::device_invite::read_markers(path);
+        let primary_was_invited = latest_disk
+            .as_ref()
+            .is_some_and(|c| is_marked_temporary(&latest_markers, &c.agent_id, true));
+        // FR-133 — the primary a move leaves behind (never a temporary one).
+        let leaving = latest_disk.as_ref().filter(|_| replace).and_then(|old| {
+            meshharbor_node_core::device_move::leaving_primary(old, &fresh_cfg, primary_was_invited)
+        });
+        let orphan_guests = collect_orphan_guests_for_user_enroll(
+            latest_disk.as_ref(),
+            pre_http_existing,
+            &fresh_cfg,
+        );
+        // An account login beside invitations must not discard concurrent
+        // enrollments, and a refresh must not reset local opt-outs.
+        let (cfg, outcome) =
+            merge_and_promote_enrollment(path, latest_disk, fresh_cfg, &latest_markers, replace)
+                .map_err(anyhow::Error::msg)?;
+        config::save(path, &cfg).map_err(|e| anyhow::anyhow!("Saving config: {e}"))?;
+        Ok((cfg, outcome, leaving, orphan_guests))
+    })
+    .map_err(|e| format!("{e:#}"))
+}
+
 /// [`enroll_with_token`] with `replace`: FR-133's move rebinds the PRIMARY
 /// enrollment, then asks the old organization to remove its row. Answers the
 /// notice when it is still listed there.
@@ -6601,11 +6747,11 @@ async fn enroll_with_token_opts(
         Ok(p) => p,
         Err(_) => config::default_config_path().map_err(|e| format!("Config path: {e}"))?,
     };
-    let existing = if path.exists() {
-        Some(config::load(&path).map_err(|e| format!("Reading existing config: {e}"))?)
-    } else {
-        None
-    };
+    let existing = config::read_strict_if_present(&path)
+        .map_err(|e| format!("Reading existing config: {e}"))?;
+    let expected_snapshot = existing
+        .as_ref()
+        .map(|c| (c.is_guest_only(), c.primary_identity_snapshot()));
     let markers = meshharbor_node_core::device_invite::read_markers(&path);
     let (machine_id, existing_identity) = resolve_enroll_machine_id_and_identity(
         &path,
@@ -6644,18 +6790,23 @@ async fn enroll_with_token_opts(
     )
     .await
     .map_err(|e| format!("Enrollment failed: {e:#}"))?;
-    let primary_was_invited = existing
-        .as_ref()
-        .is_some_and(|c| is_marked_temporary(&markers, &c.agent_id, true));
-    // FR-133 — the primary a move leaves behind (never a temporary one).
-    let leaving = existing.as_ref().filter(|_| replace).and_then(|old| {
-        meshharbor_node_core::device_move::leaving_primary(old, &fresh_cfg, primary_was_invited)
-    });
-    // An account login beside invitations must not discard those enrollments,
-    // and a refresh must not reset local opt-outs to fresh defaults.
-    let (cfg, outcome) =
-        merge_and_promote_enrollment(&path, existing, fresh_cfg, &markers, replace)?;
-    config::save(&path, &cfg).map_err(|e| format!("Saving config: {e}"))?;
+    let (cfg, outcome, leaving, orphan_guests) = persist_user_enrollment_locked(
+        &path,
+        existing.as_ref(),
+        expected_snapshot.as_ref(),
+        fresh_cfg,
+        replace,
+    )?;
+    // Best-effort retire any orphaned Guest rows (cross-server or distinct
+    // `machine_id`) AFTER the new enrollment config is atomically persisted.
+    for (guest_server, guest_token) in orphan_guests {
+        if let Err(e) = enrollment::self_unenroll(&guest_server, &guest_token).await {
+            tracing::debug!(
+                error = %e,
+                "enroll_with_token_opts: best-effort self-unenroll of prior guest row did not succeed"
+            );
+        }
+    }
     if personal_login {
         let history = meshharbor_node_core::device_invite::read_history(&path);
         if let Err(e) =
@@ -7647,6 +7798,9 @@ fn primary_config_is_temporary_at(path: &Path) -> bool {
     };
     if cfg.is_standby() {
         return false;
+    }
+    if cfg.guest_enrollment {
+        return true;
     }
     let markers = meshharbor_node_core::device_invite::read_markers(path);
     is_marked_temporary(&markers, &cfg.agent_id, true)
@@ -11378,7 +11532,7 @@ pub(crate) fn has_personal_enrollment_at(path: &PathBuf) -> bool {
     let Ok(cfg) = config::load(path) else {
         return false;
     };
-    if cfg.is_standby() {
+    if cfg.is_standby() || cfg.guest_enrollment {
         return false;
     }
     if cfg.server_url.trim().is_empty()
@@ -11977,6 +12131,7 @@ mod tests {
             enrolled,
             personal_enrolled: enrolled,
             has_invitations: false,
+            is_guest: false,
             agent_id: enrolled.then(|| "from-file".to_string()),
             tenant_id: enrolled.then(|| "tenant-from-file".to_string()),
             server_url: enrolled.then(|| "https://file.example".to_string()),
@@ -13237,6 +13392,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: false,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some("65f000000000000000000099".into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example".into()),
@@ -13659,6 +13815,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: true,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some("65f000000000000000000099".into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example/".into()),
@@ -13781,6 +13938,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: true,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some("stale-agent".into()),
             tenant_id: Some("stale-tenant".into()),
             server_url: Some("https://stale.example".into()),
@@ -14163,14 +14321,288 @@ mod system_login_purpose_tests {
             "has_personal_enrollment_at must return false for standby config"
         );
 
-        let (enrolled, personal, has_inv, aid, tid, srv) =
+        let (enrolled, personal, has_inv, is_guest, aid, tid, srv) =
             status_fields_from_config(Some(&cfg_path), Some(&cfg));
         assert!(!enrolled);
         assert!(!personal);
         assert!(!has_inv);
+        assert!(!is_guest);
         assert!(aid.is_none());
         assert!(tid.is_none());
         assert!(srv.is_none());
+    }
+
+    #[test]
+    fn offline_guest_config_fallback_reports_guest_mode_not_personal_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "agent_token": "guest-tok-secret",
+            "agent_id": "65f0000000000000000000aa",
+            "tenant_id": "65f0000000000000000000bb",
+            "machine_id": "m-guest",
+            "machine_name": "fresh-guest-pc",
+            "guest_enrollment": true
+        }))
+        .unwrap();
+        assert!(cfg.is_guest_only());
+        config::save(&cfg_path, &cfg).unwrap();
+
+        let (enrolled, personal, has_inv, is_guest, aid, tid, srv) =
+            status_fields_from_config(Some(&cfg_path), Some(&cfg));
+        assert!(enrolled);
+        assert!(
+            !personal,
+            "offline Guest config must never count as personal"
+        );
+        assert!(!has_inv);
+        assert!(
+            is_guest,
+            "offline Guest-only config must report is_guest=true"
+        );
+        assert_eq!(aid.as_deref(), Some("65f0000000000000000000aa"));
+        assert_eq!(tid.as_deref(), Some("65f0000000000000000000bb"));
+        assert_eq!(srv.as_deref(), Some("https://mesh.example"));
+
+        assert!(
+            !has_personal_enrollment_at(&cfg_path),
+            "Guest config on disk must not count as personal enrollment"
+        );
+        assert!(
+            primary_config_is_temporary_at(&cfg_path),
+            "Guest config on disk must block personal web window while daemon is offline"
+        );
+        assert!(
+            !invitations_at(&cfg_path).unwrap().own_account,
+            "Guest config on disk must not set own_account=true"
+        );
+
+        let offline_report = StatusReport {
+            enrolled,
+            personal_enrolled: personal,
+            has_invitations: has_inv,
+            is_guest,
+            agent_id: aid,
+            tenant_id: tid,
+            server_url: srv,
+            config_generation: None,
+            device_name: Some("fresh-guest-pc".into()),
+            name_sync: None,
+            agent_version: "7.18.0".into(),
+            config_schema_version: None,
+            service_running: false,
+            service_kind: "scmService".into(),
+            attention: None,
+            attention_message: None,
+            attention_reason: None,
+            log_dir: String::new(),
+            config_dir: String::new(),
+            config_split: false,
+        };
+        assert_eq!(compute_app_mode(&offline_report, false, false, 0), "guest");
+        let snap = build_account_state_snapshot_from(offline_report, None, 1, 1, None);
+        assert_eq!(snap.mode, "guest");
+        assert!(!snap.signed_in);
+        assert!(snap.account.is_none());
+        assert!(snap.status.is_guest);
+        assert!(!snap.status.personal_enrolled);
+        assert!(!snap.status.has_invitations);
+    }
+
+    #[test]
+    fn persist_user_enrollment_locked_merges_concurrent_org_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let pre_http: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "agent_token": "tok-old",
+            "agent_id": "65f000000000000000000001",
+            "tenant_id": "65f000000000000000000010",
+            "machine_id": "m-user-1",
+            "machine_name": "laptop"
+        }))
+        .unwrap();
+        config::save(&cfg_path, &pre_http).unwrap();
+        let expected_snap = (
+            pre_http.is_guest_only(),
+            pre_http.primary_identity_snapshot(),
+        );
+
+        // Simulate concurrent CLI `mh join` adding a secondary invitation org while HTTP was pending.
+        let mut with_concurrent_org = pre_http.clone();
+        with_concurrent_org.orgs.push(
+            serde_json::from_value(serde_json::json!({
+                "label": "invite-org",
+                "server_url": "https://mesh.example",
+                "agent_token": "tok-invite",
+                "agent_id": "65f000000000000000000099",
+                "tenant_id": "65f000000000000000000090",
+                "enabled": true
+            }))
+            .unwrap(),
+        );
+        config::save(&cfg_path, &with_concurrent_org).unwrap();
+
+        let fresh_cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://mesh.example",
+            "agent_token": "tok-refreshed",
+            "agent_id": "65f000000000000000000001",
+            "tenant_id": "65f000000000000000000010",
+            "machine_id": "m-user-1",
+            "machine_name": "laptop"
+        }))
+        .unwrap();
+        let (saved, _outcome, _leaving, orphans) = persist_user_enrollment_locked(
+            &cfg_path,
+            Some(&pre_http),
+            Some(&expected_snap),
+            fresh_cfg.clone(),
+            false,
+        )
+        .expect("concurrent secondary org must merge cleanly");
+        assert!(orphans.is_empty());
+        assert_eq!(saved.agent_token, "tok-refreshed");
+        assert!(
+            saved
+                .orgs
+                .iter()
+                .any(|o| o.agent_id == "65f000000000000000000099"),
+            "concurrently appended invitation org must be preserved on save"
+        );
+
+        // Concurrent primary identity change must be rejected without clobbering disk.
+        let other_primary: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://other.example",
+            "agent_token": "tok-other",
+            "agent_id": "65f000000000000000000077",
+            "tenant_id": "65f000000000000000000070",
+            "machine_id": "m-user-1",
+            "machine_name": "laptop"
+        }))
+        .unwrap();
+        config::save(&cfg_path, &other_primary).unwrap();
+        let err = persist_user_enrollment_locked(
+            &cfg_path,
+            Some(&pre_http),
+            Some(&expected_snap),
+            fresh_cfg.clone(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("changed concurrently"));
+        assert_eq!(
+            config::read_strict_if_present(&cfg_path)
+                .unwrap()
+                .unwrap()
+                .agent_id,
+            "65f000000000000000000077"
+        );
+
+        // Corrupt/unparseable disk config must be rejected and never overwritten.
+        std::fs::write(&cfg_path, "not valid toml = [[[").unwrap();
+        let corrupt_err = persist_user_enrollment_locked(
+            &cfg_path,
+            Some(&pre_http),
+            Some(&expected_snap),
+            fresh_cfg,
+            false,
+        )
+        .unwrap_err();
+        assert!(corrupt_err.contains("Re-reading existing config"));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "not valid toml = [[["
+        );
+    }
+
+    #[test]
+    fn persist_user_enrollment_locked_returns_orphan_guest_for_cross_server_and_distinct_mid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let guest_a: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://guest-a.example",
+            "agent_token": "guest-tok-a",
+            "agent_id": "65f0000000000000000000aa",
+            "tenant_id": "65f0000000000000000000bb",
+            "machine_id": "m-guest-1",
+            "machine_name": "guest-box",
+            "guest_enrollment": true
+        }))
+        .unwrap();
+        config::save(&cfg_path, &guest_a).unwrap();
+        let expected_snap = (guest_a.is_guest_only(), guest_a.primary_identity_snapshot());
+
+        // Cross-server personal login -> must return Server A's Guest credentials for self_unenroll.
+        let fresh_b: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://personal-b.example",
+            "agent_token": "personal-tok-b",
+            "agent_id": "65f0000000000000000000cc",
+            "tenant_id": "65f0000000000000000000dd",
+            "machine_id": "m-guest-1",
+            "machine_name": "guest-box"
+        }))
+        .unwrap();
+        let (saved_b, _outcome, _leaving, orphans_b) = persist_user_enrollment_locked(
+            &cfg_path,
+            Some(&guest_a),
+            Some(&expected_snap),
+            fresh_b,
+            false,
+        )
+        .expect("cross-server Guest upgrade should succeed");
+        assert!(!saved_b.guest_enrollment);
+        assert_eq!(saved_b.server_url, "https://personal-b.example");
+        assert_eq!(
+            orphans_b,
+            vec![(
+                "https://guest-a.example".to_string(),
+                "guest-tok-a".to_string()
+            )]
+        );
+
+        // Same-server + same machine_id -> destination server auto-retires Guest, so orphans is empty.
+        let same_srv_same_mid: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://guest-a.example/",
+            "agent_token": "personal-tok-a",
+            "agent_id": "65f0000000000000000000ee",
+            "tenant_id": "65f0000000000000000000ff",
+            "machine_id": "m-guest-1",
+            "machine_name": "guest-box"
+        }))
+        .unwrap();
+        assert!(
+            collect_orphan_guests_for_user_enroll(
+                Some(&guest_a),
+                Some(&guest_a),
+                &same_srv_same_mid
+            )
+            .is_empty()
+        );
+
+        // Same-server + distinct machine_id -> must return prior Guest for self_unenroll.
+        let same_srv_diff_mid: AgentConfig = serde_json::from_value(serde_json::json!({
+            "server_url": "https://guest-a.example",
+            "agent_token": "personal-tok-a2",
+            "agent_id": "65f0000000000000000000ef",
+            "tenant_id": "65f0000000000000000000ff",
+            "machine_id": "m-distinct-2",
+            "machine_name": "guest-box"
+        }))
+        .unwrap();
+        assert_eq!(
+            collect_orphan_guests_for_user_enroll(
+                Some(&guest_a),
+                Some(&guest_a),
+                &same_srv_diff_mid
+            ),
+            vec![(
+                "https://guest-a.example".to_string(),
+                "guest-tok-a".to_string()
+            )]
+        );
     }
 
     #[tokio::test]
@@ -14185,6 +14617,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: true,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some(agent_id.into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example".into()),
@@ -14257,6 +14690,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: true,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some("65f000000000000000000099".into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example".into()),
@@ -14324,6 +14758,7 @@ mod system_login_purpose_tests {
             enrolled: true,
             personal_enrolled: true,
             has_invitations: false,
+            is_guest: false,
             agent_id: Some(agent_id.into()),
             tenant_id: Some("65f000000000000000000001".into()),
             server_url: Some("https://mesh.example".into()),
@@ -15361,6 +15796,7 @@ mod system_login_purpose_tests {
             enrolled: false,
             personal_enrolled: false,
             has_invitations: false,
+            is_guest: false,
             agent_id: None,
             tenant_id: None,
             server_url: None,
@@ -15460,6 +15896,7 @@ mod system_login_purpose_tests {
             enrolled: false,
             personal_enrolled: false,
             has_invitations: false,
+            is_guest: false,
             agent_id: None,
             tenant_id: None,
             server_url: None,
@@ -15480,6 +15917,11 @@ mod system_login_purpose_tests {
 
         // 1. Nothing enrolled, no invites -> idle.
         assert_eq!(compute_app_mode(&base, false, false, 0), "idle");
+
+        // 1b. Background auto-enrolled Guest (is_guest = true, personal_enrolled = false) -> guest.
+        let mut auto_guest = base.clone();
+        auto_guest.is_guest = true;
+        assert_eq!(compute_app_mode(&auto_guest, false, false, 0), "guest");
 
         // 2. Guest invite without personal enrollment -> guest.
         let mut guest = base.clone();

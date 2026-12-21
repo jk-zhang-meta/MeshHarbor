@@ -443,6 +443,10 @@ export interface Agent {
   /** FR-139 — marked as a GPU server and optional detected hardware inventory. */
   gpu_server?: boolean
   gpu_inventory?: import('@/api/gpu').GpuInventory | null
+  /** Super-admin only: true for Guest devices; omitted/false otherwise. */
+  is_guest?: boolean
+  /** True for devices pinned as management devices in `management_domain`; omitted/false otherwise. */
+  is_management_device?: boolean
 }
 
 /** Fleet RPC — whether a device accepts remote commands at all. Mirrors the

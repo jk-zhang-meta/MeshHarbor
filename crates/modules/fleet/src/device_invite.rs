@@ -362,7 +362,7 @@ async fn ensure_meta_tables(state: &FleetState) -> Result<(), ApiError> {
         .map(|_| ())
 }
 
-async fn invalidate_invite_cache(state: &FleetState) {
+pub(crate) async fn invalidate_invite_cache(state: &FleetState) {
     state.invite_cache.invalidate();
     crate::ctrl::publish_rc_ctrl(&state.core, "invite_cache_invalidate", json!({})).await;
 }
@@ -2066,6 +2066,53 @@ pub async fn redeemed_for_jti(
         ));
     }
     Ok(Some(row))
+}
+
+/// Bind the freshly enrolled device to its invitation (`redeemed →
+/// enrolled`) inside an existing caller transaction so guest retirement,
+/// replacement agent insertion, invitation binding, and managed consent
+/// commit or roll back atomically together.
+///
+/// Caller MUST call [`invalidate_invite_cache`] after committing `tx` when
+/// `Ok(true)` is returned.
+pub async fn bind_in_tx(
+    state: &FleetState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    invite_id: ObjectId,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
+) -> Result<bool, ApiError> {
+    meshharbor_core::containment::lock_invitation_exposure_in_tx(
+        &state.core,
+        tx,
+        agent_id,
+        tenant_id,
+        owner_user_id,
+    )
+    .await?;
+    let now = now_ms_truncated();
+    let r = storage(
+        sqlx::query(
+            "UPDATE device_invites \
+             SET state = $4, agent_id = $5 \
+             WHERE id = $1 AND state = $2 AND access_until > $3 AND tenant_id = $6",
+        )
+        .bind(invite_id)
+        .bind(STATE_REDEEMED)
+        .bind(now)
+        .bind(STATE_ENROLLED)
+        .bind(agent_id)
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await,
+    )?;
+    if r.rows_affected() == 1 {
+        crate::management_consent::bind(state, tx, invite_id, agent_id).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Bind the freshly enrolled device to its invitation (`redeemed →

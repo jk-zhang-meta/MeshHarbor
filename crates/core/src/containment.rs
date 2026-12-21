@@ -243,6 +243,7 @@ async fn collect_host_family_agent_ids_on(
                  FROM agents \
                  WHERE machine_id = ANY($1) \
                    AND deleted_at IS NULL \
+                   AND NOT is_guest \
                  ORDER BY id ASC \
                  LIMIT $2",
             )
@@ -334,7 +335,7 @@ const EXPOSED_MACHINE_IDS: &str = "
     SELECT DISTINCT s.machine_id FROM agents s
     WHERE s.machine_id = ANY($1) AND s.deleted_at IS NULL
     AND (
-        s.external_contained = TRUE
+        (s.external_contained = TRUE AND NOT s.is_guest)
         OR EXISTS (
             SELECT 1 FROM device_share_grants g
             WHERE g.device_id = s.id
@@ -378,11 +379,13 @@ pub async fn is_agent_contained(
     let err_msg = "Could not verify device containment state";
     let pool = core.db.pool();
 
-    let row = sqlx::query("SELECT external_contained, machine_id FROM agents WHERE id = $1")
-        .bind(agent_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| storage_unavailable(err_msg))?;
+    let row = sqlx::query(
+        "SELECT external_contained, is_guest, machine_id FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| storage_unavailable(err_msg))?;
     let Some(row) = row else {
         // Fail closed when the agent row cannot be found.
         return Ok(true);
@@ -390,7 +393,10 @@ pub async fn is_agent_contained(
     let persisted: bool = row
         .try_get("external_contained")
         .map_err(|_| storage_unavailable(err_msg))?;
-    if persisted {
+    let is_guest: bool = row
+        .try_get("is_guest")
+        .map_err(|_| storage_unavailable(err_msg))?;
+    if persisted || is_guest {
         return Ok(true);
     }
 
@@ -463,7 +469,7 @@ pub async fn contained_agents_in_tenant(
     let pool = core.db.pool();
 
     let rows = sqlx::query(
-        "SELECT id, external_contained, external_exposure_epoch, machine_id \
+        "SELECT id, external_contained, is_guest, external_exposure_epoch, machine_id \
          FROM agents \
          WHERE tenant_id = $1 AND deleted_at IS NULL",
     )
@@ -481,10 +487,19 @@ pub async fn contained_agents_in_tenant(
         let persisted: bool = r
             .try_get("external_contained")
             .map_err(|_| storage_unavailable(err_msg))?;
+        let is_guest: bool = r
+            .try_get("is_guest")
+            .map_err(|_| storage_unavailable(err_msg))?;
         let epoch_i64: i64 = r
             .try_get("external_exposure_epoch")
             .map_err(|_| storage_unavailable(err_msg))?;
-        let epoch = u64::try_from(epoch_i64).unwrap_or(0);
+        let raw_epoch = u64::try_from(epoch_i64).unwrap_or(0);
+        let contained = persisted || is_guest;
+        let epoch = if is_guest {
+            raw_epoch.max(1)
+        } else {
+            raw_epoch
+        };
         let machine_id: String = r
             .try_get("machine_id")
             .map_err(|_| storage_unavailable(err_msg))?;
@@ -492,11 +507,11 @@ pub async fn contained_agents_in_tenant(
         facts.insert(
             id,
             ContainmentFact {
-                contained: persisted,
+                contained,
                 exposure_epoch: epoch,
             },
         );
-        if !persisted {
+        if !contained {
             let trimmed = machine_id.trim();
             if !trimmed.is_empty() {
                 uncontained_machines
@@ -1143,6 +1158,49 @@ pub async fn begin_invitation_exposure(
     Ok(tx)
 }
 
+/// Same host-family & management-home lock set as [`begin_invitation_exposure`],
+/// acquired inside an existing caller transaction (using savepoints for bounded
+/// lock-set retries) so guest retirement, replacement enrollment, and
+/// invitation binding commit or roll back atomically together.
+pub async fn lock_invitation_exposure_in_tx(
+    core: &Core,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    owner_user_id: ObjectId,
+) -> Result<(), ApiError> {
+    use sqlx::Acquire as _;
+    for _ in 0..MAX_HOST_FAMILY_LOCK_RETRIES {
+        let mut sp = tx
+            .begin()
+            .await
+            .map_err(|_| storage_unavailable("Could not begin containment savepoint"))?;
+        let family_ids = collect_host_family_agent_ids_on(&mut sp, agent_id).await?;
+        let homes = management::lock_homes(&mut sp, &family_ids, None).await?;
+        let locked = lock_host_family_rows_in_tx(&mut sp, &family_ids).await?;
+        let verified_ids = collect_host_family_agent_ids_on(&mut sp, agent_id).await?;
+        if verified_ids == family_ids {
+            management::guard(
+                core,
+                &mut sp,
+                &homes,
+                &locked,
+                agent_id,
+                (tenant_id, owner_user_id),
+            )
+            .await?;
+            sp.commit()
+                .await
+                .map_err(|_| storage_unavailable("Could not release containment savepoint"))?;
+            return Ok(());
+        }
+        let _ = sp.rollback().await;
+    }
+    Err(storage_unavailable(
+        "Host-family membership changed concurrently during containment lock acquisition",
+    ))
+}
+
 /// The invitation write and any renewed containment share the same lock set.
 pub struct AuthorizedInvitation<'a> {
     pub tx: sqlx::Transaction<'a, sqlx::Postgres>,
@@ -1428,6 +1486,21 @@ pub async fn restore_host_family_trust(
     let authorized = authorize_restoration(core, seed_agent_id, caller_user_id).await?;
     let (mut tx, family_ids, locked_members) =
         begin_locked_host_family_tx(core, seed_agent_id, None, None).await?;
+    let seed_is_guest: bool = sqlx::query_scalar(
+        "SELECT is_guest FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(seed_agent_id)
+    .bind(seed_tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| storage_unavailable("Could not verify guest containment state"))?
+    .unwrap_or(false);
+    if seed_is_guest {
+        let _ = tx.rollback().await;
+        return Err(ApiError::Conflict(
+            "Guest devices remain receive-only until enrolled into an account".into(),
+        ));
+    }
     let check_now = now.max(now_ms_truncated());
     let has_active_exposure =
         has_active_external_exposure_on(&mut tx, &family_ids, check_now).await?;
@@ -1520,6 +1593,77 @@ pub async fn reconcile_self_link_containment(
         core.control_cache.invalidate_agent_row(tid, aid);
     }
     Ok(updated_pairs)
+}
+
+/// Atomically evaluate and persist host-family external containment inside an
+/// existing enrollment transaction (using savepoints for bounded lock-set
+/// retries) so guest retirement, replacement agent insert/rehydrate, invite
+/// binding, and containment mutations commit or roll back atomically together.
+///
+/// - When `is_invite == true`, unconditionally engages `NewExposureEvent`
+///   containment (`device_invite_enroll`) across the locked host family.
+/// - When `is_invite == false`, evaluates active external exposures and
+///   existing sibling containment under the lock, transitioning only currently
+///   uncontained members (`OnlyIfUncontained`, `host_family_inherit`).
+///
+/// Caller MUST perform cache invalidation and `hooks.agent_access_changed`
+/// strictly AFTER `tx.commit()` succeeds.
+pub async fn apply_enrollment_containment_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    seed_agent_id: ObjectId,
+    is_invite: bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<(ObjectId, ObjectId)>, ApiError> {
+    use sqlx::Acquire as _;
+    for _ in 0..MAX_HOST_FAMILY_LOCK_RETRIES {
+        let mut sp = tx
+            .begin()
+            .await
+            .map_err(|_| storage_unavailable("Could not begin containment savepoint"))?;
+        let family_ids = collect_host_family_agent_ids_on(&mut sp, seed_agent_id).await?;
+        let locked_members = lock_host_family_rows_in_tx(&mut sp, &family_ids).await?;
+        let verified_ids = collect_host_family_agent_ids_on(&mut sp, seed_agent_id).await?;
+        if verified_ids != family_ids {
+            let _ = sp.rollback().await;
+            continue;
+        }
+        let check_now = now.max(now_ms_truncated());
+        let (mode, reason) = if is_invite {
+            (
+                ContainmentUpdateMode::NewExposureEvent,
+                "device_invite_enroll",
+            )
+        } else {
+            let has_active_exposure =
+                has_active_external_exposure_on(&mut sp, &family_ids, check_now).await?;
+            if !should_ensure_uncontained_under_lock(&locked_members, has_active_exposure) {
+                sp.commit().await.map_err(|_| {
+                    storage_unavailable("Could not release containment savepoint")
+                })?;
+                return Ok(Vec::new());
+            }
+            (
+                ContainmentUpdateMode::OnlyIfUncontained,
+                "host_family_inherit",
+            )
+        };
+        let updated_pairs = AgentDao::mark_external_contained_with_mode_on(
+            &mut *sp,
+            &family_ids,
+            reason,
+            check_now,
+            mode,
+        )
+        .await
+        .map_err(|_| storage_unavailable("Could not persist external containment state"))?;
+        sp.commit()
+            .await
+            .map_err(|_| storage_unavailable("Could not release containment savepoint"))?;
+        return Ok(order_pairs_seed_first_dedup(seed_agent_id, updated_pairs));
+    }
+    Err(storage_unavailable(
+        "Host-family membership changed concurrently during containment lock acquisition",
+    ))
 }
 
 async fn engage_host_family_containment_with_mode(

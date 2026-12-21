@@ -4,7 +4,7 @@
 //! The absence of an enrolled policy is distinct from an unavailable decision.
 mod domain;
 pub(crate) use domain::management_pins;
-pub use domain::{authority_tenant, management_devices};
+pub use domain::{authority_tenant, management_devices, management_devices_for_active_tenant};
 mod policy;
 #[cfg(test)]
 mod tests;
@@ -164,7 +164,7 @@ pub(crate) const LIVE_SOURCE: &str = "SELECT a.machine_id FROM agents a
          JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL
          WHERE a.id = $1 AND a.tenant_id = $2 AND a.owner_user_id = $3 AND a.deleted_at IS NULL
          AND btrim(a.machine_id)<>'' AND a.status IN ('online','offline')
-         AND NOT a.external_contained AND NOT a.ephemeral";
+         AND NOT a.external_contained AND NOT a.ephemeral AND NOT a.is_guest";
 
 /// Both the authenticated agent and the browser path use this same live
 /// enrollment check. Administrative roles cannot override quarantine.
@@ -247,18 +247,38 @@ async fn check(
             None => return Access::deny(revision),
         },
     };
+    let mut target_is_guest = false;
     if let Some(id) = target {
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)"
-        ).bind(id).bind(tid).fetch_one(core.db.pool()).await.unwrap_or(false);
-        if !live {
-            return Access::deny(revision);
+        let row: Option<bool> = sqlx::query_scalar(
+            "SELECT is_guest FROM agents WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .bind(tid)
+        .fetch_optional(core.db.pool())
+        .await
+        .ok()
+        .flatten();
+        match row {
+            Some(is_guest) => target_is_guest = is_guest,
+            None => return Access::deny(revision),
         }
     }
     if !live_source(core, home, actor, source).await {
         return Access::deny(revision);
     }
     let pinned = domain::pinned(core, home, actor, source);
+    let is_configured_admin = matches!(domain::administrator_id(core), Ok(Some(admin)) if admin == actor);
+    // Guest devices are strictly super-admin-only from a pinned management device
+    // (authenticated CLI origin or active confirmed management browser).
+    if target_is_guest
+        && core.settings.auth.management_domain.is_some()
+        && (!is_configured_admin
+            || !pinned
+            || shared_by.is_some()
+            || (origin.is_none() && !platform::still_active(core, actor).await))
+    {
+        return Access::deny(revision);
+    }
     // In a managed home a source cannot acquire device administration by
     // changing its local policy or by being listed under an equivalent tag.
     if matches!(domain::managed(core, home), Ok(true)) && !pinned {

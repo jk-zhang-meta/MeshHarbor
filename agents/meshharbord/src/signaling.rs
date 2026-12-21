@@ -1682,6 +1682,76 @@ pub async fn run(
                         }
                     }
                 }
+                // MeshHarbor v7.18 — Guest device permanently rejected (HTTP 401
+                // on both WS upgrade >= 3 times and self-auth probe): retire to
+                // quiet standby (`guest_revoked = true`) so a super-admin-deleted
+                // Guest device does NOT immediately respawn in an infinite loop.
+                if !confirmed_reaped
+                    && ctx.is_primary
+                    && cfg.guest_enrollment
+                    && auth_failures >= 3
+                    && !ctx.retired.load(Ordering::SeqCst)
+                {
+                    let confirmed_guest_revoked = matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            meshharbor_node_core::device_invite::probe_self_auth(
+                                &cfg.server_url,
+                                &live_token,
+                            ),
+                        )
+                        .await,
+                        Ok(meshharbor_node_core::device_invite::SelfAuthProbe::Rejected401)
+                    );
+                    if confirmed_guest_revoked {
+                        use crate::guest_enroll::GuestRetireOutcome;
+                        match crate::guest_enroll::retire_revoked_guest_locally(
+                            remote_cfg.config_path(),
+                            &cfg.agent_id,
+                            &live_token,
+                        ) {
+                            Ok(GuestRetireOutcome::AlreadyChanged) => {
+                                info!(
+                                    "guest device: on-disk credential changed before revocation retirement; preserving config"
+                                );
+                            }
+                            Ok(done) => {
+                                connected.store(false, Ordering::SeqCst);
+                                let _ = overlay_view_tx
+                                    .send(tunnel_core::localapi::OverlayView::default());
+                                #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                                {
+                                    let org_key = cfg.org_runtime_key();
+                                    crate::overlay_cache::delete_cache(
+                                        remote_cfg.config_path(),
+                                        &org_key,
+                                    );
+                                    crate::overlay::drop_runtime_slot(&org_key);
+                                    crate::overlay::release_org(&org_key);
+                                }
+                                notify::clear_attention();
+                                crate::purge_exit_routes();
+                                let _ = crate::kwg_fastlane::shutdown_active_supervisor().await;
+                                let promoted =
+                                    matches!(done, GuestRetireOutcome::Promoted { .. });
+                                let code =
+                                    temporary_primary_end_exit_code(ctx.supervision, promoted);
+                                info!(
+                                    ?done,
+                                    exit_code = code,
+                                    "guest device: enrollment permanently rejected (401); retired to quiet standby (guest_revoked=true)"
+                                );
+                                std::process::exit(code);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    "guest device: failed to retire revoked guest enrollment; preserving config"
+                                );
+                            }
+                        }
+                    }
+                }
                 // On fatal/persistent 401 (`>= 3`), release the overlay adapter/netstack
                 // surface and clear the published view so the host does not hold stale
                 // overlay state while awaiting re-authentication.
@@ -1702,6 +1772,7 @@ pub async fn run(
                 if auth_failures == 3
                     && ctx.is_primary
                     && temporary_marker.is_none()
+                    && !cfg.guest_enrollment
                     && !ctx.retired.load(Ordering::SeqCst)
                 {
                     let still_current_disk = crate::config::read_if_present(
@@ -1916,6 +1987,44 @@ pub async fn run(
                         exit_code = code,
                         "primary enrollment already retired or replaced locally before Goodbye; restarting cleanly"
                     );
+                    std::process::exit(code);
+                }
+                // MeshHarbor v7.18 — Guest device deleted/revoked by a
+                // super-admin: clear credentials, mark `guest_revoked = true`
+                // atomically without `.prev`, and transition cleanly to quiet
+                // standby instead of raising a fatal-goodbye alarm or looping.
+                if cfg.guest_enrollment {
+                    use crate::guest_enroll::GuestRetireOutcome;
+                    let done = crate::guest_enroll::retire_revoked_guest_locally(
+                        remote_cfg.config_path(),
+                        &cfg.agent_id,
+                        &live_token,
+                    );
+                    notify::clear_attention();
+                    crate::purge_exit_routes();
+                    let _ = crate::kwg_fastlane::shutdown_active_supervisor().await;
+                    let promoted = match &done {
+                        Ok(GuestRetireOutcome::Promoted { .. }) => true,
+                        Ok(GuestRetireOutcome::AlreadyChanged) => crate::config::read_if_present(
+                            &remote_cfg.config_path().to_path_buf(),
+                        )
+                        .is_some_and(|disk_cfg| !disk_cfg.is_standby()),
+                        _ => false,
+                    };
+                    let code = temporary_primary_end_exit_code(ctx.supervision, promoted);
+                    match done {
+                        Ok(outcome) => info!(
+                            ?outcome,
+                            ?reason,
+                            exit_code = code,
+                            "guest device: server goodbye received; retired to quiet standby (guest_revoked=true)"
+                        ),
+                        Err(e) => warn!(
+                            error = %e,
+                            ?reason,
+                            "guest device: failed to persist guest_revoked on Goodbye; preserving disk config"
+                        ),
+                    }
                     std::process::exit(code);
                 }
                 // rc.53: server told us to stop reconnecting. The

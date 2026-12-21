@@ -24,6 +24,7 @@ pub(super) struct Link {
     pub home: ObjectId,
     owner: Option<ObjectId>,
     devices: BTreeSet<ObjectId>,
+    is_admin_direct: bool,
 }
 
 impl Link {
@@ -39,13 +40,14 @@ impl Link {
                 "SELECT EXISTS(SELECT 1 FROM tenants h, tenants t
                  WHERE h.id=$1 AND h.owner_id=$2 AND NOT h.is_archived AND h.deleted_at IS NULL
                  AND t.id=$3 AND NOT t.is_archived AND t.deleted_at IS NULL
-                 AND ($4::text IS NULL OR (t.owner_id=$4 AND EXISTS (
+                 AND ($5 OR $4::text IS NULL OR (t.owner_id=$4 AND EXISTS (
                      SELECT 1 FROM management_grants g WHERE g.tenant_id=t.id))))",
             )
             .bind(self.home)
             .bind(actor)
             .bind(target)
             .bind(self.owner)
+            .bind(self.is_admin_direct)
             .fetch_one(core.db.pool())
             .await
             .unwrap_or(false)
@@ -106,10 +108,12 @@ pub(super) fn link(
         _ if owner.is_none() => return Ok(None),
         _ => return Err(denied()),
     }
+    let is_admin_direct = shared_by.is_none() && actor == d.administrator;
     Ok(Some(Link {
         home: home.tenant,
         owner,
         devices: home.devices,
+        is_admin_direct,
     }))
 }
 
@@ -132,6 +136,20 @@ pub(crate) fn management_pins(
             .into_iter()
             .find_map(|(owner, home)| (home.tenant == tid).then_some((owner, home.devices)))
     }))
+}
+
+/// Pure in-memory lookup of pinned management device IDs for an already
+/// verified active (non-deleted, non-archived) tenant and its `owner_id`.
+/// Fails closed to an empty set if `management_domain` is unset or invalid.
+pub fn management_devices_for_active_tenant(
+    core: &Core,
+    tid: ObjectId,
+    owner_id: ObjectId,
+) -> BTreeSet<ObjectId> {
+    match management_pins(core, tid) {
+        Ok(Some((pinned_owner, devices))) if pinned_owner == owner_id => devices,
+        _ => BTreeSet::new(),
+    }
 }
 
 /// Destination protection is independent of a manager's online status. A

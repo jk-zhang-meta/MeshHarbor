@@ -676,7 +676,8 @@ async fn run_connect(name: &str, listen: Option<&str>) -> Result<()> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
     let status = client.status().await.map_err(daemon_err)?;
 
-    let is_guest = status.personal_enrolled == Some(false)
+    let is_guest = status.is_guest
+        || status.personal_enrolled == Some(false)
         || status.orgs.iter().any(|o| o.primary && o.temporary);
     if is_guest {
         bail!("temporary guest devices cannot connect to org published services");

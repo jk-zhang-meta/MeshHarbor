@@ -1272,6 +1272,12 @@ pub struct AuthSettings {
     /// must remove it.
     #[serde(default = "default_true")]
     pub native_device_move_enabled: bool,
+    /// Fresh-device auto-guest enrollment (`POST /api/agent/guest-enroll`).
+    /// When enabled, an unauthenticated fresh daemon automatically joins the
+    /// super-admin's home tenant as a strictly receive-only Guest device until
+    /// it signs in to an account or accepts an invitation. Default off.
+    #[serde(default)]
+    pub guest_enrollment_enabled: bool,
     /// When true, `register` sets `is_verified: true` on the new user
     /// directly, bypassing the email activation flow. Default false —
     /// production keeps the email-link activation as the only path.
@@ -1314,6 +1320,7 @@ impl Default for AuthSettings {
             native_device_login_enabled: false,
             native_device_invite_enabled: false,
             native_device_move_enabled: default_true(),
+            guest_enrollment_enabled: false,
             reconcile_managed_roles: default_true(),
         }
     }
@@ -1999,6 +2006,7 @@ impl Settings {
             .set_default("auth.native_device_login_enabled", false)?
             .set_default("auth.native_device_invite_enabled", false)?
             .set_default("auth.native_device_move_enabled", true)?
+            .set_default("auth.guest_enrollment_enabled", false)?
             .set_default(
                 "public_ingress.base_public_url",
                 public_ingress_default_base_url(),

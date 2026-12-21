@@ -273,3 +273,9 @@ mod email_change_tests;
 
 #[cfg(test)]
 mod native_session_tests;
+
+/// v7.18 — Fresh-device auto-guest enrollment, Guest -> Account transition
+/// without containment poisoning, super-admin direct management authority from
+/// marked management devices, and strict initiator isolation.
+#[cfg(test)]
+mod guest_superadmin_tests;

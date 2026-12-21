@@ -226,6 +226,12 @@ pub struct NodeStatus {
     /// an older CLI ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// MeshHarbor v7.18 — true when this daemon's active primary enrollment is
+    /// an automatic Guest enrollment (no personal sign-in, secondary orgs, or
+    /// temporary invitations). Additive both ways: defaults to `false` so
+    /// older/newer clients deserialize seamlessly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_guest: bool,
     /// FR-129 / FR-133 — whether two-factor is switched on on this device.
     /// `None` from a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4043,6 +4049,14 @@ pub trait LocalApiState: Send + Sync {
     fn is_receive_only(&self) -> bool {
         false
     }
+    /// MeshHarbor v7.18 — true when this daemon's active primary enrollment is
+    /// an automatic Guest enrollment (`NodeStatus::is_guest`). Permits local
+    /// Guest → Invite transitions (`Request::JoinInvite`) even while the Guest
+    /// daemon is in `ReceiveOnly` containment without relaxing any outbound
+    /// peer, data, or control restrictions.
+    fn is_guest_only(&self) -> bool {
+        false
+    }
     fn status(&self) -> NodeStatus;
     fn peers(&self) -> Vec<PeerInfo>;
     fn flows(&self) -> Vec<FlowInfo>;
@@ -5354,10 +5368,48 @@ pub async fn serve_connection_scoped<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    serve_connection_with_shutdown(stream, state, peer, scope, None).await
+}
+
+async fn serve_connection_with_shutdown<S>(
+    stream: S,
+    state: &dyn LocalApiState,
+    peer: ClientPeer,
+    scope: Scope,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (rd, mut wr) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(rd).lines();
     let served: std::io::Result<()> = async {
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            let line = match shutdown.as_mut() {
+                Some(sd) => {
+                    if *sd.borrow() {
+                        break;
+                    }
+                    let next = tokio::select! {
+                        biased;
+                        changed = sd.changed() => {
+                            if changed.is_err() || *sd.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        line = lines.next_line() => line?,
+                    };
+                    match next {
+                        Some(l) => l,
+                        None => break,
+                    }
+                }
+                None => match lines.next_line().await? {
+                    Some(l) => l,
+                    None => break,
+                },
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -5375,7 +5427,15 @@ where
                 match state.subscribe_events() {
                     Ok(sub) => {
                         let rd = lines.into_inner();
-                        return serve_event_stream(rd, wr, sub, state, EVENT_WRITE_TIMEOUT).await;
+                        return serve_event_stream(
+                            rd,
+                            wr,
+                            sub,
+                            state,
+                            EVENT_WRITE_TIMEOUT,
+                            shutdown,
+                        )
+                        .await;
                     }
                     Err(EventSubscribeError::Unsupported(message)) => {
                         write_response_line(&mut wr, &Response::Error { message }).await?;
@@ -5393,12 +5453,20 @@ where
                     }
                 }
             }
+            let receive_only_allowed = match parsed {
+                // MeshHarbor v7.18 (P1-7) — a live Guest daemon is `ReceiveOnly`,
+                // but the local user must still be able to replace Guest with an
+                // accepted invitation (`Request::JoinInvite`) via Desktop / CLI.
+                Ok(Request::JoinInvite { .. }) if state.is_guest_only() => true,
+                Ok(ref req) => receive_only_may(req),
+                Err(_) => true,
+            };
             let resp = match parsed {
                 // External-Access Zero-Trust Containment (`DeviceTrust::ReceiveOnly`):
                 // intersect BOTH `Scope::Full` and `Scope::Person` on every request
                 // frame so even already-open CLI/Desktop connections lock down
                 // immediately when containment activates.
-                Ok(ref req) if receive_only && !receive_only_may(req) => receive_only_refused(),
+                Ok(_) if receive_only && !receive_only_allowed => receive_only_refused(),
                 // FR-27 P11 — on the person-at-the-device socket, anything but the
                 // safety surface is refused before any handler runs.
                 Ok(ref req) if scope == Scope::Person && !person_may(req) => {
@@ -5998,6 +6066,7 @@ async fn serve_event_stream<R, W>(
     sub: EventSubscription,
     state: &dyn LocalApiState,
     write_timeout: std::time::Duration,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -6028,8 +6097,21 @@ where
 
     let mut discard = [0u8; 64];
     loop {
+        if shutdown.as_ref().is_some_and(|sd| *sd.borrow()) {
+            return Ok(());
+        }
         tokio::select! {
             biased;
+            changed = async {
+                match shutdown.as_mut() {
+                    Some(sd) => sd.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() || shutdown.as_ref().is_some_and(|sd| *sd.borrow()) {
+                    return Ok(());
+                }
+            }
             read_res = rd.read(&mut discard) => match read_res {
                 // Client disconnected cleanly (EOF) or transport reset.
                 Ok(0) | Err(_) => return Ok(()),
@@ -6092,6 +6174,12 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     serve_with_pool(state, shutdown, DEFAULT_PIPE_POOL).await
 }
+
+/// Bounded grace window given to connections with an active in-flight RPC when
+/// the LocalAPI listener shuts down (e.g. standby → active reload). Idle
+/// connections exit immediately on the shutdown watch so clients observe EOF
+/// at once; active RPCs finish and flush their reply before closing.
+const SHUTDOWN_RPC_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// [`serve`] with an explicit named-pipe listener pool size (FR-84 D1).
 ///
@@ -6358,11 +6446,20 @@ pub(crate) async fn serve_windows_at(
         "localapi: named-pipe listener up (SYSTEM + Administrators + interactive user)"
     );
 
-    // Slot 0 runs inline; every slot exits on the same shutdown watch, and
-    // the abort below is only a belt for the case where slot 0 returns first.
+    // Slot 0 runs inline; every slot exits on the same shutdown watch and
+    // drains its live connections before returning. Wait for spares so every
+    // active client observes EOF before any replacement listener starts.
     let result = accept_pipe(pipe_name.to_string(), 0, first, security, state, shutdown).await;
-    for task in spares {
-        task.abort();
+    let spare_deadline =
+        tokio::time::Instant::now() + SHUTDOWN_RPC_GRACE + std::time::Duration::from_secs(1);
+    for mut task in spares {
+        if tokio::time::timeout_at(spare_deadline, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
     }
     result
 }
@@ -6399,7 +6496,11 @@ async fn accept_pipe(
 ) -> std::io::Result<()> {
     const RETRY: std::time::Duration = std::time::Duration::from_millis(200);
     let mut listening = Some(first);
-    loop {
+    let mut conns = tokio::task::JoinSet::new();
+    let served = loop {
+        if *shutdown.borrow() {
+            break Ok(());
+        }
         let Some(server) = listening.as_mut() else {
             // The replacement create failed after the last handoff; this slot
             // is dark until it succeeds.
@@ -6409,9 +6510,12 @@ async fn accept_pipe(
                     tracing::warn!(slot, error = %e, "localapi: pipe instance create failed; retrying");
                     tokio::select! {
                         biased;
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() { return Ok(()); }
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break Ok(());
+                            }
                         }
+                        Some(_) = conns.join_next(), if !conns.is_empty() => {}
                         _ = tokio::time::sleep(RETRY) => {}
                     }
                 }
@@ -6420,14 +6524,15 @@ async fn accept_pipe(
         };
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    tracing::info!(slot, "localapi: shutdown; pipe listener exiting");
-                    return Ok(());
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
                 }
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             conn = server.connect() => match conn {
                 Ok(()) => {
+                    while conns.try_join_next().is_some() {}
                     let connected = listening.take().expect("a connected instance");
                     // Re-create BEFORE handing off, so with a pool of one the
                     // gap is no wider than it ever was; a failure here is
@@ -6439,14 +6544,18 @@ async fn accept_pipe(
                         }
                     }
                     let st = state.clone();
+                    let sd = shutdown.clone();
                     // FR-85 — who connected, from the OS, before a byte is read
                     // (P10b: and as which account).
                     let peer = {
                         use std::os::windows::io::AsRawHandle;
                         pipe_client_peer(connected.as_raw_handle())
                     };
-                    tokio::spawn(async move {
-                        if let Err(e) = serve_connection_as(connected, &*st, peer).await {
+                    conns.spawn(async move {
+                        if let Err(e) =
+                            serve_connection_with_shutdown(connected, &*st, peer, Scope::Full, Some(sd))
+                                .await
+                        {
                             tracing::debug!(error = %e, "localapi: pipe client ended");
                         }
                     });
@@ -6457,7 +6566,15 @@ async fn accept_pipe(
                 }
             }
         }
-    }
+    };
+    drop(listening);
+    let _ = tokio::time::timeout(SHUTDOWN_RPC_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.shutdown().await;
+    tracing::info!(slot, "localapi: shutdown; pipe listener exiting");
+    served
 }
 
 // ---- Unix: socket in the per-user runtime dir, chmod 0600 -----------------
@@ -6528,22 +6645,28 @@ async fn serve_unix(
 ) -> std::io::Result<()> {
     let system = system_socket_path();
     match prepare_unix_listener(&system) {
-        Ok(listener) => {
+        Ok((listener, system_id)) => {
             tracing::info!(
                 path = %system.display(),
                 "localapi: system-daemon socket (privileged); a user session reaches it here"
             );
+            // Structured task ownership: hold both system and legacy listeners
+            // in a JoinSet so cancelling/dropping `serve_unix` never leaves a
+            // detached legacy listener behind.
+            let mut listeners = tokio::task::JoinSet::new();
             let legacy = user_socket_path();
-            if let Ok(l) = prepare_unix_listener(&legacy) {
+            if let Ok((l, legacy_id)) = prepare_unix_listener(&legacy) {
                 let st = state.clone();
                 let sd = shutdown.clone();
                 tracing::info!(
                     path = %legacy.display(),
                     "localapi: also serving the legacy per-user path (pre-split CLIs)"
                 );
-                tokio::spawn(async move { accept_unix(l, legacy, st, sd).await });
+                listeners.spawn(async move { accept_unix(l, legacy, legacy_id, st, sd).await });
             }
-            accept_unix(listener, system, state, shutdown).await
+            let res = accept_unix(listener, system, system_id, state, shutdown).await;
+            while listeners.join_next().await.is_some() {}
+            res
         }
         Err(e) => {
             tracing::debug!(
@@ -6566,17 +6689,20 @@ pub(crate) async fn serve_unix_at(
     if *shutdown.borrow() {
         return Ok(());
     }
-    let listener = prepare_unix_listener(&path)?;
-    accept_unix(listener, path, state, shutdown).await
+    let (listener, bound_id) = prepare_unix_listener(&path)?;
+    accept_unix(listener, path, bound_id, state, shutdown).await
 }
 
 /// Create the parent dir, clear a stale socket, bind, and lock the socket to
-/// 0600. Split out from the accept loop so a caller can TEST whether a path is
-/// bindable (the privileged-vs-per-user decision) without committing to
-/// serving it forever.
+/// 0600. Returns the listener alongside its bound `(dev, ino)` identity so
+/// shutdown cleanup only unlinks the exact inode it bound. Split out from the
+/// accept loop so a caller can TEST whether a path is bindable (the
+/// privileged-vs-per-user decision) without committing to serving it forever.
 #[cfg(unix)]
-fn prepare_unix_listener(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+fn prepare_unix_listener(
+    path: &std::path::Path,
+) -> std::io::Result<(tokio::net::UnixListener, (u64, u64))> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
     if let Some(parent) = path.parent() {
@@ -6591,30 +6717,43 @@ fn prepare_unix_listener(path: &std::path::Path) -> std::io::Result<tokio::net::
     let listener = UnixListener::bind(path)?;
     // Owner-only: no other local user can open the control socket.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let bound_id = (meta.dev(), meta.ino());
     tracing::info!(path = %path.display(), "localapi: unix-socket listener up (0600)");
-    Ok(listener)
+    Ok((listener, bound_id))
 }
 
 #[cfg(unix)]
 async fn accept_unix(
     listener: tokio::net::UnixListener,
     path: std::path::PathBuf,
+    bound_id: (u64, u64),
     state: Arc<dyn LocalApiState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    loop {
+    use std::os::unix::fs::MetadataExt;
+    // Track accepted connections here (matching `serve_person_socket`): idle
+    // persistent connections exit immediately on shutdown (EOF), active
+    // in-flight RPCs get a bounded grace window to flush their reply, and any
+    // remaining connections are aborted via `conns.shutdown().await`.
+    let mut conns = tokio::task::JoinSet::new();
+    let served = loop {
+        if *shutdown.borrow() {
+            break Ok(());
+        }
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    let _ = std::fs::remove_file(&path);
-                    tracing::info!("localapi: shutdown; unix listener exiting");
-                    return Ok(());
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
                 }
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accept = listener.accept() => match accept {
                 Ok((stream, _addr)) => {
+                    while conns.try_join_next().is_some() {}
                     let st = state.clone();
+                    let sd = shutdown.clone();
                     // FR-85 — who connected, from the kernel (SO_PEERCRED);
                     // FR-90 P3-9-2b — its gid with its uid.
                     let cred = stream.peer_cred().ok();
@@ -6623,8 +6762,11 @@ async fn accept_unix(
                         gid: cred.map(|c| c.gid()),
                         ..ClientPeer::UNKNOWN
                     };
-                    tokio::spawn(async move {
-                        if let Err(e) = serve_connection_as(stream, &*st, peer).await {
+                    conns.spawn(async move {
+                        if let Err(e) =
+                            serve_connection_with_shutdown(stream, &*st, peer, Scope::Full, Some(sd))
+                                .await
+                        {
                             tracing::debug!(error = %e, "localapi: unix client ended");
                         }
                     });
@@ -6635,7 +6777,21 @@ async fn accept_unix(
                 }
             }
         }
+    };
+    drop(listener);
+    let _ = tokio::time::timeout(SHUTDOWN_RPC_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.shutdown().await;
+    if matches!(
+        std::fs::symlink_metadata(&path),
+        Ok(m) if (m.dev(), m.ino()) == bound_id
+    ) {
+        let _ = std::fs::remove_file(&path);
     }
+    tracing::info!("localapi: shutdown; unix listener exiting");
+    served
 }
 
 /// FR-27 P11 — where a Linux system install's person-at-the-device socket
@@ -8899,6 +9055,7 @@ mod tests {
                 overlay_socks5_port: None,
                 connected: true,
                 ephemeral: false,
+                is_guest: false,
                 two_factor: None,
                 exit_node: None,
                 route_offer_withheld: None,
@@ -12729,6 +12886,8 @@ mod personal_system_status_tests {
         assert!(!json_none.contains("personal_enrolled"));
         assert!(!json_none.contains("system_privileged"));
         assert!(!json_none.contains("two_factor"));
+        assert!(!json_none.contains("is_guest"));
+        assert!(!s.is_guest);
 
         s.personal_enrolled = Some(true);
         s.system_privileged = Some(true);
@@ -12738,9 +12897,23 @@ mod personal_system_status_tests {
         assert_eq!(decoded.personal_enrolled, Some(true));
         assert_eq!(decoded.system_privileged, Some(true));
         assert_eq!(decoded.two_factor, Some(true));
+        assert!(!decoded.is_guest);
         assert_eq!(
             person_view(Response::Status(Box::new(decoded.clone()))),
             Response::Status(Box::new(decoded))
+        );
+
+        let mut guest = s.clone();
+        guest.personal_enrolled = Some(false);
+        guest.is_guest = true;
+        let guest_json = serde_json::to_string(&guest).unwrap();
+        assert!(guest_json.contains("\"is_guest\":true"));
+        let decoded_guest: NodeStatus = serde_json::from_str(&guest_json).unwrap();
+        assert!(decoded_guest.is_guest);
+        assert_eq!(decoded_guest.personal_enrolled, Some(false));
+        assert_eq!(
+            person_view(Response::Status(Box::new(decoded_guest.clone()))),
+            Response::Status(Box::new(decoded_guest))
         );
     }
 
@@ -14537,6 +14710,7 @@ mod personal_system_status_tests {
                 sub,
                 &*state_srv,
                 std::time::Duration::from_millis(50),
+                None,
             )
             .await
         });
@@ -15073,5 +15247,206 @@ mod personal_system_status_tests {
         assert_eq!((second.status_rev, second.vpn_rev, second.config_rev), (0, 0, 0));
         drop(ev_stream);
         srv.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_unix_shuts_down_persistent_clients_with_immediate_eof() {
+        // P1-9: ALWAYS bind inside a dedicated private subdirectory so
+        // `prepare_unix_listener` never calls chmod on `/tmp` itself!
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "mh-localapi-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let sock_path = dir.0.join("local.sock");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state: Arc<dyn LocalApiState> = Arc::new(crate::tests::Mock);
+        let srv_path = sock_path.clone();
+        let srv = tokio::spawn(async move { serve_unix_at(srv_path, state, shutdown_rx).await });
+
+        // Wait briefly for listener bind.
+        let mut client = None;
+        for _ in 0..40 {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                client = Some(Client::from_stream(stream));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut client = client.expect("connect to localapi unix listener");
+        let st = client
+            .status()
+            .await
+            .expect("initial status over persistent connection");
+        assert_eq!(st.node_id, "n1");
+
+        // Trigger listener shutdown while the persistent idle client is connected.
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .expect("listener must shut down promptly for idle clients")
+            .unwrap()
+            .unwrap();
+
+        // Subsequent request on the old persistent connection MUST fail immediately
+        // (EOF / broken pipe) so connection pools redial the replacement runtime.
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), client.status())
+            .await
+            .expect("old persistent connection must not hang after shutdown")
+            .expect_err("old persistent connection must observe EOF after shutdown");
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+            ),
+            "expected immediate EOF/disconnect error, got {err:?}"
+        );
+        assert!(
+            !sock_path.exists(),
+            "socket file must be unlinked on shutdown when (dev, ino) matches"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_unix_allows_inflight_rpc_to_finish_within_grace_and_preserves_replaced_socket() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct SlowJoinState {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl LocalApiState for SlowJoinState {
+            fn is_receive_only(&self) -> bool {
+                true
+            }
+            fn is_guest_only(&self) -> bool {
+                true
+            }
+            fn status(&self) -> NodeStatus {
+                let mut st = crate::tests::Mock.status();
+                st.is_guest = true;
+                st
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn join_invite(
+                &self,
+                _code: &str,
+                _device_name: Option<&str>,
+                _features: Option<&serde_json::Value>,
+                _server: Option<&str>,
+            ) -> Response {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Response::JoinInviteResult(JoinInviteResult {
+                    agent_id: "aid-inv-done".into(),
+                    invite_id: "inv-done".into(),
+                    inviter: "Alice".into(),
+                    org: "Acme".into(),
+                    access_until_ms: 9_999_999_999_999,
+                    attached: false,
+                    restart_triggered: false,
+                    restart_needed: true,
+                })
+            }
+        }
+
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "mh-localapi-grace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let sock_path = dir.0.join("local.sock");
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let state: Arc<dyn LocalApiState> = Arc::new(SlowJoinState {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_path = sock_path.clone();
+        let srv = tokio::spawn(async move { serve_unix_at(srv_path, state, shutdown_rx).await });
+
+        let mut client = None;
+        for _ in 0..40 {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                client = Some(Client::from_stream(stream));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut client = client.expect("connect to localapi unix listener");
+
+        // P1-7: Even while ReceiveOnly, a Guest-only daemon admits JoinInvite
+        // while keeping outbound verbs strictly refused.
+        let blocked = client.request(&Request::RouteList).await.unwrap();
+        assert!(
+            matches!(blocked, Response::Error { ref message } if message.contains("receive-only")),
+            "outbound/control verbs must remain refused on ReceiveOnly Guest, got {blocked:?}"
+        );
+
+        let join_task = tokio::spawn(async move {
+            let res = client
+                .join_invite("1234-5678", None, None, None)
+                .await
+                .expect("in-flight JoinInvite must complete during shutdown grace");
+            (res, client)
+        });
+        entered.notified().await;
+
+        // Shutdown fires mid-RPC; also replace the socket path inode to verify
+        // late cleanup NEVER unlinks a replacement socket.
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = std::fs::remove_file(&sock_path);
+        std::fs::write(&sock_path, b"replacement-socket").unwrap();
+
+        release.notify_one();
+        let (join_res, mut client) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), join_task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(join_res.agent_id, "aid-inv-done");
+        tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            sock_path.exists(),
+            "late shutdown must NOT unlink a replacement socket with a different (dev, ino)"
+        );
+        // After flushing its final response, the connection closes cleanly.
+        assert!(client.status().await.is_err());
     }
 }

@@ -370,6 +370,19 @@
           <span v-if="deviceStore.facets" class="device-facet-count ml-1">{{ deviceStore.facets.owned }}</span>
         </v-chip>
         <v-chip
+          v-if="showGuestFilter"
+          size="small"
+          :variant="gridAccess === 'guest' ? 'flat' : 'tonal'"
+          :color="gridAccess === 'guest' ? 'warning' : ((guestFacetCount ?? 0) > 0 ? 'warning' : undefined)"
+          prepend-icon="mdi-badge-account-outline"
+          class="device-facet-chip"
+          data-testid="facet-chip-guest"
+          @click="toggleAccessChip('guest')"
+        >
+          {{ trOr('mh.dev.filters.guestQuick', 'Guest', '访客设备') }}
+          <span v-if="guestFacetCount !== null" class="device-facet-count ml-1">{{ guestFacetCount }}</span>
+        </v-chip>
+        <v-chip
           size="small"
           :variant="gridAccess === 'invited' ? 'flat' : 'tonal'"
           :color="gridAccess === 'invited' ? 'primary' : undefined"
@@ -395,6 +408,19 @@
 
         <template v-if="mayManageAgents">
           <v-divider vertical class="mx-1 my-1 d-none d-sm-inline-flex" />
+          <v-chip
+            v-if="showManagementQuickChip"
+            size="small"
+            :variant="gridRole === 'management' ? 'flat' : 'tonal'"
+            :color="gridRole === 'management' ? 'primary' : undefined"
+            prepend-icon="mdi-shield-crown-outline"
+            class="device-facet-chip"
+            data-testid="facet-chip-management"
+            @click="toggleRoleChip('management')"
+          >
+            {{ trOr('mh.dev.filters.managementQuick', 'Manager', '管理设备') }}
+            <span v-if="managementFacetCount !== null" class="device-facet-count ml-1">{{ managementFacetCount }}</span>
+          </v-chip>
           <v-chip
             size="small"
             :variant="gridVersionState === 'outdated' ? 'flat' : 'tonal'"
@@ -580,6 +606,30 @@
                 :title="copiedAgentId === `name:${item.id}` ? $t('mh.dev.copied') : $t('mh.dev.copyNameTip', { name: deviceCopyName(item) })"
               />
               <DeviceNameSyncStatus v-if="item.kind === 'agent' && item.name_sync" :sync="item.name_sync" class="ml-2" />
+              <FactChip
+                v-if="item.is_guest"
+                size="x-small"
+                color="warning"
+                variant="tonal"
+                class="ml-2 device-guest-badge"
+                prepend-icon="mdi-badge-account-outline"
+                data-testid="device-guest-badge"
+                :explain="$t('mh.dev.guestBadgeTitle')"
+              >
+                {{ $t('mh.dev.guestBadge') }}
+              </FactChip>
+              <FactChip
+                v-if="item.is_management_device"
+                size="x-small"
+                color="primary"
+                variant="tonal"
+                class="ml-2 device-manager-badge"
+                prepend-icon="mdi-shield-crown-outline"
+                data-testid="device-manager-badge"
+                :explain="$t('mh.dev.managerBadgeTitle')"
+              >
+                {{ $t('mh.dev.managerBadge') }}
+              </FactChip>
               <!-- FR-51 — the vanishing must never be a surprise: this device
                    removes itself (reaped after silence; immediately on a clean
                    stop), and a later enrollment is a NEW device. -->
@@ -1056,6 +1106,12 @@
           <template v-if="gridSearch">
             {{ $t('mh.dev.noMatch', { q: gridSearch }) }}
           </template>
+          <template v-else-if="activeFilterCount > 0">
+            <p class="mb-2">{{ trOr('mh.dev.noMatchFilters', 'No devices match the active filters.', '没有符合当前筛选条件的设备。') }}</p>
+            <v-btn size="small" variant="tonal" color="primary" @click="resetAllFilters">
+              {{ trOr('mh.dev.filters.reset', 'Reset', '重置') }}
+            </v-btn>
+          </template>
           <template v-else-if="gridOwner">
             {{ trOr('mh.dev.noMatchOwner', 'No devices belong to this account.', '该账号下暂无设备。') }}
           </template>
@@ -1198,6 +1254,30 @@
                    the grid shows (docs/ui.md "needs a person"), never a chip
                    that is only a fact. -->
               <div v-if="cardHasChips(item) && (!xs || isCardOpen(item))" class="d-flex flex-wrap ga-1 px-3 pb-2">
+                <FactChip
+                  v-if="item.is_guest"
+                  size="x-small"
+                  color="warning"
+                  variant="tonal"
+                  class="device-guest-badge"
+                  prepend-icon="mdi-badge-account-outline"
+                  data-testid="device-guest-badge"
+                  :explain="$t('mh.dev.guestBadgeTitle')"
+                >
+                  {{ $t('mh.dev.guestBadge') }}
+                </FactChip>
+                <FactChip
+                  v-if="item.is_management_device"
+                  size="x-small"
+                  color="primary"
+                  variant="tonal"
+                  class="device-manager-badge"
+                  prepend-icon="mdi-shield-crown-outline"
+                  data-testid="device-manager-badge"
+                  :explain="$t('mh.dev.managerBadgeTitle')"
+                >
+                  {{ $t('mh.dev.managerBadge') }}
+                </FactChip>
                 <v-chip
                   v-if="showOwnerFilter && item.owner_user_id"
                   size="x-small"
@@ -2298,7 +2378,7 @@ function presenceFromQuery(v: unknown): DevicePresenceFilter | null {
 }
 function accessFromQuery(v: unknown): DeviceAccessFilter | null {
   const s = strFromQuery(v)?.toLowerCase()
-  return s === 'owned' || s === 'invited' || s === 'ephemeral' ? s : null
+  return s === 'owned' || s === 'guest' || s === 'invited' || s === 'ephemeral' ? s : null
 }
 function osFromQuery(v: unknown): DeviceOsFilter | null {
   const s = strFromQuery(v)?.toLowerCase()
@@ -2312,7 +2392,8 @@ function roleFromQuery(v: unknown): DeviceRoleFilter | null {
     s === 'relay' ||
     s === 'gpu' ||
     s === 'overlay' ||
-    s === 'no_overlay'
+    s === 'no_overlay' ||
+    s === 'management'
     ? s
     : null
 }
@@ -2385,17 +2466,58 @@ function resetAllFilters() {
   gridScope.value = 'all'
 }
 
+const guestFacetCount = computed<number | null>(() => {
+  const f = deviceStore.facets
+  if (!f) return null
+  if (typeof f.guest === 'number') return f.guest
+  if (Array.isArray(f.access)) {
+    const bucket = f.access.find((b) => b.value.toLowerCase() === 'guest')
+    return bucket ? bucket.count : 0
+  }
+  return null
+})
+
+const managementFacetCount = computed<number | null>(() => {
+  const f = deviceStore.facets
+  if (!f) return null
+  if (typeof f.management_devices === 'number') return f.management_devices
+  return null
+})
+
+const showGuestFilter = computed(
+  () => isPlatformAdmin.value || (guestFacetCount.value ?? 0) > 0 || gridAccess.value === 'guest',
+)
+
+const showManagementQuickChip = computed(
+  () =>
+    isPlatformAdmin.value ||
+    (managementFacetCount.value ?? 0) > 0 ||
+    gridRole.value === 'management',
+)
+
 const presenceOptions = computed(() => [
   { title: trOr('mh.dev.filters.online', 'Online', '在线'), value: 'online' },
   { title: trOr('mh.dev.filters.stale', 'Stale', '失联'), value: 'stale' },
   { title: trOr('mh.dev.filters.offline', 'Offline', '离线'), value: 'offline' },
   { title: trOr('mh.dev.filters.unhealthy', 'Stale / Offline', '异常 / 离线'), value: 'unhealthy' },
 ])
-const accessOptions = computed(() => [
-  { title: trOr('mh.dev.filters.owned', 'Owned', '自有'), value: 'owned' },
-  { title: trOr('mh.dev.filters.invited', 'Invited', '受邀'), value: 'invited' },
-  { title: trOr('mh.dev.filters.ephemeral', 'Ephemeral', '临时'), value: 'ephemeral' },
-])
+const accessOptions = computed(() => {
+  const items: Array<{ title: string; value: DeviceAccessFilter }> = [
+    { title: trOr('mh.dev.filters.owned', 'Owned', '自有'), value: 'owned' },
+  ]
+  if (showGuestFilter.value) {
+    const guestLabel = trOr('mh.dev.filters.guest', 'Guest', '访客设备')
+    items.push({
+      title: guestFacetCount.value !== null ? `${guestLabel} (${guestFacetCount.value})` : guestLabel,
+      value: 'guest',
+    })
+  }
+  items.push(
+    { title: trOr('mh.dev.filters.invited', 'Invited', '受邀'), value: 'invited' },
+    { title: trOr('mh.dev.filters.ephemeral', 'Ephemeral', '临时'), value: 'ephemeral' },
+  )
+  return items
+})
 const osFilterOptions = computed(() => {
   const counts = new Map((deviceStore.facets?.os_counts ?? []).map((b) => [b.value.toLowerCase(), b.count]))
   const allOs: DeviceOsFilter[] = ['linux', 'windows', 'macos', 'android', 'ios']
@@ -2412,15 +2534,22 @@ const scopeOptions = computed(() => [
   { title: trOr('mh.dev.filters.scopeAll', 'All Accounts', '全部账号'), value: 'all' },
   { title: trOr('mh.dev.filters.scopeTenant', 'Current Organization', '当前组织'), value: 'tenant' },
 ])
-const roleOptions = computed(() => [
-  { title: trOr('mh.dev.filters.vpnExit', 'VPN Exit', 'VPN 出口'), value: 'vpn_exit' },
-  { title: trOr('mh.dev.filters.vpnEntry', 'VPN Entry', 'VPN 入口'), value: 'vpn_entry' },
-  { title: trOr('mh.dev.filters.vpnAny', 'Any VPN', '任意 VPN 节点'), value: 'vpn' },
-  { title: trOr('mh.dev.filters.relay', 'Relay', '转发节点'), value: 'relay' },
-  { title: trOr('mh.dev.filters.gpuServer', 'GPU Server', 'GPU 服务器'), value: 'gpu' },
-  { title: trOr('mh.dev.filters.overlay', 'Has Overlay', '已入网'), value: 'overlay' },
-  { title: trOr('mh.dev.filters.noOverlay', 'No Overlay', '未入网'), value: 'no_overlay' },
-])
+const roleOptions = computed(() => {
+  const mgmtLabel = trOr('mh.dev.filters.management', 'Management Device', '管理设备')
+  return [
+    { title: trOr('mh.dev.filters.vpnExit', 'VPN Exit', 'VPN 出口'), value: 'vpn_exit' },
+    { title: trOr('mh.dev.filters.vpnEntry', 'VPN Entry', 'VPN 入口'), value: 'vpn_entry' },
+    { title: trOr('mh.dev.filters.vpnAny', 'Any VPN', '任意 VPN 节点'), value: 'vpn' },
+    { title: trOr('mh.dev.filters.relay', 'Relay', '转发节点'), value: 'relay' },
+    { title: trOr('mh.dev.filters.gpuServer', 'GPU Server', 'GPU 服务器'), value: 'gpu' },
+    { title: trOr('mh.dev.filters.overlay', 'Has Overlay', '已入网'), value: 'overlay' },
+    { title: trOr('mh.dev.filters.noOverlay', 'No Overlay', '未入网'), value: 'no_overlay' },
+    {
+      title: managementFacetCount.value !== null ? `${mgmtLabel} (${managementFacetCount.value})` : mgmtLabel,
+      value: 'management',
+    },
+  ]
+})
 const versionStateOptions = computed(() => [
   { title: trOr('mh.dev.filters.outdated', 'Outdated', '待更新'), value: 'outdated' },
   { title: trOr('mh.dev.filters.current', 'Up to date', '最新版本'), value: 'current' },
@@ -2775,7 +2904,8 @@ function ownerPrimaryLabel(row: DeviceRow): string {
   if (row.owner_username?.trim()) return row.owner_username.trim()
   const m = agentStore.membersForTenant(rowTenantId(row)).find((x) => x.user_id === row.owner_user_id)
   if (m) return m.display_name || m.nickname || m.user_id
-  return row.owner_user_id ? shortId(row.owner_user_id) : '—'
+  if (row.owner_user_id) return shortId(row.owner_user_id)
+  return row.is_guest ? tr('mh.dev.guestBadge') : '—'
 }
 
 function ownerEmailSubtext(row: DeviceRow): string | null {
@@ -3162,6 +3292,8 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
  *  padding. Mirrors the chip row's own conditions. */
 function cardHasChips(row: DeviceRow): boolean {
   if (
+    row.is_guest ||
+    row.is_management_device ||
     (showOwnerFilter.value && !!row.owner_user_id) ||
     (isForeignTenantRow(row) && !!row.tenant_name) ||
     row.kind === 'tunnel_client' ||
@@ -4400,6 +4532,16 @@ watch(() => props.tenantId, (tid) => {
   color: rgb(var(--v-theme-warning));
   background: rgba(var(--v-theme-warning), 0.16);
   border-color: rgba(var(--v-theme-warning), 0.34);
+}
+.device-guest-badge {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border: 1px solid rgba(var(--v-theme-warning), 0.34);
+}
+.device-manager-badge {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border: 1px solid rgba(var(--v-theme-primary), 0.28);
 }
 
 .device-owner-cell {

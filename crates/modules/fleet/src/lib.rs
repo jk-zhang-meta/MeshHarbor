@@ -76,6 +76,7 @@ pub mod device_move;
 pub mod enroll_key;
 pub mod exec_service;
 pub mod external_access;
+pub mod guest_enroll;
 /// FR-139 — GPU servers at a glance: fleet snapshot/leases, history buckets,
 /// owner-only edge-triggered alerts, and SSRF-hardened bot channels.
 pub mod gpu;
@@ -876,6 +877,10 @@ impl Module for FleetState {
         let public_agent = Router::new()
             .route("/self/grants/pair", post(grant_routes::issue))
             .route("/enroll", post(agent::enroll_agent))
+            .route(
+                "/guest-enroll",
+                post(guest_enroll::guest_enroll).layer(DefaultBodyLimit::max(8192)),
+            )
             .route("/latest-release", get(agent_release::latest_release))
             .route(
                 "/artifacts/{tag}/{filename}",

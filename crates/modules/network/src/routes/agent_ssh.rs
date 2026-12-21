@@ -1651,6 +1651,9 @@ async fn decide_with_account(
     // policy field cannot be silently ignored by either half.
     let (gates, spec) = agent.ssh_policy.clone().split();
     let is_padmin = operator_for_target(state, agent_id, caller).await;
+    if agent.is_guest && !is_padmin {
+        return Err((SshDenyReason::CallerNotAllowed, None));
+    }
 
     // A frozen host can never issue a grant, even to a platform operator.
     // Only an authorized source may learn about the target's old enrollment.

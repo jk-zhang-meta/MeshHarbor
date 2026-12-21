@@ -3,11 +3,11 @@
 /*
  * FR-84 D6 — the Welcome tour, and the "Start at login" card in Settings.
  *
- * Six steps, one at a time: this device · the private network · who may view
- * this screen · where received files land · start at login · done. The tour
- * opens by itself until the person finishes or skips it (`first_run_done` in
- * the per-user desktop state, owned by the Rust side); after that it is
- * reachable from the tray's "Welcome tour" and from Settings.
+ * Five steps, one at a time: this device · the private network · where
+ * received files land · start at login · done. The tour opens by itself until
+ * the person finishes or skips it (`first_run_done` in the per-user desktop
+ * state, owned by the Rust side); after that it is reachable from the tray's
+ * "Welcome tour" and from Settings.
  *
  * Every choice is saved the moment it is made (cmd_config_set), so quitting
  * half-way loses nothing. Keys the daemon applies only at a restart join the
@@ -25,7 +25,7 @@
  */
 (function () {
   'use strict';
-  const { $, invoke, show, hide, setText, on, get, appMode, isPersonalSignedIn, navigate, currentView, refreshStatus, formatGuiError } = window.MeshHarbor;
+  const { $, invoke, show, hide, setText, on, get, appMode, isPersonalSignedIn, isGuestMode, navigate, currentView, refreshStatus, formatGuiError } = window.MeshHarbor;
   const t = (key, params, fallback) =>
     window.MeshHarborI18n ? window.MeshHarborI18n.t(key, params) : fallback;
 
@@ -47,11 +47,12 @@
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
     const st = s !== undefined ? s : get('status');
     if (!st) return false;
+    if (st.is_guest === true && st.personal_enrolled !== true) return false;
     if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
     return Boolean(st.enrolled);
   }
 
-  const STEPS = ['device', 'network', 'consent', 'files', 'login', 'done'];
+  const STEPS = ['device', 'network', 'files', 'login', 'done'];
   const OVERLAY_WAIT_MS = 60000;
   const POLL_MS = 1000;
   // Userspace mode's SOCKS front: probed upward from here, never 1080 —
@@ -90,7 +91,7 @@
   // Last config entries read, keyed by key.
   let entries = new Map();
   // What the tour did, for the summary.
-  const outcome = { network: null, consent: null, login: null };
+  const outcome = { network: null, login: null };
   // From cmd_desktop_state: the platform, and on a Mac whether the privileged
   // half (which owns the mesh there) is installed.
   const platform = { name: null, macosPrivilegedHalf: false };
@@ -201,11 +202,64 @@
     const dv = get('deviceView');
     const mode = typeof appMode === 'function' ? appMode() : null;
     const enrolled = isPersonallyEnrolled(s);
+    const guest =
+      !enrolled &&
+      (typeof isGuestMode === 'function'
+        ? Boolean(isGuestMode(s, dv))
+        : Boolean(
+            s && typeof s.is_guest === 'boolean'
+              ? s.is_guest
+              : s && s.enrolled === false
+                ? false
+                : dv && dv.status && dv.status.is_guest === true,
+          ));
     const devEnrolled = el('wl-dev-enrolled');
     const devUnenrolled = el('wl-dev-unenrolled');
     const devOffline = el('wl-dev-offline');
     if (devEnrolled) devEnrolled.hidden = !enrolled;
-    if (devUnenrolled) devUnenrolled.hidden = enrolled || mode === 'booting' || (!s && !(get && get('auth')));
+    if (devUnenrolled) {
+      devUnenrolled.hidden = enrolled || mode === 'booting' || (!s && !(get && get('auth')));
+      if (devUnenrolled.classList) {
+        devUnenrolled.classList.toggle('banner-guest', guest);
+        devUnenrolled.classList.toggle('banner-warn', !guest);
+      }
+      if (guest) {
+        const guestOnline = Boolean(dv && dv.available && dv.status && dv.status.connected);
+        const guestOffline = Boolean(dv && !dv.available);
+        setText(
+          'wl-dev-unenrolled-title',
+          guestOnline
+            ? t('wl.dev.guestTitle', null, 'Connected in Guest mode')
+            : guestOffline
+              ? t('wl.dev.guestTitleOffline', null, 'Guest mode (service offline)')
+              : t('wl.dev.guestTitleConnecting', null, 'Guest mode (connecting…)'),
+        );
+        setText(
+          'wl-dev-unenrolled-body',
+          guestOnline
+            ? t(
+                'wl.dev.guestBody',
+                null,
+                'This device is connected in Guest mode. Sign in anytime to add it to your account, or accept an invitation code.',
+              )
+            : t(
+                'wl.dev.guestBodyPending',
+                null,
+                'This device is registered in Guest mode. Sign in to use your account or accept an invitation.',
+              ),
+        );
+      } else {
+        setText('wl-dev-unenrolled-title', t('wl.dev.notEnrolledTitle', null, 'Not signed in yet'));
+        setText(
+          'wl-dev-unenrolled-body',
+          t(
+            'wl.dev.notEnrolledBody',
+            null,
+            'Sign in with your MeshHarbor account to join your organization, or use an 8-digit invite code for temporary access. You can also do this later.',
+          ),
+        );
+      }
+    }
     if (enrolled) {
       const liveName = dv && dv.available && dv.status && dv.status.name;
       setText('wl-dev-name', liveName || (s && s.device_name) || '—');
@@ -305,14 +359,6 @@
       : t('wl.net.btnEnable', null, 'Turn on the private network');
     btn.hidden = hasIp || (scope === 'user' && multiOrg);
     btn.disabled = busy || !isPersonallyEnrolled();
-  }
-
-  function paintConsent() {
-    const box = el('wl-consent-ask');
-    if (box && !box.matches(':focus')) {
-      // auto_grant_session = false ⇔ "ask me".
-      box.checked = entryValue('auto_grant_session') === 'false';
-    }
   }
 
   /* Received files — FR-84 D4's `cmd_files_dir_view`: where the next file
@@ -433,12 +479,6 @@
 
   function paintDone() {
     setText('wl-sum-network', networkOutcomeText());
-    setText(
-      'wl-sum-consent',
-      entryValue('auto_grant_session') === 'false'
-        ? t('wl.done.sumAsk', null, 'You are asked before someone connects')
-        : t('wl.done.sumAuto', null, 'People in your organisation can connect without asking'),
-    );
     const loginBox = el('wl-login-toggle');
     const loginOn = outcome.login != null ? outcome.login : !!(loginBox && loginBox.checked);
     setText(
@@ -463,7 +503,6 @@
     const name = STEPS[step];
     if (name === 'device') paintDevice();
     else if (name === 'network') paintNetwork();
-    else if (name === 'consent') paintConsent();
     else if (name === 'files') await refreshFiles();
     else if (name === 'login') await paintLogin();
     else if (name === 'done') paintDone();
@@ -611,32 +650,6 @@
           void refreshStatus();
         }
       }
-    }
-  }
-
-  /* ── consent ─────────────────────────────────────────────────────── */
-
-  async function setConsent(ask) {
-    const epoch = epochNow();
-    const mySeq = wlSeq;
-    try {
-      const entry = await setKey('auto_grant_session', ask ? 'false' : 'true');
-      if (epoch !== epochNow() || mySeq !== wlSeq) return;
-      outcome.consent = ask ? 'ask' : 'auto';
-      say(
-        'wl-consent-result',
-        entry.restart_required
-          ? t(
-              'wl.consent.savedRestart',
-              null,
-              'Saved — applies when the MeshHarbor service restarts (you can do that at the end of this tour).',
-            )
-          : t('wl.consent.saved', null, 'Saved.'),
-      );
-    } catch (e) {
-      if (epoch !== epochNow() || mySeq !== wlSeq) return;
-      say('wl-consent-result', formatErr(e, 'consent_config'), 'error');
-      paintConsent();
     }
   }
 
@@ -804,14 +817,12 @@
       filesView = null;
       autostartState = null;
       outcome.network = null;
-      outcome.consent = null;
       outcome.login = null;
       busy = false;
       filesBusy = false;
       step = 0;
       for (const slotId of [
         'wl-net-result',
-        'wl-consent-result',
         'wl-files-result',
         'wl-login-result',
         'wl-pending-result',
@@ -848,10 +859,9 @@
     wireClick('wl-btn-next', () => void go(1));
     wireClick('wl-btn-back', () => void go(-1));
     wireClick('wl-btn-skip', () => void finish());
-    wireClick('wl-btn-enroll', () => navigate('onboarding'));
+    wireClick('wl-btn-enroll', () => navigate('onboarding', 'focus=login'));
+    wireClick('wl-btn-invite', () => navigate('onboarding', 'focus=join'));
     wireClick('wl-btn-net-enable', () => void enableNetwork());
-    const consentAsk = el('wl-consent-ask');
-    if (consentAsk) consentAsk.addEventListener('change', (ev) => void setConsent(ev.target.checked));
     wireClick('wl-btn-apply', () => void applyPending());
     const loginToggle = el('wl-login-toggle');
     if (loginToggle) {

@@ -82,6 +82,7 @@
     }
     if (typeof isPersonalSignedIn === 'function') return Boolean(isPersonalSignedIn(s));
     const st = s !== undefined ? s : (get ? get('status') : null);
+    if (st && st.is_guest === true && st.personal_enrolled !== true) return false;
     return !!(st && (typeof st.personal_enrolled === 'boolean' ? st.personal_enrolled : st.enrolled));
   }
 

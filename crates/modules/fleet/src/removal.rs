@@ -51,7 +51,7 @@ pub async fn remove_agent_device(
         .id
         .ok_or_else(|| DaoError::Validation("agent missing _id".into()))?;
 
-    let pure_invite_temp = if agent.ephemeral {
+    let pure_invite_temp = if agent.ephemeral || agent.is_guest {
         false
     } else if reason == "temporary_unbound" {
         !crate::device_invite::has_personal_access_owner(state, aid)

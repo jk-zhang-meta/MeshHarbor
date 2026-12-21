@@ -185,6 +185,57 @@ describe('devices store', () => {
     expect(s.facets).toEqual(facets)
   })
 
+  it('forwards access=guest and role=management and preserves is_guest, is_management_device, and facets.access', async () => {
+    const facets = {
+      total: 5,
+      online: 4,
+      stale: 0,
+      offline: 1,
+      owned: 3,
+      invited: 0,
+      ephemeral: 0,
+      vpn_nodes: 0,
+      vpn_exits: 0,
+      vpn_entries: 0,
+      relay_nodes: 0,
+      gpu_servers: 0,
+      outdated: 0,
+      with_overlay: 5,
+      without_overlay: 0,
+      os_counts: [{ value: 'linux', count: 5 }],
+      country_counts: [],
+      zone_counts: [],
+      tag_counts: [],
+      access: [
+        { value: 'owned', count: 3 },
+        { value: 'guest', count: 2 },
+      ],
+    }
+    mockApi.get.mockResolvedValue(
+      envelope(
+        [
+          makeRow({ id: 'g1', name: 'guest-box', is_guest: true }),
+          makeRow({ id: 'm1', name: 'mgr-box', is_management_device: true }),
+        ],
+        { facets },
+      ),
+    )
+    const s = useDeviceStore()
+    await s.fetchDevices(TENANT, {
+      access: 'guest',
+      role: 'management',
+    })
+    const url = mockApi.get.mock.calls[0]![0] as string
+    expect(url).toContain('access=guest')
+    expect(url).toContain('role=management')
+    expect(s.items[0]!.is_guest).toBe(true)
+    expect(s.items[1]!.is_management_device).toBe(true)
+    expect(s.facets?.access).toEqual([
+      { value: 'owned', count: 3 },
+      { value: 'guest', count: 2 },
+    ])
+  })
+
   it('replaces complete snapshots cleanly so removed optional fields disappear while preserving newer name_sync (P1-30)', async () => {
     const s = useDeviceStore()
     const newerSync = { revision: '3', acked_revision: '3', event_seq: '9', state: 'synced' as const }

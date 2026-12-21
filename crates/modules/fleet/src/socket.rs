@@ -2547,31 +2547,36 @@ async fn record_config_report(
 }
 
 /// For explicitly linked platform administration only, an operator can
-/// qualify a target by its exact organization/device pair. A lookup cannot
-/// import names, network membership or offline authority across organizations.
-/// Dispatch still checks origin, device policy and current grants independently.
+/// qualify a target by its exact `organization/device` pair. A plain name or
+/// bare ID always resolves inside this enrollment (including Guest devices in
+/// the super-admin's home organization). Dispatch still checks origin, device
+/// policy and current grants independently.
 async fn resolve_operator_target(
     state: &FleetState,
     origin: &Agent,
     target: &str,
 ) -> Option<Agent> {
     use meshharbor_core::grants::{self, Capability};
-    let Some((org, device)) = target.split_once('/')
-        .filter(|(org, device)| org.len() == 24 && device.len() == 24) else {
-        return resolve_exec_target(state, origin.tenant_id, target).await;
-    };
-    let tid = ObjectId::parse_str(org).ok()?;
-    let aid = ObjectId::parse_str(device).ok()?;
     let user = origin.owner_user_id;
     let source = origin.id?;
-    if tid == origin.tenant_id
-        || !grants::platform::operator(&state.core,user,Some(source)).await
-        || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
-        || !grants::access(&state.core, tid, user, Some(source), aid).await.allows(Capability::Exec)
+    if let Some((org, device)) = target
+        .split_once('/')
+        .filter(|(org, device)| org.len() == 24 && device.len() == 24)
     {
-        return None;
+        let tid = ObjectId::parse_str(org).ok()?;
+        let aid = ObjectId::parse_str(device).ok()?;
+        if tid == origin.tenant_id
+            || !grants::platform::operator(&state.core, user, Some(source)).await
+            || grants::authority_tenant(&state.core, tid, user).ok()? != origin.tenant_id
+            || !grants::access(&state.core, tid, user, Some(source), aid)
+                .await
+                .allows(Capability::Exec)
+        {
+            return None;
+        }
+        return state.agents.find_live_in_tenant(tid, aid).await.ok();
     }
-    state.agents.find_live_in_tenant(tid, aid).await.ok()
+    resolve_exec_target(state, origin.tenant_id, target).await
 }
 
 /// Resolve an exec target within one org: hex agent id first, then an
@@ -3937,6 +3942,14 @@ pub async fn ws_upgrade_agent(
             // the connection.
             if let Err(e) = state.agents.stamp_token_exp(agent_id, token_exp).await {
                 warn!(%agent_id, %e, "agent token_exp stamp failed");
+            }
+            // Once a Guest device establishes its first authenticated WS
+            // connection, permanently wipe any one-shot guest enrollment nonce
+            // so it can never be replayed on `/api/agent/guest-enroll`.
+            if agent.is_guest
+                && let Err(e) = state.agents.clear_guest_enroll_nonce(agent_id).await
+            {
+                warn!(%agent_id, %e, "failed to clear guest enrollment nonce on connect");
             }
             // FR-69 P5c — the socket is the fleet module's; the host keeps
             // the upgrade and the role gate (D7), the module runs the loop.

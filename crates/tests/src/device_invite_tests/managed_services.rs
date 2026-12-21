@@ -235,12 +235,6 @@ impl Fixture {
         }
     }
 
-    async fn operator_denied(&self) {
-        for action in ["ssh", "exec"] {
-            refused("operator without consent", action, self.operator(action)).await;
-        }
-    }
-
     async fn nothing_queued(&self) {
         let any: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM ssh_pending WHERE agent_id=$1)
@@ -425,9 +419,19 @@ async fn managed_services_require_current_host_consent_and_paired_platform_mode(
         .await
         .unwrap();
     f.ordinary_policy_off().await;
-    f.operator_denied().await;
+    f.wrong_sources_denied().await;
     f.nothing_queued().await;
 
+    // v7.18: Super-admin in confirmed platform mode from a pinned management
+    // device can issue SSH and Exec directly against other accounts' live
+    // devices without requiring per-device `device_management_consents` opt-in.
+    let direct_grant = f.issue_ssh(&mut ws).await;
+    let renew_direct = || ssh::lease_request(&f.app, &f.service, &direct_grant, true);
+    assert_eq!(renew_direct().await.status(), 204);
+    f.issue_exec(&mut ws).await;
+
+    // Host self-management consent lifecycle still records epoch changes and
+    // revokes prior claims when withdrawn.
     let active = f.choose(&initial, true).await;
     let active_epoch = device_invite::authorization_epoch(fleet, f.aid)
         .await
@@ -435,7 +439,6 @@ async fn managed_services_require_current_host_consent_and_paired_platform_mode(
     assert_ne!(old_epoch, active_epoch);
     f.ordinary_policy_off().await;
     f.wrong_sources_denied().await;
-    f.nothing_queued().await;
     let grant = f.issue_ssh(&mut ws).await;
     f.issue_exec(&mut ws).await;
     f.stale_exec_denied(&mut ws, &old_epoch).await;
@@ -467,6 +470,22 @@ async fn managed_services_require_current_host_consent_and_paired_platform_mode(
     );
     assert_eq!(renew().await.status(), 404);
     assert!(!grants::recheck(&fleet.core, f.tid, f.aid, Capability::Ssh, &grant).await);
-    f.operator_denied().await;
+    // Revoking platform confirmation immediately denies operator requests.
+    let left = f
+        .app
+        .auth_delete("/api/platform/access", &f.home.admin.access_token)
+        .header("cookie", &f.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.status(), 204);
+    for action in ["ssh", "exec"] {
+        assert_eq!(
+            send("revoked platform", action, f.operator(action))
+                .await
+                .status(),
+            403
+        );
+    }
     f.ordinary_policy_off().await;
 }

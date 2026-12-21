@@ -3118,6 +3118,7 @@ fn format_egress_status_lines(eg: &tunnel_core::localapi::EgressProbeStatus) -> 
 fn is_standby_status(s: &NodeStatus) -> bool {
     s.node_id.trim().is_empty()
         && s.personal_enrolled != Some(true)
+        && !s.is_guest
         && s.orgs.is_empty()
         && !s.connected
 }
@@ -3148,13 +3149,21 @@ fn format_standby_status(s: &NodeStatus) -> String {
     out
 }
 
+fn format_status_header(s: &NodeStatus) -> String {
+    if s.is_guest {
+        format!("{} {} (Guest)", up_glyph(s.connected), s.name)
+    } else {
+        format!("{} {}", up_glyph(s.connected), s.name)
+    }
+}
+
 fn print_status(s: &NodeStatus) {
     if is_standby_status(s) {
         print!("{}", format_standby_status(s));
         return;
     }
     let mode = mode_label(s.mode, s.privileged);
-    println!("{} {}", up_glyph(s.connected), s.name);
+    println!("{}", format_status_header(s));
     println!("  node id     {}", short_id(&s.node_id));
     println!("  version     {}", s.version);
     println!(
@@ -3162,6 +3171,9 @@ fn print_status(s: &NodeStatus) {
         s.companion_version.as_deref().unwrap_or("none")
     );
     println!("  mode        {mode}");
+    if s.is_guest {
+        println!("  account     Guest (not signed in — run `mh login` to sign in)");
+    }
     // FR-51 — only when true: a permanent device's output stays byte-stable.
     if s.ephemeral {
         println!("  ephemeral   yes — removes itself after inactivity, or on clean stop");
@@ -5442,6 +5454,19 @@ mod display_name_tests {
         invited_only.node_id = "682300000000000000000002".into();
         invited_only.personal_enrolled = Some(false);
         assert!(!is_standby_status(&invited_only));
+
+        // A Guest auto-enrolled daemon is NOT standby and displays Guest cleanly.
+        let mut guest = standby.clone();
+        guest.node_id = "682300000000000000000003".into();
+        guest.connected = true;
+        guest.personal_enrolled = Some(false);
+        guest.is_guest = true;
+        assert!(!is_standby_status(&guest));
+        let header = format_status_header(&guest);
+        assert!(
+            header.contains("(Guest)"),
+            "guest status header must show Guest mode, got: {header}"
+        );
     }
 
     #[test]

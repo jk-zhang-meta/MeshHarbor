@@ -195,6 +195,7 @@ pub fn is_cross_org_replace(
 ) -> bool {
     replace
         && !existing.agent_token.is_empty()
+        && !existing.is_guest_only()
         && same_server(&existing.server_url, server)
         && token_tenant(enrollment_token).is_some_and(|t| t != existing.tenant_id)
 }
@@ -265,6 +266,7 @@ pub fn leaving_primary(
 ) -> Option<LeavingPrimary> {
     if temporary
         || existing.ephemeral
+        || existing.guest_enrollment
         || existing.agent_token.is_empty()
         || existing.tenant_id == fresh.tenant_id
         || !same_server(&existing.server_url, &fresh.server_url)

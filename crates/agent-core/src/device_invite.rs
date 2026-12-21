@@ -876,6 +876,26 @@ pub fn parse_markers_strict(raw: &str) -> Result<BTreeMap<String, TemporaryInfo>
     Ok(BTreeMap::from([(PRIMARY_KEY.to_string(), one)]))
 }
 
+/// Strictly read `temporary.json`: returns `Ok(None)` when the file does not
+/// exist (`ErrorKind::NotFound`), `Ok(Some(map))` when it exists and parses
+/// cleanly via [`parse_markers_strict`], and `Err(_)` on any other I/O error,
+/// empty/zero-byte truncated file, or malformed JSON so fail-closed callers
+/// (such as Guest auto-enrollment) never mistake a corrupt/truncated marker
+/// file for "zero invitations".
+pub fn read_markers_strict(config_path: &Path) -> Result<Option<BTreeMap<String, TemporaryInfo>>> {
+    let path = marker_path(config_path);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                bail!("{} exists but is empty/truncated", path.display());
+            }
+            parse_markers_strict(&raw).map(Some)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Every temporary enrollment of this machine, keyed by agent id (an old
 /// single-entry marker reads as [`PRIMARY_KEY`]).
 pub fn read_markers(config_path: &Path) -> BTreeMap<String, TemporaryInfo> {
@@ -990,13 +1010,16 @@ pub fn clear_markers(config_path: &Path) {
 
 /// Transition `config_path` into a credential-free standby config: clear all
 /// enrollment credentials while keeping machine-local operator preferences,
-/// atomically save WITHOUT `.prev` (and delete any pre-existing `.prev`), and
-/// clear `temporary.json`. Caller should hold [`with_config_lock`].
+/// mark `guest_revoked = true` so intentional standby after explicit sign-out
+/// or final invitation leave does NOT silently re-enroll as Guest across
+/// restarts, atomically save WITHOUT `.prev` (and delete any pre-existing
+/// `.prev`), and clear `temporary.json`. Caller should hold [`with_config_lock`].
 pub fn enter_standby_locally(
     config_path: &Path,
     cfg: &mut crate::config::AgentConfig,
 ) -> Result<()> {
     cfg.clear_for_standby();
+    cfg.guest_revoked = true;
     crate::config::save_without_prev(&config_path.to_path_buf(), cfg)
         .context("writing credential-free standby config")?;
     clear_markers(config_path);

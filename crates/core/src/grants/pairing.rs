@@ -67,7 +67,7 @@ pub async fn issue(
           JOIN users u ON u.id=a.owner_user_id AND u.deleted_at IS NULL
           JOIN tenant_members m ON m.user_id=u.id AND m.tenant_id=a.tenant_id AND NOT m.is_pending
           WHERE a.id=$1 AND a.tenant_id=$2 AND a.owner_user_id=$3 AND a.token_gen=$5
-            AND g.revision=$6 AND a.deleted_at IS NULL AND NOT a.external_contained
+            AND g.revision=$6 AND a.deleted_at IS NULL AND NOT a.external_contained AND NOT a.is_guest
             AND a.status IN ('online','offline') AND btrim(a.machine_id)<>''",
     )
     .bind(agent)
@@ -162,7 +162,7 @@ pub(super) async fn exchange(
            AND m.security_rev IS NOT DISTINCT FROM p.member_rev
            AND p.expires_at>now() AND a.id=p.agent_id AND a.tenant_id=p.tenant_id
            AND a.owner_user_id=p.user_id AND a.token_gen=p.token_gen AND a.machine_id=p.machine_id
-           AND a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained
+           AND a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained AND NOT a.is_guest
            AND a.deleted_at IS NULL AND a.status IN ('online','offline')
            AND g.tenant_id=p.tenant_id AND g.revision=p.revision
            AND p.agent_id=$6 AND p.revision=$7
@@ -251,13 +251,13 @@ macro_rules! pairing_select {
 }
 
 const RESOLVE_DIGEST: &str =
-    pairing_select!("a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained");
+    pairing_select!("a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained AND NOT a.is_guest");
 
 pub(super) const LOCK_EXPOSURE_PAIR: &str = pairing_select!(
     "((a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained)
        OR (a.id=ANY($5) AND a.external_contained AND a.external_contained_reason='device_share'
            AND a.external_exposure_epoch-1=p.exposure_epoch))
-     AND p.expires_at>clock_timestamp() AND NOT a.ephemeral AND btrim(a.machine_id)<>''
+     AND p.expires_at>clock_timestamp() AND NOT a.ephemeral AND NOT a.is_guest AND btrim(a.machine_id)<>''
      FOR SHARE OF p,a,m,u"
 );
 
@@ -306,7 +306,7 @@ pub async fn keep_editor(
            AND m.security_rev IS NOT DISTINCT FROM p.member_rev
            AND a.id=p.agent_id AND a.tenant_id=p.tenant_id AND a.owner_user_id=p.user_id
            AND a.token_gen=p.token_gen AND a.machine_id=p.machine_id AND NOT a.ephemeral
-           AND a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained
+           AND a.external_exposure_epoch=p.exposure_epoch AND NOT a.external_contained AND NOT a.is_guest
            AND a.deleted_at IS NULL AND a.status IN ('online','offline')"
     ).bind(proof).bind(tid).bind(actor).bind(revision).bind(source)
         .execute(&mut **tx).await.map_err(unavailable)?;

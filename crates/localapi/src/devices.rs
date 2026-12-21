@@ -103,6 +103,8 @@ pub struct DeviceListFacetsLite {
     #[serde(default, deserialize_with = "null_as_default")]
     pub owned: u64,
     #[serde(default, deserialize_with = "null_as_default")]
+    pub guest: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub invited: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub ephemeral: u64,
@@ -116,6 +118,8 @@ pub struct DeviceListFacetsLite {
     pub relay_nodes: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub gpu_servers: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub management_devices: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub outdated: u64,
     #[serde(default, deserialize_with = "null_as_default")]

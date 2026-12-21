@@ -89,7 +89,7 @@ async fn stamp_for(
              FROM management_grants g LEFT JOIN agents a ON a.id=$6
              WHERE g.tenant_id=$10 AND g.revision=$8
                AND ($6 IS NULL OR (a.tenant_id=$10 AND a.owner_user_id=$5 AND NOT a.external_contained
-                  AND NOT a.ephemeral AND a.deleted_at IS NULL AND a.status IN ('online','offline')))
+                  AND NOT a.ephemeral AND NOT a.is_guest AND a.deleted_at IS NULL AND a.status IN ('online','offline')))
              ON CONFLICT DO NOTHING";
     sqlx::query(q)
         .bind(tid)

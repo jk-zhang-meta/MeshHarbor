@@ -378,15 +378,33 @@ pub async fn devices(
     {
         None
     } else {
-        tenant.and_then(|t| t.settings.magic_dns_domain.clone())
+        tenant.as_ref().and_then(|t| t.settings.magic_dns_domain.clone())
+    };
+    let management_device_ids = if temporary_caller || agent.agent.is_guest {
+        std::collections::BTreeSet::new()
+    } else {
+        tenant
+            .as_deref()
+            .map(|t| crate::routes::device::management_device_ids_for_tenant(&state.core, t))
+            .unwrap_or_default()
     };
 
+    let caller_can_see_guests = meshharbor_core::grants::platform::operator(
+        &state.core,
+        agent.agent.owner_user_id,
+        Some(agent.agent_id),
+    )
+    .await;
     let agents = list_active_agents_cached(fleet, tid).await?;
     let fresh = agent_presence_batch(fleet, &agents).await;
     let mut invites = invite_windows(fleet, tid).await;
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len());
     for a in agents.iter() {
         let aid = a.id;
+        let is_self_row = aid == Some(agent.agent_id);
+        if a.is_guest && !is_self_row && !caller_can_see_guests {
+            continue;
+        }
         let is_temp_peer = aid.is_some_and(|id| temporary_agents.contains(&id));
         let redis_fresh = aid.map(|i| fresh.contains(&i)).unwrap_or(false);
         let (presence, is_online) = derive_agent_presence(fleet, a, redis_fresh);
@@ -401,6 +419,7 @@ pub async fn devices(
             dns_domain.as_deref(),
         );
         row.invite = aid.and_then(|i| invites.remove(&i));
+        row.is_management_device = aid.is_some_and(|i| management_device_ids.contains(&i));
         let in_netmap = row
             .overlay_node_id
             .as_deref()
@@ -505,6 +524,7 @@ pub async fn devices(
             r.vpn_role = None;
             r.is_relay = false;
             r.gpu_server = false;
+            r.is_management_device = false;
         }
     }
 

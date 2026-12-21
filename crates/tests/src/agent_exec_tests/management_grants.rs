@@ -1154,12 +1154,16 @@ async fn management_grants_cross_account_cli_requires_fully_qualified_destinatio
         .unwrap();
     assert_eq!(decision["active"], false);
     assert_eq!(decision["can_enable"], true);
+    // v7.18: Super-admin acting from a pinned management device (`local`) has
+    // direct cross-account exec authority via `<tenant_id>/<agent_id>` without
+    // per-device opt-in, while non-management devices (`ordinary`) and bare
+    // cross-org `<agent_id>` destinations remain strictly denied.
     for (config, requested, change, allowed) in [
-        (&local, &path, None, false),
+        (&local, &path, None, true),
         (&ordinary, &path, Some(true), false),
         (&local, &target.agent_id, None, false),
         (&local, &path, None, true),
-        (&local, &path, Some(false), false),
+        (&local, &path, Some(false), true),
     ] {
         if let Some(enable) = change {
             decision = app

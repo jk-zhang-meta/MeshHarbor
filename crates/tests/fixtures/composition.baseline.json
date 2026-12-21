@@ -81,6 +81,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/guest-enroll",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/installer/{flavour}",
       "methods": "GET,HEAD"
     },

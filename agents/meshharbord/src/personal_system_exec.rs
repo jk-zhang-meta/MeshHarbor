@@ -59,7 +59,10 @@ fn resolve_personal_machine_id_and_identity<'a>(
                 cfg,
                 server_url,
                 enrollment_token,
-                |aid, is_prim| !is_marked_temporary(sys_markers, aid, is_prim),
+                |aid, is_prim| {
+                    !(is_prim && cfg.guest_enrollment)
+                        && !is_marked_temporary(sys_markers, aid, is_prim)
+                },
             )
         })
         .or_else(|| {
@@ -68,7 +71,10 @@ fn resolve_personal_machine_id_and_identity<'a>(
                     cfg,
                     server_url,
                     enrollment_token,
-                    |aid, is_prim| !is_marked_temporary(seed_markers, aid, is_prim),
+                    |aid, is_prim| {
+                        !(is_prim && cfg.guest_enrollment)
+                            && !is_marked_temporary(seed_markers, aid, is_prim)
+                    },
                 )
             })
         });
@@ -194,13 +200,13 @@ async fn execute(request_file: &Path) -> Result<Option<String>> {
             }
         }
         ensure_trusted_unix_config_paths(&p)?;
-        let existing = if p.exists() {
-            Some(crate::config::load(&p).context("reading existing system config")?)
-        } else {
-            None
-        };
+        let existing = crate::config::read_strict_if_present(&p)
+            .context("reading existing system config")?;
         (p, existing)
     };
+    let expected_sys_snapshot = existing_sys
+        .as_ref()
+        .map(|c| (c.is_guest_only(), c.primary_identity_snapshot()));
 
     let sys_markers = device_invite::read_markers(&target_path);
     let (machine_id, existing_identity) = resolve_personal_machine_id_and_identity(
@@ -243,51 +249,83 @@ async fn execute(request_file: &Path) -> Result<Option<String>> {
     .await
     .context("enrolling device with server")?;
 
-    #[cfg(not(windows))]
-    ensure_trusted_unix_config_paths(&target_path)?;
-    let combined_existing = fold_seeded_user_config(
-        &target_path,
-        existing_sys,
-        seed_cfg,
-        &seed_markers,
-        &fresh_cfg,
-        req.replace,
-    )?;
-    merge_seed_invitation_history(&target_path, &seed_history)?;
-
     let enrolled_agent_id = fresh_cfg.agent_id.clone();
-    // FR-133 — the primary this rebind leaves behind (never a temporary one).
-    let leaving = if req.replace {
-        let markers = device_invite::read_markers(&target_path);
-        combined_existing.as_ref().and_then(|old| {
-            let temporary = markers.contains_key(&old.agent_id)
-                || markers.contains_key(device_invite::PRIMARY_KEY);
-            meshharbor_node_core::device_move::leaving_primary(old, &fresh_cfg, temporary)
-        })
-    } else {
-        None
-    };
-    let (mut cfg, outcome) = merge_and_promote_personal_enrollment(
-        &target_path,
-        combined_existing,
-        fresh_cfg,
-        req.replace,
-    )?;
+    // P1 #4 — serialize system config merge & save under `with_config_lock`
+    // with strict disk re-read + identity/generation checks so concurrent
+    // writers, disappeared configs, or corrupt files can never be overwritten.
+    let (cfg, outcome, leaving, orphan_guests) = device_invite::with_config_lock(&target_path, || {
+        #[cfg(not(windows))]
+        ensure_trusted_unix_config_paths(&target_path)?;
+        let latest_existing_sys = crate::config::read_strict_if_present(&target_path)
+            .context("re-reading existing system config under lock")?;
+        validate_locked_system_config_transition(
+            &target_path,
+            expected_sys_snapshot.as_ref(),
+            latest_existing_sys.as_ref(),
+        )?;
+        // P1-8 — capture any Guest row (system or per-user seed) that the new
+        // server will NOT auto-retire because `machine_id` or normalized
+        // `server_url` differs.
+        let orphan_guests = collect_orphan_guests_for_system_enroll(
+            latest_existing_sys.as_ref(),
+            seed_cfg.as_ref(),
+            &fresh_cfg,
+        );
+        let combined_existing = fold_seeded_user_config(
+            &target_path,
+            latest_existing_sys,
+            seed_cfg,
+            &seed_markers,
+            &fresh_cfg,
+            req.replace,
+        )?;
+        merge_seed_invitation_history(&target_path, &seed_history)?;
 
-    if crate::enrollment::takes_service_install_defaults(cfg!(windows), &outcome) {
-        crate::enrollment::apply_service_install_defaults(&mut cfg);
+        // FR-133 — the primary this rebind leaves behind (never a temporary one).
+        let leaving = if req.replace {
+            let markers = device_invite::read_markers(&target_path);
+            combined_existing.as_ref().and_then(|old| {
+                let temporary = markers.contains_key(&old.agent_id)
+                    || markers.contains_key(device_invite::PRIMARY_KEY);
+                meshharbor_node_core::device_move::leaving_primary(old, &fresh_cfg, temporary)
+            })
+        } else {
+            None
+        };
+        let (mut cfg, outcome) = merge_and_promote_personal_enrollment(
+            &target_path,
+            combined_existing,
+            fresh_cfg,
+            req.replace,
+        )?;
+
+        if crate::enrollment::takes_service_install_defaults(cfg!(windows), &outcome) {
+            crate::enrollment::apply_service_install_defaults(&mut cfg);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            cfg.macos_supervise_gui_worker = true;
+        }
+
+        #[cfg(not(windows))]
+        ensure_trusted_unix_config_paths(&target_path)?;
+        crate::config::save(&target_path, &cfg).context("saving system config")?;
+        #[cfg(windows)]
+        win_security::harden_saved_config_subtree(&target_path, reader_sid(&req))?;
+        Ok((cfg, outcome, leaving, orphan_guests))
+    })?;
+
+    // P1-8 — best-effort retire any orphaned Guest rows (cross-server or
+    // distinct machine_id from system or per-user seed) AFTER atomic save.
+    for (guest_server, guest_token) in orphan_guests {
+        if let Err(e) = crate::enrollment::self_unenroll(&guest_server, &guest_token).await {
+            tracing::debug!(
+                error = %e,
+                "enroll-personal-system: best-effort self-unenroll of prior guest row did not succeed"
+            );
+        }
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        cfg.macos_supervise_gui_worker = true;
-    }
-
-    #[cfg(not(windows))]
-    ensure_trusted_unix_config_paths(&target_path)?;
-    crate::config::save(&target_path, &cfg).context("saving system config")?;
-    #[cfg(windows)]
-    win_security::harden_saved_config_subtree(&target_path, reader_sid(&req))?;
 
     let history = device_invite::read_history(&target_path);
     if !history.is_empty()
@@ -309,6 +347,67 @@ async fn execute(request_file: &Path) -> Result<Option<String>> {
 
     activate_platform_system_service(&req, &target_path, &enrolled_agent_id).await?;
     Ok(notice)
+}
+
+/// P1-4 — verify the system config re-read inside `with_config_lock` still
+/// matches the pre-action snapshot (or only underwent a benign absent/standby/
+/// guest transition), refusing to write if disk disappeared unexpectedly or
+/// changed to a different identity/generation concurrently.
+type PrimaryIdentitySnapshot = (bool, String, String, Option<String>);
+type ExpectedSystemSnapshot = (bool, PrimaryIdentitySnapshot);
+
+fn validate_locked_system_config_transition(
+    config_path: &Path,
+    expected: Option<&ExpectedSystemSnapshot>,
+    latest: Option<&crate::config::AgentConfig>,
+) -> Result<()> {
+    match (expected, latest) {
+        (None, None) => Ok(()),
+        (None, Some(cur)) if cur.is_standby() || cur.is_guest_only() => Ok(()),
+        (None, Some(_)) => bail!(
+            "system config at {} was concurrently enrolled while sign-in was in flight; refusing to overwrite",
+            config_path.display()
+        ),
+        (Some(_), None) => bail!(
+            "existing system config at {} disappeared while sign-in was in flight; refusing to write",
+            config_path.display()
+        ),
+        (Some((was_guest, expected_snap)), Some(cur)) => {
+            if cur.primary_identity_snapshot() == *expected_snap {
+                return Ok(());
+            }
+            if (*was_guest || expected_snap.0) && (cur.is_guest_only() || cur.is_standby()) {
+                return Ok(());
+            }
+            bail!(
+                "system config at {} changed concurrently while sign-in was in flight; refusing to overwrite",
+                config_path.display()
+            );
+        }
+    }
+}
+
+/// P1-8 — collect any prior Guest enrollments (from either the existing system
+/// config or the migrated per-user seed config) that the new enrollment's
+/// server cannot auto-retire by `(server_url, machine_id)`.
+fn collect_orphan_guests_for_system_enroll(
+    latest_existing_sys: Option<&crate::config::AgentConfig>,
+    seed_cfg: Option<&crate::config::AgentConfig>,
+    fresh_cfg: &crate::config::AgentConfig,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for candidate in [latest_existing_sys, seed_cfg] {
+        if let Some((srv, tok)) = crate::enrollment::orphan_guest_to_unenroll(candidate, fresh_cfg)
+        {
+            let norm_srv = crate::enrollment::normalize_server_url(&srv);
+            if !out.iter().any(|(s, t)| {
+                crate::enrollment::normalize_server_url(s) == norm_srv && t == &tok
+            }) {
+                out.push((srv, tok));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -450,7 +549,8 @@ fn candidates_from_user_config(
         .get(&u_cfg.agent_id)
         .or_else(|| seed_markers.get(device_invite::PRIMARY_KEY))
         .cloned();
-    if !u_cfg.server_url.trim().is_empty()
+    if !u_cfg.guest_enrollment
+        && !u_cfg.server_url.trim().is_empty()
         && !u_cfg.agent_id.trim().is_empty()
         && !u_cfg.agent_token.trim().is_empty()
     {
@@ -582,7 +682,7 @@ fn fold_seeded_user_config(
                 &fresh_cfg.tenant_id,
             );
             let mut skipped_as_refreshed = false;
-            let sys_entries = (!sys_cfg.agent_token.trim().is_empty())
+            let sys_entries = (!sys_cfg.guest_enrollment && !sys_cfg.agent_token.trim().is_empty())
                 .then_some((
                     true,
                     sys_cfg.server_url.as_str(),
@@ -1881,7 +1981,7 @@ fn merge_and_promote_personal_enrollment(
         .map(|c| (c.server_url.clone(), c.tenant_id.clone()));
     let primary_empty = existing
         .as_ref()
-        .is_some_and(|c| c.agent_token.trim().is_empty());
+        .is_some_and(|c| c.agent_token.trim().is_empty() || c.is_guest_only());
     let primary_was_invited = !replace
         && !primary_empty
         && old_primary.as_ref().is_some_and(|id| {
@@ -2792,5 +2892,82 @@ mod tests {
         assert!(merged.orgs.is_empty());
         assert!(merged.protected, "machine-local protection must survive standby->enrolled");
         assert!(merged.overlay_enabled);
+    }
+
+    #[test]
+    fn validate_locked_system_config_transition_rejects_disappearance_and_concurrent_change() {
+        let p = Path::new("/etc/meshharbor/config.toml");
+
+        let sys_a = mk_cfg("https://mh.example", "tid-a", "aid-a", "box");
+        let mut sys_b = sys_a.clone();
+        sys_b.agent_token = "tok-rotated-concurrent".into();
+
+        let mut guest = mk_cfg("https://mh.example", "tid-guest", "aid-guest", "box");
+        guest.guest_enrollment = true;
+
+        let mut standby = mk_cfg("https://mh.example", "tid-old", "aid-old", "box");
+        standby.clear_for_standby();
+
+        // Absent -> Guest auto-enroll during elevated sign-in is allowed.
+        assert!(validate_locked_system_config_transition(p, None, Some(&guest)).is_ok());
+        // Absent -> concurrent real enrollment is refused.
+        assert!(validate_locked_system_config_transition(p, None, Some(&sys_a)).is_err());
+
+        // Present -> disappeared unexpectedly is refused.
+        let snap_a = (false, sys_a.primary_identity_snapshot());
+        assert!(validate_locked_system_config_transition(p, Some(&snap_a), None).is_err());
+        // Present -> generation/token changed concurrently is refused.
+        assert!(validate_locked_system_config_transition(p, Some(&snap_a), Some(&sys_b)).is_err());
+        // Present -> unchanged succeeds.
+        assert!(validate_locked_system_config_transition(p, Some(&snap_a), Some(&sys_a)).is_ok());
+
+        // Guest -> standby is allowed; Guest -> concurrent real account is refused.
+        let snap_guest = (true, guest.primary_identity_snapshot());
+        assert!(
+            validate_locked_system_config_transition(p, Some(&snap_guest), Some(&standby)).is_ok()
+        );
+        assert!(
+            validate_locked_system_config_transition(p, Some(&snap_guest), Some(&sys_a)).is_err()
+        );
+    }
+
+    #[test]
+    fn collect_orphan_guests_for_system_enroll_detects_cross_server_and_dedups_seed_guest() {
+        let mut sys_guest = mk_cfg("https://old.example/", "tid-g1", "aid-g1", "box");
+        sys_guest.machine_id = "mid-same".into();
+        sys_guest.agent_token = "tok-g1".into();
+        sys_guest.guest_enrollment = true;
+
+        // Identical guest duplicated in per-user seed (without trailing slash).
+        let mut seed_dup = sys_guest.clone();
+        seed_dup.server_url = "https://old.example".into();
+
+        // Distinct per-user guest with different machine_id on the SAME new server.
+        let mut seed_other = mk_cfg("https://new.example", "tid-g2", "aid-g2", "box");
+        seed_other.machine_id = "mid-user-only".into();
+        seed_other.agent_token = "tok-g2".into();
+        seed_other.guest_enrollment = true;
+
+        let mut fresh = mk_cfg("https://new.example", "tid-user", "aid-user", "box");
+        fresh.machine_id = "mid-same".into();
+
+        // Cross-server Guest (same machine_id) is caught and deduped against seed.
+        let duped =
+            collect_orphan_guests_for_system_enroll(Some(&sys_guest), Some(&seed_dup), &fresh);
+        assert_eq!(duped.len(), 1);
+        assert_eq!(duped[0].1, "tok-g1");
+
+        // Both cross-server system Guest and distinct-machine_id seed Guest are returned.
+        let both =
+            collect_orphan_guests_for_system_enroll(Some(&sys_guest), Some(&seed_other), &fresh);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].1, "tok-g1");
+        assert_eq!(both[1].1, "tok-g2");
+
+        // Same-server + same-machine_id Guest is auto-retired by server (not returned).
+        let mut same_srv_guest = sys_guest.clone();
+        same_srv_guest.server_url = "https://new.example/".into();
+        let none = collect_orphan_guests_for_system_enroll(Some(&same_srv_guest), None, &fresh);
+        assert!(none.is_empty());
     }
 }

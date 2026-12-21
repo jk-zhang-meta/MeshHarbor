@@ -526,6 +526,8 @@ window.MeshHarbor = (function () {
   function isPersonalSignedIn(s, dv, auth) {
     const a = auth !== undefined ? auth : state.accountState;
     if (a && typeof a.signed_in === 'boolean') {
+      if (!a.signed_in) return false;
+      if (a.is_guest === true && a.personal_enrolled !== true) return false;
       return a.signed_in;
     }
     const st = s !== undefined ? s : state.status;
@@ -533,19 +535,107 @@ window.MeshHarbor = (function () {
       if (isStatusReauthRequired(st) && !st.has_invitations) {
         return false;
       }
+      if (st.is_guest === true && st.personal_enrolled !== true) {
+        return false;
+      }
       if (typeof st.personal_enrolled === 'boolean') return st.personal_enrolled;
       return Boolean(st.enrolled);
     }
     const view = dv !== undefined ? dv : state.deviceView;
     const node = view && view.status;
-    if (node && typeof node.personal_enrolled === 'boolean') {
-      return node.personal_enrolled;
+    if (node) {
+      if (node.is_guest === true && node.personal_enrolled !== true) return false;
+      if (typeof node.personal_enrolled === 'boolean') {
+        return node.personal_enrolled;
+      }
     }
     return false;
   }
 
+  function guestFlagFromStatus(st) {
+    if (!st || typeof st !== 'object') return null;
+    if (typeof st.is_guest === 'boolean') return st.is_guest;
+    if (st.enrolled === false) return false;
+    if (st.personal_enrolled === true) return false;
+    return null;
+  }
+
+  function guestFlagFromAuth(a) {
+    if (!a || typeof a !== 'object') return null;
+    if (a.signed_in === true) return false;
+    if (a.status) {
+      const fromSt = guestFlagFromStatus(a.status);
+      if (fromSt !== null) return fromSt;
+    }
+    if (typeof a.is_guest === 'boolean') return a.is_guest;
+    const mode = normalizeModeToken(a.mode || a.state);
+    if (mode === 'idle' || mode === 'reauthRequired' || mode === 'signedIn') return false;
+    return null;
+  }
+
+  function isGuestMode(s, dv, auth) {
+    if (isPersonalSignedIn(s, dv, auth)) return false;
+    if (s !== undefined && s !== null) {
+      const explicit = guestFlagFromStatus(s);
+      if (explicit !== null) return explicit;
+    }
+    if (auth !== undefined && auth !== null) {
+      const explicit = guestFlagFromAuth(auth);
+      if (explicit !== null) return explicit;
+    }
+    if (s === undefined && auth === undefined) {
+      if (statusFreshSeq > authFreshSeq && state.status) {
+        const fromFreshStatus = guestFlagFromStatus(state.status);
+        if (fromFreshStatus !== null) return fromFreshStatus;
+      }
+      if (state.accountState) {
+        const fromAuth = guestFlagFromAuth(state.accountState);
+        if (fromAuth !== null) return fromAuth;
+      }
+      if (state.status) {
+        const fromStatus = guestFlagFromStatus(state.status);
+        if (fromStatus !== null) return fromStatus;
+      }
+    }
+    const view = dv !== undefined ? dv : state.deviceView;
+    if (view && view.status && typeof view.status.is_guest === 'boolean') {
+      return view.status.is_guest;
+    }
+    return false;
+  }
+
+  function hasActiveInvitations(s, dv, auth) {
+    const st = s !== undefined ? s : state.status;
+    if (st) {
+      if (st.has_invitations === true) return true;
+      const stInvCount = st.invitations_count ?? st.guest_invite_count;
+      if (typeof stInvCount === 'number' && Number.isFinite(stInvCount) && stInvCount > 0) {
+        return true;
+      }
+    }
+    const a = auth !== undefined ? auth : state.accountState;
+    if (a) {
+      const aInvCount = a.invitations_count ?? a.guest_invite_count;
+      if (typeof aInvCount === 'number' && Number.isFinite(aInvCount) && aInvCount > 0) {
+        return true;
+      }
+      if (a.status && a.status.has_invitations === true) return true;
+    }
+    const view = dv !== undefined ? dv : state.deviceView;
+    const node = view && view.status;
+    if (node && Array.isArray(node.orgs) && node.orgs.some((o) => o && o.temporary)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isAutoGuestMode(s, dv, auth) {
+    return isGuestMode(s, dv, auth) && !hasActiveInvitations(s, dv, auth);
+  }
+
   function invitedOnlyFromStatus(st) {
     if (!st || typeof st !== 'object') return null;
+    if (st.is_guest === true && st.personal_enrolled !== true) return true;
     if (st.has_invitations === true) return true;
     const invCount = st.invitations_count ?? st.guest_invite_count;
     if (typeof invCount === 'number' && Number.isFinite(invCount)) {
@@ -560,6 +650,9 @@ window.MeshHarbor = (function () {
 
   function invitedOnlyFromAuth(a) {
     if (!a || typeof a !== 'object') return null;
+    if (a.signed_in !== true && (a.is_guest === true || (a.status && a.status.is_guest === true))) {
+      return true;
+    }
     const invCount = a.invitations_count ?? a.guest_invite_count;
     if (typeof invCount === 'number' && Number.isFinite(invCount)) {
       return invCount > 0;
@@ -599,6 +692,9 @@ window.MeshHarbor = (function () {
     const view = dv !== undefined ? dv : state.deviceView;
     const node = view && view.status;
     if (node) {
+      if (node.is_guest === true && node.personal_enrolled !== true) {
+        return true;
+      }
       if (Array.isArray(node.orgs) && node.orgs.some((o) => o && o.temporary)) {
         return true;
       }
@@ -641,7 +737,12 @@ window.MeshHarbor = (function () {
         return 'idle';
       }
       const explicit = normalizeModeToken(auth.mode || auth.state);
-      if (explicit) return explicit;
+      if (explicit) {
+        const statusForCheck = snapOverride !== undefined ? (auth.status || null) : s;
+        const dvForCheck = snapOverride !== undefined ? null : state.deviceView;
+        if (explicit === 'idle' && isGuestMode(statusForCheck, dvForCheck, auth)) return 'guest';
+        return explicit;
+      }
       if (auth.phase === 'reauthRequired') return 'reauthRequired';
       if (auth.signed_in === true) return 'signedIn';
       if (isInvitedOnly(s, state.deviceView, auth)) return 'guest';
@@ -677,6 +778,7 @@ window.MeshHarbor = (function () {
       enrolled: false,
       personal_enrolled: false,
       has_invitations: false,
+      is_guest: false,
       agent_id: '',
       tenant_id: '',
       server_url: '',
@@ -789,6 +891,7 @@ window.MeshHarbor = (function () {
       operation: op,
       signed_in: signedIn,
       personal_enrolled: signedIn,
+      is_guest: !signedIn && Boolean(raw.is_guest || (raw.status && raw.status.is_guest === true)),
       account,
       device_id: deviceId,
       server_url: serverUrl,
@@ -814,7 +917,13 @@ window.MeshHarbor = (function () {
     }
 
     const hadPrevious = prevSignedIn !== null;
+    const wasGuest =
+      prevAppMode === 'guest' ||
+      Boolean(state.status && state.status.is_guest === true) ||
+      Boolean(state.accountState && state.accountState.is_guest === true) ||
+      Boolean(state.deviceView && state.deviceView.status && state.deviceView.status.is_guest === true);
     const nextMode = computeAppMode(snap);
+    const leftGuest = wasGuest && (!snap.is_guest || nextMode !== 'guest');
     const nextProfileId = snap.active_profile_id !== undefined ? snap.active_profile_id : null;
     const lostSignedIn = prevSignedIn === true && !snap.signed_in;
     const gainedSignedIn = prevSignedIn === false && snap.signed_in === true;
@@ -854,14 +963,15 @@ window.MeshHarbor = (function () {
         ...base,
         personal_enrolled: snap.signed_in,
         has_invitations: hasInv,
-        enrolled: snap.signed_in || hasInv,
+        is_guest: Boolean(snap.is_guest),
+        enrolled: snap.signed_in || hasInv || Boolean(snap.is_guest),
       };
       statusFreshSeq = authFreshSeq;
-    } else if (state.status && (snap.invitations_count !== null || snap.mode || snap.state)) {
+    } else if (state.status && (snap.invitations_count !== null || snap.mode || snap.state || snap.is_guest)) {
       const hasInv =
         snap.invitations_count !== null
           ? snap.invitations_count > 0
-          : nextMode === 'guest'
+          : nextMode === 'guest' && !snap.is_guest
             ? true
             : nextMode === 'idle'
               ? false
@@ -870,17 +980,19 @@ window.MeshHarbor = (function () {
         ...(snap.signed_in ? state.status : clearAccountScopedStatus(state.status)),
         personal_enrolled: snap.signed_in,
         has_invitations: hasInv,
-        enrolled: snap.signed_in || hasInv,
+        is_guest: Boolean(snap.is_guest),
+        enrolled: snap.signed_in || hasInv || Boolean(snap.is_guest),
       };
       statusFreshSeq = authFreshSeq;
     }
     const hasEmbeddedDv = Object.prototype.hasOwnProperty.call(raw, 'deviceView');
     if (hasEmbeddedDv) {
       state.deviceView = raw.deviceView || null;
-    } else if (shouldReset || nextMode === 'idle' || nextMode === 'reauthRequired') {
-      // Drop prior identity's peer/org view immediately so nothing from the old
-      // account is ever painted into the new identity or signed-out UI.
+    } else if (shouldReset || leftGuest || nextMode === 'idle' || nextMode === 'reauthRequired') {
+      // Drop prior identity's peer/org/guest view immediately so nothing from
+      // the old account or retired Guest session is painted into the new UI.
       state.deviceView = null;
+      deviceViewApplied = ++deviceViewSeq;
     }
 
     // Sync shared pending browser-approval state (e.g. tray-initiated sign-in / switch).
@@ -1026,9 +1138,11 @@ window.MeshHarbor = (function () {
         const signedIn =
           isStatusReauthRequired(s) && !s.has_invitations
             ? false
-            : typeof s.personal_enrolled === 'boolean'
-              ? s.personal_enrolled
-              : Boolean(s.enrolled);
+            : s.is_guest === true && s.personal_enrolled !== true
+              ? false
+              : typeof s.personal_enrolled === 'boolean'
+                ? s.personal_enrolled
+                : Boolean(s.enrolled);
         const idKey = signedIn
           ? [s.server_url || '', s.tenant_id || '', s.agent_id || ''].join('|')
           : null;
@@ -1075,9 +1189,24 @@ window.MeshHarbor = (function () {
       }
 
       if (mySeq < statusFreshSeq) return;
+      const prevModeBeforeStatus = state.appMode;
+      const prevStatusWasGuest = Boolean(
+        (state.status && state.status.is_guest === true) ||
+        (state.deviceView && state.deviceView.status && state.deviceView.status.is_guest === true),
+      );
       statusFreshSeq = mySeq;
       state.status = s;
-      syncAppModeDom();
+      const nextModeAfterStatus = syncAppModeDom();
+      const leftGuestOrStandby =
+        nextModeAfterStatus === 'idle' ||
+        nextModeAfterStatus === 'reauthRequired' ||
+        s.enrolled === false ||
+        (prevStatusWasGuest && s.is_guest === false) ||
+        (prevModeBeforeStatus === 'guest' && nextModeAfterStatus !== 'guest');
+      if (leftGuestOrStandby) {
+        state.deviceView = null;
+        deviceViewApplied = ++deviceViewSeq;
+      }
       emit('status', s);
       if (isAuthResolved() && state.appMode !== 'signedIn' && PROTECTED_VIEWS.has(currentView())) {
         navigate('overview');
@@ -1314,25 +1443,34 @@ window.MeshHarbor = (function () {
     }
 
     if (mode === 'guest') {
+      const autoGuest = isAutoGuestMode();
       if (dv === null) {
         dot.className = 'dot dot-warn';
-        label.textContent = t('guest.connecting', null, 'Connecting to invitation…');
+        label.textContent = autoGuest
+          ? t('guest.autoConnecting', null, 'Guest · Connecting…')
+          : t('guest.connecting', null, 'Connecting to invitation…');
         return;
       }
       if (!dv.available) {
         dot.className = 'dot dot-off';
-        label.textContent = t('guest.offline', null, 'Invitation offline');
+        label.textContent = autoGuest
+          ? t('conn.serviceOffline', null, 'Service offline')
+          : t('guest.offline', null, 'Invitation offline');
         return;
       }
       const st = dv.status || {};
       const tempOrgConnected =
         Array.isArray(st.orgs) && st.orgs.some((o) => o && o.temporary && o.connected);
       if (tempOrgConnected || st.connected) {
-        dot.className = 'dot dot-warn';
-        label.textContent = t('guest.connected', null, 'Guest connected');
+        dot.className = autoGuest ? 'dot dot-guest' : 'dot dot-warn';
+        label.textContent = autoGuest
+          ? t('guest.modeChip', null, 'Guest')
+          : t('guest.connected', null, 'Guest connected');
       } else {
         dot.className = 'dot dot-warn';
-        label.textContent = t('guest.connecting', null, 'Connecting to invitation…');
+        label.textContent = autoGuest
+          ? t('guest.autoConnecting', null, 'Guest · Connecting…')
+          : t('guest.connecting', null, 'Connecting to invitation…');
       }
       return;
     }
@@ -1905,7 +2043,9 @@ window.MeshHarbor = (function () {
       if (invitedBadge) {
         invitedBadge.hidden = !invitedOnly;
         invitedBadge.textContent = invitedOnly
-          ? t('sb.account.temporaryAccessOnly', null, 'Temporary access only')
+          ? isAutoGuestMode()
+            ? t('guest.modeChip', null, 'Guest')
+            : t('sb.account.temporaryAccessOnly', null, 'Temporary access only')
           : '';
       }
       const menuEmail = $('sb-account-menu-email');
@@ -3509,6 +3649,7 @@ window.MeshHarbor = (function () {
     on('deviceView', () => {
       paintNavVisibility();
       paintConnIndicator();
+      paintSidebarAccount();
     });
     document.addEventListener('meshharbor:lang', () => {
       paintConnIndicator();
@@ -3572,6 +3713,9 @@ window.MeshHarbor = (function () {
     startSignIn,
     isPersonalSignedIn,
     isInvitedOnly,
+    isGuestMode,
+    hasActiveInvitations,
+    isAutoGuestMode,
     applyAuthSnapshot,
     refreshAccountState,
     openSignOutDialog,
