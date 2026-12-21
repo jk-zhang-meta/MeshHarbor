@@ -1026,6 +1026,7 @@ mod tests {
             // FR-51 — a permanent fixture device; the ephemeral shape has its
             // own tests in `crates/tests/src/ephemeral_tests.rs`.
             ephemeral: false,
+            is_guest: false,
             ephemeral_ttl_secs: None,
             enroll_key_id: None,
             os: OsKind::Linux,
