@@ -124,6 +124,22 @@ impl CeilingLearner {
         self.hi_bps > 0
     }
 
+    pub fn hi_bps(&self) -> u32 {
+        self.hi_bps
+    }
+
+    /// Update the learner's upper ceiling live (e.g. on a transport-tier change
+    /// or resolution/quality plan bound). Clamps any higher `learned_bps` down
+    /// immediately; `0` disables learning cleanly.
+    pub fn set_hi_bps(&mut self, hi_bps: u32) {
+        self.hi_bps = hi_bps;
+        if hi_bps == 0 {
+            self.learned_bps = 0;
+        } else if self.learned_bps > hi_bps {
+            self.learned_bps = hi_bps;
+        }
+    }
+
     /// The ceiling the AIMD should run under, given the plan's nominal one.
     /// Never below the plan; never above `hi`. Records the nominal: the
     /// learner's own judgements run against the frame actually encoded.

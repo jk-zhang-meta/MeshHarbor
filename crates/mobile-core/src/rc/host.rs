@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -110,6 +110,9 @@ pub enum HostInputMsg {
         y: f32,
         mon: u8,
     },
+    MousePress {
+        btn: HostInputButton,
+    },
     MouseRelease {
         btn: HostInputButton,
     },
@@ -154,6 +157,45 @@ pub fn host_can_dispatch_input(cfg: &RcHostConfig, session_permissions: Permissi
     }
 }
 
+/// Monotonic generation counter scoping Android host input sessions so stale
+/// teardown/disconnect cancel events never race a newly connected session.
+static NEXT_HOST_INPUT_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn next_host_input_generation() -> u64 {
+    NEXT_HOST_INPUT_GEN.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Emit a session-generation-scoped cancellation event (`{"t":"input_cancel","gen":...,"reason":...}`)
+/// to the Android AccessibilityService bridge so in-progress drags and touches are cancelled cleanly
+/// on DataChannel close, peer shutdown, or permission revocation without synthesizing a drag release.
+///
+/// Strictly NO-OP on iOS (`MobileOs::Ios` immutable read-only guard).
+pub fn emit_host_input_cancel(
+    os: MobileOs,
+    session_gen: u64,
+    reason: &str,
+    input_cb: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+) -> bool {
+    if !matches!(os, MobileOs::Android) {
+        return false;
+    }
+    let Some(cb) = input_cb else {
+        return false;
+    };
+    let cancel = serde_json::json!({
+        "t": "input_cancel",
+        "gen": session_gen,
+        "reason": reason,
+    });
+    if let Ok(json) = serde_json::to_string(&cancel) {
+        (cb)(json);
+        true
+    } else {
+        false
+    }
+}
+
 /// Validate a raw JSON input message and dispatch it to `input_cb` ONLY when permitted
 /// by [`host_can_dispatch_input`].
 ///
@@ -161,6 +203,34 @@ pub fn host_can_dispatch_input(cfg: &RcHostConfig, session_permissions: Permissi
 pub fn dispatch_host_input_payload(
     cfg: &RcHostConfig,
     session_permissions: Permissions,
+    raw_text: &str,
+    input_cb: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+) -> bool {
+    dispatch_host_input_payload_inner(cfg, session_permissions, None, raw_text, input_cb)
+}
+
+/// Same as [`dispatch_host_input_payload`], tagging the outgoing JSON payload with the
+/// session generation `"gen"` so the Android accessibility bridge can fence stale cancels.
+pub fn dispatch_host_input_payload_with_gen(
+    cfg: &RcHostConfig,
+    session_permissions: Permissions,
+    session_gen: u64,
+    raw_text: &str,
+    input_cb: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+) -> bool {
+    dispatch_host_input_payload_inner(
+        cfg,
+        session_permissions,
+        Some(session_gen),
+        raw_text,
+        input_cb,
+    )
+}
+
+fn dispatch_host_input_payload_inner(
+    cfg: &RcHostConfig,
+    session_permissions: Permissions,
+    session_gen: Option<u64>,
     raw_text: &str,
     input_cb: Option<&Arc<dyn Fn(String) + Send + Sync>>,
 ) -> bool {
@@ -207,6 +277,7 @@ pub fn dispatch_host_input_payload(
                 mon,
             }
         }
+        HostInputMsg::MousePress { btn } => HostInputMsg::MousePress { btn },
         HostInputMsg::MouseRelease { btn } => HostInputMsg::MouseRelease { btn },
         HostInputMsg::MouseWheel { dx, dy, mode } => {
             if !dx.is_finite() || !dy.is_finite() {
@@ -241,8 +312,25 @@ pub fn dispatch_host_input_payload(
         }
     };
 
-    let Ok(out_json) = serde_json::to_string(&normalized) else {
-        return false;
+    let out_json = match session_gen {
+        Some(gen_id) => {
+            let Ok(mut val) = serde_json::to_value(&normalized) else {
+                return false;
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("gen".to_string(), serde_json::json!(gen_id));
+            }
+            let Ok(s) = serde_json::to_string(&val) else {
+                return false;
+            };
+            s
+        }
+        None => {
+            let Ok(s) = serde_json::to_string(&normalized) else {
+                return false;
+            };
+            s
+        }
     };
 
     if let Some(cb) = input_cb {
@@ -350,6 +438,9 @@ struct ApprovedSession {
 
 struct ActiveHostPeer {
     session_id: String,
+    os: MobileOs,
+    session_gen: u64,
+    input_cb_slot: HostInputCbSlot,
     pc: Arc<RTCPeerConnection>,
     remote_desc_set: bool,
     pending_ice: Vec<RTCIceCandidateInit>,
@@ -361,6 +452,8 @@ struct ActiveHostPeer {
 
 impl ActiveHostPeer {
     async fn shutdown(self) {
+        let cb = self.input_cb_slot.lock().clone();
+        emit_host_input_cancel(self.os, self.session_gen, "session_shutdown", cb.as_ref());
         let _ = self.session_shutdown_tx.send(true);
         self.rtcp_task.abort();
         self.video_pump_task.abort();
@@ -379,6 +472,8 @@ pub(crate) struct HostController {
 struct RunningHost {
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+    os: MobileOs,
+    input_cb_slot: HostInputCbSlot,
 }
 
 impl HostController {
@@ -473,6 +568,8 @@ impl HostController {
         let video_ingress = self.video_ingress.clone();
         let explicit_consent_required = self.explicit_consent_required.clone();
         let pending_consents = self.pending_consents.clone();
+        let host_os = cfg.os;
+        let cancel_cb_slot = input_cb_slot.clone();
 
         let task = tokio::spawn(async move {
             let approved_sessions: Arc<SyncMutex<HashMap<String, ApprovedSession>>> =
@@ -600,18 +697,51 @@ impl HostController {
             );
         });
 
-        let mut running = self.running.lock().await;
-        *running = Some(RunningHost { shutdown_tx, task });
+        let replaced = {
+            let mut running = self.running.lock().await;
+            running.replace(RunningHost {
+                shutdown_tx,
+                task,
+                os: host_os,
+                input_cb_slot: cancel_cb_slot,
+            })
+        };
+        if let Some(old) = replaced {
+            let _ = old.shutdown_tx.send(true);
+            old.task.abort();
+        }
         Ok(())
     }
 
     pub(crate) async fn stop(&self) {
-        let prev = self.running.lock().await.take();
-        *self.video_ingress.lock() = None;
-        self.pending_consents.lock().clear();
+        let prev = {
+            let mut running = self.running.lock().await;
+            let taken = running.take();
+            if taken.is_some() {
+                *self.video_ingress.lock() = None;
+                self.pending_consents.lock().clear();
+            }
+            taken
+        };
         if let Some(host) = prev {
+            // Capture this host's own cancellation target and reserve its cancellation
+            // generation BEFORE awaiting shutdown so a concurrent restart's newer host
+            // gets strictly higher generations and can never be cancelled by this stop().
+            let cancel_gen = next_host_input_generation();
+            let cancel_os = host.os;
+            let cancel_cb_slot = host.input_cb_slot;
+            let mut task = host.task;
+
             let _ = host.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(3), host.task).await;
+            if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+
+            let cb = cancel_cb_slot.lock().clone();
+            emit_host_input_cancel(cancel_os, cancel_gen, "host_stop", cb.as_ref());
         }
     }
 }
@@ -1082,6 +1212,7 @@ async fn build_host_peer(
     }
 
     // Peer connection state notifications + initial IDR request on Connected.
+    let session_gen = next_host_input_generation();
     let ended_emitted = Arc::new(AtomicBool::new(false));
     {
         let event_cb = event_cb.clone();
@@ -1089,12 +1220,15 @@ async fn build_host_peer(
         let ended_flag = ended_emitted.clone();
         let ingress_for_close = video_ingress.clone();
         let closed_tx = peer_closed_tx.clone();
+        let input_slot_for_state = input_cb_slot.clone();
+        let os_for_state = cfg.os;
         pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
             let event_cb = event_cb.clone();
             let sid = sid.clone();
             let ended_flag = ended_flag.clone();
             let ingress_for_close = ingress_for_close.clone();
             let closed_tx = closed_tx.clone();
+            let input_slot_for_state = input_slot_for_state.clone();
             Box::pin(async move {
                 match state {
                     RTCPeerConnectionState::Connected => {
@@ -1113,6 +1247,13 @@ async fn build_host_peer(
                         );
                     }
                     RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                        let cb = input_slot_for_state.lock().clone();
+                        emit_host_input_cancel(
+                            os_for_state,
+                            session_gen,
+                            "peer_closed",
+                            cb.as_ref(),
+                        );
                         *ingress_for_close.lock() = None;
                         let _ = closed_tx.try_send(sid.clone());
                         if !ended_flag.swap(true, Ordering::SeqCst) {
@@ -1149,6 +1290,14 @@ async fn build_host_peer(
                     "input" | "input-reliable" => {
                         // Immutable iOS read-only guard: never forward input on iOS.
                         if !host_can_dispatch_input(&cfg_for_dc, session_permissions) {
+                            // On Android, emit session-scoped cancel in case permission was revoked.
+                            let cb = input_slot.lock().clone();
+                            emit_host_input_cancel(
+                                cfg_for_dc.os,
+                                session_gen,
+                                "permission_revoked",
+                                cb.as_ref(),
+                            );
                             debug!(
                                 label = %label,
                                 os = cfg_for_dc.os.as_str(),
@@ -1156,6 +1305,29 @@ async fn build_host_peer(
                             );
                             dc.on_message(Box::new(|_msg| Box::pin(async {})));
                             return;
+                        }
+                        {
+                            let os_close = cfg_for_dc.os;
+                            let input_slot_close = input_slot.clone();
+                            let dc_label_close = label.clone();
+                            dc.on_close(Box::new(move || {
+                                let input_slot_close = input_slot_close.clone();
+                                let dc_label_close = dc_label_close.clone();
+                                Box::pin(async move {
+                                    debug!(
+                                        label = %dc_label_close,
+                                        session_gen,
+                                        "rc host: input DC closed -> emitting input_cancel"
+                                    );
+                                    let cb = input_slot_close.lock().clone();
+                                    emit_host_input_cancel(
+                                        os_close,
+                                        session_gen,
+                                        "dc_close",
+                                        cb.as_ref(),
+                                    );
+                                })
+                            }));
                         }
                         dc.on_message(Box::new(move |msg| {
                             let cfg = cfg_for_dc.clone();
@@ -1165,9 +1337,10 @@ async fn build_host_peer(
                                     return;
                                 };
                                 let cb = input_slot.lock().clone();
-                                let _ = dispatch_host_input_payload(
+                                let _ = dispatch_host_input_payload_with_gen(
                                     &cfg,
                                     session_permissions,
+                                    session_gen,
                                     text,
                                     cb.as_ref(),
                                 );
@@ -1312,6 +1485,9 @@ async fn build_host_peer(
     Ok((
         ActiveHostPeer {
             session_id,
+            os: cfg.os,
+            session_gen,
+            input_cb_slot,
             pc,
             remote_desc_set: true,
             pending_ice: Vec::new(),
@@ -1476,11 +1652,12 @@ mod tests {
         ));
         assert_eq!(received.lock().len(), 1);
 
-        // Verify all 7 InputMsg wire variants validate & dispatch on Android, and are
-        // unconditionally dropped on iOS even with allow_input=true.
+        // Verify all 8 InputMsg wire variants (including `mouse_press` & `mouse_release`)
+        // validate & dispatch on Android, and are unconditionally dropped on iOS even with allow_input=true.
         let all_variants = [
             r#"{"t":"mouse_move","x":0.25,"y":0.75,"mon":0}"#,
             r#"{"t":"mouse_button","btn":"left","down":true,"x":0.5,"y":0.5,"mon":0}"#,
+            r#"{"t":"mouse_press","btn":"left"}"#,
             r#"{"t":"mouse_release","btn":"left"}"#,
             r#"{"t":"mouse_wheel","dx":0.0,"dy":-120.0,"mode":"pixel"}"#,
             r#"{"t":"key","code":4,"down":true,"mods":2}"#,
@@ -1762,5 +1939,336 @@ mod tests {
 
         peer.shutdown().await;
         let _ = offer_pc.close().await;
+    }
+
+    #[test]
+    fn android_host_mouse_press_and_generation_scoped_cancel_invariants() {
+        let android_cfg = RcHostConfig {
+            os: MobileOs::Android,
+            width_px: 1080,
+            height_px: 2400,
+            allow_input: true,
+        };
+        let ios_cfg = RcHostConfig {
+            os: MobileOs::Ios,
+            width_px: 1179,
+            height_px: 2556,
+            allow_input: true,
+        };
+
+        let received = Arc::new(SyncMutex::new(Vec::<serde_json::Value>::new()));
+        let recv_ref = received.clone();
+        let cb: HostInputCb = Arc::new(move |raw| {
+            recv_ref
+                .lock()
+                .push(serde_json::from_str(&raw).expect("valid JSON"));
+        });
+
+        // 1. `mouse_press` + `mouse_release` parse and carry the session generation on Android.
+        let gen1 = next_host_input_generation();
+        assert!(dispatch_host_input_payload_with_gen(
+            &android_cfg,
+            Permissions::VIEW | Permissions::INPUT,
+            gen1,
+            r#"{"t":"mouse_press","btn":"left"}"#,
+            Some(&cb),
+        ));
+        assert!(dispatch_host_input_payload_with_gen(
+            &android_cfg,
+            Permissions::VIEW | Permissions::INPUT,
+            gen1,
+            r#"{"t":"mouse_release","btn":"left"}"#,
+            Some(&cb),
+        ));
+
+        // 2. iOS NEVER receives `mouse_press` or `input_cancel`.
+        assert!(!dispatch_host_input_payload_with_gen(
+            &ios_cfg,
+            Permissions::VIEW | Permissions::INPUT,
+            gen1,
+            r#"{"t":"mouse_press","btn":"left"}"#,
+            Some(&cb),
+        ));
+        assert!(!emit_host_input_cancel(
+            MobileOs::Ios,
+            gen1,
+            "dc_close",
+            Some(&cb)
+        ));
+
+        // 3. Android receives generation-scoped `input_cancel`.
+        assert!(emit_host_input_cancel(
+            MobileOs::Android,
+            gen1,
+            "dc_close",
+            Some(&cb)
+        ));
+
+        let items = received.lock();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["t"], "mouse_press");
+        assert_eq!(items[0]["btn"], "left");
+        assert_eq!(items[0]["gen"], gen1);
+        assert_eq!(items[1]["t"], "mouse_release");
+        assert_eq!(items[1]["gen"], gen1);
+        assert_eq!(items[2]["t"], "input_cancel");
+        assert_eq!(items[2]["gen"], gen1);
+        assert_eq!(items[2]["reason"], "dc_close");
+    }
+
+    #[tokio::test]
+    async fn android_host_emits_generation_scoped_cancel_on_input_dc_close() {
+        let mut me = MediaEngine::default();
+        me.register_default_codecs().unwrap();
+        let reg = register_default_interceptors(Registry::new(), &mut me).unwrap();
+        let api = APIBuilder::new()
+            .with_media_engine(me)
+            .with_interceptor_registry(reg)
+            .build();
+
+        let ctrl_pc = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let input_dc = ctrl_pc.create_data_channel("input", None).await.unwrap();
+        let input_rel_dc = ctrl_pc
+            .create_data_channel("input-reliable", None)
+            .await
+            .unwrap();
+        let video_tr = ctrl_pc
+            .add_transceiver_from_kind(
+                webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video,
+                Some(webrtc::rtp_transceiver::RTCRtpTransceiverInit {
+                    direction: webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let _ = video_tr
+            .set_codec_preferences(vec![h264_codec_parameters()])
+            .await;
+
+        let (ctrl_ice_tx, mut ctrl_ice_rx) = mpsc::channel::<RTCIceCandidateInit>(32);
+        ctrl_pc.on_ice_candidate(Box::new(move |cand| {
+            let tx = ctrl_ice_tx.clone();
+            Box::pin(async move {
+                if let Some(c) = cand
+                    && let Ok(init) = c.to_json()
+                {
+                    let _ = tx.send(init).await;
+                }
+            })
+        }));
+
+        let offer = ctrl_pc.create_offer(None).await.unwrap();
+        ctrl_pc.set_local_description(offer.clone()).await.unwrap();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(64);
+        let (closed_tx, _closed_rx) = mpsc::channel::<String>(4);
+        let event_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+
+        let input_events = Arc::new(SyncMutex::new(Vec::<serde_json::Value>::new()));
+        let input_events_ref = input_events.clone();
+        let input_slot: HostInputCbSlot = Arc::new(SyncMutex::new(Some(Arc::new(move |raw| {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                input_events_ref.lock().push(v);
+            }
+        }))));
+        let video_ingress = Arc::new(SyncMutex::new(None));
+
+        let (peer, answer_sdp, pending_ice) = build_host_peer(
+            "sess-dc-cancel".into(),
+            offer.sdp,
+            &[],
+            vec![],
+            RcHostConfig {
+                os: MobileOs::Android,
+                width_px: 1080,
+                height_px: 2400,
+                allow_input: true,
+            },
+            Permissions::VIEW | Permissions::INPUT,
+            ws_tx.clone(),
+            closed_tx,
+            event_cb,
+            input_slot,
+            video_ingress,
+        )
+        .await
+        .expect("build_host_peer");
+
+        let expected_gen = peer.session_gen;
+        ctrl_pc
+            .set_remote_description(RTCSessionDescription::answer(answer_sdp).unwrap())
+            .await
+            .unwrap();
+        flush_pending_local_ice(&pending_ice, "", &ws_tx).await;
+
+        // Exchange trickled ICE candidates between loopback peers.
+        let host_pc_ref = peer.pc.clone();
+        let ctrl_pc_ref = ctrl_pc.clone();
+        let relay = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(c) = ctrl_ice_rx.recv() => {
+                        let _ = host_pc_ref.add_ice_candidate(c).await;
+                    }
+                    Some(raw) = ws_rx.recv() => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                            && v["t"] == "rc:ice"
+                            && let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(v["candidate"].clone())
+                        {
+                            let _ = ctrl_pc_ref.add_ice_candidate(init).await;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        // Wait until both input DataChannels open.
+        let open_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while input_dc.ready_state()
+            != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+            || input_rel_dc.ready_state()
+                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        {
+            assert!(
+                tokio::time::Instant::now() < open_deadline,
+                "input DCs did not open"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Send mouse_press on `input` DC, verify receipt with `gen`.
+        input_dc
+            .send_text(r#"{"t":"mouse_press","btn":"left"}"#.to_string())
+            .await
+            .unwrap();
+        let press_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !input_events
+            .lock()
+            .iter()
+            .any(|v| v["t"] == "mouse_press" && v["gen"] == expected_gen)
+        {
+            assert!(
+                tokio::time::Instant::now() < press_deadline,
+                "host did not dispatch mouse_press with session gen"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Close `input-reliable` DC -> host MUST immediately emit generation-scoped `input_cancel`!
+        let _ = input_rel_dc.close().await;
+        let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !input_events
+            .lock()
+            .iter()
+            .any(|v| v["t"] == "input_cancel" && v["gen"] == expected_gen && v["reason"] == "dc_close")
+        {
+            assert!(
+                tokio::time::Instant::now() < cancel_deadline,
+                "closing input-reliable DC did not emit input_cancel(gen={expected_gen}); got {:?}",
+                *input_events.lock()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        relay.abort();
+        peer.shutdown().await;
+        let _ = ctrl_pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn old_host_stop_does_not_stomp_concurrently_restarted_host() {
+        let ctrl = Arc::new(HostController::new());
+
+        let events1 = Arc::new(SyncMutex::new(Vec::<serde_json::Value>::new()));
+        let events1_ref = events1.clone();
+        let slot1: HostInputCbSlot = Arc::new(SyncMutex::new(Some(Arc::new(move |raw| {
+            events1_ref
+                .lock()
+                .push(serde_json::from_str(&raw).expect("valid cancel json"));
+        }))));
+
+        let events2 = Arc::new(SyncMutex::new(Vec::<serde_json::Value>::new()));
+        let events2_ref = events2.clone();
+        let slot2: HostInputCbSlot = Arc::new(SyncMutex::new(Some(Arc::new(move |raw| {
+            events2_ref
+                .lock()
+                .push(serde_json::from_str(&raw).expect("valid cancel json"));
+        }))));
+
+        // Host 1 waits inside shutdown so we can deterministically race a concurrent restart.
+        let (shut1_tx, mut shut1_rx) = watch::channel(false);
+        let (saw_shut_tx, saw_shut_rx) = oneshot::channel::<()>();
+        let (release_old_tx, release_old_rx) = oneshot::channel::<()>();
+        let task1 = tokio::spawn(async move {
+            let _ = shut1_rx.changed().await;
+            let _ = saw_shut_tx.send(());
+            let _ = release_old_rx.await;
+        });
+        *ctrl.running.lock().await = Some(RunningHost {
+            shutdown_tx: shut1_tx,
+            task: task1,
+            os: MobileOs::Android,
+            input_cb_slot: slot1,
+        });
+
+        // Begin stopping Host 1; wait until stop() has popped Host 1 and signaled shutdown.
+        let ctrl_stop = ctrl.clone();
+        let stop_handle = tokio::spawn(async move {
+            ctrl_stop.stop().await;
+        });
+        saw_shut_rx.await.expect("host 1 saw shutdown");
+
+        // While Host 1's stop() is still awaiting task1, a concurrent restart installs Host 2
+        // and starts a session with its own generation.
+        let (shut2_tx, mut shut2_rx) = watch::channel(false);
+        let task2 = tokio::spawn(async move {
+            let _ = shut2_rx.changed().await;
+        });
+        *ctrl.running.lock().await = Some(RunningHost {
+            shutdown_tx: shut2_tx,
+            task: task2,
+            os: MobileOs::Android,
+            input_cb_slot: slot2,
+        });
+        let host2_session_gen = next_host_input_generation();
+
+        // Now let Host 1's shutdown complete.
+        let _ = release_old_tx.send(());
+        stop_handle.await.expect("stop_handle");
+
+        // 1. Host 1's cancel MUST hit Host 1's own slot with a generation strictly BELOW Host 2!
+        {
+            let e1 = events1.lock();
+            assert_eq!(e1.len(), 1, "host 1 must receive exactly one host_stop cancel");
+            assert_eq!(e1[0]["t"], "input_cancel");
+            assert_eq!(e1[0]["reason"], "host_stop");
+            let old_cancel_gen = e1[0]["gen"].as_u64().expect("old cancel gen");
+            assert!(
+                old_cancel_gen < host2_session_gen,
+                "dying host cancel gen ({old_cancel_gen}) must be strictly < restarted host session gen ({host2_session_gen})"
+            );
+        }
+        // 2. Host 2's callback target MUST remain completely untouched!
+        assert!(
+            events2.lock().is_empty(),
+            "old host stop must NEVER emit cancel to newly started host's target"
+        );
+
+        // 3. Stopping Host 2 now emits cancel to Host 2's own slot with gen > host2_session_gen.
+        ctrl.stop().await;
+        {
+            let e2 = events2.lock();
+            assert_eq!(e2.len(), 1);
+            assert_eq!(e2[0]["t"], "input_cancel");
+            assert_eq!(e2[0]["reason"], "host_stop");
+            let new_cancel_gen = e2[0]["gen"].as_u64().expect("new cancel gen");
+            assert!(new_cancel_gen > host2_session_gen);
+        }
     }
 }

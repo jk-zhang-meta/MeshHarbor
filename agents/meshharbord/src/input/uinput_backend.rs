@@ -38,6 +38,7 @@
 //!   which is why the first click after a session opens is not lost.
 
 use anyhow::{Result, anyhow, bail};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
@@ -238,6 +239,12 @@ pub struct UinputInjector {
     /// FR-97 P3f — the right Alt key a viewer holds down, AltGr where the
     /// keymap makes it level 3: KeyText leaves it to them, as with shift.
     altgr_held: bool,
+    /// Evdev key and mouse button codes currently pressed on `dev`, so a
+    /// `may_inject()` `true -> false` transition (session lock) releases them
+    /// immediately before suppressing further input.
+    held_codes: BTreeSet<u16>,
+    #[cfg(test)]
+    test_permit: Option<bool>,
 }
 
 impl UinputInjector {
@@ -245,6 +252,26 @@ impl UinputInjector {
     pub fn for_auto_system(mut self) -> Self {
         self.auto_system = true;
         self
+    }
+
+    /// Release every currently held evdev key/button on `dev` so a session
+    /// lock or permission loss never leaves keys stuck down in the kernel.
+    fn release_all_held(&mut self) {
+        self.shift_held = [false; 2];
+        self.altgr_held = false;
+        if self.held_codes.is_empty() {
+            return;
+        }
+        let codes: Vec<u16> = std::mem::take(&mut self.held_codes).into_iter().collect();
+        let mut emitted = false;
+        for code in codes {
+            if self.emit(EV_KEY, code, 0).is_ok() {
+                emitted = true;
+            }
+        }
+        if emitted {
+            let _ = self.sync();
+        }
     }
 
     /// FR-95 P2 — whether input may reach the screen now. Always for a
@@ -255,19 +282,49 @@ impl UinputInjector {
         if !self.auto_system {
             return true;
         }
-        #[cfg(feature = "drm-capture")]
-        let open = crate::capture::seat_guard::viewing();
-        #[cfg(not(feature = "drm-capture"))]
-        let open = false;
+        #[cfg(test)]
+        let open = match self.test_permit {
+            Some(v) => v,
+            None => {
+                #[cfg(feature = "drm-capture")]
+                {
+                    crate::capture::seat_guard::viewing()
+                }
+                #[cfg(not(feature = "drm-capture"))]
+                {
+                    false
+                }
+            }
+        };
+        #[cfg(not(test))]
+        let open = {
+            #[cfg(feature = "drm-capture")]
+            {
+                crate::capture::seat_guard::viewing()
+            }
+            #[cfg(not(feature = "drm-capture"))]
+            {
+                false
+            }
+        };
         if open == self.dropping {
             self.dropping = !open;
             if open {
                 info!("uinput: injecting again, the person's session is on screen (FR-95 P2)");
             } else {
+                if !self.held_codes.is_empty() {
+                    info!(
+                        released = self.held_codes.len(),
+                        "uinput: releasing held keys/buttons before suppressing input on lock (FR-95 P2)"
+                    );
+                    self.release_all_held();
+                }
                 info!(
                     "uinput: dropping input while the person's session is not on screen, unlocked (FR-95 P2)"
                 );
             }
+        } else if !open && !self.held_codes.is_empty() {
+            self.release_all_held();
         }
         open
     }
@@ -378,6 +435,9 @@ impl UinputInjector {
             dropping: false,
             shift_held: [false; 2],
             altgr_held: false,
+            held_codes: BTreeSet::new(),
+            #[cfg(test)]
+            test_permit: None,
         })
     }
 
@@ -399,6 +459,8 @@ impl UinputInjector {
             dropping: false,
             shift_held: [false; 2],
             altgr_held: false,
+            held_codes: BTreeSet::new(),
+            test_permit: None,
         }
     }
 
@@ -539,21 +601,31 @@ impl InputInjector for UinputInjector {
                 // Position first, then the button, in ONE report: a click that
                 // syncs its move separately can land at the old position if the
                 // compositor samples between the two.
+                let code = button_code(btn);
                 self.move_abs(x, y)?;
-                self.emit(EV_KEY, button_code(btn), i32::from(down))?;
+                self.emit(EV_KEY, code, i32::from(down))?;
+                if down {
+                    self.held_codes.insert(code);
+                } else {
+                    self.held_codes.remove(&code);
+                }
                 self.sync()
             }
             // #1945 — the arbiter's release-all: no EV_ABS, so the button
             // lets go where the pointer is. With one, a viewer that vanished
             // mid-drag threw the cursor to (0,0), GNOME's hot corner.
             InputMsg::MouseRelease { btn } => {
-                self.emit(EV_KEY, button_code(btn), 0)?;
+                let code = button_code(btn);
+                self.emit(EV_KEY, code, 0)?;
+                self.held_codes.remove(&code);
                 self.sync()
             }
             // FR-109 — relative mode's press: no EV_ABS, so it lands where the
             // pointer is, the twin of the release above.
             InputMsg::MousePress { btn } => {
-                self.emit(EV_KEY, button_code(btn), 1)?;
+                let code = button_code(btn);
+                self.emit(EV_KEY, code, 1)?;
+                self.held_codes.insert(code);
                 self.sync()
             }
             // FR-109 P2b — the tablet is absolute by design (the module docs),
@@ -634,6 +706,11 @@ impl InputInjector for UinputInjector {
                     _ => {}
                 }
                 self.emit(EV_KEY, key, i32::from(down))?;
+                if down {
+                    self.held_codes.insert(key);
+                } else {
+                    self.held_codes.remove(&key);
+                }
                 self.sync()
             }
             InputMsg::KeyText { text } => {
@@ -741,6 +818,10 @@ impl InputInjector for UinputInjector {
 
     fn automatic(&self) -> bool {
         self.auto_system
+    }
+
+    fn poll_lock_release(&mut self) -> bool {
+        self.auto_system && !self.may_inject()
     }
 }
 
@@ -1053,5 +1134,111 @@ mod tests {
             written_seq(vec![InputMsg::KeyText { text: "a".into() }]),
             [(EV_KEY, KEY_A, 1), (EV_KEY, KEY_A, 0), SYN]
         );
+    }
+
+    #[test]
+    fn lock_transition_releases_held_keys_and_buttons_before_suppressing() {
+        let file = tempfile::tempfile().expect("a temp file");
+        let mut inj = UinputInjector::over(file.try_clone().expect("clone"));
+        inj.auto_system = true;
+        inj.test_permit = Some(true);
+
+        // Press 'a' (KEY_A=30), Left Shift (42), and Left mouse button (BTN_LEFT=0x110).
+        inj.inject(InputMsg::Key {
+            code: 0x04,
+            down: true,
+            mods: 0,
+        })
+        .unwrap();
+        inj.inject(InputMsg::Key {
+            code: 0xe1,
+            down: true,
+            mods: 0,
+        })
+        .unwrap();
+        inj.inject(InputMsg::MousePress { btn: Button::Left })
+            .unwrap();
+        assert_eq!(inj.shift_held, [true, false]);
+
+        // Session locks: may_inject() transitions true -> false.
+        inj.test_permit = Some(false);
+        inj.inject(InputMsg::Key {
+            code: 0x05, // 'b' (KEY_B=48) — must be suppressed
+            down: true,
+            mods: 0,
+        })
+        .unwrap();
+
+        assert_eq!(inj.shift_held, [false, false]);
+        assert!(inj.held_codes.is_empty());
+        drop(inj);
+
+        let events = read_back(file);
+        assert_eq!(
+            events,
+            [
+                (EV_KEY, KEY_A, 1),
+                SYN,
+                (EV_KEY, KEY_LEFTSHIFT, 1),
+                SYN,
+                (EV_KEY, BTN_LEFT, 1),
+                SYN,
+                // Synthesized release batch on true -> false transition (BTreeSet order).
+                (EV_KEY, KEY_A, 0),
+                (EV_KEY, KEY_LEFTSHIFT, 0),
+                (EV_KEY, BTN_LEFT, 0),
+                SYN,
+            ]
+        );
+    }
+
+    #[test]
+    fn poll_lock_release_flushes_held_keys_without_subsequent_inject() {
+        let file = tempfile::tempfile().expect("a temp file");
+        let mut inj = UinputInjector::over(file.try_clone().expect("clone"));
+        inj.auto_system = true;
+        inj.test_permit = Some(true);
+
+        // Hold Left Shift (42) and Left mouse button (BTN_LEFT=0x110).
+        inj.inject(InputMsg::Key {
+            code: 0xe1,
+            down: true,
+            mods: 0,
+        })
+        .unwrap();
+        inj.inject(InputMsg::MousePress { btn: Button::Left })
+            .unwrap();
+        assert!(!inj.poll_lock_release(), "unlocked seat must not release");
+        assert_eq!(inj.shift_held, [true, false]);
+
+        // Seat becomes non-viewable with ZERO subsequent `inject()` calls.
+        inj.test_permit = Some(false);
+        assert!(
+            inj.poll_lock_release(),
+            "poll_lock_release must detect lock transition and flush held state"
+        );
+        assert_eq!(inj.shift_held, [false, false]);
+        assert!(inj.held_codes.is_empty());
+        drop(inj);
+
+        let events = read_back(file);
+        assert_eq!(
+            events,
+            [
+                (EV_KEY, KEY_LEFTSHIFT, 1),
+                SYN,
+                (EV_KEY, BTN_LEFT, 1),
+                SYN,
+                (EV_KEY, KEY_LEFTSHIFT, 0),
+                (EV_KEY, BTN_LEFT, 0),
+                SYN,
+            ]
+        );
+
+        // Non-auto uinput injector never triggers poll_lock_release.
+        let non_auto_file = tempfile::tempfile().expect("a temp file");
+        let mut non_auto = UinputInjector::over(non_auto_file);
+        non_auto.test_permit = Some(false);
+        assert!(!non_auto.poll_lock_release());
     }
 }

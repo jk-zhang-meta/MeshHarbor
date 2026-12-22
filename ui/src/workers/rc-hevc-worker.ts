@@ -439,6 +439,10 @@ function reportFsrFallback(reason: string): void {
   workerScope.postMessage({ type: 'render-fallback', reason })
 }
 
+function createFsrForCanvas(targetCanvas: OffscreenCanvas): FsrRenderer | null {
+  return FsrRenderer.create(targetCanvas, { desynchronized: ctxMode === 'opaque-desync' })
+}
+
 function attachCanvasContextListeners(targetCanvas: OffscreenCanvas): void {
   if (listenersCanvas === targetCanvas) return
   detachCanvasListeners?.()
@@ -457,7 +461,7 @@ function attachCanvasContextListeners(targetCanvas: OffscreenCanvas): void {
   const onRestored = () => {
     if (canvas !== targetCanvas) return
     webglContextLost = false
-    const rebuilt = FsrRenderer.create(targetCanvas)
+    const rebuilt = createFsrForCanvas(targetCanvas)
     if (rebuilt) {
       fsr = rebuilt
       fsrUnavailable = false
@@ -483,7 +487,7 @@ function ensureFsrRenderer(): boolean {
   if (!canvas || webglContextLost || webglUnrecoverable) return false
   if (fsr && !fsrUnavailable) return true
   if (fsrUnavailable || ctx) return false
-  fsr = FsrRenderer.create(canvas)
+  fsr = createFsrForCanvas(canvas)
   if (fsr) {
     webglBound = true
     fsrRebuilds = 0
@@ -658,7 +662,7 @@ workerScope.onmessage = (e) => {
       canvas = msg.canvas
       // Wave 2 — bind WebGL2 directly to the transferred OffscreenCanvas
       // (zero-blit swapchain); fall back cleanly to 2D if unavailable.
-      fsr = FsrRenderer.create(canvas)
+      fsr = createFsrForCanvas(canvas)
       if (fsr) {
         webglBound = true
         attachCanvasContextListeners(canvas)
@@ -790,7 +794,6 @@ function initDecoder() {
   decoder = new VideoDecoder({
     output: (frame) => {
       framesDecoded++
-      statsFramesInWindow++
       noteOutputForStallCheck()
       // P1 — submit→output latency (queue + decoder time).
       const submittedAt = pendingDecodeAt.get(frame.timestamp)
@@ -819,10 +822,17 @@ function initDecoder() {
       // band flickering on every arriving frame during window drags. Every
       // earlier QSV host had a mod-16 panel (1200/1600/2160 → no crop), which
       // is why qsv looked "unaffected". `classifyCrop` separates the cases.
-      const fallbackW = frame.codedWidth || frame.displayWidth
-      const fallbackH = frame.codedHeight || frame.displayHeight
+      // Capture frame geometry BEFORE `frame.close()` on spurious-crop rewrap
+      // (reading `.codedWidth` / `.displayWidth` on a closed VideoFrame returns 0).
+      const codedW = frame.codedWidth
+      const codedH = frame.codedHeight
+      const displayW = frame.displayWidth
+      const displayH = frame.displayHeight
+      const fallbackW = codedW || displayW
+      const fallbackH = codedH || displayH
       const vr = frame.visibleRect
-      const crop = classifyCrop(frame.codedWidth, frame.codedHeight, vr)
+      const visibleMeta = vr ? { x: vr.x, y: vr.y, w: vr.width, h: vr.height } : null
+      const crop = classifyCrop(codedW, codedH, vr)
       let render: VideoFrame = frame
       let rewrapped = false
       let renderW = fallbackW
@@ -830,7 +840,7 @@ function initDecoder() {
       if (crop === 'spurious') {
         try {
           render = new VideoFrame(frame, {
-            visibleRect: { x: 0, y: 0, width: frame.codedWidth, height: frame.codedHeight },
+            visibleRect: { x: 0, y: 0, width: codedW, height: codedH },
           })
           rewrapped = true
         } catch {
@@ -883,9 +893,9 @@ function initDecoder() {
         arrivedUs,
         videoSeq,
         firstFrameMeta: {
-          coded: { w: frame.codedWidth, h: frame.codedHeight },
-          display: { w: frame.displayWidth, h: frame.displayHeight },
-          visible: vr ? { x: vr.x, y: vr.y, w: vr.width, h: vr.height } : null,
+          coded: { w: codedW, h: codedH },
+          display: { w: displayW, h: displayH },
+          visible: visibleMeta,
           crop,
           rewrapped,
         },
@@ -953,6 +963,7 @@ function handlePacedPaint(entry: PacedVideoEntry): void {
   const paintDone = performance.now()
   paintStats.add(paintDone - paintT0)
   if (drew) {
+    statsFramesInWindow++
     if (videoSeq !== undefined) lastPaintedVideoSeq = videoSeq
     lastRenderedW = renderW
     lastRenderedH = renderH
@@ -1224,7 +1235,7 @@ function compositeLosslessTiles(tiles: readonly DecodedLosslessTile[]): boolean 
     if (fsrRebuilds > MAX_FSR_REBUILDS) {
       reportFsrFallback('gl-context-lost')
     } else {
-      fsr = FsrRenderer.create(canvas)
+      fsr = createFsrForCanvas(canvas)
     }
     return false
   }
@@ -1289,7 +1300,7 @@ function paintFrame(
       if (fsrRebuilds > MAX_FSR_REBUILDS) {
         reportFsrFallback('gl-context-lost')
       } else {
-        fsr = FsrRenderer.create(canvas)
+        fsr = createFsrForCanvas(canvas)
         if (fsr) {
           const retried = fsr.render(
             frame,

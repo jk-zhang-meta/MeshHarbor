@@ -295,10 +295,12 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                 }
                 "rc_host_session_ended", "rc_host_viewer_disconnected" -> {
                     _remoteHostState.update { it.copy(connectedViewer = null) }
+                    emitLocalHostInputCancel("session_ended")
                     appendLog("INFO", "RemoteHost", "Viewer disconnected")
                 }
                 "rc_host_stopped" -> {
                     _remoteHostState.update { it.copy(active = false, connectedViewer = null) }
+                    emitLocalHostInputCancel("host_stopped")
                     appendLog("INFO", "RemoteHost", "Host stopped")
                 }
                 "rc_host_error" -> {
@@ -363,12 +365,28 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         videoFrameListener.get()?.invoke(annexB, ptsUs, isKeyframe)
     }
 
+    private fun isInputCancelMessage(inputJson: String): Boolean {
+        if (!inputJson.contains("input_cancel")) return false
+        return runCatching { JSONObject(inputJson).optString("t") == "input_cancel" }
+            .getOrDefault(false)
+    }
+
     override fun onRemoteInput(inputJson: String) {
+        // Always let session-scoped cancellation events bypass the active/permission guard
+        // so teardown or permission revocation immediately clears stuck pointer/drag state.
+        if (isInputCancelMessage(inputJson)) {
+            remoteInputListener.get()?.invoke(inputJson)
+            return
+        }
         val host = _remoteHostState.value
         if (!host.active || !host.allowInput) {
             return
         }
         remoteInputListener.get()?.invoke(inputJson)
+    }
+
+    private fun emitLocalHostInputCancel(reason: String) {
+        remoteInputListener.get()?.invoke("""{"t":"input_cancel","gen":0,"reason":"$reason"}""")
     }
 
     override fun onSshData(sessionId: String, data: ByteArray) {
@@ -400,6 +418,9 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
 
     fun setAccessibilityConnected(connected: Boolean) {
         _accessibilityEnabled.value = connected
+        if (!connected) {
+            emitLocalHostInputCancel("accessibility_revoked")
+        }
     }
 
     fun registerSshListener(sessionId: String, listener: (ByteArray) -> Unit) {
@@ -411,7 +432,15 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
     }
 
     fun updateRemoteHostState(transform: (RemoteHostState) -> RemoteHostState) {
-        _remoteHostState.update(transform)
+        var revoked = false
+        _remoteHostState.update { prev ->
+            val next = transform(prev)
+            revoked = prev.active && prev.allowInput && (!next.active || !next.allowInput)
+            next
+        }
+        if (revoked) {
+            emitLocalHostInputCancel("permission_revoked")
+        }
     }
 
     fun updateRemoteViewerVideoMeta(width: Int, height: Int, fps: Int) {
@@ -545,6 +574,12 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         val handle = nativeHandle.get()
         if (handle == 0L) return -1
         return NativeBridge.rcViewerAnnotate(handle, command.toJsonString())
+    }
+
+    fun rcViewerRequestKeyframe(): Int {
+        val handle = nativeHandle.get()
+        if (handle == 0L) return -1
+        return NativeBridge.rcViewerRequestKeyframe(handle)
     }
 
     // -------------------------------------------------------------------------
@@ -1885,6 +1920,7 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
                     heightPx = heightPx,
                     startedAtMs = System.currentTimeMillis(),
                 )
+                emitLocalHostInputCancel("host_started")
                 appendLog("INFO", "RemoteHost", "Started (${widthPx}x${heightPx}, allowInput=$allowInput)")
                 RpcResult.Ok(Unit)
             }
@@ -1900,6 +1936,7 @@ class MeshHarborCore(private val appContext: Context) : NativeCallbacks {
         hostFramesSentCount.set(0L)
         lastHostFramesPublishMs.set(0L)
         _remoteHostState.value = RemoteHostState(active = false)
+        emitLocalHostInputCancel("host_stopped")
         disconnectIdleOverlayIfUnused()
         appendLog("INFO", "RemoteHost", "Stopped")
         when (res) {

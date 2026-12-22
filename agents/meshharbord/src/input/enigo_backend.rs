@@ -436,8 +436,8 @@ mod vd_x11 {
                     .map_err(|_| InputError::Simulate("xtest button release failed"))?;
             }
             self.conn
-                .sync()
-                .map_err(|_| InputError::Simulate("x11 sync failed after button"))?;
+                .flush()
+                .map_err(|_| InputError::Simulate("x11 flush failed after button"))?;
             Ok(())
         }
 
@@ -464,8 +464,8 @@ mod vd_x11 {
                 )
                 .map_err(|_| InputError::Simulate("xtest motion failed"))?;
             self.conn
-                .sync()
-                .map_err(|_| InputError::Simulate("x11 sync failed after motion"))?;
+                .flush()
+                .map_err(|_| InputError::Simulate("x11 flush failed after motion"))?;
             Ok(())
         }
 
@@ -548,8 +548,8 @@ mod vd_x11 {
                     .map_err(|_| InputError::Simulate("xtest key release failed"))?;
             }
             self.conn
-                .sync()
-                .map_err(|_| InputError::Simulate("x11 sync failed after key"))?;
+                .flush()
+                .map_err(|_| InputError::Simulate("x11 flush failed after key"))?;
             match direction {
                 Direction::Press => {
                     if !self.held_keycodes.contains(&kc) {
@@ -1359,10 +1359,20 @@ fn hid_to_key(code: u32) -> Option<Key> {
         0xe1 => Some(Key::Shift),
         0xe2 => Some(Key::Alt),
         0xe3 => Some(Key::Meta),
-        0xe4 => Some(Key::Control), // right control
-        0xe5 => Some(Key::Shift),   // right shift
-        0xe6 => Some(Key::Alt),     // right alt
-        0xe7 => Some(Key::Meta),    // right meta
+        0xe4 => Some(Key::RControl),
+        0xe5 => Some(Key::RShift),
+        #[cfg(target_os = "windows")]
+        0xe6 => Some(Key::RMenu),
+        #[cfg(target_os = "macos")]
+        0xe6 => Some(Key::ROption),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        0xe6 => Some(Key::Other(0xffea)), // XK_Alt_R
+        #[cfg(target_os = "windows")]
+        0xe7 => Some(Key::RWin),
+        #[cfg(target_os = "macos")]
+        0xe7 => Some(Key::RCommand),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        0xe7 => Some(Key::Other(0xffec)), // XK_Super_R
         // Deliberately unmapped (documented drops): 0x64 IntlBackslash — no
         // enigo variant and the glyph is layout-dependent; the printable
         // path reaches it via KeyText.
@@ -2035,6 +2045,42 @@ mod tests {
                     "HID 0x{code:02x} -> {key:?} has no X11 keysym mapping"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hid_right_modifiers_map_to_distinct_right_keys() {
+        assert_eq!(hid_to_key(0xe4), Some(Key::RControl));
+        assert_eq!(hid_to_key(0xe5), Some(Key::RShift));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(hid_to_key(0xe6), Some(Key::RMenu));
+            assert_eq!(hid_to_key(0xe7), Some(Key::RWin));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(hid_to_key(0xe6), Some(Key::ROption));
+            assert_eq!(hid_to_key(0xe7), Some(Key::RCommand));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert_eq!(hid_to_key(0xe6), Some(Key::Other(0xffea)));
+            assert_eq!(hid_to_key(0xe7), Some(Key::Other(0xffec)));
+        }
+        // Right modifiers must never alias their left counterparts.
+        for (left, right) in [(0xe0, 0xe4), (0xe1, 0xe5), (0xe2, 0xe6), (0xe3, 0xe7)] {
+            assert_ne!(
+                hid_to_key(left),
+                hid_to_key(right),
+                "0x{right:02x} must not alias 0x{left:02x}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(vd_x11::key_to_keysym(hid_to_key(0xe4).unwrap()), Some(0xffe4)); // XK_Control_R
+            assert_eq!(vd_x11::key_to_keysym(hid_to_key(0xe5).unwrap()), Some(0xffe2)); // XK_Shift_R
+            assert_eq!(vd_x11::key_to_keysym(hid_to_key(0xe6).unwrap()), Some(0xffea)); // XK_Alt_R
+            assert_eq!(vd_x11::key_to_keysym(hid_to_key(0xe7).unwrap()), Some(0xffec)); // XK_Super_R
         }
     }
 }

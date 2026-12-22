@@ -56,18 +56,171 @@ enum WorkerCapturer {
 mod vd_x11 {
     use anyhow::{Result, anyhow};
     use x11rb::connection::Connection as _;
+    use x11rb::protocol::shm::{ConnectionExt as _, Seg};
     use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
     use x11rb::rust_connection::RustConnection;
+
+    /// Compute the packed BGRA byte length for an MIT-SHM capture buffer.
+    pub(super) fn shm_byte_len(width: u32, height: u32) -> Result<usize> {
+        if width == 0 || height == 0 {
+            return Err(anyhow!("invalid SHM dimensions {width}x{height}"));
+        }
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("SHM byte size overflow for {width}x{height}"))?;
+        if bytes > u32::MAX as usize {
+            return Err(anyhow!("SHM byte size exceeds u32::MAX ({bytes})"));
+        }
+        Ok(bytes)
+    }
+
+    /// True when an existing SHM segment's dimensions no longer match the target.
+    pub(super) const fn shm_needs_recreate(cur: (u32, u32), target: (u32, u32)) -> bool {
+        cur.0 != target.0 || cur.1 != target.1
+    }
+
+    /// SysV MIT-SHM segment attached to both this process and the X server.
+    ///
+    /// `IPC_RMID` is marked immediately after our local `shmat()` (before
+    /// `shm_attach().check()`) so the kernel automatically reclaims the segment
+    /// even if this process crashes or receives SIGKILL while X is stalled.
+    struct ShmSegment {
+        shmid: libc::c_int,
+        seg: Seg,
+        ptr: *mut u8,
+        len: usize,
+        width: u32,
+        height: u32,
+        x_attached: bool,
+        marked_rmid: bool,
+    }
+
+    impl ShmSegment {
+        fn create(conn: &RustConnection, width: u32, height: u32) -> Result<Self> {
+            let byte_len = shm_byte_len(width, height)?;
+            // SAFETY: SysV shmget allocates a private 0600 segment of `byte_len` bytes.
+            let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, byte_len, libc::IPC_CREAT | 0o600) };
+            if shmid < 0 {
+                return Err(anyhow!(
+                    "libc::shmget({byte_len}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `shmid` is a valid freshly-created SysV segment id.
+            let addr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+            if addr == (-1isize) as *mut libc::c_void || addr.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: clean up unattached segment immediately.
+                unsafe {
+                    libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+                }
+                return Err(anyhow!("libc::shmat failed: {err}"));
+            }
+            // SAFETY: On Linux, marking `IPC_RMID` immediately after local
+            // `shmat()` still allows the X server's subsequent `XShmAttach`
+            // while our process keeps it attached, closing the SIGKILL leak
+            // window across `shm_attach().check()`.
+            let marked_rmid =
+                unsafe { libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut()) == 0 };
+            if !marked_rmid {
+                tracing::warn!(
+                    shmid,
+                    err = %std::io::Error::last_os_error(),
+                    "VdX11Capturer: shmctl(IPC_RMID) after shmat failed; will retry on cleanup"
+                );
+            }
+            let seg = match conn.generate_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    // SAFETY: detach local mapping and destroy segment on error if needed.
+                    unsafe {
+                        libc::shmdt(addr);
+                        if !marked_rmid {
+                            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+                        }
+                    }
+                    return Err(anyhow!("x11 generate_id for SHM seg: {e}"));
+                }
+            };
+            // `read_only = false`: `shm_get_image` writes pixels from the X server
+            // into this shared memory segment. `.check()` round-trips to verify the
+            // X server has attached `shmid`.
+            let attach_res = conn
+                .shm_attach(seg, shmid as u32, false)
+                .map_err(|e| anyhow!("x11 shm_attach request: {e}"))
+                .and_then(|c| c.check().map_err(|e| anyhow!("x11 shm_attach reply: {e}")));
+            if let Err(e) = attach_res {
+                // SAFETY: X server attach failed; detach local mapping and clean up
+                // if eager IPC_RMID failed.
+                unsafe {
+                    libc::shmdt(addr);
+                    if !marked_rmid {
+                        libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+                    }
+                }
+                return Err(e);
+            }
+            Ok(Self {
+                shmid,
+                seg,
+                ptr: addr as *mut u8,
+                len: byte_len,
+                width,
+                height,
+                x_attached: true,
+                marked_rmid,
+            })
+        }
+
+        fn detach(&mut self, conn: &RustConnection) {
+            if self.x_attached {
+                self.x_attached = false;
+                let _ = conn.shm_detach(self.seg);
+                let _ = conn.flush();
+            }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `self.ptr` points to a valid attached SHM mapping of `self.len` bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for ShmSegment {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` came from a successful `libc::shmat` and is detached once.
+                unsafe {
+                    libc::shmdt(self.ptr as *const libc::c_void);
+                }
+                self.ptr = std::ptr::null_mut();
+            }
+            if !self.marked_rmid {
+                // SAFETY: fallback cleanup if eager `IPC_RMID` failed.
+                unsafe {
+                    libc::shmctl(self.shmid, libc::IPC_RMID, std::ptr::null_mut());
+                }
+                self.marked_rmid = true;
+            }
+        }
+    }
 
     /// Pure-Rust X11 capture for the daemon's own virtual desktop. Connects
     /// explicitly via [`crate::virtual_desktop::connect_x11_target`] (display
     /// + private Xauthority cookie over Unix socket) without reading or
     /// mutating process-wide `DISPLAY` / `XAUTHORITY` environment variables.
+    ///
+    /// Uses MIT-SHM (`shm_get_image`) when available to avoid pushing 8-33 MB
+    /// BGRA frames through X11 Unix socket buffers, falling back transparently
+    /// to standard `get_image` if MIT-SHM is unavailable or fails.
     pub(super) struct VdX11Capturer {
         conn: RustConnection,
         root: Window,
         width: u32,
         height: u32,
+        shm: Option<ShmSegment>,
+        shm_fallback_logged: bool,
     }
 
     impl VdX11Capturer {
@@ -105,12 +258,49 @@ mod vd_x11 {
                     target.display
                 ));
             }
+            let (shm, shm_fallback_logged) = match Self::init_shm(&conn, width, height) {
+                Ok(seg) => {
+                    tracing::info!(
+                        width,
+                        height,
+                        bytes = seg.len,
+                        display = %target.display,
+                        "VdX11Capturer: MIT-SHM enabled"
+                    );
+                    (Some(seg), false)
+                }
+                Err(e) => {
+                    tracing::info!(
+                        %e,
+                        display = %target.display,
+                        "VdX11Capturer: MIT-SHM unavailable — falling back to X11 GetImage"
+                    );
+                    (None, true)
+                }
+            };
             Ok(Self {
                 conn,
                 root,
                 width,
                 height,
+                shm,
+                shm_fallback_logged,
             })
+        }
+
+        fn init_shm(conn: &RustConnection, width: u32, height: u32) -> Result<ShmSegment> {
+            let ver = conn
+                .shm_query_version()
+                .map_err(|e| anyhow!("x11 shm_query_version request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("x11 shm_query_version reply: {e}"))?;
+            tracing::debug!(
+                major = ver.major_version,
+                minor = ver.minor_version,
+                shared_pixmaps = ver.shared_pixmaps,
+                "VdX11Capturer: MIT-SHM query_version ok"
+            );
+            ShmSegment::create(conn, width, height)
         }
 
         pub(super) fn width(&self) -> u32 {
@@ -121,7 +311,82 @@ mod vd_x11 {
             self.height
         }
 
-        pub(super) fn grab_bgra(&mut self) -> Result<(Vec<u8>, u32)> {
+        fn disable_shm(&mut self, reason: &anyhow::Error) {
+            if let Some(mut seg) = self.shm.take() {
+                seg.detach(&self.conn);
+            }
+            if !self.shm_fallback_logged {
+                self.shm_fallback_logged = true;
+                tracing::warn!(
+                    %reason,
+                    "VdX11Capturer: MIT-SHM capture failed — falling back to X11 GetImage"
+                );
+            }
+        }
+
+        fn ensure_shm_for_dims(&mut self) {
+            let needs_recreate = self
+                .shm
+                .as_ref()
+                .is_some_and(|s| shm_needs_recreate((s.width, s.height), (self.width, self.height)));
+            if !needs_recreate {
+                return;
+            }
+            if let Some(mut old) = self.shm.take() {
+                old.detach(&self.conn);
+            }
+            match ShmSegment::create(&self.conn, self.width, self.height) {
+                Ok(seg) => {
+                    tracing::info!(
+                        width = self.width,
+                        height = self.height,
+                        bytes = seg.len,
+                        "VdX11Capturer: MIT-SHM recreated for resolution change"
+                    );
+                    self.shm = Some(seg);
+                }
+                Err(e) => self.disable_shm(&e),
+            }
+        }
+
+        fn grab_bgra_shm(&mut self) -> Result<(Vec<u8>, u32)> {
+            self.ensure_shm_for_dims();
+            let seg = self
+                .shm
+                .as_ref()
+                .ok_or_else(|| anyhow!("MIT-SHM disabled"))?;
+            let reply = self
+                .conn
+                .shm_get_image(
+                    self.root,
+                    0,
+                    0,
+                    self.width as u16,
+                    self.height as u16,
+                    !0u32,
+                    u8::from(ImageFormat::Z_PIXMAP),
+                    seg.seg,
+                    0,
+                )
+                .map_err(|e| anyhow!("x11 shm_get_image request: {e}"))?
+                .reply()
+                .map_err(|e| anyhow!("x11 shm_get_image reply: {e}"))?;
+            let expected = shm_byte_len(self.width, self.height)?;
+            let got = reply.size as usize;
+            if got < expected || expected > seg.len {
+                return Err(anyhow!(
+                    "x11 shm_get_image short buffer: reply.size={got}, expected={expected}, seg.len={}",
+                    seg.len
+                ));
+            }
+            let copy_len = got.min(seg.len);
+            let data = seg.as_slice()[..copy_len].to_vec();
+            let stride = ((copy_len as u32) / self.height.max(1))
+                .max(self.width.saturating_mul(4));
+            Ok((data, stride))
+        }
+
+        fn grab_bgra_get_image(&mut self) -> Result<(Vec<u8>, u32)> {
             let reply = self
                 .conn
                 .get_image(
@@ -149,6 +414,24 @@ mod vd_x11 {
             let stride = ((reply.data.len() as u32) / self.height.max(1))
                 .max(self.width.saturating_mul(4));
             Ok((reply.data, stride))
+        }
+
+        pub(super) fn grab_bgra(&mut self) -> Result<(Vec<u8>, u32)> {
+            if self.shm.is_some() {
+                match self.grab_bgra_shm() {
+                    Ok(frame) => return Ok(frame),
+                    Err(e) => self.disable_shm(&e),
+                }
+            }
+            self.grab_bgra_get_image()
+        }
+    }
+
+    impl Drop for VdX11Capturer {
+        fn drop(&mut self) {
+            if let Some(mut seg) = self.shm.take() {
+                seg.detach(&self.conn);
+            }
         }
     }
 }
@@ -1036,5 +1319,19 @@ mod tests {
             frame.height,
             frame.data.len()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vd_x11_shm_helpers_validate_sizes_and_reallocation() {
+        assert_eq!(vd_x11::shm_byte_len(1920, 1080).unwrap(), 1920 * 1080 * 4);
+        assert_eq!(vd_x11::shm_byte_len(3840, 2160).unwrap(), 3840 * 2160 * 4);
+        assert!(vd_x11::shm_byte_len(0, 1080).is_err());
+        assert!(vd_x11::shm_byte_len(1920, 0).is_err());
+        assert!(vd_x11::shm_byte_len(u32::MAX, 4).is_err());
+
+        assert!(!vd_x11::shm_needs_recreate((1920, 1080), (1920, 1080)));
+        assert!(vd_x11::shm_needs_recreate((1920, 1080), (2560, 1440)));
+        assert!(vd_x11::shm_needs_recreate((1920, 1080), (1920, 1200)));
     }
 }

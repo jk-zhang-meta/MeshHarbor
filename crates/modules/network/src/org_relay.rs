@@ -2658,6 +2658,7 @@ struct Plan {
     relay_port: u16,
     endpoints: Vec<String>,
     backbone_edges: Vec<meshharbor_remote_control::models::PeerRelayBackboneEdge>,
+    peer_relay_policy: meshharbor_remote_control::models::PeerRelayPolicy,
     /// Granted by role and zone (`auto`), not by an overlay policy.
     implicit: bool,
 }
@@ -3182,12 +3183,45 @@ async fn probe_targets_inner(
         .find_live_by_tenant_and_machines(tenant_id, &relay_machine_ids)
         .await
         .unwrap_or_default();
+    let member_relay_policy: Option<(
+        ObjectId,
+        meshharbor_remote_control::models::PeerRelayPolicy,
+        Option<&str>,
+    )> = match member.node_ref {
+        NodeRef::Agent {
+            agent_id: member_aid,
+        } => relays
+            .iter()
+            .find(|r| r.id == Some(member_aid) && r.peer_relay_policy.serve)
+            .map(|r| {
+                (
+                    member_aid,
+                    r.peer_relay_policy.clone(),
+                    topo.network_zones.resolved_zone_id(member_aid),
+                )
+            }),
+        _ => None,
+    };
     let mut out = Vec::new();
     for agent in relays {
         if out.len() >= MAX_PROBE_TARGETS {
             break;
         }
         let Some(agent_id) = agent.id else { continue };
+        if let Some((member_aid, ref member_policy, member_nz)) = member_relay_policy
+            && agent_id != member_aid
+            && agent.peer_relay_policy.serve
+            && !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                member_aid,
+                member_policy,
+                member_nz,
+                agent_id,
+                &agent.peer_relay_policy,
+                topo.network_zones.resolved_zone_id(agent_id),
+            )
+        {
+            continue;
+        }
         if member_gateways
             .as_ref()
             .is_some_and(|gw| !gw.contains(&agent_id))
@@ -3382,6 +3416,19 @@ async fn try_backbone_probe_targets_inner(
         let Some(exit) = relays.iter().find(|a| a.id == Some(target)) else {
             continue;
         };
+        let Some(own_aid) = own.id else {
+            continue;
+        };
+        if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+            own_aid,
+            &own.peer_relay_policy,
+            topo.network_zones.resolved_zone_id(own_aid),
+            target,
+            &exit.peer_relay_policy,
+            topo.network_zones.resolved_zone_id(target),
+        ) {
+            continue;
+        }
         let Some(exit_node) = relay_nodes_by_machine.get(&exit.machine_id) else {
             continue;
         };
@@ -3463,6 +3510,16 @@ async fn try_backbone_probe_targets_inner(
             else {
                 continue;
             };
+            if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                own_aid,
+                &own.peer_relay_policy,
+                Some(own_zone.id.as_str()),
+                exit_aid,
+                &exit.peer_relay_policy,
+                Some(exit_zone.id.as_str()),
+            ) {
+                continue;
+            }
             // FR-125: with auto links every relay measures every other one,
             // in any zone; a path's zone rule is applied where it is built.
             let same_zone = exit_zone.id == own_zone.id;
@@ -3851,6 +3908,30 @@ async fn plan_mint_candidates_with_trial_diagnostics(
     let mut acl_denied = 0usize;
     let mut zone_denied = 0usize;
     let mut bad_static = false;
+    let member_relay_policies: Vec<(
+        ObjectId,
+        meshharbor_remote_control::models::PeerRelayPolicy,
+        Option<&str>,
+    )> = if scope != ZoneScope::NetworkZoneGraph {
+        [requester, peer]
+            .into_iter()
+            .filter_map(|m| match m.node_ref {
+                NodeRef::Agent { agent_id: m_aid } => relays
+                    .iter()
+                    .find(|r| r.id == Some(m_aid) && r.peer_relay_policy.serve)
+                    .map(|r| {
+                        (
+                            m_aid,
+                            r.peer_relay_policy.clone(),
+                            nz_snap.resolved_zone_id(m_aid),
+                        )
+                    }),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let relay_machine_ids: Vec<String> = relays.iter().map(|a| a.machine_id.clone()).collect();
     let mut relay_nodes_by_machine = state
         .overlay_nodes
@@ -3859,6 +3940,24 @@ async fn plan_mint_candidates_with_trial_diagnostics(
         .unwrap_or_default();
     for agent in relays {
         let Some(agent_id) = agent.id else { continue };
+        if agent.peer_relay_policy.serve
+            && member_relay_policies
+                .iter()
+                .any(|(m_aid, m_policy, m_nz)| {
+                    *m_aid != agent_id
+                        && !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                            *m_aid,
+                            m_policy,
+                            *m_nz,
+                            agent_id,
+                            &agent.peer_relay_policy,
+                            nz_snap.resolved_zone_id(agent_id),
+                        )
+                })
+        {
+            zone_denied += 1;
+            continue;
+        }
         if let Some(ref gw_set) = nz_pair_gateways
             && !gw_set.contains(&agent_id)
         {
@@ -3994,7 +4093,8 @@ async fn plan_mint_candidates_with_trial_diagnostics(
             relay_agent_id: agent_id,
             relay_port: port,
             endpoints,
-            backbone_edges: agent.peer_relay_policy.approved_backbone_edges,
+            backbone_edges: agent.peer_relay_policy.approved_backbone_edges.clone(),
+            peer_relay_policy: agent.peer_relay_policy,
             implicit,
         };
         if loss_pinned {
@@ -4460,6 +4560,36 @@ pub fn revoke_removed_backbone_edges_sync_with_zones(
     events
 }
 
+/// Synchronously revoke every live session and trial in `tenant` whose hops,
+/// backbone pair, or serving-relay member leg violates the symmetric
+/// `same_zone_relay_pair_allowed` policy in either direction.
+pub fn revoke_disallowed_same_zone_relays_sync(
+    state: &NetworkState,
+    tenant: ObjectId,
+    snapshot: &crate::network_zones::TenantZoneSnapshot,
+    relays: &[meshharbor_remote_control::models::Agent],
+) -> Vec<PeerRelayAuditEvent> {
+    let mut events = trial::revoke_disallowed_same_zone_trials(state, tenant, snapshot, relays);
+    let relays_by_id: std::collections::HashMap<ObjectId, &meshharbor_remote_control::models::Agent> =
+        relays
+            .iter()
+            .filter_map(|a| a.id.map(|id| (id, a)))
+            .collect();
+    events.extend(revoke_matching_sync(
+        state,
+        "same_zone_relay_policy_revoked",
+        |s| {
+            if s.tenant_id != tenant {
+                return false;
+            }
+            trial::session_violates_same_zone_policy(s, &relays_by_id, |aid| {
+                snapshot.resolved_zone_id(aid)
+            })
+        },
+    ));
+    events
+}
+
 /// The audit `reason` of a mint planned over a cross-border line (#21).
 pub const CROSS_BORDER_REASON: &str = "cross_border_line";
 
@@ -4555,6 +4685,14 @@ pub(crate) async fn cross_border_lines_with_roles(
         }
     };
     let iso_off = crate::business_isolation::mode(state) == crate::business_isolation::Mode::Off;
+    let nz_snap = if relays
+        .iter()
+        .any(|r| r.peer_relay_policy.allowed_same_zone_relay_ids.is_some())
+    {
+        Some(crate::network_zones::TenantZoneSnapshot::load(state, tenant_id).await)
+    } else {
+        None
+    };
     let mut out = Vec::new();
     for r in &relays {
         let Some(r_id) = r.id else { continue };
@@ -4580,11 +4718,20 @@ pub(crate) async fn cross_border_lines_with_roles(
             if !role_ok(t, &mut unknown_relays) {
                 continue;
             }
-            let Some(to) = relays
-                .iter()
-                .find(|x| x.id == Some(t))
-                .and_then(|x| agent_zone(state, x))
-            else {
+            let Some(target_relay) = relays.iter().find(|x| x.id == Some(t)) else {
+                continue;
+            };
+            if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                r_id,
+                &r.peer_relay_policy,
+                nz_snap.as_ref().and_then(|s| s.resolved_zone_id(r_id)),
+                t,
+                &target_relay.peer_relay_policy,
+                nz_snap.as_ref().and_then(|s| s.resolved_zone_id(t)),
+            ) {
+                continue;
+            }
+            let Some(to) = agent_zone(state, target_relay) else {
                 continue;
             };
             if from != to && !out.contains(&(from, to)) {
@@ -4717,6 +4864,16 @@ async fn plan_line(
                     continue;
                 };
                 if let Some(exit) = exits.iter().find(|p| p.relay_agent_id == target) {
+                    if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                        ingress.relay_agent_id,
+                        &ingress.peer_relay_policy,
+                        None,
+                        target,
+                        &exit.peer_relay_policy,
+                        None,
+                    ) {
+                        continue;
+                    }
                     found.push(LinePlan {
                         ingress: ingress.clone(),
                         exit: exit.clone(),
@@ -5158,6 +5315,15 @@ async fn cross_border_hints(
         return (Vec::new(), None);
     };
     let iso_off = crate::business_isolation::mode(state) == crate::business_isolation::Mode::Off;
+    let nz_snap = if ingresses
+        .iter()
+        .chain(exits.iter())
+        .any(|p| p.peer_relay_policy.allowed_same_zone_relay_ids.is_some())
+    {
+        Some(crate::network_zones::TenantZoneSnapshot::load(state, requester.tenant_id).await)
+    } else {
+        None
+    };
     let hints = ingresses
         .iter()
         .filter_map(|ingress| {
@@ -5170,6 +5336,7 @@ async fn cross_border_hints(
         })
         .flat_map(|(ingress_id, ingress)| {
             let exits = &exits;
+            let nz_snap = nz_snap.as_ref();
             ingress
                 .backbone_edges
                 .iter()
@@ -5185,6 +5352,16 @@ async fn cross_border_hints(
                     }
                     let target = ObjectId::parse_str(&edge.relay_agent_id).ok()?;
                     let exit = exits.iter().find(|p| p.relay_agent_id == target)?;
+                    if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                        ingress.relay_agent_id,
+                        &ingress.peer_relay_policy,
+                        nz_snap.and_then(|s| s.resolved_zone_id(ingress.relay_agent_id)),
+                        target,
+                        &exit.peer_relay_policy,
+                        nz_snap.and_then(|s| s.resolved_zone_id(target)),
+                    ) {
+                        return None;
+                    }
                     Some(OrgRelayCandidateWire {
                         path: RelayPathWire::new(vec![ingress_id, exit.relay.id?]).ok()?,
                         requester_at_exit: false,
@@ -5458,6 +5635,16 @@ pub async fn discover(
                         else {
                             continue;
                         };
+                        if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                            ingress.relay_agent_id,
+                            &ingress.peer_relay_policy,
+                            None,
+                            target,
+                            &exit.peer_relay_policy,
+                            None,
+                        ) {
+                            continue;
+                        }
                         let Some(path) = exit
                             .relay
                             .id
@@ -5639,6 +5826,16 @@ pub async fn discover(
                                         }) else {
                                             continue;
                                         };
+                                        if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                                            ingress.relay_agent_id,
+                                            &ingress.peer_relay_policy,
+                                            None,
+                                            target,
+                                            &exit.peer_relay_policy,
+                                            None,
+                                        ) {
+                                            continue;
+                                        }
                                         let Some(path) = exit.relay.id.and_then(|id| {
                                             RelayPathWire::new(vec![ingress_id, id]).ok()
                                         }) else {
@@ -7440,38 +7637,40 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
             ok = false;
         }
     }
-    let approved_relays: Option<
-        std::collections::HashMap<
-            ObjectId,
-            Vec<meshharbor_remote_control::models::PeerRelayBackboneEdge>,
-        >,
-    > = match state.fleet.agents.list_relay_approved(tenant_id).await {
-        Ok(agents) => Some(
-            agents
-                .into_iter()
-                .filter_map(|a| {
-                    let id = a.id?;
-                    Some((id, a.peer_relay_policy.approved_backbone_edges))
-                })
-                .collect(),
-        ),
-        Err(_) => {
-            ok = false;
-            None
-        }
-    };
-    if let Some(ref approved) = approved_relays {
-        for (source_id, edges) in approved {
+    let approved_relay_agents: Option<Vec<meshharbor_remote_control::models::Agent>> =
+        match state.fleet.agents.list_relay_approved(tenant_id).await {
+            Ok(agents) => Some(agents),
+            Err(_) => {
+                ok = false;
+                None
+            }
+        };
+    let approved_relays: Option<std::collections::HashSet<ObjectId>> = approved_relay_agents
+        .as_ref()
+        .map(|agents| agents.iter().filter_map(|a| a.id).collect());
+    let mut any_same_zone_allowlist = false;
+    if let Some(ref agents) = approved_relay_agents {
+        for agent in agents {
+            let Some(source_id) = agent.id else { continue };
+            if agent.peer_relay_policy.allowed_same_zone_relay_ids.is_some() {
+                any_same_zone_allowlist = true;
+            }
             let _ = revoke_removed_backbone_edges_sync_with_zones(
                 state,
                 tenant_id,
-                *source_id,
-                edges,
+                source_id,
+                &agent.peer_relay_policy.approved_backbone_edges,
                 zones_configured,
             );
         }
+        if any_same_zone_allowlist {
+            let snap = crate::network_zones::TenantZoneSnapshot::load(state, tenant_id).await;
+            let _ = revoke_disallowed_same_zone_relays_sync(state, tenant_id, &snap, agents);
+        }
     }
-    if zones_configured && !recheck_tenant_zones(state, tenant_id, "reconcile_acl").await {
+    if (zones_configured || any_same_zone_allowlist)
+        && !recheck_tenant_zones(state, tenant_id, "reconcile_acl").await
+    {
         ok = false;
     }
     let server_agents: Option<std::collections::HashSet<ObjectId>> =
@@ -7512,7 +7711,7 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
             continue;
         }
         if let Some(ref approved) = approved_relays
-            && !approved.contains_key(&s.relay_agent_id)
+            && !approved.contains(&s.relay_agent_id)
         {
             let pk = s.pair_key.clone();
             revoke_where(state, "policy_revoked", |x| x.pair_key == pk && !x.implicit).await;
@@ -7536,7 +7735,7 @@ pub async fn reconcile_acl(state: &NetworkState, tenant_id: ObjectId) -> bool {
             };
             if let NodeRef::Agent { agent_id } = relay.node_ref
                 && let Some(ref approved) = approved_relays
-                && !approved.contains_key(&agent_id)
+                && !approved.contains(&agent_id)
             {
                 policy_revoked = true;
                 break 'relays;

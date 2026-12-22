@@ -796,6 +796,19 @@ impl MhMobileHandle {
         }
     }
 
+    pub(crate) fn rc_viewer_request_keyframe(&self) -> Result<bool> {
+        #[cfg(feature = "rc-webrtc")]
+        {
+            Ok(self.rc.viewer_request_keyframe())
+        }
+        #[cfg(not(feature = "rc-webrtc"))]
+        {
+            Err(MobileError::NotSupported(
+                "rc-webrtc feature is not enabled in this build".into(),
+            ))
+        }
+    }
+
     /// Dispatch a JSON-RPC method and always return a valid UTF-8 JSON envelope:
     /// `{ "ok": true, "result": ... }` or `{ "ok": false, "error": { "code", "message", ... } }`.
     pub(crate) fn invoke_json(&self, method: &str, params_json: &str) -> String {
@@ -1225,6 +1238,7 @@ impl MhMobileHandle {
             "rc.stop_host" => self.rpc_rc_stop_host().await,
             "rc.start_viewer" => self.rpc_rc_start_viewer(params).await,
             "rc.stop_viewer" => self.rpc_rc_stop_viewer().await,
+            "rc.viewer_request_keyframe" => self.rpc_rc_viewer_request_keyframe().await,
             "rc.respond_host_consent" => self.rpc_rc_respond_host_consent(params).await,
 
             other => Err(MobileError::InvalidArgument(format!(
@@ -1394,6 +1408,19 @@ impl MhMobileHandle {
 
     #[cfg(not(feature = "rc-webrtc"))]
     async fn rpc_rc_stop_viewer(&self) -> Result<Value> {
+        Err(MobileError::NotSupported(
+            "rc-webrtc feature is not enabled in this build".into(),
+        ))
+    }
+
+    #[cfg(feature = "rc-webrtc")]
+    async fn rpc_rc_viewer_request_keyframe(&self) -> Result<Value> {
+        let requested = self.rc.viewer_request_keyframe();
+        Ok(json!({ "requested": requested }))
+    }
+
+    #[cfg(not(feature = "rc-webrtc"))]
+    async fn rpc_rc_viewer_request_keyframe(&self) -> Result<Value> {
         Err(MobileError::NotSupported(
             "rc-webrtc feature is not enabled in this build".into(),
         ))
@@ -3619,6 +3646,23 @@ pub extern "C" fn mh_mobile_rc_viewer_annotate(
         };
         match h.rc_viewer_annotate(raw) {
             Ok(()) => 0,
+            Err(MobileError::NotSupported(_)) => -3,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-4)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mh_mobile_rc_viewer_request_keyframe(handle: *mut MhMobileHandle) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return -1;
+        }
+        let h = unsafe { &*handle };
+        match h.rc_viewer_request_keyframe() {
+            Ok(true) => 0,
+            Ok(false) => -2,
             Err(MobileError::NotSupported(_)) => -3,
             Err(_) => -2,
         }

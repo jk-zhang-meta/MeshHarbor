@@ -21,7 +21,7 @@ ui/dist
 # an image build (hosted-image.yml). A committed copy would go stale at once.
 ui/docs/content-dates.json
 /models/
-media/
+/media/
 ui/test-results/
 ui/playwright-report/
 ui/e2e/video/output/

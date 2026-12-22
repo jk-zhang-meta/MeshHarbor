@@ -20,6 +20,7 @@
       autocomplete="off"
       spellcheck="false"
       enterkeyhint="enter"
+      :data-sticky-mods="hasPinnedMods ? '1' : undefined"
       :aria-label="t('remote.viewer.kbd.input')"
       @input="onInput"
       @compositionstart="onCompositionStart"
@@ -87,6 +88,9 @@ const { t } = useI18n()
 
 const props = defineProps<{
   open: boolean
+  /** On macOS hosts with Ctrl→Cmd translation enabled, sticky Ctrl brackets
+   *  with physical MetaLeft (0xe3) instead of ControlLeft (0xe0). */
+  ctrlAsCmd?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -109,16 +113,18 @@ const pinnedMods = ref<{ ctrl: boolean; alt: boolean; meta: boolean }>({
   alt: false,
   meta: false,
 })
+const hasPinnedMods = computed(
+  () => pinnedMods.value.ctrl || pinnedMods.value.alt || pinnedMods.value.meta,
+)
 
 /** HID codes per USB HID Usage Tables (page 0x07) — same numbers
- *  the Rust agent's `hid_to_key` accepts. Lifted from the existing
- *  `kbdCodeToHid` table so we don't drift; re-importing it would
- *  be cleaner long-term. */
+ *  the Rust agent's `hid_to_key` accepts. */
 const HID = {
   Enter: 0x28,
   Escape: 0x29,
   Backspace: 0x2a,
   Tab: 0x2b,
+  Space: 0x2c,
   ArrowRight: 0x4f,
   ArrowLeft: 0x50,
   ArrowDown: 0x51,
@@ -128,7 +134,61 @@ const HID = {
   PageUp: 0x4b,
   PageDown: 0x4e,
   Delete: 0x4c,
+  ControlLeft: 0xe0,
+  ShiftLeft: 0xe1,
+  AltLeft: 0xe2,
+  MetaLeft: 0xe3,
 } as const
+
+/** Unshifted & shifted US-ASCII punctuation → USB HID usage page 0x07. */
+const CHAR_HID_MAP: Readonly<Record<string, readonly [hid: number, shift: boolean]>> = {
+  ' ': [0x2c, false],
+  '-': [0x2d, false],
+  '=': [0x2e, false],
+  '[': [0x2f, false],
+  ']': [0x30, false],
+  '\\': [0x31, false],
+  ';': [0x33, false],
+  "'": [0x34, false],
+  '`': [0x35, false],
+  ',': [0x36, false],
+  '.': [0x37, false],
+  '/': [0x38, false],
+  '!': [0x1e, true],
+  '@': [0x1f, true],
+  '#': [0x20, true],
+  '$': [0x21, true],
+  '%': [0x22, true],
+  '^': [0x23, true],
+  '&': [0x24, true],
+  '*': [0x25, true],
+  '(': [0x26, true],
+  ')': [0x27, true],
+  '_': [0x2d, true],
+  '+': [0x2e, true],
+  '{': [0x2f, true],
+  '}': [0x30, true],
+  '|': [0x31, true],
+  ':': [0x33, true],
+  '"': [0x34, true],
+  '~': [0x35, true],
+  '<': [0x36, true],
+  '>': [0x37, true],
+  '?': [0x38, true],
+}
+
+function charToHid(ch: string): { hid: number; shift: boolean } | null {
+  const lower = ch.toLowerCase()
+  if (lower >= 'a' && lower <= 'z') {
+    return { hid: 0x04 + (lower.charCodeAt(0) - 'a'.charCodeAt(0)), shift: false }
+  }
+  if (ch >= '1' && ch <= '9') {
+    return { hid: 0x1e + (ch.charCodeAt(0) - '1'.charCodeAt(0)), shift: false }
+  }
+  if (ch === '0') return { hid: 0x27, shift: false }
+  const mapped = CHAR_HID_MAP[ch]
+  return mapped ? { hid: mapped[0], shift: mapped[1] } : null
+}
 
 /** Modifier-bit encoding — matches `decideKeyAction` /
  *  `useRemoteControl.sendKey`. */
@@ -164,16 +224,44 @@ function consumeModBits(): number {
   return bits
 }
 
-/** Send a special key as down → up with whatever sticky modifier
- *  bits were active. The host needs both edges; rapid tap = key
- *  press. Modifier bits are consumed on `down` only — agent's
- *  enigo backend treats `key down` with mods=Ctrl as "press Ctrl,
- *  press X, release X, release Ctrl" so we don't need separate
- *  modifier-down/up events. */
-function emitSpecialKey(hid: number) {
-  const mods = consumeModBits()
+/** Emit a HID key press+release, bracketing with real physical modifier
+ *  KeyDown/KeyUp when `mods !== 0` (desktop backends ignore `mods` and track
+ *  physical modifier state; `mods` is preserved on the key edges for
+ *  Android/semantic hosts). Respects macOS `ctrlAsCmd` (Ctrl → 0xe3). */
+function emitBracketedKey(hid: number, mods: number) {
+  if (mods === 0) {
+    emit('key', hid, true, 0)
+    emit('key', hid, false, 0)
+    return
+  }
+  const modEntries: Array<{ code: number; bit: number }> = []
+  const pushMod = (code: number, bit: number) => {
+    const existing = modEntries.find((m) => m.code === code)
+    if (existing) existing.bit |= bit
+    else modEntries.push({ code, bit })
+  }
+  if (mods & MOD.Ctrl) pushMod(props.ctrlAsCmd ? HID.MetaLeft : HID.ControlLeft, MOD.Ctrl)
+  if (mods & MOD.Shift) pushMod(HID.ShiftLeft, MOD.Shift)
+  if (mods & MOD.Alt) pushMod(HID.AltLeft, MOD.Alt)
+  if (mods & MOD.Meta) pushMod(HID.MetaLeft, MOD.Meta)
+
+  let activeMods = 0
+  for (const m of modEntries) {
+    activeMods |= m.bit
+    emit('key', m.code, true, activeMods)
+  }
   emit('key', hid, true, mods)
   emit('key', hid, false, mods)
+  for (let i = modEntries.length - 1; i >= 0; i--) {
+    activeMods &= ~modEntries[i]!.bit
+    emit('key', modEntries[i]!.code, false, activeMods)
+  }
+}
+
+/** Send a special key as down → up, bracketing with any active sticky
+ *  modifiers and clearing sticky state once consumed. */
+function emitSpecialKey(hid: number) {
+  emitBracketedKey(hid, consumeModBits())
 }
 
 function onSpecialKey(key: SpecialKey) {
@@ -232,17 +320,10 @@ function onInput(ev: Event) {
     // then type 'word'" → Ctrl+w/Ctrl+o/Ctrl+r/Ctrl+d.
     const mods = consumeModBits()
     if (mods !== 0) {
-      // Map the first char back to a HID best-effort. v1: only
-      // ASCII letters (a-z) can carry modifiers; everything else
-      // falls through as plain text. This matches the operator's
-      // typical "Ctrl+letter" intent without trying to be clever
-      // about Ctrl+? layouts.
-      const ch = text[0]
-      const lower = ch.toLowerCase()
-      if (lower >= 'a' && lower <= 'z') {
-        const hid = 0x04 + (lower.charCodeAt(0) - 'a'.charCodeAt(0))
-        emit('key', hid, true, mods)
-        emit('key', hid, false, mods)
+      const mapped = charToHid(text[0]!)
+      if (mapped !== null) {
+        const chordMods = mapped.shift ? mods | MOD.Shift : mods
+        emitBracketedKey(mapped.hid, chordMods)
         // Send the rest as plain text (no mods).
         if (text.length > 1) {
           emit('keyText', text.slice(1))
@@ -279,7 +360,9 @@ function onCompositionEnd(ev: CompositionEvent) {
  *  in that edge case. Most production traffic goes through the
  *  toolbar buttons. */
 function onKeyDown(ev: KeyboardEvent) {
-  if (isComposing.value) return
+  // If `useRemoteControl`'s capture-phase window handler already consumed this
+  // hardware Bluetooth keystroke, do not emit it a second time.
+  if (isComposing.value || ev.defaultPrevented) return
   const passthrough = ((): number | null => {
     switch (ev.key) {
       case 'Tab':

@@ -9,7 +9,10 @@
 use crate::business_isolation::Mode;
 use meshharbor_id::ObjectId;
 use meshharbor_core::business_authority::BusinessZone;
-use meshharbor_remote_control::models::{MAX_PEER_RELAY_BACKBONE_EDGES, PeerRelayBackboneEdge};
+use meshharbor_remote_control::models::{
+    MAX_PEER_RELAY_BACKBONE_EDGES, PeerRelayBackboneEdge, PeerRelayPolicy,
+    same_zone_relay_pair_allowed,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -17,6 +20,8 @@ pub(super) struct EligibleRelay {
     pub node_id: ObjectId,
     pub agent_id: ObjectId,
     pub zone: Option<BusinessZone>,
+    pub logical_zone_id: Option<String>,
+    pub peer_relay_policy: PeerRelayPolicy,
     pub bridge_ready: bool,
     /// True when eligibility depends on the same-zone implicit server role.
     pub implicit: bool,
@@ -85,6 +90,14 @@ pub(super) fn build(
                 && (!approved.cross_border || relay.implicit || relays[to].implicit);
             if from == to
                 || !relay.bridge_ready
+                || !same_zone_relay_pair_allowed(
+                    relay.agent_id,
+                    &relay.peer_relay_policy,
+                    relay.logical_zone_id.as_deref(),
+                    relays[to].agent_id,
+                    &relays[to].peer_relay_policy,
+                    relays[to].logical_zone_id.as_deref(),
+                )
                 || (isolation == Mode::Enforce && crossing_not_authorized)
                 || !crate::routes::peer_relay::backbone_endpoint_outside_overlay(
                     &approved.endpoint,
@@ -122,10 +135,61 @@ mod tests {
             node_id: ObjectId::new(),
             agent_id: agent,
             zone: Some(zone),
+            logical_zone_id: None,
+            peer_relay_policy: PeerRelayPolicy::default(),
             bridge_ready: true,
             implicit: false,
             approved_edges: vec![],
         }
+    }
+
+    #[test]
+    fn same_zone_allowlist_blocks_explicit_edges_symmetrically_even_with_cross_border_flag() {
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+
+        let mut iplc = relay(sh_jp_iplc, M);
+        iplc.logical_zone_id = Some("cn".into());
+        iplc.peer_relay_policy = PeerRelayPolicy {
+            serve: true,
+            allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+            ..PeerRelayPolicy::default()
+        };
+        iplc.approved_edges = vec![
+            edge(po0_gz, "10.10.0.2:3478", true),
+            edge(tencent_sh, "10.10.0.3:3478", true),
+            edge(hyonix_tokyo, "10.10.0.4:3478", true),
+        ];
+
+        let mut gz = relay(po0_gz, M);
+        gz.logical_zone_id = Some("cn".into());
+        gz.peer_relay_policy.serve = true;
+        gz.approved_edges = vec![edge(sh_jp_iplc, "10.10.0.1:3478", true)];
+
+        let mut sh = relay(tencent_sh, M);
+        sh.logical_zone_id = Some("cn".into());
+        sh.peer_relay_policy.serve = true;
+        sh.approved_edges = vec![edge(sh_jp_iplc, "10.10.0.1:3478", true)];
+
+        let mut tokyo = relay(hyonix_tokyo, N);
+        tokyo.logical_zone_id = Some("non-cn".into());
+        tokyo.peer_relay_policy.serve = true;
+        tokyo.approved_edges = vec![edge(sh_jp_iplc, "10.10.0.1:3478", true)];
+
+        let graph = super::build(vec![iplc, gz, sh, tokyo], "100.64.0.0/10", Mode::Off).unwrap();
+        let pairs: HashSet<(ObjectId, ObjectId)> = graph
+            .edges
+            .iter()
+            .map(|e| (graph.relays[e.from].agent_id, graph.relays[e.to].agent_id))
+            .collect();
+        assert!(!pairs.contains(&(sh_jp_iplc, po0_gz)));
+        assert!(!pairs.contains(&(po0_gz, sh_jp_iplc)));
+        assert!(pairs.contains(&(sh_jp_iplc, tencent_sh)));
+        assert!(pairs.contains(&(tencent_sh, sh_jp_iplc)));
+        assert!(pairs.contains(&(sh_jp_iplc, hyonix_tokyo)));
+        assert!(pairs.contains(&(hyonix_tokyo, sh_jp_iplc)));
     }
     fn edge(target: ObjectId, endpoint: &str, cross_border: bool) -> PeerRelayBackboneEdge {
         PeerRelayBackboneEdge {

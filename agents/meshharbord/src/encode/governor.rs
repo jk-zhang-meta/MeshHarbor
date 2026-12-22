@@ -498,6 +498,9 @@ pub struct RateGovernor {
     slow_start_congested: bool,
     /// Wall-time `ENCODE_OVERUSE` tracker driving unified FPS/resolution hysteresis.
     overuse: EncodeOveruseTracker,
+    /// Shared-pipeline viewer divisor (`>= 1`) applied AFTER `CeilingLearner`
+    /// on constrained (relayed) paths so learned ceilings cannot undo egress split.
+    shared_viewer_div: u32,
 }
 
 /// FR-71 T1a — what the pump measured about its own send side over one
@@ -606,6 +609,7 @@ impl RateGovernor {
             slow_start_logged: false,
             slow_start_congested: false,
             overuse: EncodeOveruseTracker::new(),
+            shared_viewer_div: 1,
         }
     }
 
@@ -703,6 +707,34 @@ impl RateGovernor {
     /// heartbeat.
     pub fn learned_ceiling_bps(&self) -> u32 {
         self.learner.learned_bps()
+    }
+
+    /// Update the `CeilingLearner` upper bound live (e.g. on a transport tier
+    /// transition or resolution/quality plan bound).
+    pub fn set_ceiling_hi_bps(&mut self, hi_bps: u32) {
+        self.learner.set_hi_bps(hi_bps);
+    }
+
+    /// Current `CeilingLearner` upper bound (0 = disabled).
+    #[allow(dead_code)]
+    pub fn ceiling_hi_bps(&self) -> u32 {
+        self.learner.hi_bps()
+    }
+
+    /// Update the shared-pipeline viewer divisor (`>= 1`). Applied AFTER
+    /// `CeilingLearner::effective_ceiling` on constrained (relayed) paths so
+    /// learned ceilings cannot undo shared-viewer bandwidth splitting.
+    #[cfg_attr(
+        not(any(feature = "vp9-444", feature = "ffmpeg-encoder", test)),
+        allow(dead_code)
+    )]
+    pub fn set_shared_viewer_div(&mut self, viewers: u32) {
+        self.shared_viewer_div = viewers.max(1);
+    }
+
+    /// Effective `AgeLoop` slack (ms) for `profile` given the smoothed RTT.
+    pub fn age_slack_ms(&self, profile: super::TransportProfile) -> u16 {
+        self.age_loop.effective_slack_ms(profile)
     }
 
     /// FR-35 P2 — the session's stable rate when it beats the nominal.
@@ -821,6 +853,26 @@ impl RateGovernor {
         send_capacity: usize,
         now: Instant,
     ) -> Option<AppliedBitrate> {
+        let profile = if constrained {
+            super::TransportProfile::PublicRelay
+        } else {
+            super::TransportProfile::Direct
+        };
+        self.pre_encode_tick_for_profile(ceiling_bps, floor_bps, profile, send_capacity, now)
+    }
+
+    /// 3-tier `TransportProfile` entry point for [`Self::pre_encode_tick`].
+    /// `OrgRelay` runs `CeilingLearner` (up to 20 Mbps, bounded by plan) and
+    /// receiver-side congestion loops without `PublicRelay`-only slow-start.
+    pub fn pre_encode_tick_for_profile(
+        &mut self,
+        ceiling_bps: u32,
+        floor_bps: u32,
+        profile: super::TransportProfile,
+        send_capacity: usize,
+        now: Instant,
+    ) -> Option<AppliedBitrate> {
+        let constrained = profile.is_relayed();
         // Stage 1 (2026-08-27) — clamp the nominal ceiling to the
         // measured pipe while an estimate holds: the session then tops
         // out just UNDER the drain rate instead of rediscovering it by
@@ -890,9 +942,22 @@ impl RateGovernor {
         {
             self.seed_abandoned_bps = Some(dropped);
         }
-        // FR-35 — lift the constrained ceiling by what the learner has proven.
+        // FR-35 — lift the constrained ceiling by what the learner has proven,
+        // then split across shared relayed viewers so a learned pipe ceiling
+        // (e.g. 12 Mbps) cannot undo per-viewer bandwidth sharing.
         let ceiling_bps = if constrained {
-            self.learner.effective_ceiling(ceiling_bps)
+            let learned = self.learner.effective_ceiling(ceiling_bps);
+            if self.shared_viewer_div > 1 {
+                super::shared_split_ceiling_bps(
+                    learned,
+                    self.shared_viewer_div,
+                    floor_bps,
+                    true,
+                    true,
+                )
+            } else {
+                learned
+            }
         } else {
             ceiling_bps
         };
@@ -931,7 +996,7 @@ impl RateGovernor {
         // 213 kbps field path, and one doubling from the ceiling, i.e. no ramp
         // at all. The floor parameter means "a rate already PROVEN", and only
         // the remembered seed is that.
-        if self.slow_link.slow_start && constrained {
+        if self.slow_link.slow_start && profile.is_public_relay() {
             let seeded = self.open_seed_bps;
             let ss = self.slow_start.get_or_insert_with(|| {
                 super::slow_start::SlowStart::new(seeded.unwrap_or(0), ceiling_bps)
@@ -948,7 +1013,9 @@ impl RateGovernor {
             }
         }
         let ceiling_bps = match self.slow_start.as_ref() {
-            Some(ss) if !ss.done() => ceiling_bps.min(ss.target_bps()).max(1),
+            Some(ss) if profile.is_public_relay() && !ss.done() => {
+                ceiling_bps.min(ss.target_bps()).max(1)
+            }
             _ => ceiling_bps,
         };
         // FR-59 P1 — the legibility floor descends toward a measured pipe.
@@ -990,7 +1057,7 @@ impl RateGovernor {
         // illegible at any QP and the honest lever is fewer PIXELS, which the
         // relay resolution cap already applies. Only ever LOWERS the floor.
         let floor_bps = match self.slow_start.as_ref() {
-            Some(ss) if !ss.done() => {
+            Some(ss) if profile.is_public_relay() && !ss.done() => {
                 let ramped = floor_bps.min(ss.target_bps().max(super::slow_link_min_bitrate_bps()));
                 if ramped < floor_bps {
                     // The heartbeat's contract is "the floor actually in
@@ -1029,7 +1096,10 @@ impl RateGovernor {
         if decreases != self.last_decreases {
             self.last_decreases = decreases;
             if constrained {
-                self.learner.on_decrease(ctrl.desired(), now);
+                let aggregate_desired = ctrl
+                    .desired()
+                    .saturating_mul(self.shared_viewer_div.max(1));
+                self.learner.on_decrease(aggregate_desired, now);
             }
         }
         let bps = ctrl.take_pending()?;
@@ -1092,18 +1162,6 @@ impl RateGovernor {
         }
     }
 
-    /// The VP9 pump's HISTORICAL rebuild behavior, preserved verbatim
-    /// (P8c is structural-only): zero the applied-bitrate MIRROR so the
-    /// next apply logs, WITHOUT `force_reapply` — the AIMD's internal
-    /// last-applied is untouched, so the fresh encoder runs at its
-    /// boot-time bitrate until the controller's next MD/AI/ceiling
-    /// move actually shifts `desired`. ⚠ Named divergence from
-    /// [`Self::on_encoder_rebuilt`] (the ffmpeg pump's semantics);
-    /// unifying them is a behavioral decision for the post-soak pass.
-    pub fn on_encoder_rebuilt_mirror_only(&mut self) {
-        self.applied_bps = 0;
-    }
-
     /// Once a second, fold the browser's decode report into the
     /// send-fps cap and the frame-skip divisor. `take_report` is
     /// called ONLY when the window is due (the pump's atomic swap
@@ -1122,6 +1180,39 @@ impl RateGovernor {
         fold_followers: impl FnOnce(u32) -> u32,
         sent_bytes_total: u64,
     ) -> Option<ViewerWindow> {
+        let profile = if constrained {
+            super::TransportProfile::PublicRelay
+        } else {
+            super::TransportProfile::Direct
+        };
+        self.tick_viewer_window_for_profile(
+            now,
+            target_fps,
+            take_report,
+            take_age,
+            take_link,
+            profile,
+            fold_followers,
+            sent_bytes_total,
+        )
+    }
+
+    /// 3-tier `TransportProfile` entry point for [`Self::tick_viewer_window`].
+    /// Applies RTT-scaled `AgeLoop` slack on `OrgRelay` consistently for both
+    /// `age_over` and `age_elevated`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_viewer_window_for_profile(
+        &mut self,
+        now: Instant,
+        target_fps: u32,
+        take_report: impl FnOnce() -> u32,
+        take_age: impl FnOnce() -> u64,
+        take_link: impl FnOnce() -> u64,
+        profile: super::TransportProfile,
+        fold_followers: impl FnOnce(u32) -> u32,
+        sent_bytes_total: u64,
+    ) -> Option<ViewerWindow> {
+        let constrained = profile.is_relayed();
         let elapsed = now.duration_since(self.viewer_window_at);
         if elapsed < VIEWER_WINDOW {
             return None;
@@ -1354,7 +1445,10 @@ impl RateGovernor {
             // age this path can physically produce; the loop uses it both to
             // reject impossible floor samples and to catch a session that was
             // congested from its first window.
-            let triggered = self.age_loop.observe(avg, min, rtt / 2);
+            // On `OrgRelay`, excess slack scales with smoothed RTT via
+            // `clamp(0.5 * smoothed_rtt_ms, 70, 150)` while preserving the
+            // hard `max(3 * one_way_ms, 250)` bufferbloat guard.
+            let triggered = self.age_loop.observe_for_profile(avg, min, rtt, profile);
             // FR-71 T1b — the loop still LEARNS on a held window (a stall
             // never lowers a floor that is a minimum), it just does not fire.
             age_over = triggered && constrained && self.age_feedback && (valid || stall_is_ours);
@@ -1364,11 +1458,12 @@ impl RateGovernor {
             if !valid && !stall_is_ours {
                 self.age_loop.reset_streak();
             }
-            // Same floor the age loop learned, falling back to the path's
-            // physical minimum so a session with nothing learned yet still
-            // has a bound rather than treating every age as elevated.
+            // Same floor and RTT-aware slack the age loop used, falling back
+            // to the path's physical minimum so a session with nothing learned
+            // yet still has a bound rather than treating every age as elevated.
             let floor = self.age_loop.floor_ms().unwrap_or((rtt / 2).max(1));
-            age_elevated = avg.saturating_sub(floor) >= viewer_rate::AGE_SLACK_MS;
+            let slack_ms = self.age_loop.effective_slack_ms(profile);
+            age_elevated = avg.saturating_sub(floor) >= slack_ms;
         }
         let age_ms = report.map(|(avg, min, _)| (avg, min));
         self.last_viewer_age =
@@ -3936,5 +4031,183 @@ mod tests {
         }
         // First recovery lifts resolution rung toward native cleanly.
         assert_ne!(g.encode_overuse_stats().0, 0);
+    }
+
+    #[test]
+    fn org_relay_viewer_window_uses_rtt_scaled_age_slack() {
+        let t0 = Instant::now();
+        // Establish baseline RTT = 240 ms (one_way = 120 ms, org slack = 120 ms,
+        // public/direct slack = 70 ms, hard queue guard = max(360, 250) = 360 ms).
+        let mut org = gov(t0);
+        let mut pub_relay = gov(t0);
+        let mut t = t0;
+
+        // Window 1: seed floor = 120 ms at RTT = 240 ms.
+        t += Duration::from_secs(2);
+        let _ = org.tick_viewer_window_for_profile(
+            t,
+            60,
+            || 0,
+            || viewer_rate::pack_age(125, 120, 240),
+            || 0,
+            crate::encode::TransportProfile::OrgRelay,
+            |o| o,
+            500_000,
+        );
+        let _ = pub_relay.tick_viewer_window_for_profile(
+            t,
+            30,
+            || 0,
+            || viewer_rate::pack_age(125, 120, 240),
+            || 0,
+            crate::encode::TransportProfile::PublicRelay,
+            |o| o,
+            500_000,
+        );
+        assert_eq!(
+            org.age_slack_ms(crate::encode::TransportProfile::OrgRelay),
+            120
+        );
+        assert_eq!(
+            pub_relay.age_slack_ms(crate::encode::TransportProfile::PublicRelay),
+            70
+        );
+
+        // Windows 2-4: +90 ms excess (avg=210, min=200, floor=120) exceeds the
+        // 70 ms PublicRelay slack but stays below the 120 ms OrgRelay WAN slack.
+        let mut org_fired = false;
+        let mut pub_fired = false;
+        for _ in 0..3 {
+            t += Duration::from_secs(2);
+            let w_org = org
+                .tick_viewer_window_for_profile(
+                    t,
+                    60,
+                    || 0,
+                    || viewer_rate::pack_age(210, 200, 240),
+                    || 0,
+                    crate::encode::TransportProfile::OrgRelay,
+                    |o| o,
+                    1_000_000,
+                )
+                .expect("window ticks");
+            let w_pub = pub_relay
+                .tick_viewer_window_for_profile(
+                    t,
+                    30,
+                    || 0,
+                    || viewer_rate::pack_age(210, 200, 240),
+                    || 0,
+                    crate::encode::TransportProfile::PublicRelay,
+                    |o| o,
+                    1_000_000,
+                )
+                .expect("window ticks");
+            org_fired |= w_org.age_over;
+            pub_fired |= w_pub.age_over;
+        }
+        assert!(
+            !org_fired,
+            "OrgRelay WAN jitter (+90 ms at 240 ms RTT) must not trip AgeLoop"
+        );
+        assert!(
+            pub_fired,
+            "PublicRelay keeps 70 ms slack and must trip at +90 ms excess"
+        );
+
+        // Windows 5-6: real queue growth (+140 ms excess >= 120 ms slack) still
+        // triggers OrgRelay backoff promptly.
+        let mut org_real_congestion = false;
+        for _ in 0..3 {
+            t += Duration::from_secs(2);
+            let w_org = org
+                .tick_viewer_window_for_profile(
+                    t,
+                    60,
+                    || 0,
+                    || viewer_rate::pack_age(260, 250, 240),
+                    || 0,
+                    crate::encode::TransportProfile::OrgRelay,
+                    |o| o,
+                    1_500_000,
+                )
+                .expect("window ticks");
+            org_real_congestion |= w_org.age_over;
+        }
+        assert!(
+            org_real_congestion,
+            "OrgRelay must still back off once excess exceeds RTT-scaled slack"
+        );
+    }
+
+    #[test]
+    fn shared_viewer_split_caps_learned_ceiling_in_pre_encode_tick() {
+        let t0 = Instant::now();
+        // Seed a 12 Mbps learned ceiling (85% of 14_117_648 = 12_000_000) under a 20 Mbps OrgRelay cap.
+        let mut g = RateGovernor::new(
+            60,
+            DEPTH,
+            GovernorFlags {
+                measured_ceiling: true,
+                age_feedback: true,
+                ..GovernorFlags::default()
+            },
+            20_000_000,
+            Some(14_117_648),
+            t0,
+        );
+        assert_eq!(g.learned_ceiling_bps(), 12_000_000);
+
+        let plan_ceiling = 8_000_000;
+        let floor = 1_500_000;
+
+        // Single viewer: learner lifts 8 Mbps plan to full 12 Mbps learned ceiling.
+        let single = g
+            .pre_encode_tick_for_profile(
+                plan_ceiling,
+                floor,
+                crate::encode::TransportProfile::OrgRelay,
+                DEPTH,
+                t0,
+            )
+            .expect("first tick applies");
+        assert_eq!(single.bps, 12_000_000);
+
+        // Second viewer joins: shared split MUST cap per-viewer ceiling at 6 Mbps,
+        // NOT let the learner re-apply the unsplit 12 Mbps ceiling.
+        g.set_shared_viewer_div(2);
+        let split = g
+            .pre_encode_tick_for_profile(
+                plan_ceiling,
+                floor,
+                crate::encode::TransportProfile::OrgRelay,
+                DEPTH,
+                t0 + Duration::from_millis(50),
+            )
+            .expect("split clamps active target");
+        assert_eq!(split.bps, 6_000_000);
+        assert_eq!(
+            g.learned_ceiling_bps(),
+            12_000_000,
+            "splitting across viewers must preserve the learned aggregate pipe capacity"
+        );
+
+        // When congestion trims the per-viewer target under sharing, the learner's
+        // aggregate ceiling steps down by the matching factor rather than double-halving.
+        let cut = g
+            .pre_encode_tick_for_profile(
+                plan_ceiling,
+                floor,
+                crate::encode::TransportProfile::OrgRelay,
+                0,
+                t0 + Duration::from_secs(2),
+            )
+            .expect("congestion cut");
+        assert!(cut.bps < 6_000_000 && cut.bps >= 4_500_000);
+        assert!(
+            g.learned_ceiling_bps() >= 9_000_000,
+            "aggregate learned ceiling must not double-halve on decrease (got {})",
+            g.learned_ceiling_bps()
+        );
     }
 }

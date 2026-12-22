@@ -1895,6 +1895,14 @@ impl AgentPeer {
                     while rx.changed().await.is_ok() {
                         let current = *rx.borrow();
                         if current != prev {
+                            // Release any held keys/buttons when a non-SystemContext
+                            // host transitions to Locked so keys don't remain stuck
+                            // mid-chord; SystemContext preserves remote unlock.
+                            if current == lock_state::LockState::Locked
+                                && !is_system_context_worker()
+                            {
+                                crate::input::arbiter::global().release_held(sid);
+                            }
                             emit_host_locked(&stash, current == lock_state::LockState::Locked)
                                 .await;
                             // FR-108 P1b — a display-match request answered
@@ -3092,12 +3100,14 @@ impl Drop for AgentPeer {
 /// Gated on `any(vp9-444, ffmpeg-encoder)` — both DataChannel pumps call it
 /// (Phase B added the FFmpeg HEVC/vp9_qsv pump as the second caller).
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-async fn detect_constrained_transport(
+async fn detect_transport_profile(
     pc: &Arc<RTCPeerConnection>,
     session_id: meshharbor_id::ObjectId,
-) -> bool {
+) -> crate::encode::TransportProfile {
+    use crate::encode::TransportProfile;
+
     if crate::encode::transport_is_constrained() {
-        return true;
+        return TransportProfile::PublicRelay;
     }
     // Bind each Arc so the borrowed `&RTCIceTransport` outlives the chain.
     let sctp = pc.sctp();
@@ -3110,18 +3120,29 @@ async fn detect_constrained_transport(
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
-            // as constrained. A public relay (real coturn) still does.
-            let relay = (local.typ == RTCIceCandidateType::Relay
+            // as PublicRelay. A public relay (real coturn) still does.
+            let ice_public_relay = (local.typ == RTCIceCandidateType::Relay
                 && !crate::encode::relay_addr_is_fast_local(&local.address))
                 || (remote.typ == RTCIceCandidateType::Relay
                     && !crate::encode::relay_addr_is_fast_local(&remote.address));
+            let profile = if ice_public_relay {
+                TransportProfile::PublicRelay
+            } else {
+                overlay_remote_transport_profile(
+                    &remote.address,
+                    session_id,
+                    TransportProfile::Direct,
+                )
+                .await
+            };
             // Relay-escape — log the ADDRESSES, not just the types: a
             // "direct" Srflx↔Prflx pair whose remote is the router's WAN IP
             // is a NAT hairpin, while a 192.168.x remote is the true LAN
             // path. Types alone couldn't tell them apart in the field.
             info!(
                 %session_id,
-                relay,
+                transport = profile.as_str(),
+                ice_public_relay,
                 local_typ = ?local.typ,
                 local_proto = ?local.protocol,
                 local_addr = %format!("{}:{}", local.address, local.port),
@@ -3130,7 +3151,7 @@ async fn detect_constrained_transport(
                 remote_addr = %format!("{}:{}", remote.address, remote.port),
                 "per-session ICE path detected (adaptive bitrate)"
             );
-            return relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+            return profile;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3138,11 +3159,11 @@ async fn detect_constrained_transport(
         %session_id,
         "ICE candidate pair not nominated within 3s — treating as direct (unconstrained)"
     );
-    false
+    TransportProfile::Direct
 }
 
 /// FR-35 P2 — the nominated pair's REMOTE address (the viewer host), the key
-/// the per-peer rate memory is kept under. `detect_constrained_transport` has
+/// the per-peer rate memory is kept under. `detect_transport_profile` has
 /// already waited for the nomination, so this normally returns at once.
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
@@ -3189,6 +3210,31 @@ async fn overlay_carrier_tag(remote_addr: &str) -> Option<String> {
     )
 }
 
+/// Non-blocking refresh of the per-peer rate memory key for mid-session
+/// transport profile transitions (avoids the startup polling loop).
+#[cfg(feature = "ffmpeg-encoder")]
+async fn current_rate_memory_key(
+    pc: &Arc<RTCPeerConnection>,
+    profile: crate::encode::TransportProfile,
+    rate_hi_bps: u32,
+) -> Option<String> {
+    if !profile.is_relayed() || rate_hi_bps == 0 {
+        return None;
+    }
+    let sctp = pc.sctp();
+    let dtls = sctp.transport();
+    let ice = dtls.ice_transport();
+    let addr = ice
+        .get_selected_candidate_pair()
+        .await
+        .map(|p| p.remote().address.clone())?;
+    let tag = overlay_carrier_tag(&addr).await;
+    Some(crate::encode::rate_memory::memory_key(
+        &addr,
+        tag.as_deref(),
+    ))
+}
+
 /// FR-35 P2 — persists the session's stable rate for its peer when the pump
 /// ends, whichever way it ends. The pump stores the governor's current stable
 /// rate into `stable` once per viewer window; `0` = nothing worth keeping.
@@ -3204,8 +3250,9 @@ struct RateMemoryGuard {
 }
 
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-impl Drop for RateMemoryGuard {
-    fn drop(&mut self) {
+impl RateMemoryGuard {
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    fn flush(&self) {
         let (Some(path), Some(peer)) = (self.path.as_ref(), self.peer.as_ref()) else {
             return;
         };
@@ -3222,6 +3269,9 @@ impl Drop for RateMemoryGuard {
         ]
         .into_iter()
         .find(|v| *v > 0);
+        if evidence.is_none() {
+            return;
+        }
         let mut mem = crate::encode::rate_memory::RateMemory::load(path);
         let kept = mem.record_session(peer, evidence, crate::encode::rate_memory::now_unix());
         if kept == 0 {
@@ -3238,6 +3288,29 @@ impl Drop for RateMemoryGuard {
                 warn!(peer, %e, "FR-35 rate memory: could not persist (memory stays off for this pair)")
             }
         }
+    }
+
+    /// Flush accumulated evidence for the outgoing carrier key, switch to
+    /// `new_peer`, and zero the accumulators so measurements from a new
+    /// carrier (e.g. `OrgRelay` or `Direct`) cannot poison the old carrier's
+    /// history.
+    #[cfg(feature = "ffmpeg-encoder")]
+    fn transition_peer(&mut self, new_peer: Option<String>) {
+        if self.peer == new_peer {
+            return;
+        }
+        self.flush();
+        self.peer = new_peer;
+        self.stable.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.opener_measured
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
+impl Drop for RateMemoryGuard {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -3308,71 +3381,100 @@ impl GatherTally {
     }
 }
 
+/// Pure 3-tier overlay carrier classifier:
+/// - `ConnectionType::Direct` -> `TransportProfile::Direct`
+/// - `ConnectionType::Relay` with `relay_kind == Some("org")` -> `TransportProfile::OrgRelay`
+/// - Any other relay / tunnel / churn state -> `TransportProfile::PublicRelay`
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder", test))]
+fn classify_overlay_peer(
+    connection: tunnel_core::localapi::ConnectionType,
+    relay_kind: Option<&str>,
+) -> crate::encode::TransportProfile {
+    use crate::encode::TransportProfile;
+    use tunnel_core::localapi::ConnectionType;
+
+    match connection {
+        ConnectionType::Direct => TransportProfile::Direct,
+        ConnectionType::Relay if relay_kind == Some("org") => TransportProfile::OrgRelay,
+        _ => TransportProfile::PublicRelay,
+    }
+}
+
+/// Fail-safe resolution for overlay carrier lookup outcomes: when the LocalAPI
+/// lookup transiently errors, times out, or returns unknown (`None`), preserve
+/// `previous` so an already `OrgRelay` or `PublicRelay` session is NEVER
+/// promoted back to `Direct`.
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder", test))]
+fn resolve_overlay_lookup(
+    lookup: Option<crate::encode::TransportProfile>,
+    previous: crate::encode::TransportProfile,
+) -> crate::encode::TransportProfile {
+    lookup.unwrap_or(previous)
+}
+
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-async fn current_pair_is_relay(
+async fn current_transport_profile(
     pc: &Arc<RTCPeerConnection>,
     session_id: meshharbor_id::ObjectId,
-    previous: bool,
-) -> Option<bool> {
+    previous: crate::encode::TransportProfile,
+) -> Option<crate::encode::TransportProfile> {
+    use crate::encode::TransportProfile;
+
     let sctp = pc.sctp();
     let dtls = sctp.transport();
     let ice = dtls.ice_transport();
     let pair = ice.get_selected_candidate_pair().await?;
     let local = pair.local();
     let remote = pair.remote();
-    // Loopback-TURN corp-relay (Phase 3): a loopback/overlay relay is the local
-    // agent's own fast TURN, not the capped far coturn — see
-    // `relay_addr_is_fast_local`. Mirrors `detect_constrained_transport`.
-    let relay = (local.typ == RTCIceCandidateType::Relay
+    let ice_public_relay = (local.typ == RTCIceCandidateType::Relay
         && !crate::encode::relay_addr_is_fast_local(&local.address))
         || (remote.typ == RTCIceCandidateType::Relay
             && !crate::encode::relay_addr_is_fast_local(&remote.address));
-    let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
-    if relay != previous {
+    let profile = if ice_public_relay {
+        TransportProfile::PublicRelay
+    } else {
+        overlay_remote_transport_profile(&remote.address, session_id, previous).await
+    };
+    if profile != previous {
         info!(
             %session_id,
-            was_relay = previous,
-            now_relay = relay,
+            was = previous.as_str(),
+            now = profile.as_str(),
             local_addr = %format!("{}:{}", local.address, local.port),
             remote_typ = ?remote.typ,
             remote_addr = %format!("{}:{}", remote.address, remote.port),
-            "transport path changed mid-session — updating bitrate clamp (relay-escape)"
+            "transport profile changed mid-session — updating adaptive rate/QP policy"
         );
     }
-    Some(relay)
+    Some(profile)
 }
 
-/// Overlay-aware constrained detection (2026-07-27, WINHOST-C field): a
-/// nominated pair whose REMOTE lives on the overlay is only as good as the
-/// overlay CARRIER underneath it. A relay-tier carrier (coturn / DERP) has
-/// WAN RTT + churn but masquerades as a "direct" host↔host pair — the pump
-/// then firehoses unclamped into a relay pipe and collapses (live capture:
-/// 821 kbps / 17 fps with 1.5–7.5 s decode stalls). This also closes the same
-/// blind spot in the loopback-TURN fast-local exemption: a local-relay pair
-/// still EGRESSES over the overlay carrier, so it must clamp when that
-/// carrier is relay-tier.
+/// Overlay-aware 3-tier transport detection.
 ///
-/// Asks the local daemon over LocalAPI (`Request::Peers`, the `mh peers`
-/// verb) which tier currently carries the peer that owns the remote address.
-/// Anything other than a live `Direct` carrier counts as constrained —
-/// `Relay`/`Tunnel` are capped paths, `Blocked`/`Offline` mean the carrier is
-/// mid-churn (the media pair is about to feel it).
+/// Asks the local daemon over LocalAPI (`Request::Peers`) which carrier serves
+/// the peer owning `remote_addr`:
+/// - `Direct` -> `TransportProfile::Direct`
+/// - `Relay` with `relay_kind == Some("org")` -> `TransportProfile::OrgRelay`
+/// - Any other relay/tunnel/churn carrier -> `TransportProfile::PublicRelay`
 ///
-/// Fail-OPEN by design: hatch off, non-overlay remote, daemon unreachable,
-/// peer unknown, or a slow pipe (>400 ms) → `false`, i.e. exactly today's
-/// behaviour — a broken LocalAPI can never degrade a healthy direct session.
-/// Escape hatch: `MESHHARBORD_OVERLAY_TIER_DETECT=0`.
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-async fn overlay_remote_is_relay_tier(remote_addr: &str, session_id: meshharbor_id::ObjectId) -> bool {
-    use tunnel_core::localapi::ConnectionType;
+/// Fail-safe on transient lookup error/timeout/missing peer: preserves
+/// `previous` so an existing `OrgRelay`/`PublicRelay` session is never
+/// promoted back to `Direct`. Escape hatch: `MESHHARBORD_OVERLAY_TIER_DETECT=0`.
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder", test))]
+async fn overlay_remote_transport_profile(
+    remote_addr: &str,
+    session_id: meshharbor_id::ObjectId,
+    previous: crate::encode::TransportProfile,
+) -> crate::encode::TransportProfile {
+    use crate::encode::TransportProfile;
 
     // node_env: accepts MESHHARBORD_/MESHHARBOR_NODE_ prefixes + the
     // `overlay_tier_detect` config key via the S2 fallback map.
     if tunnel_core::env::node_env("OVERLAY_TIER_DETECT").as_deref() == Some("0") {
-        return false;
+        return TransportProfile::Direct;
     }
     if !addr_is_overlay_range(remote_addr) {
-        return false;
+        return TransportProfile::Direct;
     }
     let query = async {
         let mut client = tunnel_core::localapi::connect().await.ok()?;
@@ -3384,23 +3486,28 @@ async fn overlay_remote_is_relay_tier(remote_addr: &str, session_id: meshharbor_
     };
     match tokio::time::timeout(Duration::from_millis(400), query).await {
         Ok(Some(peer)) => {
-            let constrained = !matches!(peer.connection, ConnectionType::Direct);
-            if constrained {
+            let relay_kind = peer
+                .relay_kind
+                .as_deref()
+                .or_else(|| peer.debug.as_ref().and_then(|d| d.relay_kind.as_deref()));
+            let profile = classify_overlay_peer(peer.connection, relay_kind);
+            if profile.is_relayed() {
                 info!(
                     %session_id,
                     peer = %peer.name,
                     carrier = ?peer.connection,
+                    relay_kind = ?relay_kind,
+                    transport = profile.as_str(),
                     upgrading = peer.upgrading,
                     rtt_ms = ?peer.rtt_ms,
-                    "overlay carrier under the nominated pair is not direct — treating transport as constrained"
+                    "overlay carrier under the nominated pair classified"
                 );
             }
-            constrained
+            profile
         }
-        // Peer unknown / daemon not running — nothing to learn, fail open.
-        Ok(None) => false,
-        // LocalAPI slower than the media pump can afford — fail open.
-        Err(_) => false,
+        // Peer unknown, daemon unreachable, or LocalAPI slower than the media
+        // pump can afford: never promote a relayed session back to Direct.
+        Ok(None) | Err(_) => resolve_overlay_lookup(None, previous),
     }
 }
 
@@ -5154,9 +5261,16 @@ async fn send_video_bytes_dc_frame(
 
     let total = wire.len();
     let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+    let total_chunks = chunk_count as usize;
     let mut off = 0usize;
     let mut chunk_idx: u16 = 0;
     while off < total {
+        // Smooth large multi-chunk IDR/motion bursts on reliable ordered DCs
+        // as well (decoupled from `!dc.ordered()`) so 20+ chunks are not
+        // dumped back-to-back into SCTP/UDP socket buffers.
+        if let Some(delay) = crate::dc_fec::pace_chunk_delay(chunk_idx as usize, total_chunks) {
+            tokio::time::sleep(delay).await;
+        }
         let end = (off + SCTP_CHUNK_SIZE).min(total);
         let res = if chunk_framing {
             let framed = chunk_framed(frame_seq, chunk_idx, chunk_count, &wire.slice(off..end));
@@ -5181,6 +5295,20 @@ async fn send_video_bytes_dc_frame(
     true
 }
 
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
+async fn video_dc_is_open(
+    video_bytes_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+) -> bool {
+    video_bytes_dc
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|dc| {
+            dc.ready_state()
+                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        })
+}
+
 #[allow(dead_code)]
 fn sync_input_motion_into_refiner(
     refiner: &mut crate::lossless_tiles::TileRefiner,
@@ -5197,11 +5325,18 @@ fn sync_input_motion_into_refiner(
     }
 }
 
+/// Encoded delta byte threshold below which a non-keyframe real capture on an
+/// always-returning backend (no XDamage) counts as quiet content for lossless
+/// tile stillness tracking. Matches `DEFER_MOTION_MIN_BYTES`.
+#[allow(dead_code)]
+const LOSSLESS_TILE_QUIET_DELTA_BYTES: usize = 4096;
+
 #[allow(dead_code)]
 fn feed_lossless_tile_refiner(
     refiner: &mut Option<crate::lossless_tiles::TileRefiner>,
-    frame: &crate::capture::Frame,
+    frame: &Arc<crate::capture::Frame>,
     is_major_motion: bool,
+    is_quiet_content: bool,
     wire_ctx: &DcWireContext,
     last_seen_input_at_us: &mut u64,
     now: std::time::Instant,
@@ -5211,14 +5346,12 @@ fn feed_lossless_tile_refiner(
     };
     sync_input_motion_into_refiner(refiner, wire_ctx, last_seen_input_at_us, now);
     if frame.pixel_format == crate::capture::PixelFormat::Bgra {
-        refiner.observe_bgra(
-            &frame.data,
-            frame.width as usize,
-            frame.height as usize,
-            frame.stride as usize,
-            is_major_motion,
-            now,
-        );
+        // Zero-copy Arc retention + deferred dirty-rect hashing on settle.
+        if is_quiet_content && !is_major_motion {
+            refiner.observe_quiet_frame(Arc::clone(frame), now);
+        } else {
+            refiner.observe_frame(Arc::clone(frame), is_major_motion, now);
+        }
     }
 }
 
@@ -5254,6 +5387,7 @@ fn try_build_lossless_tile_frame(
     }
     let refiner = refiner.as_mut()?;
     sync_input_motion_into_refiner(refiner, wire_ctx, last_seen_input_at_us, now);
+    refiner.finalize_pending_if_settled(now);
     if !wire_ctx.qos_budget.has_opportunistic_headroom_at(now) {
         return None;
     }
@@ -5278,6 +5412,24 @@ fn try_build_lossless_tile_frame(
         )),
         staged.commit,
     ))
+}
+
+/// Stamp the exact `base_frame_seq` of the immediately preceding wire video
+/// frame into a `FLAG_LOSSLESS_TILES` packet (bytes `13..17`, right after the
+/// 13-byte video-bytes outer header) when a quiet delta was queued right before
+/// the tile batch. Zero-copy when `base_frame_seq` already matches.
+#[allow(dead_code)]
+fn patch_lossless_tile_base_seq(wire: bytes::Bytes, last_sent_video_seq: u32) -> bytes::Bytes {
+    if last_sent_video_seq == 0 || wire.len() < 17 {
+        return wire;
+    }
+    let seq_bytes = last_sent_video_seq.to_le_bytes();
+    if wire[13..17] == seq_bytes {
+        return wire;
+    }
+    let mut patched = wire.to_vec();
+    patched[13..17].copy_from_slice(&seq_bytes);
+    bytes::Bytes::from(patched)
 }
 
 /// P5 — VP9 chroma resolution shared by the session dispatcher (pipeline
@@ -5605,42 +5757,39 @@ async fn media_pump_vp9_444_dc(
     // metronome (field DEVBOX→WINHOST-B 2026-07-27: text pulsing blur→crystal
     // every half second on all codecs).
     let mut settle_kf = crate::encode::rate_profile::SettleKeyframeGate::from_env();
-    // rc.130 — 60 ms (was 1 s), matching the FFmpeg pump. libvpx is synchronous
-    // (g_lag_in_frames=0) so there's no encoder-output queue to drain here, but
-    // the faster keepalive still feeds the browser decoder more tightly and
-    // pushes the last idle frame through the (now bounded, see the send task
-    // below) DC path promptly. Fires only on capture-None.
-    const IDLE_KEEPALIVE: Duration = Duration::from_millis(60);
+    // Still-frame QP convergence polish: emit at most ~2 polish frames (50 ms
+    // spacing) until VP9 q-index converges (<= 60), then drop to 1 s keepalive
+    // instead of encoding static desktops at 16.7 fps forever.
+    let mut still_polish = crate::encode::policy::StillPolishState::new(
+        crate::encode::policy::PolishCodec::Av1Vp9,
+    );
+    const IDLE_KEEPALIVE_SETTLED: Duration = Duration::from_secs(1);
 
-    // rc.166 freeze fix — relay-aware bitrate clamp + tighter backpressure.
-    // The WSL / corp path forces all media over a single TURN-TCP relay
-    // (MESHHARBORD_ICE_RELAY_TCP=1), which carries only ~1-4 Mbps and is
-    // head-of-line-blocked. The 0.20-bpp VP9-444 target (~12 Mbps at
-    // 2560×1600) collapses it. Clamp the encoder to relay_max_bps (3 Mbps
-    // default) and, per Change D, trip AIMD at a shallower 256 KiB buffered
-    // watermark so we shed BEFORE the relay's tiny pipe backs up seconds deep.
-    // Adaptive bitrate (A1) — detect THIS session's actual ICE path rather
-    // than reading the process-wide env flag. The env flag still wins as an
-    // explicit override (see `detect_constrained_transport`).
-    let mut constrained_transport = detect_constrained_transport(&pc, session_id).await;
-    // FR-74 P3 — the worst quality libvpx may pick on a DIRECT transport
-    // (`rc_max_quantizer`; relay keeps the uncapped 63). Resolved once: the
-    // env is process-stable. See `Vp9Encoder::set_max_quantizer` for why a
-    // cap and not a rate mode.
+    // 3-tier transport classification (`Direct` / `OrgRelay` / `PublicRelay`):
+    // private org backbones (`relay_kind == "org"`) start at 8 Mbps with
+    // CeilingLearner up to 20 Mbps and `rc_max_quantizer = 28`, instead of
+    // collapsing into the 3 Mbps / q=255 PublicRelay clamp.
+    let mut transport_profile = detect_transport_profile(&pc, session_id).await;
     let vp9_direct_max_q = crate::encode::libvpx::vp9_direct_max_q_from_env();
-    let mut bitrate_cap: u32 = if constrained_transport {
-        crate::encode::relay_max_bps()
-    } else {
-        u32::MAX
+    let mut bitrate_cap: u32 = transport_profile.starting_cap_bps();
+    let mut dc_buffered_high: u64 = match transport_profile {
+        crate::encode::TransportProfile::Direct => DC_BUFFERED_HIGH_BYTES,
+        crate::encode::TransportProfile::OrgRelay => 512 * 1024,
+        crate::encode::TransportProfile::PublicRelay => 256 * 1024,
     };
-    // Change D: trigger AIMD earlier on the shallow relay-TCP pipe.
-    let mut dc_buffered_high: u64 = if constrained_transport {
-        256 * 1024
-    } else {
-        DC_BUFFERED_HIGH_BYTES
-    };
-    if constrained_transport {
-        info!(%session_id, bitrate_cap, dc_buffered_high, "VP9-444 DC pump: constrained (relay-TCP) transport — clamping bitrate + tightening backpressure");
+    if transport_profile.is_relayed() {
+        info!(
+            %session_id,
+            transport = transport_profile.as_str(),
+            bitrate_cap,
+            ceiling_hi_bps = transport_profile.ceiling_hi_bps(),
+            dc_buffered_high,
+            max_q = crate::encode::libvpx::vp9_max_q_for_transport(
+                transport_profile,
+                vp9_direct_max_q
+            ),
+            "VP9-444 DC pump: relayed transport profile configured"
+        );
     }
     // Relay-escape — re-check the selected pair periodically (see the loop).
     let mut last_transport_check = std::time::Instant::now();
@@ -5779,82 +5928,58 @@ async fn media_pump_vp9_444_dc(
     // restores the rc.39/43 forcing.
     let scene_kf_enabled = node_env("SCENE_KF").as_deref() == Some("1");
 
-    // rc.45 — dynamic cpu-used boost during motion. the field-test host field
-    // test 2026-05-18 (rc.43) confirmed scene-change keyframe cascade
-    // is fixed (5× reduction in forced IDRs) but heavy-motion fps is
-    // still 8-12 because SW VP9 4:4:4 at 1920×1200 + cpu-used=6 on
-    // Iris Xe takes 80-120 ms per motion frame. cpu-used=8 cuts that
-    // ~50 %, recovering 15-25 fps during motion. Quality drop is
-    // ~20 % per-frame; barely visible during motion-blur anyway.
-    //
-    // Heuristic: piggyback on the existing scene-change detector. When
-    // a scene-change spike fires, BOOST cpu-used from base (env or
-    // default 6) to 8 for the next BOOST_DURATION frames. After the
-    // boost expires, drop back to base. Sustained-motion windows
-    // re-trigger the boost as long as motion continues; static
-    // periods restore quality automatically.
+    // Dynamic cpu-used adaptation driven by measured `encode_ms` pressure +
+    // capture damage area ratio (with hysteresis, restoring to base on
+    // still/light frames) instead of the unreachable 150 KB delta-byte spike.
     let base_cpu_used = crate::encode::libvpx::cpu_used_from_env();
-    const MOTION_BOOST_CPU_USED: std::os::raw::c_int = 8;
-    const MOTION_BOOST_DURATION_FRAMES: u64 = 60;
-    let mut motion_boost_until_frame: u64 = 0;
-    let mut current_cpu_used: std::os::raw::c_int = base_cpu_used;
+    let mut cpu_used_ctrl = crate::encode::policy::Vp9CpuUsedController::new(base_cpu_used);
 
-    // rc.33 — bitrate / quality state. Pre-rc.33 the encoder ran at
-    // its `DEFAULT_BITRATE_BPS = 8 Mbps` ceiling regardless of source
-    // resolution; at 4K this is ~1/3 of what RustDesk sends and is the
-    // dominant cause of blocky motion frames. We now drive
-    // `enc.set_bitrate(target)` after each encoder rebuild AND on
-    // `rc:quality` change AND on AIMD watermark crossings.
-    //
-    // Sentinel 0xFF on `last_applied_quality` so the first iteration
-    // unconditionally applies the current preference even when the
-    // controller hasn't yet pushed `rc:quality`.
+    // rc.33 — bitrate / quality state.
     let mut last_applied_quality: u8 = 0xFF;
-    // High watermark for the SECONDARY buffer-overflow decrease trigger
-    // (`dc_buffered_high` above resolves it to 256 KiB on a constrained relay,
-    // this 1 MiB const otherwise).
     const DC_BUFFERED_HIGH_BYTES: u64 = 1_048_576; // 1 MiB
 
-    // rc.166 freeze fix — dedicated DC send task, ported from the FFmpeg pump
-    // (rc.106). The chunked `dc.send().await` is SCTP-flow-controlled; on a
-    // multi-MB frame over the relay-TCP path it blocks for tens of ms → whole
-    // seconds under the 27s freeze. Doing it inline (pre-rc.166) stalled
-    // capture + input. Hand framed frames to this task over a small bounded
-    // channel; the pump never blocks on the link (see the `try_send` in the
-    // loop). A SINGLE consumer keeps the 16 KiB chunk order intact (the browser
-    // reassembler needs it). Depth is intentionally shallow so we stay
-    // low-latency — under sustained congestion the pump sheds load rather than
-    // building a stale backlog.
-    const VP9_SEND_QUEUE_DEPTH: usize = 2; // shallower than FFmpeg's 4 — VP9-444 frames are large; minimise input head-of-line delay
-    let send_depth = if constrained_transport {
-        VP9_SEND_QUEUE_DEPTH
-    } else {
-        // Direct/LAN path (localhost under WSL mirrored networking): plenty of
-        // bandwidth + sub-ms latency, so a deeper queue absorbs high-motion
-        // frame bursts instead of shedding them (the "movement stutter").
-        // Input rides a SEPARATE DC, so a deeper video queue adds no input lag.
-        8
+    // Dedicated DC send task with pre-encode byte admission ledger + queue-wait
+    // telemetry (ported from the FFmpeg DC pump).
+    const VP9_SEND_QUEUE_DEPTH: usize = 2;
+    let send_depth = match transport_profile {
+        crate::encode::TransportProfile::Direct => 8,
+        crate::encode::TransportProfile::OrgRelay => 4,
+        crate::encode::TransportProfile::PublicRelay => VP9_SEND_QUEUE_DEPTH,
     };
     let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(
+        std::time::Instant,
         bytes::Bytes,
         Option<crate::lossless_tiles::TileCommit>,
+        crate::encode::rate_profile::InflightPermit,
     )>(send_depth);
     let (tile_ack_tx, mut tile_ack_rx) =
         tokio::sync::mpsc::unbounded_channel::<(crate::lossless_tiles::TileCommit, bool)>();
-    // P8c — the rate governor owns this pump's AIMD (rc.171 — driven off
-    // SEND-CHANNEL OCCUPANCY at the capacity gate, the real webrtc-rs
-    // backpressure signal; `dc.buffered_amount()` stays low under SCTP flow
-    // control even while saturated) and the rc.188 viewer-rate fps cap.
-    // The encode-pressure/tier halves sit unused here (libvpx has its own
-    // cpu_used/quality levers). See `encode::governor` module docs — incl.
-    // the preserved rebuild divergence (`on_encoder_rebuilt_mirror_only`).
+    let inflight = crate::encode::rate_profile::InflightCounters::new();
+    let constrained_queue_measured = crate::encode::constrained_queue_measured_enabled();
+    let direct_lag_bound_ms = crate::encode::rate_profile::direct_queue_ms();
+    let direct_hrd_pct = crate::encode::rate_profile::direct_hrd_pct();
+    let send_wait_us_sum = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let send_wait_us_max = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let send_wait_frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let send_head_enqueued_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let head_wait_epoch = std::time::Instant::now();
+    let mut direct_wait_ema_ms: f64 = 0.0;
+    let mut gate_sw_sum_last: u64 = 0;
+    let mut gate_sw_frames_last: u64 = 0;
+    let mut win_sent_last: u64 = 0;
+    let mut win_skips_last: u64 = 0;
+    let mut win_sw_sum_last: u64 = 0;
+    let mut win_sw_frames_last: u64 = 0;
+    let mut last_ceiling_bps: u32 = 0;
+
+    // P8c + CeilingLearner enabled for VP9-444 (`hi_bps > 0` on relayed tiers:
+    // up to 20 Mbps on `OrgRelay`, up to 8 Mbps on `PublicRelay`, bounded per
+    // frame by the resolution/quality plan).
     let mut governor = crate::encode::governor::RateGovernor::new(
         target_fps,
         send_depth,
         crate::encode::governor::GovernorFlags::from_env(),
-        // FR-35 — the ceiling learner is field-verified on the FFmpeg pump
-        // only; this pump keeps today's fixed ceiling in P1.
-        0,
+        transport_profile.ceiling_hi_bps(),
         None,
         std::time::Instant::now(),
     );
@@ -5869,6 +5994,10 @@ async fn media_pump_vp9_444_dc(
         let frames_sent = frames_sent.clone();
         let bytes_written = bytes_written.clone();
         let send_errors = send_errors.clone();
+        let send_wait_us_sum = send_wait_us_sum.clone();
+        let send_wait_us_max = send_wait_us_max.clone();
+        let send_wait_frames = send_wait_frames.clone();
+        let send_head_enqueued_us = send_head_enqueued_us.clone();
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
         let last_video_frame_seq = last_video_frame_seq.clone();
@@ -5877,22 +6006,31 @@ async fn media_pump_vp9_444_dc(
         let tile_ack_tx = tile_ack_tx.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
-            // FR-17 — see the ffmpeg pump: the sequence lives in the send
-            // task because that is what puts messages on the wire.
             let mut frame_seq: u32 = 0;
-            // Measured-rate v2 — time each frame's chunked serialisation;
-            // the sink keeps only genuinely blocked sends (≥10 ms of SCTP
-            // flow control), so buffer headroom never biases the estimate
-            // (`encode::goodput`).
+            let mut last_sent_video_seq: u32 = 0;
             while let Some(first) = send_rx.recv().await {
                 let mut next = Some(first);
-                while let Some((wire, tile_commit)) = next.take() {
+                while let Some((enqueued_at, wire, tile_commit, permit)) = next.take() {
+                    let total = wire.len();
                     let mut tile_committed = false;
-                    if let Some(dc) = video_bytes_dc.lock().await.clone() {
-                        let total = wire.len();
+                    // Drop the Tokio MutexGuard strictly BEFORE awaiting network sends.
+                    let dc_opt = { video_bytes_dc.lock().await.clone() };
+                    if let Some(dc) = dc_opt {
                         let ser_start = std::time::Instant::now();
+                        send_head_enqueued_us.store(
+                            enqueued_at
+                                .saturating_duration_since(head_wait_epoch)
+                                .as_micros() as u64
+                                + 1,
+                            Relaxed,
+                        );
                         frame_seq = frame_seq.wrapping_add(1);
                         let is_tile_frame = (wire.get(4).copied().unwrap_or(0) & FLAG_LOSSLESS_TILES) != 0;
+                        let wire = if is_tile_frame {
+                            patch_lossless_tile_base_seq(wire, last_sent_video_seq)
+                        } else {
+                            wire
+                        };
                         let ok = send_video_bytes_dc_frame(
                             &dc,
                             &wire,
@@ -5907,6 +6045,7 @@ async fn media_pump_vp9_444_dc(
                         if ok {
                             tile_committed = true;
                             if !is_tile_frame {
+                                last_sent_video_seq = frame_seq;
                                 last_video_frame_seq
                                     .store(frame_seq, std::sync::atomic::Ordering::Release);
                                 qos_budget.record_realtime_send(total);
@@ -5914,11 +6053,17 @@ async fn media_pump_vp9_444_dc(
                             frames_sent.fetch_add(1, Relaxed);
                             bytes_written.fetch_add(total as u64, Relaxed);
                             goodput_sink.record(total as u64, ser_start.elapsed());
+                            let waited_us = enqueued_at.elapsed().as_micros() as u64;
+                            send_wait_us_sum.fetch_add(waited_us, Relaxed);
+                            send_wait_us_max.fetch_max(waited_us, Relaxed);
+                            send_wait_frames.fetch_add(1, Relaxed);
                         }
                     }
                     if let Some(commit) = tile_commit {
                         let _ = tile_ack_tx.send((commit, tile_committed));
                     }
+                    send_head_enqueued_us.store(0, Relaxed);
+                    drop(permit);
                     next = send_rx.try_recv().ok();
                 }
             }
@@ -5931,52 +6076,38 @@ async fn media_pump_vp9_444_dc(
         // joiner finding this stale evicts the pipeline (a wedged encode
         // can block this task forever with no way to drop the Pipeline).
         pipeline.beat();
-        // Relay-escape — every TRANSPORT_RECHECK_INTERVAL re-read the
-        // selected ICE pair: Chrome renominates mid-session (relay→direct
-        // once the mDNS-resolved host pair succeeds; direct→relay on a path
-        // failure) and the bitrate clamp should follow LIVE instead of
-        // staying pinned to the pump-start guess. The env override still
-        // pins constrained (the ICE policy itself is forced to relay —
-        // nothing to re-detect). The send-queue depth + buffered watermark
-        // stay as chosen at start (the channel size is fixed at
-        // construction); the ceiling is the lever that matters.
+        // Periodic 5 s transport recheck — updates 3-tier `TransportProfile`
+        // live (never promoting a relayed session to `Direct` on lookup error).
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
             if !crate::encode::transport_is_constrained() {
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
-                if let Some(relay) = relay_now
-                    && relay != constrained_transport
+                let profile_now =
+                    current_transport_profile(&pc, session_id, transport_profile).await;
+                if let Some(profile) = profile_now
+                    && profile != transport_profile
                 {
-                    constrained_transport = relay;
-                    bitrate_cap = if relay {
-                        crate::encode::relay_max_bps()
-                    } else {
-                        u32::MAX
+                    transport_profile = profile;
+                    bitrate_cap = profile.starting_cap_bps();
+                    dc_buffered_high = match profile {
+                        crate::encode::TransportProfile::Direct => DC_BUFFERED_HIGH_BYTES,
+                        crate::encode::TransportProfile::OrgRelay => 512 * 1024,
+                        crate::encode::TransportProfile::PublicRelay => 256 * 1024,
                     };
-                    dc_buffered_high = if relay {
-                        256 * 1024
-                    } else {
-                        DC_BUFFERED_HIGH_BYTES
-                    };
-                    // FR-74 P3 — the worst-quality cap follows the transport:
-                    // uncapped on a relay (the rate cap rules there), capped
-                    // on a direct path.
+                    governor.set_ceiling_hi_bps(profile.ceiling_hi_bps());
                     if let Some(h) = encoder.as_mut() {
-                        let q = if relay {
-                            crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
-                        } else {
-                            vp9_direct_max_q
-                        };
+                        let q = crate::encode::libvpx::vp9_max_q_for_transport(
+                            profile,
+                            vp9_direct_max_q,
+                        );
                         h.with(move |e| e.set_max_quantizer(q)).await;
                         info!(
                             %session_id,
-                            relay,
+                            transport = profile.as_str(),
+                            bitrate_cap,
                             max_q = q,
-                            "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
+                            "VP9-444 worst-quality cap and ceiling re-applied after transport flip"
                         );
                     }
-                    // Badge-truth: refresh the browser badge with the new
-                    // transport via the retry block below.
                     video_info_sent = false;
                 }
             }
@@ -6012,7 +6143,7 @@ async fn media_pump_vp9_444_dc(
             if native_w > 0 {
                 // FR-33 P3 — name the LAN capture when it is the reason THIS
                 // viewer is relayed (per-prefix, like the P2 gate).
-                let reason = lan_capture_reason(&pc, constrained_transport).await;
+                let reason = lan_capture_reason(&pc, transport_profile.is_relayed()).await;
                 // FR-70 P1 — the cap in force and why (see the FFmpeg twin).
                 let cap_reason = last_dims_plan
                     .filter(|(user, effective, _)| effective != user)
@@ -6022,7 +6153,7 @@ async fn media_pump_vp9_444_dc(
                     "libvpx",
                     false,
                     chroma_wire,
-                    constrained_transport,
+                    transport_profile.is_relayed(),
                     native_w,
                     native_h,
                     viewers,
@@ -6044,16 +6175,19 @@ async fn media_pump_vp9_444_dc(
             }
         }
 
-        // rc.166 freeze fix — BACKPRESSURE GATE (ported from FFmpeg pump
-        // rc.111). Gate frame PRODUCTION on the send channel having capacity.
-        // When the send task can't drain the relay-TCP link fast enough the
-        // bounded channel fills; skip BEFORE capture+encode so we don't waste a
-        // VP9 encode on a frame we can't send AND — unlike the AIMD-skip below
-        // — we do NOT request a keyframe here: skipping before encode leaves the
-        // encoder's reference chain intact (the next encoded frame just deltas
-        // from the last ENCODED one across the gap), same rationale as the
-        // FFmpeg rc.111 comment. Check is_closed() FIRST so a dead send task
-        // exits the pump instead of livelocking on a permanently-0 capacity.
+        // Pre-open DC gate: before capturing, tiling, or encoding, verify that
+        // either the owner's `video-bytes` DC is `Open` or shared-pipeline
+        // followers are consuming frames. Prevents burning pre-open IDRs during
+        // DTLS/SCTP handshake and keeps `kf_gate` from advancing its 6.5 s
+        // encoder-failure rebuild timer before transport is ready.
+        if !video_dc_is_open(&video_bytes_dc).await && pipeline.follower_count() == 0 {
+            dc_unopen_drops += 1;
+            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            kf_gate.on_transport_not_ready();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            continue;
+        }
+
         if send_tx.is_closed() {
             warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
             return;
@@ -6062,17 +6196,73 @@ async fn media_pump_vp9_444_dc(
             send_depth.saturating_sub(send_tx.capacity()),
             send_depth,
         );
-        if send_tx.capacity() == 0 || pipeline.followers_congested() {
+        // Pre-encode byte-budget admission gate (ported from FFmpeg DC pump).
+        let queue_budget = if transport_profile.is_relayed() {
+            let nominal_ref = if transport_profile.is_org_relay() {
+                transport_profile
+                    .starting_cap_bps()
+                    .max(governor.learned_ceiling_bps())
+            } else {
+                crate::encode::relay_max_bps()
+            };
+            let measured = governor.pipe_bps(std::time::Instant::now(), true);
+            let reference = crate::encode::rate_profile::constrained_queue_reference_bps(
+                nominal_ref,
+                measured,
+                constrained_queue_measured,
+            );
+            crate::encode::rate_profile::constrained_queue_budget_bytes(reference)
+        } else {
+            crate::encode::rate_profile::direct_queue_budget_bytes(last_ceiling_bps)
+        };
+        let inflight_now = inflight.bytes();
+        let byte_gate = if transport_profile.is_relayed() {
+            inflight_now >= queue_budget
+        } else {
+            {
+                let sum_now = send_wait_us_sum.load(std::sync::atomic::Ordering::Relaxed);
+                let frames_now = send_wait_frames.load(std::sync::atomic::Ordering::Relaxed);
+                let frames = frames_now.saturating_sub(gate_sw_frames_last);
+                if frames > 0 {
+                    let avg_ms =
+                        sum_now.saturating_sub(gate_sw_sum_last) as f64 / frames as f64 / 1000.0;
+                    direct_wait_ema_ms = 0.7 * direct_wait_ema_ms + 0.3 * avg_ms;
+                }
+                gate_sw_sum_last = sum_now;
+                gate_sw_frames_last = frames_now;
+            }
+            let head = send_head_enqueued_us.load(std::sync::atomic::Ordering::Relaxed);
+            let head_wait_ms = if head == 0 {
+                0.0
+            } else {
+                head_wait_epoch
+                    .elapsed()
+                    .as_micros()
+                    .saturating_sub((head - 1) as u128) as f64
+                    / 1000.0
+            };
+            let hard_budget = crate::encode::rate_profile::direct_queue_hard_budget_bytes(
+                last_ceiling_bps,
+                direct_hrd_pct,
+            );
+            crate::encode::rate_profile::direct_gate_trips(
+                inflight_now,
+                queue_budget,
+                hard_budget,
+                direct_wait_ema_ms.max(head_wait_ms),
+                direct_lag_bound_ms,
+            )
+        };
+        // Always allow at least 1 recovery keyframe through an empty/tight
+        // byte budget so recovery never deadlocks under congestion.
+        let byte_blocked = crate::encode::rate_profile::byte_budget_blocks_encode(
+            byte_gate,
+            inflight_now,
+            keyframe_requested.load(std::sync::atomic::Ordering::Relaxed),
+            inflight.has_keyframe_in_flight(),
+        );
+        if send_tx.capacity() == 0 || pipeline.followers_congested() || byte_blocked {
             frames_skipped_backpressure += 1;
-            // Adaptive bitrate (rc.171) — a FULL send channel is the real DC
-            // backpressure signal. Drive the multiplicative decrease HERE,
-            // before the `continue`, so it runs DURING sustained congestion
-            // (pre-rc.171 the loop bailed at this gate and the AIMD below
-            // never ran → bitrate pinned at 12.4 Mbps, the ~2 fps starvation
-            // bug). Apply to the existing encoder immediately so the next
-            // frame that DOES get through is already smaller.
-            // P5 — a congested follower gates production identically (the
-            // shared stream paces to the slowest link; see media_share).
             if let Some(applied) = governor.on_backpressure_skip(std::time::Instant::now())
                 && let Some(enc) = encoder.as_mut()
             {
@@ -6082,12 +6272,6 @@ async fn media_pump_vp9_444_dc(
             continue;
         }
 
-        // FR-112 P2 — cadence pacing, as the FFmpeg pump's (FR-1 P5): when the
-        // software encoder cannot hold the target, take frames on an even grid
-        // at the rate it sustains instead of a ragged mix of 16 and 33 ms gaps.
-        // Slots run from consumption, so an encode longer than the interval
-        // degrades to the natural cadence, never a burst. Never below 30, the
-        // pace 0.4.141 ran at (`paced_software_fps`).
         if let Some(paced) = governor.paced_software_fps() {
             let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
             let now = std::time::Instant::now();
@@ -6107,7 +6291,9 @@ async fn media_pump_vp9_444_dc(
         // it what it waits for (FR-93 P3e).
         let next_frame = capturer.next_frame().await;
         let mut is_real_frame = false;
+        let mut is_polish_frame = false;
         let mut is_major_motion = false;
+        let mut frame_damage_pm: Option<u32> = None;
         let frame: std::sync::Arc<crate::capture::Frame> = match next_frame {
             Ok(Some(f)) => {
                 frames_captured += 1;
@@ -6121,75 +6307,47 @@ async fn media_pump_vp9_444_dc(
                 // Motion continues — the settle gate counts the episode.
                 settle_kf.note_real_frame();
                 is_real_frame = true;
-                is_major_motion = arc
+                frame_damage_pm = arc
                     .damage
-                    .area_permille(arc.width as u64 * arc.height as u64)
-                    .is_some_and(|pm| pm >= 400);
+                    .area_permille(arc.width as u64 * arc.height as u64);
+                is_major_motion = frame_damage_pm.is_some_and(|pm| pm >= 400);
                 arc
             }
             Ok(None) => {
-                // FR-93 P3e — the display is off (P5f: this user's session is
-                // in the background): the controller is told, and no keepalive
-                // re-encodes the last frame (a decoded frame would clear the
-                // viewer's notice).
                 if capture_wait.hold(capturer.waits_for(), session_id, &control_dc) {
-                    // P5f — and the pump stays abortable. Mutter's frame wait
-                    // blocks in place and never yields, so without this the
-                    // loop never reached an await that yields: a viewer that
-                    // left during the wait left its pump running, holding
-                    // the screencast (GNOME's sharing indicator up) and the
-                    // shared pipeline, which took each new viewer on as a
-                    // follower of a pump that sent nothing.
                     tokio::task::yield_now().await;
                     continue;
                 }
-                if last_capture_at.elapsed() >= IDLE_KEEPALIVE {
-                    if let Some(ref f) = last_good_frame {
-                        last_capture_at = std::time::Instant::now();
-                        // rc.187 (burst-gated) — first keepalive after a real
-                        // motion burst settles = keyframe, so a viewer that
-                        // dropped frames mid-motion resyncs to the settled
-                        // state instead of freezing on the old position.
-                        // FR-10 — suppressed on thrifty constrained sessions
-                        // (quality refresh, not correctness; the lump costs
-                        // more than the crispness buys on a thin relay).
-                        if let Some(burst) =
-                            settle_kf.should_fire_on_settle(std::time::Instant::now())
-                        {
-                            if constrained_transport && relay_idr_thrift {
-                                settle_kf_suppressed += 1;
-                            } else {
-                                keyframe_requested
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                                crate::session_telemetry::counters(session_id).note_keyframe();
-                                tracing::info!(
-                                    %session_id,
-                                    burst,
-                                    "idle-settle keyframe (motion burst ended)"
-                                );
-                            }
-                        }
-                        f.clone()
-                    } else {
-                        tokio::time::sleep(frame_duration_floor).await;
-                        continue;
-                    }
-                } else {
+                let now = std::time::Instant::now();
+                let send_buffer_clean = send_tx.capacity() == send_depth && inflight_now == 0;
+                let polish_allowed = transport_profile.is_direct() || send_buffer_clean;
+                let polish_due = polish_allowed && still_polish.wants_polish_frame(now);
+                let kf_due = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed);
+                let keepalive_due = last_capture_at.elapsed() >= IDLE_KEEPALIVE_SETTLED;
+
+                // Always allow TileRefiner to finalize its deferred Arc<Frame>
+                // snapshot once STILL_THRESHOLD (200 ms) elapses, independent of
+                // the 1 s keepalive cadence (XDamage emits no frames at rest).
+                if !polish_due && !kf_due {
                     drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
-                    if let Some(dc) = video_bytes_dc.lock().await.as_ref()
-                        && dc.ready_state()
-                            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                    if video_dc_is_open(&video_bytes_dc).await
                         && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
                             &mut tile_refiner,
                             &wire_ctx,
                             &mut last_seen_input_at_us,
                             last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
                             send_tx.capacity() == send_depth && !pipeline.followers_congested(),
-                            std::time::Instant::now(),
+                            now,
                         )
                     {
-                        if let Err(err) = send_tx.try_send((tile_wire, Some(tile_commit))) {
-                            let (_, commit) = err.into_inner();
+                        let permit = inflight.reserve(tile_wire.len(), false);
+                        if let Err(err) = send_tx.try_send((
+                            std::time::Instant::now(),
+                            tile_wire,
+                            Some(tile_commit),
+                            permit,
+                        )) {
+                            let (_, _, commit, _) = err.into_inner();
                             if let (Some(refiner), Some(commit)) =
                                 (tile_refiner.as_mut(), commit.as_ref())
                             {
@@ -6197,7 +6355,37 @@ async fn media_pump_vp9_444_dc(
                             }
                         }
                     }
-                    tokio::time::sleep(frame_duration_floor / 2).await;
+                }
+
+                if (polish_due || kf_due || keepalive_due)
+                    && let Some(ref f) = last_good_frame
+                {
+                    last_capture_at = now;
+                    is_polish_frame = polish_due;
+                    if let Some(burst) = settle_kf.should_fire_on_settle(now) {
+                        if transport_profile.is_public_relay() && relay_idr_thrift {
+                            settle_kf_suppressed += 1;
+                        } else if transport_profile.is_direct() || send_buffer_clean {
+                            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+                            crate::session_telemetry::counters(session_id).note_keyframe();
+                            tracing::info!(
+                                %session_id,
+                                burst,
+                                transport = transport_profile.as_str(),
+                                "idle-settle keyframe (motion burst ended)"
+                            );
+                        } else {
+                            settle_kf_suppressed += 1;
+                        }
+                    }
+                    f.clone()
+                } else {
+                    tokio::time::sleep(if last_good_frame.is_some() {
+                        frame_duration_floor / 2
+                    } else {
+                        frame_duration_floor
+                    })
+                    .await;
                     continue;
                 }
             }
@@ -6255,9 +6443,9 @@ async fn media_pump_vp9_444_dc(
             merged_priority_cap: pipeline.merged_priority_cap(
                 crate::encode::priority_relay_cap(
                     priority.load(std::sync::atomic::Ordering::Relaxed),
-                    constrained_transport,
+                    transport_profile.is_public_relay(),
                 ),
-                constrained_transport,
+                transport_profile.is_public_relay(),
             ),
             // The VP9-444 pump has no slow-link profile (FR-59 P5 is the
             // FFmpeg pump's); nothing to attribute here.
@@ -6288,7 +6476,7 @@ async fn media_pump_vp9_444_dc(
                     reason = dims_plan.reason.as_str(),
                     native_w = cap_native_w,
                     native_h = cap_native_h,
-                    constrained = constrained_transport,
+                    transport = transport_profile.as_str(),
                     "VP9-444 DC pump: agent-side resolution cap engaged (relay/SW-encode)"
                 );
             }
@@ -6353,16 +6541,6 @@ async fn media_pump_vp9_444_dc(
             // shrinking the buffer in-place and risking off-by-one.
             continue;
         }
-        if is_real_frame {
-            feed_lossless_tile_refiner(
-                &mut tile_refiner,
-                &frame,
-                is_major_motion,
-                &wire_ctx,
-                &mut last_seen_input_at_us,
-                last_capture_at,
-            );
-        }
 
         if encoder_dims != Some((w, h)) {
             // rc.61 — resolve chroma format. Priority order:
@@ -6415,28 +6593,23 @@ async fn media_pump_vp9_444_dc(
                     // boot-time default bitrate until we push the
                     // resolution-derived quality target through.
                     last_applied_quality = 0xFF;
-                    governor.on_encoder_rebuilt_mirror_only();
-                    // rc.45 — encoder rebuild starts at base cpu-used
-                    // (apply_screen_content_controls reads the env
-                    // var). Reset our tracking so the next motion
-                    // boost properly logs the from-value.
-                    current_cpu_used = base_cpu_used;
-                    motion_boost_until_frame = 0;
-                    // FR-74 P3 — on a direct transport, cap the worst quality
-                    // libvpx may pick: its one-pass CBR resets q to 255 on
-                    // every wheel notch of a text scroll and walks it down
-                    // ~7 per frame, so a choppy scroll was rendered at the
-                    // worst quality while spending a fifth of its target.
-                    // The cap holds the notch frames at a readable quality;
-                    // everything else (refine to lossless, the target as an
-                    // average bound) stays. Relay keeps libvpx's 63.
-                    if !constrained_transport && let Some(h) = encoder.as_mut() {
-                        let q = vp9_direct_max_q;
+                    // Force AIMD to re-apply its live target to the rebuilt
+                    // encoder so rebuilt encoders never revert to default 8M/QP.
+                    governor.on_encoder_rebuilt();
+                    cpu_used_ctrl.reset();
+                    // Re-apply the 3-tier `rc_max_quantizer` (`Direct=16`,
+                    // `OrgRelay=28`, `PublicRelay=48`) on every encoder build.
+                    if let Some(h) = encoder.as_mut() {
+                        let q = crate::encode::libvpx::vp9_max_q_for_transport(
+                            transport_profile,
+                            vp9_direct_max_q,
+                        );
                         h.with(move |e| e.set_max_quantizer(q)).await;
                         info!(
                             %session_id,
+                            transport = transport_profile.as_str(),
                             max_q = q,
-                            "FR-74 P3: VP9-444 worst quality capped on the direct path"
+                            "VP9-444 worst-quality cap applied on encoder build"
                         );
                     }
                 }
@@ -6498,35 +6671,58 @@ async fn media_pump_vp9_444_dc(
         // viewer can decode. Keyframes are never skipped. P5 (in the fold
         // closure) — floor: fold every follower's decode report in, take
         // the max divisor, and step the spill gate (see media_share).
-        if let Some(vw) = governor.tick_viewer_window(
+        // Hand the governor this window's sender-side facts before folding the
+        // viewer window (ported from FFmpeg DC pump so plane classification
+        // sees real VP9-444 inflight bytes, skips, and queue waits).
+        {
+            let sent_now = frames_sent.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_sum_now = send_wait_us_sum.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_frames_now = send_wait_frames.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_frames = sw_frames_now.saturating_sub(win_sw_frames_last);
+            let sw_avg_ms = (sw_frames > 0).then(|| {
+                sw_sum_now.saturating_sub(win_sw_sum_last) as f64 / sw_frames as f64 / 1000.0
+            });
+            governor.note_window_sender(crate::encode::governor::WindowSenderStats {
+                inflight_bytes: inflight.bytes(),
+                budget_bytes: queue_budget,
+                gate_skips: frames_skipped_backpressure.saturating_sub(win_skips_last) as u32,
+                send_wait_max_ms: send_wait_us_max.load(std::sync::atomic::Ordering::Relaxed)
+                    as f64
+                    / 1000.0,
+                send_wait_avg_ms: sw_avg_ms,
+                frames_sent: sent_now.saturating_sub(win_sent_last) as u32,
+                stalled_passes: 0,
+            });
+            win_sent_last = sent_now;
+            win_skips_last = frames_skipped_backpressure;
+            win_sw_sum_last = sw_sum_now;
+            win_sw_frames_last = sw_frames_now;
+        }
+        if let Some(vw) = governor.tick_viewer_window_for_profile(
             std::time::Instant::now(),
             target_fps,
             || viewer_report.take_report(),
-            // FR-15 — the viewer's paint age; acted on only when the
-            // transport is constrained (direct has its own measured
-            // ceiling + byte gate), learned always so the heartbeat can
-            // report it on every transport.
             || viewer_report.take_age(),
-            // FR-59 P3 — the viewer's link report (arrival rate + how much
-            // its transit queue grew). Needs no clock probe, so it speaks
-            // in the windows the age above cannot.
             || viewer_report.take_link(),
-            constrained_transport,
+            transport_profile,
             |own_div| pipeline.step_viewer_windows(own_div, target_fps),
             bytes_written.load(std::sync::atomic::Ordering::Relaxed),
         ) && (vw.changed
             || vw.struggling
             || vw.age_over
             || vw.link_congested
-            || vw.drain_for_ms.is_some())
+            || vw.drain_for_ms.is_some()
+            || vw.ceiling_grown.is_some())
         {
             info!(
                 %session_id,
+                transport = transport_profile.as_str(),
                 reported_fps = vw.reported_fps,
                 struggling = vw.struggling,
                 age_over = vw.age_over,
                 link_congested = vw.link_congested,
                 link_ceiling_bps = ?vw.link_ceiling_bps,
+                ceiling_grown = ?vw.ceiling_grown,
                 drain_for_ms = ?vw.drain_for_ms,
                 age_ms = vw.age_ms.map(|(a, _)| a),
                 age_floor_ms = vw.age_ms.and(governor.viewer_age().map(|(_, f)| f)),
@@ -6584,24 +6780,33 @@ async fn media_pump_vp9_444_dc(
             } else {
                 base
             };
-            let ceiling = quality::target_bitrate(q_now, base).min(bitrate_cap);
-            // 2026-08-26 — area-scaled AIMD floor (flat 1.5 M on a
-            // constrained transport; see `encode::area_min_bitrate_bps`).
-            let aimd_floor = crate::encode::area_min_bitrate_bps(w, h, constrained_transport);
-            // Shared-pipeline egress split (see `shared_split_ceiling_bps`):
-            // N viewers of one constrained encoder send N copies over the same
-            // relay uplink; divide the ceiling by the live viewer count.
+            let plan_unclamped = quality::target_bitrate(q_now, base);
+            let plan_ceiling = plan_unclamped.min(bitrate_cap);
+            // Bound `CeilingLearner` by the resolution/quality plan so it
+            // climbs up to min(20 Mbps, plan) on `OrgRelay` (or min(8 Mbps, plan)
+            // on `PublicRelay`) without overshooting small resolutions.
+            let learner_hi = transport_profile.ceiling_hi_bps().min(plan_unclamped);
+            governor.set_ceiling_hi_bps(learner_hi);
+            let aimd_floor =
+                crate::encode::area_min_bitrate_bps(w, h, transport_profile.is_relayed());
+            let shared_viewer_div = if crate::encode::shared_rate_split_enabled() {
+                (1 + pipeline.follower_count()) as u32
+            } else {
+                1
+            };
+            governor.set_shared_viewer_div(shared_viewer_div);
             let ceiling = crate::encode::shared_split_ceiling_bps(
-                ceiling,
-                (1 + pipeline.follower_count()) as u32,
+                governor.effective_ceiling(plan_ceiling, transport_profile.is_relayed()),
+                shared_viewer_div,
                 aimd_floor,
-                constrained_transport,
-                crate::encode::shared_rate_split_enabled(),
+                transport_profile.is_relayed(),
+                true,
             );
-            if let Some(applied) = governor.pre_encode_tick(
-                ceiling,
+            last_ceiling_bps = ceiling;
+            if let Some(applied) = governor.pre_encode_tick_for_profile(
+                plan_ceiling,
                 aimd_floor,
-                constrained_transport,
+                transport_profile,
                 send_tx.capacity(),
                 std::time::Instant::now(),
             ) {
@@ -6609,15 +6814,25 @@ async fn media_pump_vp9_444_dc(
                 if q_now != last_applied_quality || applied.changed {
                     info!(
                         %session_id,
+                        transport = transport_profile.as_str(),
                         quality = quality::label(q_now),
                         base_bps = base,
-                        ceiling_bps = ceiling,
+                        ceiling_bps = last_ceiling_bps,
                         target_bps = applied.bps,
                         "VP9-444 set_bitrate (AIMD)"
                     );
                 }
             }
             last_applied_quality = q_now;
+        }
+
+        // Before encoding a still polish / keepalive frame, restore base
+        // `cpu_used` immediately so static text sharpens cleanly.
+        if !is_real_frame
+            && let Some(next_cpu) = cpu_used_ctrl.on_still()
+        {
+            enc.with(move |e| e.set_speed(next_cpu as std::os::raw::c_int))
+                .await;
         }
 
         let encode_start = std::time::Instant::now();
@@ -6634,27 +6849,69 @@ async fn media_pump_vp9_444_dc(
         encode_ops += 1;
         frames_encoded += packets.len() as u64;
 
-        // P8 Phase 5 — fold the encoder's QP reports into the window.
+        // P8 Phase 5 — fold the encoder's QP reports into the window + feed StillPolishState.
+        let mut frame_max_qp: Option<u8> = None;
         for pkt in &packets {
             if let Some(q) = pkt.qp {
                 qp_sum += q.max(0) as u64;
                 qp_max = qp_max.max(q);
                 qp_n += 1;
+                let clamped = q.clamp(0, 255) as u8;
+                frame_max_qp = Some(frame_max_qp.map_or(clamped, |prev| prev.max(clamped)));
             }
         }
+        let post_encode_now = std::time::Instant::now();
+        if is_real_frame {
+            still_polish.on_motion_frame(frame_max_qp, post_encode_now);
+        } else if is_polish_frame {
+            still_polish.on_still_encoded(frame_max_qp, post_encode_now);
+        }
+        let encoded_bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let has_kf_pkt = packets.iter().any(|p| p.is_keyframe);
+        let is_quiet_content = is_real_frame
+            && !is_major_motion
+            && !has_kf_pkt
+            && encoded_bytes < LOSSLESS_TILE_QUIET_DELTA_BYTES;
+        if is_real_frame {
+            drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+            feed_lossless_tile_refiner(
+                &mut tile_refiner,
+                &frame,
+                is_major_motion,
+                is_quiet_content,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                post_encode_now,
+            );
+        }
 
-        // rc.39 — scene-change detection. Inspect each delta packet's
-        // size against the rolling average; on a sufficient spike,
-        // arm keyframe_requested so the *next* encode emits an IDR.
-        // Recovery becomes 2 frames (1 oversized delta + 1 sharp IDR)
-        // instead of waiting up to kf_max_dist frames.
+        // Dynamic cpu_used adaptation (`6 -> 8` with hysteresis, restoring to
+        // base on still/light frames) driven by measured `encode_ms` pressure +
+        // capture damage area ratio.
+        let active_fps = governor.paced_software_fps().unwrap_or(target_fps).max(1);
+        let frame_budget_ms = 1000.0 / (active_fps as f64);
+        let encode_elapsed_ms = encode_elapsed_us as f64 / 1000.0;
+        let prev_cpu = cpu_used_ctrl.current();
+        if let Some(next_cpu) =
+            cpu_used_ctrl.observe(encode_elapsed_ms, frame_budget_ms, frame_damage_pm, is_real_frame)
+        {
+            enc.with(move |e| e.set_speed(next_cpu as std::os::raw::c_int))
+                .await;
+            tracing::info!(
+                %session_id,
+                from = prev_cpu,
+                to = next_cpu,
+                encode_ms = format_args!("{encode_elapsed_ms:.1}"),
+                budget_ms = format_args!("{frame_budget_ms:.1}"),
+                damage_pm = ?frame_damage_pm,
+                "VP9-444 dynamic cpu_used adjusted from encode_ms + damage pressure"
+            );
+        }
+
+        // Optional scene-change keyframe trigger (env opt-in `MESHHARBORD_SCENE_KF=1`).
         let mut should_force_kf = false;
         for pkt in &packets {
             if pkt.is_keyframe {
-                // A keyframe just landed (likely the periodic IDR or
-                // a previous scene-change trigger). Reset the rolling
-                // window — keyframe sizes would skew the average for
-                // many seconds.
                 recent_delta_sizes.clear();
                 continue;
             }
@@ -6667,13 +6924,6 @@ async fn media_pump_vp9_444_dc(
                     && size > avg * SCENE_CHANGE_SPIKE_RATIO
                 {
                     should_force_kf = true;
-                    tracing::info!(
-                        %session_id,
-                        size,
-                        avg,
-                        ratio = size as f32 / avg as f32,
-                        "VP9-444 scene-change detected (delta-size spike) — forcing keyframe next frame"
-                    );
                 }
             }
             recent_delta_sizes.push_back(size);
@@ -6681,99 +6931,30 @@ async fn media_pump_vp9_444_dc(
                 recent_delta_sizes.pop_front();
             }
         }
-        if should_force_kf {
-            // rc.43 — rate-limit. The recovery target is ~2 frames after
-            // a real scene change; a 1.5 s cooldown is well past any
-            // realistic single uncover-event recovery while preventing
-            // the cascade where each forced keyframe inflates the
-            // bitrate envelope and re-triggers the heuristic on the
-            // next encode pass.
+        if should_force_kf && scene_kf_enabled {
             let now = std::time::Instant::now();
             let within_cooldown = last_scene_change_kf_at
                 .map(|t| now.duration_since(t) < SCENE_CHANGE_MIN_INTERVAL)
                 .unwrap_or(false);
-            if within_cooldown {
-                tracing::debug!(
-                    %session_id,
-                    "VP9-444 scene-change candidate suppressed (rate-limit cooldown active)"
-                );
-            } else {
-                if scene_kf_enabled {
-                    keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::session_telemetry::counters(session_id).note_keyframe();
-                    scene_change_keyframes += 1;
-                }
+            if !within_cooldown {
+                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::session_telemetry::counters(session_id).note_keyframe();
+                scene_change_keyframes += 1;
                 last_scene_change_kf_at = Some(now);
-
-                // rc.45 — piggyback motion-cpu-used boost on every
-                // scene-change firing. The same signal that flags
-                // "this frame needed a lot of new bits" also flags
-                // "we're in a motion window where fps matters more
-                // than per-frame quality". Boost stays armed for
-                // MOTION_BOOST_DURATION_FRAMES; sustained motion
-                // re-arms it; static periods let it expire and
-                // restore base quality.
-                if current_cpu_used != MOTION_BOOST_CPU_USED {
-                    enc.with(|e| e.set_speed(MOTION_BOOST_CPU_USED)).await;
-                    tracing::info!(
-                        %session_id,
-                        from = current_cpu_used,
-                        to = MOTION_BOOST_CPU_USED,
-                        "VP9-444 motion boost engaged — cpu-used raised (faster encode, lower per-frame quality)"
-                    );
-                    current_cpu_used = MOTION_BOOST_CPU_USED;
-                }
-                motion_boost_until_frame = frames_encoded + MOTION_BOOST_DURATION_FRAMES;
             }
         }
 
-        // rc.45 — decay the motion boost when the duration elapses.
-        // After MOTION_BOOST_DURATION_FRAMES frames without a new
-        // scene-change refresh, drop cpu-used back to the base value
-        // so static text snaps back to sharp encoding.
-        if motion_boost_until_frame > 0
-            && frames_encoded >= motion_boost_until_frame
-            && current_cpu_used != base_cpu_used
-        {
-            enc.with(move |e| e.set_speed(base_cpu_used)).await;
-            tracing::info!(
-                %session_id,
-                from = current_cpu_used,
-                to = base_cpu_used,
-                "VP9-444 motion boost expired — cpu-used restored to base"
-            );
-            current_cpu_used = base_cpu_used;
-            motion_boost_until_frame = 0;
-        }
-
-        // Pull the DC handle once per frame. `try_lock` would race
-        // with the on_data_channel callback that stashes it; the
-        // contention here is microseconds.
         let dc_opt = video_bytes_dc.lock().await.clone();
         let Some(dc) = dc_opt else {
-            // DC not yet open — drop frames until the controller
-            // opens it. Common during the first ~100 ms of a session
-            // (offer/answer + ICE + SCTP handshake). Counted so a
-            // controller that never opens the DC is greppable.
-            //
-            // CRITICAL: also re-request a keyframe so the FIRST frame
-            // the browser worker actually receives (whenever the DC
-            // finally opens) is a keyframe. Without this, the encoder
-            // proceeds along its 240-frame keyframe interval, so the
-            // first delivered frame is a delta and the browser's
-            // VideoDecoder rejects it with
-            // "A key frame is required after configure() or flush()"
-            // — every subsequent delta also fails since the decoder
-            // never advanced past the configured-but-unfed state.
             dc_unopen_drops += packets.len() as u64;
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            kf_gate.on_transport_not_ready();
             continue;
         };
         if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
             dc_unopen_drops += packets.len() as u64;
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            kf_gate.on_transport_not_ready();
             continue;
         }
 
@@ -6814,6 +6995,8 @@ async fn media_pump_vp9_444_dc(
         // the queue drains. A single consumer preserves 16 KiB chunk order for
         // the browser reassembler. (frames_sent / bytes_written / send_errors
         // are incremented by the send task via the shared atomics now.)
+        let queue_clean_before_send =
+            send_tx.capacity() == send_depth && !pipeline.followers_congested();
         for p in packets {
             // FR-1 P7 — process-epoch stamp (see `agent_epoch_us`): the
             // browser maps this onto its own clock via the rc:clock probe.
@@ -6839,7 +7022,8 @@ async fn media_pump_vp9_444_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
-            match send_tx.try_send((wire, None)) {
+            let permit = inflight.reserve(wire.len(), p.is_keyframe);
+            match send_tx.try_send((std::time::Instant::now(), wire, None, permit)) {
                 Ok(()) => {
                     // A key frame that actually entered the send queue
                     // answers any pending forced-keyframe request (the
@@ -6859,18 +7043,51 @@ async fn media_pump_vp9_444_dc(
                 }
             }
         }
+        // Always-returning capture backends (without XDamage) never hit `Ok(None)`,
+        // so finalize & emit settled lossless tiles on quiet ticks as well.
+        if is_quiet_content
+            && queue_clean_before_send
+            && send_tx.capacity() > 0
+            && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
+                &mut tile_refiner,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
+                true,
+                post_encode_now,
+            )
+        {
+            let permit = inflight.reserve(tile_wire.len(), false);
+            if let Err(err) = send_tx.try_send((
+                std::time::Instant::now(),
+                tile_wire,
+                Some(tile_commit),
+                permit,
+            )) {
+                let (_, _, commit, _) = err.into_inner();
+                if let (Some(refiner), Some(commit)) = (tile_refiner.as_mut(), commit.as_ref()) {
+                    refiner.rollback_batch(commit);
+                }
+            }
+        }
 
         if frames_encoded.is_multiple_of(30) {
-            // rc.36 — surface target_fps so field operators can verify
-            // MESHHARBORD_VP9_FPS env-var was honored. If target_fps
-            // shows 30 when the operator set 60, the env var didn't
-            // reach the agent process (wrong service-block scope, or
-            // process wasn't restarted to inherit the new block).
-            // rc.166 freeze fix — the send-owned counters are snapshotted from
-            // the atomics for the log line.
             let frames_sent = frames_sent.load(std::sync::atomic::Ordering::Relaxed);
             let bytes_written = bytes_written.load(std::sync::atomic::Ordering::Relaxed);
             let send_errors = send_errors.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_frames = send_wait_frames.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let send_wait_avg_ms = send_wait_us_sum
+                .swap(0, std::sync::atomic::Ordering::Relaxed)
+                .checked_div(sw_frames)
+                .map(|us| us as f64 / 1000.0)
+                .unwrap_or(0.0);
+            let send_wait_max_ms =
+                send_wait_us_max.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            // Keep window delta cursors coherent with the swap above.
+            win_sw_sum_last = 0;
+            win_sw_frames_last = 0;
+            gate_sw_sum_last = 0;
+            gate_sw_frames_last = 0;
             // P7 — avg downscale cost over this window (Lanczos at deep rungs
             // is the only heavy stage that isn't the SW encoder itself).
             let avg_scale_ms = (scale_us / scale_ops.max(1)) as f64 / 1000.0;
@@ -6947,8 +7164,9 @@ async fn media_pump_vp9_444_dc(
             let max_qp = (qp_n > 0).then_some(qp_max);
             info!(
                 %session_id,
+                transport = transport_profile.as_str(),
                 target_fps,
-                cpu_used = current_cpu_used,
+                cpu_used = cpu_used_ctrl.current(),
                 frames_captured, frames_encoded, frames_sent, bytes_written,
                 send_errors, dc_unopen_drops,
                 frames_skipped_backpressure,
@@ -6956,6 +7174,10 @@ async fn media_pump_vp9_444_dc(
                 settle_kf_suppressed,
                 avg_scale_ms,
                 avg_encode_ms,
+                send_wait_avg_ms,
+                send_wait_max_ms,
+                bytes_inflight = inflight.bytes(),
+                learned_ceiling_bps = governor.learned_ceiling_bps(),
                 paced_fps = ?governor.paced_software_fps(),
                 target_bps = governor.applied_bps(),
                 avg_qp = ?avg_qp,
@@ -6965,9 +7187,7 @@ async fn media_pump_vp9_444_dc(
                 viewer_age_ms = ?governor.viewer_age().map(|(a, _)| a),
                 viewer_age_floor_ms = ?governor.viewer_age().map(|(_, f)| f),
                 viewer_age_implausible = governor.viewer_age_implausible(),
-                // FR-70 M0 — the fused age split by plane (transit is an
-                // upper bound here: this pump keeps no send-wait figure).
-                age_split = ?governor.viewer_age_split(None),
+                age_split = ?governor.viewer_age_split(Some(send_wait_avg_ms)),
                 // FR-71 T1a — which plane was the limiter last window, in
                 // SHADOW (nothing acts on it until T1b), and windows per
                 // verdict: [unknown, clear, overproduced, transit_stalled,
@@ -8092,18 +8312,17 @@ async fn media_pump_ffmpeg_dc(
     // the target fps + maxrate ceiling + send-queue depth all match the actual
     // link, and the AIMD clamps per session rather than off the process-wide
     // env flag. The env flag still wins as an explicit override (see
-    // `detect_constrained_transport`). ICE may not have nominated yet, so this
+    // `detect_transport_profile`). ICE may not have nominated yet, so this
     // briefly polls; the AIMD converges regardless of the initial guess.
     // Relay-escape: `mut` — the loop re-checks the selected pair periodically
     // and follows a mid-session renomination (see the block at the loop top).
-    let mut constrained = detect_constrained_transport(&pc, session_id).await;
+    let mut transport_profile = detect_transport_profile(&pc, session_id).await;
     let mut last_transport_check = std::time::Instant::now();
     // FR-35 P2 — per-peer rate memory: the pair's remembered stable rate
-    // seeds the opening ceiling (85 % of it), so the opening keyframe is
-    // sized by what the pair proved, not by the fleet constant. Keyed by the
-    // nominated pair's remote address (the viewer host).
-    let rate_hi_bps = crate::encode::relay_max_hi_bps();
-    let rate_peer_key = if constrained && rate_hi_bps > 0 {
+    // seeds the opening ceiling (85 % of it). `OrgRelay` learns up to 20 Mbps;
+    // `PublicRelay` learns up to 8 Mbps.
+    let mut rate_hi_bps = transport_profile.ceiling_hi_bps();
+    let rate_peer_key = if transport_profile.is_relayed() && rate_hi_bps > 0 {
         // The pair may not be nominated yet at pump start (the 0.4.27 field
         // run's first packet came 4 s in): no key then means no seed AND no
         // write-back, i.e. the memory silently off for the session. Poll
@@ -8139,7 +8358,7 @@ async fn media_pump_ffmpeg_dc(
         None
     };
     let rate_memory_path = crate::encode::rate_memory::default_path();
-    let rate_seed = match (&rate_peer_key, &rate_memory_path) {
+    let mut rate_seed = match (&rate_peer_key, &rate_memory_path) {
         (Some(peer), Some(path)) => crate::encode::rate_memory::RateMemory::load(path)
             .seed_for(peer, crate::encode::rate_memory::now_unix()),
         _ => None,
@@ -8154,7 +8373,7 @@ async fn media_pump_ffmpeg_dc(
             "FR-35 rate memory: opening ceiling seeded from the pair's remembered stable rate"
         );
     }
-    let rate_memory_guard = RateMemoryGuard {
+    let mut rate_memory_guard = RateMemoryGuard {
         path: rate_memory_path,
         peer: rate_peer_key,
         stable: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -8170,28 +8389,14 @@ async fn media_pump_ffmpeg_dc(
     // tracker only gates the heavyweight rebuild. Escape hatch
     // `MESHHARBORD_RATE_PROFILE_REBUILD=0` restores the AIMD-only
     // behaviour.
-    let mut flip_tracker = crate::encode::rate_profile::FlipTracker::new(constrained);
+    let mut flip_tracker =
+        crate::encode::rate_profile::FlipTracker::new(transport_profile.is_public_relay());
     let rate_profile_rebuild = node_env("RATE_PROFILE_REBUILD").as_deref() != Some("0");
 
-    // rc.93 — target fps. Pre-rc.93 this was hardcoded 30, which capped the
-    // scrap backend's internal pacer (`scrap_backend::next_frame` sleeps to
-    // `1000/target_fps` ms) AND drove a redundant pump-side floor sleep.
-    // The fast legacy `media_pump` runs the SAME capturer at 60 with no
-    // pump floor and hits ~55 fps; HW encode (vp9_qsv/hevc_qsv ~4-6 ms)
-    // easily sustains that. Phase B: default 60 on a direct link, 30 on a
-    // constrained relay (which can't sustain 60 fps of HEVC without shedding);
-    // an explicit env override wins either way. P3 — `mut`: the persisted-flip
-    // rebuild retargets it mid-session.
-    let mut target_fps: u32 = ffmpeg_target_fps(constrained);
-    // FR-59 P5 — a pair the rate memory remembers as slow opens with fewer
-    // pixels and fewer frames. The bitrate levers (P1-P4) can make the
-    // encoder TRACK a 400 kbps pipe but cannot make 1920x1200 at 30 fps
-    // legible through it — that is ~1.7 KB per frame. Resolved ONCE here,
-    // never as a mid-session rung: every rung flip pays a blocking encoder
-    // open (0.65-0.87 s measured on Iris Xe) plus a fresh IDR, which is why
-    // `priority_relay_cap`'s dims-caps are off by default. Opening at the
-    // right size costs neither.
-    let slow_link_profile = if constrained {
+    // 3-tier HW target fps: `Direct` and `OrgRelay` keep 60 fps HW target;
+    // `PublicRelay` defaults to 30 fps (explicit `MESHHARBORD_FFMPEG_FPS` wins).
+    let mut target_fps: u32 = ffmpeg_target_fps_for(transport_profile);
+    let mut slow_link_profile = if transport_profile.is_public_relay() {
         crate::encode::rate_profile::slow_link_profile(
             rate_seed,
             crate::encode::slow_link_profile_enabled(),
@@ -8377,17 +8582,11 @@ async fn media_pump_ffmpeg_dc(
     // video_info resend, encoded_dims → cursor scale. Kill switch
     // `MESHHARBORD_IDLE_REFINE=0`; see rate_profile::IdleRefine.
     let mut idle_refine = crate::encode::rate_profile::IdleRefine::from_env();
-    // rc.130 — 60 ms (was 1 s). Doubles as the SPARSE-INPUT DRAIN. With the
-    // HW encoder's output queue capped to ~1 frame (encoder.rs delay=0 /
-    // async_depth=1), re-feeding the last good frame here flushes the held
-    // frame within ~60 ms of the screen going idle — so the LAST keystroke's
-    // pixels reach the browser promptly instead of waiting up to a full
-    // second (the old keepalive value) for the next caret blink to push them
-    // out. Fires only on capture-None (no new frame) and, via the rc.111
-    // capacity gate above, only when the send channel has room — so it adds
-    // ZERO frames under motion (real frames keep resetting last_capture_at).
-    // Idle cost: ~16 fps of near-zero-byte static deltas.
-    const IDLE_KEEPALIVE: Duration = Duration::from_millis(60);
+    // Still-frame QP convergence polish: emit at most ~2 polish frames (50 ms
+    // spacing) until QP converges (`<= 18` H.26x / `<= 60` AV1/VP9), then drop
+    // to 1 s keepalive instead of encoding static desktops at 16.7 fps forever.
+    let mut still_polish = crate::encode::policy::StillPolishState::for_encoder(codec_label);
+    const IDLE_KEEPALIVE_SETTLED: Duration = Duration::from_secs(1);
 
     let mut frames_captured: u64 = 0;
     let mut frames_encoded: u64 = 0;
@@ -8542,17 +8741,17 @@ async fn media_pump_ffmpeg_dc(
     // gate below started bounding the ledger — the burst-absorption job
     // moved to the byte budget (time-denominated), the frame count is now
     // only the item bound.
-    let ffmpeg_send_depth = if constrained { 4 } else { 6 };
-    // rc.445 — items carry the send EPOCH they were encoded under; the send
-    // task discards stale-epoch frames so a rebuild's first IDR never waits
-    // behind pre-rebuild deltas (see `send_epoch`). 2026-08-26 — items also
-    // carry their ENQUEUE instant so the send task can report queue-wait
-    // (the transport-added latency a viewer actually feels) per heartbeat.
+    let ffmpeg_send_depth = if transport_profile.is_public_relay() {
+        4
+    } else {
+        6
+    };
     let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(
         u64,
         std::time::Instant,
         bytes::Bytes,
         Option<crate::lossless_tiles::TileCommit>,
+        crate::encode::rate_profile::InflightPermit,
     )>(ffmpeg_send_depth);
     let (tile_ack_tx, mut tile_ack_rx) =
         tokio::sync::mpsc::unbounded_channel::<(crate::lossless_tiles::TileCommit, bool)>();
@@ -8570,7 +8769,7 @@ async fn media_pump_ffmpeg_dc(
     // congestion down within ~2 s even while a rebuild-bound encoder's
     // actual maxrate is motion-deferred), falling back to the policy
     // ceiling before the first apply.
-    let inflight_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inflight = crate::encode::rate_profile::InflightCounters::new();
     let constrained_queue_budget =
         crate::encode::rate_profile::constrained_queue_budget_bytes(crate::encode::relay_max_bps());
     // FR-59 P2 — process-stable kill switch for denominating that budget in
@@ -8788,7 +8987,6 @@ async fn media_pump_ffmpeg_dc(
         let frames_sent = frames_sent.clone();
         let bytes_written = bytes_written.clone();
         let send_errors = send_errors.clone();
-        let inflight_bytes = inflight_bytes.clone();
         let send_epoch = send_epoch.clone();
         let send_wait_us_sum = send_wait_us_sum.clone();
         let send_wait_us_max = send_wait_us_max.clone();
@@ -8811,6 +9009,7 @@ async fn media_pump_ffmpeg_dc(
             // messages on the wire: a counter kept in the pump would drift
             // from the wire the moment a frame is shed after encoding.
             let mut frame_seq: u32 = 0;
+            let mut last_sent_video_seq: u32 = 0;
             // Measured-rate v2 — time each frame's chunked serialisation
             // and report it; the sink keeps only genuinely blocked sends
             // (≥10 ms of SCTP flow control), so buffer headroom never
@@ -8822,18 +9021,22 @@ async fn media_pump_ffmpeg_dc(
             // (see `encode::goodput`).
             while let Some(first) = send_rx.recv().await {
                 let mut next = Some(first);
-                while let Some((epoch, enqueued_at, wire, tile_commit)) = next.take() {
+                while let Some((epoch, enqueued_at, wire, tile_commit, permit)) = next.take() {
                     let total = wire.len();
                     // rc.445 — a frame from a PREVIOUS encoder epoch is stale
                     // motion the rebuild obsoleted; drop it so the fresh IDR
                     // behind it ships immediately (still settles the ledger).
                     let stale = epoch < send_epoch.load(Relaxed);
                     // Fetch the DC fresh each frame — the same handle the pump's
-                    // open-check uses. None means it closed under us (the pump's
-                    // open-guard re-requests a keyframe on its side); the frame
-                    // is dropped but must still leave the in-flight ledger below.
+                    // open-check uses. Drop the Tokio MutexGuard strictly BEFORE
+                    // awaiting network sends.
                     let mut tile_committed = false;
-                    if !stale && let Some(dc) = video_bytes_dc.lock().await.clone() {
+                    let dc_opt = if stale {
+                        None
+                    } else {
+                        video_bytes_dc.lock().await.clone()
+                    };
+                    if let Some(dc) = dc_opt {
                         let ser_start = std::time::Instant::now();
                         // FR-74 P1b — publish the head frame's enqueue instant
                         // so the pump's gate can age it while it is on the wire.
@@ -8847,6 +9050,11 @@ async fn media_pump_ffmpeg_dc(
                         frame_seq = frame_seq.wrapping_add(1);
                         let is_tile_frame =
                             (wire.get(4).copied().unwrap_or(0) & FLAG_LOSSLESS_TILES) != 0;
+                        let wire = if is_tile_frame {
+                            patch_lossless_tile_base_seq(wire, last_sent_video_seq)
+                        } else {
+                            wire
+                        };
                         let ok = send_video_bytes_dc_frame(
                             &dc,
                             &wire,
@@ -8861,6 +9069,7 @@ async fn media_pump_ffmpeg_dc(
                         if ok {
                             tile_committed = true;
                             if !is_tile_frame {
+                                last_sent_video_seq = frame_seq;
                                 last_video_frame_seq
                                     .store(frame_seq, std::sync::atomic::Ordering::Release);
                                 qos_budget.record_realtime_send(total);
@@ -8891,11 +9100,10 @@ async fn media_pump_ffmpeg_dc(
                     }
                     // FR-74 P1b — nothing is on the wire between frames.
                     send_head_enqueued_us.store(0, Relaxed);
-                    // Byte-budget ledger: the frame left the queue (delivered
-                    // into SCTP, failed, or dropped on a closed DC). Increments
-                    // strictly precede the frame's entry into the channel, so
-                    // this can't underflow.
-                    inflight_bytes.fetch_sub(total, Relaxed);
+                    // Release in-flight byte and keyframe counters unconditionally
+                    // before polling the next item (RAII guard also protects every
+                    // abnormal exit path).
+                    drop(permit);
                     // `try_recv` takes exactly what `recv().await` would have
                     // returned immediately. Disconnected falls out here too —
                     // the outer `recv` then returns None and the task exits.
@@ -8973,7 +9181,7 @@ async fn media_pump_ffmpeg_dc(
                     warn!(
                         %session_id,
                         codec_label,
-                        constrained,
+                        transport = transport_profile.as_str(),
                         iter_ms = took.as_secs_f64() * 1000.0,
                         capture_ms = pass.capture_us as f64 / 1000.0,
                         scale_ms = pass.scale_us as f64 / 1000.0,
@@ -9150,7 +9358,8 @@ async fn media_pump_ffmpeg_dc(
                 // 2026-08-27 relay regression that gated swaps off here. The
                 // open already ran off-thread, so holding costs only memory —
                 // and the current encoder keeps producing meanwhile.
-                && (!constrained || last_motion_at.elapsed() >= DEFER_QUIET)
+                && (!transport_profile.is_public_relay()
+                    || last_motion_at.elapsed() >= DEFER_QUIET)
             {
                 let (handle, spawned) = pending_swap.take().unwrap();
                 last_swap_at = std::time::Instant::now();
@@ -9214,7 +9423,7 @@ async fn media_pump_ffmpeg_dc(
             // IDR is a multi-second lump through the thin pipe; the apply
             // arms route relay rate moves through the rc.445 defer instead.
             // A transport flip mid-flight also drops any stale wanted value.
-            if constrained && !bg_rebuild_constrained {
+            if transport_profile.is_public_relay() && !bg_rebuild_constrained {
                 swap_wanted = None;
             } else if pending_swap.is_none()
                 && let Some(bps) = swap_wanted
@@ -9239,7 +9448,7 @@ async fn media_pump_ffmpeg_dc(
         // Relay-escape — twin of the VP9 pump's loop-top block: re-read the
         // selected ICE pair every TRANSPORT_RECHECK_INTERVAL and follow a
         // mid-session renomination. A flip flows into `ceiling` (recomputed
-        // per frame from `constrained`) → the AIMD clamps/unclamps live.
+        // per frame from `transport_profile`) → the AIMD clamps/unclamps live.
         // P3 — a flip that PERSISTS (FlipTracker: 2 consecutive checks, ≥60 s
         // since the last rebuild) additionally rebuilds the encoder and
         // reopens the capturer at the new profile fps, so a relay→direct
@@ -9250,25 +9459,60 @@ async fn media_pump_ffmpeg_dc(
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
             if !crate::encode::transport_is_constrained() {
-                // FR-65 — a stats read, not a free predicate: it walks the
-                // stats graph under locks the ICE agent and SCTP association
-                // also take, so it is slowest exactly when the session is
-                // busiest. Timed so it stops hiding in `other_ms`.
                 let stats_start = std::time::Instant::now();
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained).await;
+                let profile_now =
+                    current_transport_profile(&pc, session_id, transport_profile).await;
                 stats_us += stats_start.elapsed().as_micros() as u64;
-                if let Some(relay) = relay_now {
-                    if relay != constrained {
-                        constrained = relay;
-                        // Badge-truth: the retry block below re-sends
-                        // video-info with the new transport (single send
-                        // path, no lost refresh when the control DC hiccups).
+                if let Some(profile) = profile_now {
+                    if profile != transport_profile {
+                        transport_profile = profile;
+                        rate_hi_bps = profile.ceiling_hi_bps();
+                        governor.set_ceiling_hi_bps(rate_hi_bps);
+                        // Refresh the persisted rate-memory carrier key and
+                        // `slow_link_profile` so leaving `PublicRelay` clears
+                        // any 1280px cap / refine block and new-carrier
+                        // measurements never poison the previous carrier's key.
+                        let key_start = std::time::Instant::now();
+                        let new_peer_key =
+                            current_rate_memory_key(&pc, profile, rate_hi_bps).await;
+                        stats_us += key_start.elapsed().as_micros() as u64;
+                        rate_memory_guard.transition_peer(new_peer_key.clone());
+                        rate_seed = match (&new_peer_key, &rate_memory_guard.path) {
+                            (Some(peer), Some(path)) => {
+                                crate::encode::rate_memory::RateMemory::load(path)
+                                    .seed_for(peer, crate::encode::rate_memory::now_unix())
+                            }
+                            _ => None,
+                        };
+                        let prev_slow = slow_link_profile;
+                        slow_link_profile = if profile.is_public_relay() {
+                            crate::encode::rate_profile::slow_link_profile(
+                                rate_seed,
+                                crate::encode::slow_link_profile_enabled(),
+                            )
+                        } else {
+                            None
+                        };
+                        if prev_slow != slow_link_profile {
+                            info!(
+                                %session_id,
+                                codec_label,
+                                transport = profile.as_str(),
+                                slow_link_was = prev_slow.is_some(),
+                                slow_link_now = slow_link_profile.is_some(),
+                                "FFmpeg DC pump: slow-link profile updated after transport transition"
+                            );
+                        }
                         video_info_sent = false;
                     }
                     if rate_profile_rebuild
-                        && let Some(nc) = flip_tracker.observe(relay, std::time::Instant::now())
+                        && let Some(public_relay) = flip_tracker
+                            .observe(profile.is_public_relay(), std::time::Instant::now())
                     {
-                        let new_fps = ffmpeg_target_fps(nc);
+                        let new_fps = slow_link_profile.map_or_else(
+                            || ffmpeg_target_fps(public_relay),
+                            |p| ffmpeg_target_fps(public_relay).min(p.max_fps),
+                        );
                         // FR-119 P2b-2 — the rate without a grant follows the
                         // transport; a grant is decided again against it.
                         base_fps = new_fps;
@@ -9278,16 +9522,10 @@ async fn media_pump_ffmpeg_dc(
                                 codec_label,
                                 old_fps = target_fps,
                                 new_fps,
-                                constrained = nc,
+                                transport = profile.as_str(),
                                 "FFmpeg DC pump: transport flip persisted — reopening capture + rebuilding encoder at the new rate profile"
                             );
                             target_fps = new_fps;
-                            // Reopen the capture pacer at the new rate (the
-                            // scrap backend sleeps to 1000/target_fps — an
-                            // encoder-only rebuild would stay capped by the
-                            // old pacing), then force the encoder rebuild;
-                            // its first frame is a key-flagged IDR so the
-                            // viewer resyncs cleanly.
                             capturer = capture::open_default_async(
                                 target_fps,
                                 downscale,
@@ -9350,15 +9588,8 @@ async fn media_pump_ffmpeg_dc(
                 // delivered, so on a session whose control DC is slow to open
                 // it runs many times; timed for the same reason as the first.
                 let stats_start = std::time::Instant::now();
-                let reason = lan_capture_reason(&pc, constrained).await;
+                let reason = lan_capture_reason(&pc, transport_profile.is_relayed()).await;
                 stats_us += stats_start.elapsed().as_micros() as u64;
-                // FR-70 P1 — the cap in force and why, so the viewer can say
-                // "Native selected, capped at 1280×800: slow link" instead of
-                // a generic "relay-limited" whose advice (switch to Sharper)
-                // does nothing against the slow-link profile. Present only
-                // while the effective target differs from the user's; the
-                // plan-change site clears `video_info_sent` so this re-sends
-                // whenever the cap engages, moves or lifts.
                 let cap_reason = last_dims_plan
                     .filter(|(user, effective, _)| effective != user)
                     .map(|(_, _, r)| r.as_str());
@@ -9372,14 +9603,12 @@ async fn media_pump_ffmpeg_dc(
                     codec.wire_codec(),
                     enc_name,
                     true,
-                    // P7 — report the ACTIVE chroma (the 4:4:4 request may
-                    // have fallen back to 4:2:0 at open time).
                     if cell_444 {
                         "yuv444"
                     } else {
                         codec.wire_chroma()
                     },
-                    constrained,
+                    transport_profile.is_relayed(),
                     native_w,
                     native_h,
                     viewers,
@@ -9447,6 +9676,21 @@ async fn media_pump_ffmpeg_dc(
         // the skip-loop would livelock without ever reaching the try_send that
         // detects Closed — so exit the pump here instead, mirroring the
         // try_send Closed arm below.
+        // Pre-open DC gate: before capturing, tiling, or encoding, verify that
+        // either the owner's `video-bytes` DC is `Open` or shared-pipeline
+        // followers are consuming frames. Prevents burning pre-open IDRs during
+        // DTLS/SCTP handshake and keeps `kf_gate` from advancing its 6.5 s
+        // encoder-failure rebuild timer before transport is ready.
+        if !video_dc_is_open(&video_bytes_dc).await && pipeline.follower_count() == 0 {
+            dc_unopen_drops += 1;
+            keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+            kf_gate.on_transport_not_ready();
+            let wait_start = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            pace_us += wait_start.elapsed().as_micros() as u64;
+            continue;
+        }
+
         if send_tx.is_closed() {
             tracing::warn!(
                 %session_id, codec_label,
@@ -9454,40 +9698,33 @@ async fn media_pump_ffmpeg_dc(
             );
             return;
         }
-        // 2026-08-26 — the byte budget now bounds BOTH paths; direct
-        // re-derives 150 ms of the AIMD's live applied target each
-        // iteration (fallback: the last policy ceiling before the first
-        // apply; unbounded until either exists).
-        //
-        // FR-59 P2 (2026-09-01) — constrained re-derives too. Its budget
-        // used to be resolved ONCE against `relay_max_bps()`, which makes
-        // "450 ms of queue" a claim about a nominal 3 Mbps band rather than
-        // about this session's pipe: field CORPLAP-3 → neo16 over a phone
-        // hotspot, 168 750 bytes of budget against a MEASURED 395 kbps link
-        // is 3.4 SECONDS of standing queue, and the gate never fired while
-        // viewer paint age ran 2.3-7.1 s. A held goodput estimate may only
-        // ever LOWER the reference rate.
-        // FR-70 M3a — the plan, computed ONCE here from the facts the pump has
-        // at this instant: the point where M3b's loop will READ it (after the
-        // swap adoption and the transport recheck, before the gate), and
-        // compared below against each inline value as the pass computes it.
-        // The one input that is itself a decision — the governor's standing
-        // target — is the controller's, which M4 makes the plan's. This takes
-        // the target lock and the pipeline lock once more per pass than the
-        // inline reads do; M3b removes both with the reads.
+        let relayed = transport_profile.is_relayed();
+        let public_relay = transport_profile.is_public_relay();
+        // Nominal reference rate for relayed byte-budget sizing: `OrgRelay`
+        // scales from 8 Mbps up to the learned ceiling (20 Mbps), while
+        // `PublicRelay` stays on `relay_max_bps()` (3 Mbps).
+        let relay_nominal_bps = if transport_profile.is_org_relay() {
+            transport_profile
+                .starting_cap_bps()
+                .max(governor.learned_ceiling_bps())
+        } else {
+            crate::encode::relay_max_bps()
+        };
+        let mut pass_knobs = plan_knobs;
+        pass_knobs.relay_max_bps = relay_nominal_bps;
         {
             let (native_w, native_h) =
                 unpack_dims(capture_native_dims.load(std::sync::atomic::Ordering::Relaxed));
             let prio = priority.load(std::sync::atomic::Ordering::Relaxed);
-            let caps = &plan_knobs.priority_caps;
-            let hrd_pct = encoder.as_ref().map_or(plan_knobs.direct_hrd_pct, |e| {
-                crate::encode::rate_profile::hrd_pct_for(e.name(), plan_knobs.direct_hrd_pct)
+            let caps = &pass_knobs.priority_caps;
+            let hrd_pct = encoder.as_ref().map_or(pass_knobs.direct_hrd_pct, |e| {
+                crate::encode::rate_profile::hrd_pct_for(e.name(), pass_knobs.direct_hrd_pct)
             });
             let inputs = crate::encode::plan::PlanInputs {
-                constrained,
+                constrained: relayed,
                 target_fps,
                 paced_fps: governor.paced_fps(),
-                pipe_bps: governor.pipe_bps(std::time::Instant::now(), constrained),
+                pipe_bps: governor.pipe_bps(std::time::Instant::now(), relayed),
                 ceiling_reference_bps: last_ceiling_bps,
                 hrd_pct,
                 target_bps: governor.applied_bps(),
@@ -9496,27 +9733,21 @@ async fn media_pump_ffmpeg_dc(
                     native_h,
                     merged_target: pipeline.merged_target(*target_resolution.lock().unwrap()),
                     merged_priority_cap: pipeline.merged_priority_cap_by(
-                        crate::encode::priority_relay_cap_for(prio, constrained, caps),
-                        |p| crate::encode::priority_relay_cap_for(p, constrained, caps),
+                        crate::encode::priority_relay_cap_for(prio, public_relay, caps),
+                        |p| crate::encode::priority_relay_cap_for(p, public_relay, caps),
                     ),
                     slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
                     refined: idle_refine.refined(),
-                    refined_cap: plan_knobs.refined_cap,
+                    refined_cap: pass_knobs.refined_cap,
                     soft_cap: governor.effective_auto_res_cap(),
                 },
             };
-            plan_shadow.produce(&inputs, &plan_knobs);
+            plan_shadow.produce(&inputs, &pass_knobs);
         }
-        let queue_budget = if constrained {
-            // FR-59 — the WIDENED pipe estimate, not the goodput-only one.
-            // On a link where the agent's own sends never block there is no
-            // goodput estimate at all (field 2026-09-02: `None` in every
-            // window of a 47-window run at 150 kbit), and this gate could
-            // never engage while P1's floor relief — reading the same
-            // evidence through `pipe_bps` — did.
-            let measured = governor.pipe_bps(std::time::Instant::now(), constrained);
+        let queue_budget = if relayed {
+            let measured = governor.pipe_bps(std::time::Instant::now(), true);
             let reference = crate::encode::rate_profile::constrained_queue_reference_bps(
-                crate::encode::relay_max_bps(),
+                relay_nominal_bps,
                 measured,
                 constrained_queue_measured,
             );
@@ -9526,23 +9757,10 @@ async fn media_pump_ffmpeg_dc(
                 crate::encode::rate_profile::constrained_queue_budget_bytes(reference)
             }
         } else {
-            // FR-74 P1 — the path's ceiling, not the applied target: a budget
-            // denominated in the applied target shrank with every cut and
-            // then tripped on a single text frame (six cuts to 2.24 Mbps, then
-            // 2–3.7 Mbps for minutes on CORPLAP-3, 2026-09-06). Pre-first-pass
-            // the ceiling is still 0, which `direct_queue_budget_bytes` reads
-            // as "no gate yet".
             crate::encode::rate_profile::direct_queue_budget_bytes(last_ceiling_bps)
         };
-        let inflight_now = inflight_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        // FR-74 P1b — on a direct path the byte budget is the MEASURED wait's
-        // call below the encoder's own reservoir: the 0.4.77 read (CORPLAP-3,
-        // AV1, 2026-09-07) tripped the P1 budget on a scroll burst the wire
-        // was draining at ≤ 20 ms of viewer age and cut the ceiling twice for
-        // it. The wait is the larger of the EMA of completed frames' waits and
-        // the live age of the frame on the wire (a stalled pipe completes
-        // nothing, so the EMA alone would read stale-low while the queue grew).
-        let (hard_budget, measured_wait_ms) = if constrained {
+        let inflight_now = inflight.bytes();
+        let (hard_budget, measured_wait_ms) = if relayed {
             (queue_budget, 0.0)
         } else {
             {
@@ -9579,7 +9797,7 @@ async fn media_pump_ffmpeg_dc(
                 direct_wait_ema_ms.max(head_wait_ms),
             )
         };
-        let byte_gate = if constrained {
+        let byte_gate = if relayed {
             inflight_now >= queue_budget
         } else {
             crate::encode::rate_profile::direct_gate_trips(
@@ -9590,17 +9808,13 @@ async fn media_pump_ffmpeg_dc(
                 direct_lag_bound_ms,
             )
         };
-        // FR-70 M3a — the budget triple and the verdict, against the plan. On
-        // a constrained path the pump's hard budget IS its soft one and its
-        // gate has no wait bound (the triple reads `(b, b, 0)`), which is what
-        // lets one gate function serve both transports.
         log_plan_divergences(
             &session_id,
             codec_label,
             plan_shadow.check_budget(
                 queue_budget,
                 hard_budget,
-                if constrained { 0 } else { direct_lag_bound_ms },
+                if relayed { 0 } else { direct_lag_bound_ms },
             ),
         );
         log_plan_divergences(
@@ -9608,20 +9822,18 @@ async fn media_pump_ffmpeg_dc(
             codec_label,
             plan_shadow.check_gate_verdict(inflight_now, measured_wait_ms, byte_gate),
         );
-        // FR-35 P3b — the opener is draining whenever the ledger dips below half
-        // the budget; reset the stuck timer so only a genuinely pinned queue
-        // (inflight held high, not falling) is read as "seed too hot".
+        let byte_blocked = crate::encode::rate_profile::byte_budget_blocks_encode(
+            byte_gate,
+            inflight_now,
+            keyframe_requested.load(std::sync::atomic::Ordering::Relaxed),
+            inflight.has_keyframe_in_flight(),
+        );
         if inflight_now < queue_budget / 2 {
             grace_congested_since = None;
         }
-        // FR-65 — the gate arm `continue`s BEFORE capture, so a pass that takes
-        // it reports `capture_ms=0` and `encode_ms=0` and every millisecond it
-        // spends lands in `other_ms`. That is exactly the shape CORPLAP-2
-        // produced on 2026-09-04 (662 ms and 782 ms passes with both at zero),
-        // and it is why this whole block is timed rather than just its sleep.
         let gate_start = std::time::Instant::now();
-        if send_tx.capacity() == 0 || pipeline.followers_congested() || byte_gate {
-            if byte_gate && !constrained && !direct_gate_logged {
+        if send_tx.capacity() == 0 || pipeline.followers_congested() || byte_blocked {
+            if byte_gate && !relayed && !direct_gate_logged {
                 direct_gate_logged = true;
                 info!(
                     %session_id,
@@ -9634,30 +9846,10 @@ async fn media_pump_ffmpeg_dc(
                 );
             }
             frames_skipped_backpressure += 1;
-            // FR-119 P2b-2 — a frame not taken for the link is no evidence
-            // about this host's rate.
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
             }
-            // Phase B — a FULL send channel is the real DC backpressure signal.
-            // Drive the multiplicative decrease HERE, before the `continue`, so
-            // it runs DURING sustained congestion (the VP9 pump's rc.171
-            // starvation-fix rationale) instead of never firing. Apply to the
-            // live encoder so the next frame that gets through is already smaller.
-            // P5 — a congested FOLLOWER gates production the same way: the
-            // shared stream paces to the slowest link (the pre-encode floor;
-            // per-viewer delta drops would break that viewer's ref chain).
-            // The BYTE budget (third arm, both transports since 2026-08-26)
-            // is the same congestion semantic judged in bytes: frame-count
-            // depth bounds nothing when native motion frames are 20× rung
-            // size, and the queue it allows is pure viewer lag.
-            // FR-35 P3b — but distinguish "burst draining" from "seed too hot".
-            // This gate `continue`s before the grace-end block far below, so a
-            // persistently-saturated queue would keep the grace open (and the
-            // AIMD suppressed) for the whole backstop window. If the queue has
-            // been pinned longer than a legit opener takes to drain, end the
-            // grace NOW so the same-iteration `bp_applied` cuts the live rate.
-            if constrained && !opener_grace_done {
+            if relayed && !opener_grace_done {
                 match grace_congested_since {
                     Some(t) if t.elapsed() >= OPENER_GRACE_STUCK => {
                         opener_grace_done = true;
@@ -9674,9 +9866,7 @@ async fn media_pump_ffmpeg_dc(
                     None => grace_congested_since = Some(std::time::Instant::now()),
                 }
             }
-            // FR-35 P3 — inside the opener grace the skips are the opening
-            // burst draining, not congestion: skip the frame, keep the AIMD.
-            let bp_applied = if constrained && !opener_grace_done {
+            let bp_applied = if relayed && !opener_grace_done {
                 grace_bp_skips += 1;
                 None
             } else {
@@ -9685,14 +9875,9 @@ async fn media_pump_ffmpeg_dc(
             if let Some(applied) = bp_applied
                 && let Some(enc) = encoder.as_mut()
             {
-                // rc.445 — congestion here means motion almost surely;
-                // rebuild-bound encoders swap in the background (P3,
-                // DIRECT only — on a relay a swap's IDR is a multi-second
-                // lump through the thin pipe; field 2026-08-27, CORPLAP-3 +
-                // CORPLAP-2 got WORSE) or defer (see `deferred_bps`).
                 if enc.supports_dynamic_bitrate() {
                     timed_apply!(enc.set_bitrate(applied.bps).await);
-                } else if bg_rebuild && !constrained {
+                } else if bg_rebuild && !public_relay {
                     swap_wanted = Some(applied.bps);
                 } else {
                     deferred_bps = Some(applied.bps);
@@ -9759,6 +9944,7 @@ async fn media_pump_ffmpeg_dc(
         // floor); the bytes leg skips those (one note per frame).
         drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
         let mut is_real_frame = false;
+        let mut is_polish_frame = false;
         let mut area_judged = false;
         // Did EITHER significance leg count this frame as motion? A real
         // frame that stays false is QUIET EVIDENCE and feeds the refine
@@ -9812,84 +9998,74 @@ async fn media_pump_ffmpeg_dc(
                 arc
             }
             Ok(None) => {
-                // No new frame this tick (DXGI only fires on screen change).
-                // Once idle ≥ IDLE_KEEPALIVE, re-encode the last good frame so
-                // the browser decoder doesn't pause.
                 frames_empty += 1;
-                // FR-93 P3e — the display is off (P5f: this user's session is
-                // in the background): the controller is told, and no keepalive
-                // re-encodes the last frame (a decoded frame would clear the
-                // viewer's notice).
                 if capture_wait.hold(capturer.waits_for(), session_id, &control_dc) {
-                    // P5f — and the pump stays abortable. Mutter's frame wait
-                    // blocks in place and never yields, so without this the
-                    // loop never reached an await that yields: a viewer that
-                    // left during the wait left its pump running, holding
-                    // the screencast (GNOME's sharing indicator up) and the
-                    // shared pipeline, which took each new viewer on as a
-                    // follower of a pump that sent nothing.
                     tokio::task::yield_now().await;
                     continue;
                 }
-                if last_capture_at.elapsed() >= IDLE_KEEPALIVE
+                let now = std::time::Instant::now();
+                let send_buffer_clean = send_tx.capacity() == ffmpeg_send_depth && inflight_now == 0;
+                let polish_allowed = transport_profile.is_direct() || send_buffer_clean;
+                let polish_due = polish_allowed && still_polish.wants_polish_frame(now);
+                let kf_due = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed);
+                let keepalive_due = last_capture_at.elapsed() >= IDLE_KEEPALIVE_SETTLED;
+
+                // Always allow TileRefiner to finalize its deferred Arc<Frame>
+                // snapshot once STILL_THRESHOLD (200 ms) elapses, independent of
+                // the 1 s keepalive cadence (XDamage/DXGI emit no frames at rest).
+                if !polish_due && !kf_due {
+                    drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+                    if video_dc_is_open(&video_bytes_dc).await
+                        && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
+                            &mut tile_refiner,
+                            &wire_ctx,
+                            &mut last_seen_input_at_us,
+                            last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
+                            send_tx.capacity() == ffmpeg_send_depth
+                                && !pipeline.followers_congested(),
+                            now,
+                        )
+                    {
+                        let permit = inflight.reserve(tile_wire.len(), false);
+                        if let Err(err) = send_tx.try_send((
+                            send_epoch.load(std::sync::atomic::Ordering::Relaxed),
+                            std::time::Instant::now(),
+                            tile_wire,
+                            Some(tile_commit),
+                            permit,
+                        )) {
+                            let (_, _, _, commit, _) = err.into_inner();
+                            if let (Some(refiner), Some(commit)) =
+                                (tile_refiner.as_mut(), commit.as_ref())
+                            {
+                                refiner.rollback_batch(commit);
+                            }
+                        }
+                    }
+                }
+
+                if (polish_due || kf_due || keepalive_due)
                     && let Some(ref f) = last_good_frame
                 {
-                    last_capture_at = std::time::Instant::now();
-                    // rc.187 (burst-gated) — the FIRST keepalive after a real
-                    // motion burst settles is a KEYFRAME. `keyframe_requested`
-                    // is consumed by the force block below (which also exempts
-                    // it from the decode frame-skip), so this settled frame
-                    // lands as a fresh IDR any viewer can decode standalone —
-                    // fixing the "window shows the old position after a drag"
-                    // freeze without paying an IDR for every caret blink.
-                    //
-                    // FR-10 — SUPPRESSED on thrifty constrained sessions: on a
-                    // reliable ordered DC the settle-IDR is a quality refresh,
-                    // not a correctness need (the request-driven resync path
-                    // stays), and on a ~2 Mbps relay it was a single ~300 KB
-                    // frame ≈ 1.2-1.5 s lump per drag-pause. The gate is
-                    // still consumed so episode accounting stays identical.
-                    if let Some(burst) = settle_kf.should_fire_on_settle(std::time::Instant::now())
-                    {
-                        if constrained && relay_idr_thrift {
+                    last_capture_at = now;
+                    is_polish_frame = polish_due;
+                    if let Some(burst) = settle_kf.should_fire_on_settle(now) {
+                        if public_relay && relay_idr_thrift {
                             settle_kf_suppressed += 1;
-                        } else {
+                        } else if transport_profile.is_direct() || send_buffer_clean {
                             keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                             tracing::info!(
                                 %session_id,
                                 codec_label,
                                 burst,
+                                transport = transport_profile.as_str(),
                                 "idle-settle keyframe (motion burst ended)"
                             );
+                        } else {
+                            settle_kf_suppressed += 1;
                         }
                     }
-                    // P7 — idle-refine tick. Eligible = a cap below native is
-                    // actually clamping, the controller left resolution at
-                    // Native (an explicit rc:resolution pick is the user's —
-                    // never overridden), and the dial/transport scope allows
-                    // it. On Up, the cap application below lifts for THIS
-                    // keepalive frame — the rebuild ships the settled screen
-                    // as a crisp native IDR. The settle-KF above composes:
-                    // it resyncs the CURRENT rung at settle+60 ms; the
-                    // refined native IDR follows ~1 s later.
-                    //
-                    // P7b — every term is MERGE-AWARE (field 2026-08-20,
-                    // winhost-b: owner=Sharper + follower=Smoother — the P5
-                    // floor-merge applied the follower's 1024 cap while
-                    // eligibility read only the owner's dial, so the shared
-                    // stream parked at the low rung with refine dead). The
-                    // clamp check uses the MERGED cap (what the frame path
-                    // actually applies), the Native check uses the MERGED
-                    // target (a FOLLOWER's explicit pick must also block),
-                    // and the scope check requires every CAP-CONTRIBUTING
-                    // dial to be refine-applicable. Single-viewer pipelines
-                    // reduce exactly to the pre-P7b expression.
-                    // P8b — the clamp/Native terms now come from the SAME
-                    // `plan_dims` the frame path executes (structurally
-                    // un-divergeable); the scope term stays the P7b
-                    // merged-dial check.
                     {
-                        let now = std::time::Instant::now();
                         let prio = priority.load(std::sync::atomic::Ordering::Relaxed);
                         let (nw, nh) = unpack_dims(
                             capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
@@ -9901,26 +10077,20 @@ async fn media_pump_ffmpeg_dc(
                                 merged_target: pipeline
                                     .merged_target(*target_resolution.lock().unwrap()),
                                 merged_priority_cap: pipeline.merged_priority_cap(
-                                    crate::encode::priority_relay_cap(prio, constrained),
-                                    constrained,
+                                    crate::encode::priority_relay_cap(prio, public_relay),
+                                    public_relay,
                                 ),
                                 slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
                                 refined: idle_refine.refined(),
                                 refined_cap: crate::encode::idle_refine_cap_long_edge(),
                                 soft_cap: governor.effective_auto_res_cap(),
                             });
-                        // FR-59 P8 — never while the slow-link profile is
-                        // in force: a lift to native IS the mid-session
-                        // rung flip P5 was resolved once to avoid, and on
-                        // the pipe that engaged it the native IDR is 1-2 s
-                        // of link time (field 2026-09-02: 1280×800 ↔
-                        // 1920×1200 on every heartbeat, one IDR each way).
                         let eligible = nw > 0
                             && plan.capped_below_native
                             && plan.user_native
-                            && pipeline.merged_refine_eligible(prio, constrained)
+                            && pipeline.merged_refine_eligible(prio, public_relay)
                             && slow_link_profile.is_none();
-                        if let Some(flip) = idle_refine.on_keepalive(eligible, constrained, now) {
+                        if let Some(flip) = idle_refine.on_keepalive(eligible, public_relay, now) {
                             info!(
                                 %session_id,
                                 codec_label,
@@ -9934,58 +10104,6 @@ async fn media_pump_ffmpeg_dc(
                     }
                     f.clone()
                 } else {
-                    drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
-                    if let Some(dc) = video_bytes_dc.lock().await.as_ref()
-                        && dc.ready_state()
-                            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
-                        && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
-                            &mut tile_refiner,
-                            &wire_ctx,
-                            &mut last_seen_input_at_us,
-                            last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
-                            send_tx.capacity() == ffmpeg_send_depth
-                                && !pipeline.followers_congested(),
-                            std::time::Instant::now(),
-                        )
-                    {
-                        let wire_len = tile_wire.len();
-                        match send_tx.try_send((
-                            send_epoch.load(std::sync::atomic::Ordering::Relaxed),
-                            std::time::Instant::now(),
-                            tile_wire,
-                            Some(tile_commit),
-                        )) {
-                            Ok(()) => {
-                                inflight_bytes
-                                    .fetch_add(wire_len, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(err) => {
-                                let (_, _, _, commit) = err.into_inner();
-                                if let (Some(refiner), Some(commit)) =
-                                    (tile_refiner.as_mut(), commit.as_ref())
-                                {
-                                    refiner.rollback_batch(commit);
-                                }
-                            }
-                        }
-                    }
-                    // rc.99 — pace empty polls with a short sleep before
-                    // retrying. rc.93 removed the top-of-loop floor (correctly
-                    // — it capped the Some-rate) AND made this `continue`
-                    // immediately, on the assumption the capture backend self-
-                    // paces. That's TRUE for scrap (internal target_frame_period
-                    // sleep) but FALSE for the SystemContext worker, which has
-                    // NO pacer: the pump then spins MILLIONS of empty oneshot
-                    // round-trips/session (frames_empty ≫ frames_encoded),
-                    // saturating the runtime so the real-frame round-trip
-                    // latency spikes intermittently → fps swings (field
-                    // DEVBOX 2560×1600 SystemContext: cap 7↔117ms,
-                    // fps 9↔67, stuttery). A 2 ms sleep paces empties to
-                    // ~500/s (vs millions) — precise at 1 ms timer resolution
-                    // (win_timer rc.92) — WITHOUT capping the Some-rate (this
-                    // only fires when there's no new frame), so it does NOT
-                    // regress the rc.93 fps win. ~2 ms adds negligible
-                    // frame-catch latency vs a 60 Hz (16 ms) source.
                     tokio::time::sleep(Duration::from_millis(2)).await;
                     continue;
                 }
@@ -10056,16 +10174,10 @@ async fn media_pump_ffmpeg_dc(
             merged_priority_cap: pipeline.merged_priority_cap(
                 crate::encode::priority_relay_cap(
                     priority.load(std::sync::atomic::Ordering::Relaxed),
-                    constrained,
+                    public_relay,
                 ),
-                constrained,
+                public_relay,
             ),
-            // FR-59 P5 — the slow-link profile's long-edge cap. `plan_dims`
-            // merges it with the dial's by `min` (a dial that already asked
-            // for fewer pixels keeps them) and an explicit operator pick
-            // still wins by the existing rules; it is carried separately so
-            // the rung can be attributed (FR-70 P1 — before, a profile cap
-            // logged and displayed as the dial's).
             slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
             refined: idle_refine.refined(),
             refined_cap: crate::encode::idle_refine_cap_long_edge(),
@@ -10097,7 +10209,7 @@ async fn media_pump_ffmpeg_dc(
             let on = (
                 asked,
                 base_fps,
-                constrained,
+                relayed,
                 capturer.backend(),
                 capturer.refresh_hz(),
                 enc.name(),
@@ -10110,13 +10222,13 @@ async fn media_pump_ffmpeg_dc(
                 // The ceiling the asked rate would get here, by the chain the
                 // replacement opens at, against what the pipe pushed back.
                 let pipe_covers = above.is_none_or(|a| {
-                    let at = crate::encode::policy::rate_plan(
+                    let (at, _) = crate::encode::policy::rate_plan_for_profile(
                         enc_dims.0,
                         enc_dims.1,
                         cap_native_w,
                         cap_native_h,
                         a,
-                        constrained,
+                        transport_profile,
                         codec.label(),
                         cell_444,
                         governor.encode_factor(),
@@ -10144,7 +10256,7 @@ async fn media_pump_ffmpeg_dc(
                 let inputs = crate::encode::frame_rate::GrantInputs {
                     asked,
                     cap: base_fps,
-                    constrained,
+                    constrained: relayed,
                     refresh_hz: capturer.refresh_hz(),
                     denied: above.is_some_and(|a| {
                         crate::encode::frame_rate::fps_denied(&fps_deny, enc.name(), a)
@@ -10224,13 +10336,13 @@ async fn media_pump_ffmpeg_dc(
                 // ASKED (`ceiling_for`), never told, so its nominal stays the
                 // frame actually encoded. FR-119 P2b-2: and at the rate it is
                 // opened for, by the rate law above 60.
-                let target_rate = crate::encode::policy::rate_plan(
+                let (target_rate, _) = crate::encode::policy::rate_plan_for_profile(
                     to_dims.0,
                     to_dims.1,
                     cap_native_w,
                     cap_native_h,
                     to_fps,
-                    constrained,
+                    transport_profile,
                     codec.label(),
                     cell_444,
                     governor.encode_factor(),
@@ -10243,10 +10355,10 @@ async fn media_pump_ffmpeg_dc(
                     ),
                 );
                 let target_ceiling = crate::encode::shared_split_ceiling_bps(
-                    governor.ceiling_for(target_rate.ceiling_bps, constrained),
+                    governor.ceiling_for(target_rate.ceiling_bps, relayed),
                     (1 + pipeline.follower_count()) as u32,
-                    crate::encode::area_min_bitrate_bps(to_dims.0, to_dims.1, constrained),
-                    constrained,
+                    crate::encode::area_min_bitrate_bps(to_dims.0, to_dims.1, relayed),
+                    relayed,
                     crate::encode::shared_rate_split_enabled(),
                 );
                 let bps = crate::encode::policy::replacement_open_bps(
@@ -10317,7 +10429,7 @@ async fn media_pump_ffmpeg_dc(
             && dims_plan.user_native
             && pipeline.merged_refine_eligible(
                 priority.load(std::sync::atomic::Ordering::Relaxed),
-                constrained,
+                public_relay,
             )
             // FR-59 P8 — same gate as the keepalive arm: no refine lift
             // while the slow-link profile is in force.
@@ -10373,13 +10485,13 @@ async fn media_pump_ffmpeg_dc(
         // inside the fn, encode-pressure factor floored at MIN_BITRATE_BPS,
         // CQ bias keyed on encode-vs-native area). Computed from the ACTUAL
         // post-downscale dims so a passthrough frame keeps ceiling truth.
-        let rate = crate::encode::policy::rate_plan(
+        let (rate, plan_max_bps) = crate::encode::policy::rate_plan_for_profile(
             w,
             h,
             native_w,
             native_h,
             target_fps,
-            constrained,
+            transport_profile,
             codec.label(),
             cell_444,
             governor.encode_factor(),
@@ -10391,23 +10503,26 @@ async fn media_pump_ffmpeg_dc(
                 priority.load(std::sync::atomic::Ordering::Relaxed),
             ),
         );
+        if relayed {
+            governor.set_ceiling_hi_bps(rate_hi_bps.min(plan_max_bps));
+        }
+        let shared_viewer_div = if crate::encode::shared_rate_split_enabled() {
+            (1 + pipeline.follower_count()) as u32
+        } else {
+            1
+        };
+        governor.set_shared_viewer_div(shared_viewer_div);
+        let plan_ceiling = rate.ceiling_bps;
+        let aimd_floor = crate::encode::area_min_bitrate_bps(w, h, relayed);
         // FR-35 — the plan's ceiling, lifted by what the learner has proven
-        // (and by the pair's remembered rate at open).
-        let ceiling = governor.effective_ceiling(rate.ceiling_bps, constrained);
-        // 2026-08-26 — compute the area-scaled AIMD floor from the ACTUAL
-        // encode dims (see `encode::area_min_bitrate_bps` — flat 1.5 M on
-        // constrained); it also floors the shared-pipeline egress split.
-        let aimd_floor = crate::encode::area_min_bitrate_bps(w, h, constrained);
-        // Shared-pipeline egress split: N viewers of ONE constrained encoder
-        // send N separate copies over the SAME relay uplink, so divide the
-        // ceiling by the live viewer count (see `shared_split_ceiling_bps`).
-        // Recomputed every iteration, so it tracks joins/leaves live.
+        // (and by the pair's remembered rate at open), then split across
+        // shared relayed viewers.
         let ceiling = crate::encode::shared_split_ceiling_bps(
-            ceiling,
-            (1 + pipeline.follower_count()) as u32,
+            governor.effective_ceiling(plan_ceiling, relayed),
+            shared_viewer_div,
             aimd_floor,
-            constrained,
-            crate::encode::shared_rate_split_enabled(),
+            relayed,
+            true,
         );
         // Feed the direct byte gate's fallback reference (constrained uses the
         // fixed relay budget instead, so the split value here is harmless).
@@ -10434,17 +10549,6 @@ async fn media_pump_ffmpeg_dc(
                 state.pause();
             }
             continue;
-        }
-        if is_real_frame {
-            drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
-            feed_lossless_tile_refiner(
-                &mut tile_refiner,
-                &frame,
-                frame_significant,
-                &wire_ctx,
-                &mut last_seen_input_at_us,
-                last_capture_at,
-            );
         }
         if need_rebuild {
             let cq_bias = rate.cq_bias;
@@ -10509,7 +10613,7 @@ async fn media_pump_ffmpeg_dc(
                     open_rate as usize,
                     cq_bias,
                     cell_444,
-                    constrained,
+                    public_relay,
                     last_encoder_name,
                 )
             })
@@ -10703,7 +10807,7 @@ async fn media_pump_ffmpeg_dc(
                 sw_sum_now.saturating_sub(win_sw_sum_last) as f64 / sw_frames as f64 / 1000.0
             });
             governor.note_window_sender(crate::encode::governor::WindowSenderStats {
-                inflight_bytes: inflight_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                inflight_bytes: inflight.bytes(),
                 budget_bytes: queue_budget,
                 gate_skips: frames_skipped_backpressure.saturating_sub(win_skips_last) as u32,
                 send_wait_max_ms: send_wait_us_max.load(std::sync::atomic::Ordering::Relaxed)
@@ -10723,18 +10827,13 @@ async fn media_pump_ffmpeg_dc(
             win_sw_sum_last = sw_sum_now;
             win_sw_frames_last = sw_frames_now;
         }
-        let viewer_window = governor.tick_viewer_window(
+        let viewer_window = governor.tick_viewer_window_for_profile(
             std::time::Instant::now(),
             target_fps,
             || viewer_report.take_report(),
-            // FR-15 — see the VP9 pump: acted on only when constrained,
-            // learned on every transport.
             || viewer_report.take_age(),
-            // FR-59 P3 — the viewer's link report (arrival rate + how much
-            // its transit queue grew). Needs no clock probe, so it speaks
-            // in the windows the age above cannot.
             || viewer_report.take_link(),
-            constrained,
+            transport_profile,
             |own_div| pipeline.step_viewer_windows(own_div, target_fps),
             bytes_written.load(std::sync::atomic::Ordering::Relaxed),
         );
@@ -10776,16 +10875,18 @@ async fn media_pump_ffmpeg_dc(
             // applied rate at the last window is wherever the last decrease
             // left it, which on a lumpy relay drifts the memory DOWN across
             // sessions (200 kbps was an attractor, not a stale day).
-            rate_memory_guard.stable.store(
-                governor
-                    .stable_bps()
-                    .or_else(|| governor.pipe_bps(std::time::Instant::now(), constrained))
-                    // FR-79 V4 — evidence only: the applied rate used to stand in
-                    // here when nothing measured, which is the memory learning
-                    // from itself.
-                    .unwrap_or(0),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if relayed {
+                rate_memory_guard.stable.store(
+                    governor
+                        .stable_bps()
+                        .or_else(|| governor.pipe_bps(std::time::Instant::now(), true))
+                        // FR-79 V4 — evidence only: the applied rate used to stand in
+                        // here when nothing measured, which is the memory learning
+                        // from itself.
+                        .unwrap_or(0),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         if let Some(vw) = viewer_window
             && (vw.changed
@@ -10855,9 +10956,7 @@ async fn media_pump_ffmpeg_dc(
         if !opener_grace_done
             && opener_started.is_some_and(|t| {
                 let elapsed = t.elapsed();
-                (elapsed >= OPENER_GRACE
-                    && inflight_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0)
-                    || elapsed >= OPENER_GRACE_MAX
+                (elapsed >= OPENER_GRACE && inflight.bytes() == 0) || elapsed >= OPENER_GRACE_MAX
             })
         {
             opener_grace_done = true;
@@ -10875,13 +10974,14 @@ async fn media_pump_ffmpeg_dc(
             // every host whose opener never queues (CORPLAP-2, all of
             // 2026-09-08 — every opener there had a 0 ms worst wait).
             let target = measured.unwrap_or(0).min(rate_hi_bps.max(1));
-            if constrained {
+            if relayed {
                 rate_memory_guard
                     .opener_measured
                     .store(target, std::sync::atomic::Ordering::Relaxed);
                 info!(
                     %session_id,
                     codec_label,
+                    transport = transport_profile.as_str(),
                     opener_bytes = bytes,
                     opener_wait_max_ms = wait_us / 1000,
                     opener_maxrate_bps = opener_maxrate,
@@ -10895,10 +10995,8 @@ async fn media_pump_ffmpeg_dc(
         }
         if let Some(threshold) = send_stall_threshold {
             let stalled_us = send_stall_us.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if constrained && stalled_us >= threshold.as_micros() as u64 {
+            if relayed && stalled_us >= threshold.as_micros() as u64 {
                 send_stalls += 1;
-                // FR-35 P3 — a soft stall inside the opener grace is the
-                // opening burst draining; only a HARD stall is fed.
                 let hard =
                     stalled_us >= crate::encode::ceiling_learn::HARD_STALL.as_micros() as u64;
                 if !opener_grace_done && !hard {
@@ -10912,40 +11010,14 @@ async fn media_pump_ffmpeg_dc(
             }
         }
 
-        // Phase B — drive the AIMD off send-channel occupancy (the real DC
-        // backpressure signal) each frame. Ceiling = the per-resolution,
-        // relay-aware maxrate cap; the controller starts there and tracks the
-        // link down under congestion / back up on recovery. `set_bitrate`
-        // coarsens the target to a ladder before reconfiguring, so applying it
-        // every frame is cheap (a no-op unless the coarse bucket moved).
-        if let Some(applied) = governor.pre_encode_tick(
-            ceiling,
+        if let Some(applied) = governor.pre_encode_tick_for_profile(
+            plan_ceiling,
             aimd_floor,
-            constrained,
+            transport_profile,
             send_tx.capacity(),
             std::time::Instant::now(),
         ) {
-            // P3 — rebuild-bound applies (QSV/AMF) go through the
-            // background swap so rate moves land DURING motion with zero
-            // stall; NVENC still reconfigures in place. DIRECT only:
-            // each adoption ships a fresh IDR, which on a ~2 Mbps relay
-            // is a multi-second lump mid-motion (field 2026-08-27, CORPLAP-3 +
-            // CORPLAP-2 over the corp relay felt WORSE than the rc.483
-            // defer) — relay keeps the rc.445 motion-defer below, the
-            // posture that was field-proven there. Also the fallback
-            // with the hatch off.
-            // FR-35 P3 / FR-62 A2 — defer a constrained INCREASE only when the
-            // in-place apply still costs an IDR. Historically every in-place
-            // increase was a starved IDR (FR-31) — a blur pulse on a static
-            // screen, one per 5-s AIMD step (field 2026-08-30) — so all of them
-            // were held and flushed through the spaced quiet arm below. Since A2
-            // the NVENC reconfigure ships NO IDR (measured 0/20 on the RTX,
-            // default + constrained), so `reconfig_forces_idr()` is false for it
-            // and the increase lands LIVE; QSV-CBR (unmeasured `MFXVideoENCODE_Reset`)
-            // and every rebuild-bound backend still defer. Decreases always land
-            // at once and anchor the spacing so the climb back cannot start on
-            // the very next step.
-            let held_increase = constrained
+            let held_increase = public_relay
                 && relay_idr_thrift
                 && enc.supports_dynamic_bitrate()
                 && enc.reconfig_forces_idr()
@@ -10954,31 +11026,15 @@ async fn media_pump_ffmpeg_dc(
                 deferred_bps = Some(applied.bps);
             } else if enc.supports_dynamic_bitrate() {
                 deferred_bps = None;
-                if constrained && relay_idr_thrift {
+                if public_relay && relay_idr_thrift {
                     last_deferred_apply_at = Some(std::time::Instant::now());
                 }
                 timed_apply!(enc.set_bitrate(applied.bps).await);
-            } else if bg_rebuild && !constrained {
+            } else if bg_rebuild && !public_relay {
                 swap_wanted = Some(applied.bps);
             } else if last_motion_at.elapsed() >= DEFER_QUIET {
-                // FR-10 follow-up (field 2026-08-28): the spacing below
-                // guarded only the DEFERRED flush, so this arm — "the
-                // scene is quiet, apply now" — rebuilt on EVERY rung the
-                // AIMD crossed. At session start nothing has moved yet, so
-                // it is always quiet here, and the startup ramp became two
-                // or three blocking QSV re-opens inside the first 15 s,
-                // each shipping a fresh IDR onto a ~3 Mbps pipe. That is
-                // the "always slow right after connecting, then it
-                // settles" the operator reported, and the 2 658 ms age
-                // spike measured on CORPLAP-3 at 07:29:02Z.
-                //
-                // The spacing belongs to the ENCODER and the TRANSPORT
-                // (this one rebuilds on set_bitrate, and the pipe is thin),
-                // not to the arm we happened to arrive through. A large
-                // move still lands promptly; a small one is held in
-                // `deferred_bps`, which re-evaluates every loop.
                 let allow = crate::encode::rebuild_apply_allowed(
-                    constrained,
+                    public_relay,
                     relay_idr_thrift,
                     last_deferred_apply_at.map(|t| t.elapsed()),
                     enc.current_maxrate_bps(),
@@ -10987,11 +11043,6 @@ async fn media_pump_ffmpeg_dc(
                 if allow {
                     deferred_bps = None;
                     last_deferred_apply_at = Some(std::time::Instant::now());
-                    // FR-62 — the defer policy has AUTHORISED this apply, so
-                    // WHEN it lands is already decided. Run the rebuild
-                    // off-thread anyway: the open blocks 1.3-2.0 s on QSV at
-                    // <=1 Mbps, and the pump must keep encoding through it. The
-                    // IDR rides the quiet-gated adoption above, unchanged.
                     if bg_rebuild && bg_rebuild_constrained && !enc.supports_dynamic_bitrate() {
                         swap_wanted = Some(applied.bps);
                     } else {
@@ -11007,6 +11058,7 @@ async fn media_pump_ffmpeg_dc(
                 info!(
                     %session_id,
                     codec_label,
+                    transport = transport_profile.as_str(),
                     ceiling_bps = ceiling,
                     target_bps = applied.bps,
                     deferred = deferred_bps.is_some(),
@@ -11016,14 +11068,8 @@ async fn media_pump_ffmpeg_dc(
         } else if let Some(bps) = deferred_bps
             && last_motion_at.elapsed() >= DEFER_QUIET
         {
-            // FR-10 — relay IDR thrift: each flush is a re-open whose first
-            // frame is an IDR — a single ~300 KB frame ≈ 1.2-1.5 s of a
-            // ~2 Mbps relay (field CORPLAP-3 2026-08-27). Thrifty constrained
-            // sessions space small moves to ≥15 s; a ≥40 % move (genuine
-            // collapse/recovery) still lands promptly. Held targets stay in
-            // `deferred_bps` and re-evaluate every loop.
             let allow = crate::encode::rebuild_apply_allowed(
-                constrained,
+                public_relay,
                 relay_idr_thrift,
                 last_deferred_apply_at.map(|t| t.elapsed()),
                 enc.current_maxrate_bps(),
@@ -11181,13 +11227,22 @@ async fn media_pump_ffmpeg_dc(
         {
             last_motion_at = std::time::Instant::now();
         }
-        // P8 Phase 5 — fold the encoder's QP reports into the window.
+        // P8 Phase 5 — fold the encoder's QP reports into the window + feed StillPolishState.
+        let mut frame_max_qp: Option<u8> = None;
         for pkt in &packets {
             if let Some(q) = pkt.qp {
                 qp_sum += q.max(0) as u64;
                 qp_max = qp_max.max(q);
                 qp_n += 1;
+                let clamped = q.clamp(0, 255) as u8;
+                frame_max_qp = Some(frame_max_qp.map_or(clamped, |prev| prev.max(clamped)));
             }
+        }
+        let post_encode_now = std::time::Instant::now();
+        if is_real_frame {
+            still_polish.on_motion_frame(frame_max_qp, post_encode_now);
+        } else if is_polish_frame {
+            still_polish.on_still_encoded(frame_max_qp, post_encode_now);
         }
 
         // P7c — feed the idle-refine machine POST-encode with the frame's
@@ -11244,7 +11299,7 @@ async fn media_pump_ffmpeg_dc(
         // The keepalive arm keeps its own tick for the fully-idle case.
         if is_real_frame && !frame_significant {
             let now = std::time::Instant::now();
-            if let Some(flip) = idle_refine.on_keepalive(refine_eligible_now, constrained, now) {
+            if let Some(flip) = idle_refine.on_keepalive(refine_eligible_now, public_relay, now) {
                 info!(
                     %session_id,
                     codec_label,
@@ -11257,29 +11312,35 @@ async fn media_pump_ffmpeg_dc(
             }
         }
 
-        // Push each emitted packet through the framer + DC. FFmpeg may
-        // emit zero packets for some inputs (buffered B-frame
-        // equivalents); we set max_b_frames=0 so this is rare but
-        // possible at GOP boundaries.
+        let encoded_bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let has_keyframe = packets.iter().any(|p| p.is_keyframe);
+        let is_quiet_content = is_real_frame
+            && !frame_significant
+            && !has_keyframe
+            && encoded_bytes < LOSSLESS_TILE_QUIET_DELTA_BYTES;
+        if is_real_frame {
+            drain_lossless_tile_acks(&mut tile_refiner, &mut tile_ack_rx);
+            feed_lossless_tile_refiner(
+                &mut tile_refiner,
+                &frame,
+                frame_significant,
+                is_quiet_content,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                post_encode_now,
+            );
+        }
+
         let dc_arc = video_bytes_dc.lock().await.clone();
         let Some(dc) = dc_arc else {
-            // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
-            // up). Force a keyframe so that whenever the DC *does* open, the
-            // FIRST frame the browser receives is an IDR. Without this the
-            // encoder proceeds along its GOP and the first delivered frame is
-            // a delta → the browser's WebCodecs decoder rejects it with "A key
-            // frame is required after configure() or flush()" → black screen
-            // (field: DEVBOX HEVC). media_pump_vp9_444_dc already
-            // does this; the FFmpeg pump didn't, so it only rendered when the
-            // DC happened to open at a GOP boundary (timing luck). Covers both
-            // HEVC and vp9_qsv DC paths.
             keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+            kf_gate.on_transport_not_ready();
             dc_unopen_drops += 1;
             continue;
         };
-        // Handle exists but the channel hasn't reached Open yet — same guard.
         if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
             keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+            kf_gate.on_transport_not_ready();
             dc_unopen_drops += 1;
             continue;
         }
@@ -11287,7 +11348,6 @@ async fn media_pump_ffmpeg_dc(
         // rc.106 — backpressure moved to the bounded send channel (the
         // `try_send` below sheds load instead of blocking). This block now
         // only powers the one-shot first-key-flagged-packet diagnostic.
-        let has_keyframe = packets.iter().any(|p| p.is_keyframe);
         if has_keyframe && !first_keyframe_logged {
             first_keyframe_logged = true;
             // FR-35 P3 — the opener starts here.
@@ -11307,6 +11367,8 @@ async fn media_pump_ffmpeg_dc(
         // cap that rc.85 fixed). A single consumer preserves chunk order for
         // the browser reassembler.
         let send_start = std::time::Instant::now();
+        let queue_clean_before_send =
+            send_tx.capacity() == ffmpeg_send_depth && !pipeline.followers_congested();
         for pkt in packets {
             // FR-1 P7 — process-epoch stamp, same clock as the ffmpeg pump
             // and the rc:clock echo (was: the capture backend's own epoch,
@@ -11334,17 +11396,15 @@ async fn media_pump_ffmpeg_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
-            let wire_len = wire.len();
+            let permit = inflight.reserve(wire.len(), pkt.is_keyframe);
             match send_tx.try_send((
                 send_epoch.load(std::sync::atomic::Ordering::Relaxed),
                 std::time::Instant::now(),
                 wire,
                 None,
+                permit,
             )) {
                 Ok(()) => {
-                    // Byte-budget ledger (constrained gate): counted on entry,
-                    // released by the send task once the frame leaves.
-                    inflight_bytes.fetch_add(wire_len, std::sync::atomic::Ordering::Relaxed);
                     // A key frame that actually entered the send queue
                     // answers any pending forced-keyframe request (the
                     // force-ignored fallback and the retry stand down).
@@ -11361,17 +11421,10 @@ async fn media_pump_ffmpeg_dc(
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     frames_dropped_backpressure += 1;
                     kf_gate.note_resync_needed();
-                    // Phase B — a full channel at try_send (a big IDR / motion
-                    // frame the link can't drain) is a secondary congestion
-                    // signal; note it to the AIMD (rate-limited MD internally).
-                    // `enc` is in scope from the encode above. rc.445 — an
-                    // overflow IS motion; rebuild-bound encoders swap in the
-                    // background (P3, direct only — see the loop-top block)
-                    // or defer.
                     if let Some(applied) = governor.on_send_overflow(std::time::Instant::now()) {
                         if enc.supports_dynamic_bitrate() {
                             timed_apply!(enc.set_bitrate(applied.bps).await);
-                        } else if bg_rebuild && !constrained {
+                        } else if bg_rebuild && !public_relay {
                             swap_wanted = Some(applied.bps);
                         } else {
                             deferred_bps = Some(applied.bps);
@@ -11384,6 +11437,35 @@ async fn media_pump_ffmpeg_dc(
                         "FFmpeg DC pump: send task gone — exiting pump"
                     );
                     return;
+                }
+            }
+        }
+        // Always-returning capture backends (GDI/scrap without XDamage) never
+        // hit `Ok(None)`, so finalize & emit settled lossless tiles on quiet
+        // ticks as well.
+        if is_quiet_content
+            && queue_clean_before_send
+            && send_tx.capacity() > 0
+            && let Some((tile_wire, tile_commit)) = try_build_lossless_tile_frame(
+                &mut tile_refiner,
+                &wire_ctx,
+                &mut last_seen_input_at_us,
+                last_video_frame_seq.load(std::sync::atomic::Ordering::Acquire),
+                true,
+                post_encode_now,
+            )
+        {
+            let permit = inflight.reserve(tile_wire.len(), false);
+            if let Err(err) = send_tx.try_send((
+                send_epoch.load(std::sync::atomic::Ordering::Relaxed),
+                std::time::Instant::now(),
+                tile_wire,
+                Some(tile_commit),
+                permit,
+            )) {
+                let (_, _, _, commit, _) = err.into_inner();
+                if let (Some(refiner), Some(commit)) = (tile_refiner.as_mut(), commit.as_ref()) {
+                    refiner.rollback_batch(commit);
                 }
             }
         }
@@ -11525,7 +11607,8 @@ async fn media_pump_ffmpeg_dc(
                 %session_id,
                 codec_label,
                 target_fps,
-                constrained,
+                transport = transport_profile.as_str(),
+                constrained = relayed,
                 target_bps = governor.applied_bps(),
                 width = w,
                 height = h,
@@ -11550,7 +11633,7 @@ async fn media_pump_ffmpeg_dc(
                 encode_factor = governor.encode_factor(),
                 avg_qp = ?avg_qp,
                 max_qp = ?max_qp,
-                bytes_inflight = inflight_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                bytes_inflight = inflight.bytes(),
                 // Measured-rate v2 — CONSUMED (stage 1): while an
                 // estimate holds, `target_bps` above is clamped to 85 %
                 // of it. None = no confidence (nothing blocked lately —
@@ -11721,47 +11804,55 @@ fn log_plan_stale_swap(
     );
 }
 
-/// The VP9-444 pump's target rate. An explicit `MESHHARBORD_VP9_FPS` pins it (30
-/// or 60, any other value rounding to the nearer). Otherwise FR-112 P2: **60**,
-/// paced down by the pump to what the encoder sustains, or 30 with
-/// `MESHHARBORD_SW_FPS_60=0` (0.4.141's default, when a CPU-starved host was the
-/// reason for it; the pacing now covers that host).
+/// The VP9-444 pump's target rate. An explicit `MESHHARBORD_VP9_FPS` or
+/// `MESHHARBOR_RC_FPS` override always wins. Otherwise hosts with `<= 2`
+/// effective CPUs cap the default software VP9 target to **30 fps** so
+/// low-vCPU VMs don't saturate; larger hosts follow FR-112 P2 (**60**, paced
+/// down by the pump, or 30 with `MESHHARBORD_SW_FPS_60=0`).
 #[cfg(feature = "vp9-444")]
 fn vp9_444_target_fps_from_env() -> u32 {
-    vp9_444_target_fps(
-        node_env("VP9_FPS").and_then(|v| v.trim().parse::<u32>().ok()),
-        crate::encode::sw_fps_60_enabled(),
-    )
+    let pinned = node_env("VP9_FPS")
+        .or_else(|| std::env::var("MESHHARBOR_RC_FPS").ok())
+        .or_else(|| node_env("RC_FPS"))
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    vp9_444_target_fps_for_cpus(pinned, crate::encode::sw_fps_60_enabled(), cpus)
 }
 
-/// [`vp9_444_target_fps_from_env`] with its inputs passed in, for the tests.
-#[cfg(feature = "vp9-444")]
-fn vp9_444_target_fps(pinned: Option<u32>, sw_fps_60: bool) -> u32 {
+/// [`vp9_444_target_fps_from_env`] with its inputs passed in, for tests.
+#[cfg(any(feature = "vp9-444", test))]
+fn vp9_444_target_fps_for_cpus(pinned: Option<u32>, sw_fps_60: bool, cpus: usize) -> u32 {
     match pinned {
         Some(fps) if fps >= 45 => 60,
         Some(_) => 30,
+        None if cpus <= 2 => 30,
         None if sw_fps_60 => 60,
         None => 30,
     }
 }
 
+/// [`vp9_444_target_fps_from_env`] assuming >= 4 CPUs (retained for existing tests).
+#[cfg(feature = "vp9-444")]
+fn vp9_444_target_fps(pinned: Option<u32>, sw_fps_60: bool) -> u32 {
+    vp9_444_target_fps_for_cpus(pinned, sw_fps_60, 4)
+}
+
 /// Target fps for the FFmpeg HW DC pump (HEVC / vp9_qsv): explicit env wins,
-/// else pick per-session by transport (Phase B).
-///
-/// An explicit `MESHHARBORD_FFMPEG_FPS` ALWAYS wins (clamped 1..=240) — a
-/// high-refresh host can force 60 even on a relay, or pin 30 on a direct link.
-/// With no override: a direct/LAN link defaults to **60** (HW encode sustains
-/// it and the capture backend caps the real delivered rate anyway); a
-/// constrained relay-TCP link defaults to **30**, because 60 fps of HEVC
-/// overruns the ~1-4 Mbps pipe and just sheds frames. Deliberately distinct
-/// from the libvpx VP9-444 pump's `MESHHARBORD_VP9_FPS` (default 30 — SW
-/// 4:4:4 can't keep up at 60).
-///
-/// Pre-rc.93 the pump hardcoded 30, which throttled the scrap backend's
-/// internal pacer to 30 fps and was the root of the vp9_qsv ~15 fps field bug.
+/// else pick per-session by transport (`Direct` and `OrgRelay` keep 60 fps HW
+/// target; `PublicRelay` defaults to 30 fps).
+#[cfg(feature = "ffmpeg-encoder")]
+fn ffmpeg_target_fps_for(profile: crate::encode::TransportProfile) -> u32 {
+    ffmpeg_target_fps(profile.is_public_relay())
+}
+
 #[cfg(feature = "ffmpeg-encoder")]
 fn ffmpeg_target_fps(constrained: bool) -> u32 {
-    if let Some(fps) = node_env("FFMPEG_FPS").and_then(|v| v.trim().parse::<u32>().ok()) {
+    if let Some(fps) = node_env("FFMPEG_FPS")
+        .or_else(|| std::env::var("MESHHARBOR_RC_FPS").ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
         return fps.clamp(1, 240);
     }
     if constrained { 30 } else { 60 }
@@ -11851,6 +11942,15 @@ fn attach_input_handler(
         let last_input_at_us = last_input_at_us.clone();
         let qos_budget = qos_budget.clone();
         Box::pin(async move {
+            const MAX_INPUT_DC_MSG_BYTES: usize = 4096;
+            if msg.data.len() > MAX_INPUT_DC_MSG_BYTES {
+                debug!(
+                    bytes = msg.data.len(),
+                    max = MAX_INPUT_DC_MSG_BYTES,
+                    "input: oversized payload dropped"
+                );
+                return;
+            }
             let Ok(text) = std::str::from_utf8(&msg.data) else {
                 debug!("input: non-utf8 payload dropped");
                 return;
@@ -11869,20 +11969,26 @@ fn attach_input_handler(
                     return;
                 }
             };
-            if let Some(seq) = input_seq {
-                last_input_seq.store(seq, std::sync::atomic::Ordering::Release);
+            // Pure idle Heartbeat messages still flow to the arbiter below so
+            // it can reconcile `held_keys`, but MUST NOT falsely trigger video
+            // QoS wakeups, TileRefiner motion resets, or input-seen telemetry.
+            let is_heartbeat = matches!(parsed, input::InputMsg::Heartbeat { .. });
+            if !is_heartbeat {
+                if let Some(seq) = input_seq {
+                    last_input_seq.store(seq, std::sync::atomic::Ordering::Release);
+                }
+                let now = std::time::Instant::now();
+                let input_stamp = now
+                    .saturating_duration_since(input_epoch)
+                    .as_micros()
+                    .min(u64::MAX as u128 - 1) as u64
+                    + 1;
+                last_input_at_us.store(input_stamp, std::sync::atomic::Ordering::Release);
+                qos_budget.note_input_at(now);
+                // FR-101 P4b-2 — the controller is here, whether or not what it
+                // sent is injected (the lock below may suppress it).
+                crate::session_telemetry::counters(session_id).note_input_seen();
             }
-            let now = std::time::Instant::now();
-            let input_stamp = now
-                .saturating_duration_since(input_epoch)
-                .as_micros()
-                .min(u64::MAX as u128 - 1) as u64
-                + 1;
-            last_input_at_us.store(input_stamp, std::sync::atomic::Ordering::Release);
-            qos_budget.note_input_at(now);
-            // FR-101 P4b-2 — the controller is here, whether or not what it
-            // sent is injected (the lock below may suppress it).
-            crate::session_telemetry::counters(session_id).note_input_seen();
             // M3 Z-path: drop input early when the host is locked.
             // The browser's auto-reconnect ladder will keep the peer
             // alive across short lock screens; the operator just
@@ -11924,7 +12030,9 @@ fn attach_input_handler(
             }
             // P6 — hand the event to the arbiter (serialized injection,
             // cross-session modifier fencing, floor control, ghosting).
-            crate::session_telemetry::counters(session_id).note_input();
+            if !is_heartbeat {
+                crate::session_telemetry::counters(session_id).note_input();
+            }
             crate::input::arbiter::global().event(session_id, parsed);
         })
     }));
@@ -19578,9 +19686,14 @@ mod video_bytes_wire_tests {
     }
 }
 
-#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+#[cfg(test)]
 mod overlay_tier_tests {
     use super::*;
+    use crate::encode::{
+        ORG_RELAY_MAX_HI_BPS, ORG_RELAY_START_BPS, TransportProfile, VP9_DIRECT_MAX_Q_DEFAULT,
+        VP9_ORG_RELAY_MAX_Q, VP9_PUBLIC_RELAY_MAX_Q, vp9_max_q_for_transport,
+    };
+    use tunnel_core::localapi::ConnectionType;
 
     #[test]
     fn overlay_range_matches_cgnat_v4_and_mesh_ula_only() {
@@ -19598,19 +19711,131 @@ mod overlay_tier_tests {
         assert!(!addr_is_overlay_range(""));
     }
 
+    #[test]
+    fn transport_profile_classification_and_fail_safe_on_lookup_error() {
+        // Exact wire string `"org"` classifies as OrgRelay (NOT `"org_relay"`).
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Direct, None),
+            TransportProfile::Direct
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Relay, Some("org")),
+            TransportProfile::OrgRelay
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Relay, Some("org_relay")),
+            TransportProfile::PublicRelay
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Relay, Some("derp")),
+            TransportProfile::PublicRelay
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Relay, Some("turn")),
+            TransportProfile::PublicRelay
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Relay, None),
+            TransportProfile::PublicRelay
+        );
+        assert_eq!(
+            classify_overlay_peer(ConnectionType::Tunnel, None),
+            TransportProfile::PublicRelay
+        );
+
+        // Lookup error / timeout (`None`) MUST NEVER promote OrgRelay or
+        // PublicRelay back to Direct.
+        assert_eq!(
+            resolve_overlay_lookup(None, TransportProfile::OrgRelay),
+            TransportProfile::OrgRelay
+        );
+        assert_eq!(
+            resolve_overlay_lookup(None, TransportProfile::PublicRelay),
+            TransportProfile::PublicRelay
+        );
+        assert_eq!(
+            resolve_overlay_lookup(None, TransportProfile::Direct),
+            TransportProfile::Direct
+        );
+        // Genuine upgrade observation (`Some(Direct)`) still transitions cleanly.
+        assert_eq!(
+            resolve_overlay_lookup(Some(TransportProfile::Direct), TransportProfile::OrgRelay),
+            TransportProfile::Direct
+        );
+
+        // Policy invariants: OrgRelay 8M start / 20M CeilingLearner, VP9 hi_bps > 0,
+        // and libvpx max_q = 16 / 28 / 48.
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(TransportProfile::OrgRelay.starting_cap_bps(), ORG_RELAY_START_BPS);
+        assert_eq!(TransportProfile::OrgRelay.ceiling_hi_bps(), ORG_RELAY_MAX_HI_BPS);
+        assert!(TransportProfile::OrgRelay.ceiling_hi_bps() > 0);
+        assert!(TransportProfile::PublicRelay.ceiling_hi_bps() > 0);
+        assert_eq!(TransportProfile::Direct.ceiling_hi_bps(), 0);
+        assert_eq!(
+            vp9_max_q_for_transport(TransportProfile::Direct, VP9_DIRECT_MAX_Q_DEFAULT),
+            16
+        );
+        assert_eq!(
+            vp9_max_q_for_transport(TransportProfile::OrgRelay, VP9_DIRECT_MAX_Q_DEFAULT),
+            VP9_ORG_RELAY_MAX_Q
+        );
+        assert_eq!(VP9_ORG_RELAY_MAX_Q, 28);
+        assert_eq!(
+            vp9_max_q_for_transport(TransportProfile::PublicRelay, VP9_DIRECT_MAX_Q_DEFAULT),
+            VP9_PUBLIC_RELAY_MAX_Q
+        );
+        assert_eq!(VP9_PUBLIC_RELAY_MAX_Q, 48);
+    }
+
+    #[test]
+    fn vp9_low_vcpu_caps_default_fps_to_30_while_honoring_explicit_override() {
+        assert_eq!(vp9_444_target_fps_for_cpus(None, true, 1), 30);
+        assert_eq!(vp9_444_target_fps_for_cpus(None, true, 2), 30);
+        assert_eq!(vp9_444_target_fps_for_cpus(None, true, 3), 60);
+        assert_eq!(vp9_444_target_fps_for_cpus(None, true, 4), 60);
+        // Explicit env override still wins even on <= 2 CPUs.
+        assert_eq!(vp9_444_target_fps_for_cpus(Some(60), true, 2), 60);
+        assert_eq!(vp9_444_target_fps_for_cpus(Some(30), true, 8), 30);
+    }
+
     #[tokio::test]
     async fn tier_query_fails_open_for_non_overlay_remote_and_hatch() {
         let sid = meshharbor_id::ObjectId::new();
-        // Non-overlay remote: must return false without touching LocalAPI.
-        assert!(!overlay_remote_is_relay_tier("203.0.113.9", sid).await);
-        // Escape hatch: overlay remote, detection disabled → false fast,
-        // no daemon required (this also keeps the test hermetic on hosts
-        // where a real daemon happens to be running).
-        // SAFETY: no other test touches this var (set_var is unsafe in
-        // edition 2024 because of cross-thread env races).
+        // Non-overlay remote: must return Direct without touching LocalAPI.
+        assert_eq!(
+            overlay_remote_transport_profile("203.0.113.9", sid, TransportProfile::OrgRelay).await,
+            TransportProfile::Direct
+        );
+        // Escape hatch: overlay remote, detection disabled → Direct fast,
+        // no daemon required.
         unsafe { tunnel_core::env::test_env::set_as("MESHHARBORD_", "OVERLAY_TIER_DETECT", "0") };
-        assert!(!overlay_remote_is_relay_tier("100.64.0.29", sid).await);
+        assert_eq!(
+            overlay_remote_transport_profile("100.64.0.29", sid, TransportProfile::OrgRelay).await,
+            TransportProfile::Direct
+        );
         unsafe { tunnel_core::env::test_env::clear("OVERLAY_TIER_DETECT") };
+    }
+
+    #[test]
+    fn patch_lossless_tile_base_seq_updates_embedded_header_in_place() {
+        let payload = crate::lossless_tiles::serialize_tiles_payload(7, &[]);
+        let wire = bytes::Bytes::from(frame_video_bytes_with_flags(
+            &payload,
+            FLAG_LOSSLESS_TILES,
+            1234,
+        ));
+        // Unchanged seq is a no-op.
+        let same = patch_lossless_tile_base_seq(wire.clone(), 7);
+        assert_eq!(&same[13..17], &7u32.to_le_bytes());
+        // Newer sent video frame patches bytes 13..17 cleanly preserving length.
+        let patched = patch_lossless_tile_base_seq(wire.clone(), 42);
+        assert_eq!(patched.len(), wire.len());
+        let (parsed_seq, tiles) =
+            crate::lossless_tiles::parse_tiles_payload(&patched[13..]).expect("valid tile payload");
+        assert_eq!(parsed_seq, 42);
+        assert!(tiles.is_empty());
     }
 }
 

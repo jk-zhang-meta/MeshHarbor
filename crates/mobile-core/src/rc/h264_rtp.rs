@@ -63,6 +63,14 @@ pub const OPUS_DEFAULT_PAYLOAD_TYPE: u8 = 111;
 const MAX_REASSEMBLED_NAL_BYTES: usize = 8 * 1024 * 1024;
 /// Safety cap for total accumulated NALs inside a single access unit (16 MiB).
 const MAX_ACCESS_UNIT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum out-of-order RTP packets buffered while awaiting a missing sequence number.
+pub const RTP_REORDER_CAPACITY: usize = 32;
+/// Maximum hold duration for a missing RTP sequence number before declaring it lost.
+pub const RTP_REORDER_HOLD_DEADLINE: Duration = Duration::from_millis(30);
+/// Maximum inactivity duration for an incomplete AU / open FU-A before declaring its
+/// trailing packet lost (prevents indefinite stalls when the final fragment drops right
+/// before a stationary remote desktop goes idle).
+pub const RTP_INCOMPLETE_AU_DEADLINE: Duration = Duration::from_millis(60);
 /// Minimum interval between keyframe request notifications emitted to the mobile encoder.
 const MIN_HOST_PLI_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -76,6 +84,16 @@ pub fn nal_type(nal: &[u8]) -> Option<u8> {
 #[inline]
 pub fn is_idr_nal(nal: &[u8]) -> bool {
     nal_type(nal) == Some(NAL_TYPE_IDR)
+}
+
+/// Returns true if `nal` is an H.264 IDR slice starting at macroblock 0 (`first_mb_in_slice == 0`).
+///
+/// Per ITU-T H.264 §7.3.3 & §9.1, `first_mb_in_slice` is the very first `ue(v)` Exp-Golomb
+/// element of `slice_header()` (immediately after the 1-byte NAL header). `ue(0)` is a single
+/// `1` bit (MSB `0x80` of byte 1), while any `first_mb_in_slice > 0` begins with a `0` bit.
+#[inline]
+pub fn is_idr_first_mb_zero(nal: &[u8]) -> bool {
+    is_idr_nal(nal) && nal.get(1).is_some_and(|&b| (b & 0x80) != 0)
 }
 
 /// Returns true if `nal` is a Video Coding Layer (VCL) slice (NAL types 1..=5).
@@ -436,20 +454,36 @@ pub struct DepacketizeOutcome {
     pub request_keyframe: bool,
 }
 
+#[derive(Debug, Clone)]
+struct BufferedRtpPacket {
+    seq: u16,
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+    received_at: Instant,
+}
+
 /// Full RFC 6184 H.264 RTP depacketizer for the mobile viewer.
 ///
 /// Supports:
+/// - Per-SSRC bounded wrap-aware (`u16::wrapping_sub`) RTP sequence reorder buffer
+///   (cap 32 packets, 30 ms hold deadline) with immediate contiguous flush and
+///   timeout expiry so lost tail packets never stall subsequent frames
 /// - Single NAL unit packets (types `1..=23`)
 /// - `STAP-A` aggregation packets (type `24`)
 /// - `FU-A` fragmented NAL units (type `28`, start/middle/end reassembly)
-/// - Sequence-gap detection that drops corrupted in-progress FU-A/access units
-///   and flags `request_keyframe = true`
+/// - Damaged/incomplete AU discard with dependent non-IDR delta gating
+///   (`waiting_for_idr = true` + `request_keyframe = true`) until a clean IDR arrives
 /// - SPS/PPS parameter-set caching with automatic pre-IDR Annex-B injection
 /// - 32-bit RTP 90 kHz timestamp unwrapping to microsecond PTS
 #[derive(Debug, Default)]
 pub struct H264Depacketizer {
     params: H264ParamSetCache,
-    last_seq: Option<u16>,
+    active_ssrc: Option<u32>,
+    expected_seq: Option<u16>,
+    reorder_buf: Vec<BufferedRtpPacket>,
+    gap_started_at: Option<Instant>,
+    waiting_for_idr: bool,
     /// Unwrapped 90 kHz RTP clock tracker.
     last_rtp_ts: Option<u32>,
     extended_rtp_ts: u64,
@@ -459,6 +493,8 @@ pub struct H264Depacketizer {
     au_nals: Vec<Vec<u8>>,
     au_bytes: usize,
     au_corrupted: bool,
+    /// Monotonic arrival time of the most recent packet belonging to an incomplete AU / open FU-A.
+    au_last_pkt_at: Option<Instant>,
     /// Active FU-A reassembly state.
     fua_active: bool,
     fua_expected_header: u8,
@@ -478,17 +514,59 @@ impl H264Depacketizer {
         self.params.cached_pps()
     }
 
+    /// Gate dependent non-IDR delta frames until a clean IDR with SPS+PPS arrives.
+    pub fn require_idr(&mut self) {
+        self.waiting_for_idr = true;
+    }
+
+    /// Returns true while non-IDR delta frames are gated pending a clean IDR.
+    pub fn is_waiting_for_idr(&self) -> bool {
+        self.waiting_for_idr
+    }
+
+    /// Returns the earliest deadline at which either a buffered reorder gap (30 ms) or an
+    /// incomplete AU / open FU-A (60 ms) expires, or `None` when idle and healthy (0 wakeups).
+    pub fn next_reorder_deadline(&self) -> Option<Instant> {
+        let gap_dl = self.gap_started_at.map(|t| t + RTP_REORDER_HOLD_DEADLINE);
+        let au_dl = if self.fua_active || !self.au_nals.is_empty() {
+            self.au_last_pkt_at.map(|t| t + RTP_INCOMPLETE_AU_DEADLINE)
+        } else {
+            None
+        };
+        match (gap_dl, au_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Flush any buffered packets whose missing sequence number has exceeded the 30 ms
+    /// reorder hold deadline and abort any open FU-A / incomplete AU stalled past 60 ms.
+    pub fn flush_expired(&mut self, now: Instant) -> DepacketizeOutcome {
+        let mut outcome = DepacketizeOutcome::default();
+        self.drain_expired_or_overflow(now, &mut outcome);
+        self.expire_incomplete_au(now, &mut outcome);
+        self.finalize_outcome(&mut outcome);
+        outcome
+    }
+
     /// Feed a parsed `rtp::packet::Packet` from `TrackRemote::read_rtp()`.
     pub fn push_rtp(&mut self, pkt: &rtp::packet::Packet) -> DepacketizeOutcome {
-        self.push_raw(
+        self.push_rtp_at(pkt, Instant::now())
+    }
+
+    /// Feed a parsed `rtp::packet::Packet` at an explicit monotonic timestamp.
+    pub fn push_rtp_at(&mut self, pkt: &rtp::packet::Packet, now: Instant) -> DepacketizeOutcome {
+        self.push_raw_at(
+            pkt.header.ssrc,
             pkt.header.sequence_number,
             pkt.header.timestamp,
             pkt.header.marker,
             pkt.payload.as_ref(),
+            now,
         )
     }
 
-    /// Feed raw RTP header fields and H.264 RFC 6184 payload bytes.
+    /// Feed raw RTP header fields and H.264 RFC 6184 payload bytes (default SSRC 0, `Instant::now()`).
     pub fn push_raw(
         &mut self,
         seq: u16,
@@ -496,55 +574,209 @@ impl H264Depacketizer {
         marker: bool,
         payload: &[u8],
     ) -> DepacketizeOutcome {
+        self.push_raw_at(0, seq, timestamp, marker, payload, Instant::now())
+    }
+
+    /// Feed raw RTP header fields and H.264 RFC 6184 payload bytes for a given SSRC and timestamp.
+    pub fn push_raw_at(
+        &mut self,
+        ssrc: u32,
+        seq: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        now: Instant,
+    ) -> DepacketizeOutcome {
         let mut outcome = DepacketizeOutcome::default();
 
-        // 1. Sequence-number continuity check (mod 2^16).
-        let mut seq_gap = false;
-        if let Some(prev) = self.last_seq {
-            let expected = prev.wrapping_add(1);
-            if seq == prev {
-                // Exact duplicate packet: ignore harmlessly.
-                return outcome;
-            }
-            let delta = seq.wrapping_sub(expected);
-            if delta >= 0x8000 {
-                // Out-of-order / late packet behind our frontier: drop without corrupting state.
-                return outcome;
-            }
-            if delta > 0 {
-                seq_gap = true;
+        // 1. Per-SSRC state isolation: reset reorder & AU state cleanly on SSRC switch.
+        match self.active_ssrc {
+            Some(cur) if cur != ssrc => {
+                self.reset_for_ssrc_change(ssrc);
                 outcome.request_keyframe = true;
-                self.abort_fua();
-                if self.au_rtp_ts == Some(timestamp) {
-                    // Gap occurred inside the same access unit: poison this AU.
-                    self.au_corrupted = true;
-                    self.au_nals.clear();
-                    self.au_bytes = 0;
+            }
+            None => {
+                self.active_ssrc = Some(ssrc);
+            }
+            Some(_) => {}
+        }
+
+        // 2. Wrap-aware (`u16::wrapping_sub`) sequence reorder handling.
+        match self.expected_seq {
+            None => {
+                self.expected_seq = Some(seq.wrapping_add(1));
+                self.process_in_order(timestamp, marker, payload, now, &mut outcome);
+            }
+            Some(expected) => {
+                let delta = seq.wrapping_sub(expected);
+                if delta == 0 {
+                    // Exact expected packet: process immediately, then flush any contiguous run.
+                    self.expected_seq = Some(expected.wrapping_add(1));
+                    self.process_in_order(timestamp, marker, payload, now, &mut outcome);
+                    self.drain_contiguous(now, &mut outcome);
+                    self.refresh_gap_started_at();
+                    self.drain_expired_or_overflow(now, &mut outcome);
+                } else if delta >= 0x8000 {
+                    // Late or duplicate packet behind `expected_seq`: ignore payload, still check expiry.
+                    self.drain_expired_or_overflow(now, &mut outcome);
                 } else {
-                    // Gap happened before/at a timestamp transition: discard prior incomplete AU.
-                    self.clear_au();
+                    // Future (out-of-order) packet: buffer up to `RTP_REORDER_CAPACITY` / 30 ms.
+                    if !self.reorder_buf.iter().any(|p| p.seq == seq) {
+                        if self.reorder_buf.is_empty() {
+                            self.gap_started_at = Some(now);
+                        }
+                        self.reorder_buf.push(BufferedRtpPacket {
+                            seq,
+                            timestamp,
+                            marker,
+                            payload: payload.to_vec(),
+                            received_at: now,
+                        });
+                    }
+                    self.drain_expired_or_overflow(now, &mut outcome);
                 }
             }
         }
-        self.last_seq = Some(seq);
 
-        // 2. Convert 90 kHz RTP timestamp to unwrapped microsecond PTS.
+        self.expire_incomplete_au(now, &mut outcome);
+        self.finalize_outcome(&mut outcome);
+        outcome
+    }
+
+    fn reset_for_ssrc_change(&mut self, new_ssrc: u32) {
+        self.active_ssrc = Some(new_ssrc);
+        self.expected_seq = None;
+        self.reorder_buf.clear();
+        self.gap_started_at = None;
+        self.params = H264ParamSetCache::new();
+        self.last_rtp_ts = None;
+        if self.extended_rtp_ts > 0 {
+            self.extended_rtp_ts = self.extended_rtp_ts.saturating_add(3_000);
+        }
+        self.abort_fua();
+        self.clear_au();
+        self.waiting_for_idr = true;
+    }
+
+    fn drain_contiguous(&mut self, now: Instant, outcome: &mut DepacketizeOutcome) {
+        while let Some(expected) = self.expected_seq {
+            let Some(pos) = self.reorder_buf.iter().position(|p| p.seq == expected) else {
+                break;
+            };
+            let pkt = self.reorder_buf.swap_remove(pos);
+            self.expected_seq = Some(expected.wrapping_add(1));
+            self.process_in_order(pkt.timestamp, pkt.marker, &pkt.payload, now, outcome);
+        }
+    }
+
+    fn refresh_gap_started_at(&mut self) {
+        self.gap_started_at = self.reorder_buf.iter().map(|p| p.received_at).min();
+    }
+
+    fn expire_incomplete_au(&mut self, now: Instant, outcome: &mut DepacketizeOutcome) {
+        if (self.fua_active || !self.au_nals.is_empty())
+            && self.au_last_pkt_at.is_some_and(|last| {
+                now.saturating_duration_since(last) >= RTP_INCOMPLETE_AU_DEADLINE
+            })
+        {
+            self.abort_fua();
+            self.clear_au();
+            self.waiting_for_idr = true;
+            outcome.request_keyframe = true;
+        }
+    }
+
+    fn drain_expired_or_overflow(&mut self, now: Instant, outcome: &mut DepacketizeOutcome) {
+        loop {
+            if self.reorder_buf.is_empty() {
+                self.gap_started_at = None;
+                break;
+            }
+            let over_capacity = self.reorder_buf.len() > RTP_REORDER_CAPACITY;
+            let expired = self.gap_started_at.is_some_and(|start| {
+                now.saturating_duration_since(start) >= RTP_REORDER_HOLD_DEADLINE
+            });
+            if !over_capacity && !expired {
+                break;
+            }
+            let Some(expected) = self.expected_seq else {
+                break;
+            };
+            let Some(min_idx) = self
+                .reorder_buf
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.seq.wrapping_sub(expected))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let next_pkt = self.reorder_buf.swap_remove(min_idx);
+            self.on_sequence_gap(next_pkt.timestamp, outcome);
+            self.expected_seq = Some(next_pkt.seq.wrapping_add(1));
+            self.process_in_order(
+                next_pkt.timestamp,
+                next_pkt.marker,
+                &next_pkt.payload,
+                now,
+                outcome,
+            );
+            self.drain_contiguous(now, outcome);
+            self.refresh_gap_started_at();
+        }
+    }
+
+    fn on_sequence_gap(&mut self, next_ts: u32, outcome: &mut DepacketizeOutcome) {
+        self.abort_fua();
+        self.waiting_for_idr = true;
+        outcome.request_keyframe = true;
+        if self.au_rtp_ts == Some(next_ts) {
+            // Gap occurred inside the same access unit: poison this AU until its marker arrives.
+            self.au_corrupted = true;
+            self.au_nals.clear();
+            self.au_bytes = 0;
+            self.au_last_pkt_at = None;
+        } else {
+            // Gap happened before/at a timestamp transition: discard prior incomplete AU.
+            self.clear_au();
+        }
+    }
+
+    fn finalize_outcome(&self, outcome: &mut DepacketizeOutcome) {
+        // If this batch already ended in a clean IDR that lifted the IDR gate,
+        // suppress any redundant PLI trigger from an earlier dropped delta/gap.
+        if !self.waiting_for_idr && outcome.frames.last().is_some_and(|f| f.is_keyframe) {
+            outcome.request_keyframe = false;
+        }
+    }
+
+    fn process_in_order(
+        &mut self,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        now: Instant,
+        outcome: &mut DepacketizeOutcome,
+    ) {
+        // 1. Convert 90 kHz RTP timestamp to unwrapped microsecond PTS.
         let pts_us = self.rtp_ts_to_pts_us(timestamp);
 
-        // 3. Detect access-unit boundary when timestamp changes without a prior marker bit.
+        // 2. Detect access-unit boundary when timestamp changes without a prior marker bit.
         if let Some(cur_ts) = self.au_rtp_ts {
             if cur_ts != timestamp {
                 if self.fua_active {
                     // Timestamp advanced while FU-A was unfinished -> lost end fragment.
                     self.abort_fua();
+                    self.waiting_for_idr = true;
                     outcome.request_keyframe = true;
                     self.clear_au();
                 } else if !self.au_corrupted && !self.au_nals.is_empty() {
-                    if let Some((frame, missing_ps)) = self.flush_au() {
-                        outcome.frames.push(frame);
-                        if missing_ps {
-                            outcome.request_keyframe = true;
-                        }
+                    let (frame, need_kf) = self.flush_au();
+                    if let Some(f) = frame {
+                        outcome.frames.push(f);
+                    }
+                    if need_kf {
+                        outcome.request_keyframe = true;
                     }
                 } else {
                     self.clear_au();
@@ -563,19 +795,19 @@ impl H264Depacketizer {
             if marker {
                 self.clear_au();
             }
-            return outcome;
+            return;
         }
 
-        // If the current AU was already poisoned by a sequence gap, discard remaining
-        // packets of the same timestamp and reset once marker arrives.
+        // If the current AU was already poisoned by a sequence gap or damage, discard
+        // remaining packets of the same timestamp and reset once marker arrives.
         if self.au_corrupted {
             if marker {
                 self.clear_au();
             }
-            return outcome;
+            return;
         }
 
-        // 4. Parse RFC 6184 NAL unit / aggregation / fragmentation structure.
+        // 3. Parse RFC 6184 NAL unit / aggregation / fragmentation structure.
         let first_byte = payload[0];
         let rtp_nal_type = first_byte & NAL_TYPE_MASK;
 
@@ -584,37 +816,49 @@ impl H264Depacketizer {
             1..=23 => {
                 if self.fua_active {
                     self.abort_fua();
+                    self.au_corrupted = true;
+                    self.au_nals.clear();
+                    self.au_bytes = 0;
+                    self.waiting_for_idr = true;
                     outcome.request_keyframe = true;
+                } else {
+                    self.accept_nal(payload, outcome);
                 }
-                self.accept_nal(payload);
             }
             // STAP-A Single-Time Aggregation Packet (RFC 6184 §5.7.1)
             NAL_TYPE_STAP_A => {
                 if self.fua_active {
                     self.abort_fua();
-                    outcome.request_keyframe = true;
-                }
-                let mut offset = 1usize;
-                let mut malformed = false;
-                while offset < payload.len() {
-                    if offset + 2 > payload.len() {
-                        malformed = true;
-                        break;
-                    }
-                    let nal_size = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
-                    offset += 2;
-                    if nal_size == 0 || offset + nal_size > payload.len() {
-                        malformed = true;
-                        break;
-                    }
-                    self.accept_nal(&payload[offset..offset + nal_size]);
-                    offset += nal_size;
-                }
-                if malformed {
                     self.au_corrupted = true;
                     self.au_nals.clear();
                     self.au_bytes = 0;
+                    self.waiting_for_idr = true;
                     outcome.request_keyframe = true;
+                } else {
+                    let mut offset = 1usize;
+                    let mut malformed = false;
+                    while offset < payload.len() {
+                        if offset + 2 > payload.len() {
+                            malformed = true;
+                            break;
+                        }
+                        let nal_size =
+                            u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+                        offset += 2;
+                        if nal_size == 0 || offset + nal_size > payload.len() {
+                            malformed = true;
+                            break;
+                        }
+                        self.accept_nal(&payload[offset..offset + nal_size], outcome);
+                        offset += nal_size;
+                    }
+                    if malformed {
+                        self.au_corrupted = true;
+                        self.au_nals.clear();
+                        self.au_bytes = 0;
+                        self.waiting_for_idr = true;
+                        outcome.request_keyframe = true;
+                    }
                 }
             }
             // FU-A Fragmentation Unit (RFC 6184 §5.8)
@@ -624,6 +868,7 @@ impl H264Depacketizer {
                     self.au_corrupted = true;
                     self.au_nals.clear();
                     self.au_bytes = 0;
+                    self.waiting_for_idr = true;
                     outcome.request_keyframe = true;
                 } else {
                     let fu_indicator = payload[0];
@@ -637,26 +882,32 @@ impl H264Depacketizer {
                     if start_bit {
                         if self.fua_active {
                             self.abort_fua();
+                            self.au_corrupted = true;
+                            self.au_nals.clear();
+                            self.au_bytes = 0;
+                            self.waiting_for_idr = true;
                             outcome.request_keyframe = true;
-                        }
-                        self.fua_buf.clear();
-                        self.fua_buf.reserve(1 + frag_body.len());
-                        self.fua_buf.push(reconstructed_header);
-                        self.fua_buf.extend_from_slice(frag_body);
-                        self.fua_expected_header = reconstructed_header;
-                        self.fua_active = true;
+                        } else {
+                            self.fua_buf.clear();
+                            self.fua_buf.reserve(1 + frag_body.len());
+                            self.fua_buf.push(reconstructed_header);
+                            self.fua_buf.extend_from_slice(frag_body);
+                            self.fua_expected_header = reconstructed_header;
+                            self.fua_active = true;
 
-                        if end_bit {
-                            let completed = std::mem::take(&mut self.fua_buf);
-                            self.fua_active = false;
-                            self.accept_nal(&completed);
+                            if end_bit {
+                                let completed = std::mem::take(&mut self.fua_buf);
+                                self.fua_active = false;
+                                self.accept_nal(&completed, outcome);
+                            }
                         }
-                    } else if !self.fua_active || seq_gap {
+                    } else if !self.fua_active {
                         // Orphan middle/end fragment (start packet was lost).
                         self.abort_fua();
                         self.au_corrupted = true;
                         self.au_nals.clear();
                         self.au_bytes = 0;
+                        self.waiting_for_idr = true;
                         outcome.request_keyframe = true;
                     } else if reconstructed_header != self.fua_expected_header
                         || self.fua_buf.len().saturating_add(frag_body.len())
@@ -666,50 +917,57 @@ impl H264Depacketizer {
                         self.au_corrupted = true;
                         self.au_nals.clear();
                         self.au_bytes = 0;
+                        self.waiting_for_idr = true;
                         outcome.request_keyframe = true;
                     } else {
                         self.fua_buf.extend_from_slice(frag_body);
                         if end_bit {
                             let completed = std::mem::take(&mut self.fua_buf);
                             self.fua_active = false;
-                            self.accept_nal(&completed);
+                            self.accept_nal(&completed, outcome);
                         }
                     }
                 }
             }
             // Reserved / unsupported aggregation types (e.g. STAP-B, MTAP, FU-B): ignore safely.
             other => {
-                trace!(nal_type = other, "h264 depacketizer: ignoring unsupported RTP NAL type");
+                trace!(
+                    nal_type = other,
+                    "h264 depacketizer: ignoring unsupported RTP NAL type"
+                );
             }
         }
 
-        // 5. RTP Marker bit marks end of access unit.
+        // 4. RTP Marker bit marks end of access unit.
         if marker {
             if self.fua_active {
                 // Marker set while FU-A is still open -> lost end fragment.
                 self.abort_fua();
                 self.clear_au();
+                self.waiting_for_idr = true;
                 outcome.request_keyframe = true;
             } else if !self.au_corrupted && !self.au_nals.is_empty() {
-                if let Some((frame, missing_ps)) = self.flush_au() {
-                    outcome.frames.push(frame);
-                    if missing_ps {
-                        outcome.request_keyframe = true;
-                    }
+                let (frame, need_kf) = self.flush_au();
+                if let Some(f) = frame {
+                    outcome.frames.push(f);
+                }
+                if need_kf {
+                    outcome.request_keyframe = true;
                 }
             } else {
                 self.clear_au();
             }
+        } else if !self.au_corrupted && (self.fua_active || !self.au_nals.is_empty()) {
+            self.au_last_pkt_at = Some(now);
+        } else {
+            self.au_last_pkt_at = None;
         }
-
-        outcome
     }
 
     fn rtp_ts_to_pts_us(&mut self, ts: u32) -> u64 {
         match self.last_rtp_ts {
             None => {
                 self.last_rtp_ts = Some(ts);
-                self.extended_rtp_ts = 0;
             }
             Some(prev) => {
                 let delta = ts.wrapping_sub(prev) as i32;
@@ -721,7 +979,7 @@ impl H264Depacketizer {
         ((self.extended_rtp_ts as u128) * 1_000_000 / (H264_CLOCK_RATE as u128)) as u64
     }
 
-    fn accept_nal(&mut self, nal: &[u8]) {
+    fn accept_nal(&mut self, nal: &[u8], outcome: &mut DepacketizeOutcome) {
         let Some(nt) = nal_type(nal) else {
             return;
         };
@@ -733,32 +991,39 @@ impl H264Depacketizer {
             self.au_corrupted = true;
             self.au_nals.clear();
             self.au_bytes = 0;
+            self.waiting_for_idr = true;
+            outcome.request_keyframe = true;
             return;
         }
         self.au_bytes += nal.len();
         self.au_nals.push(nal.to_vec());
     }
 
-    fn flush_au(&mut self) -> Option<(DepacketizedFrame, bool)> {
+    fn flush_au(&mut self) -> (Option<DepacketizedFrame>, bool) {
         let nals = std::mem::take(&mut self.au_nals);
         let pts_us = self.au_pts_us;
         self.au_rtp_ts = None;
         self.au_bytes = 0;
         self.au_corrupted = false;
+        self.au_last_pkt_at = None;
 
         if nals.is_empty() {
-            return None;
+            return (None, false);
         }
 
         let mut has_sps = false;
         let mut has_pps = false;
         let mut has_idr = false;
+        let mut first_idr_starts_at_mb_zero = false;
         let mut has_vcl = false;
         for nal in &nals {
             match nal_type(nal) {
                 Some(NAL_TYPE_SPS) => has_sps = true,
                 Some(NAL_TYPE_PPS) => has_pps = true,
                 Some(NAL_TYPE_IDR) => {
+                    if !has_idr {
+                        first_idr_starts_at_mb_zero = is_idr_first_mb_zero(nal);
+                    }
                     has_idr = true;
                     has_vcl = true;
                 }
@@ -770,7 +1035,19 @@ impl H264Depacketizer {
         // Parameter-set-only packet (e.g. standalone STAP-A with SPS+PPS and M=1):
         // SPS and PPS are already cached in `self.params`; wait for the VCL slice.
         if !has_vcl {
-            return None;
+            return (None, false);
+        }
+
+        // Gate dependent non-IDR delta frames while waiting for a clean IDR recovery.
+        if !has_idr && self.waiting_for_idr {
+            return (None, true);
+        }
+
+        // After ambiguous loss or startup (`waiting_for_idr == true`), require the first IDR
+        // slice of the access unit to start at macroblock 0 (`first_mb_in_slice == 0`) so a
+        // multi-slice IDR whose leading slice disappeared cannot prematurely lift the IDR gate.
+        if has_idr && self.waiting_for_idr && !first_idr_starts_at_mb_zero {
+            return (None, true);
         }
 
         let mut missing_ps = false;
@@ -797,6 +1074,12 @@ impl H264Depacketizer {
             None
         };
 
+        // Do not emit an undecodable IDR missing SPS or PPS; remain gated and request IDR.
+        if has_idr && missing_ps {
+            self.waiting_for_idr = true;
+            return (None, true);
+        }
+
         let mut cap = 0usize;
         if let Some(sps) = extra_sps {
             cap += ANNEXB_START_CODE_4.len() + sps.len();
@@ -822,14 +1105,18 @@ impl H264Depacketizer {
             annexb.extend_from_slice(&nal);
         }
 
-        Some((
-            DepacketizedFrame {
+        if has_idr {
+            self.waiting_for_idr = false;
+        }
+
+        (
+            Some(DepacketizedFrame {
                 annexb,
                 pts_us,
                 is_keyframe: has_idr,
-            },
-            missing_ps,
-        ))
+            }),
+            false,
+        )
     }
 
     fn abort_fua(&mut self) {
@@ -843,6 +1130,7 @@ impl H264Depacketizer {
         self.au_nals.clear();
         self.au_bytes = 0;
         self.au_corrupted = false;
+        self.au_last_pkt_at = None;
     }
 }
 
@@ -1069,10 +1357,11 @@ mod tests {
     #[test]
     fn depacketizer_drops_fua_on_sequence_gap_and_requests_keyframe() {
         let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
         let sps = sample_sps();
         let pps = sample_pps();
         let stap = build_stap_a(&[&sps, &pps]);
-        let _ = dep.push_raw(1, 0, true, &stap);
+        let _ = dep.push_raw_at(1, 1, 0, true, &stap, t0);
 
         let mut big_idr = vec![0x65];
         big_idr.extend(0u8..15);
@@ -1080,31 +1369,196 @@ mod tests {
         assert_eq!(frags.len(), 3);
 
         // Send Start fragment (seq 2).
-        let r1 = dep.push_raw(2, 3000, false, &frags[0]);
+        let r1 = dep.push_raw_at(1, 2, 3000, false, &frags[0], t0);
         assert!(r1.frames.is_empty());
         assert!(!r1.request_keyframe);
 
         // Simulate seq 3 (Middle fragment) dropped in network; deliver seq 4 (End fragment).
-        let r2 = dep.push_raw(4, 3000, true, &frags[2]);
+        // Within the 30 ms reorder window it is held pending late arrival of seq 3.
+        let r2_held = dep.push_raw_at(1, 4, 3000, true, &frags[2], t0 + Duration::from_millis(5));
+        assert!(r2_held.frames.is_empty());
+        assert!(!r2_held.request_keyframe);
+        assert!(dep.next_reorder_deadline().is_some());
+
+        // After 30 ms reorder hold deadline expires, damaged FU-A is dropped and IDR is requested.
+        let r2_exp = dep.flush_expired(t0 + Duration::from_millis(36));
         assert!(
-            r2.frames.is_empty(),
+            r2_exp.frames.is_empty(),
             "corrupted FU-A after sequence gap must be dropped"
         );
         assert!(
-            r2.request_keyframe,
-            "sequence gap inside FU-A must trigger keyframe request (PLI)"
+            r2_exp.request_keyframe,
+            "expired sequence gap inside FU-A must trigger keyframe request (PLI)"
         );
+        assert!(dep.is_waiting_for_idr());
 
-        // Next intact IDR (seq 5, new timestamp) recovers cleanly with SPS+PPS injected.
+        // Dependent non-IDR P-frame (seq 5) MUST be gated while waiting for clean IDR.
+        let pframe = sample_non_idr();
+        let r_gated = dep.push_raw_at(1, 5, 4500, true, &pframe, t0 + Duration::from_millis(50));
+        assert!(r_gated.frames.is_empty());
+        assert!(r_gated.request_keyframe);
+        assert!(dep.is_waiting_for_idr());
+
+        // Next intact IDR (seq 6, new timestamp) recovers cleanly with SPS+PPS injected.
         let recovery_idr = sample_idr();
-        let r3 = dep.push_raw(5, 6000, true, &recovery_idr);
+        let r3 = dep.push_raw_at(
+            1,
+            6,
+            6000,
+            true,
+            &recovery_idr,
+            t0 + Duration::from_millis(66),
+        );
         assert!(!r3.request_keyframe);
+        assert!(!dep.is_waiting_for_idr());
         assert_eq!(r3.frames.len(), 1);
         assert!(r3.frames[0].is_keyframe);
         assert_eq!(
             split_annexb_nals(&r3.frames[0].annexb),
             vec![sps.as_slice(), pps.as_slice(), recovery_idr.as_slice()]
         );
+    }
+
+    #[test]
+    fn reorder_buffer_flushes_immediately_on_out_of_order_arrival_and_u16_wrap() {
+        let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
+        let sps = sample_sps();
+        let pps = sample_pps();
+        let stap = build_stap_a(&[&sps, &pps]);
+
+        // Seed SPS+PPS at seq 65534 (just before u16 wraparound).
+        let r0 = dep.push_raw_at(7, 65534, 90_000, true, &stap, t0);
+        assert!(r0.frames.is_empty());
+        assert!(!r0.request_keyframe);
+
+        // Fragment an IDR across 3 packets spanning wraparound: 65535, 0, 1.
+        let mut big_idr = vec![0x65];
+        big_idr.extend(0u8..18);
+        let frags = build_fua_fragments(&big_idr, 6);
+        assert_eq!(frags.len(), 3);
+
+        // Deliver out of order: seq 1, then seq 0, then missing seq 65535 within 10 ms.
+        let o1 = dep.push_raw_at(7, 1, 93_000, true, &frags[2], t0 + Duration::from_millis(2));
+        assert!(o1.frames.is_empty());
+        assert!(!o1.request_keyframe);
+
+        let o2 = dep.push_raw_at(7, 0, 93_000, false, &frags[1], t0 + Duration::from_millis(4));
+        assert!(o2.frames.is_empty());
+        assert!(!o2.request_keyframe);
+
+        // Arrival of expected_seq (65535) MUST immediately flush 65535, 0, 1 with zero loss!
+        let o3 = dep.push_raw_at(
+            7,
+            65535,
+            93_000,
+            false,
+            &frags[0],
+            t0 + Duration::from_millis(6),
+        );
+        assert!(!o3.request_keyframe);
+        assert!(dep.next_reorder_deadline().is_none());
+        assert_eq!(o3.frames.len(), 1);
+        assert!(o3.frames[0].is_keyframe);
+        assert_eq!(
+            split_annexb_nals(&o3.frames[0].annexb),
+            vec![sps.as_slice(), pps.as_slice(), big_idr.as_slice()]
+        );
+
+        // Subsequent in-order P-frame at seq 2 works seamlessly after wraparound.
+        let p = sample_non_idr();
+        let o4 = dep.push_raw_at(7, 2, 96_000, true, &p, t0 + Duration::from_millis(33));
+        assert!(!o4.request_keyframe);
+        assert_eq!(o4.frames.len(), 1);
+        assert!(!o4.frames[0].is_keyframe);
+    }
+
+    #[test]
+    fn reorder_buffer_expiry_prevents_tail_stall_and_bounds_capacity_at_32() {
+        let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
+        let sps = sample_sps();
+        let pps = sample_pps();
+        let idr = sample_idr();
+        let p = sample_non_idr();
+
+        // Establish initial IDR at seq 10.
+        let stap = build_stap_a(&[&sps, &pps]);
+        let _ = dep.push_raw_at(1, 10, 0, false, &stap, t0);
+        let init = dep.push_raw_at(1, 11, 0, true, &idr, t0);
+        assert_eq!(init.frames.len(), 1);
+
+        // Permanently lose seq 12 (tail packet), then deliver a fresh IDR at seq 13.
+        let held = dep.push_raw_at(1, 13, 3000, true, &idr, t0 + Duration::from_millis(5));
+        assert!(held.frames.is_empty());
+        assert!(dep.next_reorder_deadline().is_some());
+
+        // At +35 ms (>= 30 ms hold deadline), explicit timeout flush delivers seq 13 IDR without stalling!
+        let exp = dep.flush_expired(t0 + Duration::from_millis(35));
+        assert_eq!(exp.frames.len(), 1);
+        assert!(exp.frames[0].is_keyframe);
+        assert!(!dep.is_waiting_for_idr());
+        assert!(dep.next_reorder_deadline().is_none());
+
+        // Capacity bound: skip seq 14 and push 33 future P-frames (seq 15..=47) within 1 ms.
+        let mut overflow_kf_requested = false;
+        for i in 0..=(RTP_REORDER_CAPACITY as u16) {
+            let out = dep.push_raw_at(
+                1,
+                15 + i,
+                6000 + u32::from(i) * 3000,
+                true,
+                &p,
+                t0 + Duration::from_millis(40),
+            );
+            if out.request_keyframe {
+                overflow_kf_requested = true;
+            }
+            assert!(dep.reorder_buf.len() <= RTP_REORDER_CAPACITY);
+        }
+        assert!(overflow_kf_requested);
+        assert!(dep.is_waiting_for_idr());
+    }
+
+    #[test]
+    fn depacketizer_resets_cleanly_on_ssrc_switch_and_gates_until_idr() {
+        let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
+        let sps = sample_sps();
+        let pps = sample_pps();
+        let idr = sample_idr();
+        let p = sample_non_idr();
+
+        // Stream on SSRC 100.
+        let stap = build_stap_a(&[&sps, &pps]);
+        let _ = dep.push_raw_at(100, 1, 90_000, false, &stap, t0);
+        let r1 = dep.push_raw_at(100, 2, 90_000, true, &idr, t0);
+        assert_eq!(r1.frames.len(), 1);
+        let r2 = dep.push_raw_at(100, 3, 93_000, true, &p, t0 + Duration::from_millis(33));
+        assert_eq!(r2.frames.len(), 1);
+        let pts_before_switch = r2.frames[0].pts_us;
+
+        // SSRC switches to 200 with a completely different sequence space, starting with a P-frame.
+        let sw_p = dep.push_raw_at(200, 500, 1_000, true, &p, t0 + Duration::from_millis(66));
+        assert!(sw_p.frames.is_empty(), "P-frame after SSRC switch must be gated");
+        assert!(sw_p.request_keyframe);
+        assert!(dep.is_waiting_for_idr());
+
+        // Bare IDR without SPS/PPS on new SSRC must also stay gated (old SSRC's params were cleared).
+        let bare_idr = dep.push_raw_at(200, 501, 4_000, true, &idr, t0 + Duration::from_millis(99));
+        assert!(bare_idr.frames.is_empty());
+        assert!(bare_idr.request_keyframe);
+        assert!(dep.is_waiting_for_idr());
+
+        // Clean SPS+PPS + IDR on new SSRC recovers and preserves monotonic PTS.
+        let _ = dep.push_raw_at(200, 502, 7_000, false, &stap, t0 + Duration::from_millis(132));
+        let recovered =
+            dep.push_raw_at(200, 503, 7_000, true, &idr, t0 + Duration::from_millis(132));
+        assert!(!recovered.request_keyframe);
+        assert!(!dep.is_waiting_for_idr());
+        assert_eq!(recovered.frames.len(), 1);
+        assert!(recovered.frames[0].is_keyframe);
+        assert!(recovered.frames[0].pts_us >= pts_before_switch);
     }
 
     #[test]
@@ -1190,6 +1644,134 @@ mod tests {
         assert_eq!(
             split_annexb_nals(&r2.frames[0].annexb),
             vec![sps.as_slice(), pps.as_slice(), idr.as_slice()]
+        );
+    }
+
+    #[test]
+    fn final_fua_fragment_loss_before_desktop_idle_expires_and_requests_pli() {
+        let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
+        let sps = sample_sps();
+        let pps = sample_pps();
+        let idr = sample_idr();
+
+        // Establish clean initial IDR -> healthy idle state MUST have no deadline.
+        let stap = build_stap_a(&[&sps, &pps]);
+        let _ = dep.push_raw_at(1, 10, 0, false, &stap, t0);
+        let r0 = dep.push_raw_at(1, 11, 0, true, &idr, t0);
+        assert_eq!(r0.frames.len(), 1);
+        assert_eq!(dep.next_reorder_deadline(), None);
+
+        // Fragment a P-frame into 3 FU-A packets; deliver start + middle, drop final fragment,
+        // then desktop goes completely idle (no subsequent packets arrive).
+        let mut big_p = vec![0x41, 0x9A];
+        big_p.extend(0u8..16);
+        let frags = build_fua_fragments(&big_p, 6);
+        assert_eq!(frags.len(), 3);
+
+        let r1 = dep.push_raw_at(1, 12, 3000, false, &frags[0], t0 + Duration::from_millis(10));
+        assert!(r1.frames.is_empty());
+        assert!(!r1.request_keyframe);
+        assert_eq!(
+            dep.next_reorder_deadline(),
+            Some(t0 + Duration::from_millis(10) + RTP_INCOMPLETE_AU_DEADLINE)
+        );
+
+        let r2 = dep.push_raw_at(1, 13, 3000, false, &frags[1], t0 + Duration::from_millis(20));
+        assert!(r2.frames.is_empty());
+        assert!(!r2.request_keyframe);
+        assert_eq!(
+            dep.next_reorder_deadline(),
+            Some(t0 + Duration::from_millis(20) + RTP_INCOMPLETE_AU_DEADLINE)
+        );
+
+        // Before 60 ms inactivity elapses, AU is still awaited.
+        let early = dep.flush_expired(t0 + Duration::from_millis(75));
+        assert!(early.frames.is_empty());
+        assert!(!early.request_keyframe);
+        assert!(!dep.is_waiting_for_idr());
+
+        // At +80 ms (60 ms after last FU-A packet), incomplete FU-A aborts -> waiting_for_idr + PLI.
+        let expired = dep.flush_expired(t0 + Duration::from_millis(80));
+        assert!(expired.frames.is_empty());
+        assert!(expired.request_keyframe);
+        assert!(dep.is_waiting_for_idr());
+        assert_eq!(dep.next_reorder_deadline(), None);
+
+        // Subsequent intact IDR recovers cleanly.
+        let rec = dep.push_raw_at(1, 15, 9000, true, &idr, t0 + Duration::from_millis(120));
+        // Seq 14 was the dropped tail fragment -> buffered until 30 ms reorder hold expires.
+        assert!(rec.frames.is_empty());
+        let rec_exp = dep.flush_expired(t0 + Duration::from_millis(155));
+        assert_eq!(rec_exp.frames.len(), 1);
+        assert!(rec_exp.frames[0].is_keyframe);
+        assert!(!dep.is_waiting_for_idr());
+        assert!(!rec_exp.request_keyframe);
+        assert_eq!(dep.next_reorder_deadline(), None);
+    }
+
+    #[test]
+    fn missing_first_slice_of_multi_slice_idr_does_not_lift_idr_gate() {
+        let mut dep = H264Depacketizer::new();
+        let t0 = Instant::now();
+        let sps = sample_sps();
+        let pps = sample_pps();
+        // IDR slice 1: first_mb_in_slice = 0 -> ue(0) = 1b -> MSB 0x80 set.
+        let idr_slice1 = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+        // IDR slice 2: first_mb_in_slice = 1 -> ue(1) = 010b -> MSB 0x80 clear (0x40).
+        let idr_slice2 = vec![0x65, 0x40, 0x11, 0x22, 0x33];
+
+        assert!(is_idr_first_mb_zero(&idr_slice1));
+        assert!(!is_idr_first_mb_zero(&idr_slice2));
+
+        // Seed SPS + PPS and initial intact IDR at seq 1..2.
+        let stap = build_stap_a(&[&sps, &pps]);
+        let _ = dep.push_raw_at(1, 1, 0, false, &stap, t0);
+        let init = dep.push_raw_at(1, 2, 0, true, &idr_slice1, t0);
+        assert_eq!(init.frames.len(), 1);
+        assert!(!dep.is_waiting_for_idr());
+
+        // Multi-slice IDR at ts=3000: seq 3 (idr_slice1) is LOST; only seq 4 (idr_slice2, M=1) arrives.
+        let held = dep.push_raw_at(1, 4, 3000, true, &idr_slice2, t0 + Duration::from_millis(5));
+        assert!(held.frames.is_empty());
+
+        // Reorder gap expires: idr_slice2 MUST be rejected because first_mb_in_slice != 0!
+        let exp = dep.flush_expired(t0 + Duration::from_millis(40));
+        assert!(
+            exp.frames.is_empty(),
+            "partial multi-slice IDR missing slice 0 must not be emitted"
+        );
+        assert!(exp.request_keyframe);
+        assert!(
+            dep.is_waiting_for_idr(),
+            "partial multi-slice IDR must NOT clear waiting_for_idr"
+        );
+
+        // Even a startup/gated depacketizer receiving only slice 2 stays gated.
+        let mut startup_dep = H264Depacketizer::new();
+        startup_dep.require_idr();
+        let _ = startup_dep.push_raw_at(1, 10, 1000, false, &stap, t0);
+        let partial = startup_dep.push_raw_at(1, 11, 1000, true, &idr_slice2, t0);
+        assert!(partial.frames.is_empty());
+        assert!(partial.request_keyframe);
+        assert!(startup_dep.is_waiting_for_idr());
+
+        // Intact 2-slice IDR (slice 1 with first_mb=0 followed by slice 2 with first_mb>0) lifts gate!
+        let s1 = dep.push_raw_at(1, 5, 6000, false, &idr_slice1, t0 + Duration::from_millis(70));
+        assert!(s1.frames.is_empty());
+        let s2 = dep.push_raw_at(1, 6, 6000, true, &idr_slice2, t0 + Duration::from_millis(71));
+        assert!(!s2.request_keyframe);
+        assert!(!dep.is_waiting_for_idr());
+        assert_eq!(s2.frames.len(), 1);
+        assert!(s2.frames[0].is_keyframe);
+        assert_eq!(
+            split_annexb_nals(&s2.frames[0].annexb),
+            vec![
+                sps.as_slice(),
+                pps.as_slice(),
+                idr_slice1.as_slice(),
+                idr_slice2.as_slice()
+            ]
         );
     }
 }

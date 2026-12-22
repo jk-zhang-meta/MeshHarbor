@@ -197,6 +197,16 @@ pub(super) fn scan_with_gateways(
         if from.implicit || to.implicit {
             continue;
         }
+        if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+            from.agent_id,
+            &from.peer_relay_policy,
+            from.logical_zone_id.as_deref(),
+            to.agent_id,
+            &to.peer_relay_policy,
+            to.logical_zone_id.as_deref(),
+        ) {
+            continue;
+        }
         if !network_zones_active || restrict_ends {
             let (Some(from_zone), Some(to_zone)) = (from.zone, to.zone) else {
                 continue;
@@ -410,10 +420,102 @@ mod tests {
             node_id: ObjectId::from_bytes([n; 12]),
             agent_id: ObjectId::new(),
             zone: Some(zone),
+            logical_zone_id: None,
+            peer_relay_policy: meshharbor_remote_control::models::PeerRelayPolicy::default(),
             bridge_ready: true,
             implicit: false,
             approved_edges: vec![],
         }
+    }
+
+    #[test]
+    fn discovery_checkpoint_rebases_away_from_disallowed_same_zone_pair_symmetrically() {
+        let mut po0_gz = relay(1, M);
+        let mut sh_jp_iplc = relay(2, M);
+        let mut tencent_sh = relay(3, M);
+        let mut hyonix_tokyo = relay(4, N);
+        po0_gz.logical_zone_id = Some("cn".into());
+        sh_jp_iplc.logical_zone_id = Some("cn".into());
+        tencent_sh.logical_zone_id = Some("cn".into());
+        hyonix_tokyo.logical_zone_id = Some("non-cn".into());
+
+        let cn_gw = HashSet::from([po0_gz.agent_id, tencent_sh.agent_id, sh_jp_iplc.agent_id]);
+        let non_cn_gw = HashSet::from([hyonix_tokyo.agent_id]);
+
+        let mut g = EdgeGraph {
+            relays: vec![po0_gz, sh_jp_iplc, tencent_sh, hyonix_tokyo],
+            edges: vec![
+                edge(0, 1, true), // po0-gz -> sh-jp-iplc
+                edge(1, 0, true), // sh-jp-iplc -> po0-gz
+                edge(0, 2, true), // po0-gz -> tencent-sh
+                edge(2, 1, true), // tencent-sh -> sh-jp-iplc
+                edge(1, 3, true), // sh-jp-iplc -> hyonix-tokyo (cross-zone)
+            ],
+        };
+        let initial = scan_with_gateways(
+            &g,
+            None,
+            None,
+            false,
+            true,
+            Some(&cn_gw),
+            Some(&non_cn_gw),
+            None,
+            None,
+            100,
+            2,
+        );
+        let checkpoint = initial.checkpoint.expect("budget checkpoint");
+
+        // Tighten sh-jp-iplc allowlist so within `cn` ONLY tencent-sh is allowed.
+        let tencent_id = g.relays[2].agent_id.to_hex();
+        g.relays[1].peer_relay_policy.allowed_same_zone_relay_ids = Some(vec![tencent_id]);
+
+        let after = scan_with_gateways(
+            &g,
+            None,
+            None,
+            false,
+            true,
+            Some(&cn_gw),
+            Some(&non_cn_gw),
+            None,
+            Some(&checkpoint),
+            100,
+            100,
+        );
+        assert!(!after.stale);
+        let gz_node = g.relays[0].node_id;
+        let iplc_node = g.relays[1].node_id;
+        let sh_node = g.relays[2].node_id;
+        let tokyo_node = g.relays[3].node_id;
+        // No returned path may contain po0-gz -> sh-jp-iplc or sh-jp-iplc -> po0-gz.
+        for p in &after.paths {
+            let ids = p.path.relay_node_ids();
+            assert!(!ids.windows(2).any(|w| w == [gz_node, iplc_node] || w == [iplc_node, gz_node]));
+        }
+        // Full scan still finds tencent-sh -> sh-jp-iplc -> hyonix-tokyo AND sh-jp-iplc -> hyonix-tokyo.
+        let full = scan_with_gateways(
+            &g,
+            None,
+            None,
+            false,
+            true,
+            Some(&cn_gw),
+            Some(&non_cn_gw),
+            None,
+            None,
+            100,
+            100,
+        );
+        assert!(full.paths.iter().any(|p| p.path.relay_node_ids() == [sh_node, iplc_node, tokyo_node]));
+        assert!(full.paths.iter().any(|p| p.path.relay_node_ids() == [iplc_node, tokyo_node]));
+        assert!(full.paths.iter().all(|p| {
+            !p.path
+                .relay_node_ids()
+                .windows(2)
+                .any(|w| w == [gz_node, iplc_node] || w == [iplc_node, gz_node])
+        }));
     }
     fn edge(from: usize, to: usize, cross: bool) -> GraphEdge {
         GraphEdge {

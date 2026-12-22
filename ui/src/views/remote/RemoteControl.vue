@@ -1508,6 +1508,7 @@
           :scroll-x="stageScroll.x"
           :scroll-y="stageScroll.y"
           :ctrl-is-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
+          :release-epoch="rc.inputReleaseEpoch.value"
         />
         <!-- Keyboard-lock affordances. Plain divs INSIDE the fullscreen
              element (.video-frame) — Vuetify snackbars teleport to
@@ -2600,6 +2601,7 @@
          (no browser-side HID mapping needed for letter input). -->
     <MobileKeyboard
       :open="mobileKeyboardOpen && canSendInput && !rc.adminTakenOver.value"
+      :ctrl-as-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
       @close="mobileKeyboardOpen = false"
       @key-text="rc.sendKeyText"
       @key="rc.sendKey"
@@ -2783,6 +2785,7 @@ const hideDeviceName = useHideDeviceName(() => `${authStore.user?.id ?? 'anon'}:
 const rc = useRemoteControl(agent, {
   external: isExternal,
   userId: () => authStore.user?.id ?? null,
+  displayMatchEnabled: () => displayMatchActive.value,
 })
 const isIosTarget = computed(() => agent.value?.os === 'ios')
 const isAndroidTarget = computed(() => agent.value?.os === 'android')
@@ -4472,6 +4475,44 @@ function onFullscreenChange() {
   }
 }
 
+function readWindowDpr(): number {
+  const raw = typeof window !== 'undefined' ? window.devicePixelRatio : 1
+  return Number.isFinite(raw) && raw > 0 ? Math.max(1, raw) : 1
+}
+const dpr = ref(readWindowDpr())
+let dprMediaQuery: MediaQueryList | null = null
+function cleanupDprMediaQuery() {
+  if (!dprMediaQuery) return
+  if (typeof dprMediaQuery.removeEventListener === 'function') {
+    dprMediaQuery.removeEventListener('change', onDprMediaChange)
+  } else {
+    dprMediaQuery.removeListener?.(onDprMediaChange)
+  }
+  dprMediaQuery = null
+}
+function bindDprMediaQuery() {
+  cleanupDprMediaQuery()
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  const mq = window.matchMedia(`(resolution: ${dpr.value}dppx)`)
+  if (typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', onDprMediaChange, { once: true })
+  } else {
+    mq.addListener?.(onDprMediaChange)
+  }
+  dprMediaQuery = mq
+}
+function onDprMediaChange() {
+  dpr.value = readWindowDpr()
+  bindDprMediaQuery()
+}
+function onWindowResizeForDpr() {
+  const next = readWindowDpr()
+  if (next !== dpr.value) {
+    dpr.value = next
+    bindDprMediaQuery()
+  }
+}
+
 // Inline style for the <video> element. In `original` and `custom`
 // modes we set explicit pixel dims so the outer `.video-frame` can
 // detect overflow and show scrollbars; the `<video>` element's
@@ -4487,7 +4528,7 @@ const videoScaleStyle = computed<Record<string, string> | undefined>(() => {
     return { width: `${w * pct}px`, height: `${h * pct}px` }
   }
   if (rc.scaleMode.value === 'original') {
-    return { width: `${w}px`, height: `${h}px` }
+    return { width: `${w / dpr.value}px`, height: `${h / dpr.value}px` }
   }
   return undefined
 })
@@ -4655,25 +4696,25 @@ function confirmCustomResolution() {
  *  `native_w`/`native_h`) when known so Fit never asks to upscale.
  *  When `persist` is false (automatic stage/resize measurement), updates
  *  live Fit dimensions without writing a manual pick to localStorage. */
-function applyFitResolution(persist = false) {
+function applyFitResolution(persist = false, force = false) {
   const el = stageEl.value ?? stageHostEl.value
   if (!el) return
   const rect = el.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
-  const dpr = window.devicePixelRatio || 1
+  const scale = dpr.value
   const vi = rc.videoInfo.value
   const nw = (vi?.native_w ?? 0) > 0 ? vi!.native_w : null
   const nh = (vi?.native_h ?? 0) > 0 ? vi!.native_h : null
   const { width: w, height: h } = clampFitDimensions(
-    rect.width * dpr,
-    rect.height * dpr,
+    rect.width * scale,
+    rect.height * scale,
     nw,
     nh,
   )
   if (persist) {
     rc.setResolution({ mode: 'fit', width: w, height: h })
   } else {
-    rc.setFitDimensions(rect.width * dpr, rect.height * dpr, nw, nh)
+    rc.setFitDimensions(rect.width * scale, rect.height * scale, nw, nh, force)
   }
 }
 
@@ -4738,25 +4779,69 @@ function persistDisplayMatch(agentId: string, on: boolean) {
     /* best-effort */
   }
 }
-/** Send the display-match request for the CURRENT stage size. */
-function sendDisplayMatchNow() {
+/** True when Display Match is active and supported (and not refused by the
+ *  host for this session) so we don't ALSO fire a competing Fit resize. */
+const displayMatchActive = computed<boolean>(
+  () =>
+    displayMatchOn.value &&
+    agentSupportsDisplayMatch.value &&
+    !rc.displayMatchState.value?.refused,
+)
+let lastSentDisplayMatch: { sid: string | null; w: number; h: number } | null = null
+
+/** Send the display-match request for the CURRENT stage size (deduplicated per
+ *  session + target dimensions so initial connect watchers never resize twice). */
+function sendDisplayMatchNow(force = false) {
   const el = stageEl.value
   if (!el) return
   const rect = el.getBoundingClientRect()
-  const dpr = window.devicePixelRatio || 1
-  rc.sendDisplayMatch({
-    width: Math.max(160, Math.round(rect.width * dpr)),
-    height: Math.max(90, Math.round(rect.height * dpr)),
-  })
+  if (rect.width <= 0 || rect.height <= 0) return
+  const scale = dpr.value
+  const width = Math.max(160, Math.round(rect.width * scale))
+  const height = Math.max(90, Math.round(rect.height * scale))
+  const sid = rc.sessionId.value
+  if (
+    !force &&
+    lastSentDisplayMatch &&
+    lastSentDisplayMatch.sid === sid &&
+    lastSentDisplayMatch.w === width &&
+    lastSentDisplayMatch.h === height
+  ) {
+    return
+  }
+  lastSentDisplayMatch = { sid, w: width, h: height }
+  rc.sendDisplayMatch({ width, height })
 }
 function toggleDisplayMatch() {
   displayMatchOn.value = !displayMatchOn.value
   persistDisplayMatch(agentId.value, displayMatchOn.value)
+  lastSentDisplayMatch = null
   if (rc.phase.value === 'connected') {
-    if (displayMatchOn.value) sendDisplayMatchNow()
-    else rc.sendDisplayMatch(null)
+    if (displayMatchOn.value) {
+      sendDisplayMatchNow(true)
+    } else {
+      rc.sendDisplayMatch(null)
+      if (rc.resolution.value.mode === 'fit') applyFitResolution(false, true)
+    }
   }
 }
+// If the host refuses Display Match (attended / locked / unsupported), fall
+// back cleanly to Fit resolution once without double-resizing on connect.
+watch(
+  () => rc.displayMatchState.value?.refused,
+  (refused) => {
+    if (refused && rc.phase.value === 'connected' && rc.resolution.value.mode === 'fit') {
+      applyFitResolution(false, true)
+    }
+  },
+)
+// When an agent that does not support Display Match loads before connect, seed
+// Fit dimensions so `initial_resolution` rides the session request cleanly.
+watch(agentSupportsDisplayMatch, (supported) => {
+  if (!supported && rc.phase.value !== 'connected' && rc.resolution.value.mode === 'fit') {
+    applyFitResolution(false)
+  }
+})
 // Restore the per-agent preference (route param is stable per mount).
 watch(
   agentId,
@@ -4794,10 +4879,11 @@ function startFitResizeObserver() {
   stopFitResizeObserver()
   fitResizeObserver = new ResizeObserver(() => {
     if (fitObservedEl) measureStage(fitObservedEl)
-    if (rc.resolution.value.mode !== 'fit') return
+    if (!displayMatchActive.value && rc.resolution.value.mode !== 'fit') return
     if (fitResizeTimer) clearTimeout(fitResizeTimer)
     fitResizeTimer = setTimeout(() => {
-      applyFitResolution()
+      if (displayMatchActive.value) sendDisplayMatchNow()
+      else if (rc.resolution.value.mode === 'fit') applyFitResolution()
     }, 250)
   })
   fitResizeObserver.observe(el)
@@ -4824,7 +4910,8 @@ watch(
   (el) => {
     if (el && rc.phase.value === 'connected') {
       startFitResizeObserver()
-      if (rc.resolution.value.mode === 'fit') applyFitResolution()
+      if (displayMatchActive.value) sendDisplayMatchNow()
+      else if (rc.resolution.value.mode === 'fit') applyFitResolution()
     }
   },
   { flush: 'post' },
@@ -5011,7 +5098,7 @@ const statsScale = computed(() => {
     frameH: h,
     stageW: stageCss.value.w,
     stageH: stageCss.value.h,
-    dpr: window.devicePixelRatio || 1,
+    dpr: dpr.value,
     mode: rc.scaleMode.value,
     customPct: rc.scaleCustomPercent.value,
     sharpened: !!(r && r.mode !== '2d'),
@@ -5135,10 +5222,10 @@ const remoteCursorY = computed(() => {
  *  - `adaptive`: `<video>` fills the frame with `object-fit: contain`.
  *    Use the original letterbox math to find the scale factor + any
  *    letterbox padding.
- *  - `original`: video at intrinsic 1:1, anchored to the frame's
- *    top-left (flex: flex-start). Scale = 1, no offsets. If the frame
- *    is scrolled the transform stays in logical space → visually
- *    tracks the content.
+ *  - `original`: video at 1:1 physical pixels (`width / dpr` CSS px),
+ *    anchored to the frame's top-left (flex: flex-start). Scale =
+ *    `1 / dpr`, no offsets. If the frame is scrolled the transform
+ *    stays in logical space → visually tracks the content.
  *  - `custom`: scale = `scalePercent / 100`, no offsets (same flex
  *    anchor). */
 function cursorMapping(): { sx: number; sy: number; offsetX: number; offsetY: number } {
@@ -5167,7 +5254,7 @@ function cursorMapping(): { sx: number; sy: number; offsetX: number; offsetY: nu
     }
   }
   if (rc.scaleMode.value === 'original') {
-    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+    return { sx: 1 / dpr.value, sy: 1 / dpr.value, offsetX: 0, offsetY: 0 }
   }
   if (rc.scaleMode.value === 'custom') {
     const pct = rc.scaleCustomPercent.value / 100
@@ -5643,7 +5730,7 @@ const twoFactor = useTwoFactorPrompt({
 const startSession = twoFactor.start
 
 function connectSession() {
-  applyFitResolution(false)
+  if (!displayMatchActive.value) applyFitResolution(false)
   // FR-52 P4e — an external session starts from the login `/connect` handed
   // over, once. With none (a reload, or Connect after the session ended) the
   // only way in is the password again.
@@ -5854,20 +5941,20 @@ watch(
         },
       })
       ;(el as HTMLElement).focus()
-      // Start watching the stage for size changes so Fit mode
-      // auto-updates the agent's target resolution.
+      // Start watching the stage for size changes so Fit / Display Match
+      // auto-updates the agent's target resolution without double-resizing.
       startFitResizeObserver()
-      // If the restored preference was Fit (from localStorage) the
-      // stored width/height are from the previous session — re-emit
-      // with the current window size so the agent uses today's dims.
-      if (rc.resolution.value.mode === 'fit') applyFitResolution()
-      // rc.191 — re-assert the display-match preference each session (the
-      // agent restores its display mode on every disconnect, so an ON
-      // toggle must be re-sent per connect).
-      if (displayMatchOn.value && agentSupportsDisplayMatch.value) {
+      // rc.191 — when Display Match is active and supported, send Display Match
+      // alone (it already fits the host display to the stage); otherwise apply
+      // Fit resolution once. If Display Match is later refused, the refusal
+      // watcher falls back to `applyFitResolution()`.
+      if (displayMatchActive.value) {
         sendDisplayMatchNow()
+      } else if (rc.resolution.value.mode === 'fit') {
+        applyFitResolution()
       }
     } else if (phase !== 'connected' && detachInput) {
+      lastSentDisplayMatch = null
       detachInput()
       detachInput = null
       stopFitResizeObserver()
@@ -5876,7 +5963,7 @@ watch(
 )
 
 onMounted(() => {
-  applyFitResolution(false)
+  if (!displayMatchOn.value) applyFitResolution(false)
   if (!isExternal && tenantId.value) {
     wsStore.setTenantAffinity(tenantId.value)
     if (wsStore.status === 'disconnected') {
@@ -5896,6 +5983,8 @@ onMounted(() => {
   // FR-52 P4e — the login on `/connect` WAS the gesture: start at once.
   if (isExternal) startSession()
   document.addEventListener('fullscreenchange', onFullscreenChange)
+  window.addEventListener('resize', onWindowResizeForDpr)
+  bindDprMediaQuery()
   // Drawer-scope Ctrl+V / Ctrl+C handlers attached at window-level
   // (not on the drawer element) so they fire regardless of which
   // element has focus — rc.14 had them on the drawer's @paste /
@@ -5912,6 +6001,8 @@ onBeforeUnmount(() => {
   if (detachInput) detachInput()
   stopFitResizeObserver()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
+  window.removeEventListener('resize', onWindowResizeForDpr)
+  cleanupDprMediaQuery()
   window.removeEventListener('paste', onWindowPasteForDrawer)
   window.removeEventListener('keydown', onWindowKeyDownForDrawer)
   // Defensive: exitFullscreen fires fullscreenchange → disable, but a

@@ -5343,6 +5343,27 @@ describe('translateModifierForHost (FR-13 mac Ctrl→Cmd)', () => {
     expect(translateModifierForHost(0xe0, false, true, state)).toBe(0xe0)
   })
 
+  it('tracks overlapping Left Ctrl + Right Ctrl independently across mid-hold toggle flips', () => {
+    const state = { ctrlHeldAsCmd: false }
+    expect(translateModifierForHost(0xe0, true, true, state)).toBe(0xe3)
+    expect(translateModifierForHost(0xe4, true, true, state)).toBe(0xe3)
+    expect(state.ctrlHeldAsCmd).toBe(true)
+    // Release Left Ctrl while Right Ctrl is still held -> state remains true and Right Ctrl still releases 0xe3.
+    expect(translateModifierForHost(0xe0, false, false, state)).toBe(0xe3)
+    expect(state.ctrlHeldAsCmd).toBe(true)
+    expect(translateModifierForHost(0xe4, false, false, state)).toBe(0xe3)
+    expect(state.ctrlHeldAsCmd).toBe(false)
+
+    // Press Left Ctrl translated (0xe3), flip toggle OFF, press Right Ctrl literal (0xe4):
+    // releasing Right Ctrl must release 0xe4 (not 0xe3), and Left Ctrl must still release 0xe3.
+    expect(translateModifierForHost(0xe0, true, true, state)).toBe(0xe3)
+    expect(translateModifierForHost(0xe4, true, false, state)).toBe(0xe4)
+    expect(translateModifierForHost(0xe4, false, false, state)).toBe(0xe4)
+    expect(state.ctrlHeldAsCmd).toBe(true)
+    expect(translateModifierForHost(0xe0, false, false, state)).toBe(0xe3)
+    expect(state.ctrlHeldAsCmd).toBe(false)
+  })
+
   it('never touches non-Control usages (letters, Shift, Alt, Meta)', () => {
     const state = { ctrlHeldAsCmd: false }
     for (const code of [0x06 /* c */, 0x19 /* v */, 0xe1 /* shift */, 0xe2 /* alt */, 0xe3 /* meta */]) {
@@ -5509,9 +5530,9 @@ describe("FR-74 P4 — the viewer's pixel chain (displayScale)", () => {
     expect(s.hint).toContain('your display scaling is 1.5×')
   })
 
-  it('Original is 1:1 in CSS pixels only — 1.5× on screen at 150 % scaling', () => {
+  it('Original divides remote pixels by DPR — crisp 1:1 physical pixels at 150 % scaling', () => {
     const s = displayScale({ ...frame, ...stage, mode: 'original', customPct: 100 })
-    expect(s.label).toBe('shown at 1.50×')
+    expect(s.label).toBe('1:1 pixels')
   })
 
   it('Custom zoom 66.7 % at 150 % scaling IS pixel-exact, and 67 % is not', () => {

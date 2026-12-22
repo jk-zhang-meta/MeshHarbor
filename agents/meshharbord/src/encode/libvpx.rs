@@ -870,8 +870,13 @@ pub(crate) fn vp9_direct_max_q_from_env() -> u32 {
         .unwrap_or(DEFAULT_DIRECT_MAX_Q)
 }
 
-/// The libvpx default and what constrained (relay) sessions run.
+/// The libvpx default (uncapped, q-index 255). Retained for reference/tests;
+/// live transports now apply `vp9_max_q_for_transport` (`Direct = 16`,
+/// `OrgRelay = 28`, `PublicRelay = 48`).
+#[allow(dead_code)]
 pub(crate) const VP9_MAX_Q_UNCAPPED: u32 = 63;
+
+pub(crate) use crate::encode::vp9_max_q_for_transport;
 
 /// Seconds between periodic keyframes (IDRs) on the reliable-DC VP9 path.
 ///

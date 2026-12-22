@@ -61,6 +61,7 @@ fn eligible_from_plan(
     tenant: ObjectId,
     network: ObjectId,
     zone: Option<BusinessZone>,
+    logical_zone_id: Option<String>,
     bridge_ready: bool,
 ) -> Result<path_graph::EligibleRelay, Deny> {
     let node_id = plan.relay.id.ok_or(Deny::PolicyUnreadable)?;
@@ -74,6 +75,8 @@ fn eligible_from_plan(
         node_id,
         agent_id: plan.relay_agent_id,
         zone,
+        logical_zone_id,
+        peer_relay_policy: plan.peer_relay_policy.clone(),
         bridge_ready,
         implicit: plan.implicit,
         approved_edges: plan.backbone_edges.clone(),
@@ -165,11 +168,28 @@ pub(super) async fn prepare_with_pair_fallback(
         ) {
             return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
         }
-        let req_gw = nz_snap.gateway_set_for(req_res).unwrap_or_default();
-        let peer_gw = nz_snap.gateway_set_for(peer_res).unwrap_or_default();
+        let mut req_gw = nz_snap.gateway_set_for(req_res).unwrap_or_default();
+        let mut peer_gw = nz_snap.gateway_set_for(peer_res).unwrap_or_default();
         if req_gw.is_empty() || peer_gw.is_empty() {
             return Err((Deny::ZoneDenied, Some((epoch, Deny::ZoneDenied))));
         }
+        // If either endpoint member IS itself an approved serving relay, it may not
+        // attach directly to a same-zone gateway relay forbidden by either side's
+        // `allowed_same_zone_relay_ids` policy (ordinary non-relay members are unaffected).
+        // Fail closed on relay-list read error and re-check emptiness after filtering.
+        let relays_res = super::list_relay_approved_cached(state, requester.tenant_id).await;
+        filter_endpoint_gateways_for_same_zone_policy(
+            relays_res.as_deref(),
+            &requester.node_ref,
+            &peer.node_ref,
+            &mut req_gw,
+            &mut peer_gw,
+            |aid| nz_snap.resolved_zone_id(aid),
+        )
+        .map_err(|deny| {
+            let cached = (deny == Deny::ZoneDenied).then_some((epoch, deny));
+            (deny, cached)
+        })?;
         let bb_only = crate::network_zones::TenantZoneSnapshot::pair_requires_backbone_only(
             req_res, peer_res,
         );
@@ -400,11 +420,15 @@ pub(super) async fn prepare_with_pair_fallback(
             }
             let node_id = plan.relay.id.ok_or((Deny::PolicyUnreadable, None))?;
             let ready = state.org_relay.join_extras(node_id).relay_backbone_ready;
+            let logical_zone_id = nz_snap
+                .resolved_zone_id(plan.relay_agent_id)
+                .map(str::to_string);
             let mut eligible = eligible_from_plan(
                 &plan,
                 requester.tenant_id,
                 requester.network_id,
                 relay_zone,
+                logical_zone_id,
                 ready,
             )
             .map_err(|d| (d, None))?;
@@ -424,6 +448,37 @@ pub(super) async fn prepare_with_pair_fallback(
             .as_ref()
             .and_then(|(ep, r)| r.as_ref().err().map(|&d| (*ep, d)));
         return Err((Deny::NoRelay, cached_err));
+    }
+    // Enforce the symmetric fail-closed same-zone relay allowlist on ALL explicit
+    // `approved_backbone_edges` before auto-synthesis or graph construction,
+    // comparing resolved logical zone IDs directly (never `cross_border`).
+    let policies_by_agent: HashMap<ObjectId, &meshharbor_remote_control::models::PeerRelayPolicy> =
+        plans
+            .values()
+            .map(|p| (p.relay_agent_id, &p.peer_relay_policy))
+            .collect();
+    for src in &mut inputs {
+        let Some(&src_policy) = policies_by_agent.get(&src.agent_id) else {
+            src.approved_edges.clear();
+            continue;
+        };
+        let src_zone = nz_snap.resolved_zone_id(src.agent_id);
+        src.approved_edges.retain(|edge| {
+            let Ok(dst_agent) = ObjectId::parse_str(&edge.relay_agent_id) else {
+                return false;
+            };
+            let Some(&dst_policy) = policies_by_agent.get(&dst_agent) else {
+                return false;
+            };
+            meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                src.agent_id,
+                src_policy,
+                src_zone,
+                dst_agent,
+                dst_policy,
+                nz_snap.resolved_zone_id(dst_agent),
+            )
+        });
     }
     // Same-zone routers auto-mesh: when Logical Network Zones are configured,
     // two approved routers in the SAME resolved NetworkZone may forward directly
@@ -473,6 +528,22 @@ pub(super) async fn prepare_with_pair_fallback(
                     continue;
                 };
                 if *dst_agent == src.agent_id {
+                    continue;
+                }
+                let (Some(&src_policy), Some(&dst_policy)) = (
+                    policies_by_agent.get(&src.agent_id),
+                    policies_by_agent.get(dst_agent),
+                ) else {
+                    continue;
+                };
+                if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                    src.agent_id,
+                    src_policy,
+                    Some(src_zone),
+                    *dst_agent,
+                    dst_policy,
+                    Some(dst_zone),
+                ) {
                     continue;
                 }
                 let same_zone = dst_zone == src_zone;
@@ -638,6 +709,64 @@ fn member_relays_end_at_themselves(
     (requester_gateways, peer_gateways)
 }
 
+/// Filter `req_gw` and `peer_gw` against the symmetric same-zone relay allowlist
+/// when either endpoint member is itself an approved serving relay.
+///
+/// Fails closed with `Deny::PolicyUnreadable` if the tenant's approved relay list
+/// could not be read, and with `Deny::ZoneDenied` if filtering empties either side's
+/// gateway set.
+fn filter_endpoint_gateways_for_same_zone_policy<'a, E, F>(
+    relays: Result<&[meshharbor_remote_control::models::Agent], E>,
+    requester_ref: &NodeRef,
+    peer_ref: &NodeRef,
+    req_gw: &mut HashSet<ObjectId>,
+    peer_gw: &mut HashSet<ObjectId>,
+    zone_of: F,
+) -> Result<(), Deny>
+where
+    F: Fn(ObjectId) -> Option<&'a str>,
+{
+    let all_relays = relays.map_err(|_| Deny::PolicyUnreadable)?;
+    let relay_policies: HashMap<ObjectId, &meshharbor_remote_control::models::PeerRelayPolicy> =
+        all_relays
+            .iter()
+            .filter(|r| r.peer_relay_policy.serve)
+            .filter_map(|r| r.id.map(|id| (id, &r.peer_relay_policy)))
+            .collect();
+    for (member_ref, gw_set) in [(requester_ref, &mut *req_gw), (peer_ref, &mut *peer_gw)] {
+        let NodeRef::Agent {
+            agent_id: member_aid,
+        } = *member_ref
+        else {
+            continue;
+        };
+        let Some(&member_policy) = relay_policies.get(&member_aid) else {
+            continue;
+        };
+        let member_zone = zone_of(member_aid);
+        gw_set.retain(|&gw_aid| {
+            if gw_aid == member_aid {
+                return true;
+            }
+            let Some(&gw_policy) = relay_policies.get(&gw_aid) else {
+                return false;
+            };
+            meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                member_aid,
+                member_policy,
+                member_zone,
+                gw_aid,
+                gw_policy,
+                zone_of(gw_aid),
+            )
+        });
+    }
+    if req_gw.is_empty() || peer_gw.is_empty() {
+        return Err(Deny::ZoneDenied);
+    }
+    Ok(())
+}
+
 /// Kill switch for `member_relays_end_at_themselves`, read once:
 /// `MESHHARBOR__ORG_RELAY__MEMBER_SELF_END=0` mints no new such path, and the
 /// reuse check stops accepting the ones already installed.
@@ -670,6 +799,7 @@ mod tests {
             relay_port: crate::org_relay::limits::DEFAULT_RELAY_PORT,
             endpoints: vec![],
             backbone_edges: vec![],
+            peer_relay_policy: meshharbor_remote_control::models::PeerRelayPolicy::default(),
             implicit,
         }
     }
@@ -680,20 +810,191 @@ mod tests {
         let id = ObjectId::new();
         let p = plan(tenant, agent, id, true);
         let network = p.relay.network_id;
-        let e = eligible_from_plan(&p, tenant, network, Some(Mainland), false).unwrap();
+        let e = eligible_from_plan(&p, tenant, network, Some(Mainland), None, false).unwrap();
         assert_eq!(
             (e.node_id, e.agent_id, e.zone, e.bridge_ready, e.implicit),
             (id, agent, Some(Mainland), false, true)
         );
-        assert!(eligible_from_plan(&p, ObjectId::new(), network, Some(Mainland), true).is_err());
-        assert!(eligible_from_plan(&p, tenant, ObjectId::new(), Some(Mainland), true).is_err());
+        assert!(
+            eligible_from_plan(&p, ObjectId::new(), network, Some(Mainland), None, true).is_err()
+        );
+        assert!(
+            eligible_from_plan(&p, tenant, ObjectId::new(), Some(Mainland), None, true).is_err()
+        );
         let mut stale = p.clone();
         stale.relay.node_ref = NodeRef::Agent {
             agent_id: ObjectId::new(),
         };
-        assert!(eligible_from_plan(&stale, tenant, network, Some(Mainland), true).is_err());
+        assert!(eligible_from_plan(&stale, tenant, network, Some(Mainland), None, true).is_err());
         let mut missing = p;
         missing.relay.id = None;
-        assert!(eligible_from_plan(&missing, tenant, network, Some(Mainland), true).is_err());
+        assert!(eligible_from_plan(&missing, tenant, network, Some(Mainland), None, true).is_err());
+    }
+
+    #[test]
+    fn endpoint_gateway_same_zone_filter_fails_closed_on_error_and_empty_post_filter() {
+        use meshharbor_remote_control::models::{Agent, PeerRelayPolicy};
+
+        let tenant = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+        let client_laptop = ObjectId::new();
+
+        let make_agent = |id: ObjectId, name: &str, policy: PeerRelayPolicy| -> Agent {
+            let now_dt = meshharbor_id::now_ms_truncated();
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "tenant_id": tenant,
+                "owner_user_id": ObjectId::new(),
+                "name": name,
+                "machine_id": format!("m-{name}"),
+                "os": "linux",
+                "agent_version": "7.22.0",
+                "agent_token_hash": "hash",
+                "status": "online",
+                "last_seen_at": now_dt,
+                "created_at": now_dt,
+                "updated_at": now_dt,
+            }))
+            .unwrap();
+            a.id = Some(id);
+            a.peer_relay_policy = policy;
+            a
+        };
+
+        let relays = vec![
+            make_agent(
+                sh_jp_iplc,
+                "sh-jp-iplc",
+                PeerRelayPolicy {
+                    serve: true,
+                    allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+                    ..PeerRelayPolicy::default()
+                },
+            ),
+            make_agent(
+                tencent_sh,
+                "tencent-sh",
+                PeerRelayPolicy {
+                    serve: true,
+                    ..PeerRelayPolicy::default()
+                },
+            ),
+            make_agent(
+                po0_gz,
+                "po0-gz",
+                PeerRelayPolicy {
+                    serve: true,
+                    ..PeerRelayPolicy::default()
+                },
+            ),
+            make_agent(
+                hyonix_tokyo,
+                "hyonix-tokyo",
+                PeerRelayPolicy {
+                    serve: true,
+                    ..PeerRelayPolicy::default()
+                },
+            ),
+        ];
+        let zones: HashMap<ObjectId, &str> = [
+            (sh_jp_iplc, "cn"),
+            (tencent_sh, "cn"),
+            (po0_gz, "cn"),
+            (hyonix_tokyo, "non-cn"),
+        ]
+        .into_iter()
+        .collect();
+        let zone_of = |aid| zones.get(&aid).copied();
+
+        // 1. Relay-list read error MUST fail closed with PolicyUnreadable.
+        let mut req_gw = HashSet::from([sh_jp_iplc]);
+        let mut peer_gw = HashSet::from([hyonix_tokyo]);
+        let err = filter_endpoint_gateways_for_same_zone_policy(
+            Err::<&[Agent], ()>(()),
+            &NodeRef::Agent { agent_id: po0_gz },
+            &NodeRef::Agent {
+                agent_id: hyonix_tokyo,
+            },
+            &mut req_gw,
+            &mut peer_gw,
+            zone_of,
+        );
+        assert_eq!(err, Err(Deny::PolicyUnreadable));
+
+        // 2. Serving relay whose ONLY zone gateway is disallowed -> empty after filter -> ZoneDenied.
+        let mut req_gw = HashSet::from([sh_jp_iplc]);
+        let mut peer_gw = HashSet::from([hyonix_tokyo]);
+        let denied = filter_endpoint_gateways_for_same_zone_policy(
+            Ok::<_, ()>(relays.as_slice()),
+            &NodeRef::Agent { agent_id: po0_gz },
+            &NodeRef::Agent {
+                agent_id: hyonix_tokyo,
+            },
+            &mut req_gw,
+            &mut peer_gw,
+            zone_of,
+        );
+        assert_eq!(denied, Err(Deny::ZoneDenied));
+        assert!(req_gw.is_empty());
+
+        // 3. Serving relay with allowed alternative keeps only permitted gateways.
+        let mut req_gw = HashSet::from([sh_jp_iplc, tencent_sh]);
+        let mut peer_gw = HashSet::from([hyonix_tokyo]);
+        assert_eq!(
+            filter_endpoint_gateways_for_same_zone_policy(
+                Ok::<_, ()>(relays.as_slice()),
+                &NodeRef::Agent { agent_id: po0_gz },
+                &NodeRef::Agent {
+                    agent_id: hyonix_tokyo,
+                },
+                &mut req_gw,
+                &mut peer_gw,
+                zone_of,
+            ),
+            Ok(())
+        );
+        assert_eq!(req_gw, HashSet::from([tencent_sh]));
+
+        // 4. Permitted same-zone relay (`tencent-sh`) and ordinary non-relay (`client_laptop`) keep `sh-jp-iplc`.
+        for member_aid in [tencent_sh, client_laptop] {
+            let mut req_gw = HashSet::from([sh_jp_iplc]);
+            let mut peer_gw = HashSet::from([hyonix_tokyo]);
+            assert_eq!(
+                filter_endpoint_gateways_for_same_zone_policy(
+                    Ok::<_, ()>(relays.as_slice()),
+                    &NodeRef::Agent {
+                        agent_id: member_aid
+                    },
+                    &NodeRef::Agent {
+                        agent_id: hyonix_tokyo,
+                    },
+                    &mut req_gw,
+                    &mut peer_gw,
+                    zone_of,
+                ),
+                Ok(())
+            );
+            assert_eq!(req_gw, HashSet::from([sh_jp_iplc]));
+        }
+
+        // 5. Serving relay that is itself a gateway keeps itself while stripping restricted peers.
+        let mut req_gw = HashSet::from([po0_gz, sh_jp_iplc]);
+        let mut peer_gw = HashSet::from([hyonix_tokyo]);
+        assert_eq!(
+            filter_endpoint_gateways_for_same_zone_policy(
+                Ok::<_, ()>(relays.as_slice()),
+                &NodeRef::Agent { agent_id: po0_gz },
+                &NodeRef::Agent {
+                    agent_id: hyonix_tokyo,
+                },
+                &mut req_gw,
+                &mut peer_gw,
+                zone_of,
+            ),
+            Ok(())
+        );
+        assert_eq!(req_gw, HashSet::from([po0_gz]));
     }
 }

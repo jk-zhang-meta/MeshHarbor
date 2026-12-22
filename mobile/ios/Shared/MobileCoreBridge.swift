@@ -495,6 +495,17 @@ public final class MobileCoreBridge: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func requestViewerKeyframe() -> Int32 {
+        lock.lock()
+        guard let h = handle else {
+            lock.unlock()
+            return -1
+        }
+        lock.unlock()
+        return mh_mobile_rc_viewer_request_keyframe(h)
+    }
+
     // MARK: - C Callback Trampolines
 
     private static let cProtectFdCallback: @convention(c) (Int32, UnsafeMutableRawPointer?) -> Bool = { fd, userData in

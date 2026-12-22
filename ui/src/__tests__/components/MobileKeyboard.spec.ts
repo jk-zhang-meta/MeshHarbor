@@ -123,21 +123,23 @@ describe('MobileKeyboard', () => {
       expect(e![0][0]).toBe(0x50)
     })
 
-    it('sticky Ctrl modifier arms then fires on next text input', async () => {
+    it('sticky Ctrl modifier arms then brackets next text input with physical modifier edges', async () => {
       const w = mount(MobileKeyboard, { props: { open: true } })
       // Tap Ctrl button.
       const ctrlBtn = w.findAll('.mkb-btn').find((b) => b.text() === 'Ctrl')
       await ctrlBtn!.trigger('pointerdown')
-      // Now type 'v' (lowercase). Should emit Ctrl+V as a HID key
-      // event (0x19 = KeyV per HID page 0x07), NOT plain keyText.
+      // Now type 'v' (lowercase). Should emit ControlLeft down -> KeyV down ->
+      // KeyV up -> ControlLeft up, preserving mods=0x01 on KeyV for semantic hosts.
       const ta = w.find('textarea').element as HTMLTextAreaElement
       ta.value = 'v'
       await w.find('textarea').trigger('input')
       const keyEmits = w.emitted('key')
-      expect(keyEmits).toBeTruthy()
-      // Expect down + up of KeyV with Ctrl mod = 0x01.
-      expect(keyEmits![0]).toEqual([0x19, true, 0x01])
-      expect(keyEmits![1]).toEqual([0x19, false, 0x01])
+      expect(keyEmits).toEqual([
+        [0xe0, true, 0x01],
+        [0x19, true, 0x01],
+        [0x19, false, 0x01],
+        [0xe0, false, 0x00],
+      ])
       // Sticky-once: pinned mod cleared after fire — typing again
       // should produce plain keyText, no Ctrl.
       ta.value = 'a'
@@ -145,6 +147,69 @@ describe('MobileKeyboard', () => {
       const text = w.emitted('keyText')
       expect(text).toBeTruthy()
       expect(text![0][0]).toBe('a')
+    })
+
+    it('sticky Ctrl+A, Ctrl+1, and punctuation bracket with physical modifier edges (and macOS ctrlAsCmd uses 0xe3)', async () => {
+      // Non-Mac Ctrl+A and Ctrl+1
+      const w = mount(MobileKeyboard, { props: { open: true, ctrlAsCmd: false } })
+      const ctrlBtn = w.findAll('.mkb-btn').find((b) => b.text() === 'Ctrl')!
+      const ta = w.find('textarea').element as HTMLTextAreaElement
+
+      await ctrlBtn.trigger('pointerdown')
+      ta.value = 'a'
+      await w.find('textarea').trigger('input')
+
+      await ctrlBtn.trigger('pointerdown')
+      ta.value = '1'
+      await w.find('textarea').trigger('input')
+
+      await ctrlBtn.trigger('pointerdown')
+      ta.value = '/'
+      await w.find('textarea').trigger('input')
+
+      expect(w.emitted('key')).toEqual([
+        // Ctrl+A
+        [0xe0, true, 0x01],
+        [0x04, true, 0x01],
+        [0x04, false, 0x01],
+        [0xe0, false, 0x00],
+        // Ctrl+1 (HID 0x1e)
+        [0xe0, true, 0x01],
+        [0x1e, true, 0x01],
+        [0x1e, false, 0x01],
+        [0xe0, false, 0x00],
+        // Ctrl+/ (HID 0x38)
+        [0xe0, true, 0x01],
+        [0x38, true, 0x01],
+        [0x38, false, 0x01],
+        [0xe0, false, 0x00],
+      ])
+
+      // macOS host with ctrlAsCmd=true brackets Ctrl+A with MetaLeft (0xe3)
+      const mac = mount(MobileKeyboard, { props: { open: true, ctrlAsCmd: true } })
+      const macCtrl = mac.findAll('.mkb-btn').find((b) => b.text() === 'Ctrl')!
+      const macTa = mac.find('textarea').element as HTMLTextAreaElement
+      await macCtrl.trigger('pointerdown')
+      macTa.value = 'a'
+      await mac.find('textarea').trigger('input')
+      expect(mac.emitted('key')).toEqual([
+        [0xe3, true, 0x01],
+        [0x04, true, 0x01],
+        [0x04, false, 0x01],
+        [0xe3, false, 0x00],
+      ])
+    })
+
+    it('sticky Alt+Tab special toolbar key brackets with physical AltLeft (0xe2)', async () => {
+      const w = mount(MobileKeyboard, { props: { open: true } })
+      await w.findAll('.mkb-btn').find((b) => b.text() === 'Alt')!.trigger('pointerdown')
+      await w.findAll('.mkb-btn').find((b) => b.text() === 'Tab')!.trigger('pointerdown')
+      expect(w.emitted('key')).toEqual([
+        [0xe2, true, 0x04],
+        [0x2b, true, 0x04],
+        [0x2b, false, 0x04],
+        [0xe2, false, 0x00],
+      ])
     })
 
     it('sticky Ctrl tapped twice clears without firing', async () => {
@@ -183,6 +248,16 @@ describe('MobileKeyboard', () => {
       await w.find('textarea').trigger('keydown', { key: 'Escape' })
       const e = w.emitted('key')
       expect(e![0][0]).toBe(0x29)
+    })
+
+    it('skips keydown already consumed by capture-phase window handler (no Bluetooth double-fire)', async () => {
+      const w = mount(MobileKeyboard, { props: { open: true } })
+      const ta = w.find('textarea').element as HTMLTextAreaElement
+      const ev = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', cancelable: true })
+      ev.preventDefault()
+      ta.dispatchEvent(ev)
+      await flushPromises()
+      expect(w.emitted('key')).toBeFalsy()
     })
 
     it('regular alphanumeric keys in keydown do NOT route to HID (textarea handles via input)', async () => {

@@ -775,16 +775,107 @@ pub(crate) fn transport_is_constrained() -> bool {
     crate::virtual_desktop::prefer_ice_relay_tcp()
 }
 
+/// 3-tier transport classification for adaptive video pacing, rate control,
+/// quantizer bounds, and RTT-aware latency feedback.
+///
+/// - `Direct`: direct P2P / LAN (or fast loopback-TURN) — full ceiling,
+///   `libvpx` `rc_max_quantizer = 16`, 70 ms age slack.
+/// - `OrgRelay`: private high-speed org backbone (`relay_kind == "org"`) —
+///   8 Mbps starting cap, `CeilingLearner` up to 20 Mbps (bounded by
+///   resolution/quality plan), `libvpx` `rc_max_quantizer = 28`, RTT-scaled
+///   age slack `clamp(0.5 * smoothed_rtt_ms, 70, 150)`, settle polish enabled
+///   when draining cleanly, 60 fps HW target.
+/// - `PublicRelay`: constrained third-party TURN/DERP or forced relay-TCP —
+///   conservative 3 Mbps starting cap, `libvpx` `rc_max_quantizer = 48`
+///   (never q=255 mush), 70 ms age slack, 30 fps HW target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportProfile {
+    Direct,
+    OrgRelay,
+    PublicRelay,
+}
+
+/// Starting bitrate cap (bps) for private org-backbone relays (`relay_kind == "org"`).
+pub const ORG_RELAY_START_BPS: u32 = 8_000_000;
+/// Default CeilingLearner upper bound (bps) for `OrgRelay`.
+pub const ORG_RELAY_MAX_HI_BPS: u32 = 20_000_000;
+/// Default libvpx `rc_max_quantizer` (0-63) on `Direct` paths.
+pub const VP9_DIRECT_MAX_Q_DEFAULT: u32 = 16;
+/// libvpx `rc_max_quantizer` (0-63) on `OrgRelay` (crisp screen text).
+pub const VP9_ORG_RELAY_MAX_Q: u32 = 28;
+/// libvpx `rc_max_quantizer` (0-63) on `PublicRelay` (lowered from 63 so true
+/// TURN never collapses into unreadable q=255 mush).
+pub const VP9_PUBLIC_RELAY_MAX_Q: u32 = 48;
+
+impl TransportProfile {
+    #[inline]
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    #[inline]
+    pub const fn is_org_relay(self) -> bool {
+        matches!(self, Self::OrgRelay)
+    }
+
+    #[inline]
+    pub const fn is_public_relay(self) -> bool {
+        matches!(self, Self::PublicRelay)
+    }
+
+    #[inline]
+    pub const fn is_relayed(self) -> bool {
+        !self.is_direct()
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::OrgRelay => "org_relay",
+            Self::PublicRelay => "public_relay",
+        }
+    }
+
+    /// Starting bitrate cap (bps) before `CeilingLearner` growth.
+    pub fn starting_cap_bps(self) -> u32 {
+        match self {
+            Self::Direct => u32::MAX,
+            Self::OrgRelay => org_relay_start_bps(),
+            Self::PublicRelay => relay_max_bps(),
+        }
+    }
+
+    /// CeilingLearner upper bound (bps) for this transport tier (`0` = disabled).
+    pub fn ceiling_hi_bps(self) -> u32 {
+        relay_max_hi_bps_for(self)
+    }
+}
+
+/// Resolve libvpx `rc_max_quantizer` (0-63) for the active `TransportProfile`.
+pub fn vp9_max_q_for_transport(profile: TransportProfile, direct_max_q: u32) -> u32 {
+    match profile {
+        TransportProfile::Direct => direct_max_q.min(63),
+        TransportProfile::OrgRelay => VP9_ORG_RELAY_MAX_Q,
+        TransportProfile::PublicRelay => VP9_PUBLIC_RELAY_MAX_Q,
+    }
+}
+
+/// Starting bitrate ceiling (bps) for `OrgRelay`. Default 8 Mbps.
+pub(crate) fn org_relay_start_bps() -> u32 {
+    node_env("ORG_RELAY_MAX_KBPS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|k| *k > 0)
+        .map(|k| k.saturating_mul(1000))
+        .unwrap_or(ORG_RELAY_START_BPS)
+}
+
 /// Bitrate ceiling (bps) for a constrained relay-TCP transport. Default 3 Mbps;
 /// override with MESHHARBORD_RELAY_MAX_KBPS. A single TURN-TCP relay carries
 /// ~1-4 Mbps; the VP9-444 0.20-bpp ~12 Mbps target collapses it (27s freeze).
 ///
 /// See `transport_is_constrained` for why the `dead_code` allow is keyed on the
 /// pump features (the `mod tests` use below does not count for a non-test build).
-#[cfg_attr(
-    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
-    allow(dead_code)
-)]
 pub(crate) fn relay_max_bps() -> u32 {
     node_env("RELAY_MAX_KBPS")
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -833,24 +924,38 @@ pub(crate) fn shared_split_ceiling_bps(
     (ceiling_bps / viewers).max(floor_bps)
 }
 
+/// FR-35 — the upper bound the LEARNED constrained ceiling may reach (bps)
+/// for a given `TransportProfile`. `0` = learning off (`Direct`, or
+/// `MESHHARBORD_RELAY_CEILING_LEARN=0`).
+///
+/// - `OrgRelay`: default **20 Mbps** (`ORG_RELAY_MAX_HI_BPS`).
+/// - `PublicRelay`: default **8 Mbps** (`relay_max_hi_bps()`).
+/// - `Direct`: `0` (already uncapped).
+pub(crate) fn relay_max_hi_bps_for(profile: TransportProfile) -> u32 {
+    if profile.is_direct() || !tunnel_core::env::flag("RELAY_CEILING_LEARN", true) {
+        return 0;
+    }
+    if let Some(kbps) = node_env("RELAY_MAX_HI_KBPS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        return kbps.saturating_mul(1000);
+    }
+    match profile {
+        TransportProfile::Direct => 0,
+        TransportProfile::OrgRelay => ORG_RELAY_MAX_HI_BPS,
+        TransportProfile::PublicRelay => 8_000_000,
+    }
+}
+
 /// FR-35 — the upper bound the LEARNED constrained ceiling may reach (bps).
 /// `0` = learning off (today's fixed ceiling, no rate memory). Env
 /// `MESHHARBORD_RELAY_MAX_HI_KBPS` / config `relay_max_hi_kbps`, gated by the
 /// tribool `relay_ceiling_learn` (`MESHHARBORD_RELAY_CEILING_LEARN`, default on).
 /// Default 8 000 kbps — from ONE pair's measurement (`neo16 → CORPLAP-2`
 /// sustained ~6–9 Mbps and choked at 12.8); revisit with a second pair.
-#[cfg_attr(
-    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 pub(crate) fn relay_max_hi_bps() -> u32 {
-    if !tunnel_core::env::flag("RELAY_CEILING_LEARN", true) {
-        return 0;
-    }
-    node_env("RELAY_MAX_HI_KBPS")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map(|k| k.saturating_mul(1000))
-        .unwrap_or(8_000_000)
+    relay_max_hi_bps_for(TransportProfile::PublicRelay)
 }
 
 /// rc.190 (B1) — long-edge RESOLUTION cap for a constrained relay-TCP

@@ -20,6 +20,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.hypot
 
 /**
@@ -46,44 +47,80 @@ class MeshHarborAccessibilityService : AccessibilityService() {
         private const val HID_C = 0x06
         private const val HID_N = 0x11
         private const val HID_V = 0x19
+        private const val HID_X = 0x1B
+        private const val HID_Z = 0x1D
         private const val HID_ENTER = 0x28
         private const val HID_ESC = 0x29
         private const val HID_BACKSPACE = 0x2A
         private const val HID_TAB = 0x2B
         private const val HID_HOME = 0x4A
+        private const val HID_DELETE = 0x4C
+        private const val HID_RIGHT = 0x4F
+        private const val HID_LEFT = 0x50
+        private const val HID_DOWN = 0x51
+        private const val HID_UP = 0x52
 
         // Modifier bits matching ui/src/composables/touchControls.ts modsOf()
         private const val MOD_CTRL = 1
+        private const val MOD_SHIFT = 2
         private const val MOD_ALT = 4
         private const val MOD_META = 8
+        private const val MAX_UNDO_STACK = 20
     }
 
     private val core get() = MeshHarborApplication.instance.core
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private sealed class ActionItem {
-        data class Gesture(val description: GestureDescription) : ActionItem()
-        data class GlobalNav(val action: Int) : ActionItem()
-        data class TextInsert(val text: String) : ActionItem()
-        data class SpecialKey(val code: Int, val mods: Int) : ActionItem()
+        abstract val epoch: Long
+
+        data class Gesture(val description: GestureDescription, override val epoch: Long) : ActionItem()
+        data class GlobalNav(val action: Int, override val epoch: Long) : ActionItem()
+        data class TextInsert(val text: String, override val epoch: Long) : ActionItem()
+        data class SpecialKey(val code: Int, val mods: Int, override val epoch: Long) : ActionItem()
     }
 
+    private data class EditorIdentity(
+        val windowId: Int,
+        val packageName: String,
+        val className: String,
+        val viewIdResourceName: String?,
+        val uniqueId: String?,
+        val nodeHash: Int,
+    )
+
     private val actionQueue = Channel<ActionItem>(capacity = 128)
+    private val executionEpoch = AtomicLong(0L)
+    private var activeGestureDeferred: CompletableDeferred<Boolean>? = null
 
     private var lastNormX = 0.5f
     private var lastNormY = 0.5f
+    private var activeInputGen = 0L
 
     private var leftButtonDown = false
     private var leftDownTimeMs = 0L
     private val leftDragPoints = mutableListOf<Pair<Float, Float>>()
 
     private val activeTouches = mutableMapOf<Int, MutableList<Pair<Float, Float>>>()
+    private val undoStack = ArrayDeque<Pair<String, Int>>(MAX_UNDO_STACK)
+    private var undoEditorKey: EditorIdentity? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         core.setAccessibilityConnected(true)
         core.setRemoteInputListener(::handleRemoteInputJson)
         core.appendLog("INFO", TAG, "Accessibility service connected")
+
+        scope.launch {
+            var wasInputAllowed = false
+            core.remoteHostState.collect { host ->
+                val inputAllowed = host.active && host.allowInput
+                if (wasInputAllowed && !inputAllowed) {
+                    cancelActivePointerState()
+                }
+                wasInputAllowed = inputAllowed
+            }
+        }
 
         scope.launch {
             for (item in actionQueue) {
@@ -99,6 +136,7 @@ class MeshHarborAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        cancelActivePointerState()
         core.setRemoteInputListener(null)
         core.setAccessibilityConnected(false)
         core.appendLog("INFO", TAG, "Accessibility service unbound")
@@ -106,6 +144,7 @@ class MeshHarborAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        cancelActivePointerState()
         core.setRemoteInputListener(null)
         core.setAccessibilityConnected(false)
         actionQueue.close()
@@ -113,14 +152,71 @@ class MeshHarborAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun cancelActivePointerState() {
+        // CRITICAL: Advance execution epoch and drain queued actions so previously queued
+        // gestures/edits CANNOT execute after input_cancel, session switch, revocation, or stop.
+        executionEpoch.incrementAndGet()
+        while (actionQueue.tryReceive().isSuccess) {
+            // Drain stale items immediately.
+        }
+        activeGestureDeferred?.complete(false)
+        activeGestureDeferred = null
+
+        // Cancel stuck drag/touch state cleanly; NEVER synthesize a drag-executing release.
+        leftButtonDown = false
+        leftDownTimeMs = 0L
+        leftDragPoints.clear()
+        activeTouches.clear()
+        undoStack.clear()
+        undoEditorKey = null
+    }
+
     private fun handleRemoteInputJson(inputJson: String) {
-        val host = core.remoteHostState.value
-        if (!host.active || !host.allowInput) return
+        val obj = try {
+            JSONObject(inputJson)
+        } catch (t: Throwable) {
+            core.appendLog("WARN", TAG, "Failed to parse InputMsg: ${t.message}")
+            return
+        }
+        val type = obj.optString("t")
+        val gen = obj.optLong("gen", 0L)
+
+        // Fence already-queued actions immediately on unconditional local cancels
+        // (host_stopped, session_ended, permission_revoked, accessibility_revoked)
+        // even before the Main-dispatcher coroutine runs.
+        if (type == "input_cancel" && gen == 0L) {
+            executionEpoch.incrementAndGet()
+        }
 
         scope.launch {
             try {
-                val obj = JSONObject(inputJson)
-                when (obj.optString("t")) {
+                if (type == "input_cancel") {
+                    // Bypass active/permission guard so permission revocation or session teardown
+                    // ALWAYS cleans up stuck state, while fencing stale cancels from older sessions.
+                    if (gen == 0L || gen >= activeInputGen) {
+                        cancelActivePointerState()
+                        if (gen > activeInputGen) {
+                            activeInputGen = gen
+                        }
+                    }
+                    return@launch
+                }
+
+                val host = core.remoteHostState.value
+                if (!host.active || !host.allowInput) {
+                    cancelActivePointerState()
+                    return@launch
+                }
+
+                if (gen > 0L) {
+                    if (gen < activeInputGen) return@launch
+                    if (gen > activeInputGen) {
+                        cancelActivePointerState()
+                        activeInputGen = gen
+                    }
+                }
+
+                when (type) {
                     "mouse_move" -> onMouseMove(
                         x = obj.optDouble("x", lastNormX.toDouble()).toFloat().coerceIn(0f, 1f),
                         y = obj.optDouble("y", lastNormY.toDouble()).toFloat().coerceIn(0f, 1f),
@@ -131,6 +227,7 @@ class MeshHarborAccessibilityService : AccessibilityService() {
                         x = obj.optDouble("x", lastNormX.toDouble()).toFloat().coerceIn(0f, 1f),
                         y = obj.optDouble("y", lastNormY.toDouble()).toFloat().coerceIn(0f, 1f),
                     )
+                    "mouse_press" -> onMousePress(obj.optString("btn", "left"))
                     "mouse_release" -> onMouseRelease(obj.optString("btn", "left"))
                     "mouse_wheel" -> onMouseWheel(
                         dx = obj.optDouble("dx", 0.0).toFloat(),
@@ -151,12 +248,12 @@ class MeshHarborAccessibilityService : AccessibilityService() {
                     "key_text" -> {
                         val text = obj.optString("text", "")
                         if (text.isNotEmpty()) {
-                            actionQueue.trySend(ActionItem.TextInsert(text))
+                            actionQueue.trySend(ActionItem.TextInsert(text, executionEpoch.get()))
                         }
                     }
                 }
             } catch (t: Throwable) {
-                core.appendLog("WARN", TAG, "Failed to parse InputMsg: ${t.message}")
+                core.appendLog("WARN", TAG, "Failed to handle InputMsg: ${t.message}")
             }
         }
     }
@@ -220,25 +317,37 @@ class MeshHarborAccessibilityService : AccessibilityService() {
             }
             "right", "back" -> {
                 if (!down) {
-                    actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_BACK))
+                    actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_BACK, executionEpoch.get()))
                 }
             }
             "middle" -> {
                 if (!down) {
-                    actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_HOME))
+                    actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_HOME, executionEpoch.get()))
                 }
             }
         }
     }
 
+    private fun onMousePress(btn: String) {
+        if (btn == "left") {
+            onMouseButton("left", down = true, x = lastNormX, y = lastNormY)
+        }
+    }
+
     private fun onMouseRelease(btn: String) {
-        if (btn == "left" && leftButtonDown) {
-            leftButtonDown = false
-            val heldMs = (System.currentTimeMillis() - leftDownTimeMs).coerceAtLeast(20L)
-            if (leftDragPoints.isNotEmpty()) {
-                dispatchPointerPath(leftDragPoints.toList(), heldMs)
+        when (btn) {
+            "left" -> {
+                if (leftButtonDown) {
+                    leftButtonDown = false
+                    val heldMs = (System.currentTimeMillis() - leftDownTimeMs).coerceAtLeast(20L)
+                    if (leftDragPoints.isNotEmpty()) {
+                        dispatchPointerPath(leftDragPoints.toList(), heldMs)
+                    }
+                    leftDragPoints.clear()
+                }
             }
-            leftDragPoints.clear()
+            "right", "back" -> actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_BACK, executionEpoch.get()))
+            "middle" -> actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_HOME, executionEpoch.get()))
         }
     }
 
@@ -267,7 +376,7 @@ class MeshHarborAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 180L)
         val desc = GestureDescription.Builder().addStroke(stroke).build()
-        actionQueue.trySend(ActionItem.Gesture(desc))
+        actionQueue.trySend(ActionItem.Gesture(desc, executionEpoch.get()))
     }
 
     private fun onTouch(id: Int, phase: String, x: Float, y: Float) {
@@ -314,54 +423,71 @@ class MeshHarborAccessibilityService : AccessibilityService() {
 
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val desc = GestureDescription.Builder().addStroke(stroke).build()
-        actionQueue.trySend(ActionItem.Gesture(desc))
+        actionQueue.trySend(ActionItem.Gesture(desc, executionEpoch.get()))
     }
 
     private fun onKey(code: Int, down: Boolean, mods: Int) {
         if (!down) return
+        val epoch = executionEpoch.get()
         when {
-            code == HID_ESC -> actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_BACK))
-            code == HID_HOME || ((mods and MOD_META) != 0 && code == HID_ENTER) ->
-                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_HOME))
+            code == HID_ESC -> actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_BACK, epoch))
+            // Reserve system Home for Meta+Enter so HID_HOME (0x4A) acts as an editor Home key.
+            (mods and MOD_META) != 0 && code == HID_ENTER ->
+                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_HOME, epoch))
             (mods and MOD_ALT) != 0 && code == HID_TAB ->
-                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_RECENTS))
+                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_RECENTS, epoch))
             (mods and MOD_META) != 0 && code == HID_N ->
-                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_NOTIFICATIONS))
-            else -> actionQueue.trySend(ActionItem.SpecialKey(code, mods))
+                actionQueue.trySend(ActionItem.GlobalNav(GLOBAL_ACTION_NOTIFICATIONS, epoch))
+            else -> actionQueue.trySend(ActionItem.SpecialKey(code, mods, epoch))
         }
     }
 
     private suspend fun executeSerialized(item: ActionItem) {
+        if (item.epoch != executionEpoch.get()) return
         val host = core.remoteHostState.value
-        if (!host.active || !host.allowInput) return
+        if (!host.active || !host.allowInput) {
+            cancelActivePointerState()
+            return
+        }
 
         when (item) {
             is ActionItem.GlobalNav -> {
+                if (item.epoch != executionEpoch.get()) return
                 performGlobalAction(item.action)
             }
             is ActionItem.Gesture -> {
+                if (item.epoch != executionEpoch.get()) return
                 val done = CompletableDeferred<Boolean>()
-                val dispatched = dispatchGesture(
-                    item.description,
-                    object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            done.complete(true)
-                        }
+                activeGestureDeferred = done
+                try {
+                    val dispatched = dispatchGesture(
+                        item.description,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                done.complete(item.epoch == executionEpoch.get())
+                            }
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            done.complete(false)
-                        }
-                    },
-                    null,
-                )
-                if (dispatched) {
-                    withTimeoutOrNull(GESTURE_TIMEOUT_MS) { done.await() }
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                done.complete(false)
+                            }
+                        },
+                        null,
+                    )
+                    if (dispatched && item.epoch == executionEpoch.get()) {
+                        withTimeoutOrNull(GESTURE_TIMEOUT_MS) { done.await() }
+                    }
+                } finally {
+                    if (activeGestureDeferred === done) {
+                        activeGestureDeferred = null
+                    }
                 }
             }
             is ActionItem.TextInsert -> {
+                if (item.epoch != executionEpoch.get()) return
                 injectTextIntoFocusedNode(item.text)
             }
             is ActionItem.SpecialKey -> {
+                if (item.epoch != executionEpoch.get()) return
                 handleSpecialKeyOnFocusedNode(item.code, item.mods)
             }
         }
@@ -373,6 +499,60 @@ class MeshHarborAccessibilityService : AccessibilityService() {
         return focused
     }
 
+    private fun editorIdentity(node: AccessibilityNodeInfo): EditorIdentity {
+        val unique = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            node.uniqueId
+        } else {
+            null
+        }
+        return EditorIdentity(
+            windowId = node.windowId,
+            packageName = node.packageName?.toString().orEmpty(),
+            className = node.className?.toString().orEmpty(),
+            viewIdResourceName = node.viewIdResourceName,
+            uniqueId = unique,
+            nodeHash = node.hashCode(),
+        )
+    }
+
+    private fun pushUndoSnapshot(node: AccessibilityNodeInfo, text: String, cursor: Int) {
+        if (!node.isEditable || node.isPassword) {
+            undoStack.clear()
+            undoEditorKey = null
+            return
+        }
+        val key = editorIdentity(node)
+        if (undoEditorKey != key) {
+            undoStack.clear()
+            undoEditorKey = key
+        }
+        if (undoStack.lastOrNull()?.first == text) return
+        if (undoStack.size >= MAX_UNDO_STACK) {
+            undoStack.removeFirst()
+        }
+        undoStack.addLast(text to cursor)
+    }
+
+    private fun setNodeSelection(node: AccessibilityNodeInfo, start: Int, end: Int) {
+        val selArgs = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+    }
+
+    private fun setNodeTextAndCursor(node: AccessibilityNodeInfo, updated: String, cursor: Int): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+        }
+        if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return false
+        }
+        val clamped = cursor.coerceIn(0, updated.length)
+        setNodeSelection(node, clamped, clamped)
+        return true
+    }
+
     private fun injectTextIntoFocusedNode(text: String) {
         val node = findEditableFocus() ?: return
         try {
@@ -381,16 +561,8 @@ class MeshHarborAccessibilityService : AccessibilityService() {
                 val selStart = node.textSelectionStart.takeIf { it in 0..existing.length } ?: existing.length
                 val selEnd = node.textSelectionEnd.takeIf { it in selStart..existing.length } ?: selStart
                 val updated = existing.substring(0, selStart) + text + existing.substring(selEnd)
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
-                }
-                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    val newCursor = (selStart + text.length).coerceAtMost(updated.length)
-                    val selArgs = Bundle().apply {
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
-                    }
-                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                if (setNodeTextAndCursor(node, updated, selStart + text.length)) {
+                    pushUndoSnapshot(node, existing, selStart)
                     return
                 }
             }
@@ -410,12 +582,15 @@ class MeshHarborAccessibilityService : AccessibilityService() {
     private fun handleSpecialKeyOnFocusedNode(code: Int, mods: Int) {
         val node = findEditableFocus() ?: return
         try {
+            val existing = node.text?.toString().orEmpty()
+            val selStart = node.textSelectionStart.takeIf { it in 0..existing.length } ?: existing.length
+            val selEnd = node.textSelectionEnd.takeIf { it in selStart..existing.length } ?: selStart
+            val hasShift = (mods and MOD_SHIFT) != 0
+            val hasCtrl = (mods and MOD_CTRL) != 0
+
             when {
                 code == HID_BACKSPACE -> {
-                    val existing = node.text?.toString().orEmpty()
                     if (existing.isEmpty()) return
-                    val selStart = node.textSelectionStart.takeIf { it in 0..existing.length } ?: existing.length
-                    val selEnd = node.textSelectionEnd.takeIf { it in selStart..existing.length } ?: selStart
                     val updated: String
                     val newCursor: Int
                     if (selEnd > selStart) {
@@ -427,15 +602,125 @@ class MeshHarborAccessibilityService : AccessibilityService() {
                     } else {
                         return
                     }
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+                    if (setNodeTextAndCursor(node, updated, newCursor)) {
+                        pushUndoSnapshot(node, existing, selStart)
                     }
-                    if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                        val selArgs = Bundle().apply {
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
+                }
+                code == HID_DELETE -> {
+                    if (existing.isEmpty()) return
+                    val updated: String
+                    if (selEnd > selStart) {
+                        updated = existing.removeRange(selStart, selEnd)
+                    } else if (selStart < existing.length) {
+                        updated = existing.removeRange(selStart, selStart + 1)
+                    } else {
+                        return
+                    }
+                    if (setNodeTextAndCursor(node, updated, selStart)) {
+                        pushUndoSnapshot(node, existing, selStart)
+                    }
+                }
+                code == HID_HOME -> {
+                    val lineStart = if (selStart > 0) {
+                        existing.lastIndexOf('\n', selStart - 1).let { if (it >= 0) it + 1 else 0 }
+                    } else {
+                        0
+                    }
+                    if (hasShift) {
+                        setNodeSelection(node, lineStart, selEnd)
+                    } else {
+                        setNodeSelection(node, lineStart, lineStart)
+                    }
+                }
+                code == HID_LEFT -> {
+                    if (existing.isNotEmpty() || selStart > 0) {
+                        val next = when {
+                            hasShift -> (selStart - 1).coerceAtLeast(0)
+                            selEnd > selStart -> selStart
+                            else -> (selStart - 1).coerceAtLeast(0)
                         }
-                        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                        setNodeSelection(node, next, if (hasShift) selEnd else next)
+                    } else {
+                        val args = Bundle().apply {
+                            putInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                                AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER,
+                            )
+                            putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, hasShift)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, args)
+                    }
+                }
+                code == HID_RIGHT -> {
+                    if (existing.isNotEmpty()) {
+                        val next = when {
+                            hasShift -> (selEnd + 1).coerceAtMost(existing.length)
+                            selEnd > selStart -> selEnd
+                            else -> (selEnd + 1).coerceAtMost(existing.length)
+                        }
+                        setNodeSelection(node, if (hasShift) selStart else next, next)
+                    } else {
+                        val args = Bundle().apply {
+                            putInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                                AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER,
+                            )
+                            putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, hasShift)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY, args)
+                    }
+                }
+                code == HID_UP -> {
+                    val curLineStart = if (selStart > 0) {
+                        existing.lastIndexOf('\n', selStart - 1).let { if (it >= 0) it + 1 else 0 }
+                    } else {
+                        0
+                    }
+                    if (curLineStart > 0) {
+                        val col = selStart - curLineStart
+                        val prevLineEnd = curLineStart - 1
+                        val prevLineStart = if (prevLineEnd > 0) {
+                            existing.lastIndexOf('\n', prevLineEnd - 1).let { if (it >= 0) it + 1 else 0 }
+                        } else {
+                            0
+                        }
+                        val target = (prevLineStart + col).coerceAtMost(prevLineEnd)
+                        setNodeSelection(node, target, if (hasShift) selEnd else target)
+                    } else {
+                        val args = Bundle().apply {
+                            putInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                                AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE,
+                            )
+                            putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, hasShift)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, args)
+                    }
+                }
+                code == HID_DOWN -> {
+                    val curLineStart = if (selStart > 0) {
+                        existing.lastIndexOf('\n', selStart - 1).let { if (it >= 0) it + 1 else 0 }
+                    } else {
+                        0
+                    }
+                    val nextNl = existing.indexOf('\n', selEnd)
+                    if (nextNl >= 0) {
+                        val col = selEnd - curLineStart
+                        val nextLineStart = nextNl + 1
+                        val nextLineEnd = existing.indexOf('\n', nextLineStart).let {
+                            if (it >= 0) it else existing.length
+                        }
+                        val target = (nextLineStart + col).coerceAtMost(nextLineEnd)
+                        setNodeSelection(node, if (hasShift) selStart else target, target)
+                    } else {
+                        val args = Bundle().apply {
+                            putInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT,
+                                AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE,
+                            )
+                            putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, hasShift)
+                        }
+                        node.performAction(AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY, args)
                     }
                 }
                 code == HID_ENTER -> {
@@ -445,19 +730,36 @@ class MeshHarborAccessibilityService : AccessibilityService() {
                     }
                     injectTextIntoFocusedNode("\n")
                 }
-                (mods and MOD_CTRL) != 0 && code == HID_V -> {
-                    node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                hasCtrl && code == HID_X -> {
+                    if (node.performAction(AccessibilityNodeInfo.ACTION_CUT)) {
+                        pushUndoSnapshot(node, existing, selStart)
+                    }
                 }
-                (mods and MOD_CTRL) != 0 && code == HID_C -> {
+                hasCtrl && code == HID_Z -> {
+                    if (!node.isEditable || node.isPassword) {
+                        undoStack.clear()
+                        undoEditorKey = null
+                    } else {
+                        val key = editorIdentity(node)
+                        if (undoEditorKey != key) {
+                            undoStack.clear()
+                            undoEditorKey = key
+                        } else if (undoStack.isNotEmpty()) {
+                            val (prevText, prevCursor) = undoStack.removeLast()
+                            setNodeTextAndCursor(node, prevText, prevCursor)
+                        }
+                    }
+                }
+                hasCtrl && code == HID_V -> {
+                    if (node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                        pushUndoSnapshot(node, existing, selStart)
+                    }
+                }
+                hasCtrl && code == HID_C -> {
                     node.performAction(AccessibilityNodeInfo.ACTION_COPY)
                 }
-                (mods and MOD_CTRL) != 0 && code == HID_A -> {
-                    val len = node.text?.length ?: 0
-                    val selArgs = Bundle().apply {
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
-                    }
-                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                hasCtrl && code == HID_A -> {
+                    setNodeSelection(node, 0, existing.length)
                 }
             }
         } finally {

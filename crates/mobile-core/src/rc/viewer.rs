@@ -15,6 +15,7 @@
 //!   native Android `MediaCodec` / iOS `VideoToolbox` frame callback.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
@@ -38,6 +39,7 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -57,9 +59,138 @@ use crate::types::{AnnotateCommand, RcViewerConfig};
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_CREATED_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PENDING_ICE: usize = 64;
+const WS_OUT_CHANNEL_CAPACITY: usize = 128;
 const MIN_PLI_INTERVAL: Duration = Duration::from_millis(500);
-const INITIAL_PLI_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
-const STALL_PLI_TIMEOUT: Duration = Duration::from_secs(3);
+const PLI_RETRY_BASE: Duration = Duration::from_millis(1000);
+const PLI_RETRY_MAX: Duration = Duration::from_millis(4000);
+
+/// Buffers local trickled `rc:ice` messages until `rc:sdp.offer` has actually been
+/// enqueued on the signaling WebSocket, preventing the remote host from dropping
+/// early ICE candidates that arrive before the offer.
+enum LocalIceGate {
+    Buffering(Vec<String>),
+    Released,
+}
+
+type SharedLocalIceGate = Arc<SyncMutex<LocalIceGate>>;
+
+fn enqueue_or_buffer_viewer_ice(
+    gate: &SyncMutex<LocalIceGate>,
+    ice_msg: String,
+    ws_out_tx: &mpsc::Sender<String>,
+) -> Option<String> {
+    let mut guard = gate.lock();
+    match &mut *guard {
+        LocalIceGate::Buffering(queue) => {
+            if queue.len() < MAX_PENDING_ICE {
+                queue.push(ice_msg);
+            }
+            None
+        }
+        LocalIceGate::Released => match ws_out_tx.try_send(ice_msg) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(unsent)) => Some(unsent),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        },
+    }
+}
+
+fn emit_offer_and_flush_viewer_ice(
+    gate: &SyncMutex<LocalIceGate>,
+    offer_msg: String,
+    ws_out_tx: &mpsc::Sender<String>,
+) {
+    let mut guard = gate.lock();
+    let _ = ws_out_tx.try_send(offer_msg);
+    if let LocalIceGate::Buffering(queue) = &mut *guard {
+        for cand_msg in queue.drain(..) {
+            let _ = ws_out_tx.try_send(cand_msg);
+        }
+    }
+    *guard = LocalIceGate::Released;
+}
+
+/// Coalesced keyframe (PLI + `rc:keyframe`) recovery scheduler.
+///
+/// Never sends idle periodic PLIs once a clean IDR has been received on a healthy
+/// stationary desktop (`next_due() == None`). Only sends on explicit recovery
+/// triggers: startup until first clean IDR, RTP reference loss / damaged AU,
+/// or explicit native decoder / app `request_keyframe` calls.
+#[derive(Debug)]
+struct PliScheduler {
+    awaiting_idr: bool,
+    pending_send: bool,
+    last_sent: Option<Instant>,
+    retry_delay: Duration,
+}
+
+impl PliScheduler {
+    fn new_startup() -> Self {
+        Self {
+            awaiting_idr: true,
+            pending_send: true,
+            last_sent: None,
+            retry_delay: PLI_RETRY_BASE,
+        }
+    }
+
+    fn on_rtp_loss(&mut self) {
+        if !self.awaiting_idr {
+            self.awaiting_idr = true;
+            self.pending_send = true;
+            self.retry_delay = PLI_RETRY_BASE;
+        }
+    }
+
+    fn on_explicit_request(&mut self) {
+        self.awaiting_idr = true;
+        self.pending_send = true;
+        self.retry_delay = PLI_RETRY_BASE;
+    }
+
+    fn on_clean_idr(&mut self) {
+        self.awaiting_idr = false;
+        self.pending_send = false;
+        self.retry_delay = PLI_RETRY_BASE;
+    }
+
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        if !self.awaiting_idr && !self.pending_send {
+            return None;
+        }
+        if self.pending_send {
+            return Some(match self.last_sent {
+                None => now,
+                Some(prev) => (prev + MIN_PLI_INTERVAL).max(now),
+            });
+        }
+        Some(match self.last_sent {
+            None => now,
+            Some(prev) => prev + self.retry_delay,
+        })
+    }
+
+    fn should_send_now(&self, now: Instant) -> bool {
+        self.next_due(now).is_some_and(|due| now >= due)
+    }
+
+    fn mark_sent(&mut self, now: Instant) {
+        if self.pending_send {
+            self.pending_send = false;
+        } else if self.awaiting_idr {
+            self.retry_delay = (self.retry_delay * 2).min(PLI_RETRY_MAX);
+        }
+        self.last_sent = Some(now);
+    }
+}
+
+fn build_viewer_rtc_config(ice_servers: &[IceServer]) -> RTCConfiguration {
+    RTCConfiguration {
+        ice_servers: map_ice_servers(ice_servers),
+        bundle_policy: RTCBundlePolicy::MaxBundle,
+        ..Default::default()
+    }
+}
 
 /// Viewer frame callback signature: `(annexb_access_unit, pts_us, is_keyframe)`.
 pub type ViewerFrameCb = Arc<dyn Fn(&[u8], u64, bool) + Send + Sync>;
@@ -119,15 +250,31 @@ struct RunningViewer {
 /// Shared viewer runtime state held inside `RcManager`.
 pub(crate) struct ViewerController {
     control_dc: Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    active: Arc<AtomicBool>,
+    keyframe_req_tx: watch::Sender<u64>,
     running: AsyncMutex<Option<RunningViewer>>,
 }
 
 impl ViewerController {
     pub(crate) fn new() -> Self {
+        let (keyframe_req_tx, _) = watch::channel(0u64);
         Self {
             control_dc: Arc::new(SyncMutex::new(None)),
+            active: Arc::new(AtomicBool::new(false)),
+            keyframe_req_tx,
             running: AsyncMutex::new(None),
         }
+    }
+
+    /// Trigger a coalesced keyframe request (RTCP PLI + `rc:keyframe`) on the active viewer.
+    /// Non-blocking and safe to invoke from native decoder/UI callbacks.
+    pub(crate) fn request_keyframe(&self) -> bool {
+        if !self.active.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.keyframe_req_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        true
     }
 
     pub(crate) async fn start(
@@ -236,9 +383,13 @@ impl ViewerController {
         );
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(64);
+        let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(WS_OUT_CHANNEL_CAPACITY);
         let control_dc_slot = self.control_dc.clone();
+        let active_flag = self.active.clone();
+        let keyframe_req_rx = self.keyframe_req_tx.subscribe();
         let sid_for_loop = session_id.clone();
+
+        active_flag.store(true, Ordering::SeqCst);
 
         let task = tokio::spawn(async move {
             let mut active_peer: Option<ActiveViewerPeer> = None;
@@ -283,6 +434,7 @@ impl ViewerController {
                                     &event_cb,
                                     &frame_cb_slot,
                                     &control_dc_slot,
+                                    &keyframe_req_rx,
                                     &mut active_peer,
                                     &mut early_ice,
                                     &mut ended_emitted,
@@ -309,6 +461,7 @@ impl ViewerController {
                 }
             }
 
+            active_flag.store(false, Ordering::SeqCst);
             *control_dc_slot.lock() = None;
             if let Some(peer) = active_peer.take() {
                 peer.shutdown().await;
@@ -332,6 +485,7 @@ impl ViewerController {
     }
 
     pub(crate) async fn stop(&self) {
+        self.active.store(false, Ordering::SeqCst);
         let prev = self.running.lock().await.take();
         *self.control_dc.lock() = None;
         if let Some(viewer) = prev {
@@ -372,6 +526,7 @@ async fn handle_viewer_server_msg(
     event_cb: &Arc<dyn Fn(String) + Send + Sync>,
     frame_cb_slot: &Arc<SyncMutex<Option<ViewerFrameCb>>>,
     control_dc_slot: &Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    keyframe_req_rx: &watch::Receiver<u64>,
     active_peer: &mut Option<ActiveViewerPeer>,
     early_ice: &mut Vec<RTCIceCandidateInit>,
     ended_emitted: &mut bool,
@@ -430,10 +585,11 @@ async fn handle_viewer_server_msg(
                 event_cb.clone(),
                 frame_cb_slot.clone(),
                 control_dc_slot.clone(),
+                keyframe_req_rx.clone(),
             )
             .await
             {
-                Ok((mut peer, offer_sdp)) => {
+                Ok((mut peer, offer_sdp, local_ice_gate)) => {
                     peer.pending_ice.append(early_ice);
                     *active_peer = Some(peer);
                     let offer_msg = serde_json::json!({
@@ -442,7 +598,8 @@ async fn handle_viewer_server_msg(
                         "sdp": offer_sdp,
                     });
                     if let Ok(txt) = serde_json::to_string(&offer_msg) {
-                        let _ = ws_out_tx.send(txt).await;
+                        // Emit `rc:sdp.offer` FIRST, then release buffered local `rc:ice` candidates in FIFO order.
+                        emit_offer_and_flush_viewer_ice(&local_ice_gate, txt, ws_out_tx);
                     }
                     false
                 }
@@ -586,7 +743,8 @@ async fn build_viewer_peer(
     event_cb: Arc<dyn Fn(String) + Send + Sync>,
     frame_cb_slot: Arc<SyncMutex<Option<ViewerFrameCb>>>,
     control_dc_slot: Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
-) -> Result<(ActiveViewerPeer, String)> {
+    keyframe_req_rx: watch::Receiver<u64>,
+) -> Result<(ActiveViewerPeer, String, SharedLocalIceGate)> {
     let mut engine = MediaEngine::default();
     engine
         .register_default_codecs()
@@ -600,10 +758,7 @@ async fn build_viewer_peer(
         .with_interceptor_registry(registry)
         .build();
 
-    let rtc_cfg = RTCConfiguration {
-        ice_servers: map_ice_servers(ice_servers),
-        ..Default::default()
-    };
+    let rtc_cfg = build_viewer_rtc_config(ice_servers);
 
     let pc = Arc::new(
         api.new_peer_connection(rtc_cfg)
@@ -669,16 +824,23 @@ async fn build_viewer_peer(
 
     let (peer_shutdown_tx, peer_shutdown_rx) = watch::channel(false);
 
-    // 4. Trickle local ICE candidates to signaling server (never emit empty `sdpMid: ""`).
+    // 4. Trickle local ICE candidates to signaling server:
+    //    - Never emit empty `sdpMid: ""`.
+    //    - Buffer outgoing `rc:ice` candidates until `rc:sdp.offer` has actually been emitted,
+    //      then flush queued candidates in FIFO order.
     let resolved_mid = Arc::new(SyncMutex::new("0".to_string()));
+    let local_ice_gate: SharedLocalIceGate =
+        Arc::new(SyncMutex::new(LocalIceGate::Buffering(Vec::new())));
     {
         let ws_tx = ws_out_tx.clone();
         let sid = session_id.clone();
         let mid_slot = resolved_mid.clone();
+        let ice_gate = local_ice_gate.clone();
         pc.on_ice_candidate(Box::new(move |cand: Option<RTCIceCandidate>| {
             let ws_tx = ws_tx.clone();
             let sid = sid.clone();
             let mid_slot = mid_slot.clone();
+            let ice_gate = ice_gate.clone();
             Box::pin(async move {
                 let Some(c) = cand else { return };
                 let Ok(raw_json) = c.to_json() else { return };
@@ -692,8 +854,11 @@ async fn build_viewer_peer(
                     "session_id": sid,
                     "candidate": candidate,
                 });
-                if let Ok(txt) = serde_json::to_string(&msg) {
-                    let _ = ws_tx.send(txt).await;
+                if let Ok(txt) = serde_json::to_string(&msg)
+                    && let Some(overflow_txt) =
+                        enqueue_or_buffer_viewer_ice(&ice_gate, txt, &ws_tx)
+                {
+                    let _ = ws_tx.send(overflow_txt).await;
                 }
             })
         }));
@@ -739,11 +904,13 @@ async fn build_viewer_peer(
         let frame_slot = frame_cb_slot.clone();
         let control_slot = control_dc_slot.clone();
         let shutdown_base = peer_shutdown_rx.clone();
+        let kf_rx_base = keyframe_req_rx;
         pc.on_track(Box::new(move |track: Arc<TrackRemote>, _receiver, _tr| {
             let pc_weak = pc_weak.clone();
             let frame_slot = frame_slot.clone();
             let control_slot = control_slot.clone();
             let shutdown_rx = shutdown_base.clone();
+            let kf_rx = kf_rx_base.clone();
             Box::pin(async move {
                 match track.kind() {
                     RTPCodecType::Video => {
@@ -752,6 +919,7 @@ async fn build_viewer_peer(
                             pc_weak,
                             frame_slot,
                             control_slot,
+                            kf_rx,
                             shutdown_rx,
                         ));
                     }
@@ -782,6 +950,7 @@ async fn build_viewer_peer(
             peer_shutdown_tx,
         },
         offer_sdp,
+        local_ice_gate,
     ))
 }
 
@@ -806,27 +975,76 @@ async fn send_viewer_keyframe_request(
     }
 }
 
+async fn handle_depacketize_outcome(
+    outcome: crate::rc::h264_rtp::DepacketizeOutcome,
+    pli: &mut PliScheduler,
+    pc_weak: &std::sync::Weak<RTCPeerConnection>,
+    control_dc_slot: &Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    media_ssrc: u32,
+    frame_cb_slot: &Arc<SyncMutex<Option<ViewerFrameCb>>>,
+    now: Instant,
+) {
+    if !outcome.frames.is_empty() {
+        let cb = frame_cb_slot.lock().clone();
+        for frame in outcome.frames {
+            if frame.is_keyframe {
+                pli.on_clean_idr();
+            }
+            if let Some(cb) = cb.as_ref() {
+                (cb)(&frame.annexb, frame.pts_us, frame.is_keyframe);
+            }
+        }
+    }
+    if outcome.request_keyframe {
+        pli.on_rtp_loss();
+        if pli.should_send_now(now) {
+            pli.mark_sent(now);
+            send_viewer_keyframe_request(pc_weak, control_dc_slot, media_ssrc).await;
+        }
+    }
+}
+
 async fn run_viewer_video_track(
     track: Arc<TrackRemote>,
     pc_weak: std::sync::Weak<RTCPeerConnection>,
     frame_cb_slot: Arc<SyncMutex<Option<ViewerFrameCb>>>,
     control_dc_slot: Arc<SyncMutex<Option<Arc<RTCDataChannel>>>>,
+    mut keyframe_req_rx: watch::Receiver<u64>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let media_ssrc = track.ssrc();
     let mut depacketizer = H264Depacketizer::new();
-    let mut got_keyframe = false;
-    let mut last_frame_at = Instant::now();
+    // Gate startup delta frames until the first clean IDR (with SPS+PPS) arrives.
+    depacketizer.require_idr();
+    let mut pli = PliScheduler::new_startup();
+    // Mark current explicit-request generation as seen before entering the loop.
+    let _ = keyframe_req_rx.borrow_and_update();
 
     // Ask immediately for an IDR when the video track attaches.
-    send_viewer_keyframe_request(&pc_weak, &control_dc_slot, media_ssrc).await;
-    let mut last_pli = Instant::now();
-
-    let mut pli_tick = tokio::time::interval(INITIAL_PLI_RETRY_INTERVAL);
-    pli_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    pli_tick.tick().await;
+    let start_now = Instant::now();
+    if pli.should_send_now(start_now) {
+        pli.mark_sent(start_now);
+        send_viewer_keyframe_request(&pc_weak, &control_dc_slot, media_ssrc).await;
+    }
 
     loop {
+        let now = Instant::now();
+        let reorder_deadline = depacketizer.next_reorder_deadline();
+        let pli_deadline = pli.next_due(now);
+
+        let reorder_sleep = async {
+            match reorder_deadline {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let pli_sleep = async {
+            match pli_deadline {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -834,38 +1052,53 @@ async fn run_viewer_video_track(
                     break;
                 }
             }
-            _ = pli_tick.tick() => {
-                let now = Instant::now();
-                let needs_initial_idr = !got_keyframe;
-                let stalled = now.duration_since(last_frame_at) >= STALL_PLI_TIMEOUT;
-                if (needs_initial_idr || stalled) && now.duration_since(last_pli) >= MIN_PLI_INTERVAL {
-                    last_pli = now;
+            changed = keyframe_req_rx.changed() => {
+                if changed.is_ok() {
+                    let _ = keyframe_req_rx.borrow_and_update();
+                    pli.on_explicit_request();
+                    let t = Instant::now();
+                    if pli.should_send_now(t) {
+                        pli.mark_sent(t);
+                        send_viewer_keyframe_request(&pc_weak, &control_dc_slot, media_ssrc).await;
+                    }
+                }
+            }
+            _ = reorder_sleep => {
+                let t = Instant::now();
+                let outcome = depacketizer.flush_expired(t);
+                handle_depacketize_outcome(
+                    outcome,
+                    &mut pli,
+                    &pc_weak,
+                    &control_dc_slot,
+                    media_ssrc,
+                    &frame_cb_slot,
+                    t,
+                )
+                .await;
+            }
+            _ = pli_sleep => {
+                let t = Instant::now();
+                if pli.should_send_now(t) {
+                    pli.mark_sent(t);
                     send_viewer_keyframe_request(&pc_weak, &control_dc_slot, media_ssrc).await;
                 }
             }
             res = track.read_rtp() => {
                 match res {
                     Ok((pkt, _attrs)) => {
-                        let outcome = depacketizer.push_rtp(&pkt);
-                        if outcome.request_keyframe {
-                            let now = Instant::now();
-                            if now.duration_since(last_pli) >= MIN_PLI_INTERVAL {
-                                last_pli = now;
-                                send_viewer_keyframe_request(&pc_weak, &control_dc_slot, media_ssrc).await;
-                            }
-                        }
-                        if !outcome.frames.is_empty() {
-                            last_frame_at = Instant::now();
-                            let cb = frame_cb_slot.lock().clone();
-                            for frame in outcome.frames {
-                                if frame.is_keyframe {
-                                    got_keyframe = true;
-                                }
-                                if let Some(cb) = cb.as_ref() {
-                                    (cb)(&frame.annexb, frame.pts_us, frame.is_keyframe);
-                                }
-                            }
-                        }
+                        let t = Instant::now();
+                        let outcome = depacketizer.push_rtp_at(&pkt, t);
+                        handle_depacketize_outcome(
+                            outcome,
+                            &mut pli,
+                            &pc_weak,
+                            &control_dc_slot,
+                            media_ssrc,
+                            &frame_cb_slot,
+                            t,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         trace!(%e, "rc viewer: video RTP track ended");
@@ -988,5 +1221,186 @@ mod tests {
             url,
             "wss://www.itachi.fans/meshharbor/ws?token=tok%2B123&role=user&tid=tid-abc"
         );
+    }
+
+    #[test]
+    fn viewer_rtc_config_enforces_max_bundle() {
+        let cfg = build_viewer_rtc_config(&[]);
+        assert_eq!(cfg.bundle_policy, RTCBundlePolicy::MaxBundle);
+    }
+
+    #[tokio::test]
+    async fn trickle_ice_candidates_buffer_until_sdp_offer_emitted_then_flush_in_order() {
+        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(WS_OUT_CHANNEL_CAPACITY);
+        let gate = Arc::new(SyncMutex::new(LocalIceGate::Buffering(Vec::new())));
+
+        // Candidates gathered during `set_local_description` MUST NOT hit WS before offer.
+        let c1 = r#"{"t":"rc:ice","session_id":"s1","candidate":{"candidate":"cand-1"}}"#.to_string();
+        let c2 = r#"{"t":"rc:ice","session_id":"s1","candidate":{"candidate":"cand-2"}}"#.to_string();
+        assert!(enqueue_or_buffer_viewer_ice(&gate, c1.clone(), &ws_tx).is_none());
+        assert!(enqueue_or_buffer_viewer_ice(&gate, c2.clone(), &ws_tx).is_none());
+        assert!(ws_rx.try_recv().is_err(), "ICE must be held until rc:sdp.offer is sent");
+
+        // Emit offer and release buffered candidates atomically in FIFO order.
+        let offer = r#"{"t":"rc:sdp.offer","session_id":"s1","sdp":"v=0"}"#.to_string();
+        emit_offer_and_flush_viewer_ice(&gate, offer.clone(), &ws_tx);
+
+        // Subsequent candidate sends immediately after release.
+        let c3 = r#"{"t":"rc:ice","session_id":"s1","candidate":{"candidate":"cand-3"}}"#.to_string();
+        assert!(enqueue_or_buffer_viewer_ice(&gate, c3.clone(), &ws_tx).is_none());
+
+        assert_eq!(ws_rx.recv().await.as_deref(), Some(offer.as_str()));
+        assert_eq!(ws_rx.recv().await.as_deref(), Some(c1.as_str()));
+        assert_eq!(ws_rx.recv().await.as_deref(), Some(c2.as_str()));
+        assert_eq!(ws_rx.recv().await.as_deref(), Some(c3.as_str()));
+    }
+
+    #[tokio::test]
+    async fn build_viewer_peer_holds_local_ice_until_offer_flush() {
+        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(WS_OUT_CHANNEL_CAPACITY);
+        let event_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+        let frame_slot = Arc::new(SyncMutex::new(None));
+        let control_slot = Arc::new(SyncMutex::new(None));
+        let (_kf_tx, kf_rx) = watch::channel(0u64);
+
+        let (peer, offer_sdp, ice_gate) = build_viewer_peer(
+            "sess-viewer-ice".into(),
+            false,
+            &[],
+            ws_tx.clone(),
+            event_cb,
+            frame_slot,
+            control_slot,
+            kf_rx,
+        )
+        .await
+        .expect("build_viewer_peer");
+
+        // Give ICE gatherer a brief window to fire `on_ice_candidate` before offer flush.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "no rc:ice may be emitted to WS prior to rc:sdp.offer"
+        );
+
+        let offer_msg = serde_json::json!({
+            "t": "rc:sdp.offer",
+            "session_id": "sess-viewer-ice",
+            "sdp": offer_sdp,
+        })
+        .to_string();
+        emit_offer_and_flush_viewer_ice(&ice_gate, offer_msg, &ws_tx);
+
+        let first = ws_rx.recv().await.expect("first WS message");
+        let first_val: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first_val["t"], "rc:sdp.offer");
+
+        peer.shutdown().await;
+    }
+
+    #[test]
+    fn pli_scheduler_suppresses_idle_spam_and_coalesces_explicit_keyframe_requests() {
+        let t0 = Instant::now();
+        let mut sched = PliScheduler::new_startup();
+
+        // 1. Startup sends immediately, then retries with backoff until clean IDR arrives.
+        assert!(sched.should_send_now(t0));
+        sched.mark_sent(t0);
+        assert_eq!(sched.next_due(t0), Some(t0 + Duration::from_millis(1000)));
+        assert!(!sched.should_send_now(t0 + Duration::from_millis(900)));
+        assert!(sched.should_send_now(t0 + Duration::from_millis(1000)));
+        sched.mark_sent(t0 + Duration::from_millis(1000));
+        assert_eq!(
+            sched.next_due(t0 + Duration::from_millis(1000)),
+            Some(t0 + Duration::from_millis(3000))
+        );
+
+        // 2. Clean IDR arrives -> idle stationary desktop produces ZERO PLIs forever!
+        sched.on_clean_idr();
+        assert_eq!(sched.next_due(t0 + Duration::from_millis(1200)), None);
+        assert_eq!(sched.next_due(t0 + Duration::from_secs(10)), None);
+        assert_eq!(sched.next_due(t0 + Duration::from_secs(3600)), None);
+
+        // 3. Explicit request_keyframe fires immediately once cooldown passed,
+        //    and rapid bursts within 500 ms are coalesced to a single delayed send.
+        let t1 = t0 + Duration::from_secs(10);
+        sched.on_explicit_request();
+        assert!(sched.should_send_now(t1));
+        sched.mark_sent(t1);
+
+        // Burst of 3 explicit triggers inside 500 ms cooldown -> single coalesced due time at t1 + 500 ms.
+        sched.on_explicit_request();
+        sched.on_explicit_request();
+        sched.on_explicit_request();
+        assert!(!sched.should_send_now(t1 + Duration::from_millis(200)));
+        assert_eq!(
+            sched.next_due(t1 + Duration::from_millis(200)),
+            Some(t1 + MIN_PLI_INTERVAL)
+        );
+        assert!(sched.should_send_now(t1 + MIN_PLI_INTERVAL));
+        sched.mark_sent(t1 + MIN_PLI_INTERVAL);
+
+        // Clean IDR cancels any further retries.
+        sched.on_clean_idr();
+        assert_eq!(sched.next_due(t1 + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn pli_scheduler_preserves_backoff_when_gated_deltas_arrive_while_awaiting_idr() {
+        let t0 = Instant::now();
+        let mut sched = PliScheduler::new_startup();
+        sched.on_clean_idr();
+        assert_eq!(sched.next_due(t0), None);
+
+        // Transition into loss arms immediate PLI with 1s base retry.
+        sched.on_rtp_loss();
+        assert!(sched.should_send_now(t0));
+        sched.mark_sent(t0);
+        assert_eq!(sched.next_due(t0), Some(t0 + Duration::from_millis(1000)));
+
+        // Repeated gated delta frames arriving at 30fps while awaiting IDR MUST NOT reassert
+        // `pending_send` or collapse the retry schedule down to MIN_PLI_INTERVAL (500ms).
+        for step in 1..=25 {
+            let ts = t0 + Duration::from_millis(step * 33);
+            sched.on_rtp_loss();
+            assert!(
+                !sched.should_send_now(ts),
+                "gated delta at +{}ms must not fire early PLI",
+                step * 33
+            );
+            assert_eq!(sched.next_due(ts), Some(t0 + Duration::from_millis(1000)));
+        }
+
+        // Retry #1 fires at +1000ms and doubles backoff to 2000ms (next due at +3000ms).
+        let t1 = t0 + Duration::from_millis(1000);
+        assert!(sched.should_send_now(t1));
+        sched.mark_sent(t1);
+        sched.on_rtp_loss(); // Another gated delta must not defeat 2000ms backoff.
+        assert_eq!(sched.next_due(t1 + Duration::from_millis(500)), Some(t1 + Duration::from_millis(2000)));
+        assert!(!sched.should_send_now(t1 + Duration::from_millis(1999)));
+
+        // Retry #2 fires at +3000ms and doubles backoff to 4000ms (capped at PLI_RETRY_MAX).
+        let t2 = t1 + Duration::from_millis(2000);
+        assert!(sched.should_send_now(t2));
+        sched.mark_sent(t2);
+        sched.on_rtp_loss();
+        assert_eq!(sched.next_due(t2 + Duration::from_millis(500)), Some(t2 + PLI_RETRY_MAX));
+
+        // Explicit user/decoder request STILL re-arms immediate send (coalesced to 500ms).
+        sched.on_explicit_request();
+        assert_eq!(
+            sched.next_due(t2 + Duration::from_millis(100)),
+            Some(t2 + MIN_PLI_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn viewer_controller_request_keyframe_returns_false_when_idle() {
+        let ctrl = ViewerController::new();
+        assert!(!ctrl.request_keyframe());
+        ctrl.active.store(true, Ordering::SeqCst);
+        let mut rx = ctrl.keyframe_req_tx.subscribe();
+        assert!(ctrl.request_keyframe());
+        assert_eq!(*rx.borrow_and_update(), 1);
     }
 }

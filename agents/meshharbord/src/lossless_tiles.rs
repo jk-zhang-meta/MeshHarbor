@@ -25,7 +25,10 @@
 //!   [bytes; payload_len]
 //! ```
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::capture::{Damage, DirtyRect, Frame, PixelFormat};
 
 /// Tile edge dimension in pixels.
 pub const TILE_SIZE: usize = 64;
@@ -70,9 +73,17 @@ pub struct TileRefiner {
     stride: usize,
     /// Monotonic generation bumped on geometry/stride changes to fence stale commits.
     generation: u64,
-    /// Latest captured BGRA frame snapshot (retained only for active desktop size).
-    last_bgra: Vec<u8>,
-    /// FNV-1a hashes of each 64×64 tile in `last_bgra`.
+    /// Latest active BGRA frame snapshot retained zero-copy until `STILL_THRESHOLD`
+    /// elapses; hashed lazily on settle instead of memcpy+hashing every motion frame.
+    pending_frame: Option<Arc<Frame>>,
+    /// Materialized BGRA frame whose `cur_hashes` are up to date for tile extraction.
+    settled_frame: Option<Arc<Frame>>,
+    /// Accumulated dirty tile flags from active frames' `Damage::Tracked` rects.
+    pending_dirty_tiles: Vec<bool>,
+    /// True when any active frame arrived with `Damage::Unknown` or geometry reset,
+    /// forcing a full tile-grid hash pass once stillness arrives.
+    pending_full_dirty: bool,
+    /// FNV-1a hashes of each 64×64 tile in `settled_frame`.
     cur_hashes: Vec<u64>,
     /// Hashes already delivered losslessly for the settled screen state.
     settled_hashes: Vec<u64>,
@@ -84,9 +95,11 @@ pub struct TileRefiner {
     next_cursor: usize,
     /// Last instant capture changed or motion/input interrupted stillness.
     last_activity: Option<Instant>,
-    /// Set by external motion/input to suppress emitting stale tiles until a
-    /// fresh settled observation arrives or cooldown elapses.
+    /// Set by external motion/input to suppress emitting tiles until `STILL_THRESHOLD`
+    /// has elapsed without new activity.
     motion_pending: bool,
+    /// Number of deferred tile-hash passes executed (diagnostic / test seam).
+    hash_passes: u64,
 }
 
 impl Default for TileRefiner {
@@ -104,7 +117,10 @@ impl TileRefiner {
             rows: 0,
             stride: 0,
             generation: 0,
-            last_bgra: Vec::new(),
+            pending_frame: None,
+            settled_frame: None,
+            pending_dirty_tiles: Vec::new(),
+            pending_full_dirty: false,
             cur_hashes: Vec::new(),
             settled_hashes: Vec::new(),
             dirty: Vec::new(),
@@ -112,6 +128,7 @@ impl TileRefiner {
             next_cursor: 0,
             last_activity: None,
             motion_pending: false,
+            hash_passes: 0,
         }
     }
 
@@ -128,13 +145,228 @@ impl TileRefiner {
 
     /// Number of tiles currently awaiting lossless refinement.
     pub fn pending_tile_count(&self) -> usize {
-        self.dirty.iter().filter(|&&d| d).count()
+        if self.pending_frame.is_some() && self.pending_full_dirty {
+            return self.dirty.len();
+        }
+        self.dirty
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &d)| d || self.pending_dirty_tiles.get(idx).copied().unwrap_or(false))
+            .count()
     }
 
-    /// Feed a newly captured BGRA frame into the tile refiner.
+    /// Number of tile-hashing passes executed so far (zero during active motion).
+    pub fn hash_passes(&self) -> u64 {
+        self.hash_passes
+    }
+
+    /// True when an un-hashed zero-copy frame snapshot is waiting for stillness.
+    pub fn has_pending_snapshot(&self) -> bool {
+        self.pending_frame.is_some()
+    }
+
+    fn reset_geometry(&mut self, width: usize, height: usize, stride: usize, now: Instant) {
+        let cols = width.div_ceil(TILE_SIZE);
+        let rows = height.div_ceil(TILE_SIZE);
+        let tile_count = cols * rows;
+        self.width = width;
+        self.height = height;
+        self.cols = cols;
+        self.rows = rows;
+        self.stride = stride;
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_frame = None;
+        self.settled_frame = None;
+        self.pending_dirty_tiles.clear();
+        self.pending_dirty_tiles.resize(tile_count, false);
+        self.pending_full_dirty = true;
+        self.cur_hashes.clear();
+        self.cur_hashes.resize(tile_count, 0);
+        self.settled_hashes.clear();
+        self.settled_hashes.resize(tile_count, u64::MAX);
+        self.dirty.clear();
+        self.dirty.resize(tile_count, true);
+        self.in_flight.clear();
+        self.in_flight.resize(tile_count, false);
+        self.next_cursor = 0;
+        self.last_activity = Some(now);
+    }
+
+    fn mark_dirty_rects(&mut self, rects: &[DirtyRect]) {
+        for r in rects {
+            let x0 = (r.x as usize).min(self.width);
+            let y0 = (r.y as usize).min(self.height);
+            let x1 = (r.x as usize).saturating_add(r.w as usize).min(self.width);
+            let y1 = (r.y as usize).saturating_add(r.h as usize).min(self.height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let tx0 = x0 / TILE_SIZE;
+            let ty0 = y0 / TILE_SIZE;
+            let tx1 = (x1 - 1) / TILE_SIZE;
+            let ty1 = (y1 - 1) / TILE_SIZE;
+            for ty in ty0..=ty1.min(self.rows.saturating_sub(1)) {
+                for tx in tx0..=tx1.min(self.cols.saturating_sub(1)) {
+                    let idx = ty * self.cols + tx;
+                    if let Some(slot) = self.pending_dirty_tiles.get_mut(idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record a newly captured BGRA `Arc<Frame>` zero-copy without synchronous
+    /// memcpy or per-frame tile hashing.
     ///
-    /// When `is_motion` is true (or tile hashes changed relative to the last
-    /// observed frame), the 200 ms stillness timer restarts cleanly.
+    /// Dirty regions from `frame.damage` are accumulated (`Damage::Unknown`
+    /// marks the full grid dirty) and tile hashing runs lazily in
+    /// [`Self::finalize_pending_if_settled`] only after [`STILL_THRESHOLD`]
+    /// (200 ms) of stillness.
+    pub fn observe_frame(&mut self, frame: Arc<Frame>, is_motion: bool, now: Instant) {
+        self.observe_frame_inner(frame, is_motion, false, now);
+    }
+
+    /// Record a newly captured BGRA `Arc<Frame>` whose post-encode content was
+    /// quiet (e.g. tiny delta on an always-returning capture backend without
+    /// XDamage, where `frame.damage` is always `Damage::Unknown`).
+    ///
+    /// Retains the latest frame zero-copy while a pending snapshot or recent
+    /// motion/input is waiting to settle, without resetting `last_activity` so
+    /// [`STILL_THRESHOLD`] can still be reached; avoids re-dirtying an already
+    /// settled static screen on every subsequent quiet tick.
+    pub fn observe_quiet_frame(&mut self, frame: Arc<Frame>, now: Instant) {
+        self.observe_frame_inner(frame, false, true, now);
+    }
+
+    fn observe_frame_inner(
+        &mut self,
+        frame: Arc<Frame>,
+        is_motion: bool,
+        is_quiet_content: bool,
+        now: Instant,
+    ) {
+        if frame.pixel_format != PixelFormat::Bgra {
+            return;
+        }
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let stride = frame.stride as usize;
+        if width == 0 || height == 0 || stride < width * 4 || frame.data.len() < height * stride {
+            return;
+        }
+
+        let geom_changed = self.width != width || self.height != height || self.stride != stride;
+        if geom_changed {
+            self.reset_geometry(width, height, stride, now);
+        }
+
+        let has_damage = match &frame.damage {
+            Damage::Unknown => {
+                if is_quiet_content && !is_motion && !geom_changed {
+                    if self.settled_frame.is_none()
+                        || self.pending_frame.is_some()
+                        || self.motion_pending
+                    {
+                        self.pending_full_dirty = true;
+                        self.pending_frame = Some(frame);
+                    }
+                    if self.last_activity.is_none() {
+                        self.last_activity = Some(now);
+                    }
+                    return;
+                }
+                self.pending_full_dirty = true;
+                true
+            }
+            Damage::Tracked(rects) if rects.is_empty() => {
+                if self.settled_frame.is_none() && self.pending_frame.is_none() {
+                    self.pending_full_dirty = true;
+                }
+                false
+            }
+            Damage::Tracked(rects) => {
+                if !self.pending_full_dirty {
+                    self.mark_dirty_rects(rects);
+                }
+                true
+            }
+        };
+
+        self.pending_frame = Some(frame);
+        if is_motion || geom_changed || has_damage || self.last_activity.is_none() {
+            self.last_activity = Some(now);
+        }
+        self.motion_pending = is_motion;
+    }
+
+    /// Hash accumulated dirty tiles of the deferred `pending_frame` snapshot.
+    /// Returns `true` if any tile hash changed relative to the previous state.
+    fn materialize_pending(&mut self) -> bool {
+        let Some(frame) = self.pending_frame.take() else {
+            return false;
+        };
+        let full = self.pending_full_dirty || self.settled_frame.is_none();
+        self.pending_full_dirty = false;
+        let mut any_changed = false;
+        for ty in 0..self.rows {
+            for tx in 0..self.cols {
+                let idx = ty * self.cols + tx;
+                if !full && !self.pending_dirty_tiles[idx] {
+                    continue;
+                }
+                self.pending_dirty_tiles[idx] = false;
+                let h = hash_bgra_tile(
+                    &frame.data,
+                    self.width,
+                    self.height,
+                    self.stride,
+                    tx * TILE_SIZE,
+                    ty * TILE_SIZE,
+                );
+                if self.cur_hashes[idx] != h {
+                    self.cur_hashes[idx] = h;
+                    any_changed = true;
+                }
+                self.dirty[idx] = self.cur_hashes[idx] != self.settled_hashes[idx];
+            }
+        }
+        self.pending_dirty_tiles.fill(false);
+        self.settled_frame = Some(frame);
+        self.hash_passes = self.hash_passes.saturating_add(1);
+        any_changed
+    }
+
+    /// Finalize any deferred frame snapshot once [`STILL_THRESHOLD`] (200 ms)
+    /// has elapsed since the last motion/input/damage activity.
+    ///
+    /// Crucial for damage-driven capture (XDamage/DXGI/WGC): once the screen
+    /// becomes static, no further frames arrive, so the pump's idle tick MUST
+    /// flush the pending snapshot here so lossless tile refinement still runs.
+    pub fn finalize_pending_if_settled(&mut self, now: Instant) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let Some(settled_since) = self.last_activity else {
+            return false;
+        };
+        if now.saturating_duration_since(settled_since) < STILL_THRESHOLD {
+            return false;
+        }
+        // Stillness cooldown has elapsed without new motion or input.
+        self.motion_pending = false;
+        if self.pending_frame.is_some() {
+            self.materialize_pending();
+            return true;
+        }
+        false
+    }
+
+    /// Feed a newly captured BGRA slice into the tile refiner (legacy/test API).
+    ///
+    /// Production DC pumps should use [`Self::observe_frame`] for zero-copy
+    /// `Arc<Frame>` retention and deferred hashing. When `is_motion` is true
+    /// this also defers hashing until [`STILL_THRESHOLD`] elapses.
     pub fn observe_bgra(
         &mut self,
         bgra: &[u8],
@@ -147,59 +379,35 @@ impl TileRefiner {
         if width == 0 || height == 0 || stride < width * 4 || bgra.len() < height * stride {
             return;
         }
-
-        let cols = width.div_ceil(TILE_SIZE);
-        let rows = height.div_ceil(TILE_SIZE);
-        let tile_count = cols * rows;
-
-        if self.width != width || self.height != height || self.stride != stride {
-            self.width = width;
-            self.height = height;
-            self.cols = cols;
-            self.rows = rows;
-            self.stride = stride;
-            self.generation = self.generation.wrapping_add(1);
-            self.cur_hashes.resize(tile_count, 0);
-            self.settled_hashes.clear();
-            self.settled_hashes.resize(tile_count, u64::MAX);
-            self.dirty.clear();
-            self.dirty.resize(tile_count, true);
-            self.in_flight.clear();
-            self.in_flight.resize(tile_count, false);
-            self.next_cursor = 0;
-            self.last_activity = Some(now);
-        }
-
         let needed = height * stride;
-        self.last_bgra.resize(needed, 0);
-        self.last_bgra[..needed].copy_from_slice(&bgra[..needed]);
-
-        let mut any_changed = false;
-        for ty in 0..rows {
-            for tx in 0..cols {
-                let idx = ty * cols + tx;
-                let h = hash_bgra_tile(
-                    &self.last_bgra,
-                    width,
-                    height,
-                    stride,
-                    tx * TILE_SIZE,
-                    ty * TILE_SIZE,
-                );
-                if self.cur_hashes[idx] != h {
-                    self.cur_hashes[idx] = h;
-                    any_changed = true;
-                }
-                self.dirty[idx] = self.cur_hashes[idx] != self.settled_hashes[idx];
-            }
+        let frame = Arc::new(Frame {
+            width: width as u32,
+            height: height as u32,
+            stride: stride as u32,
+            pixel_format: PixelFormat::Bgra,
+            data: bgra[..needed].to_vec(),
+            monotonic_us: 0,
+            monitor: 0,
+            damage: Damage::Unknown,
+            source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
+        });
+        if is_motion {
+            self.observe_frame(frame, true, now);
+            return;
         }
-
-        if is_motion || any_changed {
-            self.last_activity = Some(now);
-        } else if self.last_activity.is_none() {
+        let geom_changed = self.width != width || self.height != height || self.stride != stride;
+        if geom_changed {
+            self.reset_geometry(width, height, stride, now);
+        }
+        self.pending_full_dirty = true;
+        self.pending_frame = Some(frame);
+        let any_changed = self.materialize_pending();
+        if geom_changed || any_changed || self.last_activity.is_none() {
             self.last_activity = Some(now);
         }
-        self.motion_pending = is_motion;
+        self.motion_pending = false;
     }
 
     /// Poll for a progressive batch of lossless 64×64 tiles without committing
@@ -212,13 +420,18 @@ impl TileRefiner {
         max_bytes: usize,
         now: Instant,
     ) -> Option<StagedTileBatch> {
-        if self.motion_pending || self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 {
             return None;
         }
         let settled_since = self.last_activity?;
         if now.saturating_duration_since(settled_since) < STILL_THRESHOLD {
             return None;
         }
+        self.finalize_pending_if_settled(now);
+        if self.motion_pending {
+            return None;
+        }
+        let settled_bgra = &self.settled_frame.as_ref()?.data;
         let total = self.dirty.len();
         if total == 0 || !self.dirty.iter().zip(self.in_flight.iter()).any(|(&d, &f)| d && !f) {
             return None;
@@ -244,7 +457,7 @@ impl TileRefiner {
             let w = (self.width - x).min(TILE_SIZE);
             let h = (self.height - y).min(TILE_SIZE);
 
-            extract_bgra_tile_as_rgba(&self.last_bgra, self.stride, x, y, w, h, &mut rgba_scratch);
+            extract_bgra_tile_as_rgba(settled_bgra, self.stride, x, y, w, h, &mut rgba_scratch);
             let (codec, bytes) = compress_rgba_or_raw(&rgba_scratch);
             let wire_tile_len = 13 + bytes.len(); // x(2)+y(2)+w(2)+h(2)+codec(1)+len(4)+data
 
@@ -867,5 +1080,194 @@ mod tests {
             .expect("retry batch after rollback");
         refiner.commit_batch(&staged_retry.commit);
         assert_eq!(refiner.pending_tile_count(), 0);
+    }
+
+    #[test]
+    fn observe_frame_defers_hashing_on_motion_and_finalizes_on_idle_after_still_threshold() {
+        let mut refiner = TileRefiner::new();
+        let t0 = Instant::now();
+        let make_frame = |b: u8, damage: Damage| {
+            Arc::new(Frame {
+                width: 128,
+                height: 64,
+                stride: 128 * 4,
+                pixel_format: PixelFormat::Bgra,
+                data: make_solid_bgra(128, 64, b, 20, 30),
+                monotonic_us: 0,
+                monitor: 0,
+                damage,
+                source: None,
+                move_rects: Vec::new(),
+                gpu_surface: None,
+            })
+        };
+
+        // Feed multiple active motion frames — ZERO hashing must run during motion.
+        refiner.observe_frame(make_frame(10, Damage::Unknown), true, t0);
+        refiner.observe_frame(
+            make_frame(20, Damage::Unknown),
+            true,
+            t0 + Duration::from_millis(33),
+        );
+        refiner.observe_frame(
+            make_frame(30, Damage::Unknown),
+            true,
+            t0 + Duration::from_millis(66),
+        );
+        assert_eq!(
+            refiner.hash_passes(),
+            0,
+            "motion frames must not trigger synchronous tile hashing"
+        );
+        assert!(refiner.has_pending_snapshot());
+
+        // Before 200 ms stillness after the last motion frame: still deferred.
+        assert!(refiner
+            .poll_staged_refinement(5, DEFAULT_MAX_BYTES_PER_TICK, t0 + Duration::from_millis(260))
+            .is_none());
+        assert_eq!(refiner.hash_passes(), 0);
+
+        // XDamage edge case: no further frames arrive once the screen stops moving!
+        // Idle tick after STILL_THRESHOLD (200 ms after t0+66ms = t0+266ms) MUST
+        // finalize the pending Arc<Frame> snapshot and emit both crisp tiles.
+        let staged = refiner
+            .poll_staged_refinement(5, DEFAULT_MAX_BYTES_PER_TICK, t0 + Duration::from_millis(270))
+            .expect("idle tick after STILL_THRESHOLD must finalize pending motion snapshot");
+        assert_eq!(refiner.hash_passes(), 1);
+        assert!(!refiner.has_pending_snapshot());
+        let (seq, tiles) = parse_tiles_payload(&staged.payload).unwrap();
+        assert_eq!(seq, 5);
+        assert_eq!(tiles.len(), 2);
+        refiner.commit_batch(&staged.commit);
+        assert_eq!(refiner.pending_tile_count(), 0);
+
+        // Subsequent tracked damage touching only tile (64..128, 0..64) hashes
+        // lazily on settle and emits ONLY that single tile.
+        let t_edit = t0 + Duration::from_millis(600);
+        let mut edited = make_solid_bgra(128, 64, 30, 20, 30);
+        edited[64 * 4] = 99; // pixel (64, 0) in tile 1
+        let tracked_frame = Arc::new(Frame {
+            width: 128,
+            height: 64,
+            stride: 128 * 4,
+            pixel_format: PixelFormat::Bgra,
+            data: edited,
+            monotonic_us: 0,
+            monitor: 0,
+            damage: Damage::Tracked(vec![DirtyRect {
+                x: 64,
+                y: 0,
+                w: 8,
+                h: 8,
+            }]),
+            source: None,
+            move_rects: Vec::new(),
+            gpu_surface: None,
+        });
+        refiner.observe_frame(tracked_frame, false, t_edit);
+        assert_eq!(refiner.hash_passes(), 1, "still deferred before 200ms");
+        let staged2 = refiner
+            .poll_staged_refinement(
+                6,
+                DEFAULT_MAX_BYTES_PER_TICK,
+                t_edit + Duration::from_millis(210),
+            )
+            .expect("tracked tile emitted after settle");
+        assert_eq!(refiner.hash_passes(), 2);
+        let (_, tiles2) = parse_tiles_payload(&staged2.payload).unwrap();
+        assert_eq!(tiles2.len(), 1);
+        assert_eq!((tiles2[0].x, tiles2[0].y), (64, 0));
+    }
+
+    #[test]
+    fn continuous_unknown_damage_quiet_frames_settle_and_emit_lossless_tiles() {
+        let mut refiner = TileRefiner::new();
+        let t0 = Instant::now();
+        let make_unknown = |bgra: Vec<u8>| {
+            Arc::new(Frame {
+                width: 128,
+                height: 64,
+                stride: 128 * 4,
+                pixel_format: PixelFormat::Bgra,
+                data: bgra,
+                monotonic_us: 0,
+                monitor: 0,
+                damage: Damage::Unknown,
+                source: None,
+                move_rects: Vec::new(),
+                gpu_surface: None,
+            })
+        };
+
+        // Active motion frames on a non-XDamage backend (`Damage::Unknown`).
+        refiner.observe_frame(make_unknown(make_solid_bgra(128, 64, 10, 20, 30)), true, t0);
+        refiner.observe_frame(
+            make_unknown(make_solid_bgra(128, 64, 25, 20, 30)),
+            true,
+            t0 + Duration::from_millis(33),
+        );
+        assert_eq!(refiner.hash_passes(), 0);
+
+        // Motion stops, but the always-returning backend continues delivering
+        // `Damage::Unknown` frames every 33 ms (flagged quiet by small deltas).
+        let static_bgra = make_solid_bgra(128, 64, 25, 20, 30);
+        for step in 2..=7 {
+            let now = t0 + Duration::from_millis(step * 33); // 66..=231 ms (< 233 ms)
+            refiner.observe_quiet_frame(make_unknown(static_bgra.clone()), now);
+            assert!(
+                !refiner.finalize_pending_if_settled(now),
+                "must not settle before STILL_THRESHOLD (step {step})"
+            );
+            assert!(refiner
+                .poll_staged_refinement(10, DEFAULT_MAX_BYTES_PER_TICK, now)
+                .is_none());
+        }
+        assert_eq!(refiner.hash_passes(), 0);
+
+        // At t0 + 240 ms (207 ms after last motion at t0 + 33 ms), a quiet tick
+        // settles and emits lossless tiles even while `Damage::Unknown` frames keep arriving.
+        let t_settled = t0 + Duration::from_millis(240);
+        refiner.observe_quiet_frame(make_unknown(static_bgra.clone()), t_settled);
+        assert!(refiner.finalize_pending_if_settled(t_settled));
+        assert_eq!(refiner.hash_passes(), 1);
+        let staged = refiner
+            .poll_staged_refinement(10, DEFAULT_MAX_BYTES_PER_TICK, t_settled)
+            .expect("quiet tick after STILL_THRESHOLD must emit lossless tiles");
+        let (seq, tiles) = parse_tiles_payload(&staged.payload).unwrap();
+        assert_eq!(seq, 10);
+        assert_eq!(tiles.len(), 2);
+        refiner.commit_batch(&staged.commit);
+        assert_eq!(refiner.pending_tile_count(), 0);
+
+        // Further quiet `Damage::Unknown` frames on the unchanged screen must NOT
+        // re-dirty or re-hash at 30/60 fps.
+        for step in 1..=5 {
+            let now = t_settled + Duration::from_millis(step * 33);
+            refiner.observe_quiet_frame(make_unknown(static_bgra.clone()), now);
+            assert!(!refiner.finalize_pending_if_settled(now));
+            assert!(refiner
+                .poll_staged_refinement(10, DEFAULT_MAX_BYTES_PER_TICK, now)
+                .is_none());
+        }
+        assert_eq!(refiner.hash_passes(), 1);
+
+        // Remote input followed by a tiny-delta pixel edit (only tile 1 changed)
+        // on a `Damage::Unknown` backend still settles and emits ONLY tile 1.
+        let t_input = t_settled + Duration::from_millis(300);
+        refiner.on_motion_or_input(t_input);
+        let mut edited = static_bgra;
+        edited[64 * 4] = 200; // pixel (64, 0) in tile 1
+        refiner.observe_quiet_frame(make_unknown(edited.clone()), t_input + Duration::from_millis(33));
+        assert_eq!(refiner.hash_passes(), 1);
+
+        let t_input_settled = t_input + Duration::from_millis(210);
+        refiner.observe_quiet_frame(make_unknown(edited), t_input_settled);
+        let staged2 = refiner
+            .poll_staged_refinement(11, DEFAULT_MAX_BYTES_PER_TICK, t_input_settled)
+            .expect("single changed tile emitted after input settles");
+        assert_eq!(refiner.hash_passes(), 2);
+        let (_, tiles2) = parse_tiles_payload(&staged2.payload).unwrap();
+        assert_eq!(tiles2.len(), 1);
+        assert_eq!((tiles2[0].x, tiles2[0].y), (64, 0));
     }
 }

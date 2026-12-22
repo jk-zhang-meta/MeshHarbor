@@ -112,6 +112,9 @@ const props = defineProps<{
   scrollY?: number
   /** A Mac host whose viewer sends Ctrl as Cmd (FR-13). */
   ctrlIsCmd?: boolean
+  /** Incremented by `useRemoteControl.releaseHeldInputs()` so on-screen touch
+   *  controls / macros / stick rAF release in lockstep with host key/button release. */
+  releaseEpoch?: number
 }>()
 
 const driver = createControlsDriver(props.sink)
@@ -273,6 +276,10 @@ function onVisibility() {
 
 // A new preset starts with nothing held.
 watch(() => props.preset.id, releaseAll)
+// Sync touch/mouse/macro state whenever `useRemoteControl` invokes `releaseHeldInputs()`.
+watch(() => props.releaseEpoch, () => {
+  releaseAll()
+})
 
 onMounted(() => {
   window.addEventListener('blur', releaseAll)

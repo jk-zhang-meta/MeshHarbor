@@ -41,18 +41,49 @@
 //! DC / OS / tokio types, unit-tested on the default build; the worker
 //! layer executes plans against the real injector and the DC stashes.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshharbor_id::ObjectId;
 use webrtc::data_channel::RTCDataChannel;
 
-use super::{Button, InputMsg};
+use super::{Button, InputMsg, TouchPhase, WheelMode};
 
 /// HID usage codes for the 8 modifier keys (L/R Ctrl, Shift, Alt, Meta) —
 /// the set the cross-session fence releases.
 pub const MODIFIER_CODES: std::ops::RangeInclusive<u32> = 0xe0..=0xe7;
+
+/// Maximum number of HID codes accepted from a viewer `Heartbeat.held_keys`
+/// snapshot so malformed payloads cannot loop or allocate excessively.
+pub const MAX_HEARTBEAT_HELD_KEYS: usize = 64;
+
+/// Maximum number of distinct keys tracked as simultaneously held per session
+/// so a hostile viewer cannot bloat `SessCore.held` with arbitrary key codes.
+pub const MAX_TRACKED_HELD_KEYS: usize = 64;
+
+/// Bounded FIFO capacity for stateful input events (`Key`, `KeyText`,
+/// `MouseButton`, `MousePress`, `MouseRelease`, `Touch`, `Sas`, `Heartbeat`).
+const STATEFUL_QUEUE_CAP: usize = 512;
+
+/// Reserved tail slots inside [`STATEFUL_QUEUE_CAP`] exclusively for release
+/// events (`Key { down: false }`, `MouseButton { down: false }`,
+/// `MouseRelease`, `Touch { End | Cancel }`) and `Heartbeat`.
+const STATEFUL_RELEASE_RESERVE: usize = 64;
+
+/// Strict hard ceiling on `PendingQueues.stateful` so unique release floods
+/// cannot cause unbounded memory growth or O(N^2) lock contention.
+const STATEFUL_QUEUE_HARD_CAP: usize = STATEFUL_QUEUE_CAP + STATEFUL_RELEASE_RESERVE;
+
+/// Worker wakeup interval while any session holds at least one key or button.
+pub const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Deadman timeout for v7.22+ viewers reporting `held_keys` heartbeats.
+pub const HELD_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Emergency deadman timeout for legacy v7.21 viewers that never report
+/// `held_keys` heartbeats.
+pub const LEGACY_HOLD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A floor request against a holder who has produced no input for this
 /// long is auto-granted (walk-away takeover); an ACTIVE holder keeps the
@@ -131,6 +162,51 @@ struct SessCore {
     tenant_id: String,
     held: HashSet<Held>,
     last_input: Instant,
+    /// Latest accepted input event OR heartbeat from this session (drives the
+    /// legacy deadman watchdog without interrupting active holds).
+    last_activity: Instant,
+    /// Per-session generation fence bumped on `ReleaseHeld`, `Close`,
+    /// floor-loss, and admin takeover. Any queued event stamped `< input_gen`
+    /// is discarded so an older `KeyDown` can never execute after a release.
+    input_gen: u64,
+    /// True once this session has reported `Heartbeat { held_keys: Some(_) }`.
+    has_reported_held_keys: bool,
+    /// Timestamp of the most recent `Heartbeat { held_keys: Some(_) }`.
+    last_held_heartbeat: Option<Instant>,
+    /// Timestamp when this session transitioned from 0 held keys to >=1 held
+    /// keys (anchors the 4s watchdog when a previously idle v7.22 viewer starts
+    /// holding a fresh key).
+    key_hold_since: Option<Instant>,
+}
+
+impl SessCore {
+    fn has_held_key(&self) -> bool {
+        self.held.iter().any(|h| matches!(h, Held::Key(_)))
+    }
+
+    fn held_key_count(&self) -> usize {
+        self.held
+            .iter()
+            .filter(|h| matches!(h, Held::Key(_)))
+            .count()
+    }
+
+    fn refresh_key_hold_since(&mut self, now: Instant) {
+        if self.has_held_key() {
+            if self.key_hold_since.is_none() {
+                self.key_hold_since = Some(now);
+            }
+        } else {
+            self.key_hold_since = None;
+        }
+    }
+
+    fn clear_held(&mut self) -> Vec<InputMsg> {
+        self.key_hold_since = None;
+        let r: Vec<InputMsg> = self.held.iter().map(Held::release_msg).collect();
+        self.held.clear();
+        r
+    }
 }
 
 /// FR-92 — why a session may not switch keep-busy on or off. (An org's
@@ -299,6 +375,11 @@ impl ArbiterState {
                 tenant_id,
                 held: HashSet::new(),
                 last_input: now,
+                last_activity: now,
+                input_gen: 0,
+                has_reported_held_keys: false,
+                last_held_heartbeat: None,
+                key_hold_since: None,
             },
         );
         if !silent && self.mode == Mode::Exclusive && self.holder.is_none() && can_input {
@@ -360,6 +441,47 @@ impl ArbiterState {
         (core.held.iter().map(Held::release_msg).collect(), notify_normals)
     }
 
+    /// Release all held inputs and advance the generation fence for `session`.
+    fn release_and_fence_session(&mut self, session: ObjectId) -> Vec<InputMsg> {
+        self.sessions
+            .get_mut(&session)
+            .map(|c| {
+                c.input_gen = c.input_gen.saturating_add(1);
+                c.clear_held()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Release all held inputs and advance the generation fence for every
+    /// session other than `keep`.
+    fn release_and_fence_others(&mut self, keep: ObjectId) -> Vec<InputMsg> {
+        let mut releases = Vec::new();
+        for (id, other) in self.sessions.iter_mut() {
+            if *id == keep {
+                continue;
+            }
+            releases.extend(other.clear_held());
+            other.input_gen = other.input_gen.saturating_add(1);
+        }
+        releases
+    }
+
+    /// Clear every active session's tracked held inputs and advance their
+    /// generation fences after the OS backend itself released held state
+    /// (e.g. Linux auto-uinput seat lock).
+    pub fn clear_all_held_and_fence(&mut self) -> usize {
+        let mut cleared = 0usize;
+        for core in self.sessions.values_mut() {
+            if !core.held.is_empty() {
+                cleared += core.held.len();
+                let _ = core.clear_held();
+            }
+            core.input_gen = core.input_gen.saturating_add(1);
+        }
+        self.last_injector = None;
+        cleared
+    }
+
     /// 0.5.0 — Silent admin monitor toggles active control takeover.
     ///
     /// - `active = true`: fences ALL held keys/buttons of every other session
@@ -402,14 +524,7 @@ impl ArbiterState {
             {
                 return (false, Vec::new());
             }
-            let mut releases = Vec::new();
-            for (id, other) in self.sessions.iter_mut() {
-                if *id == session {
-                    continue;
-                }
-                releases.extend(other.held.iter().map(Held::release_msg));
-                other.held.clear();
-            }
+            let releases = self.release_and_fence_others(session);
             self.admin_takeover = Some(session);
             self.last_injector = None;
             (true, releases)
@@ -417,15 +532,7 @@ impl ArbiterState {
             if self.admin_takeover != Some(session) {
                 return (false, Vec::new());
             }
-            let releases = self
-                .sessions
-                .get_mut(&session)
-                .map(|c| {
-                    let r: Vec<InputMsg> = c.held.iter().map(Held::release_msg).collect();
-                    c.held.clear();
-                    r
-                })
-                .unwrap_or_default();
+            let releases = self.release_and_fence_session(session);
             self.admin_takeover = None;
             self.last_injector = None;
             (true, releases)
@@ -448,15 +555,7 @@ impl ArbiterState {
         if !foreign {
             return (false, Vec::new());
         }
-        let releases = self
-            .sessions
-            .get_mut(&admin_id)
-            .map(|c| {
-                let r: Vec<InputMsg> = c.held.iter().map(Held::release_msg).collect();
-                c.held.clear();
-                r
-            })
-            .unwrap_or_default();
+        let releases = self.release_and_fence_session(admin_id);
         self.admin_takeover = None;
         self.last_injector = None;
         (true, releases)
@@ -465,14 +564,135 @@ impl ArbiterState {
     /// Release everything one session holds WITHOUT deregistering it — the
     /// input DC died (browser hiccup) but the session may live on.
     pub fn release_held(&mut self, session: ObjectId) -> Vec<InputMsg> {
+        self.release_and_fence_session(session)
+    }
+
+    /// Worker-side `ReleaseHeld` with an enqueue-stamped generation floor so
+    /// queued events from `< min_gen` are discarded while post-release events
+    /// stamped `>= min_gen` remain valid.
+    pub fn release_held_at_gen(&mut self, session: ObjectId, min_gen: u64) -> Vec<InputMsg> {
         self.sessions
             .get_mut(&session)
             .map(|c| {
-                let r: Vec<InputMsg> = c.held.iter().map(Held::release_msg).collect();
-                c.held.clear();
-                r
+                c.input_gen = c.input_gen.max(min_gen);
+                c.clear_held()
             })
             .unwrap_or_default()
+    }
+
+    /// Advance a session's minimum accepted event generation.
+    pub fn set_session_gen(&mut self, session: ObjectId, min_gen: u64) {
+        if let Some(c) = self.sessions.get_mut(&session) {
+            c.input_gen = c.input_gen.max(min_gen);
+        }
+    }
+
+    /// Whether an event stamped with `event_gen` is still current for `session`.
+    pub fn accepts_gen(&self, session: ObjectId, event_gen: u64) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|c| event_gen >= c.input_gen)
+    }
+
+    /// Reconcile a session's tracked held keys against a viewer `Heartbeat`.
+    ///
+    /// - Updates `last_activity = now` for both legacy (`None`) and upgraded
+    ///   (`Some`) viewers.
+    /// - When `held_keys` is `Some(viewer_keys)`, marks the session as
+    ///   reporting held keys, updates `last_held_heartbeat = Some(now)`, and
+    ///   immediately returns `Key { down: false }` releases for any tracked
+    ///   key missing from the first [`MAX_HEARTBEAT_HELD_KEYS`] entries.
+    ///   Held mouse buttons are untouched by key reconciliation.
+    pub fn reconcile_heartbeat(
+        &mut self,
+        session: ObjectId,
+        held_keys: Option<&[u32]>,
+        now: Instant,
+    ) -> Vec<InputMsg> {
+        let Some(core) = self.sessions.get_mut(&session) else {
+            return Vec::new();
+        };
+        core.last_activity = now;
+        let Some(viewer_keys) = held_keys else {
+            return Vec::new();
+        };
+        core.has_reported_held_keys = true;
+        core.last_held_heartbeat = Some(now);
+        let capped = &viewer_keys[..viewer_keys.len().min(MAX_HEARTBEAT_HELD_KEYS)];
+        let stale: Vec<Held> = core
+            .held
+            .iter()
+            .copied()
+            .filter(|h| matches!(h, Held::Key(code) if !capped.contains(code)))
+            .collect();
+        let mut releases = Vec::with_capacity(stale.len());
+        for h in stale {
+            core.held.remove(&h);
+            releases.push(h.release_msg());
+        }
+        core.refresh_key_hold_since(now);
+        releases
+    }
+
+    /// True when any active session holds at least one key or mouse button.
+    pub fn has_any_held(&self) -> bool {
+        self.sessions.values().any(|c| !c.held.is_empty())
+    }
+
+    /// Deadman watchdog sweep: releases held keys/buttons for sessions whose
+    /// viewer stopped reporting held-key heartbeats (>4 s for v7.22+) or went
+    /// completely silent (>15 s for legacy v7.21 viewers / drags).
+    pub fn expire_stale_holds(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(ObjectId, &'static str, Vec<InputMsg>)> {
+        let mut expired = Vec::new();
+        for (&sid, core) in self.sessions.iter_mut() {
+            if core.held.is_empty() {
+                core.key_hold_since = None;
+                continue;
+            }
+            if core.has_reported_held_keys && core.has_held_key() {
+                let anchor = core
+                    .last_held_heartbeat
+                    .into_iter()
+                    .chain(core.key_hold_since)
+                    .max()
+                    .unwrap_or(core.last_activity);
+                if now.saturating_duration_since(anchor) > HELD_HEARTBEAT_TIMEOUT {
+                    let releases = if now.saturating_duration_since(core.last_activity)
+                        > HELD_HEARTBEAT_TIMEOUT
+                    {
+                        core.clear_held()
+                    } else {
+                        let keys: Vec<Held> = core
+                            .held
+                            .iter()
+                            .copied()
+                            .filter(|h| matches!(h, Held::Key(_)))
+                            .collect();
+                        let mut rel = Vec::with_capacity(keys.len());
+                        for k in keys {
+                            core.held.remove(&k);
+                            rel.push(k.release_msg());
+                        }
+                        core.key_hold_since = None;
+                        rel
+                    };
+                    if !releases.is_empty() {
+                        expired.push((sid, "held_heartbeat_timeout", releases));
+                    }
+                    continue;
+                }
+            }
+            if now.saturating_duration_since(core.last_activity) > LEGACY_HOLD_TIMEOUT {
+                let releases = core.clear_held();
+                if !releases.is_empty() {
+                    expired.push((sid, "legacy_inactivity_timeout", releases));
+                }
+            }
+        }
+        expired
     }
 
     /// Decide one event. Tracks held state, applies the exclusive floor,
@@ -493,6 +713,7 @@ impl ArbiterState {
         if !can_input {
             return EventPlan::Deny;
         }
+        let mut pre = Vec::new();
         if let Some(admin_id) = self.admin_takeover {
             let admin_tenant = self
                 .sessions
@@ -528,6 +749,7 @@ impl ArbiterState {
                 if self.holder.is_none() {
                     // No holder yet (e.g. mode toggled with none) — first event wins.
                     self.holder = Some(session);
+                    pre.extend(self.release_and_fence_others(session));
                 }
                 if self.holder != Some(session) {
                     return EventPlan::Deny;
@@ -535,10 +757,22 @@ impl ArbiterState {
             }
         }
 
+        // Bound tracked held keys per session before mutating injector/fence
+        // state so a hostile viewer cannot bloat `SessCore.held` or inject
+        // untracked keys that could remain stuck down on disconnect.
+        if let InputMsg::Key {
+            code, down: true, ..
+        } = msg
+            && let Some(core) = self.sessions.get(&session)
+            && !core.held.contains(&Held::Key(*code))
+            && core.held_key_count() >= MAX_TRACKED_HELD_KEYS
+        {
+            return EventPlan::Deny;
+        }
+
         // Fence: the injecting session changed — release every OTHER
         // session's held MODIFIERS so their chords can't contaminate this
         // event (their own eventual key-ups become OS-level no-ops).
-        let mut pre = Vec::new();
         if self.last_injector != Some(session) {
             for (id, core) in self.sessions.iter_mut() {
                 if *id == session {
@@ -554,6 +788,7 @@ impl ArbiterState {
                     core.held.remove(&m);
                     pre.push(m.release_msg());
                 }
+                core.refresh_key_hold_since(now);
             }
             self.last_injector = Some(session);
         }
@@ -561,6 +796,7 @@ impl ArbiterState {
         // Held-state tracking for THIS session.
         if let Some(core) = self.sessions.get_mut(&session) {
             core.last_input = now;
+            core.last_activity = now;
             match msg {
                 InputMsg::Key { code, down, .. } => {
                     if *down {
@@ -568,6 +804,7 @@ impl ArbiterState {
                     } else {
                         core.held.remove(&Held::Key(*code));
                     }
+                    core.refresh_key_hold_since(now);
                 }
                 InputMsg::MouseButton { btn, down, .. } => {
                     if *down {
@@ -626,17 +863,12 @@ impl ArbiterState {
                     .map(|c| now.duration_since(c.last_input) >= IDLE_TAKEOVER)
                     .unwrap_or(true);
                 if idle {
-                    let releases = self
-                        .sessions
-                        .get_mut(&h)
-                        .map(|c| {
-                            let r: Vec<InputMsg> = c.held.iter().map(Held::release_msg).collect();
-                            c.held.clear();
-                            r
-                        })
-                        .unwrap_or_default();
+                    let releases = self.release_and_fence_session(h);
                     self.holder = Some(session);
                     self.pending_request = None;
+                    if self.last_injector == Some(h) {
+                        self.last_injector = None;
+                    }
                     (true, releases)
                 } else {
                     // FR-27 — REMEMBER the refusal. Dropping it on the floor
@@ -671,17 +903,12 @@ impl ArbiterState {
             self.pending_request = None;
             return (false, Vec::new());
         }
-        let releases = self
-            .sessions
-            .get_mut(&holder)
-            .map(|c| {
-                let r: Vec<InputMsg> = c.held.iter().map(Held::release_msg).collect();
-                c.held.clear();
-                r
-            })
-            .unwrap_or_default();
+        let releases = self.release_and_fence_session(holder);
         self.holder = Some(to);
         self.pending_request = None;
+        if self.last_injector == Some(holder) {
+            self.last_injector = None;
+        }
         (true, releases)
     }
 
@@ -698,12 +925,13 @@ impl ArbiterState {
         false
     }
 
-    /// In-session mode toggle (INPUT-granted sessions only). Returns whether
-    /// the mode actually changed. Flipping to exclusive makes the toggling
-    /// session the holder; flipping to free clears the floor.
-    pub fn set_mode(&mut self, session: ObjectId, mode: Mode) -> bool {
+    /// In-session mode toggle (INPUT-granted sessions only). Returns
+    /// `(changed, releases)` — flipping to exclusive makes the toggling
+    /// session the holder and releases + fences every other session's held
+    /// keys/buttons; flipping to free clears the floor.
+    pub fn set_mode(&mut self, session: ObjectId, mode: Mode) -> (bool, Vec<InputMsg>) {
         if self.admin_takeover.is_some() || self.is_silent(session) {
-            return false;
+            return (false, Vec::new());
         }
         if !self
             .sessions
@@ -711,21 +939,30 @@ impl ArbiterState {
             .map(|c| c.can_input)
             .unwrap_or(false)
         {
-            return false;
+            return (false, Vec::new());
         }
         self.mode_seeded = true;
         if self.mode == mode {
-            return false;
+            return (false, Vec::new());
         }
         self.mode = mode;
-        self.holder = match mode {
-            Mode::Exclusive => Some(session),
-            Mode::Free => None,
+        let releases = match mode {
+            Mode::Exclusive => {
+                self.holder = Some(session);
+                if self.last_injector != Some(session) {
+                    self.last_injector = None;
+                }
+                self.release_and_fence_others(session)
+            }
+            Mode::Free => {
+                self.holder = None;
+                Vec::new()
+            }
         };
         // Either direction settles the floor, so nothing can still be waiting
         // for it: exclusive just handed it to the toggler, free abolished it.
         self.pending_request = None;
-        true
+        (true, releases)
     }
 
     /// FR-92 — is any session holding a mouse button? A keep-busy move
@@ -805,6 +1042,7 @@ enum Cmd {
         mode_hint: Option<Mode>,
         control: DcStash,
         cursor: DcStash,
+        input_gen: u64,
     },
     SetAdminTakeover {
         session: ObjectId,
@@ -812,9 +1050,11 @@ enum Cmd {
     },
     Close {
         session: ObjectId,
+        min_gen: u64,
     },
     ReleaseHeld {
         session: ObjectId,
+        min_gen: u64,
     },
     /// P6 field fix — a session's control DC just OPENED. Registration
     /// happens at `AgentPeer::new`, before any DC exists, so the join-time
@@ -823,10 +1063,6 @@ enum Cmd {
     /// could not render the Request-control button). Re-broadcast now.
     ControlReady {
         session: ObjectId,
-    },
-    Event {
-        session: ObjectId,
-        msg: InputMsg,
     },
     RequestFloor {
         session: ObjectId,
@@ -865,10 +1101,7 @@ enum Cmd {
         session: ObjectId,
         token: String,
     },
-    /// Lightweight wake nudge on the bounded motion channel when a priority
-    /// control/cleanup command is queued on the unbounded control channel.
-    WakeControl,
-    /// Drain queued input events on `rx` FIRST and then drop the cached OS
+    /// Drain queued input events FIRST and then drop the cached OS
     /// injector (invoked on Linux virtual-desktop teardown so the next VD
     /// generation opens a fresh X11 injector cleanly).
     ResetInjector {
@@ -879,6 +1112,542 @@ enum Cmd {
     VdTargetActivated {
         generation: u64,
     },
+}
+
+struct QueuedEvent {
+    session: ObjectId,
+    input_gen: u64,
+    msg: InputMsg,
+}
+
+struct PendingMove {
+    input_gen: u64,
+    x: f32,
+    y: f32,
+    mon: u8,
+}
+
+struct PendingRel {
+    input_gen: u64,
+    dx: i32,
+    dy: i32,
+}
+
+struct PendingWheel {
+    input_gen: u64,
+    dx: f32,
+    dy: f32,
+    mode: WheelMode,
+}
+
+enum WorkItem {
+    Control(Cmd),
+    Event(QueuedEvent),
+    WatchdogTick,
+}
+
+fn is_release_or_heartbeat(msg: &InputMsg) -> bool {
+    matches!(
+        msg,
+        InputMsg::Key { down: false, .. }
+            | InputMsg::MouseButton { down: false, .. }
+            | InputMsg::MouseRelease { .. }
+            | InputMsg::Touch {
+                phase: TouchPhase::End | TouchPhase::Cancel,
+                ..
+            }
+            | InputMsg::Heartbeat { .. }
+    )
+}
+
+#[derive(Default)]
+struct PendingQueues {
+    control: VecDeque<Cmd>,
+    stateful: VecDeque<QueuedEvent>,
+    /// Exact count of non-release/non-heartbeat events currently inside
+    /// `stateful`, enabling O(1) saturation checks with no scan under floods.
+    non_release_count: usize,
+    /// Sessions that currently have a `Heartbeat` inside `stateful`.
+    queued_heartbeats: HashSet<ObjectId>,
+    /// Coalesced latest absolute pointer position per session.
+    moves: HashMap<ObjectId, PendingMove>,
+    /// Accumulated relative pointer deltas per session.
+    rels: HashMap<ObjectId, PendingRel>,
+    /// Accumulated wheel deltas per session & matching [`WheelMode`].
+    wheels: HashMap<ObjectId, Vec<PendingWheel>>,
+    /// Per-session enqueue generation fence, bumped atomically on `Open`,
+    /// `ReleaseHeld`, `Close`, and synced on floor-loss / takeover.
+    session_gens: HashMap<ObjectId, u64>,
+    motion_rr: u8,
+    closed: bool,
+}
+
+impl PendingQueues {
+    fn push_stateful(&mut self, ev: QueuedEvent) {
+        if matches!(ev.msg, InputMsg::Heartbeat { .. }) {
+            self.queued_heartbeats.insert(ev.session);
+        } else if !is_release_or_heartbeat(&ev.msg) {
+            self.non_release_count += 1;
+        }
+        self.stateful.push_back(ev);
+    }
+
+    fn pop_stateful(&mut self) -> Option<QueuedEvent> {
+        let ev = self.stateful.pop_front()?;
+        if matches!(ev.msg, InputMsg::Heartbeat { .. }) {
+            self.queued_heartbeats.remove(&ev.session);
+        } else if !is_release_or_heartbeat(&ev.msg) {
+            self.non_release_count = self.non_release_count.saturating_sub(1);
+        }
+        Some(ev)
+    }
+
+    fn evict_one_non_release(&mut self) -> bool {
+        if self.non_release_count == 0 {
+            return false;
+        }
+        if let Some(pos) = self
+            .stateful
+            .iter()
+            .position(|ev| !is_release_or_heartbeat(&ev.msg))
+        {
+            self.stateful.remove(pos);
+            self.non_release_count -= 1;
+            return true;
+        }
+        self.non_release_count = 0;
+        false
+    }
+
+    /// Seal any pending coalesced motion for `session` into `stateful` ahead
+    /// of a button/key/touch boundary so causal ordering (`MousePress ->
+    /// MouseRel -> MouseRelease`, `Ctrl↓ -> MouseWheel -> Ctrl↑`) holds,
+    /// without ever growing `stateful` past `max_len`.
+    fn seal_session_motion(&mut self, session: ObjectId, input_gen: u64, max_len: usize) {
+        if self.stateful.len() < max_len
+            && let Some(m) = self.moves.remove(&session)
+            && m.input_gen == input_gen
+        {
+            self.push_stateful(QueuedEvent {
+                session,
+                input_gen: m.input_gen,
+                msg: InputMsg::MouseMove {
+                    x: m.x,
+                    y: m.y,
+                    mon: m.mon,
+                },
+            });
+        }
+        if self.stateful.len() < max_len
+            && let Some(r) = self.rels.remove(&session)
+            && r.input_gen == input_gen
+            && (r.dx != 0 || r.dy != 0)
+        {
+            self.push_stateful(QueuedEvent {
+                session,
+                input_gen: r.input_gen,
+                msg: InputMsg::MouseRel { dx: r.dx, dy: r.dy },
+            });
+        }
+        if self.stateful.len() < max_len
+            && let Some(mut list) = self.wheels.remove(&session)
+        {
+            let mut remaining = Vec::new();
+            for w in list.drain(..) {
+                if w.input_gen != input_gen {
+                    continue;
+                }
+                if self.stateful.len() < max_len {
+                    self.push_stateful(QueuedEvent {
+                        session,
+                        input_gen: w.input_gen,
+                        msg: InputMsg::MouseWheel {
+                            dx: w.dx,
+                            dy: w.dy,
+                            mode: w.mode,
+                        },
+                    });
+                } else {
+                    remaining.push(w);
+                }
+            }
+            if !remaining.is_empty() {
+                self.wheels.insert(session, remaining);
+            }
+        }
+    }
+
+    fn bump_gen_and_clear_motion(&mut self, session: ObjectId) -> u64 {
+        let next = {
+            let entry = self.session_gens.entry(session).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        self.moves.remove(&session);
+        self.rels.remove(&session);
+        self.wheels.remove(&session);
+        next
+    }
+
+    fn push_event(&mut self, session: ObjectId, msg: InputMsg) {
+        let input_gen = self.session_gens.get(&session).copied().unwrap_or(0);
+        let press_cap = STATEFUL_QUEUE_CAP - STATEFUL_RELEASE_RESERVE;
+        match msg {
+            InputMsg::MouseMove { x, y, mon } => {
+                self.moves
+                    .insert(session, PendingMove { input_gen, x, y, mon });
+            }
+            InputMsg::MouseRel { dx, dy } => {
+                self.rels
+                    .entry(session)
+                    .and_modify(|p| {
+                        if p.input_gen != input_gen {
+                            *p = PendingRel { input_gen, dx, dy };
+                        } else {
+                            p.dx = p.dx.saturating_add(dx);
+                            p.dy = p.dy.saturating_add(dy);
+                        }
+                    })
+                    .or_insert(PendingRel { input_gen, dx, dy });
+            }
+            InputMsg::MouseWheel { dx, dy, mode } => {
+                let entry = self.wheels.entry(session).or_default();
+                entry.retain(|w| w.input_gen == input_gen);
+                if let Some(existing) = entry.iter_mut().find(|w| w.mode == mode) {
+                    existing.dx += dx;
+                    existing.dy += dy;
+                } else {
+                    entry.push(PendingWheel {
+                        input_gen,
+                        dx,
+                        dy,
+                        mode,
+                    });
+                }
+            }
+            InputMsg::Heartbeat { .. } => {
+                // O(1) fast path when this session's heartbeat is already at the tail.
+                if let Some(back) = self.stateful.back_mut()
+                    && back.session == session
+                    && matches!(back.msg, InputMsg::Heartbeat { .. })
+                {
+                    back.input_gen = input_gen;
+                    back.msg = msg;
+                    return;
+                }
+                // Keep only the latest heartbeat per session at the tail so
+                // ordering relative to prior key events is preserved and
+                // heartbeats never consume the reserved release headroom.
+                if self.queued_heartbeats.remove(&session)
+                    && let Some(pos) = self.stateful.iter().rposition(|ev| {
+                        ev.session == session && matches!(ev.msg, InputMsg::Heartbeat { .. })
+                    })
+                {
+                    self.stateful.remove(pos);
+                }
+                if self.stateful.len() >= STATEFUL_QUEUE_CAP {
+                    self.evict_one_non_release();
+                }
+                if self.stateful.len() < STATEFUL_QUEUE_HARD_CAP {
+                    self.push_stateful(QueuedEvent {
+                        session,
+                        input_gen,
+                        msg,
+                    });
+                }
+            }
+            other if is_release_or_heartbeat(&other) => {
+                // Seal pending motion ahead of release only while below press_cap
+                // so motion bursts can never crowd out KeyUp/MouseUp headroom.
+                self.seal_session_motion(session, input_gen, press_cap);
+                if self.stateful.len() < STATEFUL_QUEUE_CAP {
+                    self.push_stateful(QueuedEvent {
+                        session,
+                        input_gen,
+                        msg: other,
+                    });
+                } else if self.evict_one_non_release() {
+                    self.push_stateful(QueuedEvent {
+                        session,
+                        input_gen,
+                        msg: other,
+                    });
+                } else if self.stateful.len() < STATEFUL_QUEUE_HARD_CAP {
+                    let dup_tail = self.stateful.back().is_some_and(|ev| {
+                        ev.session == session && ev.input_gen == input_gen && ev.msg == other
+                    });
+                    if !dup_tail {
+                        self.push_stateful(QueuedEvent {
+                            session,
+                            input_gen,
+                            msg: other,
+                        });
+                    }
+                } else {
+                    tracing::debug!(
+                        %session,
+                        queued = self.stateful.len(),
+                        "input arbiter stateful queue hit hard cap — release event dropped"
+                    );
+                }
+            }
+            other => {
+                // Non-release stateful event (KeyDown, KeyText, MouseDown, ...):
+                // drop once only the reserved release slots remain.
+                if self.stateful.len() < press_cap {
+                    self.seal_session_motion(session, input_gen, press_cap - 1);
+                    self.push_stateful(QueuedEvent {
+                        session,
+                        input_gen,
+                        msg: other,
+                    });
+                } else {
+                    tracing::debug!(
+                        %session,
+                        queued = self.stateful.len(),
+                        "input arbiter stateful queue saturated — press/text event dropped to preserve release headroom"
+                    );
+                }
+            }
+        }
+    }
+
+    fn pop_motion(&mut self) -> Option<QueuedEvent> {
+        for _ in 0..3 {
+            let bucket = self.motion_rr % 3;
+            self.motion_rr = (bucket + 1) % 3;
+            match bucket {
+                0 => {
+                    if let Some(&session) = self.moves.keys().next()
+                        && let Some(m) = self.moves.remove(&session)
+                    {
+                        return Some(QueuedEvent {
+                            session,
+                            input_gen: m.input_gen,
+                            msg: InputMsg::MouseMove {
+                                x: m.x,
+                                y: m.y,
+                                mon: m.mon,
+                            },
+                        });
+                    }
+                }
+                1 => {
+                    while let Some(&session) = self.rels.keys().next() {
+                        if let Some(r) = self.rels.remove(&session)
+                            && (r.dx != 0 || r.dy != 0)
+                        {
+                            return Some(QueuedEvent {
+                                session,
+                                input_gen: r.input_gen,
+                                msg: InputMsg::MouseRel { dx: r.dx, dy: r.dy },
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(&session) = self.wheels.keys().next() {
+                        let mut popped = None;
+                        let mut empty = false;
+                        if let Some(list) = self.wheels.get_mut(&session) {
+                            if !list.is_empty() {
+                                popped = Some(list.remove(0));
+                            }
+                            empty = list.is_empty();
+                        }
+                        if empty {
+                            self.wheels.remove(&session);
+                        }
+                        if let Some(w) = popped {
+                            return Some(QueuedEvent {
+                                session,
+                                input_gen: w.input_gen,
+                                msg: InputMsg::MouseWheel {
+                                    dx: w.dx,
+                                    dy: w.dy,
+                                    mode: w.mode,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn pop_next(&mut self) -> Option<WorkItem> {
+        if let Some(cmd) = self.control.pop_front() {
+            return Some(WorkItem::Control(cmd));
+        }
+        if let Some(ev) = self.pop_stateful() {
+            return Some(WorkItem::Event(ev));
+        }
+        self.pop_motion().map(WorkItem::Event)
+    }
+
+    fn drain_all_events(&mut self) -> Vec<QueuedEvent> {
+        let mut out = Vec::with_capacity(
+            self.stateful.len() + self.moves.len() + self.rels.len() + self.wheels.len(),
+        );
+        self.non_release_count = 0;
+        self.queued_heartbeats.clear();
+        out.extend(self.stateful.drain(..));
+        while let Some(ev) = self.pop_motion() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn sync_session_gens(&mut self, state: &ArbiterState) {
+        for (&sid, core) in &state.sessions {
+            let entry = self.session_gens.entry(sid).or_insert(0);
+            if *entry < core.input_gen {
+                *entry = core.input_gen;
+            }
+            if self
+                .moves
+                .get(&sid)
+                .is_some_and(|m| m.input_gen < core.input_gen)
+            {
+                self.moves.remove(&sid);
+            }
+            if self
+                .rels
+                .get(&sid)
+                .is_some_and(|r| r.input_gen < core.input_gen)
+            {
+                self.rels.remove(&sid);
+            }
+            if let Some(list) = self.wheels.get_mut(&sid) {
+                list.retain(|w| w.input_gen >= core.input_gen);
+                if list.is_empty() {
+                    self.wheels.remove(&sid);
+                }
+            }
+        }
+    }
+
+    fn cleanup_closed_session(&mut self, session: ObjectId, min_gen: u64) {
+        if self
+            .session_gens
+            .get(&session)
+            .copied()
+            .is_some_and(|g| g <= min_gen)
+        {
+            self.session_gens.remove(&session);
+        }
+        if self
+            .moves
+            .get(&session)
+            .is_some_and(|m| m.input_gen < min_gen)
+        {
+            self.moves.remove(&session);
+        }
+        if self
+            .rels
+            .get(&session)
+            .is_some_and(|r| r.input_gen < min_gen)
+        {
+            self.rels.remove(&session);
+        }
+        if let Some(list) = self.wheels.get_mut(&session) {
+            list.retain(|w| w.input_gen >= min_gen);
+            if list.is_empty() {
+                self.wheels.remove(&session);
+            }
+        }
+    }
+}
+
+struct ArbiterQueue {
+    inner: Mutex<PendingQueues>,
+    cvar: Condvar,
+}
+
+impl ArbiterQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PendingQueues::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingQueues> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_control(&self, cmd: Cmd) {
+        self.lock().control.push_back(cmd);
+        self.cvar.notify_one();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_open(
+        &self,
+        session: ObjectId,
+        name: String,
+        can_input: bool,
+        silent: bool,
+        tenant_id: String,
+        mode_hint: Option<Mode>,
+        control: DcStash,
+        cursor: DcStash,
+    ) {
+        let mut q = self.lock();
+        let input_gen = q.bump_gen_and_clear_motion(session);
+        q.control.push_back(Cmd::Open {
+            session,
+            name,
+            can_input,
+            silent,
+            tenant_id,
+            mode_hint,
+            control,
+            cursor,
+            input_gen,
+        });
+        drop(q);
+        self.cvar.notify_one();
+    }
+
+    fn push_release_held(&self, session: ObjectId) {
+        let mut q = self.lock();
+        let min_gen = q.bump_gen_and_clear_motion(session);
+        q.control.push_back(Cmd::ReleaseHeld { session, min_gen });
+        drop(q);
+        self.cvar.notify_one();
+    }
+
+    fn push_close(&self, session: ObjectId) {
+        let mut q = self.lock();
+        let min_gen = q.bump_gen_and_clear_motion(session);
+        q.control.push_back(Cmd::Close { session, min_gen });
+        drop(q);
+        self.cvar.notify_one();
+    }
+
+    fn push_event(&self, session: ObjectId, msg: InputMsg) {
+        self.lock().push_event(session, msg);
+        self.cvar.notify_one();
+    }
+
+    fn drain_all_events(&self) -> Vec<QueuedEvent> {
+        self.lock().drain_all_events()
+    }
+
+    fn sync_session_gens(&self, state: &ArbiterState) {
+        self.lock().sync_session_gens(state);
+    }
+
+    fn cleanup_closed_session(&self, session: ObjectId, min_gen: u64) {
+        self.lock().cleanup_closed_session(session, min_gen);
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.cvar.notify_all();
+    }
 }
 
 struct CachedInjector {
@@ -949,14 +1718,25 @@ struct Sinks {
     last_ghost: Instant,
 }
 
-/// Process-global handle. Cheap to clone; ordinary pointer/key events ride a
-/// bounded queue (512) while lifecycle and held-key cleanup commands ride a
-/// dedicated unbounded high-priority control queue so motion floods can never
-/// discard `Close` or `ReleaseHeld` and strand OS keys/buttons.
+struct ArbiterInner {
+    queue: Arc<ArbiterQueue>,
+}
+
+impl Drop for ArbiterInner {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+/// Process-global handle. Cheap to clone; coalescable motion (`MouseMove`,
+/// `MouseRel`, `MouseWheel`) is separated from the bounded stateful FIFO (with
+/// reserved release headroom), while lifecycle and cleanup commands ride a
+/// high-priority control queue with per-session generation fencing so motion
+/// floods can never drop `KeyUp` and queued `KeyDown`s can never execute after
+/// `ReleaseHeld` or `Close`.
 #[derive(Clone)]
 pub struct Arbiter {
-    tx: std::sync::mpsc::SyncSender<Cmd>,
-    ctl_tx: std::sync::mpsc::Sender<Cmd>,
+    inner: Arc<ArbiterInner>,
 }
 
 static ARBITER: OnceLock<Arbiter> = OnceLock::new();
@@ -965,21 +1745,23 @@ static ARBITER: OnceLock<Arbiter> = OnceLock::new();
 /// worker captures the handle for DC sends) — peer.rs session setup is.
 pub fn global() -> &'static Arbiter {
     ARBITER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd>(512);
-        let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Cmd>();
+        let queue = Arc::new(ArbiterQueue::new());
+        let worker_queue = Arc::clone(&queue);
         let handle = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name("input-arbiter".into())
-            .spawn(move || worker(rx, ctl_rx, handle))
+            .spawn(move || worker(worker_queue, handle))
             .expect("spawn input-arbiter worker");
-        Arbiter { tx, ctl_tx }
+        Arbiter {
+            inner: Arc::new(ArbiterInner { queue }),
+        }
     })
 }
 
 /// Drain any queued input events on the arbiter worker FIRST and then drop
 /// the cached OS injector (`EnigoInjector`). Safe to call from any thread
 /// (no-op if the arbiter was never initialized). Prevents the control-over-input
-/// race where a buffered event on `rx` would immediately re-open an injector
+/// race where a buffered event would immediately re-open an injector
 /// against a dying virtual desktop after reset.
 pub fn reset_injector_after_drain() {
     let Some(arb) = ARBITER.get() else {
@@ -1002,12 +1784,9 @@ pub fn notify_vd_target_activated(generation: u64) {
 }
 
 impl Arbiter {
-    /// Deliver a lifecycle/cleanup command reliably and wake the worker. If
-    /// the bounded event channel is full, the worker is already awake draining
-    /// it and will drain `ctl_rx` before the next event.
+    /// Deliver a lifecycle/cleanup command reliably and wake the worker.
     fn send_control(&self, cmd: Cmd) {
-        let _ = self.ctl_tx.send(cmd);
-        let _ = self.tx.try_send(Cmd::WakeControl);
+        self.inner.queue.push_control(cmd);
     }
 
     pub fn session_open(
@@ -1057,7 +1836,7 @@ impl Arbiter {
         control: DcStash,
         cursor: DcStash,
     ) {
-        self.send_control(Cmd::Open {
+        self.inner.queue.push_open(
             session,
             name,
             can_input,
@@ -1066,7 +1845,7 @@ impl Arbiter {
             mode_hint,
             control,
             cursor,
-        });
+        );
     }
 
     /// 0.5.0 — Admin silent monitor requests or releases control takeover.
@@ -1074,21 +1853,19 @@ impl Arbiter {
         self.send_control(Cmd::SetAdminTakeover { session, active });
     }
     pub fn session_closed(&self, session: ObjectId) {
-        self.send_control(Cmd::Close { session });
+        self.inner.queue.push_close(session);
     }
     /// Input DC died mid-session — release this session's held keys/buttons
     /// without removing it from the participants rail.
     pub fn release_held(&self, session: ObjectId) {
-        self.send_control(Cmd::ReleaseHeld { session });
+        self.inner.queue.push_release_held(session);
     }
     /// A session's control DC opened — (re)deliver `rc:control.state`.
     pub fn control_ready(&self, session: ObjectId) {
         self.send_control(Cmd::ControlReady { session });
     }
     pub fn event(&self, session: ObjectId, msg: InputMsg) {
-        if self.tx.try_send(Cmd::Event { session, msg }).is_err() {
-            tracing::debug!(%session, "input arbiter queue full — event dropped");
-        }
+        self.inner.queue.push_event(session, msg);
     }
     pub fn request_floor(&self, session: ObjectId) {
         self.send_control(Cmd::RequestFloor { session });
@@ -1157,39 +1934,14 @@ fn layout_set_if_allowed(
     }
 }
 
-fn finish_deferred_resets(
-    rx: &std::sync::mpsc::Receiver<Cmd>,
-    state: &mut ArbiterState,
-    sinks: &mut HashMap<ObjectId, Sinks>,
-    injector: &mut Option<CachedInjector>,
-    handle: &tokio::runtime::Handle,
-    pending_resets: &mut Vec<Option<std::sync::mpsc::SyncSender<()>>>,
-) {
-    if pending_resets.is_empty() {
-        return;
-    }
-    // Drain EVERY already-queued event on `rx` BEFORE dropping `injector`,
-    // preventing the control-over-input race where a buffered event would
-    // re-create `EnigoInjector` right after `ResetInjector` cleared it.
-    while let Ok(pending) = rx.try_recv() {
-        if !matches!(pending, Cmd::WakeControl) {
-            handle_cmd(pending, state, sinks, injector, handle);
-        }
-    }
-    if injector.take().is_some() {
-        tracing::info!("input arbiter: dropped cached injector after event-queue drain");
-    }
-    for ack in pending_resets.drain(..) {
-        if let Some(tx) = ack {
-            let _ = tx.try_send(());
-        }
-    }
+fn worker(queue: Arc<ArbiterQueue>, handle: tokio::runtime::Handle) {
+    worker_with(queue, handle, super::open_default);
 }
 
-fn worker(
-    rx: std::sync::mpsc::Receiver<Cmd>,
-    ctl_rx: std::sync::mpsc::Receiver<Cmd>,
+fn worker_with(
+    queue: Arc<ArbiterQueue>,
     handle: tokio::runtime::Handle,
+    mut open_injector: impl FnMut() -> Box<dyn super::InputInjector + Send>,
 ) {
     let mut state = ArbiterState::default();
     let mut sinks: HashMap<ObjectId, Sinks> = HashMap::new();
@@ -1197,78 +1949,218 @@ fn worker(
     // SystemContext worker-role probe runs at first real use, matching the
     // pre-P6 per-session open timing. Tagged with active VD generation on Linux.
     let mut injector: Option<CachedInjector> = None;
-    let mut pending_resets: Vec<Option<std::sync::mpsc::SyncSender<()>>> = Vec::new();
+    let mut last_watchdog = Instant::now();
 
     loop {
-        while let Ok(ctl) = ctl_rx.try_recv() {
-            if let Cmd::ResetInjector { ack } = ctl {
-                pending_resets.push(ack);
-            } else {
-                handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
-            }
-        }
-        finish_deferred_resets(
-            &rx,
-            &mut state,
-            &mut sinks,
-            &mut injector,
-            &handle,
-            &mut pending_resets,
-        );
-        let Ok(cmd) = rx.recv() else {
-            // Drain any final control/cleanup commands before exiting.
-            while let Ok(ctl) = ctl_rx.try_recv() {
-                if let Cmd::ResetInjector { ack } = ctl {
-                    pending_resets.push(ack);
+        let item = {
+            let mut q = queue.lock();
+            loop {
+                if let Some(item) = q.pop_next() {
+                    break Some(item);
+                }
+                if q.closed {
+                    break None;
+                }
+                if state.has_any_held() {
+                    let (guard, timeout_res) = queue
+                        .cvar
+                        .wait_timeout(q, WATCHDOG_POLL_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = guard;
+                    if timeout_res.timed_out() {
+                        if let Some(item) = q.pop_next() {
+                            break Some(item);
+                        }
+                        break Some(WorkItem::WatchdogTick);
+                    }
                 } else {
-                    handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+                    q = queue.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             }
-            finish_deferred_resets(
-                &rx,
-                &mut state,
-                &mut sinks,
-                &mut injector,
-                &handle,
-                &mut pending_resets,
-            );
+        };
+        let Some(item) = item else {
             break;
         };
-        while let Ok(ctl) = ctl_rx.try_recv() {
-            // Defer `ResetInjector` until AFTER `cmd` (already popped from `rx`)
-            // and any remaining buffered `rx` items have been drained!
-            if let Cmd::ResetInjector { ack } = ctl {
-                pending_resets.push(ack);
-            } else {
-                handle_cmd(ctl, &mut state, &mut sinks, &mut injector, &handle);
+        match item {
+            WorkItem::Control(cmd) => {
+                handle_control(
+                    cmd,
+                    &queue,
+                    &mut state,
+                    &mut sinks,
+                    &mut injector,
+                    &handle,
+                    &mut open_injector,
+                );
+            }
+            WorkItem::Event(ev) => {
+                handle_event(
+                    ev,
+                    &mut state,
+                    &mut sinks,
+                    &mut injector,
+                    &handle,
+                    &mut open_injector,
+                );
+            }
+            WorkItem::WatchdogTick => {
+                run_watchdog(
+                    &queue,
+                    &mut state,
+                    &mut injector,
+                    &mut open_injector,
+                    Instant::now(),
+                );
+                last_watchdog = Instant::now();
+                continue;
             }
         }
-        if !matches!(cmd, Cmd::WakeControl) {
-            handle_cmd(cmd, &mut state, &mut sinks, &mut injector, &handle);
+        // Also run the deadman watchdog periodically under continuous input
+        // traffic (e.g. another viewer moving their mouse while one viewer froze
+        // holding a key) so active sessions cannot starve timeout sweeps.
+        if state.has_any_held() && last_watchdog.elapsed() >= WATCHDOG_POLL_INTERVAL {
+            run_watchdog(
+                &queue,
+                &mut state,
+                &mut injector,
+                &mut open_injector,
+                Instant::now(),
+            );
+            last_watchdog = Instant::now();
         }
-        finish_deferred_resets(
-            &rx,
-            &mut state,
-            &mut sinks,
-            &mut injector,
-            &handle,
-            &mut pending_resets,
-        );
     }
-    tracing::debug!("input arbiter worker exiting (channel closed)");
+    tracing::debug!("input arbiter worker exiting (queue closed)");
 }
 
-fn handle_cmd(
-    cmd: Cmd,
+fn run_watchdog(
+    queue: &ArbiterQueue,
+    state: &mut ArbiterState,
+    injector: &mut Option<CachedInjector>,
+    open_injector: &mut impl FnMut() -> Box<dyn super::InputInjector + Send>,
+    now: Instant,
+) {
+    if state.has_any_held()
+        && injector
+            .as_mut()
+            .is_some_and(|c| c.inner.poll_lock_release())
+    {
+        let cleared = state.clear_all_held_and_fence();
+        queue.sync_session_gens(state);
+        tracing::info!(
+            cleared,
+            "input arbiter: OS backend revoked injection on lock — cleared tracked held state"
+        );
+        return;
+    }
+    let expired = state.expire_stale_holds(now);
+    for (session, reason, releases) in expired {
+        tracing::warn!(
+            %session,
+            reason,
+            released = releases.len(),
+            "input arbiter: deadman watchdog auto-released stuck held input(s)"
+        );
+        inject_with(injector, &releases, open_injector);
+        crate::keep_busy::note_remote_input();
+    }
+}
+
+fn inject_with(
+    injector: &mut Option<CachedInjector>,
+    msgs: &[InputMsg],
+    open_injector: &mut impl FnMut() -> Box<dyn super::InputInjector + Send>,
+) {
+    inject_all_cached_with(
+        injector,
+        msgs,
+        cfg!(target_os = "macos"),
+        current_vd_generation(),
+        open_injector,
+    );
+}
+
+fn handle_event(
+    ev: QueuedEvent,
     state: &mut ArbiterState,
     sinks: &mut HashMap<ObjectId, Sinks>,
     injector: &mut Option<CachedInjector>,
     handle: &tokio::runtime::Handle,
+    open_injector: &mut impl FnMut() -> Box<dyn super::InputInjector + Send>,
+) {
+    let QueuedEvent {
+        session,
+        input_gen,
+        msg,
+    } = ev;
+    if !state.accepts_gen(session, input_gen) {
+        tracing::debug!(
+            %session,
+            event_gen = input_gen,
+            "input arbiter: discarding stale-generation input event"
+        );
+        return;
+    }
+    if let InputMsg::Heartbeat { held_keys, .. } = msg {
+        // Handle Heartbeat directly inside the arbiter worker — never forward
+        // Heartbeat to the OS injector.
+        let releases = state.reconcile_heartbeat(session, held_keys.as_deref(), Instant::now());
+        if !releases.is_empty() {
+            tracing::warn!(
+                %session,
+                released = releases.len(),
+                "input arbiter: heartbeat held-key reconciliation released stuck key(s)"
+            );
+            inject_with(injector, &releases, open_injector);
+        }
+        return;
+    }
+    // Ghost cursors ride on intent, not on the floor: even a
+    // denied (non-holder) session's pointer shows to others.
+    if let InputMsg::MouseMove { x, y, mon } = msg
+        && sinks.len() > 1
+    {
+        ghost_broadcast(state, sinks, handle, session, x, y, mon);
+    }
+    match state.plan(session, &msg, Instant::now()) {
+        EventPlan::Deny => {}
+        EventPlan::Inject { pre } => {
+            if !pre.is_empty() {
+                tracing::debug!(
+                    %session,
+                    fenced = pre.len(),
+                    "input arbiter: cross-session modifier fence"
+                );
+                inject_with(injector, &pre, open_injector);
+            }
+            inject_with(injector, std::slice::from_ref(&msg), open_injector);
+            // FR-92 — a controller's input reached the OS: a remote person is
+            // active.
+            crate::keep_busy::note_remote_input();
+        }
+    }
+}
+
+fn handle_control(
+    cmd: Cmd,
+    queue: &ArbiterQueue,
+    state: &mut ArbiterState,
+    sinks: &mut HashMap<ObjectId, Sinks>,
+    injector: &mut Option<CachedInjector>,
+    handle: &tokio::runtime::Handle,
+    open_injector: &mut impl FnMut() -> Box<dyn super::InputInjector + Send>,
 ) {
     match cmd {
-        Cmd::WakeControl => {}
         Cmd::ResetInjector { ack } => {
-            *injector = None;
+            // Drain EVERY already-queued event BEFORE dropping `injector`,
+            // preventing the control-over-input race where a buffered event
+            // would re-create `EnigoInjector` right after reset cleared it.
+            let pending = queue.drain_all_events();
+            for ev in pending {
+                handle_event(ev, state, sinks, injector, handle, open_injector);
+            }
+            if injector.take().is_some() {
+                tracing::info!("input arbiter: dropped cached injector after event-queue drain");
+            }
             if let Some(tx) = ack {
                 let _ = tx.try_send(());
             }
@@ -1286,212 +2178,210 @@ fn handle_cmd(
             }
         }
         Cmd::Open {
+            session,
+            name,
+            can_input,
+            silent,
+            tenant_id,
+            mode_hint,
+            control,
+            cursor,
+            input_gen,
+        } => {
+            let incoming_tenant = tenant_id.clone();
+            state.open_with_silent_in_tenant(
                 session,
                 name,
                 can_input,
                 silent,
                 tenant_id,
                 mode_hint,
-                control,
-                cursor,
-            } => {
-                let incoming_tenant = tenant_id.clone();
-                state.open_with_silent_in_tenant(
-                    session,
-                    name,
-                    can_input,
-                    silent,
-                    tenant_id,
-                    mode_hint,
-                    Instant::now(),
-                );
-                if !silent && !incoming_tenant.is_empty() {
-                    let (revoked, releases) =
-                        state.revoke_cross_tenant_takeover_for(&incoming_tenant);
-                    if revoked && !releases.is_empty() {
-                        inject_all(injector, &releases);
-                    }
-                }
-                sinks.insert(
-                    session,
-                    Sinks {
-                        control,
-                        cursor,
-                        last_ghost: crate::clock::instant_before(GHOST_MIN_INTERVAL),
-                    },
-                );
-                tracing::info!(
-                    %session, can_input, silent, mode = state.snapshot().mode.as_str(),
-                    sessions = state.session_count(),
-                    "input arbiter: session registered"
-                );
-                if silent {
-                    send_state_to(state, sinks, handle, session);
-                } else {
-                    broadcast_state(state, sinks, handle);
-                }
-            }
-            Cmd::SetAdminTakeover { session, active } => {
-                let (changed, releases) = state.set_admin_takeover(session, active);
-                if !releases.is_empty() {
-                    tracing::info!(
-                        %session,
-                        active,
-                        released = releases.len(),
-                        "input arbiter: released held inputs on admin takeover transition"
-                    );
-                    inject_all(injector, &releases);
-                    crate::keep_busy::note_remote_input();
-                }
-                if changed {
-                    tracing::info!(%session, active, "input arbiter: admin takeover state changed");
-                    broadcast_state(state, sinks, handle);
-                } else {
-                    send_state_to(state, sinks, handle, session);
-                }
-            }
-            Cmd::Close { session } => {
-                let (releases, notify_normals) = state.close_with_impact(session);
-                if !releases.is_empty() {
-                    tracing::info!(
-                        %session,
-                        released = releases.len(),
-                        "input arbiter: release-all on session close"
-                    );
-                    inject_all(injector, &releases);
-                    // FR-92 — a released button moves the pointer first
-                    // (#1945): keep-busy must re-anchor, not fight it.
-                    crate::keep_busy::note_remote_input();
-                }
-                sinks.remove(&session);
-                if state.session_count() > 0 && notify_normals {
-                    broadcast_state(state, sinks, handle);
-                }
-            }
-            Cmd::ControlReady { session } => {
-                tracing::debug!(%session, "input arbiter: control DC ready — re-broadcasting state");
-                if state.is_silent(session) {
-                    send_state_to(state, sinks, handle, session);
-                } else {
-                    broadcast_state(state, sinks, handle);
-                }
-                if state.can_input(session) && !state.is_silent(session) {
-                    warm(injector);
-                }
-            }
-            Cmd::ReleaseHeld { session } => {
-                let releases = state.release_held(session);
-                if !releases.is_empty() {
-                    tracing::info!(
-                        %session,
-                        released = releases.len(),
-                        "input arbiter: input DC closed — released held keys"
-                    );
-                    inject_all(injector, &releases);
-                    crate::keep_busy::note_remote_input();
-                }
-            }
-            Cmd::Event { session, msg } => {
-                // Ghost cursors ride on intent, not on the floor: even a
-                // denied (non-holder) session's pointer shows to others.
-                if let InputMsg::MouseMove { x, y, mon } = msg
-                    && sinks.len() > 1
-                {
-                    ghost_broadcast(state, sinks, handle, session, x, y, mon);
-                }
-                match state.plan(session, &msg, Instant::now()) {
-                    EventPlan::Deny => {}
-                    EventPlan::Inject { pre } => {
-                        if !pre.is_empty() {
-                            tracing::debug!(
-                                %session,
-                                fenced = pre.len(),
-                                "input arbiter: cross-session modifier fence"
-                            );
-                            inject_all(injector, &pre);
-                        }
-                        inject_all(injector, std::slice::from_ref(&msg));
-                        // FR-92 — a controller's input reached the OS: a
-                        // remote person is active. A heartbeat is not input.
-                        if !matches!(msg, InputMsg::Heartbeat { .. }) {
-                            crate::keep_busy::note_remote_input();
-                        }
+                Instant::now(),
+            );
+            state.set_session_gen(session, input_gen);
+            if !silent && !incoming_tenant.is_empty() {
+                let (revoked, releases) =
+                    state.revoke_cross_tenant_takeover_for(&incoming_tenant);
+                if revoked {
+                    queue.sync_session_gens(state);
+                    if !releases.is_empty() {
+                        inject_with(injector, &releases, open_injector);
                     }
                 }
             }
-            Cmd::KeepBusy(req) => {
-                let reply = keep_busy_op(state, injector, req.op);
-                let _ = req.reply.try_send(reply);
-            }
-            Cmd::KeepBusySet { session, request } => {
-                // Accepted requests are answered by the engine's broadcast;
-                // a refusal goes to the asking viewer alone, with its reason.
-                let refused = match state.keep_busy_may_set(session) {
-                    Ok(name) => (!crate::keep_busy::submit_from_session(session, name, request))
-                        .then_some("unsupported"),
-                    Err(refusal) => {
-                        tracing::info!(
-                            %session,
-                            refusal = refusal.wire(),
-                            "keep-busy: a session's request refused"
-                        );
-                        Some(refusal.wire())
-                    }
-                };
-                if let Some(why) = refused
-                    && let Some(s) = sinks.get(&session)
-                {
-                    let stash = s.control.clone();
-                    let payload = crate::keep_busy::state_json(Some(why));
-                    handle.spawn(async move {
-                        if let Some(dc) = stash.lock().await.clone() {
-                            let _ = dc.send_text(payload).await;
-                        }
-                    });
-                }
-            }
-            #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
-                feature = "enigo-input"
-            ))]
-            Cmd::LayoutSet { session, token } => layout_set_if_allowed(
-                &state,
+            sinks.insert(
                 session,
-                token,
-                crate::input::layout::request_set_layout,
-            ),
-            Cmd::RequestFloor { session } => {
-                let (granted, releases) = state.request_floor(session, Instant::now());
-                tracing::info!(%session, granted, "input arbiter: floor request");
-                if !releases.is_empty() {
-                    inject_all(injector, &releases);
-                    crate::keep_busy::note_remote_input();
-                }
+                Sinks {
+                    control,
+                    cursor,
+                    last_ghost: crate::clock::instant_before(GHOST_MIN_INTERVAL),
+                },
+            );
+            tracing::info!(
+                %session, can_input, silent, mode = state.snapshot().mode.as_str(),
+                sessions = state.session_count(),
+                "input arbiter: session registered"
+            );
+            if silent {
+                send_state_to(state, sinks, handle, session);
+            } else {
                 broadcast_state(state, sinks, handle);
             }
-            Cmd::GrantFloor { holder, to } => {
-                let (granted, releases) = state.grant_floor(holder, to);
-                tracing::info!(%holder, %to, granted, "input arbiter: floor grant");
-                if !releases.is_empty() {
-                    inject_all(injector, &releases);
-                    crate::keep_busy::note_remote_input();
-                }
-                // Broadcast even on a refusal: the requester may have left, or
-                // the floor may have moved, and both ends need the truth.
+        }
+        Cmd::SetAdminTakeover { session, active } => {
+            let (changed, releases) = state.set_admin_takeover(session, active);
+            if changed {
+                queue.sync_session_gens(state);
+            }
+            if !releases.is_empty() {
+                tracing::info!(
+                    %session,
+                    active,
+                    released = releases.len(),
+                    "input arbiter: released held inputs on admin takeover transition"
+                );
+                inject_with(injector, &releases, open_injector);
+                crate::keep_busy::note_remote_input();
+            }
+            if changed {
+                tracing::info!(%session, active, "input arbiter: admin takeover state changed");
+                broadcast_state(state, sinks, handle);
+            } else {
+                send_state_to(state, sinks, handle, session);
+            }
+        }
+        Cmd::Close { session, min_gen } => {
+            let (releases, notify_normals) = state.close_with_impact(session);
+            queue.cleanup_closed_session(session, min_gen);
+            if !releases.is_empty() {
+                tracing::info!(
+                    %session,
+                    released = releases.len(),
+                    "input arbiter: release-all on session close"
+                );
+                inject_with(injector, &releases, open_injector);
+                // FR-92 — a released button moves the pointer first
+                // (#1945): keep-busy must re-anchor, not fight it.
+                crate::keep_busy::note_remote_input();
+            }
+            sinks.remove(&session);
+            if state.session_count() > 0 && notify_normals {
                 broadcast_state(state, sinks, handle);
             }
-            Cmd::ClearFloorRequest { session } => {
-                if state.clear_floor_request(session) {
-                    tracing::info!(%session, "input arbiter: floor request cleared");
-                    broadcast_state(&state, &sinks, &handle);
-                }
+        }
+        Cmd::ControlReady { session } => {
+            tracing::debug!(%session, "input arbiter: control DC ready — re-broadcasting state");
+            if state.is_silent(session) {
+                send_state_to(state, sinks, handle, session);
+            } else {
+                broadcast_state(state, sinks, handle);
             }
-            Cmd::SetMode { session, mode } => {
-                if state.set_mode(session, mode) {
-                    tracing::info!(%session, mode = mode.as_str(), "input arbiter: mode changed");
-                }
-                broadcast_state(&state, &sinks, &handle);
+            if state.can_input(session) && !state.is_silent(session) {
+                warm_injector(injector, open_injector);
             }
+        }
+        Cmd::ReleaseHeld { session, min_gen } => {
+            let releases = state.release_held_at_gen(session, min_gen);
+            if !releases.is_empty() {
+                tracing::info!(
+                    %session,
+                    released = releases.len(),
+                    "input arbiter: input DC closed — released held keys"
+                );
+                inject_with(injector, &releases, open_injector);
+                crate::keep_busy::note_remote_input();
+            }
+        }
+        Cmd::KeepBusy(req) => {
+            let reply = keep_busy_op(state, injector, req.op);
+            let _ = req.reply.try_send(reply);
+        }
+        Cmd::KeepBusySet { session, request } => {
+            // Accepted requests are answered by the engine's broadcast;
+            // a refusal goes to the asking viewer alone, with its reason.
+            let refused = match state.keep_busy_may_set(session) {
+                Ok(name) => (!crate::keep_busy::submit_from_session(session, name, request))
+                    .then_some("unsupported"),
+                Err(refusal) => {
+                    tracing::info!(
+                        %session,
+                        refusal = refusal.wire(),
+                        "keep-busy: a session's request refused"
+                    );
+                    Some(refusal.wire())
+                }
+            };
+            if let Some(why) = refused
+                && let Some(s) = sinks.get(&session)
+            {
+                let stash = s.control.clone();
+                let payload = crate::keep_busy::state_json(Some(why));
+                handle.spawn(async move {
+                    if let Some(dc) = stash.lock().await.clone() {
+                        let _ = dc.send_text(payload).await;
+                    }
+                });
+            }
+        }
+        #[cfg(all(
+            any(target_os = "windows", target_os = "linux"),
+            feature = "enigo-input"
+        ))]
+        Cmd::LayoutSet { session, token } => layout_set_if_allowed(
+            state,
+            session,
+            token,
+            crate::input::layout::request_set_layout,
+        ),
+        Cmd::RequestFloor { session } => {
+            let (granted, releases) = state.request_floor(session, Instant::now());
+            if granted {
+                queue.sync_session_gens(state);
+            }
+            tracing::info!(%session, granted, "input arbiter: floor request");
+            if !releases.is_empty() {
+                inject_with(injector, &releases, open_injector);
+                crate::keep_busy::note_remote_input();
+            }
+            broadcast_state(state, sinks, handle);
+        }
+        Cmd::GrantFloor { holder, to } => {
+            let (granted, releases) = state.grant_floor(holder, to);
+            if granted {
+                queue.sync_session_gens(state);
+            }
+            tracing::info!(%holder, %to, granted, "input arbiter: floor grant");
+            if !releases.is_empty() {
+                inject_with(injector, &releases, open_injector);
+                crate::keep_busy::note_remote_input();
+            }
+            // Broadcast even on a refusal: the requester may have left, or
+            // the floor may have moved, and both ends need the truth.
+            broadcast_state(state, sinks, handle);
+        }
+        Cmd::ClearFloorRequest { session } => {
+            if state.clear_floor_request(session) {
+                tracing::info!(%session, "input arbiter: floor request cleared");
+                broadcast_state(state, sinks, handle);
+            }
+        }
+        Cmd::SetMode { session, mode } => {
+            let (changed, releases) = state.set_mode(session, mode);
+            if changed {
+                queue.sync_session_gens(state);
+                tracing::info!(
+                    %session,
+                    mode = mode.as_str(),
+                    released = releases.len(),
+                    "input arbiter: mode changed"
+                );
+            }
+            if !releases.is_empty() {
+                inject_with(injector, &releases, open_injector);
+                crate::keep_busy::note_remote_input();
+            }
+            broadcast_state(state, sinks, handle);
+        }
     }
 }
 
@@ -1506,11 +2396,14 @@ fn handle_cmd(
 /// without the OS's permission is not cached, by `keep_busy_op`'s rule: one
 /// cached before a display exists would break every later controller's input.
 /// `MESHHARBORD_INPUT_WARM=0` keeps the first event as the opener.
-fn warm(injector: &mut Option<CachedInjector>) {
+fn warm_injector(
+    injector: &mut Option<CachedInjector>,
+    open_injector: &mut impl FnMut() -> Box<dyn super::InputInjector + Send>,
+) {
     if !cfg!(target_os = "linux") || !tunnel_core::env::flag("INPUT_WARM", true) {
         return;
     }
-    warm_with(injector, current_vd_generation(), super::open_default);
+    warm_with(injector, current_vd_generation(), open_injector);
 }
 
 fn warm_with(
@@ -1539,16 +2432,6 @@ fn warm_with(
             vd_gen,
         });
     }
-}
-
-fn inject_all(injector: &mut Option<CachedInjector>, msgs: &[InputMsg]) {
-    inject_all_cached_with(
-        injector,
-        msgs,
-        cfg!(target_os = "macos"),
-        current_vd_generation(),
-        super::open_default,
-    );
 }
 
 fn inject_all_cached_with(
@@ -2227,7 +3110,15 @@ mod tests {
         assert_eq!(st.plan(b, &click(true), now), EventPlan::Deny);
         // Heartbeats always pass.
         assert!(matches!(
-            st.plan(b, &InputMsg::Heartbeat { seq: 1, ts_ms: 0 }, now),
+            st.plan(
+                b,
+                &InputMsg::Heartbeat {
+                    seq: 1,
+                    ts_ms: 0,
+                    held_keys: None,
+                },
+                now
+            ),
             EventPlan::Inject { .. }
         ));
     }
@@ -2266,7 +3157,7 @@ mod tests {
         st.open(b, "B".into(), true, None, now);
         assert_eq!(st.snapshot().mode, Mode::Free);
         // B flips to exclusive → B holds.
-        assert!(st.set_mode(b, Mode::Exclusive));
+        assert!(st.set_mode(b, Mode::Exclusive).0);
         assert_eq!(st.snapshot().holder, Some(b));
         assert_eq!(st.plan(a, &click(true), now), EventPlan::Deny);
         // Holder leaves → floor passes to a remaining INPUT session.
@@ -2277,7 +3168,7 @@ mod tests {
             EventPlan::Inject { .. }
         ));
         // Back to free clears the floor.
-        assert!(st.set_mode(a, Mode::Free));
+        assert!(st.set_mode(a, Mode::Free).0);
         assert_eq!(st.snapshot().holder, None);
     }
 
@@ -2305,7 +3196,7 @@ mod tests {
         assert_eq!(st.plan(w, &click(true), now), EventPlan::Deny);
         let (granted, _) = st.request_floor(w, now);
         assert!(!granted);
-        assert!(!st.set_mode(w, Mode::Free), "view-only cannot toggle mode");
+        assert!(!st.set_mode(w, Mode::Free).0, "view-only cannot toggle mode");
         let snap = st.snapshot();
         assert_eq!(snap.participants.len(), 2);
         assert!(
@@ -2372,7 +3263,7 @@ mod tests {
 
         // A viewer overrides it mid-session — legitimate, and it must stick
         // while anyone is still connected.
-        assert!(st.set_mode(a, Mode::Free));
+        assert!(st.set_mode(a, Mode::Free).0);
         st.open(b, "B".into(), true, Some(Mode::Exclusive), now);
         assert_eq!(
             st.snapshot().mode,
@@ -2504,7 +3395,7 @@ mod tests {
         st.open(asker, "A".into(), true, None, t0);
         st.plan(holder, &key(0x04, true), t0);
         st.request_floor(asker, t0);
-        assert!(st.set_mode(holder, Mode::Free));
+        assert!(st.set_mode(holder, Mode::Free).0);
         assert!(st.snapshot().pending_request.is_none());
     }
 
@@ -2551,7 +3442,7 @@ mod tests {
         );
         assert_eq!(st.keep_busy_may_set(viewer), Err(KeepBusyRefusal::NoInput));
         assert_eq!(st.keep_busy_may_set(sid()), Err(KeepBusyRefusal::Unknown));
-        assert!(st.set_mode(a, Mode::Free));
+        assert!(st.set_mode(a, Mode::Free).0);
         assert_eq!(st.keep_busy_may_set(b), Ok("B".to_string()));
     }
 
@@ -2575,7 +3466,7 @@ mod tests {
         assert_eq!(switched(&st, b), None, "not the floor holder");
         assert_eq!(switched(&st, viewer), None, "view-only");
         assert_eq!(switched(&st, sid()), None, "an unknown session");
-        assert!(st.set_mode(a, Mode::Free));
+        assert!(st.set_mode(a, Mode::Free).0);
         assert_eq!(switched(&st, b).as_deref(), Some("the-token"));
         assert_eq!(switched(&st, viewer), None, "view-only, in free mode too");
     }
@@ -2694,29 +3585,54 @@ mod tests {
 
     #[tokio::test]
     async fn control_channel_preempts_saturated_event_queue() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd>(2);
-        let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<Cmd>();
-        let arbiter = Arbiter { tx, ctl_tx };
+        let queue = Arc::new(ArbiterQueue::new());
+        let arbiter = Arbiter {
+            inner: Arc::new(ArbiterInner {
+                queue: Arc::clone(&queue),
+            }),
+        };
 
         let a = sid();
-        // Saturate the bounded event queue completely before queuing control work.
-        arbiter.event(a, InputMsg::MouseMove { x: 0.1, y: 0.1, mon: 0 });
-        arbiter.event(a, InputMsg::MouseMove { x: 0.2, y: 0.2, mon: 0 });
-        // Third event drops (queue full), proving event channel is saturated.
-        arbiter.event(a, InputMsg::MouseMove { x: 0.3, y: 0.3, mon: 0 });
+        // Saturate the stateful queue past its press-cap AND flood motion.
+        for i in 0..600 {
+            arbiter.event(
+                a,
+                InputMsg::MouseMove {
+                    x: (i as f32) / 600.0,
+                    y: 0.5,
+                    mon: 0,
+                },
+            );
+            arbiter.event(a, key(0x04, true));
+        }
+        // KeyUp must NEVER be dropped even when stateful press headroom is full.
+        arbiter.event(a, key(0x04, false));
 
-        // Control commands (ReleaseHeld / Close) must never drop even when
-        // the bounded event channel is 100% full.
+        // Control commands (ReleaseHeld / Close) must never drop and must
+        // preempt queued events.
         arbiter.release_held(a);
-        arbiter.send_control(Cmd::Close { session: a });
+        arbiter.session_closed(a);
 
-        // The priority control channel holds both commands intact.
-        assert!(matches!(ctl_rx.try_recv(), Ok(Cmd::ReleaseHeld { session }) if session == a));
-        assert!(matches!(ctl_rx.try_recv(), Ok(Cmd::Close { session }) if session == a));
-        // And the event channel remained bounded at 2 items (no deadlock).
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Event { .. })));
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Event { .. })));
-        assert!(rx.try_recv().is_err());
+        let mut q = queue.lock();
+        assert!(matches!(
+            q.pop_next(),
+            Some(WorkItem::Control(Cmd::ReleaseHeld { session, .. })) if session == a
+        ));
+        assert!(matches!(
+            q.pop_next(),
+            Some(WorkItem::Control(Cmd::Close { session, .. })) if session == a
+        ));
+        // Coalesced motion was cleared by ReleaseHeld/Close, and the KeyUp
+        // survived inside the reserved release headroom.
+        assert!(q.moves.is_empty());
+        assert!(q.stateful.iter().any(|ev| matches!(
+            ev.msg,
+            InputMsg::Key {
+                code: 0x04,
+                down: false,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -2941,7 +3857,7 @@ mod tests {
             }
         }
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Cmd>(16);
+        let queue = ArbiterQueue::new();
         let dropped = Arc::new(AtomicBool::new(false));
         let mut state = ArbiterState::default();
         let s = sid();
@@ -2955,25 +3871,27 @@ mod tests {
         });
         let handle = tokio::runtime::Handle::current();
 
-        // Buffer an input event on `rx` BEFORE reset runs.
-        tx.send(Cmd::Event {
-            session: s,
-            msg: InputMsg::MouseMove {
+        // Buffer an input event BEFORE reset runs.
+        queue.push_event(
+            s,
+            InputMsg::MouseMove {
                 x: 0.5,
                 y: 0.5,
                 mon: 0,
             },
-        })
-        .unwrap();
+        );
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        let mut pending = vec![Some(ack_tx)];
-        finish_deferred_resets(
-            &rx,
+        let mut open = || -> Box<dyn super::super::InputInjector + Send> {
+            panic!("reset must drain before dropping and never open a fresh injector")
+        };
+        handle_control(
+            Cmd::ResetInjector { ack: Some(ack_tx) },
+            &queue,
             &mut state,
             &mut sinks,
             &mut injector,
             &handle,
-            &mut pending,
+            &mut open,
         );
         assert!(ack_rx.try_recv().is_ok(), "ack sent after drain + drop");
         assert!(dropped.load(Ordering::SeqCst), "injector dropped");
@@ -2981,6 +3899,812 @@ mod tests {
             injector.is_none(),
             "queued event must be drained before dropping injector so it is never resurrected"
         );
-        assert!(rx.try_recv().is_err(), "rx queue fully drained");
+        assert!(queue.lock().pop_next().is_none(), "queue fully drained");
+    }
+
+    struct RecordingInjector(Arc<Mutex<Vec<InputMsg>>>);
+
+    impl super::super::InputInjector for RecordingInjector {
+        fn inject(&mut self, msg: InputMsg) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(msg);
+            Ok(())
+        }
+        fn has_permission(&self) -> bool {
+            true
+        }
+    }
+
+    fn empty_stash() -> DcStash {
+        Arc::new(tokio::sync::Mutex::new(None))
+    }
+
+    #[tokio::test]
+    async fn motion_flood_coalesces_cleanly_and_never_drops_key_up() {
+        let queue = Arc::new(ArbiterQueue::new());
+        let recorded = Arc::new(Mutex::new(Vec::<InputMsg>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let a = sid();
+
+        // Enqueue 5,000 MouseMoves interleaved with KeyDown + KeyUp, plus
+        // MouseRel and MouseWheel bursts BEFORE draining, simulating a stalled
+        // OS injector under extreme motion flood.
+        queue.push_open(
+            a,
+            "Alice".into(),
+            true,
+            false,
+            String::new(),
+            None,
+            empty_stash(),
+            empty_stash(),
+        );
+        for i in 0..5_000u32 {
+            if i == 1_000 {
+                queue.push_event(a, key(0x04, true));
+            }
+            if i == 4_000 {
+                queue.push_event(a, key(0x04, false));
+            }
+            queue.push_event(
+                a,
+                InputMsg::MouseMove {
+                    x: (i as f32) / 5_000.0,
+                    y: 0.25,
+                    mon: 0,
+                },
+            );
+            if i < 10 {
+                queue.push_event(a, InputMsg::MouseRel { dx: 2, dy: -3 });
+                queue.push_event(
+                    a,
+                    InputMsg::MouseWheel {
+                        dx: 0.0,
+                        dy: 10.0,
+                        mode: WheelMode::Pixel,
+                    },
+                );
+            }
+        }
+        // Pending motion before KeyDown/KeyUp is sealed in causal order (1 move
+        // + 1 rel + 1 wheel sealed before KeyDown, 1 move sealed before KeyUp),
+        // while the trailing 1,000 moves coalesce into 1 entry in `q.moves`.
+        {
+            let q = queue.lock();
+            assert_eq!(q.moves.len(), 1);
+            assert!(q.rels.is_empty());
+            assert!(q.wheels.is_empty());
+            assert_eq!(q.stateful.len(), 6);
+        }
+
+        // Now run the real worker thread against the recording injector and
+        // close the queue once done.
+        let handle = tokio::runtime::Handle::current();
+        let wq = Arc::clone(&queue);
+        let worker_thread = std::thread::spawn(move || {
+            worker_with(wq, handle, move || {
+                Box::new(RecordingInjector(Arc::clone(&rec_clone)))
+            });
+        });
+        queue.close();
+        worker_thread.join().expect("worker exited cleanly");
+
+        let events = recorded.lock().unwrap();
+        assert!(events.contains(&key(0x04, true)), "KeyDown must arrive");
+        assert!(events.contains(&key(0x04, false)), "KeyUp must never drop");
+        let moves: Vec<&InputMsg> = events
+            .iter()
+            .filter(|m| matches!(m, InputMsg::MouseMove { .. }))
+            .collect();
+        assert_eq!(
+            moves.len(),
+            3,
+            "5,000 moves must coalesce into 1 per causal segment"
+        );
+        assert_eq!(
+            moves[2],
+            &InputMsg::MouseMove {
+                x: 4999.0 / 5_000.0,
+                y: 0.25,
+                mon: 0,
+            }
+        );
+        assert!(
+            events.contains(&InputMsg::MouseRel { dx: 20, dy: -30 }),
+            "MouseRel deltas must accumulate"
+        );
+        assert!(
+            events.contains(&InputMsg::MouseWheel {
+                dx: 0.0,
+                dy: 100.0,
+                mode: WheelMode::Pixel,
+            }),
+            "MouseWheel deltas for matching mode must accumulate"
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_fence_discards_queued_key_down_after_release_held() {
+        let queue = Arc::new(ArbiterQueue::new());
+        let recorded = Arc::new(Mutex::new(Vec::<InputMsg>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let a = sid();
+
+        // Open session, queue KeyDown(A) at gen=1, then queue ReleaseHeld
+        // (bumping gen to 2) BEFORE worker processes KeyDown(A).
+        queue.push_open(
+            a,
+            "Alice".into(),
+            true,
+            false,
+            String::new(),
+            None,
+            empty_stash(),
+            empty_stash(),
+        );
+        queue.push_event(a, key(0x04, true)); // gen = 1 (pre-ReleaseHeld)
+        queue.push_release_held(a); // control priority, bumps gen -> 2
+        queue.push_event(a, key(0x05, true)); // gen = 2 (post-ReleaseHeld)
+        queue.push_event(a, key(0x05, false)); // gen = 2
+
+        let mut state = ArbiterState::default();
+        let mut sinks = HashMap::new();
+        let mut injector: Option<CachedInjector> = None;
+        let handle = tokio::runtime::Handle::current();
+        let mut open = move || -> Box<dyn super::super::InputInjector + Send> {
+            Box::new(RecordingInjector(Arc::clone(&rec_clone)))
+        };
+
+        // Drain via pop_next (Control executes BEFORE Stateful — the exact
+        // ordering that previously caused KeyDown(0x04) to stick!).
+        while let Some(item) = {
+            let mut q = queue.lock();
+            q.pop_next()
+        } {
+            match item {
+                WorkItem::Control(cmd) => {
+                    handle_control(
+                        cmd,
+                        &queue,
+                        &mut state,
+                        &mut sinks,
+                        &mut injector,
+                        &handle,
+                        &mut open,
+                    );
+                }
+                WorkItem::Event(ev) => {
+                    handle_event(ev, &mut state, &mut sinks, &mut injector, &handle, &mut open);
+                }
+                WorkItem::WatchdogTick => {}
+            }
+        }
+
+        let events = recorded.lock().unwrap();
+        assert!(
+            !events.contains(&key(0x04, true)),
+            "pre-ReleaseHeld KeyDown(0x04) must be fenced and discarded: {events:?}"
+        );
+        assert_eq!(
+            *events,
+            vec![key(0x05, true), key(0x05, false)],
+            "post-ReleaseHeld events at the new generation must still inject"
+        );
+        assert!(!state.has_any_held(), "no keys may remain stuck");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reconciliation_releases_missing_held_keys_without_forwarding_heartbeat() {
+        let queue = Arc::new(ArbiterQueue::new());
+        let recorded = Arc::new(Mutex::new(Vec::<InputMsg>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let a = sid();
+
+        queue.push_open(
+            a,
+            "Alice".into(),
+            true,
+            false,
+            String::new(),
+            None,
+            empty_stash(),
+            empty_stash(),
+        );
+        // Session holds 'a' (0x04), Left Ctrl (0xe0), and Left mouse button.
+        queue.push_event(a, key(0x04, true));
+        queue.push_event(a, key(0xe0, true));
+        queue.push_event(a, InputMsg::MousePress { btn: Button::Left });
+        // Viewer reports no keys held -> arbiter immediately heals both keys
+        // while keeping the mouse button intact and NEVER forwarding Heartbeat.
+        queue.push_event(
+            a,
+            InputMsg::Heartbeat {
+                seq: 1,
+                ts_ms: 500,
+                held_keys: Some(vec![]),
+            },
+        );
+
+        let mut state = ArbiterState::default();
+        let mut sinks = HashMap::new();
+        let mut injector: Option<CachedInjector> = None;
+        let handle = tokio::runtime::Handle::current();
+        let mut open = move || -> Box<dyn super::super::InputInjector + Send> {
+            Box::new(RecordingInjector(Arc::clone(&rec_clone)))
+        };
+
+        while let Some(item) = {
+            let mut q = queue.lock();
+            q.pop_next()
+        } {
+            match item {
+                WorkItem::Control(cmd) => {
+                    handle_control(
+                        cmd,
+                        &queue,
+                        &mut state,
+                        &mut sinks,
+                        &mut injector,
+                        &handle,
+                        &mut open,
+                    );
+                }
+                WorkItem::Event(ev) => {
+                    handle_event(ev, &mut state, &mut sinks, &mut injector, &handle, &mut open);
+                }
+                WorkItem::WatchdogTick => {}
+            }
+        }
+
+        let events = recorded.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|m| matches!(m, InputMsg::Heartbeat { .. })),
+            "Heartbeat must never be forwarded to OS injector: {events:?}"
+        );
+        assert!(
+            events.contains(&key(0x04, false)),
+            "missing key 0x04 must be released by heartbeat reconciliation: {events:?}"
+        );
+        assert!(
+            events.contains(&key(0xe0, false)),
+            "missing modifier 0xe0 must be released by heartbeat reconciliation: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|m| matches!(m, InputMsg::MouseRelease { .. })),
+            "mouse drag button must not be released by keyboard held_keys reconciliation"
+        );
+        assert!(state.any_button_held(), "button remains held");
+
+        // Cap malformed >64 held_keys entries cleanly: key at index 65 is ignored.
+        let now = Instant::now();
+        state.plan(a, &key(0x1a, true), now);
+        let mut huge = vec![0x04u32; MAX_HEARTBEAT_HELD_KEYS];
+        huge.push(0x1a); // index 64 (65th item) -> must be ignored by cap
+        let rel = state.reconcile_heartbeat(a, Some(&huge), now);
+        assert_eq!(rel, vec![key(0x1a, false)]);
+    }
+
+    #[test]
+    fn watchdog_expires_upgraded_peer_held_keys_after_4s_and_legacy_after_15s() {
+        let mut st = ArbiterState::default();
+        let upgraded = sid();
+        let legacy = sid();
+        let t0 = Instant::now();
+
+        st.open(upgraded, "V722".into(), true, None, t0);
+        st.open(legacy, "V721".into(), true, None, t0);
+
+        // 1. Upgraded peer reports held_keys heartbeat while holding W (0x1a).
+        st.plan(upgraded, &key(0x1a, true), t0);
+        assert!(
+            st.reconcile_heartbeat(upgraded, Some(&[0x1a]), t0 + Duration::from_millis(500))
+                .is_empty()
+        );
+        // At 4.0s after last heartbeat (4.5s total) -> still within 4s window.
+        assert!(
+            st.expire_stale_holds(t0 + Duration::from_millis(4_500))
+                .is_empty()
+        );
+        // Past 4s since last held heartbeat -> auto-released!
+        let expired = st.expire_stale_holds(t0 + Duration::from_millis(4_501));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, upgraded);
+        assert_eq!(expired[0].1, "held_heartbeat_timeout");
+        assert_eq!(expired[0].2, vec![key(0x1a, false)]);
+
+        // 2. Upgraded peer sits idle for 10s with NO held keys, then starts
+        // holding W — must NOT be falsely released immediately due to stale
+        // `last_held_heartbeat`.
+        let t_press = t0 + Duration::from_secs(15);
+        st.plan(upgraded, &key(0x1a, true), t_press);
+        assert!(
+            st.expire_stale_holds(t_press + Duration::from_millis(250))
+                .is_empty(),
+            "fresh key press after idle spell must anchor watchdog at hold start"
+        );
+        // Keeping heartbeats arriving every 500ms keeps W held indefinitely.
+        for step in 1..=12 {
+            let t = t_press + Duration::from_millis(step * 500);
+            assert!(st.reconcile_heartbeat(upgraded, Some(&[0x1a]), t).is_empty());
+            assert!(st.expire_stale_holds(t).is_empty());
+        }
+        st.plan(upgraded, &key(0x1a, false), t_press + Duration::from_secs(7));
+
+        // 3. Legacy v7.21 peer holds W while moving mouse -> uninterrupted past 4s.
+        let t_leg = t0 + Duration::from_secs(30);
+        st.plan(legacy, &key(0x1a, true), t_leg);
+        st.plan(
+            legacy,
+            &InputMsg::MouseMove {
+                x: 0.4,
+                y: 0.4,
+                mon: 0,
+            },
+            t_leg + Duration::from_secs(10),
+        );
+        assert!(
+            st.expire_stale_holds(t_leg + Duration::from_secs(20))
+                .is_empty(),
+            "active legacy session moving mouse must keep W held"
+        );
+        // Legacy peer goes completely silent for >15s -> emergency release.
+        let expired_legacy =
+            st.expire_stale_holds(t_leg + Duration::from_secs(25) + Duration::from_millis(1));
+        assert_eq!(expired_legacy.len(), 1);
+        assert_eq!(expired_legacy[0].0, legacy);
+        assert_eq!(expired_legacy[0].1, "legacy_inactivity_timeout");
+        assert_eq!(expired_legacy[0].2, vec![key(0x1a, false)]);
+        assert!(!st.has_any_held());
+    }
+
+    #[test]
+    fn stateful_queue_hard_cap_and_held_key_cap_resist_floods() {
+        let mut q = PendingQueues::default();
+        let a = sid();
+
+        // Pre-fill non-release press capacity, then flood thousands of unique
+        // KeyUp, MouseButton(down=false), Touch(Cancel), and Heartbeat events.
+        for i in 0..500u32 {
+            q.push_event(a, key(0x100 + i, true));
+        }
+        assert_eq!(q.stateful.len(), STATEFUL_QUEUE_CAP - STATEFUL_RELEASE_RESERVE);
+        assert_eq!(q.non_release_count, STATEFUL_QUEUE_CAP - STATEFUL_RELEASE_RESERVE);
+
+        for i in 0..2_000u32 {
+            q.push_event(a, key(0x1000 + i, false));
+            q.push_event(
+                a,
+                InputMsg::MouseButton {
+                    btn: Button::Left,
+                    down: false,
+                    x: (i as f32) / 2_000.0,
+                    y: 0.5,
+                    mon: 0,
+                },
+            );
+            q.push_event(
+                a,
+                InputMsg::Touch {
+                    id: i,
+                    phase: TouchPhase::Cancel,
+                    x: 0.1,
+                    y: 0.2,
+                    mon: 0,
+                },
+            );
+            q.push_event(
+                a,
+                InputMsg::Heartbeat {
+                    seq: u64::from(i),
+                    ts_ms: u64::from(i),
+                    held_keys: Some(vec![]),
+                },
+            );
+            assert!(
+                q.stateful.len() <= STATEFUL_QUEUE_HARD_CAP,
+                "stateful queue exceeded hard cap: {}",
+                q.stateful.len()
+            );
+        }
+        assert_eq!(q.stateful.len(), STATEFUL_QUEUE_HARD_CAP);
+        assert_eq!(q.non_release_count, 0);
+
+        // Drain and confirm counters reset cleanly.
+        let drained = q.drain_all_events();
+        assert_eq!(drained.len(), STATEFUL_QUEUE_HARD_CAP);
+        assert_eq!(q.non_release_count, 0);
+        assert!(q.queued_heartbeats.is_empty());
+
+        // Bound SessCore.held to MAX_TRACKED_HELD_KEYS distinct keys per session.
+        let mut st = ArbiterState::default();
+        let now = Instant::now();
+        st.open(a, "A".into(), true, None, now);
+        for i in 0..MAX_TRACKED_HELD_KEYS as u32 {
+            assert_eq!(
+                st.plan(a, &key(0x100 + i, true), now),
+                EventPlan::Inject { pre: vec![] }
+            );
+        }
+        // 65th distinct key is denied so held set cannot grow unbounded or leak untracked OS keys.
+        assert_eq!(st.plan(a, &key(0x999, true), now), EventPlan::Deny);
+        // Repeat press of an already-held key (auto-repeat) and mouse button still succeed.
+        assert_eq!(
+            st.plan(a, &key(0x100, true), now),
+            EventPlan::Inject { pre: vec![] }
+        );
+        assert_eq!(
+            st.plan(a, &InputMsg::MousePress { btn: Button::Left }, now),
+            EventPlan::Inject { pre: vec![] }
+        );
+        // Releasing one key frees a slot so a new distinct key succeeds again.
+        assert_eq!(
+            st.plan(a, &key(0x100, false), now),
+            EventPlan::Inject { pre: vec![] }
+        );
+        assert_eq!(
+            st.plan(a, &key(0x999, true), now),
+            EventPlan::Inject { pre: vec![] }
+        );
+        assert_eq!(st.close(a).len(), MAX_TRACKED_HELD_KEYS + 1);
+    }
+
+    #[tokio::test]
+    async fn set_mode_free_to_exclusive_releases_other_viewers_drag_and_fences_queue() {
+        let queue = Arc::new(ArbiterQueue::new());
+        let recorded = Arc::new(Mutex::new(Vec::<InputMsg>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let (a, b) = (sid(), sid());
+
+        let mut state = ArbiterState::default();
+        let mut sinks = HashMap::new();
+        let mut injector: Option<CachedInjector> = None;
+        let handle = tokio::runtime::Handle::current();
+        let mut open = move || -> Box<dyn super::super::InputInjector + Send> {
+            Box::new(RecordingInjector(Arc::clone(&rec_clone)))
+        };
+
+        fn drain_all(
+            queue: &ArbiterQueue,
+            state: &mut ArbiterState,
+            sinks: &mut HashMap<ObjectId, Sinks>,
+            injector: &mut Option<CachedInjector>,
+            handle: &tokio::runtime::Handle,
+            open: &mut impl FnMut() -> Box<dyn super::super::InputInjector + Send>,
+        ) {
+            while let Some(item) = {
+                let mut q = queue.lock();
+                q.pop_next()
+            } {
+                match item {
+                    WorkItem::Control(cmd) => {
+                        handle_control(cmd, queue, state, sinks, injector, handle, open)
+                    }
+                    WorkItem::Event(ev) => {
+                        handle_event(ev, state, sinks, injector, handle, open);
+                    }
+                    WorkItem::WatchdogTick => {}
+                }
+            }
+        }
+
+        // Open A and B in Free mode; A presses Left button (drag) and key 'a'.
+        queue.push_open(
+            a,
+            "Alice".into(),
+            true,
+            false,
+            String::new(),
+            Some(Mode::Free),
+            empty_stash(),
+            empty_stash(),
+        );
+        queue.push_open(
+            b,
+            "Bob".into(),
+            true,
+            false,
+            String::new(),
+            None,
+            empty_stash(),
+            empty_stash(),
+        );
+        queue.push_event(a, InputMsg::MousePress { btn: Button::Left });
+        queue.push_event(a, key(0x04, true));
+        drain_all(&queue, &mut state, &mut sinks, &mut injector, &handle, &mut open);
+        assert!(state.any_button_held());
+
+        // A queues pre-mode-change events BEFORE B switches Free -> Exclusive.
+        let a_pre_gen = queue.lock().session_gens.get(&a).copied().unwrap_or(0);
+        queue.push_event(a, key(0x05, true));
+        queue.push_event(
+            a,
+            InputMsg::MouseMove {
+                x: 0.9,
+                y: 0.9,
+                mon: 0,
+            },
+        );
+        recorded.lock().unwrap().clear();
+
+        // B switches Free -> Exclusive via control queue (preempts A's queued events).
+        queue.push_control(Cmd::SetMode {
+            session: b,
+            mode: Mode::Exclusive,
+        });
+
+        // Process Cmd::SetMode first.
+        let first = queue.lock().pop_next().expect("SetMode preempts events");
+        match first {
+            WorkItem::Control(cmd) => handle_control(
+                cmd,
+                &queue,
+                &mut state,
+                &mut sinks,
+                &mut injector,
+                &handle,
+                &mut open,
+            ),
+            _ => panic!("expected Cmd::SetMode"),
+        }
+
+        // Immediately on SetMode: A's button & key are released on injector,
+        // A's generation fence advanced (fencing pre-mode-change queued events),
+        // and A's pending motion was cleared.
+        {
+            let events = recorded.lock().unwrap();
+            assert!(
+                events.contains(&InputMsg::MouseRelease { btn: Button::Left }),
+                "A's held button must be released immediately: {events:?}"
+            );
+            assert!(
+                events.contains(&key(0x04, false)),
+                "A's held key must be released immediately: {events:?}"
+            );
+        }
+        assert!(!state.any_button_held());
+        assert!(!state.has_any_held());
+        assert!(
+            !state.accepts_gen(a, a_pre_gen),
+            "A's pre-mode-change generation must be fenced"
+        );
+        assert!(queue.lock().moves.is_empty());
+
+        // B moves freely; A's remaining pre-mode-change queued event is fenced
+        // even if processed now.
+        recorded.lock().unwrap().clear();
+        queue.push_event(
+            b,
+            InputMsg::MouseMove {
+                x: 0.3,
+                y: 0.4,
+                mon: 0,
+            },
+        );
+        drain_all(&queue, &mut state, &mut sinks, &mut injector, &handle, &mut open);
+        let after = recorded.lock().unwrap();
+        assert_eq!(
+            *after,
+            vec![InputMsg::MouseMove {
+                x: 0.3,
+                y: 0.4,
+                mon: 0,
+            }],
+            "A's pre-mode-change events must be fenced and B must move cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_polls_lock_release_and_clears_held_state_without_new_events() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LockableInjector {
+            locked: Arc<AtomicBool>,
+            polls: Arc<AtomicUsize>,
+        }
+        impl super::super::InputInjector for LockableInjector {
+            fn inject(&mut self, _msg: InputMsg) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn has_permission(&self) -> bool {
+                true
+            }
+            fn poll_lock_release(&mut self) -> bool {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.locked.load(Ordering::SeqCst)
+            }
+        }
+
+        let queue = ArbiterQueue::new();
+        let locked = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut state = ArbiterState::default();
+        let a = sid();
+        let t0 = Instant::now();
+        state.open(a, "Alice".into(), true, None, t0);
+        let a_pre_gen = queue.lock().bump_gen_and_clear_motion(a);
+        state.set_session_gen(a, a_pre_gen);
+
+        let mut injector: Option<CachedInjector> = Some(CachedInjector {
+            inner: Box::new(LockableInjector {
+                locked: Arc::clone(&locked),
+                polls: Arc::clone(&polls),
+            }),
+            vd_gen: current_vd_generation(),
+        });
+        let mut open = || -> Box<dyn super::super::InputInjector + Send> {
+            panic!("should reuse existing injector")
+        };
+
+        // Session holds Left Shift; queue a pre-lock event that hasn't drained yet.
+        assert_eq!(
+            state.plan(a, &key(0xe1, true), t0),
+            EventPlan::Inject { pre: vec![] }
+        );
+        queue.push_event(a, key(0x04, true));
+        assert!(state.has_any_held());
+
+        // Unlocked watchdog tick: polls backend, returns false, Shift stays held.
+        run_watchdog(&queue, &mut state, &mut injector, &mut open, t0);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(state.has_any_held());
+
+        // Seat locks with ZERO incoming events: next watchdog tick clears held
+        // state and advances generation fence.
+        locked.store(true, Ordering::SeqCst);
+        run_watchdog(&queue, &mut state, &mut injector, &mut open, t0);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert!(!state.has_any_held(), "arbiter must clear held state on lock");
+        assert!(
+            !state.accepts_gen(a, a_pre_gen),
+            "pre-lock queued events must be fenced"
+        );
+    }
+
+    #[tokio::test]
+    async fn motion_sealing_preserves_causal_order_across_button_and_modifier_boundaries() {
+        let queue = Arc::new(ArbiterQueue::new());
+        let recorded = Arc::new(Mutex::new(Vec::<InputMsg>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let a = sid();
+
+        queue.push_open(
+            a,
+            "Alice".into(),
+            true,
+            false,
+            String::new(),
+            None,
+            empty_stash(),
+            empty_stash(),
+        );
+        // 1. Relative drag: MousePress -> coalesced MouseRel(+20) -> MouseRelease.
+        queue.push_event(a, InputMsg::MousePress { btn: Button::Left });
+        queue.push_event(a, InputMsg::MouseRel { dx: 12, dy: -3 });
+        queue.push_event(a, InputMsg::MouseRel { dx: 8, dy: 3 });
+        queue.push_event(a, InputMsg::MouseRelease { btn: Button::Left });
+
+        // 2. Modifier + Wheel zoom: Ctrl↓ -> coalesced Wheel(+30) -> Ctrl↑.
+        queue.push_event(a, key(0xe0, true));
+        queue.push_event(
+            a,
+            InputMsg::MouseWheel {
+                dx: 0.0,
+                dy: 10.0,
+                mode: WheelMode::Pixel,
+            },
+        );
+        queue.push_event(
+            a,
+            InputMsg::MouseWheel {
+                dx: 0.0,
+                dy: 20.0,
+                mode: WheelMode::Pixel,
+            },
+        );
+        queue.push_event(a, key(0xe0, false));
+
+        let handle = tokio::runtime::Handle::current();
+        let wq = Arc::clone(&queue);
+        let worker_thread = std::thread::spawn(move || {
+            worker_with(wq, handle, move || {
+                Box::new(RecordingInjector(Arc::clone(&rec_clone)))
+            });
+        });
+        queue.close();
+        worker_thread.join().expect("worker exited cleanly");
+
+        let events = recorded.lock().unwrap();
+        assert_eq!(
+            *events,
+            vec![
+                InputMsg::MousePress { btn: Button::Left },
+                InputMsg::MouseRel { dx: 20, dy: 0 },
+                InputMsg::MouseRelease { btn: Button::Left },
+                key(0xe0, true),
+                InputMsg::MouseWheel {
+                    dx: 0.0,
+                    dy: 30.0,
+                    mode: WheelMode::Pixel,
+                },
+                key(0xe0, false),
+            ]
+        );
+
+        // 3. Backpressure invariant: at press_cap, sealing motion before KeyUp
+        // is skipped so motion never consumes reserved release headroom.
+        let mut q = PendingQueues::default();
+        let press_cap = STATEFUL_QUEUE_CAP - STATEFUL_RELEASE_RESERVE;
+        for _ in 0..press_cap {
+            q.push_event(a, key(0x04, true));
+        }
+        assert_eq!(q.stateful.len(), press_cap);
+        q.push_event(
+            a,
+            InputMsg::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                mon: 0,
+            },
+        );
+        q.push_event(a, key(0x04, false));
+        assert_eq!(q.moves.len(), 1, "motion must not seal into release reserve");
+        assert_eq!(q.stateful.len(), press_cap + 1);
+        assert_eq!(q.stateful.back().unwrap().msg, key(0x04, false));
+    }
+
+    #[test]
+    fn motion_round_robin_wraps_cleanly_at_255() {
+        let mut q = PendingQueues::default();
+        let a = sid();
+        q.motion_rr = 255;
+
+        let seed = |q: &mut PendingQueues| {
+            q.push_event(
+                a,
+                InputMsg::MouseMove {
+                    x: 0.25,
+                    y: 0.75,
+                    mon: 0,
+                },
+            );
+            q.push_event(a, InputMsg::MouseRel { dx: 5, dy: -2 });
+            q.push_event(
+                a,
+                InputMsg::MouseWheel {
+                    dx: 0.0,
+                    dy: 1.0,
+                    mode: WheelMode::Line,
+                },
+            );
+        };
+        seed(&mut q);
+
+        // Starting at 255 (255 % 3 == 0): must visit 0 -> 1 -> 2, never 0 -> 0.
+        assert!(matches!(
+            q.pop_motion().map(|e| e.msg),
+            Some(InputMsg::MouseMove { .. })
+        ));
+        assert_eq!(q.motion_rr, 1);
+        assert!(matches!(
+            q.pop_motion().map(|e| e.msg),
+            Some(InputMsg::MouseRel { .. })
+        ));
+        assert_eq!(q.motion_rr, 2);
+        assert!(matches!(
+            q.pop_motion().map(|e| e.msg),
+            Some(InputMsg::MouseWheel { .. })
+        ));
+        assert_eq!(q.motion_rr, 0);
+
+        // Subsequent cycle continues cleanly at bucket 0 -> 1.
+        seed(&mut q);
+        assert!(matches!(
+            q.pop_motion().map(|e| e.msg),
+            Some(InputMsg::MouseMove { .. })
+        ));
+        assert_eq!(q.motion_rr, 1);
     }
 }

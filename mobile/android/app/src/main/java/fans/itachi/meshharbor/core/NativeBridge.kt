@@ -21,4 +21,5 @@ object NativeBridge {
     external fun sshClose(handle: Long, sessionId: String): Int
     external fun rcHostPushH264(handle: Long, annexB: ByteArray, ptsUs: Long, isKeyframe: Boolean): Int
     external fun rcViewerAnnotate(handle: Long, annotateJson: String): Int
+    external fun rcViewerRequestKeyframe(handle: Long): Int
 }

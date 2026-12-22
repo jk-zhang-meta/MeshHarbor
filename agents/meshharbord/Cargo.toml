@@ -446,7 +446,7 @@ libc = "0.2"
 # Watchdog stall dumps (`thread_dump`): each thread records its own return
 # addresses in a signal handler; already in the lockfile, no new package.
 backtrace = "0.3"
-x11rb = { version = "0.13", features = ["damage", "screensaver", "randr", "xkb"], optional = true }
+x11rb = { version = "0.13", features = ["damage", "screensaver", "randr", "xkb", "shm"], optional = true }
 
 # FR-96 security review (#2055) — the root update helper stages each download in
 # a FRESH private directory (mkdtemp) instead of a fixed world-creatable name in

@@ -4099,6 +4099,66 @@ pub struct PeerRelayPolicy {
     /// tokens must preserve this field and never acquire backbone permission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_backbone_edges: Vec<PeerRelayBackboneEdge>,
+    /// Optional explicit allowlist of same-zone peer relay agent ObjectIds
+    /// (hex strings) permitted to peer with this relay within the same logical
+    /// network zone.
+    /// - `None`: legacy unrestricted (backward compatible with existing records).
+    /// - `Some(vec![])`: deny ALL same-zone relay peering.
+    /// - `Some(ids)`: allow same-zone relay peering ONLY with agent IDs in `ids`.
+    /// Cross-zone peering is unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_same_zone_relay_ids: Option<Vec<String>>,
+}
+
+impl PeerRelayPolicy {
+    pub fn is_default(&self) -> bool {
+        !self.serve
+            && self.static_endpoints.is_empty()
+            && self.approved_backbone_edges.is_empty()
+            && self.allowed_same_zone_relay_ids.is_none()
+    }
+
+    /// Whether this relay's same-zone allowlist permits peering with `other_agent_id`.
+    /// `None` means unrestricted; `Some(list)` requires an exact `ObjectId` match.
+    pub fn allows_same_zone_relay(&self, other_agent_id: ObjectId) -> bool {
+        match &self.allowed_same_zone_relay_ids {
+            None => true,
+            Some(ids) => ids
+                .iter()
+                .any(|id| ObjectId::parse_str(id.trim()).ok() == Some(other_agent_id)),
+        }
+    }
+}
+
+/// Canonical symmetric fail-closed predicate controlling same-zone relay-to-relay peering.
+///
+/// Compares resolved logical zone IDs directly (`Option<&str>`), never `cross_border`:
+/// - Both sides unrestricted (`None`): allowed (`true`).
+/// - Proven different logical zones (`Some(z1)` != `Some(z2)`): allowed (`true`).
+/// - Same logical zone (`Some(z1)` == `Some(z2)`): both sides' allowlists (if present) must permit each other.
+/// - Either side restricted (`Some(_)`) and either logical zone unresolved (`None`): fail closed (`false`).
+pub fn same_zone_relay_pair_allowed(
+    src_id: ObjectId,
+    src_policy: &PeerRelayPolicy,
+    src_zone_id: Option<&str>,
+    dst_id: ObjectId,
+    dst_policy: &PeerRelayPolicy,
+    dst_zone_id: Option<&str>,
+) -> bool {
+    if src_policy.allowed_same_zone_relay_ids.is_none()
+        && dst_policy.allowed_same_zone_relay_ids.is_none()
+    {
+        return true;
+    }
+    let src_z = src_zone_id.map(str::trim).filter(|s| !s.is_empty());
+    let dst_z = dst_zone_id.map(str::trim).filter(|s| !s.is_empty());
+    match (src_z, dst_z) {
+        (Some(z1), Some(z2)) if z1 != z2 => true,
+        (Some(z1), Some(z2)) if z1 == z2 => {
+            src_policy.allows_same_zone_relay(dst_id) && dst_policy.allows_same_zone_relay(src_id)
+        }
+        _ => false,
+    }
 }
 
 /// Bounds on FR-19 relay minting. Server-side only — the relay device
@@ -8534,6 +8594,13 @@ pub enum DeviceZoneResolution<'a> {
 }
 
 impl<'a> DeviceZoneResolution<'a> {
+    pub fn resolved_zone_id(self) -> Option<&'a str> {
+        match self {
+            Self::Resolved(z) => Some(z.id.as_str()),
+            Self::Unconfigured | Self::UnresolvedStrict => None,
+        }
+    }
+
     pub fn effective_id_and_name(self) -> (Option<String>, Option<String>) {
         match self {
             Self::Resolved(z) => (Some(z.id.clone()), Some(z.name.clone())),
@@ -12066,10 +12133,17 @@ mod backbone_policy_tests {
         let policy: PeerRelayPolicy =
             serde_json::from_str(r#"{"serve":true,"static_endpoints":[]}"#).unwrap();
         assert!(policy.approved_backbone_edges.is_empty());
+        assert!(policy.allowed_same_zone_relay_ids.is_none());
         assert!(
             serde_json::to_value(&policy)
                 .unwrap()
                 .get("approved_backbone_edges")
+                .is_none()
+        );
+        assert!(
+            serde_json::to_value(&policy)
+                .unwrap()
+                .get("allowed_same_zone_relay_ids")
                 .is_none()
         );
         let policy = PeerRelayPolicy {
@@ -12080,9 +12154,82 @@ mod backbone_policy_tests {
                 endpoint: "10.20.0.2:3478".into(),
                 cross_border: false,
             }],
+            allowed_same_zone_relay_ids: None,
         };
         let encoded = serde_json::to_value(&policy).unwrap();
         assert_eq!(serde_json::from_value::<PeerRelayPolicy>(encoded).unwrap(), policy);
+    }
+
+    #[test]
+    fn same_zone_allowlist_round_trips_and_is_default_checks_it() {
+        assert!(PeerRelayPolicy::default().is_default());
+        let deny_all = PeerRelayPolicy {
+            allowed_same_zone_relay_ids: Some(vec![]),
+            ..PeerRelayPolicy::default()
+        };
+        assert!(!deny_all.is_default());
+        let encoded = serde_json::to_value(&deny_all).unwrap();
+        assert_eq!(encoded.get("allowed_same_zone_relay_ids"), Some(&serde_json::json!([])));
+        assert_eq!(serde_json::from_value::<PeerRelayPolicy>(encoded).unwrap(), deny_all);
+
+        let peer_id = ObjectId::new();
+        let allow_one = PeerRelayPolicy {
+            serve: true,
+            allowed_same_zone_relay_ids: Some(vec![peer_id.to_hex()]),
+            ..PeerRelayPolicy::default()
+        };
+        let encoded = serde_json::to_value(&allow_one).unwrap();
+        assert_eq!(serde_json::from_value::<PeerRelayPolicy>(encoded).unwrap(), allow_one);
+    }
+
+    #[test]
+    fn same_zone_relay_pair_allowed_is_symmetric_and_fail_closed() {
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+
+        let unrestricted = PeerRelayPolicy {
+            serve: true,
+            ..PeerRelayPolicy::default()
+        };
+        let iplc_policy = PeerRelayPolicy {
+            serve: true,
+            allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+            ..PeerRelayPolicy::default()
+        };
+        let deny_all_same_zone = PeerRelayPolicy {
+            serve: true,
+            allowed_same_zone_relay_ids: Some(vec![]),
+            ..PeerRelayPolicy::default()
+        };
+
+        // Both unrestricted: always allowed even with unresolved zones.
+        assert!(same_zone_relay_pair_allowed(po0_gz, &unrestricted, Some("cn"), tencent_sh, &unrestricted, Some("cn")));
+        assert!(same_zone_relay_pair_allowed(po0_gz, &unrestricted, None, tencent_sh, &unrestricted, None));
+
+        // Same zone (`cn`): sh-jp-iplc <-> tencent-sh allowed symmetrically.
+        assert!(same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, Some("cn"), tencent_sh, &unrestricted, Some("cn")));
+        assert!(same_zone_relay_pair_allowed(tencent_sh, &unrestricted, Some("cn"), sh_jp_iplc, &iplc_policy, Some("cn")));
+
+        // Same zone (`cn`): sh-jp-iplc <-> po0-gz blocked symmetrically in BOTH directions.
+        assert!(!same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, Some("cn"), po0_gz, &unrestricted, Some("cn")));
+        assert!(!same_zone_relay_pair_allowed(po0_gz, &unrestricted, Some("cn"), sh_jp_iplc, &iplc_policy, Some("cn")));
+
+        // Cross-zone (`cn` <-> `non-cn`): ALWAYS allowed regardless of same-zone allowlist.
+        assert!(same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, Some("cn"), hyonix_tokyo, &unrestricted, Some("non-cn")));
+        assert!(same_zone_relay_pair_allowed(hyonix_tokyo, &unrestricted, Some("non-cn"), sh_jp_iplc, &iplc_policy, Some("cn")));
+        assert!(same_zone_relay_pair_allowed(sh_jp_iplc, &deny_all_same_zone, Some("cn"), hyonix_tokyo, &unrestricted, Some("non-cn")));
+
+        // Empty allowlist denies ALL same-zone peers.
+        assert!(!same_zone_relay_pair_allowed(sh_jp_iplc, &deny_all_same_zone, Some("cn"), tencent_sh, &unrestricted, Some("cn")));
+        assert!(!same_zone_relay_pair_allowed(tencent_sh, &unrestricted, Some("cn"), sh_jp_iplc, &deny_all_same_zone, Some("cn")));
+
+        // Unresolved zone with any restriction fails closed in BOTH directions.
+        assert!(!same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, None, tencent_sh, &unrestricted, Some("cn")));
+        assert!(!same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, Some("cn"), tencent_sh, &unrestricted, None));
+        assert!(!same_zone_relay_pair_allowed(sh_jp_iplc, &iplc_policy, None, hyonix_tokyo, &unrestricted, None));
+        assert!(!same_zone_relay_pair_allowed(tencent_sh, &unrestricted, Some(""), sh_jp_iplc, &iplc_policy, Some("cn")));
     }
 
     #[test]

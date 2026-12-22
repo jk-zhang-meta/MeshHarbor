@@ -1485,6 +1485,13 @@ impl TenantZoneSnapshot {
             .await;
     }
 
+    pub fn resolved_zone_id(&self, agent_id: ObjectId) -> Option<&str> {
+        if !self.has_zones() || self.read_failed || self.superseded {
+            return None;
+        }
+        self.resolve_agent(agent_id).resolved_zone_id()
+    }
+
     pub fn same_resolved_zone(&self, agent_a: ObjectId, agent_b: ObjectId) -> bool {
         if !self.has_zones() || self.read_failed || self.superseded {
             return false;
@@ -1539,21 +1546,25 @@ impl TenantZoneSnapshot {
             .unwrap_or_else(|| "100.64.0.0/10".to_string());
         let mut relays = Vec::new();
         let mut live_nodes = HashMap::new();
-        if self.has_zones()
+        let need_relays =
+            self.has_zones() || !agent.peer_relay_policy.approved_backbone_edges.is_empty();
+        if need_relays
             && !self.read_failed
             && !self.superseded
             && let Ok(rows) = crate::org_relay::list_relay_approved_cached(state, tenant_id).await
         {
-            let machine_ids: Vec<String> = rows.iter().map(|p| p.machine_id.clone()).collect();
-            if let Ok(mut by_machine) = state
-                .overlay_nodes
-                .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
-                .await
-            {
-                for peer in &rows {
-                    let Some(peer_aid) = peer.id else { continue };
-                    if let Some(node) = by_machine.remove(&peer.machine_id) {
-                        live_nodes.insert(peer_aid, node);
+            if self.has_zones() {
+                let machine_ids: Vec<String> = rows.iter().map(|p| p.machine_id.clone()).collect();
+                if let Ok(mut by_machine) = state
+                    .overlay_nodes
+                    .find_live_by_tenant_and_machines(tenant_id, &machine_ids)
+                    .await
+                {
+                    for peer in &rows {
+                        let Some(peer_aid) = peer.id else { continue };
+                        if let Some(node) = by_machine.remove(&peer.machine_id) {
+                            live_nodes.insert(peer_aid, node);
+                        }
                     }
                 }
             }
@@ -1565,6 +1576,30 @@ impl TenantZoneSnapshot {
             agent,
             &relays,
             &live_nodes,
+        )
+    }
+
+    /// Fail closed when an explicit backbone edge's target relay is absent from
+    /// `relays_by_id` (revoked/unapproved/missing) or disallowed by the symmetric
+    /// same-zone relay allowlist.
+    fn explicit_backbone_edge_allowed(
+        &self,
+        own_id: ObjectId,
+        own_policy: &meshharbor_remote_control::models::PeerRelayPolicy,
+        own_zone_id: Option<&str>,
+        tid: ObjectId,
+        relays_by_id: &HashMap<ObjectId, &Agent>,
+    ) -> bool {
+        let Some(target) = relays_by_id.get(&tid) else {
+            return false;
+        };
+        meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+            own_id,
+            own_policy,
+            own_zone_id,
+            tid,
+            &target.peer_relay_policy,
+            self.resolved_zone_id(tid),
         )
     }
 
@@ -1585,6 +1620,9 @@ impl TenantZoneSnapshot {
         let Some(own_id) = agent.id else {
             return Vec::new();
         };
+        let own_zone_id = self.resolved_zone_id(own_id);
+        let relays_by_id: HashMap<ObjectId, &Agent> =
+            relays.iter().filter_map(|r| r.id.map(|id| (id, r))).collect();
         let mut out: Vec<String> = Vec::new();
         let mut explicit_targets = HashSet::new();
         for edge in agent
@@ -1593,8 +1631,18 @@ impl TenantZoneSnapshot {
             .iter()
             .take(MAX_PEER_RELAY_BACKBONE_EDGES)
         {
-            if let Ok(tid) = ObjectId::parse_str(&edge.relay_agent_id) {
-                explicit_targets.insert(tid);
+            let Ok(tid) = ObjectId::parse_str(&edge.relay_agent_id) else {
+                continue;
+            };
+            explicit_targets.insert(tid);
+            if !self.explicit_backbone_edge_allowed(
+                own_id,
+                &agent.peer_relay_policy,
+                own_zone_id,
+                tid,
+                &relays_by_id,
+            ) {
+                continue;
             }
             if crate::routes::peer_relay::valid_backbone_endpoint(&edge.endpoint)
                 && crate::routes::peer_relay::backbone_endpoint_outside_overlay(
@@ -1628,6 +1676,16 @@ impl TenantZoneSnapshot {
             let DeviceZoneResolution::Resolved(peer_zone) = self.resolve_agent(peer_aid) else {
                 continue;
             };
+            if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                own_id,
+                &agent.peer_relay_policy,
+                Some(own_zone.id.as_str()),
+                peer_aid,
+                &peer.peer_relay_policy,
+                Some(peer_zone.id.as_str()),
+            ) {
+                continue;
+            }
             let same_zone = peer_zone.id == own_zone.id;
             // FR-125: with auto links a relay may dial any other relay, in
             // any zone; the zone rule is applied where a pair's path is built.
@@ -2215,5 +2273,129 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn explicit_backbone_edge_fails_closed_when_target_missing_from_relays() {
+        use meshharbor_remote_control::models::{NetworkZone, PeerRelayPolicy};
+
+        let tenant_id = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+        let missing_target = ObjectId::new();
+        let now = now_ms_truncated();
+
+        let cn_zone: NetworkZone = serde_json::from_value(serde_json::json!({
+            "id": "cn",
+            "name": "China",
+            "auto_countries": ["CN"],
+        }))
+        .unwrap();
+        let non_cn_zone: NetworkZone = serde_json::from_value(serde_json::json!({
+            "id": "non-cn",
+            "name": "Overseas",
+            "auto_countries": ["JP"],
+        }))
+        .unwrap();
+        let facts = |pinned: &str| AgentZoneFacts {
+            pinned_zone_id: Some(pinned.to_string()),
+            country_code: None,
+            physical_country: None,
+            physical_seen_at_ms: None,
+            default_route_vpn: false,
+            last_clean_zone_id: None,
+        };
+        let snap = TenantZoneSnapshot {
+            revision: 1,
+            zones: vec![cn_zone, non_cn_zone],
+            read_failed: false,
+            superseded: false,
+            agents_loaded: true,
+            agents: HashMap::from([
+                (po0_gz, facts("cn")),
+                (tencent_sh, facts("cn")),
+                (sh_jp_iplc, facts("cn")),
+                (hyonix_tokyo, facts("non-cn")),
+            ]),
+            zone_gateways_ordered: HashMap::new(),
+            zone_gateways: HashMap::new(),
+            zone_infra_countries: HashMap::new(),
+            zone_central_relay_ok: HashMap::new(),
+            geoip: None,
+            captured_at_ms: now.timestamp_millis(),
+        };
+
+        let make_relay = |id: ObjectId, name: &str, policy: PeerRelayPolicy| -> Agent {
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "tenant_id": tenant_id,
+                "owner_user_id": ObjectId::new(),
+                "name": name,
+                "machine_id": format!("m-{name}"),
+                "os": "linux",
+                "agent_version": "7.22.0",
+                "agent_token_hash": "hash",
+                "status": "online",
+                "last_seen_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }))
+            .unwrap();
+            a.id = Some(id);
+            a.peer_relay_policy = policy;
+            a
+        };
+
+        let unrestricted = PeerRelayPolicy {
+            serve: true,
+            ..PeerRelayPolicy::default()
+        };
+        let iplc = make_relay(
+            sh_jp_iplc,
+            "sh-jp-iplc",
+            PeerRelayPolicy {
+                serve: true,
+                allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let tokyo = make_relay(hyonix_tokyo, "hyonix-tokyo", unrestricted.clone());
+        let relays_by_id: HashMap<ObjectId, &Agent> =
+            [(sh_jp_iplc, &iplc), (hyonix_tokyo, &tokyo)]
+                .into_iter()
+                .collect();
+
+        // Missing target MUST fail closed even when source policy is unrestricted (`None`).
+        assert!(!snap.explicit_backbone_edge_allowed(
+            po0_gz,
+            &unrestricted,
+            Some("cn"),
+            missing_target,
+            &relays_by_id,
+        ));
+        // Present restricted same-zone target denies `po0-gz` and permits `tencent-sh`.
+        assert!(!snap.explicit_backbone_edge_allowed(
+            po0_gz,
+            &unrestricted,
+            Some("cn"),
+            sh_jp_iplc,
+            &relays_by_id,
+        ));
+        assert!(snap.explicit_backbone_edge_allowed(
+            tencent_sh,
+            &unrestricted,
+            Some("cn"),
+            sh_jp_iplc,
+            &relays_by_id,
+        ));
+        // Cross-zone target remains allowed.
+        assert!(snap.explicit_backbone_edge_allowed(
+            po0_gz,
+            &unrestricted,
+            Some("cn"),
+            hyonix_tokyo,
+            &relays_by_id,
+        ));
     }
 }

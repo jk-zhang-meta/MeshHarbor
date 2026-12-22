@@ -21,6 +21,111 @@ fn relation_invalid(a: PartyZone, b: PartyZone, crossing: bool) -> bool {
     matches!((a, b), (PartyZone::Known(a), PartyZone::Known(b)) if (a != b) != crossing)
 }
 
+/// Check that every relay-to-relay hop and every serving-relay member leg in
+/// `session` satisfies the symmetric fail-closed `same_zone_relay_pair_allowed` rule.
+///
+/// Ordinary non-relay members (absent from `relays_by_id` or `serve == false`)
+/// are unaffected on their member-to-relay leg.
+pub(super) fn session_same_zone_relays_allowed<'a, F>(
+    session: &OrgRelaySession,
+    relays_by_id: &std::collections::HashMap<
+        meshharbor_id::ObjectId,
+        &'a meshharbor_remote_control::models::Agent,
+    >,
+    zone_of: F,
+) -> bool
+where
+    F: Fn(meshharbor_id::ObjectId) -> Option<&'a str>,
+{
+    use meshharbor_remote_control::models::{
+        NodeRef, PeerRelayPolicy, same_zone_relay_pair_allowed,
+    };
+
+    let unrestricted = PeerRelayPolicy::default();
+    let member_relay_ok =
+        |member_idx: usize, relay_agent_id: meshharbor_id::ObjectId| -> bool {
+            let NodeRef::Agent { agent_id: m_aid } = session.members[member_idx].party.node_ref
+            else {
+                return true;
+            };
+            if m_aid == relay_agent_id {
+                return true;
+            }
+            let Some(m_agent) = relays_by_id.get(&m_aid) else {
+                return true;
+            };
+            if !m_agent.peer_relay_policy.serve {
+                return true;
+            }
+            let r_policy = relays_by_id
+                .get(&relay_agent_id)
+                .map(|a| &a.peer_relay_policy)
+                .unwrap_or(&unrestricted);
+            same_zone_relay_pair_allowed(
+                m_aid,
+                &m_agent.peer_relay_policy,
+                zone_of(m_aid),
+                relay_agent_id,
+                r_policy,
+                zone_of(relay_agent_id),
+            )
+        };
+
+    let last_agent = session
+        .hops
+        .last()
+        .map(|h| h.relay_agent_id)
+        .unwrap_or(session.relay_agent_id);
+    if !member_relay_ok(0, session.relay_agent_id) || !member_relay_ok(1, last_agent) {
+        return false;
+    }
+
+    let mut prev_agent = session.relay_agent_id;
+    for hop in &session.hops {
+        let src_policy = relays_by_id
+            .get(&prev_agent)
+            .map(|a| &a.peer_relay_policy)
+            .unwrap_or(&unrestricted);
+        let dst_policy = relays_by_id
+            .get(&hop.relay_agent_id)
+            .map(|a| &a.peer_relay_policy)
+            .unwrap_or(&unrestricted);
+        if !same_zone_relay_pair_allowed(
+            prev_agent,
+            src_policy,
+            zone_of(prev_agent),
+            hop.relay_agent_id,
+            dst_policy,
+            zone_of(hop.relay_agent_id),
+        ) {
+            return false;
+        }
+        prev_agent = hop.relay_agent_id;
+    }
+    true
+}
+
+/// Unconfigured-zone fail-closed check shared across both implicit and explicit
+/// sessions: whenever any approved relay carries a same-zone allowlist, every
+/// relay hop and serving-relay member leg must satisfy `same_zone_relay_pair_allowed`
+/// with unresolved (`None`) logical zones.
+fn unconfigured_zone_session_allowed(
+    session: &OrgRelaySession,
+    relays: &[meshharbor_remote_control::models::Agent],
+) -> bool {
+    if !relays
+        .iter()
+        .any(|a| a.peer_relay_policy.allowed_same_zone_relay_ids.is_some())
+    {
+        return true;
+    }
+    let by_id: std::collections::HashMap<_, _> = relays
+        .iter()
+        .filter_map(|a| a.id.map(|id| (id, a)))
+        .collect();
+    session_same_zone_relays_allowed(session, &by_id, |_| None)
+}
+
 pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> Decision {
     let epoch = state.org_relay.eligibility_generation();
     let mode = iso::mode(state);
@@ -58,6 +163,19 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
         };
         if session.hops.is_empty() {
             if !gw0.contains(&session.relay_agent_id) || !gw1.contains(&session.relay_agent_id) {
+                return Decision::Invalid;
+            }
+            let Ok(relays) = super::list_relay_approved_cached(state, session.tenant_id).await
+            else {
+                return Decision::Uncertain { retryable: true };
+            };
+            let by_id: std::collections::HashMap<_, _> = relays
+                .iter()
+                .filter_map(|a| a.id.map(|id| (id, a)))
+                .collect();
+            if !session_same_zone_relays_allowed(session, &by_id, |aid| {
+                topo.network_zones.resolved_zone_id(aid)
+            }) {
                 return Decision::Invalid;
             }
         } else {
@@ -103,6 +221,11 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
                 .iter()
                 .filter_map(|a| a.id.map(|id| (id, a)))
                 .collect();
+            if !session_same_zone_relays_allowed(session, &by_id, |aid| {
+                topo.network_zones.resolved_zone_id(aid)
+            }) {
+                return Decision::Invalid;
+            }
             let mut prev_agent = session.relay_agent_id;
             let mut prev_node = session.relay.node_id;
             let now = std::time::Instant::now();
@@ -113,7 +236,17 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
                 let Some(src) = by_id.get(&prev_agent) else {
                     return Decision::Invalid;
                 };
-                if !by_id.contains_key(&hop.relay_agent_id) {
+                let Some(dst) = by_id.get(&hop.relay_agent_id) else {
+                    return Decision::Invalid;
+                };
+                if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+                    prev_agent,
+                    &src.peer_relay_policy,
+                    topo.network_zones.resolved_zone_id(prev_agent),
+                    hop.relay_agent_id,
+                    &dst.peer_relay_policy,
+                    topo.network_zones.resolved_zone_id(hop.relay_agent_id),
+                ) {
                     return Decision::Invalid;
                 }
                 let explicit_for_target = src
@@ -170,6 +303,16 @@ pub(super) async fn check(state: &NetworkState, session: &OrgRelaySession) -> De
                 return Decision::Uncertain { retryable: true };
             }
             return Decision::Fits;
+        }
+    } else {
+        // Logical network zones are unconfigured (`None` for all zones): if any
+        // relay on a hop or relay-member leg carries a same-zone allowlist, fail
+        // closed for BOTH explicit and implicit sessions.
+        let Ok(relays) = super::list_relay_approved_cached(state, session.tenant_id).await else {
+            return Decision::Uncertain { retryable: true };
+        };
+        if !unconfigured_zone_session_allowed(session, &relays) {
+            return Decision::Invalid;
         }
     }
 
@@ -272,5 +415,199 @@ mod tests {
         assert!(!relation_invalid(zones[0], zones[1], false));
         assert!(relation_invalid(zones[1], zones[2], false));
         assert!(!relation_invalid(zones[1], zones[2], true));
+    }
+
+    #[test]
+    fn session_same_zone_revalidation_rejects_disallowed_pair_in_both_directions() {
+        use super::super::{LineLeg, SessionMember, SessionParty};
+        use meshharbor_id::ObjectId;
+        use meshharbor_remote_control::models::{Agent, NodeRef, PeerRelayPolicy};
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let tenant_id = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+        let client_laptop = ObjectId::new();
+
+        let make_agent = |id: ObjectId, name: &str, policy: PeerRelayPolicy| -> Agent {
+            let now_dt = meshharbor_id::now_ms_truncated();
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "tenant_id": tenant_id,
+                "owner_user_id": ObjectId::new(),
+                "name": name,
+                "machine_id": format!("m-{name}"),
+                "os": "linux",
+                "agent_version": "7.22.0",
+                "agent_token_hash": "hash",
+                "status": "online",
+                "last_seen_at": now_dt,
+                "created_at": now_dt,
+                "updated_at": now_dt,
+            }))
+            .unwrap();
+            a.id = Some(id);
+            a.peer_relay_policy = policy;
+            a
+        };
+
+        let iplc_agent = make_agent(
+            sh_jp_iplc,
+            "sh-jp-iplc",
+            PeerRelayPolicy {
+                serve: true,
+                allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let sh_agent = make_agent(
+            tencent_sh,
+            "tencent-sh",
+            PeerRelayPolicy {
+                serve: true,
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let gz_agent = make_agent(
+            po0_gz,
+            "po0-gz",
+            PeerRelayPolicy {
+                serve: true,
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let tokyo_agent = make_agent(
+            hyonix_tokyo,
+            "hyonix-tokyo",
+            PeerRelayPolicy {
+                serve: true,
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let by_id: HashMap<ObjectId, &Agent> = [
+            (sh_jp_iplc, &iplc_agent),
+            (tencent_sh, &sh_agent),
+            (po0_gz, &gz_agent),
+            (hyonix_tokyo, &tokyo_agent),
+        ]
+        .into_iter()
+        .collect();
+        let zones: HashMap<ObjectId, &str> = [
+            (sh_jp_iplc, "cn"),
+            (tencent_sh, "cn"),
+            (po0_gz, "cn"),
+            (hyonix_tokyo, "non-cn"),
+        ]
+        .into_iter()
+        .collect();
+        let zone_of = |aid| zones.get(&aid).copied();
+
+        let make_session = |m0: ObjectId, m1: ObjectId, relays: &[ObjectId]| -> OrgRelaySession {
+            let now = Instant::now();
+            let member = |aid: ObjectId| SessionMember {
+                party: SessionParty {
+                    node_id: ObjectId::new(),
+                    node_ref: NodeRef::Agent { agent_id: aid },
+                },
+                wg_public_key: "k".into(),
+                bind_secret: "s".into(),
+            };
+            let hops = relays[1..]
+                .iter()
+                .map(|&aid| LineLeg {
+                    relay: SessionParty {
+                        node_id: ObjectId::new(),
+                        node_ref: NodeRef::Agent { agent_id: aid },
+                    },
+                    relay_agent_id: aid,
+                    vni: 2,
+                    generation: 1,
+                    relay_port: 3478,
+                    endpoints: vec!["198.51.100.2:3478".into()],
+                    private_endpoint: "10.0.0.2:3478".into(),
+                    requires_cross_border_approval: false,
+                    bridge_id: ObjectId::new(),
+                    bridge_secrets: ["a".into(), "b".into()],
+                })
+                .collect();
+            OrgRelaySession {
+                tenant_id,
+                pair_key: "p".into(),
+                vni: 1,
+                generation: 1,
+                relay: SessionParty {
+                    node_id: ObjectId::new(),
+                    node_ref: NodeRef::Agent {
+                        agent_id: relays[0],
+                    },
+                },
+                relay_agent_id: relays[0],
+                implicit: false,
+                members: [member(m0), member(m1)],
+                relay_port: 3478,
+                endpoints: vec!["198.51.100.1:3478".into()],
+                expires_at: now + Duration::from_secs(60),
+                bind_by: now,
+                hops,
+            }
+        };
+
+        // Disallowed same-zone hops in BOTH directions are rejected.
+        let gz_to_iplc = make_session(client_laptop, hyonix_tokyo, &[po0_gz, sh_jp_iplc, hyonix_tokyo]);
+        let iplc_to_gz = make_session(hyonix_tokyo, client_laptop, &[hyonix_tokyo, sh_jp_iplc, po0_gz]);
+        assert!(!session_same_zone_relays_allowed(&gz_to_iplc, &by_id, zone_of));
+        assert!(!session_same_zone_relays_allowed(&iplc_to_gz, &by_id, zone_of));
+
+        // Allowed same-zone hop + cross-zone hop passes in BOTH directions.
+        let sh_to_iplc_to_tokyo =
+            make_session(client_laptop, hyonix_tokyo, &[tencent_sh, sh_jp_iplc, hyonix_tokyo]);
+        let tokyo_to_iplc_to_sh =
+            make_session(hyonix_tokyo, client_laptop, &[hyonix_tokyo, sh_jp_iplc, tencent_sh]);
+        assert!(session_same_zone_relays_allowed(&sh_to_iplc_to_tokyo, &by_id, zone_of));
+        assert!(session_same_zone_relays_allowed(&tokyo_to_iplc_to_sh, &by_id, zone_of));
+
+        // Serving relay `po0-gz` directly attached to `sh-jp-iplc` as member leg is rejected;
+        // ordinary non-relay `client_laptop` directly attached to `sh-jp-iplc` is allowed.
+        let gz_member_via_iplc = make_session(po0_gz, hyonix_tokyo, &[sh_jp_iplc, hyonix_tokyo]);
+        let laptop_member_via_iplc =
+            make_session(client_laptop, hyonix_tokyo, &[sh_jp_iplc, hyonix_tokyo]);
+        assert!(!session_same_zone_relays_allowed(&gz_member_via_iplc, &by_id, zone_of));
+        assert!(session_same_zone_relays_allowed(&laptop_member_via_iplc, &by_id, zone_of));
+
+        // Unresolved zones fail closed when restricted.
+        assert!(!session_same_zone_relays_allowed(&sh_to_iplc_to_tokyo, &by_id, |_| None));
+
+        // Implicit sessions MUST ALSO fail closed when zones are unconfigured and
+        // a serving relay routes through a restricted relay (and after flipping serve: false -> true).
+        let peer_laptop = ObjectId::new();
+        let mut implicit_gz_via_iplc = make_session(po0_gz, peer_laptop, &[sh_jp_iplc]);
+        implicit_gz_via_iplc.implicit = true;
+        let mut implicit_laptop_via_iplc = make_session(client_laptop, peer_laptop, &[sh_jp_iplc]);
+        implicit_laptop_via_iplc.implicit = true;
+
+        // Before `po0-gz` has `serve: true` (not in approved relays), its implicit session is allowed.
+        let relays_before_serve_flip = vec![iplc_agent.clone(), sh_agent.clone(), tokyo_agent.clone()];
+        assert!(unconfigured_zone_session_allowed(
+            &implicit_gz_via_iplc,
+            &relays_before_serve_flip,
+        ));
+        assert!(unconfigured_zone_session_allowed(
+            &implicit_laptop_via_iplc,
+            &relays_before_serve_flip,
+        ));
+
+        // After flipping `po0-gz` to `serve: true`, its implicit session MUST fail closed,
+        // while the ordinary non-relay client's implicit session stays allowed.
+        let relays_after_serve_flip = vec![iplc_agent, sh_agent, gz_agent, tokyo_agent];
+        assert!(!unconfigured_zone_session_allowed(
+            &implicit_gz_via_iplc,
+            &relays_after_serve_flip,
+        ));
+        assert!(unconfigured_zone_session_allowed(
+            &implicit_laptop_via_iplc,
+            &relays_after_serve_flip,
+        ));
     }
 }

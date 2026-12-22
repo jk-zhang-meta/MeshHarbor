@@ -238,9 +238,9 @@ export function deadAirDelayMs(streak: number): number {
  *
  * - `RC_PC_DISCONNECTED_GRACE_MS`: how long the peer connection may sit
  *   in `'disconnected'` before we treat it as a failure and re-create
- *   the session. ICE flaps recover in ~1-2 s; a VPN flip on the host
- *   never does — 4 s separates the two without a visible false-positive
- *   window.
+ *   the session. Kept at 8 s (> `webrtc-ice`'s 5 s disconnect timeout) so
+ *   cross-Pacific jitter / transient ICE flaps recover cleanly while
+ *   `iceConnectionState === 'failed'` still tears down immediately.
  * - `RC_SIGNALING_TIMEOUT_MS`: max time in `'negotiating'` before the
  *   attempt is abandoned and the ladder advances. ICE legitimately
  *   varies by network here (a corp-VPN host reaching a DERP relay is
@@ -264,7 +264,7 @@ export function deadAirDelayMs(streak: number): number {
  *   counters stay flat through `RC_STALL_FAIL_TICKS` (probe unanswered)
  *   is the pipe declared dead.
  */
-export const RC_PC_DISCONNECTED_GRACE_MS = 4000
+export const RC_PC_DISCONNECTED_GRACE_MS = 8000
 export const RC_SIGNALING_TIMEOUT_MS = 15000
 export const RC_REQUEST_TIMEOUT_MS = 4000
 
@@ -1388,9 +1388,10 @@ export function displayScale(args: {
   const dpr = known(args.dpr) ? args.dpr : 1
   // The CSS box the frame is painted into, per scale mode (mirrors
   // `videoScaleStyle` + the adaptive contain-fit / edge-to-edge fill in the view).
+  // `original` renders at `framePx / dpr` CSS px = 1:1 physical pixels on HiDPI.
   const cssFactor =
     mode === 'original'
-      ? 1
+      ? 1 / dpr
       : mode === 'custom'
         ? Math.max(5, Math.min(1000, customPct)) / 100
         : mode === 'fill'
@@ -4683,6 +4684,11 @@ export function createHeldInputTracker(): HeldInputTracker {
  *  and Tab/Backspace were swallowed by the field's own preventDefault. The
  *  mobile keyboard's capture textarea is the one editable element whose keys
  *  ARE meant for the host. */
+function isMobileKeyboardCapture(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return !!el?.classList?.contains('mobile-keyboard-capture')
+}
+
 export function isLocalTextField(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null
   if (!el || typeof el.tagName !== 'string') return false
@@ -5165,6 +5171,13 @@ export function useRemoteControl(
      * monitor to (forwarded as `monitor_target_session_id` on `rc:session.request`).
      */
     monitorTargetSessionId?: () => string | null
+    /**
+     * Display Match intent getter from the viewer (true when Display Match is
+     * enabled and supported for this target). Suppresses competing Fit
+     * resolution sends during connect, control-DC open, and standby promotion
+     * unless the host refuses Display Match.
+     */
+    displayMatchEnabled?: () => boolean
   },
 ) {
   const ws = useWsStore()
@@ -5453,9 +5466,27 @@ export function useRemoteControl(
    *  for mac hosts; the toolbar toggle restores literal Ctrl for terminal
    *  work — SIGINT et al). No effect on non-mac hosts. */
   const ctrlAsCmd = ref(true)
-  // Release-consistency state for translateModifierForHost — keyed on what
-  // was actually sent, so a mid-hold toggle flip can't strand a held Cmd.
-  const ctrlSubState = { ctrlHeldAsCmd: false }
+  // Release-consistency state for translateModifierForHost — per-HID map keyed
+  // on what was actually sent so overlapping Left+Right Ctrl or a mid-hold
+  // toggle flip can never strand a held Cmd or Ctrl.
+  const ctrlSubState: CtrlSubState = { ctrlHeldAsCmd: false, held: new Map() }
+  /** Incremented whenever `releaseHeldInputs()` runs so `TouchControls`
+   *  synchronizes its driver/UI state with host key/button releases. */
+  const inputReleaseEpoch = ref(0)
+  let inputSeq = 0
+  let inputHeartbeatSeq = 0
+  let activeReleaseHeldInputs: (() => void) | null = null
+  let stopHeldKeyHeartbeat: (() => void) | null = null
+  // Bounded FIFO for stateful input edges produced while the negotiated
+  // `input-reliable` DC is still `'connecting'`, preventing press/release
+  // reordering across unordered `input` vs ordered `input-reliable`.
+  const PENDING_RELIABLE_INPUT_MAX = 64
+  const pendingReliableInput: Record<string, unknown>[] = []
+  // Shared HID key ownership across physical keyboard (`phys:<code>`),
+  // TouchControls (`ctrl:<usage>`), and MobileKeyboard/toolbar (`virtual`).
+  // Suppresses premature OS KeyUp while another source still holds the HID
+  // and avoids redundant modifier KeyDowns across overlapping sources.
+  const hidOwners = new Map<number, Set<string>>()
   const supportsClipboardAck = computed(() => clipboardCaps.value.includes('ack'))
   const supportsClipboardEvents = computed(() => clipboardCaps.value.includes('events'))
   const supportsClipboardImages = computed(() => clipboardCaps.value.includes('images'))
@@ -7834,34 +7865,147 @@ export function useRemoteControl(
     if (!allowed) exitRelativeMouse()
   }
 
-  function sendInput(msg: Record<string, unknown>) {
+  function isReleaseInputMsg(msg: Record<string, unknown>): boolean {
+    const t = msg.t
+    if (t === 'mouse_release') return true
+    if ((t === 'key' || t === 'mouse_button') && msg.down === false) return true
+    return false
+  }
+
+  function enqueuePendingReliableInput(wireMsg: Record<string, unknown>): void {
+    if (pendingReliableInput.length >= PENDING_RELIABLE_INPUT_MAX) {
+      // Drop the oldest non-release event first so a burst never strands a key/button down.
+      const dropIdx = pendingReliableInput.findIndex((m) => !isReleaseInputMsg(m))
+      pendingReliableInput.splice(dropIdx >= 0 ? dropIdx : 0, 1)
+    }
+    pendingReliableInput.push(wireMsg)
+  }
+
+  function flushPendingReliableInput(ch: RTCDataChannel): void {
+    if (pendingReliableInput.length === 0 || ch.readyState !== 'open') return
+    const queued = pendingReliableInput.splice(0)
+    for (const wireMsg of queued) {
+      if (ch.readyState !== 'open') break
+      try {
+        ch.send(JSON.stringify(wireMsg))
+      } catch {
+        break
+      }
+    }
+  }
+
+  function hidIsOwned(code: number): boolean {
+    const owners = hidOwners.get(code)
+    return owners !== undefined && owners.size > 0
+  }
+
+  function acquireHidOwner(
+    code: number,
+    owner: string,
+    mods: number,
+    suppressDupDown: boolean,
+  ): RTCDataChannel | null {
+    if (!inputGranted.value) return null
+    if (adminTakenOver.value) return null
+    if (silentMonitor && !adminTakeoverActive.value) return null
+    let owners = hidOwners.get(code)
+    const alreadyOwned = owners !== undefined && owners.size > 0
+    if (alreadyOwned && suppressDupDown) {
+      const reliable = channels.inputReliable
+      const ch =
+        reliable && (reliable.readyState === 'open' || reliable.readyState === 'connecting')
+          ? reliable
+          : channels.input && channels.input.readyState === 'open'
+            ? channels.input
+            : null
+      if (!ch) return null
+      owners!.add(owner)
+      return ch
+    }
+    const usedCh = sendInput({ t: 'key', code, down: true, mods })
+    if (usedCh) {
+      if (!owners) {
+        owners = new Set()
+        hidOwners.set(code, owners)
+      }
+      owners.add(owner)
+    }
+    return usedCh
+  }
+
+  function releaseHidOwner(
+    code: number,
+    owner: string,
+    mods: number,
+    emitIfUnowned: boolean,
+  ): boolean {
+    const owners = hidOwners.get(code)
+    const hadOwner = owners?.delete(owner) ?? false
+    if (owners && owners.size > 0) {
+      // Another source still holds this HID — suppress premature OS KeyUp.
+      return false
+    }
+    if (owners) hidOwners.delete(code)
+    if (!hadOwner && !emitIfUnowned) return false
+    sendInput({ t: 'key', code, down: false, mods })
+    return true
+  }
+
+  function sendInput(msg: Record<string, unknown>): RTCDataChannel | null {
     // Multi-user P3: a view-effective session (the server stripped INPUT
     // because another live session holds it) sends nothing - the agent's
     // input DC is in drop-only mode anyway; suppressing here saves the
     // wire and makes the state observable (`inputGranted` export).
-    if (!inputGranted.value) return
+    if (!inputGranted.value) return null
     // 0.5.0 — Admin takeover / silent monitor view-only client-side guard:
     // regular controllers stop sending wire input while an admin holds control,
     // and silent monitors stay strictly view-only until takeover is toggled on.
-    if (adminTakenOver.value) return
-    if (silentMonitor && !adminTakeoverActive.value) return
-    // Route stateful transitions (key edges, text, mouse button edges) over
-    // the reliable ordered `input-reliable` DC when open so packet loss or
-    // reordering cannot leave a key or mouse button stuck down; keep coalesced
-    // motion/wheel on the unreliable unordered `input` lane for lowest jitter.
+    if (adminTakenOver.value) return null
+    if (silentMonitor && !adminTakeoverActive.value) return null
+    // Route stateful transitions (key edges, text, mouse button edges,
+    // relative press/release, SAS) over the reliable ordered `input-reliable`
+    // DC when negotiated so packet loss or reordering cannot leave a key or
+    // mouse button stuck down; keep coalesced motion/wheel on the unreliable
+    // unordered `input` lane for lowest jitter.
     const t = msg.t
-    const stateful = t === 'key' || t === 'key_text' || t === 'mouse_button'
+    const stateful =
+      t === 'key' ||
+      t === 'key_text' ||
+      t === 'mouse_button' ||
+      t === 'mouse_press' ||
+      t === 'mouse_release' ||
+      t === 'sas'
     const reliable = stateful ? channels.inputReliable : undefined
+    if (reliable && reliable.readyState === 'connecting') {
+      // While the negotiated reliable DC is still opening, queue stateful
+      // events in exact FIFO order instead of spilling them onto unordered
+      // `input` (which lets a later release on `input-reliable` overtake a
+      // press on `input`). Flush immediately in `inputReliable.onopen`.
+      if (idleEndsAt.value !== null) idleEndsAt.value = null
+      lastUserInputSentAtMs = performance.now()
+      inputSeq = ((inputSeq + 1) >>> 0) || 1
+      const wireMsg = msg.seq === undefined ? { ...msg, seq: inputSeq } : msg
+      enqueuePendingReliableInput(wireMsg)
+      return reliable
+    }
+    // Fall back to `channels.input` only when `inputReliable` is absent/not
+    // negotiated or has closed/errored.
     const ch = reliable && reliable.readyState === 'open' ? reliable : channels.input
-    if (!ch || ch.readyState !== 'open') return
+    if (!ch || ch.readyState !== 'open') return null
     // FR-101 P4b-2b — this input is activity: the device withdraws its idle
     // warning on its next look, and the countdown goes now, not seconds later.
     if (idleEndsAt.value !== null) idleEndsAt.value = null
     lastUserInputSentAtMs = performance.now()
+    // Attach a wrapping monotonic non-zero u32 `seq` so host `frame-telemetry`
+    // `lastInputSeq` can measure end-to-end input-to-photon RTT.
+    inputSeq = ((inputSeq + 1) >>> 0) || 1
+    const wireMsg = msg.seq === undefined ? { ...msg, seq: inputSeq } : msg
     try {
-      ch.send(JSON.stringify(msg))
+      ch.send(JSON.stringify(wireMsg))
+      return ch
     } catch {
       /* channel may have closed between the check and send — drop */
+      return null
     }
   }
 
@@ -7979,7 +8123,11 @@ export function useRemoteControl(
    *  0x08 = Meta/Win — matches `kbdCodeToHid` callers throughout
    *  the codebase. */
   function sendKey(code: number, down: boolean, mods: number = 0) {
-    sendInput({ t: 'key', code, down, mods })
+    if (down) {
+      acquireHidOwner(code, 'virtual', mods, isModifierHid(code))
+    } else {
+      releaseHidOwner(code, 'virtual', mods, true)
+    }
   }
 
   /** Send an Android system navigation action (Back / Home / Recents) as a
@@ -8353,6 +8501,12 @@ export function useRemoteControl(
     return false
   }
 
+  function shouldSuppressFitForDisplayMatch(explicitDisplayMatch = false): boolean {
+    if (resolution.value.mode !== 'fit') return false
+    if (explicitDisplayMatch) return true
+    return opts?.displayMatchEnabled?.() === true && !displayMatchState.value?.refused
+  }
+
   function sendResolutionPreference() {
     if (silentMonitor) return
     const ch = channels.control
@@ -8438,11 +8592,13 @@ export function useRemoteControl(
     height: number,
     nativeWidth?: number | null,
     nativeHeight?: number | null,
+    force = false,
   ) {
     const clamped = clampFitDimensions(width, height, nativeWidth, nativeHeight)
     latestFitDims = clamped
     if (resolution.value.mode !== 'fit') return
     if (
+      !force &&
       resolution.value.width === clamped.width &&
       resolution.value.height === clamped.height
     ) {
@@ -9754,6 +9910,7 @@ export function useRemoteControl(
       targetPc.ontrack = null
       targetPc.onicecandidate = null
       targetPc.onconnectionstatechange = null
+      targetPc.oniceconnectionstatechange = null
       try { targetPc.close() } catch { /* ignore */ }
     }
   }
@@ -9863,10 +10020,56 @@ export function useRemoteControl(
           }, RC_PC_DISCONNECTED_GRACE_MS)
         }
       } else if (state === 'failed') {
+        clearPcDisconnectedTimer()
         scheduleReconnect()
       } else if (state === 'closed' && phase.value !== 'error' && phase.value !== 'closed' && phase.value !== 'reconnecting') {
         phase.value = 'closed'
         teardown()
+      }
+    }
+
+    targetPc.oniceconnectionstatechange = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || pc !== targetPc) return
+      if (targetPc.iceConnectionState === 'failed') {
+        clearPcDisconnectedTimer()
+        scheduleReconnect()
+      }
+    }
+  }
+
+  function updateInputChannelOpen(): void {
+    inputChannelOpen.value =
+      channels.input?.readyState === 'open' || channels.inputReliable?.readyState === 'open'
+  }
+
+  function attachInputChannelHandlers(
+    inputCh: RTCDataChannel,
+    inputReliableCh: RTCDataChannel | undefined,
+    peerGen: number,
+  ): void {
+    updateInputChannelOpen()
+    inputCh.onopen = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== inputCh) return
+      updateInputChannelOpen()
+      startBench()
+    }
+    inputCh.onclose = () => {
+      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== inputCh) return
+      activeReleaseHeldInputs?.()
+      updateInputChannelOpen()
+      stopBench()
+    }
+    if (inputReliableCh) {
+      inputReliableCh.onopen = () => {
+        if (!peerGuard.acceptsGeneration(peerGen) || channels.inputReliable !== inputReliableCh) return
+        updateInputChannelOpen()
+        flushPendingReliableInput(inputReliableCh)
+      }
+      inputReliableCh.onclose = () => {
+        if (!peerGuard.acceptsGeneration(peerGen) || channels.inputReliable !== inputReliableCh) return
+        pendingReliableInput.length = 0
+        activeReleaseHeldInputs?.()
+        updateInputChannelOpen()
       }
     }
   }
@@ -9940,9 +10143,11 @@ export function useRemoteControl(
       if (!peerGuard.acceptsGeneration(peerGen) || channels.control !== controlCh) return
       markConnect('dc_open')
       sendQualityPreference()
-      sendResolutionPreference()
       const dm = heldDisplayMatch.take()
       if (dm) sendDisplayMatch(dm.value)
+      if (!shouldSuppressFitForDisplayMatch(Boolean(dm?.value))) {
+        sendResolutionPreference()
+      }
       sendPriorityPreference()
       sendFrameRatePreference()
     }
@@ -10275,6 +10480,13 @@ export function useRemoteControl(
       notifyFilesChannelClosed(oldFilesCh)
     }
 
+    // Release any held keys/buttons on the retiring peer BEFORE swapping
+    // DataChannel ownership onto the standby channels so neither the old
+    // nor the new session can inherit stuck input state.
+    activeReleaseHeldInputs?.()
+    pendingReliableInput.length = 0
+    hidOwners.clear()
+
     // Atomically flip DataChannel ownership onto the validated standby channels.
     channels.input = s.channels.input!
     channels.inputReliable = s.channels.inputReliable!
@@ -10325,17 +10537,7 @@ export function useRemoteControl(
       privacy.detach()
     }
 
-    inputChannelOpen.value = channels.input.readyState === 'open'
-    channels.input.onopen = () => {
-      if (!peerGuard.acceptsGeneration(swap.activeGen) || channels.input !== s.channels.input) return
-      inputChannelOpen.value = true
-      startBench()
-    }
-    channels.input.onclose = () => {
-      if (!peerGuard.acceptsGeneration(swap.activeGen) || channels.input !== s.channels.input) return
-      inputChannelOpen.value = false
-      stopBench()
-    }
+    attachInputChannelHandlers(channels.input, channels.inputReliable, swap.activeGen)
 
     activeFilesChannel = channels.files
     if (bindFilesChannel) bindFilesChannel(channels.files)
@@ -10409,7 +10611,11 @@ export function useRemoteControl(
 
     if (channels.control.readyState === 'open') {
       sendQualityPreference()
-      sendResolutionPreference()
+      const dm = heldDisplayMatch.take()
+      if (dm) sendDisplayMatch(dm.value)
+      if (!shouldSuppressFitForDisplayMatch(Boolean(dm?.value))) {
+        sendResolutionPreference()
+      }
       sendPriorityPreference()
       sendFrameRatePreference()
       requestKeyframe()
@@ -10644,7 +10850,12 @@ export function useRemoteControl(
     if (sessionLocalRelay && !externalMode && !sharedMode) {
       reqPayload.local_relay = sessionLocalRelay
     }
-    if (!externalMode && !silentMonitor && isRcInitialResolutionOptEnabled()) {
+    if (
+      !externalMode &&
+      !silentMonitor &&
+      isRcInitialResolutionOptEnabled() &&
+      !shouldSuppressFitForDisplayMatch()
+    ) {
       const initRes = initialResolutionWireField(resolution.value)
       if (initRes) reqPayload.initial_resolution = initRes
     }
@@ -10978,7 +11189,10 @@ export function useRemoteControl(
       }
       markConnect('ready')
       phase.value = 'negotiating'
-      armSignalingTimeout()
+      // Stop the shorter 'requesting' timer while SDP creation + optional
+      // peer-auth key loading run; the full `RC_SIGNALING_TIMEOUT_MS` budget
+      // starts once `offer_sent` actually leaves the browser.
+      clearSignalingTimeout()
       localIceOutbox.reset()
       try {
         const offer = await livePc.createOffer()
@@ -11040,6 +11254,7 @@ export function useRemoteControl(
         ws.sendRaw(offerFrame)
         localIceOutbox.markOfferSentAndFlush(askedSid || sessionId.value)
         markConnect('offer_sent')
+        armSignalingTimeout()
       } catch (e) {
         if (!pc || pc !== livePc || sessionId.value !== readySid) return
         localIceOutbox.reset()
@@ -11825,6 +12040,10 @@ export function useRemoteControl(
   )
 
   function teardown() {
+    activeReleaseHeldInputs?.()
+    stopHeldKeyHeartbeat?.()
+    inputSeq = 0
+    inputHeartbeatSeq = 0
     abortStandbyHandover(undefined, 'teardown')
     recoveryLadder.reset()
     recoveryTier.value = 0
@@ -11880,6 +12099,8 @@ export function useRemoteControl(
     if (channels.files) {
       notifyFilesChannelClosed(channels.files)
     }
+    pendingReliableInput.length = 0
+    hidOwners.clear()
     for (const ch of Object.values(channels)) {
       try { ch.close() } catch { /* ignore */ }
     }
@@ -12140,7 +12361,7 @@ export function useRemoteControl(
       persistResolution(agentId, resolution.value)
     } else {
       const stored = readStoredResolution(agentId)
-      if (stored.mode === 'fit' && latestFitDims) {
+      if (stored.mode === 'fit' && latestFitDims && !opts?.displayMatchEnabled?.()) {
         resolution.value = {
           mode: 'fit',
           width: latestFitDims.width,
@@ -13136,17 +13357,7 @@ export function useRemoteControl(
 
     installRcHandlers()
 
-    const primaryInputCh = channels.input
-    channels.input.onopen = () => {
-      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== primaryInputCh) return
-      inputChannelOpen.value = true
-      startBench()
-    }
-    channels.input.onclose = () => {
-      if (!peerGuard.acceptsGeneration(peerGen) || channels.input !== primaryInputCh) return
-      inputChannelOpen.value = false
-      stopBench()
-    }
+    attachInputChannelHandlers(channels.input, channels.inputReliable, peerGen)
 
     attachControlChannelHandlers(channels.control, pc, peerGen)
 
@@ -13615,7 +13826,12 @@ export function useRemoteControl(
     if (localRelayState.desc) {
       requestPayload.local_relay = localRelayState.desc
     }
-    if (!externalMode && !silentMonitor && isRcInitialResolutionOptEnabled()) {
+    if (
+      !externalMode &&
+      !silentMonitor &&
+      isRcInitialResolutionOptEnabled() &&
+      !shouldSuppressFitForDisplayMatch()
+    ) {
       const initRes = initialResolutionWireField(resolution.value)
       if (initRes) {
         requestPayload.initial_resolution = initRes
@@ -14114,6 +14330,7 @@ export function useRemoteControl(
 
     function onPointerDown(ev: PointerEvent) {
       if (fromOverlayUi(ev)) return
+      pointerInside = true
       ev.preventDefault()
       // FR-111 — a finger presses nothing yet: the recognizer decides what it
       // is (a tap, a drag, a long press, half of a two-finger gesture). One
@@ -14324,13 +14541,40 @@ export function useRemoteControl(
     //
     // The keyup is also intercepted while a deferral is active so we
     // don't emit a stray V-up against an un-down'd V on the agent.
-    let pendingCtrlV: { mods: number; timer: ReturnType<typeof setTimeout> | null } | null = null
+    let pendingCtrlV: {
+      mods: number
+      modHids: number[]
+      timer: ReturnType<typeof setTimeout> | null
+    } | null = null
     const KEY_V_HID = 0x19
 
     // Every HID key / pointer button we press on the host is recorded here
     // and force-released when this window loses focus (alt-tab, minimize,
     // OS-level steal) — see createHeldInputTracker for the stuck-Alt story.
     const heldInputs = createHeldInputTracker()
+    // Physical-key ownership map (`ev.code` -> transmitted HID code) so a
+    // `keyup` ALWAYS releases the exact HID code that was transmitted on
+    // `keydown` (even if modifiers changed mid-hold, focus moved to a text
+    // field, or macOS Ctrl->Cmd translated `ControlLeft`/`ControlRight`).
+    const physicalKeys = new Map<string, number>()
+    // macOS AppKit suppresses `keyup` for non-modifier keys pressed while Cmd
+    // (MetaLeft/MetaRight) is held. Track those `ev.code`s so releasing the
+    // last physical Meta key synthesizes their missing KeyUp.
+    const macMetaChordCodes = new Set<string>()
+    const isMetaCode = (code: string) => code === 'MetaLeft' || code === 'MetaRight'
+    const isMacClient = (): boolean => {
+      const nav = globalThis.navigator as
+        | (Navigator & { userAgentData?: { platform?: string } })
+        | undefined
+      if (!nav) return false
+      const platform = nav.userAgentData?.platform || nav.platform || ''
+      if (platform) return /mac/i.test(platform)
+      const ua = nav.userAgent || ''
+      return /macintosh|mac os x/i.test(ua) && !/iphone|ipad|ipod/i.test(ua)
+    }
+    const HELD_KEY_HEARTBEAT_MS = 500
+    let heldKeyHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+    let sentNonEmptyHeldHeartbeat = false
     // FR-111 — which button each pointer pressed on the host, so a pointer the
     // browser cancels (a touch drag it took over as a pan) still lets go of
     // exactly that button, and one that pressed nothing releases nothing.
@@ -14510,13 +14754,20 @@ export function useRemoteControl(
         let sent = code
         if (down) {
           if (hostIsMac.value && ctrlAsCmd.value && (code === 0xe0 || code === 0xe4)) sent = 0xe3
-          controlKeys.set(code, sent)
+          const mods = modsOf([...controlKeys.values(), sent])
+          const usedCh = acquireHidOwner(sent, `ctrl:${code}`, mods, isModifierHid(sent))
+          if (usedCh) {
+            controlKeys.set(code, sent)
+            heldInputs.key(sent, true)
+            syncHeldKeyHeartbeat()
+          }
         } else {
           sent = controlKeys.get(code) ?? code
           controlKeys.delete(code)
+          const emitted = releaseHidOwner(sent, `ctrl:${code}`, modsOf(controlKeys.values()), true)
+          if (emitted) heldInputs.key(sent, false)
+          syncHeldKeyHeartbeat()
         }
-        heldInputs.key(sent, down)
-        sendInput({ t: 'key', code: sent, down, mods: modsOf(controlKeys.values()) })
       },
       button(btn, down) {
         if (down === controlBtns.has(btn)) return
@@ -14571,17 +14822,94 @@ export function useRemoteControl(
       return touchMode.value === 'trackpad' ? trackpad.active() : touchGestures.active()
     }
 
+    function collectHeldKeySnapshot(): number[] {
+      if (physicalKeys.size === 0 && controlKeys.size === 0) return []
+      const set = new Set<number>()
+      for (const hid of physicalKeys.values()) set.add(hid)
+      for (const hid of controlKeys.values()) set.add(hid)
+      return Array.from(set)
+    }
+
+    function sendHeldKeysHeartbeat(heldKeys: number[]): boolean {
+      if (
+        !inputGranted.value ||
+        adminTakenOver.value ||
+        (silentMonitor && !adminTakeoverActive.value)
+      ) {
+        return false
+      }
+      const ch =
+        channels.inputReliable && channels.inputReliable.readyState === 'open'
+          ? channels.inputReliable
+          : channels.inputReliable && channels.inputReliable.readyState === 'connecting'
+            ? null
+            : channels.input
+      if (!ch || ch.readyState !== 'open') return false
+      inputHeartbeatSeq = ((inputHeartbeatSeq + 1) >>> 0) || 1
+      try {
+        ch.send(
+          JSON.stringify({
+            t: 'heartbeat',
+            seq: inputHeartbeatSeq,
+            ts_ms: Date.now(),
+            held_keys: heldKeys,
+          }),
+        )
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    function clearHeldKeyHeartbeatTimer() {
+      if (heldKeyHeartbeatTimer !== null) {
+        clearInterval(heldKeyHeartbeatTimer)
+        heldKeyHeartbeatTimer = null
+      }
+    }
+
+    function syncHeldKeyHeartbeat() {
+      const heldKeys = collectHeldKeySnapshot()
+      if (heldKeys.length > 0) {
+        if (heldKeyHeartbeatTimer === null) {
+          heldKeyHeartbeatTimer = setInterval(() => {
+            const current = collectHeldKeySnapshot()
+            if (current.length === 0) {
+              clearHeldKeyHeartbeatTimer()
+              return
+            }
+            if (sendHeldKeysHeartbeat(current)) {
+              sentNonEmptyHeldHeartbeat = true
+            }
+          }, HELD_KEY_HEARTBEAT_MS)
+        }
+      } else {
+        clearHeldKeyHeartbeatTimer()
+        if (sentNonEmptyHeldHeartbeat) {
+          sentNonEmptyHeldHeartbeat = false
+          sendHeldKeysHeartbeat([])
+        }
+      }
+    }
+
     function releaseHeldInputs() {
       // A pending Ctrl+V deferral must not fire its 50 ms fallback AFTER
       // focus already left this window (it would paste at the host while
       // the operator is working in a local app).
       if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
       pendingCtrlV = null
+      macMetaChordCodes.clear()
+      physicalKeys.clear()
+      ctrlSubState.held?.clear()
+      ctrlSubState.ctrlHeldAsCmd = false
       const held = heldInputs.releaseAll()
       // FR-111 P3 — this lets go of the on-screen controls' presses too, so
       // the overlay's own release later is a duplicate and is dropped.
       controlKeys.clear()
       controlBtns.clear()
+      const keysToRelease = new Set<number>(held.keys)
+      for (const code of hidOwners.keys()) keysToRelease.add(code)
+      hidOwners.clear()
       for (const btn of held.buttons) {
         // FR-109 — in relative mode there is no position to go back to: the
         // host app owns the cursor, so let go where it is.
@@ -14596,36 +14924,73 @@ export function useRemoteControl(
               mon: 0,
             })
       }
-      for (const code of held.keys) {
+      for (const code of keysToRelease) {
         sendInput({ t: 'key', code, down: false, mods: 0 })
       }
+      syncHeldKeyHeartbeat()
+      inputReleaseEpoch.value += 1
+    }
+
+    activeReleaseHeldInputs = releaseHeldInputs
+    stopHeldKeyHeartbeat = clearHeldKeyHeartbeatTimer
+
+    function isModFamilyHeld(hid: number): boolean {
+      const pair: readonly [number, number] =
+        hid === 0xe0 || hid === 0xe4
+          ? [0xe0, 0xe4]
+          : hid === 0xe1 || hid === 0xe5
+            ? [0xe1, 0xe5]
+            : hid === 0xe2 || hid === 0xe6
+              ? [0xe2, 0xe6]
+              : [0xe3, 0xe7]
+      return (
+        hidIsOwned(pair[0]) ||
+        hidIsOwned(pair[1]) ||
+        heldInputs.hasKey(pair[0]) ||
+        heldInputs.hasKey(pair[1])
+      )
+    }
+
+    function snapshotPasteModHids(mods: number): number[] {
+      const hids: number[] = []
+      const pushUnique = (hid: number) => {
+        if (!hids.includes(hid)) hids.push(hid)
+      }
+      for (const hid of physicalKeys.values()) {
+        if (isModifierHid(hid)) pushUnique(hid)
+      }
+      for (const hid of controlKeys.values()) {
+        if (isModifierHid(hid)) pushUnique(hid)
+      }
+      // Bitmask: 0x01 = Ctrl, 0x02 = Shift, 0x04 = Alt, 0x08 = Meta.
+      const wantMeta =
+        (mods & 0x08) !== 0 || (hostIsMac.value && ctrlAsCmd.value && (mods & 0x01) !== 0)
+      const wantCtrl = !wantMeta && (mods & 0x01) !== 0
+      if (wantMeta && !hids.includes(0xe3) && !hids.includes(0xe7)) pushUnique(0xe3)
+      if (wantCtrl && !hids.includes(0xe0) && !hids.includes(0xe4)) pushUnique(0xe0)
+      if ((mods & 0x02) !== 0 && !hids.includes(0xe1) && !hids.includes(0xe5)) pushUnique(0xe1)
+      if ((mods & 0x04) !== 0 && !hids.includes(0xe2) && !hids.includes(0xe6)) pushUnique(0xe2)
+      return hids
     }
 
     function flushPendingCtrlV() {
       if (!pendingCtrlV) return
-      const mods = pendingCtrlV.mods
+      const { mods, modHids } = pendingCtrlV
       if (pendingCtrlV.timer) clearTimeout(pendingCtrlV.timer)
       pendingCtrlV = null
       // Enigo and uinput ignore the `mods` bitmask on key events and rely on
       // physical modifier state on the host. If the operator already released
-      // Ctrl/Cmd while waiting for the clipboard ACK, bracket V with an
-      // explicit modifier press+release instead of typing a literal 'v'.
-      const wantMeta = (mods & 0x08) !== 0 || (hostIsMac.value && ctrlAsCmd.value && (mods & 0x02) !== 0)
-      const wantCtrl = !wantMeta && (mods & 0x02) !== 0
-      const modHid = wantMeta ? 0xe3 : wantCtrl ? 0xe0 : null
-      const modAlreadyHeld =
-        modHid === 0xe3
-          ? heldInputs.hasKey(0xe3) || heldInputs.hasKey(0xe7)
-          : modHid === 0xe0
-            ? heldInputs.hasKey(0xe0) || heldInputs.hasKey(0xe4)
-            : true
-      if (modHid !== null && !modAlreadyHeld) {
+      // any modifier from the paste chord (e.g. Ctrl or Shift in Ctrl+Shift+V)
+      // while waiting for the clipboard ACK, bracket V with every missing
+      // modifier from the keydown snapshot and release them afterward.
+      const missing = modHids.filter((hid) => !isModFamilyHeld(hid))
+      for (const modHid of missing) {
         sendInput({ t: 'key', code: modHid, down: true, mods })
       }
       sendInput({ t: 'key', code: KEY_V_HID, down: true, mods })
       sendInput({ t: 'key', code: KEY_V_HID, down: false, mods })
-      if (modHid !== null && !modAlreadyHeld) {
-        sendInput({ t: 'key', code: modHid, down: false, mods: 0 })
+      for (let i = missing.length - 1; i >= 0; i--) {
+        sendInput({ t: 'key', code: missing[i]!, down: false, mods: 0 })
       }
     }
 
@@ -14637,7 +15002,12 @@ export function useRemoteControl(
       // locked-mode preventDefault-everything policy would suppress
       // the paste event and degrade Ctrl+V to a stale-clipboard flush.
       if (!pointerInside && !keyboardLockActive.value) return false
+      if (ev.isComposing || ev.keyCode === 229) return false
       if (ev.code !== 'KeyV') return false
+      // Exclude AltGr (Windows synthesizes Ctrl+Alt for AltGr; browsers also
+      // set AltGraph) and any Alt chord — AltGr+V types a layout character,
+      // not clipboard paste.
+      if (ev.getModifierState?.('AltGraph') || ev.altKey) return false
       if (!(ev.ctrlKey || ev.metaKey)) return false
       // If focus is in an INPUT / TEXTAREA / contenteditable element,
       // the operator is editing a page text field — let the native
@@ -14658,7 +15028,9 @@ export function useRemoteControl(
     function isCtrlCOverViewer(ev: KeyboardEvent): boolean {
       // Same locked-fullscreen carve-out as isCtrlVOverViewer.
       if (!pointerInside && !keyboardLockActive.value) return false
+      if (ev.isComposing || ev.keyCode === 229) return false
       if (ev.code !== 'KeyC') return false
+      if (ev.getModifierState?.('AltGraph') || ev.altKey) return false
       if (!(ev.ctrlKey || ev.metaKey)) return false
       const target = ev.target as Element | null
       if (target) {
@@ -14722,6 +15094,64 @@ export function useRemoteControl(
     }
 
     function onKey(ev: KeyboardEvent, down: boolean) {
+      const modsOfEvent = () =>
+        (ev.ctrlKey ? 1 : 0) |
+        (ev.shiftKey ? 2 : 0) |
+        (ev.altKey ? 4 : 0) |
+        (ev.metaKey ? 8 : 0)
+
+      // Physical-key release guarantee: if we transmitted a HID KeyDown for
+      // `ev.code`, ALWAYS transmit KeyUp(hid) BEFORE `isLocalTextField`,
+      // `isCtrlVOverViewer`, `isComposing`, or `decideKeyAction` can drop it.
+      // Eliminates the `Ctrl+A -> aaaaa...` stuck-key bug when Ctrl releases
+      // before A.
+      if (!down && physicalKeys.has(ev.code)) {
+        const hid = physicalKeys.get(ev.code)!
+        physicalKeys.delete(ev.code)
+        macMetaChordCodes.delete(ev.code)
+        const rawHid = kbdCodeToHid(ev.code)
+        if (rawHid === 0xe0 || rawHid === 0xe4) {
+          ctrlSubState.held?.delete(rawHid)
+          ctrlSubState.ctrlHeldAsCmd = ctrlSubState.held
+            ? Array.from(ctrlSubState.held.values()).includes(0xe3)
+            : false
+        }
+        const inLocalField = isLocalTextField(ev.target)
+        const inMobileCapture = isMobileKeyboardCapture(ev.target)
+        if (!inLocalField) {
+          if (inMobileCapture || shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) {
+            ev.preventDefault()
+          }
+          if (inMobileCapture || pointerInside || keyboardLockActive.value) {
+            ev.stopPropagation()
+          }
+        }
+        const releaseMods = modsOfEvent()
+        const emitted = releaseHidOwner(hid, `phys:${ev.code}`, releaseMods, false)
+        if (emitted) heldInputs.key(hid, false)
+        // On macOS browsers, AppKit swallows `keyup` for non-modifier keys
+        // pressed while Cmd (`MetaLeft`/`MetaRight`) is held. Once the last
+        // physical Meta key releases, synthesize `KeyUp` for every surviving
+        // chord key so neither `physicalKeys` nor the 500 ms heartbeat pins it.
+        if (
+          isMetaCode(ev.code) &&
+          !physicalKeys.has('MetaLeft') &&
+          !physicalKeys.has('MetaRight') &&
+          macMetaChordCodes.size > 0
+        ) {
+          for (const chordCode of Array.from(macMetaChordCodes)) {
+            macMetaChordCodes.delete(chordCode)
+            const chordHid = physicalKeys.get(chordCode)
+            if (chordHid === undefined) continue
+            physicalKeys.delete(chordCode)
+            const chordEmitted = releaseHidOwner(chordHid, `phys:${chordCode}`, releaseMods, false)
+            if (chordEmitted) heldInputs.key(chordHid, false)
+          }
+        }
+        syncHeldKeyHeartbeat()
+        return
+      }
+
       // FR-111 P4b-2 — a dialog is taking the typing: leave the event to it,
       // untouched (no preventDefault, no stopPropagation).
       if (keyboardPaused.value) return
@@ -14733,6 +15163,36 @@ export function useRemoteControl(
         const code = down ? null : kbdCodeToHid(ev.code)
         if (code === null || !heldInputs.hasKey(code)) return
       }
+
+      // Coordinate hardware Bluetooth keyboards vs OS soft keyboards on
+      // MobileKeyboard's hidden `.mobile-keyboard-capture` textarea:
+      // - Soft keyboard / IME (`!ev.code`, `isComposing`, `keyCode === 229`)
+      //   or active sticky toolbar modifiers belong to `MobileKeyboard.vue`.
+      // - Physical Bluetooth keyboards (`ev.code` non-empty, no sticky mods)
+      //   are handled ONCE here with `preventDefault()` + `stopPropagation()`
+      //   so `MobileKeyboard.vue`'s `@keydown`/`@input` never double-fire.
+      const inMobileCapture = isMobileKeyboardCapture(ev.target)
+      if (inMobileCapture) {
+        const el = ev.target as HTMLElement
+        if (!ev.code || ev.isComposing || ev.keyCode === 229 || el.dataset?.stickyMods === '1') {
+          return
+        }
+      }
+
+      // Guard browser-chrome shortcut focus steal when `!pointerInside` (and
+      // not in Keyboard Lock): release any held modifier (e.g. Ctrl pressed
+      // right before Ctrl+L / Ctrl+T / Ctrl+F) and let the browser handle the
+      // shortcut without injecting stuck shortcut keys into the host.
+      if (
+        down &&
+        !pointerInside &&
+        !keyboardLockActive.value &&
+        isBrowserChromeShortcut(ev, (k) => ev.getModifierState(k))
+      ) {
+        releaseHeldInputs()
+        return
+      }
+
       // Ctrl+Alt+End (RDP convention) / literal Ctrl+Alt+Del →
       // canonical SAS sequence via sendCtrlAltDel(). Swallow BOTH key
       // directions so no stray End/Delete HID events reach the host;
@@ -14777,18 +15237,15 @@ export function useRemoteControl(
         // until the paste handler explicitly flushes it.
         if (down) {
           if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
-          const mods =
-            (ev.ctrlKey ? 1 : 0) |
-            (ev.shiftKey ? 2 : 0) |
-            (ev.altKey ? 4 : 0) |
-            (ev.metaKey ? 8 : 0)
+          const mods = modsOfEvent()
+          const modHids = snapshotPasteModHids(mods)
           const timer = setTimeout(() => {
             // Paste didn't fire (empty clipboard / browser denied
             // the read) — flush as a normal Ctrl+V keystroke so
             // the operator's chord still reaches the remote app.
             flushPendingCtrlV()
           }, 50)
-          pendingCtrlV = { mods, timer }
+          pendingCtrlV = { mods, modHids, timer }
         }
         // rc.18: stop propagation so a focused nav-drawer item
         // doesn't ALSO see the Ctrl+V and trigger its own
@@ -14800,19 +15257,48 @@ export function useRemoteControl(
         return
       }
 
+      // Drop auto-repeat on modifier keys (`0xe0..=0xe7`).
+      const rawHidForRepeat = kbdCodeToHid(ev.code)
+      if (down && ev.repeat && rawHidForRepeat !== null && isModifierHid(rawHidForRepeat)) {
+        if (inMobileCapture || shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) {
+          ev.preventDefault()
+        }
+        if (inMobileCapture || pointerInside || keyboardLockActive.value) ev.stopPropagation()
+        return
+      }
+
+      // While `ev.code` is held in `physicalKeys`, a repeated `keydown` MUST
+      // NEVER transition into `key_text` (e.g., if Ctrl is released while A
+      // stays held): keep emitting on the HID `key` lane.
+      if (down && ev.repeat && physicalKeys.has(ev.code)) {
+        if (ev.isComposing || ev.keyCode === 229) return
+        const heldHid = physicalKeys.get(ev.code)!
+        if (inMobileCapture || shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) {
+          ev.preventDefault()
+        }
+        if (inMobileCapture || pointerInside || keyboardLockActive.value) ev.stopPropagation()
+        if (!isModifierHid(heldHid)) {
+          sendInput({ t: 'key', code: heldHid, down: true, mods: modsOfEvent() })
+        }
+        return
+      }
+
       const action = decideKeyAction(ev, down, (k) => ev.getModifierState(k))
       if (action.kind === 'drop') return
-      if (shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) ev.preventDefault()
+      if (inMobileCapture || shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) {
+        ev.preventDefault()
+      }
       // rc.18: stop propagation when pointer is over viewer so a
       // focused page button / nav-drawer item doesn't ALSO see this
       // keystroke and fire its own keyboard-activation `@click`. The
       // capture-phase registration of this listener (see below) means
       // stopPropagation here cuts the bubble path before any focused
       // descendant runs its handler. Locked fullscreen counts too.
-      if (pointerInside || keyboardLockActive.value) ev.stopPropagation()
+      if (inMobileCapture || pointerInside || keyboardLockActive.value) ev.stopPropagation()
       if (action.kind === 'text') {
         sendInput({ t: 'key_text', text: action.text })
       } else {
+        if (action.down && ev.repeat && isModifierHid(action.code)) return
         // FR-13 (#789): on a mac host, rewrite Ctrl→Cmd (0xe0/0xe4→0xe3)
         // unless the operator disabled translation. The held tracker
         // records the SUBSTITUTED code so focus-loss release matches what
@@ -14828,8 +15314,27 @@ export function useRemoteControl(
         // browser's path box releases on the next control) reached the host as
         // a lone key-up (field, 2026-11-20).
         if (!action.down && !heldInputs.hasKey(code)) return
-        sendInput({ t: 'key', code, down: action.down, mods: action.mods })
-        heldInputs.key(code, action.down)
+        if (action.down) {
+          const usedCh = acquireHidOwner(code, `phys:${ev.code}`, action.mods, isModifierHid(code))
+          if (usedCh) {
+            physicalKeys.set(ev.code, code)
+            if (
+              isMacClient() &&
+              !isModifierHid(code) &&
+              (physicalKeys.has('MetaLeft') || physicalKeys.has('MetaRight') || ev.metaKey)
+            ) {
+              macMetaChordCodes.add(ev.code)
+            }
+            heldInputs.key(code, true)
+            syncHeldKeyHeartbeat()
+          }
+        } else {
+          const emitted = releaseHidOwner(code, `phys:${ev.code}`, action.mods, true)
+          if (emitted) {
+            heldInputs.key(code, false)
+            syncHeldKeyHeartbeat()
+          }
+        }
       }
       // rc.18: after a Ctrl+C-over-viewer is forwarded to the host,
       // schedule the auto-mirror of the host's clipboard back to the
@@ -15032,9 +15537,10 @@ export function useRemoteControl(
       if (!locked) {
         flushRel()
         relAcc.reset()
-        for (const btn of heldInputs.releaseButtons()) {
-          sendInput(relativeButtonMessage(btn, false))
-        }
+        // Release all held keys AND buttons while `relativeMouse.value` is
+        // still true so held buttons release via `mouse_release` (in-place)
+        // and held keys cannot stick when Pointer Lock exits via Esc / blur.
+        releaseHeldInputs()
         // FR-109 P3 — the person left an auto-entered lock while the cursor
         // is still hidden (Esc): no re-entry on the next click until the
         // cursor shows again, or a hidden cursor would trap them.
@@ -15135,6 +15641,9 @@ export function useRemoteControl(
       // Release anything still held on the host BEFORE the channels close
       // (detach mid-chord must not leave a stuck modifier behind).
       releaseHeldInputs()
+      clearHeldKeyHeartbeatTimer()
+      if (activeReleaseHeldInputs === releaseHeldInputs) activeReleaseHeldInputs = null
+      if (stopHeldKeyHeartbeat === clearHeldKeyHeartbeatTimer) stopHeldKeyHeartbeat = null
       if (controlsSink === stageControls) controlsSink = null
       window.removeEventListener('blur', onWindowBlurInput)
       document.removeEventListener('visibilitychange', onVisibilityInput)
@@ -18503,13 +19012,8 @@ export function useRemoteControl(
    *  the lock and sign-in screens answer; to any other, the three keys
    *  in the native order (`ctrlAltDelFrames`). */
   function sendCtrlAltDel() {
-    if (!inputGranted.value || adminTakenOver.value || (silentMonitor && !adminTakeoverActive.value)) {
-      return
-    }
-    const ch = channels.input
-    if (!ch || ch.readyState !== 'open') return
     for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) {
-      try { ch.send(JSON.stringify(frame)) } catch { /* dropped */ }
+      sendInput(frame as Record<string, unknown>)
     }
   }
 
@@ -18611,6 +19115,8 @@ export function useRemoteControl(
     setTouchMode,
     /** FR-111 P3 — where the on-screen controls press. */
     touchControlsSink,
+    /** Monotonic epoch incremented on `releaseHeldInputs()` to sync TouchControls. */
+    inputReleaseEpoch,
     /** rc.87 — real encoder info from the agent (`rc:video-info`).
      *  Null on the legacy track / libvpx paths (no message); the
      *  badge falls back to a selection-derived label then. */
@@ -19446,17 +19952,71 @@ export function decideKeyAction(
  * toggle's current value — flipping the toggle mid-hold must release
  * the key the host believes is down, or Cmd sticks.
  */
+export interface CtrlSubState {
+  ctrlHeldAsCmd: boolean
+  /** Per-original-HID map (`0xe0`/`0xe4` → transmitted HID) so overlapping
+   *  Left Ctrl + Right Ctrl on macOS hosts always release the exact HID code
+   *  that was pressed, even across mid-hold toggle flips. */
+  held?: Map<number, number>
+}
+
+export function isModifierHid(code: number): boolean {
+  return code >= 0xe0 && code <= 0xe7
+}
+
+/** Browser-chrome shortcuts that steal focus / navigate when pressed while
+ *  `!pointerInside && !keyboardLockActive`. Releasing held modifiers and
+ *  letting the browser own these prevents stuck keys on the remote host. */
+export function isBrowserChromeShortcut(
+  ev: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+  getModifierState: (key: string) => boolean = () => false,
+): boolean {
+  const altGr = getModifierState('AltGraph')
+  const cmd = (ev.ctrlKey && !altGr) || ev.metaKey
+  if (cmd) {
+    switch (ev.code) {
+      case 'KeyL': case 'KeyT': case 'KeyW': case 'KeyN':
+      case 'KeyF': case 'KeyG': case 'KeyH': case 'KeyJ':
+      case 'KeyK': case 'KeyO': case 'KeyP': case 'KeyR':
+      case 'KeyS': case 'KeyU': case 'Tab':
+      case 'Digit1': case 'Digit2': case 'Digit3': case 'Digit4':
+      case 'Digit5': case 'Digit6': case 'Digit7': case 'Digit8':
+      case 'Digit9':
+        return true
+      default:
+        return false
+    }
+  }
+  if (ev.altKey && !altGr) {
+    return (
+      ev.code === 'KeyD' ||
+      ev.code === 'ArrowLeft' ||
+      ev.code === 'ArrowRight' ||
+      ev.code === 'Home'
+    )
+  }
+  return ev.code === 'F6' || ev.code === 'F12'
+}
+
 export function translateModifierForHost(
   code: number,
   down: boolean,
   enabled: boolean,
-  state: { ctrlHeldAsCmd: boolean },
+  state: CtrlSubState,
 ): number {
   if (code !== 0xe0 && code !== 0xe4) return code
+  if (!state.held) state.held = new Map()
   if (down) {
-    if (!enabled) return code
-    state.ctrlHeldAsCmd = true
-    return 0xe3
+    const sent = enabled ? 0xe3 : code
+    state.held.set(code, sent)
+    state.ctrlHeldAsCmd = Array.from(state.held.values()).includes(0xe3)
+    return sent
+  }
+  const prev = state.held.get(code)
+  if (prev !== undefined) {
+    state.held.delete(code)
+    state.ctrlHeldAsCmd = Array.from(state.held.values()).includes(0xe3)
+    return prev
   }
   if (state.ctrlHeldAsCmd) {
     state.ctrlHeldAsCmd = false

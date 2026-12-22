@@ -139,6 +139,8 @@ pub struct RelayDeviceView {
     pub static_endpoints: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub approved_backbone_edges: Vec<meshharbor_remote_control::models::PeerRelayBackboneEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_same_zone_relay_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +179,7 @@ impl RelayDeviceView {
             serving: a.capabilities.has_rpc(RpcCap::RelayServer),
             static_endpoints: a.peer_relay_policy.static_endpoints,
             approved_backbone_edges: a.peer_relay_policy.approved_backbone_edges,
+            allowed_same_zone_relay_ids: a.peer_relay_policy.allowed_same_zone_relay_ids,
             country_code,
             pinned_zone_id,
             effective_zone_id,
@@ -277,6 +280,72 @@ pub async fn set_mode(
     Ok(Json(PeerRelayModeBody { mode: body.mode }))
 }
 
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Update body for `PUT /api/tenant/{tenant_id}/agent/{agent_id}/peer-relay-policy`.
+///
+/// Uses explicit presence semantics on `allowed_same_zone_relay_ids` so older
+/// clients submitting only the legacy 3 fields never wipe an existing allowlist:
+/// - field omitted -> preserve existing DB value
+/// - `null` -> clear to `None` (unrestricted)
+/// - `[]` -> deny ALL same-zone relay peering
+/// - `[ids]` -> allow same-zone relay peering only with listed relay ObjectIds
+#[derive(Debug, Deserialize)]
+pub struct PeerRelayPolicyUpdateBody {
+    #[serde(default)]
+    pub serve: bool,
+    #[serde(default)]
+    pub static_endpoints: Vec<String>,
+    #[serde(default)]
+    pub approved_backbone_edges: Vec<meshharbor_remote_control::models::PeerRelayBackboneEdge>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub allowed_same_zone_relay_ids: Option<Option<Vec<String>>>,
+}
+
+/// Merge and validate `allowed_same_zone_relay_ids` against the existing DB policy.
+pub fn resolve_allowed_same_zone_relay_ids(
+    agent_id: ObjectId,
+    existing: &Option<Vec<String>>,
+    incoming: Option<Option<Vec<String>>>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(maybe_ids) = incoming else {
+        return Ok(existing.clone());
+    };
+    let Some(raw_ids) = maybe_ids else {
+        return Ok(None);
+    };
+    if raw_ids.len() > MAX_PEER_RELAY_BACKBONE_EDGES {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_PEER_RELAY_BACKBONE_EDGES} allowed same-zone relay IDs"
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(raw_ids.len());
+    let mut normalized = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let parsed = ObjectId::parse_str(raw.trim()).map_err(|_| {
+            ApiError::BadRequest("invalid allowed same-zone relay agent id".to_string())
+        })?;
+        if parsed == agent_id {
+            return Err(ApiError::BadRequest(
+                "allowed same-zone relay list cannot include self".to_string(),
+            ));
+        }
+        if !seen.insert(parsed) {
+            return Err(ApiError::BadRequest(
+                "duplicate allowed same-zone relay agent id".to_string(),
+            ));
+        }
+        normalized.push(parsed.to_hex());
+    }
+    Ok(Some(normalized))
+}
+
 /// `PUT /api/tenant/{tenant_id}/agent/{agent_id}/peer-relay-policy` — gate 3.
 ///
 /// Audited on BOTH arms from one call site, so a new refusal cannot forget to
@@ -285,7 +354,7 @@ pub async fn set_policy(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, agent_id)): Path<(String, String)>,
-    Json(requested): Json<PeerRelayPolicy>,
+    Json(body): Json<PeerRelayPolicyUpdateBody>,
 ) -> Result<Json<PeerRelayPolicy>, ApiError> {
     let tid = tenant_of(&tenant_id)?;
     let aid = ObjectId::parse_str(&agent_id)
@@ -308,6 +377,18 @@ pub async fn set_policy(
     // cross-tenant read — and LIVE: an org-relay approval is a gate on a
     // device that serves, and a removed one serves nothing (#1821).
     let agent = state.fleet.agents.find_live_in_tenant(tid, aid).await?;
+    let preserve_same_zone_allowlist = body.allowed_same_zone_relay_ids.is_none();
+    let allowed_same_zone_relay_ids = resolve_allowed_same_zone_relay_ids(
+        aid,
+        &agent.peer_relay_policy.allowed_same_zone_relay_ids,
+        body.allowed_same_zone_relay_ids,
+    )?;
+    let requested = PeerRelayPolicy {
+        serve: body.serve,
+        static_endpoints: body.static_endpoints,
+        approved_backbone_edges: body.approved_backbone_edges,
+        allowed_same_zone_relay_ids,
+    };
     if requested.serve
         && meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ms_truncated())
             .await?
@@ -394,15 +475,17 @@ pub async fn set_policy(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
-    let serve_changed = agent.peer_relay_policy.serve != requested.serve;
-    let Some(_revision) = state
+    let Some((_revision, persisted)) = state
         .fleet
         .agents
-        .update_peer_relay_policy_versioned(tid, aid, &requested)
+        .update_peer_relay_policy_atomic(tid, aid, &requested, preserve_same_zone_allowlist)
         .await?
     else {
         return Err(ApiError::NotFound("Agent not found".to_string()));
     };
+    let serve_changed = agent.peer_relay_policy.serve != persisted.serve;
+    let allowlist_changed = agent.peer_relay_policy.allowed_same_zone_relay_ids
+        != persisted.allowed_same_zone_relay_ids;
     let updated_net = state.overlay_networks.bump_zone_revision(tid).await?;
     crate::network_zones::invalidate_tenant_cache(&state, tid);
     crate::org_relay::invalidate_relay_approved_cache(tid);
@@ -410,14 +493,14 @@ pub async fn set_policy(
     state.org_relay.note_probe_policy_change(aid);
     // Remove all affected live multi-hop sessions/trials synchronously before audit IO;
     // adding an unrelated edge leaves existing paths and direct peers alone.
-    let revoked = crate::org_relay::revoke_removed_backbone_edges_sync_with_zones(
+    let mut revoked = crate::org_relay::revoke_removed_backbone_edges_sync_with_zones(
         &state,
         tid,
         aid,
-        &requested.approved_backbone_edges,
+        &persisted.approved_backbone_edges,
         zones_configured,
     );
-    if !requested.serve {
+    if !persisted.serve {
         // §7 trigger 3 — clearing the approval tears down what it carried.
         let n = crate::org_relay::revoke_relay_agent(&state, tid, aid, "policy_revoked").await;
         if n > 0 {
@@ -426,14 +509,26 @@ pub async fn set_policy(
         }
     }
     let snapshot = crate::network_zones::TenantZoneSnapshot::load_consistent(&state, tid).await;
+    if (allowlist_changed || serve_changed)
+        && let Ok(relays) = crate::org_relay::list_relay_approved_cached(&state, tid).await
+    {
+        revoked.extend(crate::org_relay::revoke_disallowed_same_zone_relays_sync(
+            &state,
+            tid,
+            &snapshot,
+            &relays,
+        ));
+    }
     if zones_configured {
         snapshot.sync_hub_policies_for_tenant(&state, tid).await;
     }
     snapshot
         .sync_relay_backbone_endpoints_at_current_revision(&state, tid, Some(aid))
         .await;
-    if zones_configured {
+    if zones_configured || allowlist_changed || serve_changed {
         crate::org_relay::recheck_tenant_zones(&state, tid, "peer_relay_policy").await;
+    }
+    if zones_configured {
         // FR-134 — gateway approval/revocation or static endpoint changes affect management
         // entry keys and zone management paths live.
         meshharbor_mod_fleet::management_path::sync_tenant_management_paths(&state.fleet, tid)
@@ -448,7 +543,7 @@ pub async fn set_policy(
     }
     warn!(
         tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
-        serve = requested.serve, "peer-relay: device approval changed"
+        serve = persisted.serve, "peer-relay: device approval changed"
     );
     // `peer_relay_policy` does not re-fan `OverlayNetmapDelta` (it only
     // invalidates mode/eligibility caches and reconciles org-relay ACL), so we
@@ -467,7 +562,7 @@ pub async fn set_policy(
         crate::public_ingress::invalidate_default_edge_cache(&state);
         crate::public_ingress::broadcast_public_ingress_map_for_edge(&state, aid).await;
     }
-    Ok(Json(requested))
+    Ok(Json(persisted))
 }
 
 /// Fail closed for malformed tenant ranges and overlay destinations. Kept
@@ -642,7 +737,88 @@ mod tests {
             serve,
             static_endpoints: Vec::new(),
             approved_backbone_edges: Vec::new(),
+            allowed_same_zone_relay_ids: None,
         }
+    }
+
+    #[test]
+    fn policy_update_preserves_clears_denies_and_validates_same_zone_allowlist() {
+        let self_id = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let existing = Some(vec![tencent_sh.to_hex()]);
+
+        // 1. Legacy payload omitting `allowed_same_zone_relay_ids` preserves existing DB value.
+        let legacy: PeerRelayPolicyUpdateBody =
+            serde_json::from_str(r#"{"serve":true,"static_endpoints":[],"approved_backbone_edges":[]}"#)
+                .unwrap();
+        assert!(legacy.allowed_same_zone_relay_ids.is_none());
+        assert_eq!(
+            resolve_allowed_same_zone_relay_ids(self_id, &existing, legacy.allowed_same_zone_relay_ids)
+                .unwrap(),
+            existing
+        );
+
+        // 2. Explicit `null` clears back to `None` (unrestricted).
+        let cleared: PeerRelayPolicyUpdateBody =
+            serde_json::from_str(r#"{"serve":true,"allowed_same_zone_relay_ids":null}"#).unwrap();
+        assert_eq!(cleared.allowed_same_zone_relay_ids, Some(None));
+        assert_eq!(
+            resolve_allowed_same_zone_relay_ids(
+                self_id,
+                &existing,
+                cleared.allowed_same_zone_relay_ids
+            )
+            .unwrap(),
+            None
+        );
+
+        // 3. Explicit `[]` denies ALL same-zone peering (`Some(vec![])`).
+        let deny_all: PeerRelayPolicyUpdateBody =
+            serde_json::from_str(r#"{"serve":true,"allowed_same_zone_relay_ids":[]}"#).unwrap();
+        assert_eq!(
+            resolve_allowed_same_zone_relay_ids(
+                self_id,
+                &None,
+                deny_all.allowed_same_zone_relay_ids
+            )
+            .unwrap(),
+            Some(vec![])
+        );
+
+        // 4. Valid list trims and normalizes ObjectId hex.
+        let upper_padded = format!("  {}  ", tencent_sh.to_hex().to_ascii_uppercase());
+        let set_one: PeerRelayPolicyUpdateBody = serde_json::from_value(serde_json::json!({
+            "serve": true,
+            "allowed_same_zone_relay_ids": [upper_padded],
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_allowed_same_zone_relay_ids(self_id, &None, set_one.allowed_same_zone_relay_ids)
+                .unwrap(),
+            Some(vec![tencent_sh.to_hex()])
+        );
+
+        // 5. Reject self-ID, invalid hex, duplicates, and oversized list.
+        assert!(
+            resolve_allowed_same_zone_relay_ids(self_id, &None, Some(Some(vec![self_id.to_hex()])))
+                .is_err()
+        );
+        assert!(
+            resolve_allowed_same_zone_relay_ids(self_id, &None, Some(Some(vec!["not-oid".into()])))
+                .is_err()
+        );
+        assert!(
+            resolve_allowed_same_zone_relay_ids(
+                self_id,
+                &None,
+                Some(Some(vec![tencent_sh.to_hex(), tencent_sh.to_hex()]))
+            )
+            .is_err()
+        );
+        let too_many: Vec<String> = (0..=MAX_PEER_RELAY_BACKBONE_EDGES)
+            .map(|_| ObjectId::new().to_hex())
+            .collect();
+        assert!(resolve_allowed_same_zone_relay_ids(self_id, &None, Some(Some(too_many))).is_err());
     }
 
     #[test]

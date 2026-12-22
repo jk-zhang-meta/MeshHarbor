@@ -304,6 +304,35 @@ describe('P1-12 — WebGL2 context loss & restoration without permanent render f
       })
       if (rafCallbacks.length > 0) rafCallbacks.shift()!(16)
       expect(rig.getContext).not.toHaveBeenCalledWith('2d', expect.anything())
+
+      // Frames decoded while context is lost (`drew === false`) MUST NOT inflate stats.fps.
+      clock += 1100
+      scope.onmessage?.({
+        data: { type: 'chunk', bytes: makeFramedVideoPacket(2, 0, new Uint8Array([2]), 2000n) },
+      })
+      if (rafCallbacks.length > 0) rafCallbacks.shift()!(clock)
+      const stats = posted.filter((m) => m.type === 'stats').at(-1)!
+      expect(stats.fps).toBe(0)
+    })
+
+    it(`${workerPath}: forwards desynchronized option to WebGL2 context based on ctxMode`, async () => {
+      await import(workerPath)
+      const rig = makeFakeWebglCanvas()
+
+      scope.onmessage?.({
+        data: {
+          type: 'init-canvas',
+          canvas: rig.canvas,
+          surfaceGen: 1,
+          ctxMode: 'opaque-desync',
+          chunkFraming: true,
+        },
+      })
+
+      expect(rig.getContext).toHaveBeenCalledWith(
+        'webgl2',
+        expect.objectContaining({ desynchronized: true }),
+      )
     })
   }
 })

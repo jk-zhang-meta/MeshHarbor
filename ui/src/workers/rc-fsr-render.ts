@@ -512,7 +512,10 @@ export class FsrRenderer {
     }
   }
 
-  static create(targetCanvas?: OffscreenCanvas): FsrRenderer | null {
+  static create(
+    targetCanvas?: OffscreenCanvas,
+    opts?: { desynchronized?: boolean },
+  ): FsrRenderer | null {
     const directSwapchain = targetCanvas !== undefined
     let canvas: OffscreenCanvas
     if (targetCanvas) {
@@ -524,17 +527,30 @@ export class FsrRenderer {
         return null
       }
     }
+    const baseAttrs: WebGLContextAttributes = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance',
+    }
+    const wantDesync = opts?.desynchronized === true
     let gl: WebGL2RenderingContext | null = null
     try {
-      gl = canvas.getContext('webgl2', {
-        alpha: false,
-        antialias: false,
-        depth: false,
-        stencil: false,
-        preserveDrawingBuffer: false,
-      }) as WebGL2RenderingContext | null
+      gl = canvas.getContext(
+        'webgl2',
+        wantDesync ? ({ ...baseAttrs, desynchronized: true } as WebGLContextAttributes) : baseAttrs,
+      ) as WebGL2RenderingContext | null
     } catch {
-      return null
+      gl = null
+    }
+    if (!gl && wantDesync) {
+      try {
+        gl = canvas.getContext('webgl2', baseAttrs) as WebGL2RenderingContext | null
+      } catch {
+        return null
+      }
     }
     if (
       !gl

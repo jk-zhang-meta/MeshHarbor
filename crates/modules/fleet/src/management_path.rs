@@ -119,6 +119,38 @@ fn node_endpoints(node: Option<&OverlayNode>) -> impl Iterator<Item = &String> {
     })
 }
 
+/// Whether `agent` may receive same-zone management entry gateway `gw` in
+/// `ServerMsg::ManagementPath.entries`.
+///
+/// Ordinary non-relay devices are unaffected. Serving relays must satisfy the
+/// symmetric fail-closed `same_zone_relay_pair_allowed` policy within `zone_id`
+/// (and never receive themselves as an entry).
+fn entry_gateway_allowed_for_agent(agent: &Agent, zone_id: &str, gw: &Agent) -> bool {
+    if !gw.peer_relay_policy.serve {
+        return false;
+    }
+    let Some(gw_id) = gw.id else {
+        return false;
+    };
+    if agent.id == Some(gw_id) {
+        return false;
+    }
+    if agent.peer_relay_policy.serve {
+        let Some(own_id) = agent.id else {
+            return false;
+        };
+        return meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+            own_id,
+            &agent.peer_relay_policy,
+            Some(zone_id),
+            gw_id,
+            &gw.peer_relay_policy,
+            Some(zone_id),
+        );
+    }
+    true
+}
+
 /// FR-128 / FR-134 — how `agent` may reach the centre: `(direct, entries)`.
 ///
 /// `policy` is the connect-time zone ICE policy (`compute_ice_policy_from_snapshot`). A device
@@ -138,6 +170,16 @@ pub(crate) fn path_for(
     if !state.settings.app.management_entries {
         return (true, Vec::new());
     }
+    path_for_enabled(net, agent, policy, approved_relays, gateway_nodes)
+}
+
+fn path_for_enabled(
+    net: Option<&OverlayNetwork>,
+    agent: &Agent,
+    policy: &crate::hub::AgentZoneIcePolicy,
+    approved_relays: &[Agent],
+    gateway_nodes: &HashMap<ObjectId, OverlayNode>,
+) -> (bool, Vec<String>) {
     let (Some(net), Some(zone_id)) = (net, policy.zone.as_deref()) else {
         return (true, Vec::new());
     };
@@ -161,6 +203,9 @@ pub(crate) fn path_for(
         let Some(gw) = approved_relays.iter().find(|r| r.id == Some(gw_id)) else {
             continue;
         };
+        if !entry_gateway_allowed_for_agent(agent, zone_id, gw) {
+            continue;
+        }
         let Some(port) = gw.capabilities.management_entry_port.filter(|p| *p != 0) else {
             continue;
         };
@@ -315,6 +360,7 @@ pub async fn sync_tenant_management_paths(state: &FleetState, tenant_id: ObjectI
 /// The gateways of `agent`'s zone that run an entry: whose overlay nodes `path_for` needs.
 pub(crate) fn zone_entry_gateways<'a>(
     net: Option<&OverlayNetwork>,
+    agent: &Agent,
     policy: &crate::hub::AgentZoneIcePolicy,
     approved_relays: &'a [Agent],
 ) -> Vec<&'a Agent> {
@@ -327,9 +373,12 @@ pub(crate) fn zone_entry_gateways<'a>(
     approved_relays
         .iter()
         .filter(|r| {
-            r.capabilities.management_entry_port.is_some()
+            r.capabilities
+                .management_entry_port
+                .is_some_and(|p| p != 0)
                 && r.id
                     .is_some_and(|id| zone.gateway_relay_ids.iter().any(|g| *g == id.to_hex()))
+                && entry_gateway_allowed_for_agent(agent, zone_id, r)
         })
         .collect()
 }
@@ -493,5 +542,148 @@ mod tests {
             ])
         );
         assert!(entry_addrs(&v(&["127.0.0.1:1"]), [].iter(), 18443).is_empty());
+    }
+
+    #[test]
+    fn management_entries_respect_same_zone_relay_allowlist_for_serving_relays() {
+        use meshharbor_remote_control::models::{NetworkZone, PeerRelayPolicy};
+
+        let tenant_id = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let client_laptop = ObjectId::new();
+
+        let make_agent =
+            |id: ObjectId, name: &str, ip: &str, entry_port: Option<u16>, policy: PeerRelayPolicy| -> Agent {
+                let now = meshharbor_id::now_ms_truncated();
+                let mut a: Agent = serde_json::from_value(serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "owner_user_id": ObjectId::new(),
+                    "name": name,
+                    "machine_id": format!("m-{name}"),
+                    "os": "linux",
+                    "agent_version": "7.22.0",
+                    "agent_token_hash": "hash",
+                    "status": "online",
+                    "public_ip": ip,
+                    "last_seen_at": now,
+                    "created_at": now,
+                    "updated_at": now,
+                }))
+                .unwrap();
+                a.id = Some(id);
+                a.capabilities.management_entry_port = entry_port;
+                a.peer_relay_policy = policy;
+                a
+            };
+
+        let iplc = make_agent(
+            sh_jp_iplc,
+            "sh-jp-iplc",
+            "198.51.100.10",
+            Some(18443),
+            PeerRelayPolicy {
+                serve: true,
+                allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let sh = make_agent(
+            tencent_sh,
+            "tencent-sh",
+            "198.51.100.20",
+            Some(18443),
+            PeerRelayPolicy {
+                serve: true,
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let gz = make_agent(
+            po0_gz,
+            "po0-gz",
+            "198.51.100.30",
+            Some(18443),
+            PeerRelayPolicy {
+                serve: true,
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let laptop = make_agent(
+            client_laptop,
+            "client-laptop",
+            "203.0.113.50",
+            None,
+            PeerRelayPolicy::default(),
+        );
+
+        let now = meshharbor_id::now_ms_truncated();
+        let mut net: OverlayNetwork = serde_json::from_value(serde_json::json!({
+            "tenant_id": tenant_id,
+            "cidr": "100.64.0.0/10",
+            "next_host": 1,
+            "mtu": 1280,
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .unwrap();
+        let mut cn_zone: NetworkZone = serde_json::from_value(serde_json::json!({
+            "id": "cn",
+            "name": "China",
+            "auto_countries": ["CN"],
+            "gateway_relay_ids": [sh_jp_iplc.to_hex(), tencent_sh.to_hex(), po0_gz.to_hex()],
+        }))
+        .unwrap();
+        cn_zone.is_centre = false;
+        net.zones = vec![cn_zone];
+
+        let policy = crate::hub::AgentZoneIcePolicy {
+            policy_revision: 1,
+            strict: false,
+            allowed_countries: std::collections::HashSet::from(["CN".into()]),
+            zone: Some("cn".into()),
+            zones: std::sync::Arc::new(Vec::new()),
+        };
+        let approved = vec![iplc.clone(), sh.clone(), gz.clone()];
+        let nodes = HashMap::new();
+
+        // Serving relay `po0-gz` MUST NOT receive restricted same-zone `sh-jp-iplc`
+        // in either `path_for_enabled` or `zone_entry_gateways`, while keeping `tencent-sh`.
+        let (gz_direct, gz_entries) =
+            path_for_enabled(Some(&net), &gz, &policy, &approved, &nodes);
+        assert!(gz_direct);
+        assert_eq!(gz_entries, v(&["198.51.100.20:18443"]));
+        let gz_gateways: Vec<ObjectId> = zone_entry_gateways(Some(&net), &gz, &policy, &approved)
+            .into_iter()
+            .filter_map(|g| g.id)
+            .collect();
+        assert_eq!(gz_gateways, vec![tencent_sh]);
+
+        // Permitted same-zone serving relay `tencent-sh` DOES receive `sh-jp-iplc` and `po0-gz`.
+        let (sh_direct, sh_entries) =
+            path_for_enabled(Some(&net), &sh, &policy, &approved, &nodes);
+        assert!(sh_direct);
+        assert_eq!(
+            sh_entries,
+            v(&["198.51.100.10:18443", "198.51.100.30:18443"])
+        );
+        let sh_gateways: Vec<ObjectId> = zone_entry_gateways(Some(&net), &sh, &policy, &approved)
+            .into_iter()
+            .filter_map(|g| g.id)
+            .collect();
+        assert_eq!(sh_gateways, vec![sh_jp_iplc, po0_gz]);
+
+        // Ordinary non-relay device remains unaffected and receives all zone entries.
+        let (laptop_direct, laptop_entries) =
+            path_for_enabled(Some(&net), &laptop, &policy, &approved, &nodes);
+        assert!(!laptop_direct);
+        assert_eq!(
+            laptop_entries,
+            v(&[
+                "198.51.100.10:18443",
+                "198.51.100.20:18443",
+                "198.51.100.30:18443"
+            ])
+        );
     }
 }

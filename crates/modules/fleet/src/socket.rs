@@ -2695,22 +2695,6 @@ pub async fn pump_server_messages(
     }
 }
 
-/// Extract admin-approved outgoing backbone `ip:port` endpoints for a serving
-/// relay daemon so Linux relays auto-derive `LocalBackbonePolicy`.
-pub fn serve_backbone_endpoints(agent: &meshharbor_remote_control::models::Agent) -> Vec<String> {
-    if !agent.peer_relay_policy.serve {
-        return Vec::new();
-    }
-    agent
-        .peer_relay_policy
-        .approved_backbone_edges
-        .iter()
-        .take(meshharbor_remote_control::models::MAX_PEER_RELAY_BACKBONE_EDGES)
-        .filter(|e| e.endpoint.parse::<std::net::SocketAddr>().is_ok())
-        .map(|e| e.endpoint.clone())
-        .collect()
-}
-
 /// Resolve an agent's uppercase ISO-3166-1 alpha-2 country code from its live
 /// observed connection IP first, falling back to persisted `Agent.public_ip`
 /// and then any public literal IP in `static_endpoints`.
@@ -3310,6 +3294,33 @@ pub(crate) fn compute_ice_policy_from_snapshot(
     }
 }
 
+/// Fail closed when an explicit backbone edge's target relay is absent from
+/// `relays_by_id` (revoked/unapproved/missing) or disallowed by the symmetric
+/// same-zone relay allowlist.
+fn explicit_connect_backbone_edge_allowed<'a, 'z, F>(
+    own_id: ObjectId,
+    own_policy: &meshharbor_remote_control::models::PeerRelayPolicy,
+    own_zone_id: Option<&str>,
+    tid: ObjectId,
+    relays_by_id: &std::collections::HashMap<ObjectId, &'a meshharbor_remote_control::models::Agent>,
+    target_zone_of: F,
+) -> bool
+where
+    F: FnOnce(&'a meshharbor_remote_control::models::Agent) -> Option<&'z str>,
+{
+    let Some(target) = relays_by_id.get(&tid) else {
+        return false;
+    };
+    meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+        own_id,
+        own_policy,
+        own_zone_id,
+        tid,
+        &target.peer_relay_policy,
+        target_zone_of(target),
+    )
+}
+
 fn compute_connect_backbone_endpoints(
     state: &FleetState,
     net: Option<&meshharbor_remote_control::models::OverlayNetwork>,
@@ -3335,6 +3346,16 @@ fn compute_connect_backbone_endpoints(
     let overlay_cidr = net
         .map(|n| n.cidr.as_str())
         .unwrap_or(meshharbor_remote_control::models::OverlayNetwork::DEFAULT_CIDR);
+    let own_zone_id = net.filter(|n| !n.zones.is_empty()).and_then(|n| {
+        resolve_agent_zone_with_source(state, &n.zones, agent, None)
+            .0
+            .resolved_zone_id()
+    });
+    let relays_by_id: std::collections::HashMap<ObjectId, &meshharbor_remote_control::models::Agent> =
+        approved_relays
+            .iter()
+            .filter_map(|r| r.id.map(|id| (id, r)))
+            .collect();
     let mut out: Vec<String> = Vec::new();
     let mut explicit_targets = std::collections::HashSet::new();
     for edge in agent
@@ -3343,8 +3364,25 @@ fn compute_connect_backbone_endpoints(
         .iter()
         .take(MAX_PEER_RELAY_BACKBONE_EDGES)
     {
-        if let Ok(tid) = ObjectId::parse_str(&edge.relay_agent_id) {
-            explicit_targets.insert(tid);
+        let Ok(tid) = ObjectId::parse_str(&edge.relay_agent_id) else {
+            continue;
+        };
+        explicit_targets.insert(tid);
+        if !explicit_connect_backbone_edge_allowed(
+            own_id,
+            &agent.peer_relay_policy,
+            own_zone_id,
+            tid,
+            &relays_by_id,
+            |target| {
+                net.filter(|n| !n.zones.is_empty()).and_then(|n| {
+                    resolve_agent_zone_with_source(state, &n.zones, target, None)
+                        .0
+                        .resolved_zone_id()
+                })
+            },
+        ) {
+            continue;
         }
         if valid_connect_backbone_endpoint(&edge.endpoint, overlay_cidr)
             && !out.contains(&edge.endpoint)
@@ -3381,6 +3419,16 @@ fn compute_connect_backbone_endpoints(
         else {
             continue;
         };
+        if !meshharbor_remote_control::models::same_zone_relay_pair_allowed(
+            own_id,
+            &agent.peer_relay_policy,
+            Some(own_zone.id.as_str()),
+            peer_aid,
+            &peer.peer_relay_policy,
+            Some(peer_zone.id.as_str()),
+        ) {
+            continue;
+        }
         let same_zone = peer_zone.id == own_zone.id;
         // FR-125: with auto links a relay may dial any other relay, in any
         // zone. Mirrors `effective_backbone_endpoints_from_consistent_parts`
@@ -3470,7 +3518,10 @@ async fn load_consistent_connect_zone_and_relay_state(
             },
         };
         let has_zones = net1.as_ref().is_some_and(|n| !n.zones.is_empty());
-        let approved_relays = if has_zones {
+        let need_approved_relays = has_zones
+            || (fresh_agent.peer_relay_policy.serve
+                && !fresh_agent.peer_relay_policy.approved_backbone_edges.is_empty());
+        let approved_relays = if need_approved_relays {
             match state.agents.list_relay_approved(tenant_id).await {
                 Ok(rows) => rows,
                 Err(_) => return ConnectZoneSnapshot::Failed,
@@ -3529,6 +3580,7 @@ async fn load_consistent_connect_zone_and_relay_state(
         let mut gateway_nodes = std::collections::HashMap::new();
         let entry_gateways = crate::management_path::zone_entry_gateways(
             net1.as_ref(),
+            &fresh_agent,
             &ice_policy,
             &approved_relays,
         );
@@ -4653,5 +4705,81 @@ mod relay_endpoint_unification_tests {
             effective_relay_listener_port(&n1),
             meshharbor_remote_control::models::peer_relay_limits::DEFAULT_RELAY_PORT
         );
+    }
+
+    #[test]
+    fn explicit_connect_backbone_edge_fails_closed_when_target_missing_from_relays() {
+        use meshharbor_remote_control::models::{Agent, PeerRelayPolicy};
+        use std::collections::HashMap;
+
+        let tenant_id = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let missing_target = ObjectId::new();
+        let now = meshharbor_id::now_ms_truncated();
+
+        let make_relay = |id: ObjectId, name: &str, policy: PeerRelayPolicy| -> Agent {
+            let mut a: Agent = serde_json::from_value(serde_json::json!({
+                "tenant_id": tenant_id,
+                "owner_user_id": ObjectId::new(),
+                "name": name,
+                "machine_id": format!("m-{name}"),
+                "os": "linux",
+                "agent_version": "7.22.0",
+                "agent_token_hash": "hash",
+                "status": "online",
+                "last_seen_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }))
+            .unwrap();
+            a.id = Some(id);
+            a.peer_relay_policy = policy;
+            a
+        };
+
+        let unrestricted = PeerRelayPolicy {
+            serve: true,
+            ..PeerRelayPolicy::default()
+        };
+        let iplc = make_relay(
+            sh_jp_iplc,
+            "sh-jp-iplc",
+            PeerRelayPolicy {
+                serve: true,
+                allowed_same_zone_relay_ids: Some(vec![tencent_sh.to_hex()]),
+                ..PeerRelayPolicy::default()
+            },
+        );
+        let relays_by_id: HashMap<ObjectId, &Agent> = [(sh_jp_iplc, &iplc)].into_iter().collect();
+
+        // Missing target MUST fail closed even when source policy is unrestricted (`None`).
+        assert!(!explicit_connect_backbone_edge_allowed(
+            po0_gz,
+            &unrestricted,
+            Some("cn"),
+            missing_target,
+            &relays_by_id,
+            |_| Some("cn"),
+        ));
+        // Present same-zone target denying `po0-gz` is rejected.
+        assert!(!explicit_connect_backbone_edge_allowed(
+            po0_gz,
+            &unrestricted,
+            Some("cn"),
+            sh_jp_iplc,
+            &relays_by_id,
+            |_| Some("cn"),
+        ));
+        // Present same-zone target permitting `tencent-sh` is allowed.
+        assert!(explicit_connect_backbone_edge_allowed(
+            tencent_sh,
+            &unrestricted,
+            Some("cn"),
+            sh_jp_iplc,
+            &relays_by_id,
+            |_| Some("cn"),
+        ));
     }
 }

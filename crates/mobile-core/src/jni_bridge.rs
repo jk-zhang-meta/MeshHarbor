@@ -498,3 +498,26 @@ pub extern "system" fn Java_fans_itachi_meshharbor_core_NativeBridge_rcViewerAnn
     }))
     .unwrap_or(-4)
 }
+
+/// 12. `NativeBridge.rcViewerRequestKeyframe(handle: Long): Int`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fans_itachi_meshharbor_core_NativeBridge_rcViewerRequestKeyframe<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(h) = handle_from_jlong(handle) else {
+            return -1;
+        };
+        match h.rc_viewer_request_keyframe() {
+            Ok(true) => 0,
+            Ok(false) => -2,
+            Err(MobileError::NotSupported(_)) => -3,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-4)
+}

@@ -79,6 +79,7 @@ int32_t mh_mobile_rc_host_push_h264(
     bool is_keyframe
 );
 int32_t mh_mobile_rc_viewer_annotate(MhMobileHandle *handle, const char *annotate_json);
+int32_t mh_mobile_rc_viewer_request_keyframe(MhMobileHandle *handle);
 
 #ifdef __cplusplus
 }

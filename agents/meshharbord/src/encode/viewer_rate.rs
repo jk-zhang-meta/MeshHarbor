@@ -469,6 +469,28 @@ impl ViewerFeedback {
 /// Below this the climb is within jitter noise; the field baseline that
 /// motivated the loop was +60 ms felt as sluggish on an 85 ms-RTT relay.
 pub const AGE_SLACK_MS: u16 = 70;
+/// Upper clamp (ms) for RTT-scaled `AgeLoop` slack on WAN `OrgRelay` paths.
+pub const ORG_AGE_SLACK_MAX_MS: u16 = 150;
+/// EWMA smoothing factor for `AgeLoop`'s RTT tracker.
+const AGE_RTT_EWMA_ALPHA: f64 = 0.25;
+
+/// Effective age-excess slack (ms) above the learned floor for `profile`.
+///
+/// - `OrgRelay`: `clamp(0.5 * smoothed_rtt_ms, 70.0, 150.0)` so high-speed
+///   WAN org backbones (e.g. 160–240 ms RTT) do not false-trigger congestion
+///   on normal cross-region jitter while low-RTT paths keep `70 ms`.
+/// - `Direct` / `PublicRelay`: keeps the `70 ms` `AGE_SLACK_MS` baseline.
+pub fn age_slack_ms(profile: super::TransportProfile, smoothed_rtt_ms: Option<f64>) -> u16 {
+    match profile {
+        super::TransportProfile::OrgRelay => match smoothed_rtt_ms {
+            Some(rtt) if rtt.is_finite() && rtt > 0.0 => (0.5 * rtt)
+                .clamp(f64::from(AGE_SLACK_MS), f64::from(ORG_AGE_SLACK_MAX_MS))
+                .round() as u16,
+            _ => AGE_SLACK_MS,
+        },
+        super::TransportProfile::Direct | super::TransportProfile::PublicRelay => AGE_SLACK_MS,
+    }
+}
 /// Consecutive over-rate windows before the loop reacts (mirrors the
 /// viewer-side struggle fold: one bad window is a blip, not a trend).
 const AGE_OVER_WINDOWS: u8 = 2;
@@ -657,6 +679,9 @@ pub struct AgeLoop {
     /// the very congestion it rides through, which is a different fault
     /// from "the path is slow" and wants a different fix.
     implausible: u32,
+    /// EWMA of viewer-reported probe RTT (ms), used to scale `OrgRelay`
+    /// age-excess slack cleanly on WAN backbones.
+    smoothed_rtt_ms: Option<f64>,
 }
 
 impl Default for AgeLoop {
@@ -673,29 +698,42 @@ impl AgeLoop {
             idx: 0,
             over_streak: 0,
             implausible: 0,
+            smoothed_rtt_ms: None,
         }
     }
 
-    /// Fold one viewer window. `age_ms` = window average, `age_min_ms` =
-    /// window minimum (the floor sample — even a queued window usually
-    /// contains one frame that rode a momentarily drained pipe).
-    ///
-    /// `one_way_ms` is half the viewer's own measured probe round trip: the
-    /// smallest age the path can physically produce, since a frame cannot
-    /// reach the screen faster than the wire allows. P2 uses it two ways.
-    ///
-    /// **A floor sample below it is rejected, not learned.** The `rc:clock`
-    /// probe rides the SAME congested channel as the video it measures, so
-    /// its midpoint assumption skews low exactly when the pipe is full;
-    /// the resulting sub-physical ages then became the floor and made the
-    /// loop hair-trigger. Field 2026-08-27: learned floors of 1–15 ms on
-    /// relays whose own round trip was 86–210 ms, with the target visibly
-    /// parked at the area floor in windows the path was fine.
-    ///
-    /// **And an age far above it fires regardless of the floor**, so a
-    /// session that begins congested — and therefore never sees a good
-    /// window to learn from — is still caught.
+    /// Fold one viewer window using the legacy `PublicRelay` (70 ms) slack.
     pub fn observe(&mut self, age_ms: u16, age_min_ms: u16, one_way_ms: u16) -> bool {
+        self.observe_for_profile(
+            age_ms,
+            age_min_ms,
+            one_way_ms.saturating_mul(2),
+            super::TransportProfile::PublicRelay,
+        )
+    }
+
+    /// Fold one viewer window with transport-aware slack. `rtt_ms` is the
+    /// viewer's measured probe round trip (`one_way_ms = rtt_ms / 2`).
+    ///
+    /// On `OrgRelay`, the excess threshold scales with smoothed RTT via
+    /// `clamp(0.5 * smoothed_rtt_ms, 70.0, 150.0)` while preserving the hard
+    /// queue guard `age >= max(3 * one_way_ms, 250)` so real bufferbloat backs
+    /// off immediately.
+    pub fn observe_for_profile(
+        &mut self,
+        age_ms: u16,
+        age_min_ms: u16,
+        rtt_ms: u16,
+        profile: super::TransportProfile,
+    ) -> bool {
+        if rtt_ms > 0 {
+            let sample = f64::from(rtt_ms);
+            self.smoothed_rtt_ms = Some(match self.smoothed_rtt_ms {
+                Some(prev) => (1.0 - AGE_RTT_EWMA_ALPHA) * prev + AGE_RTT_EWMA_ALPHA * sample,
+                None => sample,
+            });
+        }
+        let one_way_ms = rtt_ms / 2;
         if age_min_ms >= one_way_ms {
             self.ring[self.idx] = age_min_ms.max(1);
             self.idx = (self.idx + 1) % AGE_FLOOR_RING;
@@ -708,7 +746,8 @@ impl AgeLoop {
         // Fall back to the physical bound while nothing plausible has been
         // learned — never to the sample we just rejected.
         let floor = self.floor_ms().unwrap_or(one_way_ms.max(1));
-        let over_excess = age_ms.saturating_sub(floor) >= AGE_SLACK_MS;
+        let slack_ms = self.effective_slack_ms(profile);
+        let over_excess = age_ms.saturating_sub(floor) >= slack_ms;
         let over_queued = age_ms
             >= one_way_ms
                 .saturating_mul(AGE_OVER_QUEUE_MULTIPLE)
@@ -719,6 +758,18 @@ impl AgeLoop {
             0
         };
         self.over_streak >= AGE_OVER_WINDOWS
+    }
+
+    /// Effective age-excess slack (ms) for `profile` given this loop's
+    /// smoothed RTT. Shared with `RateGovernor::tick_viewer_window_for_profile`
+    /// so `age_over` and `age_elevated` always agree.
+    pub fn effective_slack_ms(&self, profile: super::TransportProfile) -> u16 {
+        age_slack_ms(profile, self.smoothed_rtt_ms)
+    }
+
+    /// Smoothed probe RTT (ms), if any non-zero RTT has been observed.
+    pub fn smoothed_rtt_ms(&self) -> Option<f64> {
+        self.smoothed_rtt_ms
     }
 
     /// The learned path floor (min of the ring), None before any report.
@@ -1204,5 +1255,36 @@ mod tests {
         assert!(!l.observe(62, 2, 0));
         assert_eq!(l.floor_ms(), Some(2), "nothing to reject against");
         assert_eq!(l.implausible_samples(), 0);
+    }
+
+    #[test]
+    fn org_relay_age_slack_scales_with_rtt_and_preserves_hard_queue_guard() {
+        use crate::encode::TransportProfile;
+
+        // Direct and PublicRelay keep 70 ms regardless of RTT.
+        assert_eq!(age_slack_ms(TransportProfile::Direct, Some(240.0)), 70);
+        assert_eq!(age_slack_ms(TransportProfile::PublicRelay, Some(240.0)), 70);
+        // OrgRelay scales as clamp(0.5 * smoothed_rtt_ms, 70, 150).
+        assert_eq!(age_slack_ms(TransportProfile::OrgRelay, Some(80.0)), 70);
+        assert_eq!(age_slack_ms(TransportProfile::OrgRelay, Some(240.0)), 120);
+        assert_eq!(age_slack_ms(TransportProfile::OrgRelay, Some(400.0)), 150);
+
+        // On a 240 ms WAN OrgRelay (one-way 120 ms, slack 120 ms, hard guard 360 ms):
+        // floor = 130 ms; +90 ms excess (220 ms age) must NOT false-trigger!
+        let mut org = AgeLoop::new();
+        assert!(!org.observe_for_profile(135, 130, 240, TransportProfile::OrgRelay));
+        assert_eq!(org.effective_slack_ms(TransportProfile::OrgRelay), 120);
+        assert!(!org.observe_for_profile(220, 130, 240, TransportProfile::OrgRelay));
+        assert!(!org.observe_for_profile(220, 130, 240, TransportProfile::OrgRelay));
+
+        // Real excess (>= +120 ms -> age 260 ms) for 2 windows DOES trigger.
+        assert!(!org.observe_for_profile(260, 130, 240, TransportProfile::OrgRelay));
+        assert!(org.observe_for_profile(260, 130, 240, TransportProfile::OrgRelay));
+
+        // Hard queue guard `age >= max(3 * one_way, 250)` still fires even if
+        // the learned floor is already congested (360 ms at 240 ms RTT).
+        let mut congested = AgeLoop::new();
+        assert!(!congested.observe_for_profile(400, 390, 240, TransportProfile::OrgRelay));
+        assert!(congested.observe_for_profile(400, 390, 240, TransportProfile::OrgRelay));
     }
 }

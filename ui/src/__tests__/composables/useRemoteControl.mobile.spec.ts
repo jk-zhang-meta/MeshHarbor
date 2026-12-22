@@ -150,7 +150,9 @@ describe('useRemoteControl mobile target support (Android nav & iOS read-only)',
     })
     expect(rig.rc.inputGranted.value).toBe(true)
 
-    const inputDc = rig.pc().channels.find((c) => c.label === 'input-reliable' || c.label === 'input')!
+    const inputDc =
+      rig.pc().channels.find((c) => c.label === 'input-reliable') ??
+      rig.pc().channels.find((c) => c.label === 'input')!
     inputDc.open()
 
     rig.rc.sendAndroidNav('back')
@@ -159,12 +161,12 @@ describe('useRemoteControl mobile target support (Android nav & iOS read-only)',
 
     const events = inputDc.sent.map((raw) => JSON.parse(raw))
     expect(events).toEqual([
-      { t: 'key', code: 0x29, down: true, mods: 0x00 },
-      { t: 'key', code: 0x29, down: false, mods: 0x00 },
-      { t: 'key', code: 0x28, down: true, mods: 0x08 },
-      { t: 'key', code: 0x28, down: false, mods: 0x08 },
-      { t: 'key', code: 0x2b, down: true, mods: 0x04 },
-      { t: 'key', code: 0x2b, down: false, mods: 0x04 },
+      { t: 'key', code: 0x29, down: true, mods: 0x00, seq: 1 },
+      { t: 'key', code: 0x29, down: false, mods: 0x00, seq: 2 },
+      { t: 'key', code: 0x28, down: true, mods: 0x08, seq: 3 },
+      { t: 'key', code: 0x28, down: false, mods: 0x08, seq: 4 },
+      { t: 'key', code: 0x2b, down: true, mods: 0x04, seq: 5 },
+      { t: 'key', code: 0x2b, down: false, mods: 0x04, seq: 6 },
     ])
     rig.rc.disconnect()
   })
@@ -183,7 +185,9 @@ describe('useRemoteControl mobile target support (Android nav & iOS read-only)',
     })
     expect(rig.rc.inputGranted.value).toBe(false)
 
-    const inputDc = rig.pc().channels.find((c) => c.label === 'input-reliable' || c.label === 'input')!
+    const inputDc =
+      rig.pc().channels.find((c) => c.label === 'input-reliable') ??
+      rig.pc().channels.find((c) => c.label === 'input')!
     inputDc.open()
     rig.rc.sendKey(0x29, true, 0)
     rig.rc.sendAndroidNav('home')

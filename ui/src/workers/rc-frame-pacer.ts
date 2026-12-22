@@ -3,21 +3,22 @@
 /**
  * Moonlight-style bounded VSync frame pacer for WebCodecs worker pipelines.
  *
- * Holds at most 1–2 decoded `VideoFrame`s, dropping stale frames cleanly with
- * `.close()` to prevent GPU memory leaks, and paints aligned to
- * `requestAnimationFrame` inside the worker instead of jittery immediate
- * `VideoDecoder.output` blits. Falls back to synchronous immediate paint when
- * `requestAnimationFrame` is unavailable.
+ * Defaults to depth 1 (latest-frame-wins): when a newer decoded `VideoFrame`
+ * arrives while an older decoded `VideoFrame` is still waiting for VSync, the
+ * stale decoded frame is immediately evicted & `.close()`d so there is zero
+ * standing +1 VSync FIFO lag (never dropping encoded chunks/references).
+ * Paints aligned to `requestAnimationFrame` inside the worker, falling back to
+ * synchronous immediate paint when `requestAnimationFrame` is unavailable.
  */
 
-export const DEFAULT_PACER_MAX_QUEUE = 2
+export const DEFAULT_PACER_MAX_QUEUE = 1
 
 export interface ClosableFrame {
   close(): void
 }
 
 export interface FramePacerOptions<T extends ClosableFrame> {
-  /** Maximum decoded frames held waiting for VSync (clamped to 1..2, default 2). */
+  /** Maximum decoded frames held waiting for VSync (clamped to 1..2, default 1). */
   maxQueue?: number
   /** Paint callback invoked on VSync tick (or synchronously if rAF unavailable).
    *  Responsible for closing `item` after painting. */

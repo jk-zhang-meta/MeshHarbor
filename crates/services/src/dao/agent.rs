@@ -2073,6 +2073,63 @@ impl AgentDao {
             .is_some())
     }
 
+    fn update_peer_relay_policy_atomic_sql() -> &'static str {
+        "UPDATE agents \
+         SET peer_relay_policy = CASE \
+                 WHEN $5 THEN \
+                     CASE \
+                         WHEN jsonb_typeof(peer_relay_policy -> 'allowed_same_zone_relay_ids') = 'array' THEN \
+                             jsonb_set( \
+                                 ($3::jsonb - 'allowed_same_zone_relay_ids'), \
+                                 '{allowed_same_zone_relay_ids}', \
+                                 peer_relay_policy -> 'allowed_same_zone_relay_ids', \
+                                 true \
+                             ) \
+                         ELSE ($3::jsonb - 'allowed_same_zone_relay_ids') \
+                     END \
+                 ELSE $3::jsonb \
+             END, \
+             peer_relay_revision = peer_relay_revision + 1, \
+             updated_at = $4 \
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL \
+         RETURNING peer_relay_revision, peer_relay_policy"
+    }
+
+    /// Atomically replace `peer_relay_policy` and increment `peer_relay_revision`,
+    /// returning `(revision, persisted_policy)` when a live row matched.
+    ///
+    /// When `preserve_same_zone_allowlist` is `true` (legacy callers that omit
+    /// `allowed_same_zone_relay_ids`), PostgreSQL preserves the row's current
+    /// committed `allowed_same_zone_relay_ids` inside the same row-locked `UPDATE`
+    /// so concurrent allowlist writes or clears cannot be clobbered or resurrected.
+    pub async fn update_peer_relay_policy_atomic(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        policy: &PeerRelayPolicy,
+        preserve_same_zone_allowlist: bool,
+    ) -> DaoResult<Option<(u64, PeerRelayPolicy)>> {
+        let now = meshharbor_id::now_ms_truncated();
+        let policy_json = PgDaoHelpers::to_jsonb(policy)?;
+        let row = sqlx::query(Self::update_peer_relay_policy_atomic_sql())
+            .bind(agent_id)
+            .bind(tenant_id)
+            .bind(policy_json)
+            .bind(now)
+            .bind(preserve_same_zone_allowlist)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rev: i64 = row.try_get("peer_relay_revision").map_err(map_pg_err)?;
+        let saved_val: serde_json::Value =
+            row.try_get("peer_relay_policy").map_err(map_pg_err)?;
+        let saved: PeerRelayPolicy = PgDaoHelpers::from_jsonb(saved_val)?;
+        Ok(Some((u64::try_from(rev).unwrap_or(0), saved)))
+    }
+
     /// Atomically replace `peer_relay_policy` and increment `peer_relay_revision`,
     /// returning the new monotonic revision when a live row matched.
     pub async fn update_peer_relay_policy_versioned(
@@ -2081,24 +2138,10 @@ impl AgentDao {
         agent_id: ObjectId,
         policy: &PeerRelayPolicy,
     ) -> DaoResult<Option<u64>> {
-        let now = meshharbor_id::now_ms_truncated();
-        let policy_json = PgDaoHelpers::to_jsonb(policy)?;
-        let rev: Option<i64> = sqlx::query_scalar(
-            "UPDATE agents \
-             SET peer_relay_policy = $3, \
-                 peer_relay_revision = peer_relay_revision + 1, \
-                 updated_at = $4 \
-             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL \
-             RETURNING peer_relay_revision",
-        )
-        .bind(agent_id)
-        .bind(tenant_id)
-        .bind(policy_json)
-        .bind(now)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(map_pg_err)?;
-        Ok(rev.map(|v| u64::try_from(v).unwrap_or(0)))
+        Ok(self
+            .update_peer_relay_policy_atomic(tenant_id, agent_id, policy, false)
+            .await?
+            .map(|(rev, _)| rev))
     }
 
     /// Apply a signed single-use enrollment's explicit relay approval without
@@ -3710,5 +3753,18 @@ mod tests {
         assert!(pairs_never_restored.contains(
             "WHERE id = ANY($1) AND external_contained = FALSE AND external_exposure_epoch = 0 RETURNING id, tenant_id"
         ));
+    }
+
+    #[test]
+    fn update_peer_relay_policy_atomic_sql_preserves_allowlist_invariants() {
+        let sql = AgentDao::update_peer_relay_policy_atomic_sql();
+        assert!(sql.contains("WHEN $5 THEN"));
+        assert!(sql.contains("jsonb_typeof(peer_relay_policy -> 'allowed_same_zone_relay_ids') = 'array'"));
+        assert!(sql.contains("jsonb_set("));
+        assert!(sql.contains("($3::jsonb - 'allowed_same_zone_relay_ids')"));
+        assert!(sql.contains("'{allowed_same_zone_relay_ids}'"));
+        assert!(sql.contains("peer_relay_revision = peer_relay_revision + 1"));
+        assert!(sql.contains("WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL"));
+        assert!(sql.contains("RETURNING peer_relay_revision, peer_relay_policy"));
     }
 }

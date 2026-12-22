@@ -209,6 +209,13 @@ impl KeyframeGate {
         self.pending_since = None;
     }
 
+    /// Transport is not ready (`video-bytes` DC not `Open`): clear any
+    /// pending forced-keyframe timer so DTLS/SCTP setup skips/drops never
+    /// advance the 6.5 s force-ignored encoder-rebuild clock.
+    pub fn on_transport_not_ready(&mut self) {
+        self.pending_since = None;
+    }
+
     /// A frame was shed at try_send-Full (ffmpeg pump): the next frame
     /// through schedules a resync keyframe so the browser recovers the
     /// deltas it missed during congestion.
@@ -331,5 +338,18 @@ mod tests {
         assert!(!g.lock_edge(true), "steady state is quiet");
         assert!(g.lock_edge(false), "unlock transition");
         assert!(!g.lock_edge(false));
+    }
+
+    #[test]
+    fn transport_not_ready_clears_pending_force_timer() {
+        let t0 = Instant::now();
+        let mut g = gate();
+        g.arm_if_forced(true, t0);
+        g.on_transport_not_ready();
+        assert_eq!(
+            g.rebuild_fallback(t0 + KEYFRAME_FORCE_REBUILD_AFTER + Duration::from_secs(5)),
+            RebuildVerdict::NotDue,
+            "dc_unopen skips must never trigger the 6.5 s encoder rebuild"
+        );
     }
 }

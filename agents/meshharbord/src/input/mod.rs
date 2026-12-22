@@ -397,6 +397,8 @@ pub enum InputMsg {
     Heartbeat {
         seq: u64,
         ts_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_keys: Option<Vec<u32>>,
     },
     /// FR-97 P4a — the secure attention sequence: what the physical
     /// Ctrl+Alt+Del raises, and what the Windows lock and sign-in screens
@@ -452,6 +454,13 @@ pub trait InputInjector: Send {
     /// (uinput for the automatic DRM capture), and injects only while that
     /// capture reads the person's unlocked session. Default: `false`.
     fn automatic(&self) -> bool {
+        false
+    }
+
+    /// Poll whether OS-level seat/permission state revoked injection while keys
+    /// are held (e.g. Linux uinput `seat_guard::viewing()` -> false). Returns
+    /// `true` if backend released held state and arbiter should clear ownership.
+    fn poll_lock_release(&mut self) -> bool {
         false
     }
 }
@@ -916,5 +925,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heartbeat_deserializes_with_and_without_held_keys() {
+        // Legacy v7.21 viewer omits `held_keys`.
+        let legacy: InputMsg =
+            serde_json::from_str(r#"{"t":"heartbeat","seq":7,"ts_ms":1234}"#).unwrap();
+        assert_eq!(
+            legacy,
+            InputMsg::Heartbeat {
+                seq: 7,
+                ts_ms: 1234,
+                held_keys: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"t":"heartbeat","seq":7,"ts_ms":1234}"#
+        );
+
+        // Explicit null also deserializes as None.
+        let explicit_null: InputMsg =
+            serde_json::from_str(r#"{"t":"heartbeat","seq":8,"ts_ms":1235,"held_keys":null}"#)
+                .unwrap();
+        assert_eq!(
+            explicit_null,
+            InputMsg::Heartbeat {
+                seq: 8,
+                ts_ms: 1235,
+                held_keys: None,
+            }
+        );
+
+        // v7.22 viewer reports held HID key codes (empty or populated).
+        let empty: InputMsg =
+            serde_json::from_str(r#"{"t":"heartbeat","seq":9,"ts_ms":1236,"held_keys":[]}"#)
+                .unwrap();
+        assert_eq!(
+            empty,
+            InputMsg::Heartbeat {
+                seq: 9,
+                ts_ms: 1236,
+                held_keys: Some(vec![]),
+            }
+        );
+
+        let held: InputMsg =
+            serde_json::from_str(r#"{"t":"heartbeat","seq":10,"ts_ms":1237,"held_keys":[4,224]}"#)
+                .unwrap();
+        assert_eq!(
+            held,
+            InputMsg::Heartbeat {
+                seq: 10,
+                ts_ms: 1237,
+                held_keys: Some(vec![4, 224]),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&held).unwrap(),
+            r#"{"t":"heartbeat","seq":10,"ts_ms":1237,"held_keys":[4,224]}"#
+        );
     }
 }

@@ -210,6 +210,110 @@ pub(super) fn revoke_backbone_node(
         .collect()
 }
 
+pub(super) fn session_violates_same_zone_policy<'a, F>(
+    session: &OrgRelaySession,
+    relays_by_id: &HashMap<ObjectId, &'a meshharbor_remote_control::models::Agent>,
+    zone_of: F,
+) -> bool
+where
+    F: Fn(ObjectId) -> Option<&'a str>,
+{
+    !super::session_zone::session_same_zone_relays_allowed(session, relays_by_id, zone_of)
+}
+
+fn trial_violates_same_zone_policy<'a, F>(
+    trial: &Trial,
+    relays_by_id: &HashMap<ObjectId, &'a meshharbor_remote_control::models::Agent>,
+    zone_of: F,
+) -> bool
+where
+    F: Fn(ObjectId) -> Option<&'a str> + Copy,
+{
+    use meshharbor_remote_control::models::{
+        NodeRef, PeerRelayPolicy, same_zone_relay_pair_allowed,
+    };
+
+    if session_violates_same_zone_policy(&trial.session, relays_by_id, zone_of) {
+        return true;
+    }
+    if let Some(path) = trial.backbone.as_ref() {
+        let unrestricted = PeerRelayPolicy::default();
+        let src_aid = trial.session.relay_agent_id;
+        let dst_aid = path.exit.relay_agent_id;
+        let src_policy = relays_by_id
+            .get(&src_aid)
+            .map(|a| &a.peer_relay_policy)
+            .unwrap_or(&unrestricted);
+        let dst_policy = relays_by_id
+            .get(&dst_aid)
+            .map(|a| &a.peer_relay_policy)
+            .unwrap_or(&unrestricted);
+        if !same_zone_relay_pair_allowed(
+            src_aid,
+            src_policy,
+            zone_of(src_aid),
+            dst_aid,
+            dst_policy,
+            zone_of(dst_aid),
+        ) {
+            return true;
+        }
+        if let NodeRef::Agent { agent_id: m1_aid } = path.exit.members[1].party.node_ref
+            && m1_aid != dst_aid
+            && let Some(m1_agent) = relays_by_id.get(&m1_aid)
+            && m1_agent.peer_relay_policy.serve
+            && !same_zone_relay_pair_allowed(
+                m1_aid,
+                &m1_agent.peer_relay_policy,
+                zone_of(m1_aid),
+                dst_aid,
+                dst_policy,
+                zone_of(dst_aid),
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Synchronously revoke every live trial in `tenant` whose relay hops or
+/// backbone pair violates the symmetric same-zone relay allowlist in EITHER direction.
+pub(super) fn revoke_disallowed_same_zone_trials(
+    state: &NetworkState,
+    tenant: ObjectId,
+    snapshot: &crate::network_zones::TenantZoneSnapshot,
+    relays: &[meshharbor_remote_control::models::Agent],
+) -> Vec<PeerRelayAuditEvent> {
+    let relays_by_id: HashMap<ObjectId, &meshharbor_remote_control::models::Agent> = relays
+        .iter()
+        .filter_map(|a| a.id.map(|id| (id, a)))
+        .collect();
+    let zone_of = |aid: ObjectId| snapshot.resolved_zone_id(aid);
+    let mut entries = state
+        .org_relay
+        .trials
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ids: Vec<_> = entries
+        .values()
+        .filter(|t| {
+            !returned(t)
+                && t.session.tenant_id == tenant
+                && trial_violates_same_zone_policy(t, &relays_by_id, zone_of)
+        })
+        .map(|t| t.id)
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| entries.remove(&id))
+        .map(|t| {
+            notify_abort(state, &t);
+            revoke_event(&t, "same_zone_relay_policy_revoked")
+        })
+        .collect()
+}
+
 pub(super) fn session_has_removed_edge(
     session: &OrgRelaySession,
     source: ObjectId,
@@ -3255,6 +3359,182 @@ mod tests {
             true,
             false,
             false,
+        ));
+    }
+
+    #[test]
+    fn trial_same_zone_policy_violation_catches_both_directions_for_hops_and_backbone() {
+        let tenant_id = ObjectId::new();
+        let sh_jp_iplc = ObjectId::new();
+        let tencent_sh = ObjectId::new();
+        let po0_gz = ObjectId::new();
+        let hyonix_tokyo = ObjectId::new();
+        let laptop = ObjectId::new();
+
+        let make_agent = |id: ObjectId, name: &str, allowed: Option<Vec<String>>| {
+            let now_dt = meshharbor_id::now_ms_truncated();
+            let mut a: meshharbor_remote_control::models::Agent =
+                serde_json::from_value(serde_json::json!({
+                    "tenant_id": tenant_id,
+                    "owner_user_id": ObjectId::new(),
+                    "name": name,
+                    "machine_id": format!("m-{name}"),
+                    "os": "linux",
+                    "agent_version": "7.22.0",
+                    "agent_token_hash": "hash",
+                    "status": "online",
+                    "last_seen_at": now_dt,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                }))
+                .unwrap();
+            a.id = Some(id);
+            a.peer_relay_policy = meshharbor_remote_control::models::PeerRelayPolicy {
+                serve: true,
+                allowed_same_zone_relay_ids: allowed,
+                ..Default::default()
+            };
+            a
+        };
+
+        let iplc = make_agent(sh_jp_iplc, "sh-jp-iplc", Some(vec![tencent_sh.to_hex()]));
+        let sh = make_agent(tencent_sh, "tencent-sh", None);
+        let gz = make_agent(po0_gz, "po0-gz", None);
+        let tokyo = make_agent(hyonix_tokyo, "hyonix-tokyo", None);
+        let by_id: HashMap<ObjectId, &meshharbor_remote_control::models::Agent> = [
+            (sh_jp_iplc, &iplc),
+            (tencent_sh, &sh),
+            (po0_gz, &gz),
+            (hyonix_tokyo, &tokyo),
+        ]
+        .into_iter()
+        .collect();
+        let zones: HashMap<ObjectId, &str> = [
+            (sh_jp_iplc, "cn"),
+            (tencent_sh, "cn"),
+            (po0_gz, "cn"),
+            (hyonix_tokyo, "non-cn"),
+        ]
+        .into_iter()
+        .collect();
+        let zone_of = |aid| zones.get(&aid).copied();
+
+        let make_session = |ingress: ObjectId, hop_targets: &[ObjectId]| -> OrgRelaySession {
+            let now = Instant::now();
+            let m = |aid: ObjectId| SessionMember {
+                party: SessionParty {
+                    node_id: ObjectId::new(),
+                    node_ref: NodeRef::Agent { agent_id: aid },
+                },
+                wg_public_key: "k".into(),
+                bind_secret: "s".into(),
+            };
+            OrgRelaySession {
+                tenant_id,
+                pair_key: "pair".into(),
+                vni: 1,
+                generation: 1,
+                relay: SessionParty {
+                    node_id: ObjectId::new(),
+                    node_ref: NodeRef::Agent { agent_id: ingress },
+                },
+                relay_agent_id: ingress,
+                implicit: false,
+                members: [m(laptop), m(laptop)],
+                relay_port: 3478,
+                endpoints: vec!["198.51.100.1:3478".into()],
+                expires_at: now + Duration::from_secs(60),
+                bind_by: now,
+                hops: hop_targets
+                    .iter()
+                    .map(|&aid| LineLeg {
+                        relay: SessionParty {
+                            node_id: ObjectId::new(),
+                            node_ref: NodeRef::Agent { agent_id: aid },
+                        },
+                        relay_agent_id: aid,
+                        vni: 2,
+                        generation: 1,
+                        relay_port: 3478,
+                        endpoints: vec!["198.51.100.2:3478".into()],
+                        private_endpoint: "10.0.0.2:3478".into(),
+                        requires_cross_border_approval: false,
+                        bridge_id: ObjectId::new(),
+                        bridge_secrets: ["a".into(), "b".into()],
+                    })
+                    .collect(),
+            }
+        };
+        let make_trial = |session: OrgRelaySession, backbone_exit: Option<ObjectId>| -> Trial {
+            let (tx, _rx) = watch::channel(false);
+            Trial {
+                id: ObjectId::new(),
+                request_id: 1,
+                requester_node_id: session.members[0].party.node_id,
+                requester_at_exit: false,
+                bound_upgrade: false,
+                relay_zones: vec![],
+                member_zones: None,
+                backbone: backbone_exit.map(|exit_aid| BackboneTrial {
+                    exit: make_session(exit_aid, &[]),
+                    private_endpoint: "10.0.0.2:3478".into(),
+                    requires_cross_border_approval: false,
+                }),
+                session,
+                phase: Phase::Finalized,
+                started: Instant::now(),
+                return_state: None,
+                return_ids: HashSet::new(),
+                cancel: tx,
+            }
+        };
+
+        // Backbone trial form: BOTH po0-gz -> sh-jp-iplc AND sh-jp-iplc -> po0-gz violate policy!
+        let bb_gz_to_iplc = make_trial(make_session(po0_gz, &[]), Some(sh_jp_iplc));
+        let bb_iplc_to_gz = make_trial(make_session(sh_jp_iplc, &[]), Some(po0_gz));
+        assert!(trial_violates_same_zone_policy(
+            &bb_gz_to_iplc,
+            &by_id,
+            zone_of
+        ));
+        assert!(trial_violates_same_zone_policy(
+            &bb_iplc_to_gz,
+            &by_id,
+            zone_of
+        ));
+
+        // Backbone trial form: tencent-sh <-> sh-jp-iplc AND sh-jp-iplc <-> hyonix-tokyo survive!
+        let bb_sh_to_iplc = make_trial(make_session(tencent_sh, &[]), Some(sh_jp_iplc));
+        let bb_iplc_to_tokyo = make_trial(make_session(sh_jp_iplc, &[]), Some(hyonix_tokyo));
+        assert!(!trial_violates_same_zone_policy(
+            &bb_sh_to_iplc,
+            &by_id,
+            zone_of
+        ));
+        assert!(!trial_violates_same_zone_policy(
+            &bb_iplc_to_tokyo,
+            &by_id,
+            zone_of
+        ));
+
+        // N-hop trial form: BOTH directions of po0-gz <-> sh-jp-iplc violate policy!
+        let nhop_gz_iplc = make_trial(make_session(po0_gz, &[sh_jp_iplc, hyonix_tokyo]), None);
+        let nhop_iplc_gz = make_trial(make_session(hyonix_tokyo, &[sh_jp_iplc, po0_gz]), None);
+        let nhop_sh_iplc = make_trial(make_session(tencent_sh, &[sh_jp_iplc, hyonix_tokyo]), None);
+        assert!(trial_violates_same_zone_policy(
+            &nhop_gz_iplc,
+            &by_id,
+            zone_of
+        ));
+        assert!(trial_violates_same_zone_policy(
+            &nhop_iplc_gz,
+            &by_id,
+            zone_of
+        ));
+        assert!(!trial_violates_same_zone_policy(
+            &nhop_sh_iplc,
+            &by_id,
+            zone_of
         ));
     }
 }

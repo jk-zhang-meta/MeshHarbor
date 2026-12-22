@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import UIKit
 
 private final class FirstFrameGate: @unchecked Sendable {
     private let lock = NSLock()
@@ -24,7 +25,8 @@ final class ScreenViewerController {
     var errorMessage: String?
     var videoSize = CGSize(width: 1920, height: 1080)
     var hasFirstFrame = false
-    var audioEnabled = true
+    var audioEnabled = false
+    @ObservationIgnored private var isStopped = false
 
     func start(device: FleetDevice, appState: AppState) async {
         let l10n = L10n.shared
@@ -36,13 +38,14 @@ final class ScreenViewerController {
             return
         }
 
+        isStopped = false
         errorMessage = nil
         connectionPhase = "connecting"
         hasFirstFrame = false
         decoder.reset()
 
         decoder.onVideoSizeChanged = { [weak self] newSize in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 if let self, self.videoSize != newSize {
                     self.videoSize = newSize
                 }
@@ -59,6 +62,9 @@ final class ScreenViewerController {
                 }
             }
         }
+        decoder.onKeyframeNeeded = { [weak bridge] in
+            _ = bridge?.requestViewerKeyframe()
+        }
 
         let hwDecoder = decoder
         bridge.setViewerVideoHandler { annexB, ptsUs, isKeyframe in
@@ -70,31 +76,31 @@ final class ScreenViewerController {
             userAccessToken: userToken,
             tenantID: account.tenantID ?? "",
             targetAgentID: device.id,
-            audioEnabled: audioEnabled
+            audioEnabled: false
         )
 
         do {
             _ = try await bridge.invoke(method: "rc.start_viewer", params: viewerConfig)
+            if Task.isCancelled || isStopped {
+                stop(appState: appState)
+            }
         } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func toggleAudio(device: FleetDevice, appState: AppState) async {
-        audioEnabled.toggle()
-        // Re-negotiate viewer session with updated audio permission (`Permissions::AUDIO` + `audio_enabled`).
-        if let bridge = appState.coreBridge {
-            _ = try? await bridge.invoke(method: "rc.stop_viewer", paramsJSON: "{}")
-            await start(device: device, appState: appState)
+            if !Task.isCancelled && !isStopped {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     func stop(appState: AppState) {
-        decoder.onVideoSizeChanged = nil
-        decoder.onFrameDecoded = nil
-        decoder.reset()
+        isStopped = true
         if let bridge = appState.coreBridge {
             bridge.setViewerVideoHandler(nil)
+        }
+        decoder.onVideoSizeChanged = nil
+        decoder.onFrameDecoded = nil
+        decoder.onKeyframeNeeded = nil
+        decoder.reset()
+        if let bridge = appState.coreBridge {
             Task.detached {
                 _ = try? await bridge.invoke(method: "rc.stop_viewer", paramsJSON: "{}")
             }
@@ -106,13 +112,13 @@ final class ScreenViewerController {
 /// - Hardware H.264 decoding via `H264HardwareDecoder` + `AVSampleBufferDisplayLayer`
 /// - Strictly VIEW-ONLY (zero remote mouse/keyboard injection)
 /// - Silky `MagnifyGesture` (`1.0x..=5.0x`) + `DragGesture` pan + double-tap reset (`1.0x <-> 2.5x`)
-/// - Audio toggle (`audio_enabled: true`)
 /// - Meeting Annotation Overlay (Laser / Circle / Pen / Clear) dispatching `rc:annotate`
 struct ScreenViewerView: View {
     let device: FleetDevice
 
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     private let l10n = L10n.shared
 
@@ -130,6 +136,7 @@ struct ScreenViewerView: View {
     @State private var selectedColor = AnnotationColorOption.palette[0]
     @State private var liveAnnotations: [LocalAnnotationPreview] = []
     @State private var currentDragNormalizedPoints: [CGPoint] = []
+    @State private var annotationDragCancelled = false
     @State private var lastLaserSendTime: Date = .distantPast
 
     var body: some View {
@@ -203,6 +210,19 @@ struct ScreenViewerView: View {
                 pruneExpiredAnnotations()
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                cancelInProgressAnnotationDrag()
+            } else {
+                annotationDragCancelled = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            cancelInProgressAnnotationDrag()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            annotationDragCancelled = false
+        }
         .onDisappear {
             controller.stop(appState: appState)
         }
@@ -272,16 +292,6 @@ struct ScreenViewerView: View {
             .background(.ultraThinMaterial, in: Capsule())
 
             Spacer()
-
-            Button {
-                Task { await controller.toggleAudio(device: device, appState: appState) }
-            } label: {
-                Image(systemName: controller.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .font(.headline)
-                    .foregroundStyle(controller.audioEnabled ? .white : .secondary)
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
 
             if scale > 1.05 {
                 Button {
@@ -414,6 +424,7 @@ struct ScreenViewerView: View {
                     )
                     offset = clampedOffset(proposed, scale: scale, containerSize: containerSize)
                 } else {
+                    guard !annotationDragCancelled else { return }
                     let norm = AnnotationCanvasOverlay.normalizedVideoPoint(
                         from: value.location,
                         containerSize: containerSize,
@@ -427,10 +438,20 @@ struct ScreenViewerView: View {
             .onEnded { _ in
                 if activeTool == .pan {
                     baseOffset = offset
+                } else if annotationDragCancelled {
+                    annotationDragCancelled = false
+                    currentDragNormalizedPoints.removeAll()
                 } else {
                     handleAnnotationDragEnded()
                 }
             }
+    }
+
+    private func cancelInProgressAnnotationDrag() {
+        if !currentDragNormalizedPoints.isEmpty {
+            annotationDragCancelled = true
+            currentDragNormalizedPoints.removeAll()
+        }
     }
 
     private func handleDoubleTapZoom() {

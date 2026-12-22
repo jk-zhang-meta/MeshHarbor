@@ -68,11 +68,10 @@ export const CHUNK_HEADER_BYTES = 8
 export const FEC_FLAG = 0x8000
 export const CHUNK_COUNT_MASK = 0x7fff
 
-/** How many partially-assembled frames may be held at once. Two is the
- *  reordering depth a 16 KiB-chunked stream actually needs (a frame and
- *  its successor overlapping); three leaves one spare so a brief burst
- *  does not evict a frame that was about to complete. */
-export const MAX_PARTIAL_FRAMES = 3
+/** How many partially-assembled frames may be held at once. Four leaves
+ *  headroom for bursty / interleaved lossless-tile + video chunks without
+ *  evicting an in-flight frame prematurely, while staying tightly bounded. */
+export const MAX_PARTIAL_FRAMES = 4
 
 /** One frame being assembled out of order. */
 interface PartialFrame {

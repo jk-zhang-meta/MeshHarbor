@@ -118,6 +118,13 @@ impl RcManager {
     pub async fn viewer_annotate(&self, cmd: AnnotateCommand) -> Result<()> {
         self.viewer.send_annotate(cmd).await
     }
+
+    /// Trigger a coalesced keyframe (RTCP PLI + `rc:keyframe`) recovery request on
+    /// the active viewer session (e.g. after hardware decoder error, overflow,
+    /// surface recreation, or foreground return). Non-blocking.
+    pub fn viewer_request_keyframe(&self) -> bool {
+        self.viewer.request_keyframe()
+    }
 }
 
 /// Build the MeshHarbor signaling WebSocket URL (`wss://<host>[/prefix]/ws?token=...&role=...&tid=...`).

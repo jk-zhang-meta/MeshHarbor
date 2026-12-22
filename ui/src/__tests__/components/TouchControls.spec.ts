@@ -241,4 +241,23 @@ describe('TouchControls (FR-111 P3)', () => {
       vi.useRealTimers()
     }
   })
+
+  it('syncs releaseAll() whenever releaseEpoch increments from useRemoteControl', async () => {
+    const { calls, w } = mountWith('office')
+    const copy = w.find('[data-testid="rc-tc-office-copy"]')
+    pointer(copy.element, 'pointerdown', { id: 9 })
+    await nextTick()
+    expect(copy.classes()).toContain('tc-held')
+    expect(calls).toEqual([
+      ['key', HID.ControlLeft, true],
+      ['key', HID.KeyC, true],
+    ])
+    await w.setProps({ releaseEpoch: 1 } as unknown as Parameters<typeof w.setProps>[0])
+    await nextTick()
+    expect(copy.classes()).not.toContain('tc-held')
+    expect(calls.slice(2)).toEqual([
+      ['key', HID.KeyC, false],
+      ['key', HID.ControlLeft, false],
+    ])
+  })
 })

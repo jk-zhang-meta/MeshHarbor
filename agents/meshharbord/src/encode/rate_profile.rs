@@ -46,6 +46,10 @@
 //!    has settled, lift the cap so the encoder rebuilds at native and ships
 //!    one crisp still; the first motion burst restores the cap in ~300 ms.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// Consecutive transport-recheck observations (5 s apart in the pumps) that
@@ -223,25 +227,53 @@ pub(crate) fn ffmpeg_maxrate_bps_scaled(
     constrained: bool,
     factor_pct: usize,
 ) -> usize {
+    let profile = if constrained {
+        crate::encode::TransportProfile::PublicRelay
+    } else {
+        crate::encode::TransportProfile::Direct
+    };
+    ffmpeg_maxrate_bps_for_profile(width, height, fps, profile, factor_pct).0
+}
+
+/// 3-tier `TransportProfile` ceiling computation returning `(starting_bps, plan_max_bps)`.
+///
+/// - `Direct`: full screen-content budget (`0.25 bpp`, up to 48 Mbps × codec/chroma).
+/// - `OrgRelay`: starts capped at `org_relay_start_bps()` (8 Mbps), while
+///   `plan_max_bps` exposes the resolution/quality plan bound (up to 20 Mbps)
+///   so `CeilingLearner` climbs smoothly without overshooting small resolutions.
+/// - `PublicRelay`: conservative 0.07 bpp clamped to `relay_max_bps()` (3 Mbps).
+pub(crate) fn ffmpeg_maxrate_bps_for_profile(
+    width: u32,
+    height: u32,
+    fps: u32,
+    profile: crate::encode::TransportProfile,
+    factor_pct: usize,
+) -> (usize, usize) {
     if let Some(kbps) = tunnel_core::env::node_env("FFMPEG_MAXRATE_KBPS")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|k| *k > 0)
     {
-        return kbps * 1000;
+        let bps = kbps * 1000;
+        return (bps, bps);
     }
-    /// Relay / constrained: the motion-video budget the relay clamp sits under.
+    /// Public relay / constrained: the motion-video budget the relay clamp sits under.
     const CONSTRAINED_BPP_PER_SECOND: f64 = 0.07;
-    /// Direct: a screen-content bound — text in motion needs 3–4× a video's bits.
+    /// Direct / OrgRelay: a screen-content bound — text in motion needs 3–4× a video's bits.
     const DIRECT_BPP_PER_SECOND: f64 = 0.25;
-    let (bpp, band_top) = if constrained {
-        (CONSTRAINED_BPP_PER_SECOND, 12_000_000_usize)
-    } else {
-        (DIRECT_BPP_PER_SECOND, 48_000_000_usize)
+    let (bpp, band_top) = match profile {
+        crate::encode::TransportProfile::Direct => (DIRECT_BPP_PER_SECOND, 48_000_000_usize),
+        crate::encode::TransportProfile::OrgRelay => (
+            DIRECT_BPP_PER_SECOND,
+            crate::encode::ORG_RELAY_MAX_HI_BPS as usize,
+        ),
+        crate::encode::TransportProfile::PublicRelay => {
+            (CONSTRAINED_BPP_PER_SECOND, 12_000_000_usize)
+        }
     };
     // FR-119 P2a — above 60 fps the band's top grows with the rate law, so a
     // 120 fps stream does not hit the 60 fps class's top and run softer per
     // frame than 60 would.
-    let band_top = if fps > 60 {
+    let band_top = if fps > 60 && profile.is_direct() {
         (band_top as f64 * rate_law_fps(fps) / 60.0) as usize
     } else {
         band_top
@@ -252,14 +284,19 @@ pub(crate) fn ffmpeg_maxrate_bps_scaled(
         3_000_000_usize.saturating_mul(factor_pct) / 100,
         band_top.saturating_mul(factor_pct) / 100,
     );
-    // rc.166 freeze fix — on a constrained relay-TCP transport (WSL / corp
-    // UDP-blocked) even the low end of the [3, 12] Mbps HEVC/vp9_qsv maxrate
-    // band overruns the ~1-4 Mbps pipe. Pull it down to relay_max_bps (3 Mbps
-    // default) so the FFmpeg DC pump matches the VP9-444 pump's relay clamp.
-    if constrained {
-        clamped.min(crate::encode::relay_max_bps() as usize)
-    } else {
-        clamped
+    match profile {
+        crate::encode::TransportProfile::Direct => (clamped, clamped),
+        crate::encode::TransportProfile::OrgRelay => {
+            let plan_max = clamped.min(crate::encode::ORG_RELAY_MAX_HI_BPS as usize);
+            let start = plan_max.min(crate::encode::org_relay_start_bps() as usize);
+            (start, plan_max)
+        }
+        crate::encode::TransportProfile::PublicRelay => {
+            // rc.166 freeze fix — on a constrained public relay-TCP transport
+            // pull down to relay_max_bps (3 Mbps default).
+            let start = clamped.min(crate::encode::relay_max_bps() as usize);
+            (start, clamped)
+        }
     }
 }
 
@@ -638,6 +675,94 @@ pub fn direct_gate_trips(
         return true;
     }
     soft_budget != usize::MAX && inflight >= soft_budget && measured_wait_ms >= lag_bound_ms as f64
+}
+
+/// Pre-encode byte-budget admission check shared by both DC pumps.
+///
+/// Always admits when the wire has zero bytes in flight (`inflight_bytes == 0`)
+/// OR when a recovery keyframe is pending and no recovery keyframe is already
+/// in flight — guaranteeing congestion recovery can never deadlock on an empty
+/// or exhausted byte budget.
+pub fn byte_budget_blocks_encode(
+    byte_gate: bool,
+    inflight_bytes: usize,
+    recovery_kf_pending: bool,
+    recovery_kf_in_flight: bool,
+) -> bool {
+    if !byte_gate || inflight_bytes == 0 {
+        return false;
+    }
+    if recovery_kf_pending && !recovery_kf_in_flight {
+        return false;
+    }
+    true
+}
+
+/// Atomic in-flight byte and keyframe counters shared between a DC media pump
+/// and its dedicated send task.
+///
+/// Producers MUST acquire an [`InflightPermit`] via [`Self::reserve`] BEFORE
+/// `send_tx.try_send(...)` and move the permit into the channel item so:
+/// 1. the send task can never decrement before the producer increments,
+/// 2. rejected `try_send` (`Full` / `Closed`) rolls back immediately on drop,
+/// 3. every exit path in `send_rx` (normal send, stale-epoch drop, closed DC,
+///    send error, or teardown) decrements unconditionally on drop.
+#[derive(Debug, Default)]
+pub struct InflightCounters {
+    inflight_bytes: AtomicUsize,
+    inflight_keyframes: AtomicUsize,
+}
+
+#[derive(Debug)]
+pub struct InflightPermit {
+    counters: Arc<InflightCounters>,
+    bytes: usize,
+    is_keyframe: bool,
+}
+
+impl InflightCounters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Increment in-flight byte and (if `is_keyframe`) keyframe counters BEFORE
+    /// `try_send`. Dropping the returned permit decrements both with `AcqRel`.
+    pub fn reserve(self: &Arc<Self>, bytes: usize, is_keyframe: bool) -> InflightPermit {
+        self.inflight_bytes.fetch_add(bytes, Ordering::Release);
+        if is_keyframe {
+            self.inflight_keyframes.fetch_add(1, Ordering::Release);
+        }
+        InflightPermit {
+            counters: Arc::clone(self),
+            bytes,
+            is_keyframe,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.inflight_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn keyframes(&self) -> usize {
+        self.inflight_keyframes.load(Ordering::Acquire)
+    }
+
+    pub fn has_keyframe_in_flight(&self) -> bool {
+        self.keyframes() > 0
+    }
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        if self.is_keyframe {
+            self.counters
+                .inflight_keyframes
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.counters
+            .inflight_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// HRD/VBV window for DIRECT sessions, as a percent of `maxrate`.
@@ -2489,5 +2614,90 @@ mod tests {
             Some(RefineFlip::Up),
             "direct paths keep the crisp 500 ms settle"
         );
+    }
+
+    #[test]
+    fn byte_budget_allows_empty_wire_and_one_recovery_keyframe() {
+        // Gate off never blocks.
+        assert!(!byte_budget_blocks_encode(false, 50_000, false, false));
+        // Empty wire never blocks even when byte_gate is tripped.
+        assert!(!byte_budget_blocks_encode(true, 0, false, false));
+
+        // Exhausted budget blocks ordinary frames when bytes are in flight.
+        assert!(
+            byte_budget_blocks_encode(true, 50_000, false, false),
+            "ordinary delta/frame must be gated when byte budget is exhausted"
+        );
+        // One recovery keyframe bypasses an exhausted budget so recovery cannot deadlock.
+        assert!(
+            !byte_budget_blocks_encode(true, 50_000, true, false),
+            "first recovery keyframe must pass through exhausted byte budget"
+        );
+        // Once a recovery keyframe is already in flight, block duplicate keyframes.
+        assert!(
+            byte_budget_blocks_encode(true, 50_000, true, true),
+            "second recovery keyframe must wait while one is already in flight"
+        );
+    }
+
+    #[test]
+    fn inflight_counters_stay_balanced_across_back_to_back_keyframes_and_rejected_try_send() {
+        let inflight = InflightCounters::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InflightPermit>(2);
+
+        // Queue two keyframes back-to-back: counter tracks exact multiplicity.
+        let p1 = inflight.reserve(10_000, true);
+        assert_eq!(inflight.bytes(), 10_000);
+        assert_eq!(inflight.keyframes(), 1);
+        assert!(inflight.has_keyframe_in_flight());
+        tx.try_send(p1).expect("slot 1 fits");
+
+        let p2 = inflight.reserve(12_000, true);
+        assert_eq!(inflight.bytes(), 22_000);
+        assert_eq!(inflight.keyframes(), 2);
+        tx.try_send(p2).expect("slot 2 fits");
+
+        // Channel is now full: reserving a 3rd keyframe and failing `try_send`
+        // must roll back immediately via RAII drop without leaking count/bytes.
+        let p3 = inflight.reserve(8_000, true);
+        assert_eq!(inflight.bytes(), 30_000);
+        assert_eq!(inflight.keyframes(), 3);
+        assert!(tx.try_send(p3).is_err());
+        assert_eq!(inflight.bytes(), 22_000);
+        assert_eq!(inflight.keyframes(), 2);
+
+        // First keyframe finishes sending (or drops on stale epoch/error):
+        // second keyframe is still in flight so `has_keyframe_in_flight` stays true.
+        let popped1 = rx.try_recv().expect("kf1");
+        drop(popped1);
+        assert_eq!(inflight.bytes(), 12_000);
+        assert_eq!(inflight.keyframes(), 1);
+        assert!(inflight.has_keyframe_in_flight());
+        assert!(byte_budget_blocks_encode(
+            true,
+            inflight.bytes(),
+            true,
+            inflight.has_keyframe_in_flight()
+        ));
+
+        // Second keyframe finishes: counter returns cleanly to 0 and unblocks recovery.
+        let popped2 = rx.try_recv().expect("kf2");
+        drop(popped2);
+        assert_eq!(inflight.bytes(), 0);
+        assert_eq!(inflight.keyframes(), 0);
+        assert!(!inflight.has_keyframe_in_flight());
+        assert!(!byte_budget_blocks_encode(
+            true,
+            5_000,
+            true,
+            inflight.has_keyframe_in_flight()
+        ));
+
+        // Closed channel also rolls back cleanly.
+        drop(rx);
+        let p4 = inflight.reserve(4_096, true);
+        assert!(tx.try_send(p4).is_err());
+        assert_eq!(inflight.bytes(), 0);
+        assert_eq!(inflight.keyframes(), 0);
     }
 }

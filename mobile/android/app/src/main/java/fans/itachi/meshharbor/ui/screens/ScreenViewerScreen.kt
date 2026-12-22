@@ -30,8 +30,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Flare
@@ -39,6 +37,10 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -137,12 +139,12 @@ fun ScreenViewerScreen(
     val strings = LocalStrings.current
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val viewerState by core.remoteViewerState.collectAsState()
 
     var activeTool by remember { mutableStateOf(ViewerTool.BROWSE_ZOOM) }
     var selectedColorHex by remember { mutableStateOf("#FF3B30") }
-    var audioEnabled by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(false) }
     var hudVisible by remember { mutableStateOf(true) }
 
@@ -153,6 +155,7 @@ fun ScreenViewerScreen(
 
     val annotations = remember { mutableStateListOf<LocalAnnotation>() }
     var inProgressPoints by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
+    val cancelAnnotationDrag = remember { AtomicBoolean(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var nextAnnotId by remember { mutableLongStateOf(1L) }
     var lastLaserSentMs by remember { mutableLongStateOf(0L) }
@@ -161,7 +164,33 @@ fun ScreenViewerScreen(
         H264SurfaceDecoder(
             onVideoMetrics = { w, h, fps -> core.updateRemoteViewerVideoMeta(w, h, fps) },
             onError = { err -> core.appendLog("WARN", "ViewerDecoder", err) },
+            onKeyframeNeeded = { core.rcViewerRequestKeyframe() },
         )
+    }
+
+    // Cancel in-progress annotation drag on lifecycle pause/stop and request IDR on foreground resume.
+    DisposableEffect(lifecycleOwner) {
+        var wasPaused = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    wasPaused = true
+                    cancelAnnotationDrag.set(true)
+                    inProgressPoints = emptyList()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasPaused) {
+                        wasPaused = false
+                        decoder.requestKeyframeRecovery()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     // Start viewer session & attach native H.264 frame listener
@@ -238,7 +267,7 @@ fun ScreenViewerScreen(
                 modifier = textureModifier,
                 factory = { ctx ->
                     TextureView(ctx).apply {
-                        isOpaque = false
+                        isOpaque = true
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             private var attachedSurface: Surface? = null
 
@@ -325,6 +354,7 @@ fun ScreenViewerScreen(
                 .pointerInput(activeTool, selectedColorHex, viewportSize, videoRect) {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        cancelAnnotationDrag.set(false)
                         val pts = mutableListOf<Pair<Float, Float>>()
                         var multiTouchUsed = false
 
@@ -350,6 +380,11 @@ fun ScreenViewerScreen(
 
                         while (true) {
                             val event = awaitPointerEvent()
+                            if (cancelAnnotationDrag.get()) {
+                                pts.clear()
+                                inProgressPoints = emptyList()
+                                break
+                            }
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) break
 
@@ -418,7 +453,7 @@ fun ScreenViewerScreen(
                         }
 
                         // Gesture lifted — finalize & transmit annotation
-                        if (!multiTouchUsed && activeTool != ViewerTool.BROWSE_ZOOM && pts.isNotEmpty()) {
+                        if (!cancelAnnotationDrag.get() && !multiTouchUsed && activeTool != ViewerTool.BROWSE_ZOOM && pts.isNotEmpty()) {
                             val finalPoints = when (activeTool) {
                                 ViewerTool.LASER -> listOf(pts.last())
                                 ViewerTool.CIRCLE -> buildCirclePoints(pts)
@@ -524,24 +559,6 @@ fun ScreenViewerScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    }
-
-                    // Audio toggle (re-negotiates viewer session with audio_enabled flag)
-                    IconButton(
-                        onClick = {
-                            val next = !audioEnabled
-                            audioEnabled = next
-                            scope.launch {
-                                core.stopRemoteViewer()
-                                core.startRemoteViewer(agentId, deviceName, audioEnabled = next)
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = if (audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                            contentDescription = "Audio",
-                            tint = if (audioEnabled) Color(0xFF34C759) else Color.White.copy(alpha = 0.75f),
-                        )
                     }
 
                     // Portrait / Landscape toggle

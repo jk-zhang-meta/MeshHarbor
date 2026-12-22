@@ -242,55 +242,93 @@ pub(crate) fn rate_plan(
     user_pick: bool,
     dial_pct: usize,
 ) -> RatePlan {
+    let profile = if constrained {
+        crate::encode::TransportProfile::PublicRelay
+    } else {
+        crate::encode::TransportProfile::Direct
+    };
+    rate_plan_for_profile(
+        encode_w,
+        encode_h,
+        native_w,
+        native_h,
+        target_fps,
+        profile,
+        codec_label,
+        chroma444,
+        encode_factor,
+        user_pick,
+        dial_pct,
+    )
+    .0
+}
+
+/// 3-tier `TransportProfile` rate plan returning `(RatePlan, learner_plan_max_bps)`.
+///
+/// `learner_plan_max_bps` is the resolution/quality/dial ceiling before the
+/// `OrgRelay` 8 Mbps starting cap, used to bound `CeilingLearner` so a small
+/// resolution or lower quality dial is never lifted past its own plan.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rate_plan_for_profile(
+    encode_w: u32,
+    encode_h: u32,
+    native_w: u32,
+    native_h: u32,
+    target_fps: u32,
+    profile: crate::encode::TransportProfile,
+    codec_label: &str,
+    chroma444: bool,
+    encode_factor: f32,
+    user_pick: bool,
+    dial_pct: usize,
+) -> (RatePlan, u32) {
     let rate_factor_pct = crate::encode::rate_profile::codec_rate_factor_pct(codec_label)
         * crate::encode::rate_profile::chroma_rate_factor_pct(codec_label, chroma444)
         / 100;
-    let base_ceiling = crate::encode::rate_profile::ffmpeg_maxrate_bps_scaled(
+    let (start_bps, plan_max_bps) = crate::encode::rate_profile::ffmpeg_maxrate_bps_for_profile(
         encode_w,
         encode_h,
         target_fps,
-        constrained,
+        profile,
         rate_factor_pct,
-    ) as u32;
-    let base_ceiling =
-        ((base_ceiling as u64).saturating_mul(dial_pct.clamp(30, 100) as u64) / 100) as u32;
+    );
+    let dial = dial_pct.clamp(30, 100) as u64;
+    let base_ceiling = ((start_bps as u64).saturating_mul(dial) / 100) as u32;
     let ceiling_bps =
         (((base_ceiling as f32) * encode_factor) as u32).max(crate::encode::MIN_BITRATE_BPS);
-    // The bias forks on transport. Unconstrained: the P7 sharpening
-    // ladder — the [3, 12] Mbps maxrate floor really is headroom there,
-    // spend it on rung text. Constrained: the relay clamp IS the
-    // constraint, so the same ladder is backwards — it grew the rung's
-    // motion frames past what the pipe drains per frame interval (field
-    // 2026-08-21: CQ-18 deltas of 25-40 KB ≈ 100-160 ms serialization
-    // each on a ~2 Mbps relay ⇒ bursty arrival ⇒ viewer flags decode
-    // pressure ⇒ divisor parks at 3 ⇒ "9 fps, not fully smooth").
-    // Below native on a constrained path the session is by definition in
-    // its motion phase (refine lifts to native at rest), so SOFTEN
-    // instead — smaller frames arrive steadily and the viewer-rate loop
-    // recovers. Native encode keeps bias 0: the at-rest polish quality
-    // is untouched. An explicit user pick is exempt (they chose it).
+    let max_ceiling = ((plan_max_bps as u64).saturating_mul(dial) / 100) as u32;
+    let max_ceiling_bps =
+        (((max_ceiling as f32) * encode_factor) as u32).max(ceiling_bps);
+
     let below_native = {
         let enc = encode_w as u64 * encode_h as u64;
         let native = native_w as u64 * native_h as u64;
         enc != 0 && native != 0 && enc < native
     };
-    let cq_bias = if !constrained {
-        crate::encode::rate_profile::scale_cq_bias(
+    let cq_bias = match profile {
+        crate::encode::TransportProfile::Direct => crate::encode::rate_profile::scale_cq_bias(
             encode_w,
             encode_h,
             native_w,
             native_h,
             crate::encode::rate_profile::scale_cq_boost_steps(),
-        ) as i32
-    } else if below_native && !user_pick {
-        -crate::encode::rate_profile::constrained_cq_relief()
-    } else {
-        0
+        ) as i32,
+        crate::encode::TransportProfile::OrgRelay => 0,
+        crate::encode::TransportProfile::PublicRelay => {
+            if below_native && !user_pick {
+                -crate::encode::rate_profile::constrained_cq_relief()
+            } else {
+                0
+            }
+        }
     };
-    RatePlan {
-        ceiling_bps,
-        cq_bias,
-    }
+    (
+        RatePlan {
+            ceiling_bps,
+            cq_bias,
+        },
+        max_ceiling_bps,
+    )
 }
 
 // ── Still-frame QP convergence polish (anti-blur rest settle) ──────────────────
@@ -410,6 +448,131 @@ impl StillPolishState {
 
     pub fn last_qp(&self) -> Option<u8> {
         self.last_qp
+    }
+}
+
+// ── Dynamic SW VP9 `cpu_used` adaptation (encode_ms + damage area) ───────────
+
+/// Target `cpu_used` speed preset engaged under encode-time / damage pressure.
+pub const VP9_BOOST_CPU_USED: i32 = 8;
+/// Consecutive pressured frames required before boosting `base -> 8`.
+const VP9_BOOST_ENTER_FRAMES: u32 = 2;
+/// Consecutive calm/light active frames required before restoring `8 -> base`.
+const VP9_BOOST_RESTORE_LIGHT_FRAMES: u32 = 15;
+/// Encode time over this fraction of the frame budget counts as pressure.
+const VP9_PRESSURE_BUDGET_RATIO: f64 = 0.70;
+/// Elevated encode time combined with large damage area also counts as pressure.
+const VP9_DAMAGE_PRESSURE_BUDGET_RATIO: f64 = 0.50;
+/// Damage area (permille) paired with `VP9_DAMAGE_PRESSURE_BUDGET_RATIO`.
+const VP9_DAMAGE_PRESSURE_PERMILLE: u32 = 350;
+/// Calm encode time ceiling for hysteresis recovery (`<= 45%` of frame budget).
+const VP9_CALM_BUDGET_RATIO: f64 = 0.45;
+/// Maximum damage area (permille) for a frame to count as light during recovery.
+const VP9_CALM_DAMAGE_PERMILLE: u32 = 200;
+
+/// Hysteresis-guarded dynamic `cpu_used` controller for software VP9 (`6 -> 8`).
+///
+/// Driven by measured `encode_ms` pressure + capture damage area ratio rather
+/// than a fixed delta-byte threshold that 3-8 Mbps desktop streams rarely reach.
+/// Restores cleanly to `base_cpu_used` on stillness or sustained light frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vp9CpuUsedController {
+    base_cpu_used: i32,
+    boost_cpu_used: i32,
+    current_cpu_used: i32,
+    pressure_streak: u32,
+    calm_streak: u32,
+}
+
+impl Vp9CpuUsedController {
+    pub fn new(base_cpu_used: i32) -> Self {
+        let base = base_cpu_used.clamp(4, 9);
+        Self {
+            base_cpu_used: base,
+            boost_cpu_used: base.max(VP9_BOOST_CPU_USED),
+            current_cpu_used: base,
+            pressure_streak: 0,
+            calm_streak: 0,
+        }
+    }
+
+    pub fn current(&self) -> i32 {
+        self.current_cpu_used
+    }
+
+    /// Reset to `base_cpu_used` after an encoder rebuild.
+    pub fn reset(&mut self) {
+        self.current_cpu_used = self.base_cpu_used;
+        self.pressure_streak = 0;
+        self.calm_streak = 0;
+    }
+
+    /// Screen went still (polish / idle keepalive): immediately restore `base`
+    /// so static polish frames encode at crisp base quality. Returns `Some(new)`
+    /// when `cpu_used` changed.
+    pub fn on_still(&mut self) -> Option<i32> {
+        self.pressure_streak = 0;
+        self.calm_streak = 0;
+        if self.current_cpu_used != self.base_cpu_used {
+            self.current_cpu_used = self.base_cpu_used;
+            return Some(self.current_cpu_used);
+        }
+        None
+    }
+
+    /// Observe one encoded frame. Returns `Some(new_cpu_used)` only on a
+    /// state transition (`base -> 8` or `8 -> base`).
+    pub fn observe(
+        &mut self,
+        encode_ms: f64,
+        frame_budget_ms: f64,
+        damage_permille: Option<u32>,
+        is_real_frame: bool,
+    ) -> Option<i32> {
+        if self.boost_cpu_used <= self.base_cpu_used {
+            return None;
+        }
+        if !is_real_frame {
+            return self.on_still();
+        }
+        let budget = frame_budget_ms.max(1.0);
+        let high_damage = damage_permille.is_some_and(|pm| pm >= VP9_DAMAGE_PRESSURE_PERMILLE);
+        let pressured = encode_ms.is_finite()
+            && (encode_ms > VP9_PRESSURE_BUDGET_RATIO * budget
+                || (high_damage && encode_ms > VP9_DAMAGE_PRESSURE_BUDGET_RATIO * budget));
+        let light_damage = damage_permille.is_none_or(|pm| pm < VP9_CALM_DAMAGE_PERMILLE);
+        let calm = encode_ms.is_finite()
+            && encode_ms <= VP9_CALM_BUDGET_RATIO * budget
+            && light_damage;
+
+        if self.current_cpu_used == self.base_cpu_used {
+            if pressured {
+                self.pressure_streak = self.pressure_streak.saturating_add(1);
+                if self.pressure_streak >= VP9_BOOST_ENTER_FRAMES {
+                    self.current_cpu_used = self.boost_cpu_used;
+                    self.pressure_streak = 0;
+                    self.calm_streak = 0;
+                    return Some(self.current_cpu_used);
+                }
+            } else {
+                self.pressure_streak = 0;
+            }
+        } else if pressured {
+            // Still pressured while boosted — reset recovery streak.
+            self.calm_streak = 0;
+        } else if calm {
+            self.calm_streak = self.calm_streak.saturating_add(1);
+            if self.calm_streak >= VP9_BOOST_RESTORE_LIGHT_FRAMES {
+                self.current_cpu_used = self.base_cpu_used;
+                self.calm_streak = 0;
+                self.pressure_streak = 0;
+                return Some(self.current_cpu_used);
+            }
+        } else {
+            // Deadband between calm and pressured: hold boosted state to avoid chatter.
+            self.calm_streak = 0;
+        }
+        None
     }
 }
 
@@ -815,5 +978,69 @@ mod tests {
         assert!(av1.is_settled());
         assert_eq!(av1.polish_sent(), 2);
         assert!(!av1.wants_polish_frame(t0 + STILL_POLISH_GAP * 4));
+    }
+
+    #[test]
+    fn org_relay_rate_plan_starts_at_8m_with_20m_ceiling_and_no_softening() {
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (plan, max_bps) = rate_plan_for_profile(
+            1920,
+            1080,
+            1920,
+            1080,
+            60,
+            crate::encode::TransportProfile::OrgRelay,
+            "HEVC",
+            false,
+            1.0,
+            false,
+            100,
+        );
+        assert_eq!(plan.ceiling_bps, crate::encode::ORG_RELAY_START_BPS);
+        assert_eq!(max_bps, crate::encode::ORG_RELAY_MAX_HI_BPS);
+        assert_eq!(plan.cq_bias, 0);
+    }
+
+    #[test]
+    fn vp9_cpu_used_boosts_on_encode_ms_and_damage_with_hysteresis_and_restores_on_still() {
+        let mut ctrl = Vp9CpuUsedController::new(6);
+        assert_eq!(ctrl.current(), 6);
+        let budget_ms = 33.33; // 30 fps
+
+        // Single pressured frame does NOT boost yet (hysteresis = 2 frames).
+        assert_eq!(ctrl.observe(26.0, budget_ms, Some(100), true), None);
+        assert_eq!(ctrl.current(), 6);
+        // Second consecutive pressured frame boosts 6 -> 8.
+        assert_eq!(ctrl.observe(26.0, budget_ms, Some(100), true), Some(8));
+        assert_eq!(ctrl.current(), 8);
+
+        // Deadband frames (between 45% and 70% budget) keep 8 without chatter.
+        for _ in 0..20 {
+            assert_eq!(ctrl.observe(18.0, budget_ms, Some(100), true), None);
+        }
+        assert_eq!(ctrl.current(), 8);
+
+        // High damage + moderate encode_ms resets recovery streak.
+        for _ in 0..10 {
+            assert_eq!(ctrl.observe(10.0, budget_ms, Some(50), true), None);
+        }
+        assert_eq!(ctrl.observe(18.0, budget_ms, Some(500), true), None);
+        assert_eq!(ctrl.current(), 8);
+
+        // 15 consecutive calm/light frames restore 8 -> 6.
+        for _ in 0..14 {
+            assert_eq!(ctrl.observe(10.0, budget_ms, Some(50), true), None);
+        }
+        assert_eq!(ctrl.observe(10.0, budget_ms, Some(50), true), Some(6));
+        assert_eq!(ctrl.current(), 6);
+
+        // High damage (500 permille) + 55% budget triggers boost cleanly, and
+        // stillness immediately restores 6 for crisp polish frames.
+        assert_eq!(ctrl.observe(19.0, budget_ms, Some(500), true), None);
+        assert_eq!(ctrl.observe(19.0, budget_ms, Some(500), true), Some(8));
+        assert_eq!(ctrl.observe(5.0, budget_ms, None, false), Some(6));
+        assert_eq!(ctrl.current(), 6);
     }
 }

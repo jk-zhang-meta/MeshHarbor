@@ -20,6 +20,7 @@ export interface PeerRelayPolicy {
   serve: boolean
   static_endpoints: string[]
   approved_backbone_edges: PeerRelayBackboneEdge[]
+  allowed_same_zone_relay_ids?: string[] | null
 }
 
 export interface IngressBucketQualityView {
@@ -61,6 +62,7 @@ export interface RelayDeviceView {
   serving: boolean
   static_endpoints: string[]
   approved_backbone_edges?: PeerRelayBackboneEdge[]
+  allowed_same_zone_relay_ids?: string[] | null
   country_code?: string | null
   pinned_zone_id?: string | null
   effective_zone_id?: string | null
@@ -140,6 +142,7 @@ export const usePeerRelaysStore = defineStore('peerRelays', () => {
       serve: boolean
       static_endpoints?: string[]
       approved_backbone_edges?: PeerRelayBackboneEdge[]
+      allowed_same_zone_relay_ids?: string[] | null
     } = {
       serve: policy.serve,
       ...(policy.static_endpoints.length ? { static_endpoints: policy.static_endpoints } : {}),
@@ -151,6 +154,9 @@ export const usePeerRelaysStore = defineStore('peerRelays', () => {
               ...(e.cross_border ? { cross_border: true } : {}),
             })),
           }
+        : {}),
+      ...(policy.allowed_same_zone_relay_ids !== undefined
+        ? { allowed_same_zone_relay_ids: policy.allowed_same_zone_relay_ids }
         : {}),
     }
     const saved = await api.put<PeerRelayPolicy>(

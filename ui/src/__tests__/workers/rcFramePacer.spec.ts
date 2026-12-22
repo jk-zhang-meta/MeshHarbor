@@ -7,7 +7,7 @@
  *  - Zero-blit Direct WebGL2 Swapchain + FSR1 + lossless `texSubImage2D` overlay
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createFramePacer } from '@/workers/rc-frame-pacer'
+import { createFramePacer, DEFAULT_PACER_MAX_QUEUE } from '@/workers/rc-frame-pacer'
 import { FsrRenderer } from '@/workers/rc-fsr-render'
 import { FLAG_KEYFRAME, FLAG_LOSSLESS_TILES } from '@/workers/rc-hop-stats'
 import { CHUNK_HEADER_BYTES } from '@/workers/rc-chunk-framing'
@@ -93,6 +93,56 @@ function makeFakeGl() {
 }
 
 describe('Wave 2 — bounded VSync frame pacer', () => {
+  it('defaults to depth 1 (latest-frame-wins), immediately closing superseded VideoFrames and counting only painted frames', () => {
+    expect(DEFAULT_PACER_MAX_QUEUE).toBe(1)
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
+    let nextId = 1
+    const paintedIds: number[] = []
+    const closedIds: number[] = []
+    const droppedIds: number[] = []
+
+    const pacer = createFramePacer<{ id: number; close(): void }>({
+      requestFrame: (cb) => {
+        const id = nextId++
+        rafQueue.push({ id, cb })
+        return id
+      },
+      cancelFrame: (id) => {
+        const idx = rafQueue.findIndex((x) => x.id === id)
+        if (idx >= 0) rafQueue.splice(idx, 1)
+      },
+      onDrop: (item) => droppedIds.push(item.id),
+      onPaint: (item) => {
+        paintedIds.push(item.id)
+        item.close()
+      },
+    })
+
+    const mk = (id: number) => ({
+      id,
+      close: () => closedIds.push(id),
+    })
+
+    pacer.enqueue(mk(1))
+    pacer.enqueue(mk(2)) // supersedes & closes 1 immediately
+    pacer.enqueue(mk(3)) // supersedes & closes 2 immediately
+
+    expect(pacer.pending).toBe(1)
+    expect(pacer.dropped).toBe(2)
+    expect(pacer.painted).toBe(0)
+    expect(droppedIds).toEqual([1, 2])
+    expect(closedIds).toEqual([1, 2])
+    expect(rafQueue).toHaveLength(1)
+
+    // Single VSync tick paints latest frame 3 and leaves queue empty (zero +1 VSync FIFO lag).
+    rafQueue.shift()!.cb(16)
+    expect(paintedIds).toEqual([3])
+    expect(closedIds).toEqual([1, 2, 3])
+    expect(pacer.pending).toBe(0)
+    expect(pacer.painted).toBe(1)
+    expect(rafQueue).toHaveLength(0)
+  })
+
   it('enforces maxQueue <= 2, calls .close() on stale evicted frames, and releases on VSync', () => {
     const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
     let nextId = 1
@@ -337,16 +387,118 @@ describe('Wave 2 — bounded VSync frame pacer', () => {
       })
     }
 
-    it('FsrRenderer.create(canvas) sets directSwapchain=true and falls back cleanly when gl missing', () => {
+    it('FsrRenderer.create(canvas, { desynchronized }) sets powerPreference + desynchronized and falls back cleanly when gl missing', () => {
       const { gl } = makeFakeGl()
-      const goodCanvas = { width: 0, height: 0, getContext: () => gl } as unknown as OffscreenCanvas
-      const r = FsrRenderer.create(goodCanvas)
+      const getContext = vi.fn(() => gl)
+      const goodCanvas = { width: 0, height: 0, getContext } as unknown as OffscreenCanvas
+      const r = FsrRenderer.create(goodCanvas, { desynchronized: true })
       expect(r).not.toBeNull()
       expect(r!.directSwapchain).toBe(true)
+      expect(getContext).toHaveBeenCalledWith(
+        'webgl2',
+        expect.objectContaining({
+          alpha: false,
+          powerPreference: 'high-performance',
+          desynchronized: true,
+        }),
+      )
       r!.dispose()
 
       const badCanvas = { width: 0, height: 0, getContext: () => null } as unknown as OffscreenCanvas
       expect(FsrRenderer.create(badCanvas)).toBeNull()
+    })
+
+    it('rc-hevc-worker: counts HUD stats.fps on painted frames only and preserves firstFrameMeta before frame.close() on spurious crop', async () => {
+      // Stub VideoFrame re-wrap to mirror Chrome NVDEC spurious crop behavior
+      // where closing the original frame zeroes its codedWidth/displayWidth.
+      class FakeRewrapVideoFrame {
+        readonly timestamp: number
+        readonly codedWidth: number
+        readonly codedHeight: number
+        readonly displayWidth: number
+        readonly displayHeight: number
+        readonly visibleRect: { x: number; y: number; width: number; height: number }
+        closed = false
+        constructor(src: { timestamp: number; codedWidth: number; codedHeight: number }, init: { visibleRect: { x: number; y: number; width: number; height: number } }) {
+          this.timestamp = src.timestamp
+          this.codedWidth = src.codedWidth
+          this.codedHeight = src.codedHeight
+          this.displayWidth = init.visibleRect.width
+          this.displayHeight = init.visibleRect.height
+          this.visibleRect = init.visibleRect
+        }
+        close() {
+          this.closed = true
+        }
+      }
+      vi.stubGlobal('VideoFrame', FakeRewrapVideoFrame)
+
+      class SpuriousCropDecoder {
+        decodeQueueSize = 0
+        constructor(readonly init: { output: (f: unknown) => void; error: (e: unknown) => void }) {}
+        configure(): void {}
+        decode(chunk: { timestamp: number }): void {
+          let closed = false
+          const f = {
+            timestamp: chunk.timestamp,
+            get codedWidth() { return closed ? 0 : 2560 },
+            get codedHeight() { return closed ? 0 : 1600 },
+            get displayWidth() { return closed ? 0 : 1280 },
+            get displayHeight() { return closed ? 0 : 720 },
+            visibleRect: { x: 0, y: 0, width: 1280, height: 720 },
+            colorSpace: { toJSON: () => ({}) },
+            close: vi.fn(() => { closed = true }),
+          }
+          this.init.output(f)
+        }
+        close(): void {}
+      }
+      vi.stubGlobal('VideoDecoder', SpuriousCropDecoder)
+
+      await import('@/workers/rc-hevc-worker')
+      const { gl } = makeFakeGl()
+      const getContext = vi.fn((type: string) => (type === 'webgl2' ? gl : null))
+      const canvas = { width: 0, height: 0, getContext }
+
+      scope.onmessage?.({
+        data: {
+          type: 'init-canvas',
+          canvas,
+          surfaceGen: 1,
+          chunkFraming: true,
+          ctxMode: 'opaque-desync',
+        },
+      })
+      expect(getContext).toHaveBeenCalledWith(
+        'webgl2',
+        expect.objectContaining({ desynchronized: true, powerPreference: 'high-performance' }),
+      )
+
+      // Burst 4 frames before a single VSync tick (default depth=1 drops 3, paints 1).
+      scope.onmessage?.({ data: { type: 'chunk', bytes: makeFramedVideoPacket(1, FLAG_KEYFRAME, new Uint8Array([1]), 1000n) } })
+      scope.onmessage?.({ data: { type: 'chunk', bytes: makeFramedVideoPacket(2, 0, new Uint8Array([2]), 2000n) } })
+      scope.onmessage?.({ data: { type: 'chunk', bytes: makeFramedVideoPacket(3, 0, new Uint8Array([3]), 3000n) } })
+      scope.onmessage?.({ data: { type: 'chunk', bytes: makeFramedVideoPacket(4, 0, new Uint8Array([4]), 4000n) } })
+
+      // Advance 1 s and fire ONE VSync tick -> paints only frame 4!
+      clock += 1000
+      expect(rafCallbacks).toHaveLength(1)
+      rafCallbacks.shift()!(16)
+
+      const firstFrame = posted.find((m) => m.type === 'first-frame') as Record<string, unknown>
+      expect(firstFrame).toMatchObject({
+        width: 2560,
+        height: 1600,
+        coded: { w: 2560, h: 1600 },
+        display: { w: 1280, h: 720 },
+        crop: 'spurious',
+        rewrapped: true,
+      })
+
+      const stats = posted.filter((m) => m.type === 'stats').at(-1)!
+      // Only 1 frame was actually painted during the 1 s window (not 4 decoded!).
+      expect(stats.fps).toBe(1)
+      expect(stats.pacerDropped).toBe(3)
     })
   })
 })

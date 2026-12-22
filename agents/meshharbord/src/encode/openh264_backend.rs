@@ -84,19 +84,36 @@ enum Cmd {
     Shutdown,
 }
 
+/// Conservative thread count for live OpenH264 encoding (`min(cpus, 4)`),
+/// keeping multi-slice parallelism helpful on multi-core hosts without
+/// over-subscribing small VMs or hurting slice-header overhead on high-core boxes.
+fn openh264_live_num_threads() -> u16 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    cpus.clamp(1, 4) as u16
+}
+
 impl Openh264Encoder {
     /// Build an encoder sized for the given frame dimensions. OpenH264 needs
     /// the width/height at construction time; if the capture source resizes
     /// (dock/undock) the caller must rebuild this encoder.
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let bitrate_bps = initial_bitrate_for(width, height);
+        let num_threads = openh264_live_num_threads();
         Self::spawn(
             width,
             height,
             "meshharbord-encoder",
             Some(IDR_EVERY_S),
             move || {
-                tracing::info!(bitrate_bps, width, height, "openh264 encoder init");
+                tracing::info!(
+                    bitrate_bps,
+                    width,
+                    height,
+                    num_threads,
+                    "openh264 encoder init"
+                );
                 EncoderConfig::new()
                     .bitrate(BitRate::from_bps(bitrate_bps))
                     .max_frame_rate(FrameRate::from_hz(TARGET_FPS as f32))
@@ -119,6 +136,10 @@ impl Openh264Encoder {
                     // control holds the budget with QP instead, and the pump's
                     // own pacing (FR-112) owns the frame rate.
                     .skip_frames(false)
+                    .usage_type(UsageType::ScreenContentRealTime)
+                    .num_threads(num_threads)
+                    // Matches `bgra_to_yuv_buffer` (BT.601 studio swing / limited range).
+                    .vui(VuiConfig::bt601())
             },
         )
     }

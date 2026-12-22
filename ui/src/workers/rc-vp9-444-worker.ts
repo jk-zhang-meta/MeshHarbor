@@ -413,6 +413,10 @@ function reportFsrFallback(reason: string): void {
   workerScope.postMessage({ type: 'render-fallback', reason })
 }
 
+function createFsrForCanvas(targetCanvas: OffscreenCanvas): FsrRenderer | null {
+  return FsrRenderer.create(targetCanvas, { desynchronized: ctxMode === 'opaque-desync' })
+}
+
 function attachCanvasContextListeners(targetCanvas: OffscreenCanvas): void {
   if (listenersCanvas === targetCanvas) return
   detachCanvasListeners?.()
@@ -431,7 +435,7 @@ function attachCanvasContextListeners(targetCanvas: OffscreenCanvas): void {
   const onRestored = () => {
     if (canvas !== targetCanvas) return
     webglContextLost = false
-    const rebuilt = FsrRenderer.create(targetCanvas)
+    const rebuilt = createFsrForCanvas(targetCanvas)
     if (rebuilt) {
       fsr = rebuilt
       fsrUnavailable = false
@@ -457,7 +461,7 @@ function ensureFsrRenderer(): boolean {
   if (!canvas || webglContextLost || webglUnrecoverable) return false
   if (fsr && !fsrUnavailable) return true
   if (fsrUnavailable || ctx) return false
-  fsr = FsrRenderer.create(canvas)
+  fsr = createFsrForCanvas(canvas)
   if (fsr) {
     webglBound = true
     fsrRebuilds = 0
@@ -631,7 +635,7 @@ workerScope.onmessage = (e) => {
       canvas = msg.canvas
       // Wave 2 — bind WebGL2 directly to the transferred OffscreenCanvas
       // (zero-blit swapchain); fall back cleanly to 2D if unavailable.
-      fsr = FsrRenderer.create(canvas)
+      fsr = createFsrForCanvas(canvas)
       if (fsr) {
         webglBound = true
         attachCanvasContextListeners(canvas)
@@ -766,7 +770,6 @@ function initDecoder() {
   decoder = new VideoDecoder({
     output: (frame) => {
       framesDecoded++
-      statsFramesInWindow++
       noteOutputForStallCheck()
       // P1 — submit→output latency (queue + decoder time).
       const submittedAt = pendingDecodeAt.get(frame.timestamp)
@@ -868,6 +871,7 @@ function handlePacedPaint(entry: PacedVideoEntry): void {
   const paintDone = performance.now()
   paintStats.add(paintDone - paintT0)
   if (drew) {
+    statsFramesInWindow++
     if (videoSeq !== undefined) lastPaintedVideoSeq = videoSeq
     lastRenderedW = w
     lastRenderedH = h
@@ -1147,7 +1151,7 @@ function compositeLosslessTiles(tiles: readonly DecodedLosslessTile[]): boolean 
     if (fsrRebuilds > MAX_FSR_REBUILDS) {
       reportFsrFallback('gl-context-lost')
     } else {
-      fsr = FsrRenderer.create(canvas)
+      fsr = createFsrForCanvas(canvas)
     }
     return false
   }
@@ -1211,7 +1215,7 @@ function paintFrame(
       if (fsrRebuilds > MAX_FSR_REBUILDS) {
         reportFsrFallback('gl-context-lost')
       } else {
-        fsr = FsrRenderer.create(canvas)
+        fsr = createFsrForCanvas(canvas)
         if (fsr) {
           const retried = fsr.render(
             frame,
