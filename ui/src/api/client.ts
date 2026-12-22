@@ -277,19 +277,16 @@ async function request<T>(
     fetchHeaders['Content-Type'] = 'application/json'
   }
 
-  const returnAccess = /^\/return-access(?:\/|$)/.test(path)
-  const returnWrite = method === 'POST' && returnAccess
   const oneTimeCode = method === 'POST' &&
-    (path === '/platform/access' || /^\/tenant\/[^/]+\/grants\/pair$/.test(path) ||
-      (returnWrite && path.endsWith('/approve')))
+    (path === '/platform/access' || /^\/tenant\/[^/]+\/grants\/pair$/.test(path))
   const fetchInit: RequestInit = {
     method,
     headers: fetchHeaders,
     body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     ...(signal ? { signal } : {}),
-    // A redirect must never forward the view header, return actor or one-time code.
-    ...(platform || oneTimeCode || returnAccess ? { mode: 'same-origin', redirect: 'error' } : {}),
-    ...(returnAccess || managedDevices ? { cache: 'no-store' } : {}),
+    // A redirect must never forward the view header or one-time code.
+    ...(platform || oneTimeCode ? { mode: 'same-origin', redirect: 'error' } : {}),
+    ...(managedDevices ? { cache: 'no-store' } : {}),
   }
   const resp = await fetch(`${BASE_URL}${path}`, fetchInit)
   if ((managedDevices && signal?.aborted) || (platform && view !== currentPlatformView())) throw abortError()
@@ -326,8 +323,8 @@ async function request<T>(
         // as a 429, a 403 as a 403), not as a failed session. #1788: a retry
         // throttled right after a SUCCESSFUL refresh used to log the user out.
         if (outcome === 'ok') {
-          // Approvals and cleanup retries require an explicit choice in this session.
-          if (returnWrite || (managedDevices && method === 'POST')) throw new ApiError(resp.status, data)
+          // Managed-device writes require an explicit choice in this session.
+          if (managedDevices && method === 'POST') throw new ApiError(resp.status, data)
           return request<T>(path, options, true, true, view)
         }
         if (outcome === 'failed') {

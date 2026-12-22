@@ -150,6 +150,7 @@ pub async fn handle_agent_ssh_request(
     session_secs: u64,
     // FR-129 — the person's two-factor code for the target, relayed to it.
     two_factor_code: Option<meshharbor_remote_control::models::Confidential>,
+    supports_shared_bridge: bool,
     reply_tx: meshharbor_remote_control::session::ClientTx,
 ) {
     // A refusal carries no address, so it carries no host key either — the two
@@ -167,6 +168,7 @@ pub async fn handle_agent_ssh_request(
         resume: false,
         bulk_v3_allowed: false,
         bulk_v3_grant: None,
+        shared_bridge: None,
     };
 
     // The origin's owner is the person whose permissions this runs under. A
@@ -188,8 +190,51 @@ pub async fn handle_agent_ssh_request(
     let agent = match resolve_operator_ssh_target(state, &origin, &target).await {
         Some(a) => a,
         None => {
-            let _ = reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
-            return;
+            // Fall back to active cross-account received SSH shares for this
+            // device's owner. Server PDP enforces both the share grant and
+            // origin-device `management_grants` ceiling, returning an isolated
+            // single-device WS bridge ticket (never overlay membership).
+            match crate::shared_ssh::prepare_agent_shared_ssh(
+                state,
+                &origin,
+                &target,
+                &public_key,
+                session_secs,
+                supports_shared_bridge,
+            )
+            .await
+            {
+                Ok(Some(prepared)) => {
+                    let msg = ServerMsg::SshResponse {
+                        request_id: request_id.clone(),
+                        address: None,
+                        port: None,
+                        grant_id: Some(prepared.share_id.to_hex()),
+                        host_pubkey: Some(prepared.host_pubkey),
+                        expires_at_ms: Some(prepared.expires_at_ms),
+                        error: None,
+                        two_factor: None,
+                        offline_cap: None,
+                        resume: false,
+                        bulk_v3_allowed: false,
+                        bulk_v3_grant: None,
+                        shared_bridge: Some(prepared.bridge),
+                    };
+                    if reply_tx.try_send(msg).is_err() {
+                        warn!(%origin_agent_id, %request_id, "rc:ssh.response (shared) undeliverable — origin WS gone");
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    let _ =
+                        reply_tx.try_send(fail(format!("no device named {target:?} in this org")));
+                    return;
+                }
+                Err(reason) => {
+                    let _ = reply_tx.try_send(fail(reason));
+                    return;
+                }
+            }
         }
     };
 
@@ -272,6 +317,7 @@ pub async fn handle_agent_ssh_request(
         resume,
         bulk_v3_allowed,
         bulk_v3_grant,
+        shared_bridge: None,
     };
     if reply_tx.try_send(msg).is_err() {
         warn!(%origin_agent_id, %request_id, "rc:ssh.response undeliverable — origin WS gone");

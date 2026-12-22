@@ -245,10 +245,6 @@
       "methods": "GET,HEAD,PUT"
     },
     {
-      "path": "/api/auth/native/share-ssh/login",
-      "methods": "POST"
-    },
-    {
       "path": "/api/auth/refresh",
       "methods": "POST"
     },
@@ -373,22 +369,6 @@
       "methods": "POST"
     },
     {
-      "path": "/api/native/share-ssh/authorizations",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/native/share-ssh/authorizations/exchange",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/native/share-ssh/authorizations/{id}/decision",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/native/share-ssh/authorizations/{id}/preview",
-      "methods": "POST"
-    },
-    {
       "path": "/api/notification",
       "methods": "GET,HEAD"
     },
@@ -471,34 +451,6 @@
     {
       "path": "/api/releases/refresh",
       "methods": "POST"
-    },
-    {
-      "path": "/api/return-access",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/return-access/rules",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/return-access/rules/{id}/approve",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/return-access/rules/{id}/revoke",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/return-access/ssh/requests",
-      "methods": "POST"
-    },
-    {
-      "path": "/api/return-access/ssh/requests/{id}",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/return-access/ssh/requests/{id}/ws",
-      "methods": "GET,HEAD"
     },
     {
       "path": "/api/setup/diagnostics",

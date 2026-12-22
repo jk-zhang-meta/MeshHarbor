@@ -3393,6 +3393,8 @@ pub struct DeviceListFacets {
     pub invited: u64,
     #[serde(default)]
     pub ephemeral: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<u64>,
     #[serde(default)]
     pub vpn_nodes: u64,
     #[serde(default)]
@@ -3472,6 +3474,22 @@ pub struct VisibleDeviceRow {
     /// Auto-enrolled fresh Guest device. Serialised only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_guest: bool,
+    /// Cross-account device shared with the caller's owner (isolated single-device
+    /// access; never an overlay peer). Serialised only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_shared: bool,
+    /// Active `device_share_grants` ID backing a shared row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    /// Owner label (username/email) for disambiguating shared devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_owner: Option<String>,
+    /// Whether this active share grants SSH access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_ssh: bool,
+    /// Authorized SSH login account on the shared device (when `share_ssh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_account: Option<String>,
     /// Present only for a device in this org through a live invitation: when
     /// it joined and when its access ends. Omitted by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3583,6 +3601,11 @@ mod visible_device_tests {
             reachable: true,
             ephemeral: false,
             is_guest: false,
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_ssh: false,
+            share_account: None,
             invite: None,
             is_self: false,
             public_ip: None,

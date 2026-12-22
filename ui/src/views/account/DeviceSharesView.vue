@@ -2,15 +2,10 @@
 <template>
   <v-container :fluid="embedded" :class="{ 'pa-0': embedded }">
     <h1 v-if="!embedded" class="text-h5 mb-3">{{ $t('mh.shares.title') }}</h1>
-    <v-tabs v-if="!(hideReturnTab && direction === 'return')" v-model="direction" show-arrows class="mb-3">
+    <v-tabs v-model="direction" show-arrows class="mb-3">
       <v-tab value="received" data-testid="share-received-tab">{{ $t('mh.shares.tabReceived') }}</v-tab>
       <v-tab value="sent">{{ $t('mh.shares.tabSent') }}</v-tab>
-      <v-tab v-if="returnUser && !hideReturnTab" value="return" class="text-none" data-testid="share-return-tab">
-        {{ $t('mh.returnSsh.title') }}
-      </v-tab>
     </v-tabs>
-    <SshReturnAccess v-if="direction === 'return' && returnUser" :initial-share="initialShare" />
-    <template v-else>
     <p class="text-body-2 mb-2">{{ $t('mh.shares.intro') }}</p>
     <p class="text-body-2 mb-3" data-testid="share-one-way">{{ $t('mh.shares.oneWay') }}</p>
     <v-alert v-if="error" type="error" class="mb-3">{{ error }}</v-alert>
@@ -75,7 +70,7 @@
         </div>
         <v-alert type="info" variant="tonal" class="mb-3">{{ $t('mh.shares.formNote') }}</v-alert>
         <v-alert type="warning" variant="tonal" class="mb-3" data-testid="share-manager-warning">
-          {{ $t('mh.returnSsh.shareWarning') }}
+          {{ $t('mh.shares.managerWarning') }}
         </v-alert>
         <v-btn data-testid="share-create" type="submit" color="primary" :loading="saving">{{ $t('mh.shares.create') }}</v-btn>
       </v-form>
@@ -101,10 +96,6 @@
       <td>{{ s.created_at_ms === undefined ? $t('mh.shares.notReported') : fmtTs(s.created_at_ms) }}</td><td>{{ sharePermanent(s.expires_at_ms) ? $t('mh.shares.permanent') : fmtTs(s.expires_at_ms) }}</td><td :data-testid="'share-state-' + s.id">{{ recordStateLabel(shareRecordState(s, now)) }}<br /><small>{{ $t('mh.shares.grantRevision', { id: s.id, revision: s.revision }) }}</small></td><td>{{ s.revoked_at_ms === null ? '—' : fmtTs(s.revoked_at_ms) }}</td><td>
         <v-btn v-if="direction === 'received'" size="small" :disabled="!shareLive(s, now) || !sharedRemotePermissions(s.permissions)" :to="nativeDesktop ? undefined : { name: 'shared-remote', params: { shareId: s.id } }" :href="nativeDesktop ? sharedRemoteUrl(s) : undefined" :target="nativeDesktop ? '_blank' : undefined" :rel="nativeDesktop ? 'noopener noreferrer' : undefined">{{ $t('mh.shares.openRemote') }}</v-btn>
         <v-btn v-if="direction === 'received' && s.permissions.ssh" size="small" class="ml-2" data-testid="shared-ssh-open" :data-share-id="s.id" :disabled="!shareLive(s, now)" @click="openSsh(s)">{{ $t('mh.shares.openSsh') }}</v-btn>
-        <v-btn v-if="returnUser && direction === 'received' && s.permissions.ssh && !s.trusted_share" size="small"
-          class="ml-2 text-none" data-testid="shared-return-open" :disabled="!shareLive(s, now)" @click="openReturn(s)">
-          {{ $t('mh.returnSsh.title') }}
-        </v-btn>
         <v-btn v-if="direction === 'sent' && s.revoked_at_ms === null" size="small" color="error" :disabled="saving" @click="pendingRevoke = s">{{ $t('mh.shares.revoke') }}</v-btn>
         <span v-if="s.revoked_at_ms !== null">{{ $t('mh.shares.revoked') }}</span>
       </td></tr>
@@ -112,7 +103,6 @@
     </tbody></v-table>
     <p class="text-body-2 mt-2">{{ $t('mh.shares.listNote', { total }) }}</p>
     <v-pagination v-model="page" :length="Math.max(1, Math.ceil(total / 20))" :disabled="loading" />
-    </template>
     <v-dialog :model-value="sshShare !== null" max-width="760" @update:model-value="v => { if (!v) closeSsh() }">
       <v-card data-testid="shared-ssh-instructions">
         <v-card-title>{{ $t('mh.shares.ssh.title') }}</v-card-title>
@@ -122,11 +112,11 @@
           <v-alert v-if="sshError" type="error" data-testid="shared-ssh-error">{{ sshError }}</v-alert>
           <template v-if="sshDevice">
             <p data-testid="shared-ssh-device">{{ $t('mh.shares.ssh.device', { name: sshDevice.name, id: sshDevice.id }) }}</p>
-            <p>{{ $t('mh.shares.ssh.base') }} <code>{{ sshServerBase }}</code></p>
+            <p v-if="sshDevice.account" class="mt-1" data-testid="shared-ssh-account-info">{{ $t('mh.shares.ssh.account', { account: sshDevice.account }) }}</p>
             <p class="mt-2">{{ $t('mh.shares.ssh.hostKey') }}</p>
             <pre class="text-wrap" data-testid="shared-ssh-host-key">{{ sshDevice.host_pubkey }}</pre>
             <p class="mt-3">{{ $t('mh.shares.ssh.run') }}</p>
-            <pre class="text-wrap" data-testid="shared-ssh-command">meshharbord cli share-ssh --server YOUR_SERVER_BASE_URL --share {{ sshShare?.id }} --login --email YOUR_ACCOUNT_EMAIL</pre>
+            <pre class="text-wrap" data-testid="shared-ssh-command">mh ssh {{ sshShare?.id }}</pre>
             <v-alert type="warning" variant="tonal" class="mt-3">{{ $t('mh.shares.ssh.warning') }}</v-alert>
             <p class="mt-2">{{ $t('mh.shares.ssh.scope') }}</p>
           </template>
@@ -139,18 +129,16 @@
 </template>
 <script setup lang="ts">
 import { computed, ref, useId, watch, onBeforeUnmount } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api/client'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useVisibleClock } from '@/composables/useVisibleClock'
-import { usePersonalReturnUser } from '@/composables/useReturnAccess'
-import SshReturnAccess from './SshReturnAccess.vue'
 import { useAuthStore } from '@/stores/auth'
 import { appOrigin } from '@/utils/deployment'
 import { sharedRemotePermissions, shareLive, shareRecordState, shareLifetime, sharePermanent, SHARE_UNITS, type DeviceShare, type ShareUnit } from '@/utils/deviceShare'
-const props = defineProps<{ embedded?: boolean; hideReturnTab?: boolean }>()
-const auth = useAuthStore(), route = useRoute(), router = useRouter(), { t, te, locale } = useI18n()
+defineProps<{ embedded?: boolean }>()
+const auth = useAuthStore(), route = useRoute(), { t, te, locale } = useI18n()
 function fmtTs(ms: number) { return new Date(ms).toLocaleString(String(locale.value)) }
 function shareDeviceTitle(share: DeviceShare) {
   return deviceLabel({ display_name: share.device_display_name, name: share.device_name }) || share.device_id
@@ -161,21 +149,10 @@ function sharedRemoteUrl(share: DeviceShare) { return `${appOrigin(window.locati
 // Choosing "Invite another account" starts a new outgoing share. Native
 // shortcuts still open the requested history without expanding the form.
 const startSharing = route.query.invite === 'account' && !route.query.direction
-const returnUser = usePersonalReturnUser()
-const initialShare = ref<Pick<DeviceShare, 'id' | 'device_id'>>()
-const direction = ref<'received' | 'sent' | 'return'>(
-  returnUser.value && route.query.direction === 'return' ? 'return' :
-    startSharing || route.query.direction === 'sent' ? 'sent' : 'received',
+const direction = ref<'received' | 'sent'>(
+  startSharing || route.query.direction === 'sent' ? 'sent' : 'received',
 )
 const page = ref(1), total = ref(0)
-function openReturn(share: DeviceShare) {
-  if (!returnUser.value || direction.value !== 'received' || !share.permissions.ssh || !shareLive(share)) return
-  initialShare.value = { id: share.id, device_id: share.device_id }
-  direction.value = 'return'
-  if (props.hideReturnTab && route.query.direction !== 'return') {
-    void router.replace({ query: { ...route.query, invite: 'account', direction: 'return' } })
-  }
-}
 const items = ref<DeviceShare[]>([]), loading = ref(false), saving = ref(false), error = ref('')
 const now = useVisibleClock(1000, () => items.value.length > 0)
 const deviceId = ref(''), recipientId = ref(''), amount = ref(1), unit = ref<ShareUnit>('days'), desktopView = ref(true), desktopControl = ref(false), files = ref(false), ssh = ref(false), sshAccount = ref('')
@@ -262,9 +239,8 @@ function preselect() {
   const wanted = route.query.share_device
   if (typeof wanted === 'string' && OBJECT_ID.test(wanted)) { deviceId.value = wanted; panel.value = 'share' }
 }
-interface SharedSshDevice { id: string; name: string; host_pubkey: string }
+interface SharedSshDevice { id: string; name: string; host_pubkey: string; account?: string }
 const sshShare = ref<DeviceShare | null>(null), sshDevice = ref<SharedSshDevice | null>(null), sshLoading = ref(false), sshError = ref('')
-const sshServerBase = appOrigin(window.location.origin)
 let sshGeneration = 0
 function closeSsh() { sshGeneration++; sshShare.value = null; sshDevice.value = null; sshError.value = ''; sshLoading.value = false }
 async function openSsh(share: DeviceShare) {
@@ -286,7 +262,6 @@ function clearIdentity() { closeSsh(); ssh.value = false; sshAccount.value = '';
 async function load() {
   const attempt = ++generation; const user = auth.user?.id
   if (!user) { clearIdentity(); return }
-  if (direction.value === 'return') { loading.value = false; items.value = []; return }
   loading.value = true; error.value = ''; items.value = []
   try { const result = await api.get<{ items: DeviceShare[]; total: number }>(`/device-shares?direction=${direction.value}&page=${page.value}&per_page=20`)
     if (!alive || attempt !== generation || auth.user?.id !== user) return
@@ -336,33 +311,19 @@ async function revoke() {
   finally { if (alive && identity === identityGeneration && auth.user?.id === user) saving.value = false }
 }
 watch(
-  [() => route.query.direction, () => route.query.invite, () => route.query.share_device, returnUser],
-  ([dir, invite, shareDevice, user], [prevDir, , , prevUser]) => {
-    if (user !== prevUser) {
-      initialShare.value = undefined
-    }
+  [() => route.query.direction, () => route.query.invite, () => route.query.share_device],
+  ([dir, invite, shareDevice]) => {
     if (dir === 'received' || dir === 'sent') {
       direction.value = dir
       return
     }
-    if (dir === 'return') {
-      direction.value = user ? 'return' : 'received'
-      return
-    }
-    if (!user && direction.value === 'return') {
-      direction.value = invite === 'account' && !shareDevice ? 'sent' : 'received'
-      return
-    }
-    if (direction.value === 'return' || prevDir === 'return') {
-      const openingAccountShare = invite === 'account' && !shareDevice
-      direction.value = openingAccountShare ? 'sent' : 'received'
-      if (openingAccountShare) panel.value = 'share'
-    }
+    const openingAccountShare = invite === 'account' && !shareDevice
+    direction.value = openingAccountShare ? 'sent' : 'received'
+    if (openingAccountShare) panel.value = 'share'
   },
   { flush: 'sync' },
 )
-watch(direction, value => {
-  if (value !== 'return') initialShare.value = undefined
+watch(direction, () => {
   closeSsh(); page.value = 1; void load()
 })
 watch(page, () => { void load() })

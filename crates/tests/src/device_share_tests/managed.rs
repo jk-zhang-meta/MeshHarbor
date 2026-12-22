@@ -303,4 +303,3 @@ async fn managed_recipient_keeps_its_home_ceiling_for_a_share_from_an_unmanaged_
 }
 
 mod lockout;
-mod native_approval;

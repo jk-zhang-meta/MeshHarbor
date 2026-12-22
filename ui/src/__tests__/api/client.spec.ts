@@ -64,7 +64,7 @@ describe('api client', () => {
         expect(marker()).toBe('platform')
         expect(mockFetch.mock.lastCall?.[1].redirect).toBe('error')
       }
-      for (const path of ['/consent/link', '/invite/abc', '/device-shares/a/remote', '/native/handoff/complete', '/return-access',
+      for (const path of ['/consent/link', '/invite/abc', '/device-shares/a/remote', '/native/handoff/complete',
         '/tenant/t?token=test', 'https://elsewhere.test/', '//elsewhere.test/', '/tenant/../../outside',
         '/tenant/../consent/link', '/tenant/%2E%2E/invite/abc']) {
         await api.get(path)
@@ -100,43 +100,12 @@ describe('api client', () => {
       expect(renewPlatformViewExpiry(rolledExp)).toBe(false)
     })
 
-    it.each(['/platform/access', '/tenant/t/grants/pair', '/return-access/rules/111111111111111111111111/approve'])('does not echo a rejected one-time code from %s', async path => {
+    it.each(['/platform/access', '/tenant/t/grants/pair'])('does not echo a rejected one-time code from %s', async path => {
       mockFetch.mockResolvedValue(mockJsonResponse(500, { message: 'bad fixture-code' }))
       await expect(api.post(path, { code: 'fixture-code' })).rejects.not.toThrow('fixture-code')
       expect(JSON.stringify(mockShowError.mock.calls)).not.toContain('fixture-code')
       expect(mockFetch.mock.lastCall?.[1].mode).toBe('same-origin')
       expect(mockFetch.mock.lastCall?.[1].redirect).toBe('error')
-    })
-
-    it('sends the return actor only to the personal API and rejects redirects across reads and writes', async () => {
-      mockFetch.mockResolvedValue(mockJsonResponse(200, {}))
-      const actor = 'a'.repeat(24)
-      const headers = { 'X-MeshHarbor-Return-Actor': actor }
-      const path = '/return-access/rules/' + 'b'.repeat(24)
-      await api.get('/return-access', { headers })
-      await api.post('/return-access/rules', {}, { headers })
-      await api.post(path + '/approve', { code: 'AABBCCDDEEFF' }, { headers })
-      await api.post(path + '/revoke', {}, { headers })
-      for (const [, init] of mockFetch.mock.calls) {
-        expect(new Headers(init.headers).get('X-MeshHarbor-Return-Actor')).toBe(actor)
-        expect(init.mode).toBe('same-origin')
-        expect(init.redirect).toBe('error')
-      }
-      expect(mockFetch.mock.calls[0][1].cache).toBe('no-store')
-      await api.get('/auth/me')
-      expect(new Headers(mockFetch.mock.lastCall?.[1].headers).has('X-MeshHarbor-Return-Actor')).toBe(false)
-    })
-
-    it('keeps SSH approvals personal and never resubmits them on a refreshed session', async () => {
-      selectPlatformView({ userId: 'u', tenantId: 't', expiresAt: Date.now() / 1000 + 60 })
-      mockFetch.mockResolvedValueOnce(mockJsonResponse(401, {})).mockResolvedValue(mockJsonResponse(200, {}))
-      const path = '/return-access/rules/111111111111111111111111/approve'
-      const controller = new AbortController()
-      await expect(api.post(path, { code: 'AABBCCDDEEFF' }, { signal: controller.signal })).rejects.toMatchObject({ status: 401 })
-      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(['/api' + path, '/api/auth/refresh'])
-      const init = mockFetch.mock.calls[0][1]
-      expect(new Headers(init.headers).has('X-MeshHarbor-View')).toBe(false)
-      expect(init.signal).toBe(controller.signal)
     })
 
     it('only fetches pending devices in an explicit platform view and never caches them', async () => {

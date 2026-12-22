@@ -133,10 +133,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/register", post(routes::auth::register))
         .route("/login", post(routes::auth::login))
         .route("/email-change/request", post(routes::email_change::request))
-        .route(
-            "/native/share-ssh/login",
-            post(routes::auth::native_share_ssh_login),
-        )
         .route("/approval/status", post(routes::account_approval::status))
         .layer(axum::middleware::from_fn_with_state(
             auth_rate_limit_state,

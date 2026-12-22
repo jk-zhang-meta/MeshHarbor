@@ -1,121 +1,32 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cross-account single-device SSH. Uses an approved user's access JWT, not an
-//! enrollment/tenant credential, and verifies the device's actual SSH host key.
+//! Isolated single-device SSH bridge runner for cross-account device shares.
+//!
+//! Invoked transparently by `mh ssh <device>` and `mh proxy --grant <device>`
+//! whenever the local daemon's `SshSession` response carries a server-minted
+//! single-use `LocalSharedSshBridge` ticket. Never performs overlay routing,
+//! enrollment, or arbitrary TCP forwarding.
+
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::{
-    path::PathBuf,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[derive(Deserialize)]
-struct Device {
-    id: String,
-    host_pubkey: String,
-}
-struct Task<T>(tokio::task::JoinHandle<T>);
-impl<T> Drop for Task<T> {
+use tunnel_core::localapi::LocalSharedSshBridge;
+
+const RETURN_CONTEXT_ENV: &str = "MESHHARBOR_RETURN_CONTEXT";
+const RETURN_SERVER_ENV: &str = "MESHHARBOR_RETURN_SERVER";
+
+/// Drop guard that aborts the background shared-SSH bridge transport task.
+pub(crate) struct BridgeTransportGuard(tokio::task::JoinHandle<Result<tunnel_core::driver::SessionOutcome>>);
+
+impl Drop for BridgeTransportGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
-/// SSH is a shell with the chosen local OS account's capabilities, NOT a network
-/// or filesystem sandbox. The product bridge grants no overlay/LAN/transit role.
-pub async fn run(
-    server: &str,
-    share: &str,
-    token_file: PathBuf,
-    session_secs: u64,
-    args: &[String],
-) -> Result<i32> {
-    let share =
-        meshharbor_id::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
-    let bytes = std::fs::metadata(&token_file)
-        .context("access-token file metadata")?
-        .len();
-    if bytes == 0 || bytes > 16 * 1024 {
-        bail!("access-token file must contain one bounded access JWT");
-    }
-    let token = std::fs::read_to_string(&token_file).context("reading access-token file")?;
-    let token = token.trim().to_owned();
-    if token.is_empty() {
-        bail!("access-token file is empty");
-    }
-    run_with_token(server, &share.to_hex(), token, session_secs, args).await
-}
-/// In-memory Access credential from native login or the backwards-compatible file.
-/// The JWT still has general account API authority; transport grants only this share.
-pub(crate) async fn run_with_token(
-    server: &str,
-    share: &str,
-    token: String,
-    session_secs: u64,
-    args: &[String],
-) -> Result<i32> {
-    let key = crate::sshcmd::mint_session_key()?;
-    run_with_session_key(server, share, token, key, session_secs, args).await
-}
 
-/// Runs the shared-device SSH transport and system `ssh` client using a
-/// caller-minted ephemeral Ed25519 session key (so browser-approved native
-/// grants can bind the key before the WebSocket handshake).
-pub(crate) async fn run_with_session_key(
-    server: &str,
-    share: &str,
-    token: String,
-    key: ssh_key::PrivateKey,
-    session_secs: u64,
-    args: &[String],
-) -> Result<i32> {
-    let share =
-        meshharbor_id::ObjectId::parse_str(share).context("share must be an exact grant ID")?;
-    let server = crate::native_auth::legacy_server_base(server)?;
-    let http = crate::native_auth::http_client(&server)?;
-    let r = http
-        .get(format!(
-            "{}/api/device-shares/{share}/ssh",
-            server.trim_end_matches('/')
-        ))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .context("shared SSH device lookup")?;
-    if !r.status().is_success() {
-        bail!(
-            "shared SSH device authorization failed (HTTP {})",
-            r.status()
-        );
-    }
-    let device: Device = crate::native_auth::bounded_json(r).await?;
-    let agent = meshharbor_id::ObjectId::parse_str(&device.id)
-        .context("server returned an invalid device ID")?;
-    let public = key.public_key().to_openssh()?;
-    run_pinned(&device.host_pubkey, key, args, move |hook| {
-        crate::forward::run_shared_ssh_transport(
-            server,
-            token,
-            share,
-            public,
-            session_secs,
-            agent,
-            hook,
-        )
-    })
-    .await
-}
-
-/// Only the carrier differs between an explicit share and an approved return
-/// connection. Both use one fresh key and one pinned loopback SSH process.
-pub(crate) async fn run_pinned<F, Fut>(
-    host_pubkey: &str,
-    key: ssh_key::PrivateKey,
-    args: &[String],
-    connect: F,
-) -> Result<i32>
-where
-    F: FnOnce(tunnel_core::driver::ListeningHook) -> Fut,
-    Fut: std::future::Future<Output = Result<tunnel_core::driver::SessionOutcome>> + Send + 'static,
-{
+fn validate_host_pubkey(host_pubkey: &str) -> Result<ssh_key::PublicKey> {
     if host_pubkey.len() > 1024 || host_pubkey.chars().any(char::is_control) {
         bail!("Invalid SSH host key");
     }
@@ -124,30 +35,110 @@ where
     if host.algorithm() != ssh_key::Algorithm::Ed25519 {
         bail!("device SSH host key is not Ed25519");
     }
+    Ok(host)
+}
+
+fn validate_share_account(account: &str) -> Result<&str> {
+    let trimmed = account.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("server returned an invalid shared SSH account name");
+    }
+    Ok(trimmed)
+}
+
+/// Start the isolated single-device shared-SSH WebSocket + WebRTC carrier and
+/// return its loopback listener address (bound to `127.0.0.1:<ephemeral>`).
+pub(crate) async fn open_bridge_listener(
+    host_pubkey: &str,
+    bridge: LocalSharedSshBridge,
+    public_key: &str,
+    session_secs: u64,
+) -> Result<(SocketAddr, BridgeTransportGuard)> {
+    let _ = validate_host_pubkey(host_pubkey)?;
+    let share = meshharbor_id::ObjectId::parse_str(&bridge.share_id)
+        .context("server returned an invalid share ID")?;
+    let agent = meshharbor_id::ObjectId::parse_str(&bridge.device_id)
+        .context("server returned an invalid shared device ID")?;
     let (ready, rx) = tokio::sync::oneshot::channel();
     let ready = Arc::new(Mutex::new(Some(ready)));
     let hook: tunnel_core::driver::ListeningHook = Arc::new(move |addr| {
-        if let Some(tx) = ready.lock().expect("share SSH ready mutex").take() {
+        if let Some(tx) = ready.lock().expect("shared SSH ready mutex").take() {
             let _ = tx.send(addr);
         }
     });
-    let mut transport = Task(tokio::spawn(connect(hook)));
+    let public = public_key.to_owned();
+    let mut transport = BridgeTransportGuard(tokio::spawn(async move {
+        crate::forward::run_shared_ssh_transport(
+            bridge.server_url,
+            bridge.token,
+            share,
+            public,
+            session_secs,
+            agent,
+            hook,
+        )
+        .await
+    }));
     let addr = tokio::select! {
-        ready=tokio::time::timeout(Duration::from_secs(20),rx)=>ready.context("shared SSH tunnel setup timeout")?.context("shared SSH listener never became ready")?,
-        result=&mut transport.0=>{let _=result.context("shared SSH transport task")??;bail!("shared SSH transport ended before it was ready");}
+        ready = tokio::time::timeout(Duration::from_secs(20), rx) => {
+            ready
+                .context("shared SSH tunnel setup timeout")?
+                .context("shared SSH listener never became ready")?
+        }
+        result = &mut transport.0 => {
+            let _ = result.context("shared SSH transport task")??;
+            bail!("shared SSH transport ended before it was ready");
+        }
     };
     if addr.ip() != std::net::Ipv4Addr::LOCALHOST || addr.port() == 0 {
         bail!("Unexpected shared SSH listener address");
     }
+    Ok((addr, transport))
+}
+
+/// Run an interactive or command SSH session over an isolated cross-account
+/// shared-SSH bridge ticket using a fresh ephemeral Ed25519 key and pinned
+/// system `ssh`.
+pub(crate) async fn run_bridge(
+    host_pubkey: &str,
+    bridge: LocalSharedSshBridge,
+    key: ssh_key::PrivateKey,
+    requested_user: Option<&str>,
+    force_tty: bool,
+    args: &[String],
+) -> Result<i32> {
+    let account = validate_share_account(&bridge.account)?.to_owned();
+    if let Some(user) = requested_user
+        && user != account
+    {
+        bail!(
+            "this shared device is restricted to account `{account}`; omit `{user}@` or use `{account}@<device>`"
+        );
+    }
+    let host = validate_host_pubkey(host_pubkey)?;
+    let public = key.public_key().to_openssh()?;
+    // Pass 0 for `session_secs`: the server already clamped and signed the
+    // authorized session duration into the single-use bridge ticket.
+    let (addr, mut transport) =
+        open_bridge_listener(host_pubkey, bridge, &public, 0).await?;
     let dir = pinned_files(key, &host, addr.port())?;
-    let mut child = pinned_command(&dir, addr.port(), args)
+    let mut child = pinned_command(&dir, addr.port(), &account, force_tty, args)
         .spawn()
         .context("starting the SSH client (embedded server requires no OS SSH service)")?;
     let status = tokio::select! {
-        status=child.wait()=>status.context("waiting for SSH client")?,
-        outcome=&mut transport.0=>{
-            let _=outcome;
-            tokio::time::timeout(Duration::from_secs(2),child.wait()).await.context("shared SSH carrier ended")?.context("waiting for SSH after carrier close")?
+        status = child.wait() => status.context("waiting for SSH client")?,
+        outcome = &mut transport.0 => {
+            let _ = outcome;
+            tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .context("shared SSH carrier ended")?
+                .context("waiting for SSH after carrier close")?
         }
     };
     Ok(status.code().unwrap_or(1))
@@ -173,6 +164,8 @@ fn pinned_files(
 fn pinned_command(
     dir: &crate::sshcmd::PrivateDir,
     port: u16,
+    account: &str,
+    force_tty: bool,
     args: &[String],
 ) -> tokio::process::Command {
     let ssh_config_null = if cfg!(windows) { "none" } else { "/dev/null" };
@@ -183,8 +176,8 @@ fn pinned_command(
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env_remove("SSH_AUTH_SOCK")
-        .env_remove(crate::return_ssh::CONTEXT_ENV)
-        .env_remove(crate::return_ssh::SERVER_ENV)
+        .env_remove(RETURN_CONTEXT_ENV)
+        .env_remove(RETURN_SERVER_ENV)
         .args(["-F", ssh_config_null])
         .args(["-i", "./id"])
         .args(["-o", "UserKnownHostsFile=./known_hosts"])
@@ -206,9 +199,13 @@ fn pinned_command(
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-p")
-        .arg(port.to_string())
+        .arg(port.to_string());
+    if force_tty {
+        child.arg("-t");
+    }
+    child
         .arg("--")
-        .arg("meshharbor@127.0.0.1")
+        .arg(format!("{account}@127.0.0.1"))
         .args(args)
         .kill_on_drop(true);
     child
@@ -219,14 +216,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn return_ssh_uses_only_pinned_files_removes_context_and_cleans_up() {
+    fn shared_bridge_uses_only_pinned_files_and_cleans_up() {
         let key = crate::sshcmd::mint_session_key().unwrap();
         let host = crate::sshcmd::mint_session_key().unwrap();
         let dir = pinned_files(key, host.public_key(), 12345).unwrap();
         let path = dir.path().to_owned();
         let pin = std::fs::read_to_string(path.join("known_hosts")).unwrap();
-        assert!(
-            pin == format!(
+        assert_eq!(
+            pin,
+            format!(
                 "[127.0.0.1]:12345 {}\n",
                 host.public_key().to_openssh().unwrap()
             )
@@ -242,21 +240,25 @@ mod tests {
                 );
             }
         }
-        let child = pinned_command(&dir, 12345, &["-o".into(), "ignored".into()]);
+        let child = pinned_command(&dir, 12345, "root", false, &["-o".into(), "ignored".into()]);
         let cmd = child.as_std();
         assert_eq!(cmd.get_current_dir(), Some(path.as_path()));
-        for removed in [
-            "SSH_AUTH_SOCK",
-            crate::return_ssh::SERVER_ENV,
-            crate::return_ssh::CONTEXT_ENV,
-        ] {
+        for removed in ["SSH_AUTH_SOCK", RETURN_SERVER_ENV, RETURN_CONTEXT_ENV] {
             assert!(
                 cmd.get_envs()
                     .any(|(name, v)| name == std::ffi::OsStr::new(removed) && v.is_none())
             );
         }
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
-        assert!(args.ends_with(&["--", "meshharbor@127.0.0.1", "-o", "ignored"]));
+        assert!(args.ends_with(&["--", "root@127.0.0.1", "-o", "ignored"]));
+
+        let tty_child = pinned_command(&dir, 12345, "root", true, &["top".into()]);
+        let tty_args: Vec<_> = tty_child
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(tty_args.ends_with(&["-t", "--", "root@127.0.0.1", "top"]));
         for option in [
             "StrictHostKeyChecking=yes",
             "UserKnownHostsFile=./known_hosts",
@@ -276,21 +278,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn return_ssh_rejects_invalid_host_pins_before_starting_the_carrier() {
+    async fn shared_bridge_rejects_invalid_host_pins_and_mismatched_account() {
         let key = crate::sshcmd::mint_session_key().unwrap();
         let public = key.public_key().to_openssh().unwrap();
+        let mk_bridge = |account: &str| LocalSharedSshBridge {
+            server_url: "https://example.invalid".into(),
+            share_id: meshharbor_id::ObjectId::new().to_hex(),
+            device_id: meshharbor_id::ObjectId::new().to_hex(),
+            account: account.into(),
+            token: "tok".into(),
+        };
         for bad in [
             String::new(),
             "ssh-ed25519 invalid".into(),
             format!("{public}\n{public}"),
         ] {
             assert!(
-                run_pinned(&bad, key.clone(), &[], |_| async {
-                    panic!("unexpected carrier")
-                })
-                .await
-                .is_err()
+                run_bridge(&bad, mk_bridge("root"), key.clone(), None, false, &[])
+                    .await
+                    .is_err()
             );
         }
+        let err = run_bridge(&public, mk_bridge("root"), key.clone(), Some("alice"), false, &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("restricted to account `root`"));
     }
 }

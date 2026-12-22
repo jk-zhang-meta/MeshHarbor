@@ -125,7 +125,8 @@ impl DeviceShareDao {
                AND revoked_at IS NULL \
                AND created_at <= $2 \
                AND expires_at > $2 \
-             ORDER BY created_at DESC, id DESC"
+             ORDER BY created_at DESC, id DESC \
+             LIMIT 256"
         );
         let rows = sqlx::query(&sql)
             .bind(recipient)

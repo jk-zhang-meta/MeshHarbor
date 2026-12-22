@@ -42,8 +42,11 @@ use axum::{
 };
 use meshharbor_core::ApiError;
 use meshharbor_core::client_ip::{ConnectionOrigin, PeerAddr};
-use meshharbor_id::{ObjectId, now_ms_truncated};
+use meshharbor_db::models::device_share::valid_share_account;
+use meshharbor_id::{DateTimeExt, ObjectId, now_ms_truncated};
 use meshharbor_mod_fleet::agent::{AgentPresence, agent_presence_batch, derive_agent_presence};
+use meshharbor_services::dao::device_share::DeviceShareDao;
+use sqlx::Row;
 use meshharbor_remote_control::models::{
     DeviceZoneResolution, NodeRef, OverlayAclMode, OverlayNode, ProbeHysteresisDecision,
     VisibleDeviceRow, VisibleDevicesPage, ZoneSource, auto_zone_for_country,
@@ -495,6 +498,232 @@ pub async fn devices(
         }
     }
 
+    // Append active received cross-account device shares ONLY when requested by
+    // a v7.20+ daemon (`include_shared=1` or `access=shared`) for live,
+    // non-contained, non-guest, non-temporary origins permitted by
+    // `management_domain`. Strictly isolated: never leaks the sharer's
+    // org/tenant, overlay IP/DNS, tags, public IP, geo, or machine ID.
+    let include_shared = params
+        .include_shared
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        || query.access == Some(AccessFilter::Shared);
+    if include_shared
+        && !temporary_caller
+        && !agent.agent.is_guest
+        && !agent.agent.ephemeral
+        && !agent.agent.external_contained
+        && matches!(
+            meshharbor_core::grants::origin_can_access_received_shares(
+                &state.core,
+                agent.agent.owner_user_id,
+                tid,
+                agent.agent_id,
+            )
+            .await,
+            Ok(true)
+        )
+    {
+        let now = now_ms_truncated();
+        if let Ok(grants) = DeviceShareDao::new(&state.core.db)
+            .list_active_for_recipient(agent.agent.owner_user_id, now)
+            .await
+        {
+            let mut best_by_device: HashMap<
+                ObjectId,
+                (
+                    meshharbor_core::device_share::SharedDeviceAccess,
+                    Option<String>,
+                ),
+            > = HashMap::new();
+            for grant in grants {
+                if !grant.live_at(now)
+                    || grant.tenant_id == tid
+                    || grant.owner_user_id == agent.agent.owner_user_id
+                {
+                    continue;
+                }
+                let Ok(access) = meshharbor_core::device_share::authorize_metadata_view(
+                    &state.core,
+                    agent.agent.owner_user_id,
+                    grant.device_id,
+                    grant.id,
+                )
+                .await
+                else {
+                    continue;
+                };
+                let aid = access.agent.id.unwrap_or(access.grant.device_id);
+                let raw_account = access
+                    .grant
+                    .permissions
+                    .ssh
+                    .then(|| {
+                        access
+                            .grant
+                            .ssh_account
+                            .clone()
+                            .filter(|a| valid_share_account(a))
+                    })
+                    .flatten();
+                let ssh_eligible = if raw_account.is_some()
+                    && matches!(
+                        access.agent.os,
+                        meshharbor_remote_control::models::OsKind::Linux
+                            | meshharbor_remote_control::models::OsKind::Macos
+                    )
+                    && access.agent.ssh_policy.clone().split().0.mode
+                        == meshharbor_remote_control::models::SshMode::On
+                    && !access.agent.ssh_host_pubkey.is_empty()
+                {
+                    let share_tenant_ssh = state
+                        .core
+                        .control_cache
+                        .tenants
+                        .get_or_load(&access.agent.tenant_id, || async {
+                            state
+                                .tenants
+                                .find_by_id(access.agent.tenant_id)
+                                .await
+                                .map(std::sync::Arc::new)
+                        })
+                        .await
+                        .ok()
+                        .is_some_and(|t| t.settings.remote_ssh_enabled);
+                    share_tenant_ssh
+                        && meshharbor_mod_fleet::device_invite::allows_shared_feature(
+                            fleet,
+                            aid,
+                            access.grant.owner_user_id,
+                            meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
+                        )
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let ssh_account = if ssh_eligible { raw_account } else { None };
+                let replace = match best_by_device.get(&access.grant.device_id) {
+                    None => true,
+                    Some((existing, existing_acc)) => {
+                        (ssh_account.is_some(), access.effective_expires_at)
+                            > (existing_acc.is_some(), existing.effective_expires_at)
+                    }
+                };
+                if replace {
+                    best_by_device.insert(access.grant.device_id, (access, ssh_account));
+                }
+            }
+            if !best_by_device.is_empty() {
+                let shared_agents: Vec<meshharbor_remote_control::models::Agent> = best_by_device
+                    .values()
+                    .map(|(acc, _)| acc.agent.clone())
+                    .collect();
+                let shared_fresh = agent_presence_batch(fleet, &shared_agents).await;
+                let owner_ids: Vec<ObjectId> = best_by_device
+                    .values()
+                    .map(|(acc, _)| acc.grant.owner_user_id)
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut owner_labels: HashMap<ObjectId, String> = HashMap::new();
+                if let Ok(user_rows) = sqlx::query(
+                    "SELECT id, username, email FROM users WHERE id = ANY($1) AND deleted_at IS NULL",
+                )
+                .bind(&owner_ids)
+                .fetch_all(state.core.db.pool())
+                .await
+                {
+                    for ur in user_rows {
+                        if let Ok(uid) = ur.try_get::<ObjectId, _>("id") {
+                            let username: String = ur.try_get("username").unwrap_or_default();
+                            let email: String = ur.try_get("email").unwrap_or_default();
+                            let label = if !username.trim().is_empty() {
+                                username
+                            } else {
+                                email
+                            };
+                            if !label.is_empty() {
+                                owner_labels.insert(uid, label);
+                            }
+                        }
+                    }
+                }
+                for (access, ssh_account) in best_by_device.into_values() {
+                    let a = access.agent;
+                    let aid = a.id.unwrap_or(access.grant.device_id);
+                    let redis_fresh = shared_fresh.contains(&aid);
+                    let (presence, is_online) = derive_agent_presence(fleet, &a, redis_fresh);
+                    let share_id = access.grant.id.map(|i| i.to_hex());
+                    let share_owner = owner_labels
+                        .get(&access.grant.owner_user_id)
+                        .cloned()
+                        .or_else(|| Some(access.grant.owner_user_id.to_hex()));
+                    let share_ssh = ssh_account.is_some();
+                    rows.push(DeviceRow {
+                        kind: "agent",
+                        id: aid.to_hex(),
+                        tenant_id: String::new(),
+                        tenant_name: None,
+                        owner_user_id: String::new(),
+                        owner_email: None,
+                        owner_display_name: None,
+                        owner_username: None,
+                        shared_with_user_ids: Vec::new(),
+                        name: a.name,
+                        name_sync: None,
+                        display_name: a.display_name,
+                        tags: Vec::new(),
+                        machine_id: String::new(),
+                        os: a.os,
+                        version: a.agent_version,
+                        status: a.status,
+                        presence,
+                        is_online,
+                        last_seen_at: a.last_seen_at.to_rfc3339_utc(),
+                        created_at: a.created_at.to_rfc3339_utc(),
+                        overlay_ip: None,
+                        overlay_node_id: None,
+                        magic_dns_name: None,
+                        magic_dns_fqdn: None,
+                        overlay_public_key: None,
+                        overlay_key_epoch: None,
+                        ephemeral: false,
+                        invite: None,
+                        public_ip: None,
+                        physical_public_ip: None,
+                        physical_seen_at: None,
+                        country_code: None,
+                        country: None,
+                        region: None,
+                        city: None,
+                        lat: None,
+                        lon: None,
+                        accuracy_radius_km: None,
+                        geo_level: None,
+                        pinned_zone_id: None,
+                        effective_zone_id: None,
+                        effective_zone_name: None,
+                        zone_source: None,
+                        default_route_vpn: false,
+                        vpn_role: None,
+                        is_relay: false,
+                        gpu_server: a.gpu_server,
+                        is_outdated: false,
+                        is_guest: false,
+                        is_shared: true,
+                        share_id,
+                        share_owner,
+                        share_ssh,
+                        share_account: ssh_account,
+                        is_management_device: false,
+                        gpu_inventory: None,
+                    });
+                }
+            }
+        }
+    }
+
     // Blank what the device must not see BEFORE the search runs.
     // Blank public_ip, geo, and zone fields ONLY when the calling agent is a temporary guest device.
     for r in &mut rows {
@@ -528,7 +757,10 @@ pub async fn devices(
         }
     }
 
-    let facets = compute_device_facets(&rows);
+    let mut facets = compute_device_facets(&rows);
+    if include_shared {
+        facets.shared = Some(facets.shared.unwrap_or(0));
+    }
     // Scheme A: Default `/api/agent/self/devices` (Desktop Companion & `mh devices`)
     // excludes Guest devices except self — even on pinned management devices.
     // Explicit `?access=guest` returns Guest devices ONLY for pinned management
@@ -576,6 +808,11 @@ pub async fn devices(
                 reachable,
                 ephemeral: r.ephemeral,
                 is_guest: r.is_guest,
+                is_shared: r.is_shared,
+                share_id: r.share_id,
+                share_owner: r.share_owner,
+                share_ssh: r.share_ssh,
+                share_account: r.share_account,
                 invite: r.invite,
                 public_ip: r.public_ip,
                 physical_public_ip: r.physical_public_ip,

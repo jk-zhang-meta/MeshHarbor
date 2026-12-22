@@ -1614,7 +1614,7 @@ impl SftpConnector for MeshHarborSftpConnector {
             })?;
             (pinned.clone(), socks)
         } else {
-            let (resolved_node, socks) = localclient::ssh_target(&self.device).await.map_err(|e| {
+            let target = localclient::ssh_target(&self.device).await.map_err(|e| {
                 let msg = e.to_string();
                 if is_fatal_grant_error(&msg) {
                     ConnectFailure::Fatal(e)
@@ -1622,6 +1622,15 @@ impl SftpConnector for MeshHarborSftpConnector {
                     ConnectFailure::Transient(e)
                 }
             })?;
+            let socks = target.require_overlay_socks().map_err(|e| {
+                let msg = e.to_string();
+                if is_fatal_grant_error(&msg) {
+                    ConnectFailure::Fatal(e)
+                } else {
+                    ConnectFailure::Transient(e)
+                }
+            })?;
+            let resolved_node = target.node;
             // Pin the resolved immutable node ID immediately — BEFORE dialing —
             // so even an initial setup retry can never re-resolve a display name
             // onto a different device.
@@ -1655,6 +1664,13 @@ impl SftpConnector for MeshHarborSftpConnector {
                 return Err(ConnectFailure::Fatal(e));
             }
             return Err(ConnectFailure::Transient(e));
+        }
+
+        if grant.shared_bridge.is_some() {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "{} is a cross-account shared device; `mh cp` over overlay SFTP is not supported on shared devices (use Web/Desktop Files or `mh ssh`)",
+                self.device
+            )));
         }
 
         let (address, port) = match (grant.address, grant.port) {
@@ -1752,6 +1768,12 @@ impl SftpConnector for MeshHarborSftpConnector {
                 return Err(ConnectFailure::Fatal(e));
             }
             return Err(ConnectFailure::Transient(e));
+        }
+        if grant.shared_bridge.is_some() {
+            return Err(ConnectFailure::Fatal(anyhow!(
+                "{} is a cross-account shared device; `mh cp` over overlay SFTP is not supported on shared devices",
+                self.device
+            )));
         }
         let (address, port) = match (grant.address, grant.port) {
             (Some(a), Some(p)) => (a, p),

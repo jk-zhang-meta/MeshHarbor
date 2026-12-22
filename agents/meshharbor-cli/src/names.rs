@@ -315,11 +315,19 @@ fn is_resolvable_name(target: &str, row: &DeviceRowLite) -> bool {
         .any(|k| eq_ci(k, target) || eq_ci(k, bare))
 }
 
+/// Whether any row in `rows` would be resolved by the server or daemon on its
+/// own by fleet name, MagicDNS label, or FQDN.
+pub fn has_resolvable_name(target: &str, rows: &[DeviceRowLite]) -> bool {
+    rows.iter().any(|r| is_resolvable_name(target, r))
+}
+
 /// Whether `need` can be answered with `row` at all.
 fn eligible(row: &DeviceRowLite, need: Need) -> bool {
     match need {
         Need::AgentId => row.kind == "agent" && !row.id.is_empty(),
-        Need::OverlayIp => row.overlay_ip.as_deref().is_some_and(|ip| !ip.is_empty()),
+        Need::OverlayIp => {
+            !row.is_shared && row.overlay_ip.as_deref().is_some_and(|ip| !ip.is_empty())
+        }
     }
 }
 

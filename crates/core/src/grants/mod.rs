@@ -9,11 +9,9 @@ mod policy;
 #[cfg(test)]
 mod tests;
 pub use policy::{Access, Capability, Check, Inventory, Policy};
-pub mod approved_share;
 mod claims;
 pub mod pairing;
 pub mod platform;
-pub mod shared_login;
 pub use claims::{ClaimKind, claim_kind, recheck, stamp, stamp_ssh_session};
 pub use platform::TRUSTED_PROXY_HEADER;
 
@@ -263,6 +261,160 @@ pub async fn access(
     target: ObjectId,
 ) -> Access {
     check(core, tid, actor, origin, Some(target), None).await
+}
+
+/// Verify that `origin_agent_id` (in `origin_tenant_id`, owned by `actor`)
+/// is a live, non-contained, policy-permitted source device for initiating a
+/// cross-account shared SSH session on `access`.
+///
+async fn active_owned_tenant(core: &Core, tid: ObjectId, owner: ObjectId) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND owner_id=$2 AND NOT is_archived AND deleted_at IS NULL)",
+    )
+    .bind(tid)
+    .bind(owner)
+    .fetch_one(core.db.pool())
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether a live originating device is allowed to discover/enumerate its
+/// owner's received cross-account shares (e.g. `/api/agent/self/devices` and
+/// `mh ssh` fallback). Under `management_domain`, unpinned devices and
+/// devices outside the actor's pinned home tenant are denied fail-closed.
+pub async fn origin_can_access_received_shares(
+    core: &Core,
+    actor: ObjectId,
+    origin_tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    if !live_source(core, origin_tenant_id, actor, origin_agent_id).await {
+        return Ok(false);
+    }
+    if let Some((home_tid, home_devices)) = domain::home_for_actor(core, actor)? {
+        if home_tid != origin_tenant_id
+            || !home_devices.contains(&origin_agent_id)
+            || !active_owned_tenant(core, home_tid, actor).await
+        {
+            return Ok(false);
+        }
+        let Some((revision, policy)) = load(core, home_tid).await? else {
+            return Ok(false);
+        };
+        return Ok(revision > 0 && policy.can_pair(actor, origin_agent_id));
+    }
+    if domain::managed(core, origin_tenant_id)? {
+        if !domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
+            || !active_owned_tenant(core, origin_tenant_id, actor).await
+        {
+            return Ok(false);
+        }
+        let Some((revision, policy)) = load(core, origin_tenant_id).await? else {
+            return Ok(false);
+        };
+        return Ok(revision > 0 && policy.can_pair(actor, origin_agent_id));
+    }
+    Ok(true)
+}
+
+/// Source-device policy check for daemon-authenticated cross-account shared SSH
+/// (`mh ssh <shared-device>`).
+///
+/// - Rejects same-tenant shares (`grant.tenant_id == origin_tenant_id`):
+///   same-org SSH must always run through same-org `agent_ssh` (`SSH_DEVICE`).
+/// - If `actor` has a pinned home in `management_domain`, `origin_tenant_id`
+///   MUST be that pinned home (regardless of `grant.tenant_id`), `origin_agent_id`
+///   MUST be a pinned management device in that active home tenant owned by
+///   `actor`, and that home's `management_grants` policy MUST permit `Ssh`
+///   (`can_pair` + `decide(..., None).allows(Ssh)`).
+/// - Otherwise, if `origin_tenant_id` itself is in `management_domain`, fail
+///   closed unless pinned, owned by `actor`, and permitted.
+/// - Otherwise, if `origin_tenant_id` has a `management_grants` policy row,
+///   require that policy to permit `Ssh` for `origin_agent_id`.
+/// - Otherwise (unmanaged personal org with no policy row), still enforce
+///   `live_source` (live, owned by `actor`, not contained, not guest, not
+///   ephemeral) and return `Ok(None)`.
+pub async fn authorize_shared_ssh_origin(
+    core: &Core,
+    actor: ObjectId,
+    access: &crate::device_share::SharedDeviceAccess,
+    origin_tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
+) -> Result<Option<i64>, ApiError> {
+    let grant = &access.grant;
+    if grant.recipient_user_id != actor
+        || !grant.permissions.ssh
+        || grant.owner_user_id == actor
+        || grant.tenant_id == origin_tenant_id
+        || grant.tenant_id != access.agent.tenant_id
+        || grant.owner_user_id != access.agent.owner_user_id
+        || Some(grant.device_id) != access.agent.id
+        || !grant.live_at(now_ms_truncated())
+    {
+        return Err(denied());
+    }
+    if !live_source(core, origin_tenant_id, actor, origin_agent_id).await {
+        return Err(denied());
+    }
+    if let Some((home_tid, home_devices)) = domain::home_for_actor(core, actor)? {
+        if home_tid != origin_tenant_id
+            || !home_devices.contains(&origin_agent_id)
+            || !active_owned_tenant(core, home_tid, actor).await
+        {
+            return Err(denied());
+        }
+        // When `grant.tenant_id` is in `management_domain`, also enforce the
+        // cross-home link proof (`domain::link` + `link.valid`).
+        if let Some(link) = domain::link(core, grant.tenant_id, actor, Some(grant.owner_user_id))?
+            && (link.home != origin_tenant_id
+                || !link
+                    .valid(core, grant.tenant_id, actor, origin_agent_id)
+                    .await)
+        {
+            return Err(denied());
+        }
+        let Some((revision, policy)) = load(core, home_tid).await? else {
+            return Err(denied());
+        };
+        if revision <= 0
+            || !policy.can_pair(actor, origin_agent_id)
+            || !policy
+                .decide(actor, origin_agent_id, None, revision, |_, _| {})
+                .allows(Capability::Ssh)
+        {
+            return Err(denied());
+        }
+        return Ok(Some(revision));
+    }
+    let origin_managed = domain::managed(core, origin_tenant_id)?;
+    let loaded = load(core, origin_tenant_id).await?;
+    if origin_managed {
+        let Some((revision, policy)) = loaded else {
+            return Err(denied());
+        };
+        if revision <= 0
+            || !domain::pinned(core, origin_tenant_id, actor, origin_agent_id)
+            || !active_owned_tenant(core, origin_tenant_id, actor).await
+            || !policy.can_pair(actor, origin_agent_id)
+            || !policy
+                .decide(actor, origin_agent_id, None, revision, |_, _| {})
+                .allows(Capability::Ssh)
+        {
+            return Err(denied());
+        }
+        return Ok(Some(revision));
+    }
+    if let Some((revision, policy)) = loaded {
+        if revision <= 0
+            || !policy
+                .decide(actor, origin_agent_id, None, revision, |_, _| {})
+                .allows(Capability::Ssh)
+        {
+            return Err(denied());
+        }
+        return Ok(Some(revision));
+    }
+    Ok(None)
 }
 
 /// This is an additional source ceiling on an already authorized share.

@@ -1396,7 +1396,6 @@ fn handle_offline_ssh_grant(
             two_factor_code,
             org_id: Some(ctx.org_key.clone()),
             principal_id: None,
-            return_context: None,
             // Offline P2P grants have no live server revocation channel; do not
             // open persistent resumable sessions on offline grants.
             resume_allowed: Some(false),
@@ -2308,6 +2307,7 @@ pub async fn ssh_session_offline(
                     bulk_v3_allowed: false,
                     bulk_v3_max_lanes: None,
                     bulk_v3_session_ref: None,
+                    shared_bridge: None,
                 }
             }
             Ok(P2pResp::Error { message, .. }) => Response::Error { message },

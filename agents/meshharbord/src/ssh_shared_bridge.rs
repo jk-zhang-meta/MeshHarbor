@@ -35,7 +35,6 @@ impl SharedSshTargets {
         setup: SharedSshSetup,
         cfg: &crate::config::AgentConfig,
         services: crate::ssh::SessionServices,
-        return_work: &crate::ssh::ReturnWorkOutbox,
     ) -> bool {
         if self.entries.len() >= 64
             || self.entries.contains_key(&sid)
@@ -45,9 +44,6 @@ impl SharedSshTargets {
         }
         #[cfg(feature = "ssh-server")]
         {
-            let return_context = setup
-                .return_context
-                .map(|context| (context, return_work.clone()));
             let spec = crate::ssh_shared_stream::SharedSshSpec {
                 recipient_user_id: setup.recipient_user_id,
                 grant_id: setup.ssh_grant_id,
@@ -58,7 +54,6 @@ impl SharedSshTargets {
                 consent_mode: setup.consent_mode,
                 expires_at_ms: setup.expires_at_ms,
                 session_secs: setup.session_secs,
-                return_context,
             };
             let Ok(stream) =
                 crate::ssh_shared_stream::SharedSshStream::prepare(cfg, services, spec)
@@ -233,12 +228,9 @@ mod tests {
                 .as_millis() as u64
                 + 60_000,
             session_secs: 60,
-            return_context: cfg!(unix)
-                .then(|| meshharbor_remote_control::signaling::ReturnContext("db".repeat(32))),
+            return_context: None,
         };
-        let expected_grant = setup.ssh_grant_id.clone();
-        let (work_tx, mut work_rx) = mpsc::channel(16);
-        let outbox = crate::ssh::ReturnWorkOutbox::new(&work_tx);
+        let (work_tx, _work_rx) = mpsc::channel(16);
         let services = crate::ssh::SessionServices {
             power_activity: None,
             asker: crate::ssh::Asker::Here {
@@ -253,7 +245,7 @@ mod tests {
             lifecycle: Some(crate::ssh::ActivitySink::always(work_tx)),
         };
         let mut targets = SharedSshTargets::default();
-        assert!(targets.note(sid, setup, &cfg, services, &outbox));
+        assert!(targets.note(sid, setup, &cfg, services));
         let targets = Arc::new(tokio::sync::Mutex::new(targets));
         let (requests, mut requests_rx) = mpsc::channel(64);
         let (to_driver, from_server) = mpsc::channel(64);
@@ -379,11 +371,7 @@ mod tests {
             .success()
         );
         let mut command = ssh.channel_open_session().await.unwrap();
-        let check = if cfg!(unix) {
-            r#"test "${#MESHHARBOR_RETURN_CONTEXT}" -eq 64 && test "$MESHHARBOR_RETURN_SERVER" = https://work.test/embedded && echo meshharbor-typed-shared-flow-fixture"#
-        } else {
-            "echo meshharbor-typed-shared-flow-fixture"
-        };
+        let check = "echo meshharbor-typed-shared-flow-fixture";
         command.exec(true, check).await.unwrap();
         let (stdout, status) = tokio::time::timeout(Duration::from_secs(8), async {
             let mut stdout = Vec::new();
@@ -401,24 +389,6 @@ mod tests {
         .unwrap();
         assert!(String::from_utf8_lossy(&stdout).contains("meshharbor-typed-shared-flow-fixture"));
         assert_eq!(status, Some(0));
-        let mut work_events = Vec::new();
-        while let Ok(msg) = work_rx.try_recv() {
-            if let Some(ClientMsg::ReturnWork { grant_id, active }) =
-                outbox.dispatch(&msg, std::convert::identity)
-            {
-                assert_eq!(grant_id, expected_grant);
-                work_events.push(active);
-            }
-        }
-        if cfg!(unix) {
-            assert_eq!(
-                work_events,
-                [false],
-                "close supersedes the pending activation"
-            );
-        } else {
-            assert!(work_events.is_empty());
-        }
         let flow = match tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
             .unwrap()

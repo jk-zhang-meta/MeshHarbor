@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod shared_login;
-pub use shared_login::{SharedLogin, SharedPairing, SSH_PAIR_SECONDS};
+pub use shared_login::{
+    SHARED_SSH_BRIDGE_TTL_SECS, SharedSshBridgeClaims, SharedSshBridgeMint, sha256_hex,
+};
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -934,31 +936,44 @@ mod tests {
     }
 
     #[test]
-    fn paired_ssh_login_has_only_the_explicit_shared_audience() {
+    fn shared_ssh_bridge_token_is_isolated_to_shared_ssh_audience() {
         let service = svc();
-        let id = ObjectId::new();
+        let recipient = ObjectId::new();
         let grant_id = ObjectId::new();
-        let proof = SharedPairing {
-            grant_id,
-            revision: 3,
-            nonce: "fixture-ssh".to_string(),
-        };
+        let device_id = ObjectId::new();
+        let origin_agent_id = ObjectId::new();
+        let origin_tenant_id = ObjectId::new();
+        let pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForBridgeToken";
         let (token, ttl) = service
-            .issue_shared_login(id, "recipient@test.invalid", "recipient", 7, proof)
+            .issue_shared_ssh_bridge_token(SharedSshBridgeMint {
+                recipient_user_id: recipient,
+                share_grant_id: grant_id,
+                device_id,
+                origin_agent_id,
+                origin_tenant_id,
+                public_key: pubkey.to_string(),
+                session_secs: 600,
+                grants_revision: Some(4),
+                grant_revision: 2,
+            })
             .unwrap();
-        assert!(ttl <= u64::from(SSH_PAIR_SECONDS));
+        assert_eq!(ttl, SHARED_SSH_BRIDGE_TTL_SECS);
         assert!(service.verify_access_token(&token).is_err());
         assert!(service.verify_refresh_token(&token).is_err());
-        assert!(service.verify_shared_login(&token, false).is_err());
-        let login = service.verify_shared_login(&token, true).unwrap();
-        assert_eq!(login.claims.sub, id.to_hex());
-        assert_eq!(login.claims.approval_revision, 7);
-        let proof = login.ssh_pairing.unwrap();
-        assert_eq!(proof.grant_id, grant_id);
-        assert_eq!(proof.revision, 3);
-        let pair = service.generate_tokens(id, "recipient@test.invalid", "recipient").unwrap();
-        assert!(service.verify_shared_login(&pair.refresh_token, true).is_err());
-        assert!(service.verify_shared_login(&pair.access_token, false).unwrap().ssh_pairing.is_none());
+        let claims = service.verify_shared_ssh_bridge_token(&token).unwrap();
+        assert_eq!(claims.sub, recipient.to_hex());
+        assert_eq!(claims.share_grant_id, grant_id);
+        assert_eq!(claims.device_id, device_id);
+        assert_eq!(claims.origin_agent_id, origin_agent_id);
+        assert_eq!(claims.origin_tenant_id, origin_tenant_id);
+        assert_eq!(claims.public_key_sha256, sha256_hex(pubkey));
+        assert_eq!(claims.grants_revision, Some(4));
+        assert_eq!(claims.grant_revision, 2);
+        let pair = service
+            .generate_tokens(recipient, "recipient@test.invalid", "recipient")
+            .unwrap();
+        assert!(service.verify_shared_ssh_bridge_token(&pair.access_token).is_err());
+        assert!(service.verify_shared_ssh_bridge_token(&pair.refresh_token).is_err());
     }
 
     #[test]

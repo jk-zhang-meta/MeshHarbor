@@ -17,7 +17,6 @@
 //!   mh peers  [--json] [--display-name] [NAME…]   # peers + connection types (LocalAPI)
 //!   mh devices [--json]    # the devices this one may see, server-listed (LocalAPI)
 //!   mh grants pair [--tenant ID] [--json] # one-time code for a local enrollment
-//!   mh return-ssh [--session-secs N] [-- COMMAND...]
 //!   mh flows  [--json]     # active forwards / SOCKS5 (LocalAPI)
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +68,7 @@ enum CliDeviceAccess {
     Guest,
     Invited,
     Ephemeral,
+    Shared,
 }
 
 impl CliDeviceAccess {
@@ -78,13 +78,20 @@ impl CliDeviceAccess {
             CliDeviceAccess::Guest => "guest",
             CliDeviceAccess::Invited => "invited",
             CliDeviceAccess::Ephemeral => "ephemeral",
+            CliDeviceAccess::Shared => "shared",
         }
     }
 }
 
-fn resolve_device_access(access: Option<CliDeviceAccess>, guest: bool) -> Option<String> {
+fn resolve_device_access(
+    access: Option<CliDeviceAccess>,
+    guest: bool,
+    shared: bool,
+) -> Option<String> {
     if guest {
         Some("guest".to_string())
+    } else if shared {
+        Some("shared".to_string())
     } else {
         access.map(|a| a.as_word().to_string())
     }
@@ -109,53 +116,6 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// From a shared SSH work session, ask the recipient to approve one SSH
-    /// connection to a device they select in their own signed-in browser.
-    ReturnSsh {
-        /// Requested lifetime in seconds, from 1 to 3600.
-        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        session_secs: u64,
-        /// Optional remote command. Omit it for an interactive shell.
-        #[arg(last = true, value_name = "COMMAND")]
-        args: Vec<String>,
-    },
-    /// SSH to one explicitly shared device, using the approved recipient account.
-    /// No org enrollment, overlay membership or OS SSH server is required.
-    /// SSH itself retains the selected OS account's powers, not a sandbox.
-    ShareSsh {
-        #[arg(long, default_value = "https://www.itachi.fans/meshharbor")]
-        server: String,
-        #[arg(long)]
-        share: String,
-        /// File containing a valid recipient access JWT; never passed in argv/URL.
-        #[arg(
-            long,
-            required_unless_present_any = ["login", "browser_approve"],
-            conflicts_with_all = ["login", "browser_approve"]
-        )]
-        access_token_file: Option<PathBuf>,
-        /// Prompt privately for a password and, if required, a fresh device code.
-        /// No browser-cookie export, refresh, persistent login or MFA downgrade.
-        #[arg(
-            long,
-            requires = "email",
-            conflicts_with_all = ["access_token_file", "browser_approve"]
-        )]
-        login: bool,
-        #[arg(long, requires = "login")]
-        email: Option<String>,
-        /// Request short-lived PKCE + key-bound browser approval for this SSH session
-        /// without prompting for or sending an account password.
-        #[arg(
-            long,
-            conflicts_with_all = ["access_token_file", "login", "email"]
-        )]
-        browser_approve: bool,
-        #[arg(long, default_value_t = 0)]
-        session_secs: u64,
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
     /// Enroll this laptop against a MeshHarbor server using an admin-issued
     /// tunnel-enrollment token. Writes the long-lived `TunnelClient` JWT
     /// to the config file. Mirrors `meshharbord enroll`.
@@ -335,12 +295,15 @@ enum Command {
         /// MagicDNS), matched by the server.
         #[arg(short = 'q', long = "query")]
         q: Option<String>,
-        /// Filter by enrollment access type: owned | guest | invited | ephemeral.
+        /// Filter by enrollment access type: owned | guest | invited | ephemeral | shared.
         #[arg(long, value_enum, value_name = "ACCESS")]
         access: Option<CliDeviceAccess>,
         /// Shorthand for `--access guest` (list auto-enrolled Guest devices).
-        #[arg(long, conflicts_with = "access")]
+        #[arg(long, conflicts_with_all = ["access", "shared"])]
         guest: bool,
+        /// Shorthand for `--access shared` (list received cross-account shared devices).
+        #[arg(long, conflicts_with_all = ["access", "guest"])]
+        shared: bool,
         /// Sort key: name | kind | os | status | version | overlay_ip |
         /// magic_dns | last_seen_at. Default: online first, then name.
         #[arg(long)]
@@ -537,7 +500,9 @@ enum Command {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
-    /// Open an SSH session to another device in this org, over the overlay.
+    /// Open an SSH session to a device in this org (over the overlay) or a
+    /// cross-account device shared with you (over an isolated single-device
+    /// bridge).
     ///
     /// No `sshd` and no open port on the target: the meshharbor daemon there
     /// intercepts the connection below the OS. The session itself runs through
@@ -549,13 +514,20 @@ enum Command {
     ///
     ///   mh ssh winhost-a
     ///   mh ssh winhost-a -- uptime
+    ///   mh devices --shared
+    ///   mh ssh alice/gpu-box
+    ///   mh ssh <share-id>
+    ///   mh proxy --grant <share-id>
     ///
-    /// A dashboard display name works too: `mh ssh "Office PC"`.
+    /// A dashboard display name works too: `mh ssh "Office PC"`. Requires a
+    /// local enrolled `meshharbord` daemon; `mh cp` remains restricted to
+    /// same-organization devices.
     Ssh {
-        /// Target device (`<device>` or `<user>@<device>`) — a device name
-        /// (e.g. `build-box`), a dashboard display name, an overlay IP, or a
-        /// hex agent id. A display name counts only when no device NAME matches
-        /// it, and one that two devices share is refused rather than guessed.
+        /// Target device (`<device>`, `<user>@<device>`, `<owner>/<device>`,
+        /// or `<share-id>`) — a device name (e.g. `build-box`), a dashboard
+        /// display name, an overlay IP, a hex agent id, or a received share id.
+        /// Same-org devices take precedence over shared devices; ambiguous
+        /// names are refused rather than guessed.
         device: String,
         /// Session lifetime in seconds. 0 = the server's ceiling.
         #[arg(long, default_value_t = 0)]
@@ -1014,32 +986,15 @@ where
     }
 
     let cli = Cli::parse_from(args);
-    // Keep shell stdout byte-for-byte for both legs. These commands also
-    // carry private, short-lived approvals, so do not install transport
-    // tracing even if the host's default log level is verbose.
-    if !matches!(cli.command, Command::ReturnSsh { .. } | Command::ShareSsh { .. }) {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init();
-    }
-    // A return request runs inside someone else's SSH work session. Its
-    // authority and server must never come from that machine's CLI config.
-    if !matches!(cli.command, Command::ReturnSsh { .. }) {
-        meshharbor_node_core::http_client::read_device_opt_in();
-    }
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+    meshharbor_node_core::http_client::read_device_opt_in();
     match cli.command {
-        Command::ReturnSsh { session_secs, args } => {
-            if cli.config.is_some() {
-                bail!("return-ssh uses only this SSH work session and does not accept --config");
-            }
-            match crate::return_ssh::run(session_secs, &args).await? {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
-        }
         Command::Enroll {
             server,
             token,
@@ -1194,6 +1149,7 @@ where
             q,
             access,
             guest,
+            shared,
             sort,
             desc,
             page,
@@ -1203,7 +1159,7 @@ where
             localclient::devices(localclient::DevicesArgs {
                 org,
                 q,
-                access: resolve_device_access(access, guest),
+                access: resolve_device_access(access, guest, shared),
                 sort,
                 desc,
                 page,
@@ -1326,42 +1282,6 @@ where
                 fmt.json,
             )
             .await
-        }
-        Command::ShareSsh {
-            server,
-            share,
-            access_token_file,
-            login,
-            email,
-            browser_approve,
-            session_secs,
-            args,
-        } => {
-            let code = if browser_approve {
-                crate::native_auth::browser_approve(&server, &share, session_secs, &args).await?
-            } else if login {
-                crate::native_auth::interactive(
-                    &server,
-                    &share,
-                    email.as_deref().context("--email required")?,
-                    session_secs,
-                    &args,
-                )
-                .await?
-            } else {
-                crate::share_sshcmd::run(
-                    &server,
-                    &share,
-                    access_token_file.context("--access-token-file required")?,
-                    session_secs,
-                    &args,
-                )
-                .await?
-            };
-            match code {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
         }
         Command::Ssh {
             device,
@@ -1503,33 +1423,6 @@ fn hostname_lossy() -> String {
 mod tests {
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn return_ssh_accepts_only_a_bounded_lifetime_and_a_remote_command() {
-        let parse = |tail: &[&str]| {
-            Cli::try_parse_from(["mh", "return-ssh"].into_iter().chain(tail.iter().copied()))
-        };
-        assert!(
-            matches!(parse(&[]).unwrap().command, Command::ReturnSsh {session_secs:900,args} if args.is_empty())
-        );
-        assert!(
-            matches!(parse(&["--session-secs", "3600", "--", "printf", "-v"]).unwrap().command,
-            Command::ReturnSsh {session_secs:3600,args} if args == ["printf","-v"])
-        );
-        assert!(parse(&["--session-secs", "1"]).is_ok());
-        for tail in [
-            &["--session-secs", "0"][..],
-            &["--session-secs", "3601"],
-            &["--server", "https://example.invalid"],
-            &["--login"],
-            &["--context", "unused"],
-            &["--access-token-file", "unused"],
-            &["--resume"],
-            &["unapproved-target"],
-        ] {
-            assert!(parse(tail).is_err());
-        }
-    }
 
     #[test]
     fn parses_forward() {
@@ -1830,6 +1723,7 @@ mod tests {
                 q,
                 access,
                 guest,
+                shared,
                 sort,
                 desc,
                 page,
@@ -1839,7 +1733,7 @@ mod tests {
                 assert_eq!(org.as_deref(), Some("acme"));
                 assert_eq!(q.as_deref(), Some("build box"));
                 assert_eq!(access, None);
-                assert!(!guest);
+                assert!(!guest && !shared);
                 assert_eq!(sort.as_deref(), Some("last_seen_at"));
                 assert!(desc);
                 assert_eq!((page, per_page), (2, 10));
@@ -1853,6 +1747,7 @@ mod tests {
                 q,
                 access,
                 guest,
+                shared,
                 sort,
                 desc,
                 page,
@@ -1860,7 +1755,7 @@ mod tests {
                 fmt,
             } => {
                 assert!(org.is_none() && q.is_none() && access.is_none() && sort.is_none());
-                assert!(!guest && !desc && !fmt.json);
+                assert!(!guest && !shared && !desc && !fmt.json);
                 assert_eq!((page, per_page), (1, 50));
             }
             other => panic!("expected Devices, got {other:?}"),
@@ -2048,52 +1943,6 @@ mod tests {
         ]);
         assert!(r.is_err(), "--json must not be accepted on `forward`");
     }
-    #[test]
-    fn native_shared_ssh_auth_modes_are_exclusive_and_password_is_not_an_argument() {
-        let base = ["mh", "share-ssh", "--share", "111111111111111111111111"];
-        assert!(Cli::try_parse_from(base).is_err());
-        for tail in [
-            vec!["--login"],
-            vec!["--email", "alice@example.com"],
-            vec!["--login", "--username", "alice"],
-            vec![
-                "--login",
-                "--email",
-                "alice@example.com",
-                "--access-token-file",
-                "file",
-            ],
-            vec![
-                "--login",
-                "--email",
-                "alice@example.com",
-                "--password",
-                "not-accepted",
-            ],
-            vec!["--browser-approve", "--access-token-file", "file"],
-            vec![
-                "--browser-approve",
-                "--login",
-                "--email",
-                "alice@example.com",
-            ],
-            vec!["--browser-approve", "--email", "alice@example.com"],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(tail)).is_err());
-        }
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain([
-                "--login",
-                "--email",
-                "alice@example.com"
-            ]))
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain(["--access-token-file", "file"])).is_ok()
-        );
-        assert!(Cli::try_parse_from(base.into_iter().chain(["--browser-approve"])).is_ok());
-    }
 
     #[test]
     fn ssh_cp_ssh_config_and_proxy_parse_and_retired_commands_fail() {
@@ -2158,7 +2007,7 @@ mod tests {
             other => panic!("expected Command::Proxy, got {other:?}"),
         }
 
-        for retired in ["scp", "sftp", "rdp"] {
+        for retired in ["scp", "sftp", "rdp", "share-ssh", "return-ssh"] {
             assert!(
                 Cli::try_parse_from(["mh", retired, "devbox"]).is_err(),
                 "`mh {retired}` should be rejected"
@@ -2167,38 +2016,26 @@ mod tests {
     }
 
     #[test]
-    fn shared_ssh_ui_instruction_parses_with_email_and_omits_username() {
+    fn shared_ssh_ui_instruction_uses_unified_mh_ssh() {
         let vue = include_str!("../../../ui/src/views/account/DeviceSharesView.vue");
         let marker = r#"data-testid="shared-ssh-command">"#;
         let start = vue.find(marker).expect("shared-ssh-command in Vue view") + marker.len();
         let end = vue[start..].find("</pre>").expect("closing pre") + start;
         let rendered = vue[start..end]
-            .replace("YOUR_SERVER_BASE_URL", "https://mesh.example/meshharbor")
-            .replace("{{ sshShare?.id }}", "656565656565656565656565")
-            .replace("YOUR_ACCOUNT_EMAIL", "alice@example.com");
+            .replace("{{ sshShare?.id }}", "65f000000000000000000001")
+            .trim()
+            .to_string();
         assert!(
-            !rendered.contains("--username"),
-            "shared SSH command must not advertise --username: {rendered}"
+            !rendered.contains("share-ssh") && !rendered.contains("return-ssh"),
+            "shared SSH command must use unified `mh ssh`: {rendered}"
         );
         let tokens: Vec<&str> = rendered.split_whitespace().collect();
-        assert_eq!(&tokens[..2], &["meshharbord", "cli"]);
-        let mut cli_args = vec!["mh"];
-        cli_args.extend_from_slice(&tokens[2..]);
-        let parsed = Cli::try_parse_from(cli_args).expect("rendered UI command must parse");
+        let parsed = Cli::try_parse_from(tokens).expect("rendered UI command must parse");
         match parsed.command {
-            Command::ShareSsh {
-                server,
-                share,
-                login,
-                email,
-                ..
-            } => {
-                assert_eq!(server, "https://mesh.example/meshharbor");
-                assert_eq!(share, "656565656565656565656565");
-                assert!(login);
-                assert_eq!(email.as_deref(), Some("alice@example.com"));
+            Command::Ssh { device, .. } => {
+                assert_eq!(device, "65f000000000000000000001");
             }
-            other => panic!("expected ShareSsh, got {other:?}"),
+            other => panic!("expected Command::Ssh, got {other:?}"),
         }
     }
 
@@ -2477,10 +2314,15 @@ mod tests {
     fn devices_access_and_guest_flags_parse_and_conflict_cleanly() {
         // Default: no access filter.
         match Cli::try_parse_from(["mh", "devices"]).unwrap().command {
-            Command::Devices { access, guest, .. } => {
+            Command::Devices {
+                access,
+                guest,
+                shared,
+                ..
+            } => {
                 assert_eq!(access, None);
-                assert!(!guest);
-                assert_eq!(resolve_device_access(access, guest), None);
+                assert!(!guest && !shared);
+                assert_eq!(resolve_device_access(access, guest, shared), None);
             }
             other => panic!("expected Devices, got {other:?}"),
         }
@@ -2490,12 +2332,40 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Devices { access, guest, .. } => {
+            Command::Devices {
+                access,
+                guest,
+                shared,
+                ..
+            } => {
                 assert_eq!(access, None);
                 assert!(guest);
+                assert!(!shared);
                 assert_eq!(
-                    resolve_device_access(access, guest).as_deref(),
+                    resolve_device_access(access, guest, shared).as_deref(),
                     Some("guest")
+                );
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        // `--shared` shorthand resolves to `shared`.
+        match Cli::try_parse_from(["mh", "devices", "--shared"])
+            .unwrap()
+            .command
+        {
+            Command::Devices {
+                access,
+                guest,
+                shared,
+                ..
+            } => {
+                assert_eq!(access, None);
+                assert!(!guest);
+                assert!(shared);
+                assert_eq!(
+                    resolve_device_access(access, guest, shared).as_deref(),
+                    Some("shared")
                 );
             }
             other => panic!("expected Devices, got {other:?}"),
@@ -2507,23 +2377,35 @@ mod tests {
             ("guest", CliDeviceAccess::Guest),
             ("invited", CliDeviceAccess::Invited),
             ("ephemeral", CliDeviceAccess::Ephemeral),
+            ("shared", CliDeviceAccess::Shared),
         ] {
             match Cli::try_parse_from(["mh", "devices", "--access", raw])
                 .unwrap()
                 .command
             {
-                Command::Devices { access, guest, .. } => {
+                Command::Devices {
+                    access,
+                    guest,
+                    shared,
+                    ..
+                } => {
                     assert_eq!(access, Some(expected));
                     assert!(!guest);
-                    assert_eq!(resolve_device_access(access, guest).as_deref(), Some(raw));
+                    assert!(!shared);
+                    assert_eq!(
+                        resolve_device_access(access, guest, shared).as_deref(),
+                        Some(raw)
+                    );
                 }
                 other => panic!("expected Devices, got {other:?}"),
             }
         }
 
-        // Invalid `--access` value is rejected, and `--guest` conflicts with `--access`.
+        // Invalid `--access` value is rejected, and `--guest`/`--shared` conflict with `--access` and each other.
         assert!(Cli::try_parse_from(["mh", "devices", "--access", "bogus"]).is_err());
         assert!(Cli::try_parse_from(["mh", "devices", "--guest", "--access", "owned"]).is_err());
         assert!(Cli::try_parse_from(["mh", "devices", "--guest", "--access", "guest"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "devices", "--shared", "--access", "shared"]).is_err());
+        assert!(Cli::try_parse_from(["mh", "devices", "--shared", "--guest"]).is_err());
     }
 }

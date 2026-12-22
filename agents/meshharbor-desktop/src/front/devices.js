@@ -154,14 +154,23 @@
     return Boolean(s.presence || s.access || s.os || s.role || s.link);
   }
 
+  function serverHasUnifiedShared(page) {
+    return Boolean(
+      page &&
+        ((page.facets && typeof page.facets.shared === 'number') ||
+          (Array.isArray(page.items) && page.items.some((r) => r && r.is_shared))),
+    );
+  }
+
   function buildDevicesQueryPayload(stateObj, org) {
     const s = stateObj || st;
-    // 'shared' is resolved client-side from received cross-tenant grants;
-    // /api/agent/self/devices only accepts owned | invited | ephemeral.
-    const access = s.access && s.access !== 'shared' ? s.access : null;
+    const unified = serverHasUnifiedShared(s.lastPage);
+    // v7.20+ servers support `access=shared` natively on `/api/agent/self/devices`.
+    // For legacy v7.19 servers (no `facets.shared`), keep `access=shared` client-side.
+    const access = s.access && (s.access !== 'shared' || unified) ? s.access : null;
     return {
       org: org === undefined ? orgArg() : org,
-      page: s.access === 'shared' ? 1 : s.page,
+      page: s.access === 'shared' && !unified ? 1 : s.page,
       perPage: s.perPage,
       q: s.q || null,
       sort: s.sort,
@@ -306,6 +315,32 @@
       });
     }
     return out;
+  }
+
+  function mergeServerPageSharedRows(rawItems, sharedRows, nowMs) {
+    const live = liveSharedRows(sharedRows, nowMs);
+    const byId = new Map();
+    for (const sr of live) {
+      if (sr && sr.id) byId.set(String(sr.id).toLowerCase(), sr);
+    }
+    return (Array.isArray(rawItems) ? rawItems : []).map((item) => {
+      if (!item || !item.is_shared) return item;
+      const key = item.id ? String(item.id).toLowerCase() : '';
+      if (key && byId.has(key)) {
+        return byId.get(key);
+      }
+      return Object.assign({}, item, {
+        shared: true,
+        share_permissions: {
+          desktop_view: false,
+          desktop_control: false,
+          ssh: Boolean(item.share_ssh),
+          files_read: false,
+          files_write: false,
+        },
+        share_ssh_account: item.share_account || null,
+      });
+    });
   }
 
   function dedupeSharedAgainstOrg(sharedRows, orgItems, seenOrgIds) {
@@ -1674,14 +1709,15 @@
     if (page) {
       const pagePerPage = Number(page.per_page) || st.perPage;
       const pageTotal = Number(page.total) || 0;
+      const unifiedShared = serverHasUnifiedShared(page);
       if (pageTotal <= pagePerPage && (Number(page.page) || 1) === 1) {
         st.seenOrgIds.clear();
       }
       for (const item of page.items || []) {
-        if (item && item.id) st.seenOrgIds.add(String(item.id).toLowerCase());
+        if (item && item.id && !item.is_shared) st.seenOrgIds.add(String(item.id).toLowerCase());
       }
       const extraSharedCount =
-        !st.access && isPrimaryOrg
+        !unifiedShared && !st.access && isPrimaryOrg
           ? filteredSharedRows(
               st.sharedRows,
               page.items || [],
@@ -1694,8 +1730,8 @@
       const effectiveTotal = pageTotal + extraSharedCount;
       const effectiveTotalPages = Math.max(1, Math.ceil(effectiveTotal / pagePerPage));
       // The list shrank under a later page (a search, a removal): step back,
-      // while still allowing trailing shared-only pages after orgTotalPages.
-      if (st.access !== 'shared' && effectiveTotal > 0 && st.page > effectiveTotalPages && st.page > 1) {
+      // while still allowing trailing shared-only pages on legacy servers.
+      if ((unifiedShared || st.access !== 'shared') && effectiveTotal > 0 && st.page > effectiveTotalPages && st.page > 1) {
         st.page = effectiveTotalPages;
         void refresh({ force: true });
         return;
@@ -1858,11 +1894,56 @@
   function currentRows(dv) {
     if (st.mode === 'server' && st.lastPage) {
       const p = st.lastPage;
-      const rawRows = p.items || [];
+      const pageItems = p.items || [];
+      const unifiedShared = serverHasUnifiedShared(p);
+      const rawRows = mergeServerPageSharedRows(pageItems, st.sharedRows);
+      const rawOrgOnly = pageItems.filter((item) => item && !item.is_shared);
       const ctx = liveContext();
-      const extraShared = filteredSharedRows(st.sharedRows, rawRows, st, ctx.peerFor, undefined, st.seenOrgIds);
       if (st.access === 'shared') {
-        const sortedShared = sortDeviceRows(extraShared, st.sort, st.dir);
+        if (unifiedShared) {
+          const serverShared = rawRows.filter((r) => r && (r.is_shared || r.shared));
+          // While waiting for the `access=shared` server round-trip after a pill
+          // click, `p` may still contain mixed org+shared rows; fall back cleanly
+          // to server-filtered rows once the server answers with shared-only rows.
+          const isServerFilteredShared = rawOrgOnly.length === 0;
+          if (isServerFilteredShared) {
+            const perPage = Number(p.per_page) || st.perPage;
+            const total = Number(p.total) || serverShared.length;
+            const totalPages = Math.max(1, Number(p.total_pages) || Math.ceil(total / perPage) || 1);
+            return {
+              rows: st.link ? filterRowsLocally(serverShared, st, ctx.peerFor, false) : serverShared,
+              total,
+              page: Number(p.page) || st.page,
+              totalPages,
+              perPage,
+              source: 'server',
+              envelope: p,
+              filteredLocally: Boolean(st.link),
+              sharedOnly: true,
+            };
+          }
+          const transientRows =
+            serverShared.length > 0
+              ? serverShared
+              : filteredSharedRows(st.sharedRows, rawOrgOnly, st, ctx.peerFor, undefined, st.seenOrgIds);
+          const sortedTransient = sortDeviceRows(transientRows, st.sort, st.dir);
+          const totalPages = Math.max(1, Math.ceil(sortedTransient.length / st.perPage));
+          const page = Math.min(Math.max(1, st.page), totalPages);
+          const start = (page - 1) * st.perPage;
+          return {
+            rows: sortedTransient.slice(start, start + st.perPage),
+            total: sortedTransient.length,
+            page,
+            totalPages,
+            perPage: st.perPage,
+            source: 'server',
+            envelope: p,
+            filteredLocally: true,
+            sharedOnly: true,
+          };
+        }
+        const sharedOnlyRows = filteredSharedRows(st.sharedRows, rawOrgOnly, st, ctx.peerFor, undefined, st.seenOrgIds);
+        const sortedShared = sortDeviceRows(sharedOnlyRows, st.sort, st.dir);
         const totalPages = Math.max(1, Math.ceil(sortedShared.length / st.perPage));
         const page = Math.min(Math.max(1, st.page), totalPages);
         st.page = page;
@@ -1879,6 +1960,9 @@
           sharedOnly: true,
         };
       }
+      const extraShared = unifiedShared
+        ? []
+        : filteredSharedRows(st.sharedRows, rawRows, st, ctx.peerFor, undefined, st.seenOrgIds);
       if (st.link) {
         const filtered = filterRowsLocally(rawRows, st, ctx.peerFor, false);
         const totalPages = Math.max(1, Number(p.total_pages) || 1);
@@ -2602,31 +2686,54 @@
 
   function paintFilterControls() {
     const facets = st.lastPage && st.lastPage.facets ? st.lastPage.facets : null;
-    const dedupedShared = isPrimary(st.org)
-      ? dedupeSharedAgainstOrg(
-          liveSharedRows(st.sharedRows),
-          (st.lastPage && st.lastPage.items) || [],
-          st.seenOrgIds,
-        ).filter((r) => sharedRowMatchesQuery(r, st.q))
-      : [];
-    const sharedTotal = dedupedShared.length;
-    const sharedOnline = dedupedShared.filter((r) => r.presence === 'online').length;
-    const sharedOffline = dedupedShared.filter((r) => r.presence === 'offline').length;
+    const unifiedShared = serverHasUnifiedShared(st.lastPage);
+    const pageOrgOnly = ((st.lastPage && st.lastPage.items) || []).filter((r) => r && !r.is_shared);
+    const dedupedShared =
+      !unifiedShared && isPrimary(st.org)
+        ? dedupeSharedAgainstOrg(liveSharedRows(st.sharedRows), pageOrgOnly, st.seenOrgIds).filter(
+            (r) => sharedRowMatchesQuery(r, st.q),
+          )
+        : [];
+    const sharedTotal = unifiedShared
+      ? facets && typeof facets.shared === 'number'
+        ? facets.shared
+        : ((st.lastPage && st.lastPage.items) || []).filter((r) => r && r.is_shared).length
+      : dedupedShared.length;
+    const sharedOnline = unifiedShared ? 0 : dedupedShared.filter((r) => r.presence === 'online').length;
+    const sharedOffline = unifiedShared ? 0 : dedupedShared.filter((r) => r.presence === 'offline').length;
     const pillLabels = {
       all: {
         key: 'dv.filters.all',
         fallback: 'All',
-        count: facets ? facets.total + sharedTotal : sharedTotal > 0 ? sharedTotal : null,
+        count: facets
+          ? unifiedShared
+            ? facets.total
+            : facets.total + sharedTotal
+          : sharedTotal > 0
+            ? sharedTotal
+            : null,
       },
       online: {
         key: 'dv.filters.online',
         fallback: 'Online',
-        count: facets ? facets.online + sharedOnline : sharedTotal > 0 ? sharedOnline : null,
+        count: facets
+          ? unifiedShared
+            ? facets.online
+            : facets.online + sharedOnline
+          : sharedTotal > 0
+            ? sharedOnline
+            : null,
       },
       offline: {
         key: 'dv.filters.offline',
         fallback: 'Offline',
-        count: facets ? facets.offline + sharedOffline : sharedTotal > 0 ? sharedOffline : null,
+        count: facets
+          ? unifiedShared
+            ? facets.offline
+            : facets.offline + sharedOffline
+          : sharedTotal > 0
+            ? sharedOffline
+            : null,
       },
       owned: { key: 'dv.filters.owned', fallback: 'Owned', count: facets ? facets.owned : null },
       invited: { key: 'dv.filters.invited', fallback: 'Invited', count: facets ? facets.invited : null },

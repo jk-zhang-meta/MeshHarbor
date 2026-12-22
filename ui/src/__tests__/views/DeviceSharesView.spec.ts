@@ -269,26 +269,9 @@ describe('single-device SSH share authorization and truthful native instructions
     await open()
     expect(wrapper!.text()).toContain('Office box'); expect(wrapper!.text()).toContain('alice → bob'); expect(wrapper!.text()).toContain(device)
     expect(wrapper!.get('[data-testid="shared-external-device"]').text()).toBe('External device')
-    expect(wrapper!.get('[data-testid="share-one-way"]').text()).toContain('SSH return access is off by default')
-  })
-  it('preselects only the matching eligible SSH share, then returns to the received list', async () => {
-    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
-      actor_id: auth.user!.id,
-      sources: [{ id: grant, device_id: device, name: 'SSH box', kind: 'share', expires_at_ms: Date.now() + 60000 }],
-      targets: [{ id: '5'.repeat(24), name: 'My PC', os: 'linux', online: true }], rules: [],
-    } : path.startsWith('/account/devices') ? ownedPage : { items: [shared()], total: 1 })
-    const w = await open()
-    expect(w.get('[data-testid="share-return-tab"]').text()).toContain('SSH return')
-    await w.get('[data-testid="shared-return-open"]').trigger('click')
-    await flushPromises()
-    expect(w.get('[data-testid="return-source"]').text()).toContain('SSH box')
-    expect(w.find('[data-testid="share-create"]').exists()).toBe(false)
-    await w.get('[data-testid="share-received-tab"]').trigger('click')
-    await flushPromises()
-    expect(w.find('[data-testid="return-source"]').exists()).toBe(false)
-    expect(w.find('[data-testid="shared-return-open"]').exists()).toBe(true)
-    expect(api.get).not.toHaveBeenCalledWith(expect.stringContaining('direction=return'))
-    expect(api.post).not.toHaveBeenCalled()
+    expect(wrapper!.get('[data-testid="share-one-way"]').text()).toContain('strictly one-way')
+    expect(wrapper!.find('[data-testid="share-return-tab"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="shared-return-open"]').exists()).toBe(false)
   })
   it('keeps sent grants revocable with their own revision and never labels the owner’s device as external', async () => {
     await open('/?direction=sent')
@@ -316,16 +299,18 @@ describe('single-device SSH share authorization and truthful native instructions
     await wrapper!.get('form').trigger('submit'); await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/device-shares', expect.objectContaining({ permissions: { ...no, ssh: true, desktop_view: true, files_read: true, files_write: true }, tcp_ports: [] }))
   })
-  it('gives an SSH-only recipient a separate metadata-checked native instruction entry, not desktop/terminal access', async () => {
+  it('gives an SSH-only recipient a separate metadata-checked unified mh ssh instruction entry', async () => {
     await open(); await wrapper!.get('[data-testid="shared-ssh-open"]').trigger('click'); await flushPromises()
     expect(api.get).toHaveBeenCalledWith(`/device-shares/${grant}/ssh`)
     expect(wrapper!.get('[data-testid="shared-ssh-device"]').text()).toContain(metadata.name)
     expect(wrapper!.get('[data-testid="shared-ssh-host-key"]').text()).toBe(metadata.host_pubkey)
     const text = wrapper!.get('[data-testid="shared-ssh-instructions"]').text()
-    expect(text).toContain('not an SSH session or a browser terminal'); expect(text).toContain('hidden terminal prompt'); expect(text).not.toContain('Native login / automatic handoff is not implemented here')
-    const cmdText = wrapper!.get('[data-testid="shared-ssh-command"]').text()
-    expect(cmdText).toContain(`--share ${grant} --login --email YOUR_ACCOUNT_EMAIL`)
-    expect(cmdText).not.toContain('--username')
+    expect(text).toContain('not an SSH session or a browser terminal')
+    expect(text).toContain('single-use, key-bound bridge ticket')
+    const cmdText = wrapper!.get('[data-testid="shared-ssh-command"]').text().trim()
+    expect(cmdText).toBe(`mh ssh ${grant}`)
+    expect(cmdText).not.toContain('share-ssh')
+    expect(cmdText).not.toContain('--login')
     expect(api.post).not.toHaveBeenCalled()
   })
   it('disables SSH entry for expired/revoked grants and omits it without explicit SSH permission', async () => {
@@ -405,49 +390,7 @@ describe('a recipient\'s file transfers run as a chosen account, never as root',
     wrapper = mount(DeviceSharesView, { props: { embedded: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
     await flushPromises()
     expect(wrapper.find('h1').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="share-return-tab"]').exists()).toBe(true)
-  })
-  it('hides the duplicate return sub-tab when hideReturnTab=true and syncs route.query on per-row return click', async () => {
-    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
-      actor_id: auth.user!.id,
-      sources: [{ id: grant, device_id: device, name: 'SSH box', kind: 'share', expires_at_ms: Date.now() + 60000 }],
-      targets: [{ id: '5'.repeat(24), name: 'My PC', os: 'linux', online: true }], rules: [],
-    } : path.startsWith('/account/devices') ? ownedPage : { items: [shared()], total: 1 })
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DeviceSharesView }, { path: '/device-shares/:shareId/remote', name: 'shared-remote', component: { template: '<div />' } }] })
-    await router.push('/?invite=account&direction=received'); await router.isReady()
-    wrapper = mount(DeviceSharesView, { props: { embedded: true, hideReturnTab: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
-    await flushPromises()
-    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="share-return-tab"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="shared-return-open"]').trigger('click')
-    await vi.waitFor(() => expect(router.currentRoute.value.query.direction).toBe('return'))
-    await flushPromises()
-    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="return-source"]').text()).toContain('SSH box')
-  })
-  it('activates SSH return mode on cold load once auth.user / returnUser hydrates asynchronously (P1 #4)', async () => {
-    auth.user = null
-    vi.mocked(api.get).mockImplementation(async path => path === '/return-access' ? {
-      actor_id: '444444444444444444444444',
-      sources: [],
-      targets: [],
-      rules: [],
-    } : path.startsWith('/account/devices') ? ownedPage : { items: [], total: 0 })
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: DeviceSharesView }, { path: '/device-shares/:shareId/remote', name: 'shared-remote', component: { template: '<div />' } }] })
-    await router.push('/?invite=account&direction=return'); await router.isReady()
-    wrapper = mount(DeviceSharesView, { props: { embedded: true, hideReturnTab: true }, global: { plugins: [vuetify, router], stubs: { VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' } } } })
-    await flushPromises()
-    expect(wrapper.find('[data-testid="ssh-return-access"]').exists()).toBe(false)
-
-    // Async /auth/me hydration flips returnUser from '' -> user id; view immediately switches to SshReturnAccess.
-    auth.user = { id: '444444444444444444444444' }
-    await flushPromises()
-    expect(wrapper.find('[data-testid="ssh-return-access"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(false)
-    expect(api.get).toHaveBeenCalledWith('/return-access', {
-      signal: expect.any(AbortSignal),
-      headers: { 'X-MeshHarbor-Return-Actor': '444444444444444444444444' },
-    })
-    expect(api.get).not.toHaveBeenCalledWith(expect.stringContaining('/device-shares?direction=received'))
+    expect(wrapper.find('[data-testid="share-received-tab"]').exists()).toBe(true)
   })
 })

@@ -71,13 +71,6 @@ use tracing::debug;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 use tracing::warn;
 
-mod return_outbox;
-pub use return_outbox::ReturnWorkOutbox;
-#[cfg(feature = "ssh-server")]
-mod return_session;
-#[cfg(feature = "ssh-server")]
-pub(crate) use return_session::ReturnSession;
-
 /// One process-wide admission generation. Handler tokens keep close waiting even
 /// while russh is inside consent; child task tokens extend it through reaping.
 #[cfg(feature = "ssh-server")]
@@ -1184,8 +1177,6 @@ pub(crate) mod sshd {
         pub session_secs: u64,
         pub resume_allowed: Option<bool>,
         pub key_list_auth: bool,
-        /// Consumed by the first classic shell or command only.
-        pub(super) return_session: Option<super::ReturnSession>,
         /// MeshHarbor v7.9.0 — whether this redeemed server grant authorizes `BulkProtocol::V3`
         /// over HarborFabric split-TCP trunk via a revocable parent broker.
         pub bulk_v3_allowed: bool,
@@ -1221,7 +1212,6 @@ pub(crate) mod sshd {
                 org_id,
                 principal_id,
                 resume_allowed,
-                return_session,
                 bulk_v3_allowed,
                 bulk_v3_grant,
                 deadline,
@@ -1272,12 +1262,7 @@ pub(crate) mod sshd {
                 caller: format!("ssh:{caller}@{peer}"),
                 one_command,
                 session_secs: clamped_secs,
-                resume_allowed: if return_session.is_some() {
-                    Some(false)
-                } else {
-                    resume_allowed
-                },
-                return_session,
+                resume_allowed,
                 key_list_auth: false,
                 bulk_v3_allowed: bulk_v3_allowed && bulk_v3_grant.is_some() && !one_command,
                 bulk_v3_grant: if bulk_v3_allowed && !one_command {
@@ -1319,7 +1304,6 @@ pub(crate) mod sshd {
                 one_command: false,
                 session_secs: meshharbor_remote_control::models::ssh_limits::MAX_SESSION_SECS,
                 resume_allowed: None,
-                return_session: None,
                 key_list_auth: true,
                 bulk_v3_allowed: false,
                 bulk_v3_grant: None,
@@ -1337,7 +1321,6 @@ pub(crate) mod sshd {
             ceiling: meshharbor_remote_control::models::SshServiceCeiling,
         ) -> Self {
             use meshharbor_remote_control::models::{SshAccountMode, SshServiceCeiling};
-            self.return_session = None;
             if let Ok(run_as) = &self.run_as {
                 let mode = match run_as {
                     crate::exec::RunAs::Daemon => Some(SshAccountMode::Daemon),
@@ -2586,7 +2569,6 @@ pub(crate) mod sshd {
             let handle = session.handle();
             let caller = policy.caller.clone();
             let consent = policy.consent_sentinel.clone();
-            let return_session = policy.return_session.take();
             let asker = self.asker.clone();
 
             if let Some(sentinel) = consent
@@ -2629,7 +2611,6 @@ pub(crate) mod sshd {
                 size,
                 &run_as,
                 &extra_env,
-                return_session.as_ref(),
             );
             #[cfg(not(unix))]
             let spawned = crate::pty::PtyProcess::spawn_with_env(
@@ -2651,7 +2632,6 @@ pub(crate) mod sshd {
                     return Ok(());
                 }
             };
-            let work = return_session.as_ref().map(super::ReturnSession::started);
 
             // Fallback on task panic/abort is also a hard termination, never
             // a SIGHUP which an owned shell can ignore. Normal close awaits reap.
@@ -2696,15 +2676,6 @@ pub(crate) mod sshd {
             });
 
             let cancel = self.cancellation().child_token();
-            if work.is_some() {
-                // Closing just this channel must end its work lease even when
-                // a different channel keeps the SSH connection open.
-                self.exec_aborts.insert(channel, cancel.clone());
-            }
-            #[cfg(unix)]
-            let work_pid = work.as_ref().and_then(|_| pty.child_pid());
-            #[cfg(not(unix))]
-            let work_pid = None;
             let errors = self.cleanup_errors.clone();
             let pgids = self.channel_pgids.clone();
             let mut evidence = super::ReapEvidence {
@@ -2726,14 +2697,11 @@ pub(crate) mod sshd {
                         }
                     }
                 };
-                super::return_session::while_running(work, async {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {},
-                        _ = read => {},
-                        _ = super::return_session::pty_leader_exited(work_pid), if work_pid.is_some() => {},
-                    }
-                }).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {},
+                    _ = read => {},
+                }
                 // Never abort a task which owns a child: clear PGID before reap
                 // so a concurrent signal_request cannot hit a recycled PID.
                 pgids
@@ -3240,7 +3208,6 @@ pub(crate) mod sshd {
                 .activity
                 .clone()
                 .map(|s| (s, policy.grant_id.clone()));
-            let return_session = policy.return_session.take();
             // The client's stdin, to the command. Without this `data()` had
             // nowhere to put it and dropped every byte, so the command read
             // NUL and `ssh node 'cat > f' < file` wrote an empty file with
@@ -3272,10 +3239,7 @@ pub(crate) mod sshd {
                 stdin,
                 abort,
                 // The legacy buffered engine has no abort or child environment input.
-                streaming: self.ctx.exec_streaming
-                    || self.shared_stream
-                    || return_session.is_some(),
-                return_session,
+                streaming: self.ctx.exec_streaming || self.shared_stream,
                 env_vars,
                 pgids: self.channel_pgids.clone(),
             };
@@ -4824,7 +4788,6 @@ pub(crate) mod sshd {
         abort: tokio_util::sync::CancellationToken,
         /// Ordinary device setting; shared sessions always use the abortable engine.
         streaming: bool,
-        return_session: Option<super::ReturnSession>,
         env_vars: Vec<(String, String)>,
         pgids: Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, i32>>>,
     }
@@ -4870,7 +4833,6 @@ pub(crate) mod sshd {
             stdin,
             abort,
             streaming,
-            return_session,
             env_vars,
             pgids,
         } = job;
@@ -4931,7 +4893,6 @@ pub(crate) mod sshd {
                     channel,
                     req,
                     &env_vars,
-                    return_session.as_ref(),
                     stdin,
                     abort,
                     &pgids,
@@ -4940,7 +4901,7 @@ pub(crate) mod sshd {
             }
             #[cfg(not(unix))]
             {
-                let _ = (&env_vars, &pgids, &return_session);
+                let _ = (&env_vars, &pgids);
                 stream_to_channel(&handle, channel, req, stdin, abort).await
             }
         } else {
@@ -5006,7 +4967,6 @@ pub(crate) mod sshd {
         channel: ChannelId,
         req: crate::exec::ExecRequest,
         env_vars: &[(String, String)],
-        return_session: Option<&super::ReturnSession>,
         mut stdin_rx: crate::exec::StdinFeed,
         abort: tokio_util::sync::CancellationToken,
         pgids: &Arc<std::sync::Mutex<std::collections::HashMap<ChannelId, i32>>>,
@@ -5042,9 +5002,6 @@ pub(crate) mod sshd {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
-        if let Some(work) = return_session {
-            work.prepare_child(&mut cmd, &req.run_as);
-        }
         for (k, v) in env_vars {
             cmd.env(k, v);
         }
@@ -5056,9 +5013,6 @@ pub(crate) mod sshd {
                 bytes: 0,
                 error: Some(e),
             };
-        }
-        if let Some(work) = return_session {
-            work.install(&mut cmd);
         }
 
         let started = std::time::Instant::now();
@@ -5074,7 +5028,6 @@ pub(crate) mod sshd {
                 };
             }
         };
-        let work = return_session.map(super::ReturnSession::started);
         let pid = child.id().unwrap_or(0) as libc::pid_t;
         if pid > 0 {
             pgids
@@ -5226,13 +5179,10 @@ pub(crate) mod sshd {
             delivered
         });
 
-        let mut exit_res = super::return_session::while_running(work, async {
-            tokio::select! {
-                res = child.wait() => Some(res),
-                _ = abort.cancelled() => None,
-            }
-        })
-        .await;
+        let mut exit_res = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = abort.cancelled() => None,
+        };
         let cancelled = exit_res.is_none();
         if cancelled {
             pgids
@@ -5589,7 +5539,6 @@ pub struct Grant {
     pub principal_id: Option<String>,
     /// FR-141 — optional server policy override for persistent resumable SSH.
     pub resume_allowed: Option<bool>,
-    return_session: Option<ReturnSession>,
     /// MeshHarbor v7.9.0 — whether this grant authorizes `BulkProtocol::V3`.
     pub bulk_v3_allowed: bool,
     /// MeshHarbor v7.9.0 — bounded server-issued Bulk V3 capability grant.
@@ -5617,7 +5566,6 @@ impl Grant {
         consent_mode: Option<meshharbor_remote_control::models::ConsentMode>,
         session_secs: u64,
         deadline: std::time::Instant,
-        return_session: Option<ReturnSession>,
     ) -> Self {
         Self {
             grant_id,
@@ -5633,7 +5581,6 @@ impl Grant {
             // caller string displayed in activity history.
             principal_id: Some(recipient_user_id.to_hex()),
             resume_allowed: Some(false),
-            return_session,
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
             deadline,
@@ -5996,13 +5943,6 @@ impl std::fmt::Display for GrantRejected {
     }
 }
 
-/// Keep the request handle paired with the WS generation which delivered it.
-/// A weak sender cannot keep a disconnected writer alive or follow a reconnect.
-pub type ReturnContextInput = (
-    meshharbor_remote_control::signaling::ReturnContext,
-    ReturnWorkOutbox,
-);
-
 /// FR-139 — inputs to the shared device-side SSH grant admission gate
 /// ([`admit_grant`]), called by both `signaling.rs` (online WS) and
 /// `p2pctl.rs` (offline P2P).
@@ -6025,7 +5965,6 @@ pub struct SshGrantAdmitInput {
     pub org_id: Option<String>,
     /// FR-141 — immutable server user ID hex for revocation matching.
     pub principal_id: Option<String>,
-    pub return_context: Option<ReturnContextInput>,
     /// FR-141 — whether the server grant permits persistent resumable SSH PTYs.
     /// Must be `Some(true)` to open a grant-backed persistent PTY session.
     pub resume_allowed: Option<bool>,
@@ -6070,31 +6009,10 @@ pub fn admit_grant(
         two_factor_code,
         org_id,
         principal_id,
-        return_context,
         resume_allowed,
         bulk_v3_allowed,
         bulk_v3_grant,
     } = input;
-
-    // Only the online worker can receive a work-session context. Do not
-    // spend a two-factor code on an invalid or mismatched frame.
-    #[cfg(feature = "ssh-server")]
-    let return_session = {
-        if return_context.is_some()
-            && (via_service
-                || !allow_via_service
-                || one_command
-                || bulk_v3_allowed
-                || bulk_v3_grant.is_some()
-                || org_id.as_deref() != Some(agent_cfg.org_runtime_key().as_str()))
-        {
-            return SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other);
-        }
-        match ReturnSession::bind(agent_cfg, &grant_id, return_context) {
-            Ok(bound) => bound,
-            Err(_) => return SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other),
-        }
-    };
 
     // FR-129 — two-factor, checked before the grant is recorded or handed to
     // the service, and only when SSH is on (a refused grant spends no code).
@@ -6178,7 +6096,6 @@ pub fn admit_grant(
                 resume_allowed,
                 bulk_v3_allowed,
                 bulk_v3_grant,
-                return_session,
             ) {
                 Ok(()) => SshGrantAdmitOutcome::Recorded,
                 Err(e) => {
@@ -6203,7 +6120,6 @@ pub fn admit_grant(
             one_command,
             org_id,
             principal_id,
-            return_context,
             resume_allowed,
             bulk_v3_allowed,
             bulk_v3_grant,
@@ -6250,7 +6166,6 @@ mod fr139_ssh_admit_tests {
             two_factor_code: None,
             org_id: None,
             principal_id: None,
-            return_context: None,
             resume_allowed: Some(true),
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
@@ -6381,7 +6296,6 @@ pub fn record_grant_v3(
         resume_allowed,
         bulk_v3_allowed,
         bulk_v3_grant,
-        None,
     )
 }
 
@@ -6402,7 +6316,6 @@ fn record_grant_for_session(
     resume_allowed: Option<bool>,
     bulk_v3_allowed: bool,
     bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
-    return_session: Option<ReturnSession>,
 ) -> Result<(), GrantRejected> {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -6438,7 +6351,6 @@ fn record_grant_for_session(
         org_id,
         principal_id,
         resume_allowed,
-        return_session,
         bulk_v3_allowed,
         bulk_v3_grant,
         deadline: Instant::now() + window,
@@ -7489,132 +7401,6 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ssh_return_context_is_bound_to_one_authenticated_invite_exec() {
-        use super::{SshGrantAdmitInput, SshGrantAdmitOutcome};
-        use meshharbor_remote_control::{
-            models::{ConsentMode, SshGrantRefusal},
-            signaling::ReturnContext,
-        };
-
-        let _lock = grant_test().await;
-        let _slot = exec_slot().await;
-        let (target, line) = client_key(191);
-        let (listed, other) = client_key(192);
-        let mut cfg = cfg_with_mode(vec![other], Some("daemon"));
-        cfg.server_url = "https://work.test/tenant/".into();
-        cfg.ssh_exec_streaming = false;
-        let (work_tx, mut work_rx) = tokio::sync::mpsc::channel(8);
-        let outbox = super::ReturnWorkOutbox::new(&work_tx);
-        let input = || SshGrantAdmitInput {
-            grant_id: "parent-invite".into(),
-            public_key: line.clone(),
-            caller: "recipient".into(),
-            account_mode: "daemon".into(),
-            account: None,
-            expires_at_ms: now_ms() + 30_000,
-            session_secs: 30,
-            consent_mode: Some(ConsentMode::Auto),
-            via_service: false,
-            allow_via_service: true,
-            one_command: false,
-            two_factor_code: None,
-            org_id: Some(cfg.org_runtime_key()),
-            principal_id: Some("recipient-id".into()),
-            resume_allowed: Some(false),
-            return_context: Some((ReturnContext("ab".repeat(32)), outbox.clone())),
-            bulk_v3_allowed: false,
-            bulk_v3_grant: None,
-        };
-        for bad in [
-            SshGrantAdmitInput {
-                via_service: true,
-                ..input()
-            },
-            SshGrantAdmitInput {
-                allow_via_service: false,
-                ..input()
-            },
-            SshGrantAdmitInput {
-                one_command: true,
-                ..input()
-            },
-            SshGrantAdmitInput {
-                org_id: Some("unrelated-enrollment".into()),
-                ..input()
-            },
-            SshGrantAdmitInput {
-                return_context: Some((ReturnContext("AA".repeat(32)), outbox.clone())),
-                ..input()
-            },
-        ] {
-            assert_eq!(
-                super::admit_grant(&cfg, bad),
-                SshGrantAdmitOutcome::Refused(SshGrantRefusal::Other)
-            );
-        }
-        assert_eq!(
-            super::admit_grant(&cfg, input()),
-            SshGrantAdmitOutcome::Recorded
-        );
-        assert!(super::take_grant_for(target.public_key(), "wrong-org").is_none());
-        let unrelated = connect(serve_one(&cfg).await, listed).await;
-        let parent = connect(serve_one(&cfg).await, target).await;
-        assert!(
-            work_rx.try_recv().is_err(),
-            "auth must not start a work lease"
-        );
-        for (session, expected) in [
-            (&unrelated, "|".to_string()),
-            (
-                &parent,
-                format!("{}|https://work.test/tenant", "ab".repeat(32)),
-            ),
-            (&parent, "|".to_string()),
-        ] {
-            let mut ch = session.channel_open_session().await.unwrap();
-            for name in ["MESHHARBOR_RETURN_CONTEXT", "MESHHARBOR_RETURN_SERVER"] {
-                ch.set_env(true, name, "spoof").await.unwrap();
-                assert!(matches!(ch.wait().await, Some(russh::ChannelMsg::Failure)));
-            }
-            ch.exec(
-                true,
-                r#"printf '%s|%s' "$MESHHARBOR_RETURN_CONTEXT" "$MESHHARBOR_RETURN_SERVER""#,
-            )
-            .await
-            .unwrap();
-            let mut out = Vec::new();
-            let mut exit = None;
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(msg) = ch.wait().await {
-                    match msg {
-                        russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                        russh::ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-                        _ => {}
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(exit, Some(0));
-            assert!(
-                out == expected.as_bytes(),
-                "unexpected SSH work environment"
-            );
-            if expected != "|" {
-                // No writer ran during this short command. The close must
-                // supersede its queued activation, even on a full queue.
-                assert!(
-                    matches!(outbox.dispatch(&work_rx.try_recv().unwrap(), std::convert::identity),
-                    Some(meshharbor_remote_control::signaling::ClientMsg::ReturnWork { grant_id, active: false })
-                    if grant_id == "parent-invite")
-                );
-            }
-            assert!(work_rx.try_recv().is_err());
-        }
-    }
-
     /// A grant admits its key, and admits it exactly once. Without single-use,
     /// a captured public key would be a standing credential for the whole
     /// grant lifetime.
@@ -7797,7 +7583,6 @@ mod tests {
             org_id: None,
             principal_id: None,
             resume_allowed: None,
-            return_session: None,
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -7806,37 +7591,6 @@ mod tests {
 
     fn test_peer() -> std::net::SocketAddr {
         "100.64.0.9:55555".parse().unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ssh_return_context_preserves_named_account_consent_and_disables_resume() {
-        use meshharbor_remote_control::signaling::ReturnContext;
-        let mut cfg = cfg_with(vec![]);
-        cfg.server_url = "https://work.test".into();
-        let (tx, _) = tokio::sync::mpsc::channel(1);
-        for (user, permitted) in [("work", true), ("another", false)] {
-            let mut grant = test_grant(None, 60);
-            grant.account_mode = "named".into();
-            grant.account = Some("work".into());
-            grant.resume_allowed = Some(true);
-            grant.return_session = super::ReturnSession::bind(
-                &cfg,
-                &grant.grant_id,
-                Some((
-                    ReturnContext("aa".repeat(32)),
-                    super::ReturnWorkOutbox::new(&tx),
-                )),
-            )
-            .unwrap();
-            let mut policy =
-                super::sshd::ResolvedSessionPolicy::from_grant(grant, test_peer(), true);
-            policy.apply_requested_user(user, true);
-            assert_eq!(policy.run_as.is_ok(), permitted);
-            assert_eq!(policy.consent_sentinel.as_deref(), Some("g-1"));
-            assert_eq!(policy.resume_allowed, Some(false));
-            assert!(policy.return_session.is_some());
-        }
     }
 
     /// Only an explicit `Auto` skips the prompt. Everything else — including a

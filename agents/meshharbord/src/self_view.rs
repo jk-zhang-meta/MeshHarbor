@@ -375,7 +375,7 @@ impl SelfView {
     pub async fn devices(&self, org: &str, query: &DevicesQuery) -> Response {
         const VERB: &str = "devices";
         let started = Instant::now();
-        let params = match query_params(query) {
+        let mut params = match query_params(query) {
             Ok(p) => p,
             Err(e) => return e.into_response(),
         };
@@ -383,6 +383,14 @@ impl SelfView {
             Ok(t) => t,
             Err(e) => return e.into_response(),
         };
+        if target.primary {
+            // MeshHarbor v7.20 — opt into server-unified cross-account received
+            // shares and `facets.shared` on `/api/agent/self/devices`. Older
+            // v7.19 servers ignore unknown query params; older v7.19 daemons
+            // omit this so a v7.20 server stays wire-compatible with pre-v7.20
+            // Desktop companions.
+            params.push(("include_shared", "1".to_string()));
+        }
         let key = (VERB, target.label.clone(), canonical(&params));
         let label = target.label.clone();
         let resp = self
@@ -1288,6 +1296,7 @@ fn facets_from_server(f: DeviceListFacets) -> DeviceListFacetsLite {
         guest,
         invited,
         ephemeral,
+        shared,
         vpn_nodes,
         vpn_exits,
         vpn_entries,
@@ -1311,6 +1320,7 @@ fn facets_from_server(f: DeviceListFacets) -> DeviceListFacetsLite {
         guest,
         invited,
         ephemeral,
+        shared,
         vpn_nodes,
         vpn_exits,
         vpn_entries,
@@ -1391,6 +1401,11 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         reachable,
         ephemeral,
         is_guest,
+        is_shared,
+        share_id,
+        share_owner,
+        share_ssh,
+        share_account,
         invite,
         is_self,
         public_ip,
@@ -1432,6 +1447,11 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         reachable,
         ephemeral,
         is_guest,
+        is_shared,
+        share_id,
+        share_owner,
+        share_ssh,
+        share_account,
         invite: invite.map(|w| DeviceInviteWindow {
             joined_at: w.joined_at,
             access_until: w.access_until,
@@ -1497,6 +1517,11 @@ mod tests {
             reachable: true,
             ephemeral: true,
             is_guest: true,
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_ssh: false,
+            share_account: None,
             invite: Some(meshharbor_remote_control::models::InviteWindow {
                 joined_at: "2026-09-20T09:00:00Z".into(),
                 access_until: "2026-10-20T09:00:00Z".into(),
@@ -1553,6 +1578,11 @@ mod tests {
                 reachable: true,
                 ephemeral: true,
                 is_guest: true,
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_ssh: false,
+                share_account: None,
                 invite: Some(DeviceInviteWindow {
                     joined_at: "2026-09-20T09:00:00Z".into(),
                     access_until: "2026-10-20T09:00:00Z".into(),
@@ -1606,6 +1636,7 @@ mod tests {
                 guest: 0,
                 management_devices: 0,
                 ephemeral: 1,
+                shared: Some(0),
                 vpn_nodes: 3,
                 vpn_exits: 2,
                 vpn_entries: 1,
@@ -2093,7 +2124,7 @@ mod tests {
         let first = head.lines().next().unwrap();
         assert_eq!(
             first,
-            "GET /api/agent/self/devices?page=2&per_page=10&q=Kilo+box&sort=name&dir=desc&presence=online&access=owned&os=linux&role=vpn&tag=prod HTTP/1.1"
+            "GET /api/agent/self/devices?page=2&per_page=10&q=Kilo+box&sort=name&dir=desc&presence=online&access=owned&os=linux&role=vpn&tag=prod&include_shared=1 HTTP/1.1"
         );
         let lower = head.to_ascii_lowercase();
         assert!(

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Real loopback HTTP + isolated Mongo grant lifecycle; no agent or production host.
 mod managed;
-mod return_access;
 
 use crate::fixtures::test_app::TestApp;
 use meshharbor_db::models::{AccountApprovalState, DeviceShareGrant};
@@ -1388,6 +1387,131 @@ async fn shared_ssh_fixture() -> Fixture {
     .unwrap();
     f
 }
+async fn enroll_recipient_origin(f: &Fixture, name: &str) -> (ObjectId, ObjectId, String) {
+    let origin_tenant = f
+        .app
+        .state
+        .tenants
+        .create(
+            format!("Recipient Org {name}"),
+            format!("recipient-org-{}", ObjectId::new()),
+            f.recipient.id,
+        )
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let et: Value = f
+        .app
+        .auth_post(
+            &format!("/api/tenant/{origin_tenant}/agent/enroll-token"),
+            &f.recipient.token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ej: Value = f
+        .app
+        .client
+        .post(f.app.url("/api/agent/enroll"))
+        .json(&json!({
+            "enrollment_token": et["enrollment_token"].as_str().unwrap(),
+            "machine_id": format!("machine-{}", ObjectId::new()),
+            "machine_name": name,
+            "os": "linux",
+            "agent_version": "7.20.0",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let origin_agent = ObjectId::parse_str(ej["agent_id"].as_str().unwrap()).unwrap();
+    let origin_token = ej["agent_token"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE agents \
+         SET status = 'online', ssh_policy = ssh_policy || '{\"can_originate\":true}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(origin_agent)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    (origin_tenant, origin_agent, origin_token)
+}
+
+async fn request_unified_shared_ssh_with_cap(
+    f: &Fixture,
+    origin_tenant: ObjectId,
+    origin_agent: ObjectId,
+    target: &str,
+    public_key: &str,
+    session_secs: u64,
+    supports_shared_bridge: bool,
+) -> meshharbor_remote_control::signaling::ServerMsg {
+    use meshharbor_core::{AgentMsgHandler, AgentSocketLifecycle};
+    use meshharbor_remote_control::signaling::ClientMsg;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let ctx = meshharbor_core::AgentCtx {
+        conn_id: format!("origin-ssh-{}", ObjectId::new()),
+        agent_id: origin_agent,
+        tenant_id: origin_tenant,
+        owner_user_id: f.recipient.id,
+        agent_version: "7.20.0".into(),
+        os: OsKind::Linux,
+        dialed_tid: None,
+        conn_established_ms: 0,
+        tx,
+        resume: Default::default(),
+    };
+    let handler = meshharbor_mod_network::agent_socket::NetworkAgentSocket::new(
+        f.app.state.modules.network.as_ref().unwrap().clone(),
+    );
+    handler.hello(&ctx).await;
+    let reply = handler
+        .handle(
+            &ctx,
+            ClientMsg::SshRequest {
+                request_id: format!("req-{}", ObjectId::new()),
+                target: target.to_string(),
+                public_key: public_key.to_string(),
+                session_secs,
+                two_factor_code: None,
+                supports_shared_bridge,
+            },
+        )
+        .await;
+    assert!(reply.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("SshResponse must arrive")
+        .expect("origin channel stayed open")
+}
+
+async fn request_unified_shared_ssh(
+    f: &Fixture,
+    origin_tenant: ObjectId,
+    origin_agent: ObjectId,
+    target: &str,
+    public_key: &str,
+    session_secs: u64,
+) -> meshharbor_remote_control::signaling::ServerMsg {
+    request_unified_shared_ssh_with_cap(
+        f,
+        origin_tenant,
+        origin_agent,
+        target,
+        public_key,
+        session_secs,
+        true,
+    )
+    .await
+}
+
 async fn shared_ssh_start(
     f: &Fixture,
 ) -> (
@@ -1404,6 +1528,7 @@ async fn shared_ssh_start(
     use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let grant = create(f).await["id"].as_str().unwrap().to_owned();
+    let (origin_tenant, origin_agent, _) = enroll_recipient_origin(f, "recipient-laptop").await;
     let (tx, _, mut target) = f
         .app
         .state
@@ -1421,18 +1546,43 @@ async fn shared_ssh_start(
             false,
             false,
         );
+    let pubkey = shared_ssh_public_key();
+    let bridge = match request_unified_shared_ssh(
+        f,
+        origin_tenant,
+        origin_agent,
+        "One shared box",
+        &pubkey,
+        30,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: Some(b),
+            error: None,
+            host_pubkey: Some(hp),
+            ..
+        } => {
+            assert_eq!(hp, pubkey);
+            b
+        }
+        other => panic!("expected shared_bridge SshResponse, got {other:?}"),
+    };
+    assert_eq!(bridge.share_id, grant);
+    assert_eq!(bridge.device_id, f.device.to_hex());
+    assert_eq!(bridge.account, "alice");
     let mut url = reqwest::Url::parse(&format!(
         "ws://{}/api/device-shares/{grant}/ssh/ws",
         f.app.addr
     ))
     .unwrap();
     url.query_pairs_mut()
-        .append_pair("public_key", &shared_ssh_public_key())
+        .append_pair("public_key", &pubkey)
         .append_pair("session_secs", "30");
     let mut request = url.as_str().into_client_request().unwrap();
     request.headers_mut().insert(
         "Authorization",
-        format!("Bearer {}", f.recipient.token).parse().unwrap(),
+        format!("Bearer {}", bridge.token).parse().unwrap(),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let (sid, setup) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
@@ -1519,7 +1669,31 @@ async fn shared_ssh_next(ws: &mut SharedSshWs) -> meshharbor_remote_control::sig
 async fn device_share_shared_ssh_metadata_caps_and_bearer_only_recipient_boundary() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let f = shared_ssh_fixture().await;
-    let grant = create(&f).await["id"].as_str().unwrap().to_owned();
+    let grant_id = ObjectId::new();
+    let now = now_ms_truncated();
+    let perms_json = serde_json::to_value(meshharbor_db::models::DeviceSharePermissions {
+        ssh: true,
+        ..Default::default()
+    })
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account, trusted_share) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, 'alice', TRUE)",
+    )
+    .bind(grant_id)
+    .bind(f.device)
+    .bind(f.tenant)
+    .bind(f.owner.id)
+    .bind(f.recipient.id)
+    .bind(&perms_json)
+    .bind(now)
+    .bind(from_millis(now.timestamp_millis() + 300_000))
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    let grant = grant_id.to_hex();
     let _registered = f
         .app
         .state
@@ -1611,41 +1785,134 @@ async fn device_share_shared_ssh_metadata_caps_and_bearer_only_recipient_boundar
         .insert("Origin", "https://unrelated.example.test".parse().unwrap());
     let denied = tokio_tungstenite::connect_async(request).await.unwrap_err();
     assert!(
-        matches!(denied,tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16()==401)
+        matches!(denied, tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 401)
     );
-    // A valid bearer removes the cookie-only/CSWSH refusal, but must still
-    // take the SAME recipient-bound PDP before any WebSocket upgrade.
-    let mut outsider_request = url.as_str().into_client_request().unwrap();
-    outsider_request.headers_mut().insert(
+    // General account access JWTs (both recipient and outsider) MUST be rejected on
+    // `/api/device-shares/{id}/ssh/ws` — only single-use key-bound bridge tickets minted
+    // through an enrolled daemon's `ClientMsg::SshRequest` are accepted.
+    for general_token in [&f.recipient.token, &f.outsider.token] {
+        let mut req = url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {general_token}").parse().unwrap(),
+        );
+        let denied = tokio_tungstenite::connect_async(req).await.unwrap_err();
+        assert!(
+            matches!(denied, tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 401),
+            "general account JWT must never authenticate /ssh/ws"
+        );
+    }
+    // Legacy v7.19 origin (supports_shared_bridge=false) gets an explicit
+    // upgrade error instead of an unusable empty bridge response!
+    let (origin_tenant, origin_agent, _) = enroll_recipient_origin(&f, "bridge-check").await;
+    let pubkey = shared_ssh_public_key();
+    match request_unified_shared_ssh_with_cap(
+        &f,
+        origin_tenant,
+        origin_agent,
+        &grant,
+        &pubkey,
+        30,
+        false,
+    )
+    .await
+    {
+        meshharbor_remote_control::signaling::ServerMsg::SshResponse {
+            shared_bridge: None,
+            error: Some(err),
+            ..
+        } => assert!(
+            err.contains("v7.20+"),
+            "legacy origin must receive explicit upgrade error, got: {err}"
+        ),
+        other => panic!("expected explicit upgrade error for legacy origin, got {other:?}"),
+    }
+
+    // Mint a real single-use bridge ticket with an over-ceiling session_secs (99999)
+    // and verify key-binding, share-binding, clamped redemption, and single-use replay rejection.
+    let bridge = match request_unified_shared_ssh(
+        &f,
+        origin_tenant,
+        origin_agent,
+        &grant,
+        &pubkey,
+        99_999,
+    )
+    .await
+    {
+        meshharbor_remote_control::signaling::ServerMsg::SshResponse {
+            shared_bridge: Some(b),
+            error: None,
+            ..
+        } => b,
+        other => panic!("expected bridge ticket, got {other:?}"),
+    };
+    // Wrong share path -> 403
+    let mut wrong_share_url = url.clone();
+    wrong_share_url.set_path(&format!("/api/device-shares/{missing_grant}/ssh/ws"));
+    let mut wrong_share_req = wrong_share_url.as_str().into_client_request().unwrap();
+    wrong_share_req.headers_mut().insert(
         "Authorization",
-        format!("Bearer {}", f.outsider.token).parse().unwrap(),
+        format!("Bearer {}", bridge.token).parse().unwrap(),
     );
-    let denied = tokio_tungstenite::connect_async(outsider_request)
+    let err = tokio_tungstenite::connect_async(wrong_share_req)
         .await
         .unwrap_err();
-    let tokio_tungstenite::tungstenite::Error::Http(denied) = denied else {
-        panic!("expected the non-recipient WebSocket handshake to fail at HTTP authorization");
-    };
-    assert_eq!(denied.status().as_u16(), 404);
-    assert_eq!(denied.body().as_deref(), Some(hidden_body.as_ref()));
-    let mut absent_url = url.clone();
-    absent_url.set_path(&format!("/api/device-shares/{missing_grant}/ssh/ws"));
-    let mut absent_request = absent_url.as_str().into_client_request().unwrap();
-    absent_request.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {}", f.outsider.token).parse().unwrap(),
+    assert!(
+        matches!(err, tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 403),
+        "bridge ticket bound to share A must fail on share B"
     );
-    let absent = tokio_tungstenite::connect_async(absent_request)
+    // Wrong public_key -> 403
+    let other_key = {
+        use base64::Engine;
+        let mut b = vec![];
+        b.extend_from_slice(&11u32.to_be_bytes());
+        b.extend_from_slice(b"ssh-ed25519");
+        b.extend_from_slice(&32u32.to_be_bytes());
+        b.extend_from_slice(&[9u8; 32]);
+        format!("ssh-ed25519 {}", base64::engine::general_purpose::STANDARD.encode(b))
+    };
+    let mut wrong_key_url = reqwest::Url::parse(&format!(
+        "ws://{}/api/device-shares/{grant}/ssh/ws",
+        f.app.addr
+    ))
+    .unwrap();
+    wrong_key_url
+        .query_pairs_mut()
+        .append_pair("public_key", &other_key);
+    let mut wrong_key_req = wrong_key_url.as_str().into_client_request().unwrap();
+    wrong_key_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", bridge.token).parse().unwrap(),
+    );
+    let err = tokio_tungstenite::connect_async(wrong_key_req)
         .await
         .unwrap_err();
-    let tokio_tungstenite::tungstenite::Error::Http(absent) = absent else {
-        panic!("expected a missing-grant WebSocket handshake to fail at HTTP authorization");
-    };
-    assert_eq!(absent.status().as_u16(), 404);
-    assert_eq!(
-        absent.body(),
-        denied.body(),
-        "WebSocket rejection must not reveal grant existence"
+    assert!(
+        matches!(err, tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 403),
+        "bridge ticket bound to pubkey A must fail with pubkey B"
+    );
+    // First valid redemption succeeds even if caller passes unclamped session_secs=99999,
+    // and second redemption (replay) is rejected with 401!
+    let mut clamped_url = url.clone();
+    clamped_url.query_pairs_mut().append_pair("session_secs", "99999");
+    let mut ok_req = clamped_url.as_str().into_client_request().unwrap();
+    ok_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", bridge.token).parse().unwrap(),
+    );
+    let (_ws_ok, _) = tokio_tungstenite::connect_async(ok_req).await.unwrap();
+    let mut replay_req = url.as_str().into_client_request().unwrap();
+    replay_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", bridge.token).parse().unwrap(),
+    );
+    let replay_err = tokio_tungstenite::connect_async(replay_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(replay_err, tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16() == 401),
+        "single-use bridge ticket must reject replay"
     );
     sqlx::query(
         "UPDATE agents \
@@ -1834,1316 +2101,402 @@ async fn device_share_shared_ssh_live_revoke_stops_scope_and_lease_echo() {
     );
 }
 
-// Native shared-SSH authentication: real HTTP/Mongo + existing real WS fixture.
-async fn native_ssh_login(
-    f: &Fixture,
-    username: &str,
-    password: &str,
-    grant: &str,
-) -> reqwest::Response {
-    let email = if username.contains('@') {
-        username.to_owned()
-    } else {
-        format!("{username}@share.example.test")
-    };
-    f.app
-        .client
-        .post(f.app.url("/api/auth/native/share-ssh/login"))
-        .json(&json!({"email":email,"password":password,"share_grant_id":grant}))
-        .send()
-        .await
-        .unwrap()
-}
-/// Browser approval authenticates only this SSH request, never the CLI as an
-/// account. This first slice uses real HTTP/isolated Mongo, without a live agent,
-/// WebSocket or SSH process. Every identity and proof belongs to this fixture.
+/// Unified v7.20.0 shared-device discovery: `/api/agent/self/devices` projects
+/// active received cross-account shares for live, non-contained permanent
+/// devices (with `?access=shared` and strict field isolation) and hides them
+/// completely from contained, guest, and ephemeral callers.
 #[tokio::test]
-async fn browser_shared_ssh_authorization_requires_approval_and_never_yields_account_token() {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let f = fixture_with_settings(|s| {
-        s.auth.native_share_ssh_authorization_enabled = true;
-    })
-    .await;
-    // Authorization cannot override default-off org/device SSH policy. Only
-    // this synthetic HTTP fixture permits SSH; it still has no live agent.
+async fn agent_self_devices_projects_received_shares_with_strict_isolation_and_containment() {
+    let f = shared_ssh_fixture().await;
+    // Populate sensitive sharer fields that MUST NEVER leak into the recipient's device listing.
     sqlx::query(
-        "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
+        "UPDATE agents \
+         SET tags = $1, public_ip = '203.0.113.42', physical_public_ip = '198.51.100.77' \
+         WHERE id = $2",
     )
-    .bind(f.tenant)
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE agents SET ssh_policy = ssh_policy || '{\"mode\":\"on\"}'::jsonb WHERE id = $1",
-    )
+    .bind(vec!["sharer-secret-tag".to_string()])
     .bind(f.device)
     .execute(f.app.db.pool())
     .await
     .unwrap();
-    let share = create(&f).await["id"].as_str().unwrap().to_owned();
-    let public_key = shared_ssh_public_key();
-    let verifier = "x17-synthetic-device-proof-verifier-012345678901234567890123456789";
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-    let started = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations"))
-        .json(&json!({
-            "share_grant_id": share,
-            "public_key": public_key,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "session_secs": 60,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        started.status().as_u16(),
-        201,
-        "a native SSH request must provide an explicit browser-approval flow"
-    );
-    assert!(
-        started
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let started: Value = started.json().await.unwrap();
-    assert!(started.get("access_token").is_none());
-    assert!(started.get("refresh_token").is_none());
-    let authorization = started["authorization_id"].as_str().unwrap();
-    let user_code = started["user_code"].as_str().unwrap();
-    let device_code = started["device_code"].as_str().unwrap();
-    let verification_uri = started["verification_uri"].as_str().unwrap();
-    assert!(!authorization.is_empty() && !user_code.is_empty() && !device_code.is_empty());
-    assert!(started["expires_in"].as_u64().is_some_and(|n| n > 0));
-    assert!(started["interval"].as_u64().is_some_and(|n| n > 0));
-    let approval_url = reqwest::Url::parse(verification_uri).unwrap();
-    let frontend = reqwest::Url::parse(&f.app.settings.app.frontend_url).unwrap();
-    assert_eq!(approval_url.origin(), frontend.origin());
-    assert!(approval_url.username().is_empty() && approval_url.password().is_none());
-    assert!(approval_url.query().is_none() && approval_url.fragment().is_none());
-    for secret in [user_code, device_code, verifier] {
-        assert!(
-            !verification_uri.contains(secret),
-            "approval URL must carry no proof or code"
-        );
-    }
-
-    let exchange_body = json!({"device_code": device_code, "code_verifier": verifier});
-    let exchange = || {
-        f.app
-            .client
-            .post(f.app.url("/api/native/share-ssh/authorizations/exchange"))
-            .json(&exchange_body)
-    };
-    let pending = exchange().send().await.unwrap();
-    assert_eq!(pending.status().as_u16(), 409);
-    assert!(
-        pending
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let pending: Value = pending.json().await.unwrap();
-    assert_eq!(pending["error"], "authorization_pending");
-    for field in ["grant", "access_token", "refresh_token"] {
-        assert!(
-            pending.get(field).is_none(),
-            "unapproved exchange must return no credential"
-        );
-    }
-
-    let decision_url = f.app.url(&format!(
-        "/api/native/share-ssh/authorizations/{authorization}/decision"
-    ));
-    let preview = browser_ssh_preview(&f, authorization, user_code).await;
-    let decision = json!({"user_code": user_code, "approve": true,
-        "expected_scope_revision": preview["scope_revision"]});
-    let trusted_origin = frontend.origin().ascii_serialization();
-    // A real recipient cookie is necessary; it is not enough for an arbitrary
-    // signed-in account or a foreign origin to submit the approval form.
-    for (token, origin) in [
-        (f.outsider.token.as_str(), trusted_origin.as_str()),
-        (
-            f.recipient.token.as_str(),
-            "https://x17-untrusted-origin.example.invalid",
-        ),
-    ] {
-        let denied = f
-            .app
-            .client
-            .post(&decision_url)
-            .header("Cookie", format!("access_token={token}"))
-            .header("Origin", origin)
-            .json(&decision)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(denied.status().as_u16(), 403);
-    }
-    let still_pending = exchange().send().await.unwrap();
-    assert_eq!(still_pending.status().as_u16(), 409);
-    assert_eq!(
-        still_pending.json::<Value>().await.unwrap()["error"],
-        "authorization_pending"
-    );
-    let approved = f
-        .app
-        .client
-        .post(&decision_url)
-        .header("Cookie", format!("access_token={}", f.recipient.token))
-        .header("Origin", &trusted_origin)
-        .json(&decision)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(approved.status().as_u16(), 200);
-    assert!(
-        approved
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    assert_eq!(
-        approved.json::<Value>().await.unwrap()["status"],
-        "approved"
-    );
-
-    let exchanged = exchange().send().await.unwrap();
-    assert_eq!(exchanged.status().as_u16(), 200);
-    assert!(
-        exchanged
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let exchanged: Value = exchanged.json().await.unwrap();
-    assert!(exchanged.get("access_token").is_none());
-    assert!(exchanged.get("refresh_token").is_none());
-    let grant = exchanged["grant"].as_str().unwrap();
-    assert!(!grant.is_empty());
-    assert!(!verification_uri.contains(grant));
-    assert!(exchanged["expires_in"].as_u64().is_some_and(|n| n > 0));
-    assert_eq!(
-        exchanged["scope"],
-        json!({
-            "operation": "ssh",
-            "share_grant_id": share,
-            "device_id": f.device.to_hex(),
-            "recipient_user_id": f.recipient.id.to_hex(),
-            "public_key": public_key,
-            "session_secs": 60,
-        }),
-        "only the approved recipient/share/device/key/SSH request may be delegated"
-    );
-    assert_eq!(
-        f.app
-            .auth_get("/api/auth/me", &f.recipient.token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200,
-        "positive control: the ordinary account endpoint exists and accepts the recipient"
-    );
-    assert_eq!(
-        f.app
-            .auth_get("/api/auth/me", grant)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401,
-        "a browser-approved SSH grant must never authenticate the CLI as an account"
-    );
-}
-
-#[tokio::test]
-async fn browser_shared_ssh_anonymous_start_limits_each_share_across_clients() {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let f = fixture_with_settings(|s| {
-        // Only this isolated HTTP app trusts its loopback test proxy. Each XFF
-        // address below represents a different client observed by that proxy.
-        s.app.business_trusted_proxy_cidrs = vec!["127.0.0.1/32".into()];
-        s.app.rate_limit_trusted_hops = 0;
-        s.auth.native_share_ssh_authorization_enabled = true;
+    let grant_id = ObjectId::new();
+    let now = now_ms_truncated();
+    let perms_json = serde_json::to_value(meshharbor_db::models::DeviceSharePermissions {
+        ssh: true,
+        ..Default::default()
     })
-    .await;
-    let mut shares = Vec::new();
-    for recipient in [f.recipient.id, f.outsider.id] {
-        let mut body = create_body(&f);
-        body["recipient_user_id"] = json!(recipient.to_hex());
-        let created = f
-            .app
-            .auth_post("/api/device-shares", &f.owner.token)
-            .header("X-Forwarded-For", "192.0.2.250")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(created.status().as_u16(), 200);
-        let created: Value = created.json().await.unwrap();
-        shares.push(created["id"].as_str().unwrap().to_owned());
-    }
-    assert_ne!(shares[0], shares[1]);
-    let verifier = "x17-synthetic-share-rate-verifier-012345678901234567890123456789";
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-    let url = f.app.url("/api/native/share-ssh/authorizations");
-    let mut body = json!({
-        "share_grant_id": shares[0],
-        "public_key": shared_ssh_public_key(),
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-        "session_secs": 60,
-    });
-    for client in 1..=8 {
-        let started = f
-            .app
-            .client
-            .post(&url)
-            .header("X-Forwarded-For", format!("192.0.2.{client}"))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(started.status().as_u16(), 201, "client {client}");
-    }
-    let limited = f
-        .app
-        .client
-        .post(&url)
-        .header("X-Forwarded-For", "192.0.2.9")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    body["share_grant_id"] = json!(shares[1]);
-    let other_share = f
-        .app
-        .client
-        .post(&url)
-        .header("X-Forwarded-For", "192.0.2.9")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    // Ten starts remain below the global 64 slots, and this ninth client has
-    // made only two: rejecting the first share must be a share-specific limit.
-    assert_eq!(other_share.status().as_u16(), 201);
-    assert_eq!(limited.status().as_u16(), 429);
-}
-
-#[tokio::test]
-async fn browser_shared_ssh_anonymous_start_does_not_enumerate_existing_or_unknown_shares() {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let f = fixture_with_settings(|s| {
-        s.app.business_trusted_proxy_cidrs = vec!["127.0.0.1/32".into()];
-        s.app.rate_limit_trusted_hops = 0;
-        s.auth.native_share_ssh_authorization_enabled = true;
-    })
-    .await;
-    let created = f
-        .app
-        .auth_post("/api/device-shares", &f.owner.token)
-        .header("X-Forwarded-For", "192.0.2.250")
-        .json(&create_body(&f))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status().as_u16(), 200);
-    let created: Value = created.json().await.unwrap();
-    let existing = created["id"].as_str().unwrap().to_owned();
-    let unknown_id = ObjectId::new();
-    let unknown_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_share_grants WHERE id = $1)")
-            .bind(unknown_id)
-            .fetch_one(f.app.db.pool())
-            .await
-            .unwrap();
-    assert!(!unknown_exists);
-    let verifier = "x17-synthetic-share-enumeration-verifier-012345678901234567890123456789";
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-    let url = f.app.url("/api/native/share-ssh/authorizations");
-    let verification_uri = format!(
-        "{}/native/share-ssh/approve",
-        f.app.settings.app.frontend_url.trim_end_matches('/')
-    );
-    let mut successful_shapes = Vec::new();
-    let mut limited_shapes = Vec::new();
-    // Each of the eighteen requests has a distinct client IP; only sixteen
-    // reserve slots. Neither the per-client 8 nor global 64 limit is reached.
-    for (network, share) in [("192.0.2", existing), ("198.51.100", unknown_id.to_hex())] {
-        for client in 1..=9 {
-            let response = f
-                .app
-                .client
-                .post(&url)
-                .header("X-Forwarded-For", format!("{network}.{client}"))
-                .json(&json!({
-                    "share_grant_id": share,
-                    "public_key": shared_ssh_public_key(),
-                    "code_challenge": challenge,
-                    "code_challenge_method": "S256",
-                    "session_secs": 60,
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status().as_u16(),
-                if client <= 8 { 201 } else { 429 }
-            );
-            let headers = response.headers();
-            assert_eq!(headers.get("content-type").unwrap(), "application/json");
-            assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-            assert_eq!(headers.get("pragma").unwrap(), "no-cache");
-            assert_eq!(
-                headers.get("retry-after").and_then(|v| v.to_str().ok()),
-                if client <= 8 { None } else { Some("300") }
-            );
-            for header in ["set-cookie", "location", "www-authenticate"] {
-                assert!(headers.get_all(header).iter().next().is_none());
-            }
-            let header_shape: Vec<_> = ["content-type", "cache-control", "pragma", "retry-after"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        headers
-                            .get_all(name)
-                            .iter()
-                            .map(|value| value.to_str().unwrap().to_owned())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            let mut body: Value = response.json().await.unwrap();
-            if client <= 8 {
-                // An exact field allowlist excludes recipient/owner, device,
-                // OS account, policy, grant and account-token metadata.
-                let mut keys: Vec<_> = body
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                keys.sort_unstable();
-                assert_eq!(
-                    keys,
-                    [
-                        "authorization_id",
-                        "device_code",
-                        "expires_in",
-                        "interval",
-                        "user_code",
-                        "verification_uri"
-                    ]
-                );
-                assert!(ObjectId::parse_str(body["authorization_id"].as_str().unwrap()).is_ok());
-                assert_ne!(body["authorization_id"].as_str().unwrap(), share);
-                assert_eq!(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(body["device_code"].as_str().unwrap())
-                        .unwrap()
-                        .len(),
-                    32
-                );
-                assert_eq!(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(body["user_code"].as_str().unwrap())
-                        .unwrap()
-                        .len(),
-                    9
-                );
-                assert_eq!(body["verification_uri"], verification_uri);
-                assert_eq!(body["expires_in"], 300);
-                assert_eq!(body["interval"], 1);
-                // Compare response shapes without printing synthetic codes.
-                for field in ["authorization_id", "device_code", "user_code"] {
-                    body[field] = json!("<opaque>");
-                }
-                successful_shapes.push((body, header_shape));
-            } else {
-                assert_eq!(body, json!({"error": "authorization_rate_limited"}));
-                limited_shapes.push((body, header_shape));
-            }
-        }
-    }
-    assert_eq!(successful_shapes.len(), 16);
-    assert!(
-        successful_shapes
-            .iter()
-            .all(|shape| shape == &successful_shapes[0])
-    );
-    assert_eq!(limited_shapes.len(), 2);
-    assert_eq!(limited_shapes[0], limited_shapes[1]);
-}
-
-async fn assert_browser_ssh_request_pending(f: &Fixture, device_code: &str, verifier: &str) {
-    let response = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations/exchange"))
-        .json(&json!({"device_code": device_code, "code_verifier": verifier}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 409);
-    assert!(
-        response
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body, json!({"error": "authorization_pending"}));
-}
-
-#[tokio::test]
-async fn browser_shared_ssh_preview_requires_recipient_and_binds_explicit_decision_to_scope() {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let f = shared_ssh_fixture().await;
-    let mut share_body = create_body(&f);
-    // Keep the share lifetime longer than both the pending request and session,
-    // so the displayed request expiry and session maximum are distinct facts.
-    share_body["expires_in_secs"] = json!(3600);
-    let created = f
-        .app
-        .auth_post("/api/device-shares", &f.owner.token)
-        .json(&share_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status().as_u16(), 200);
-    let created: Value = created.json().await.unwrap();
-    let share = created["id"].as_str().unwrap();
-    let verifier = "x17-synthetic-scope-preview-verifier-012345678901234567890123456789";
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-    let before_start = now_ms_truncated().timestamp_millis();
-    let started = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations"))
-        .json(&json!({
-            "share_grant_id": share,
-            "public_key": shared_ssh_public_key(),
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "session_secs": 90,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(started.status().as_u16(), 201);
-    let started: Value = started.json().await.unwrap();
-    let after_start = now_ms_truncated().timestamp_millis();
-    let authorization = started["authorization_id"].as_str().unwrap();
-    let user_code = started["user_code"].as_str().unwrap();
-    let device_code = started["device_code"].as_str().unwrap();
-    let base = format!("/api/native/share-ssh/authorizations/{authorization}");
-    let origin = reqwest::Url::parse(&f.app.settings.app.frontend_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let preview = f
-        .app
-        .client
-        .post(f.app.url(&format!("{base}/preview")))
-        .header("Cookie", format!("access_token={}", f.recipient.token))
-        .header("Origin", &origin)
-        .json(&json!({"user_code": user_code}))
-        .send()
-        .await
-        .unwrap();
-    // This is the first new behavior: the current backend returns HTTP 404.
-    assert_eq!(preview.status().as_u16(), 200);
-    assert_eq!(preview.headers().get("cache-control").unwrap(), "no-store");
-    assert!(
-        preview
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let preview: Value = preview.json().await.unwrap();
-    // Values come from the fixture's actual user, device, share and request,
-    // never from a scope object supplied in the preview/decision JSON.
-    assert_eq!(preview["authorization_id"], authorization);
-    assert_eq!(preview["recipient"]["id"], f.recipient.id.to_hex());
-    assert_eq!(preview["recipient"]["username"], "share_recipient");
-    assert_eq!(preview["recipient"]["display_name"], "share_recipient");
-    assert_eq!(preview["device"]["id"], f.device.to_hex());
-    assert_eq!(preview["device"]["name"], "One shared box");
-    assert_eq!(preview["device"]["os"], "linux");
-    assert_eq!(preview["ssh_account"], "alice");
-    assert_eq!(preview["session_secs"], 90);
-    let expiry = preview["request_expires_at_ms"].as_i64().unwrap();
-    assert!((before_start + 300_000..=after_start + 300_000).contains(&expiry));
-    let revision = preview["scope_revision"].as_str().unwrap();
-    assert!(!revision.is_empty());
-    assert!(revision.is_ascii());
-    for field in [
-        "grant",
-        "device_code",
-        "user_code",
-        "access_token",
-        "refresh_token",
-    ] {
-        assert!(preview.get(field).is_none());
-    }
-    assert_browser_ssh_request_pending(&f, device_code, verifier).await;
-
-    let wrong_code = format!(
-        "{}{}",
-        &user_code[..user_code.len() - 1],
-        if user_code.ends_with('a') { 'b' } else { 'a' }
-    );
-    for (token, request_origin, code, expected) in [
-        (Some(&f.outsider.token), origin.as_str(), user_code, 403),
-        (
-            Some(&f.recipient.token),
-            origin.as_str(),
-            wrong_code.as_str(),
-            403,
-        ),
-        (
-            Some(&f.recipient.token),
-            "https://untrusted.example.test",
-            user_code,
-            403,
-        ),
-        (None, origin.as_str(), user_code, 401),
-    ] {
-        let mut request = f
-            .app
-            .client
-            .post(f.app.url(&format!("{base}/preview")))
-            .header("Origin", request_origin)
-            .json(&json!({"user_code": code}));
-        if let Some(token) = token {
-            request = request.header("Cookie", format!("access_token={token}"));
-        }
-        let refused = request.send().await.unwrap();
-        assert_eq!(refused.status().as_u16(), expected);
-        assert!(
-            refused
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .next()
-                .is_none()
-        );
-        let refused: Value = refused.json().await.unwrap();
-        for field in [
-            "recipient",
-            "device",
-            "ssh_account",
-            "scope_revision",
-            "grant",
-            "device_code",
-            "access_token",
-            "refresh_token",
-        ] {
-            assert!(refused.get(field).is_none());
-        }
-        assert_browser_ssh_request_pending(&f, device_code, verifier).await;
-    }
-
-    // Tamper with the server-issued revision while preserving length and
-    // characters valid for common opaque hash/base64url representations.
-    let wrong_revision = format!(
-        "{}{}",
-        &revision[..revision.len() - 1],
-        if revision.ends_with('a') { 'b' } else { 'a' }
-    );
-    for body in [
-        json!({"user_code": user_code, "approve": true}),
-        json!({"user_code": user_code, "approve": true, "expected_scope_revision": wrong_revision}),
-    ] {
-        let refused = f
-            .app
-            .client
-            .post(f.app.url(&format!("{base}/decision")))
-            .header("Cookie", format!("access_token={}", f.recipient.token))
-            .header("Origin", &origin)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(refused.status().as_u16(), 403);
-        assert!(
-            refused
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .next()
-                .is_none()
-        );
-        assert_browser_ssh_request_pending(&f, device_code, verifier).await;
-    }
-    let approved = f
-        .app
-        .client
-        .post(f.app.url(&format!("{base}/decision")))
-        .header("Cookie", format!("access_token={}", f.recipient.token))
-        .header("Origin", &origin)
-        .json(
-            &json!({"user_code": user_code, "approve": true, "expected_scope_revision": revision}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(approved.status().as_u16(), 200);
-    assert!(
-        approved
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let approved: Value = approved.json().await.unwrap();
-    assert_eq!(approved, json!({"status": "approved"}));
-    let exchanged = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations/exchange"))
-        .json(&json!({"device_code": device_code, "code_verifier": verifier}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exchanged.status().as_u16(), 200);
-    assert!(
-        exchanged
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let exchanged: Value = exchanged.json().await.unwrap();
-    assert!(exchanged["grant"].as_str().is_some_and(|g| !g.is_empty()));
-    assert_eq!(exchanged["scope"]["device_id"], preview["device"]["id"]);
-    assert_eq!(
-        exchanged["scope"]["recipient_user_id"],
-        preview["recipient"]["id"]
-    );
-    assert_eq!(exchanged["scope"]["session_secs"], preview["session_secs"]);
-    for field in ["access_token", "refresh_token", "device_code"] {
-        assert!(exchanged.get(field).is_none());
-    }
-}
-
-async fn browser_ssh_preview(f: &Fixture, authorization: &str, user_code: &str) -> Value {
-    let origin = reqwest::Url::parse(&f.app.settings.app.frontend_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let response = f
-        .app
-        .client
-        .post(f.app.url(&format!(
-            "/api/native/share-ssh/authorizations/{authorization}/preview"
-        )))
-        .header("Cookie", format!("access_token={}", f.recipient.token))
-        .header("Origin", origin)
-        .json(&json!({"user_code": user_code}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
-    assert!(
-        response
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    response.json().await.unwrap()
-}
-
-/// Prepare a synthetic request using public HTTP; no transport or real login.
-async fn pending_browser_ssh_request(f: &Fixture) -> (Value, String) {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-
-    let share = create(f).await["id"].as_str().unwrap().to_owned();
-    let verifier = "x17-synthetic-concurrent-exchange-verifier-012345678901234567890123456789";
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(verifier.as_bytes()));
-    let started = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations"))
-        .json(&json!({
-            "share_grant_id": share,
-            "public_key": shared_ssh_public_key(),
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "session_secs": 60,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(started.status().as_u16(), 201);
-    assert!(
-        started
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let started: Value = started.json().await.unwrap();
-    assert!(started.get("access_token").is_none());
-    assert!(started.get("refresh_token").is_none());
-    (started, verifier.to_owned())
-}
-
-async fn approved_browser_ssh_request(f: &Fixture) -> (String, String) {
-    let (started, verifier) = pending_browser_ssh_request(f).await;
-    let authorization = started["authorization_id"].as_str().unwrap();
-    let preview =
-        browser_ssh_preview(f, authorization, started["user_code"].as_str().unwrap()).await;
-    let origin = reqwest::Url::parse(&f.app.settings.app.frontend_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let approved = f
-        .app
-        .client
-        .post(f.app.url(&format!(
-            "/api/native/share-ssh/authorizations/{authorization}/decision"
-        )))
-        .header("Cookie", format!("access_token={}", f.recipient.token))
-        .header("Origin", origin)
-        .json(&json!({"user_code": started["user_code"], "approve": true,
-            "expected_scope_revision": preview["scope_revision"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(approved.status().as_u16(), 200);
-    assert!(
-        approved
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    assert_eq!(
-        approved.json::<Value>().await.unwrap()["status"],
-        "approved"
-    );
-    (
-        started["device_code"].as_str().unwrap().to_owned(),
-        verifier,
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account, trusted_share) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, 'alice', TRUE)",
     )
-}
+    .bind(grant_id)
+    .bind(f.device)
+    .bind(f.tenant)
+    .bind(f.owner.id)
+    .bind(f.recipient.id)
+    .bind(&perms_json)
+    .bind(now)
+    .bind(from_millis(now.timestamp_millis() + 300_000))
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    let grant = grant_id.to_hex();
+    let (_origin_tenant, origin_agent, origin_token) =
+        enroll_recipient_origin(&f, "recipient-desktop").await;
 
-#[tokio::test]
-async fn browser_shared_ssh_changed_snapshot_requires_preview_again_and_blocks_exchange() {
-    let f = shared_ssh_fixture().await;
-    let (started, verifier) = pending_browser_ssh_request(&f).await;
-    let authorization = started["authorization_id"].as_str().unwrap();
-    let user_code = started["user_code"].as_str().unwrap();
-    let device_code = started["device_code"].as_str().unwrap();
-    let mut preview = browser_ssh_preview(&f, authorization, user_code).await;
-    let origin = reqwest::Url::parse(&f.app.settings.app.frontend_url)
-        .unwrap()
-        .origin()
-        .ascii_serialization();
-    let decision = |revision: &Value| {
-        f.app
-            .client
-            .post(f.app.url(&format!(
-                "/api/native/share-ssh/authorizations/{authorization}/decision"
-            )))
-            .header("Cookie", format!("access_token={}", f.recipient.token))
-            .header("Origin", &origin)
-            .json(
-                &json!({"user_code":user_code, "approve":true, "expected_scope_revision":revision}),
-            )
+    let get_devices = |query: &str, token: &str| {
+        let app = &f.app;
+        let path = format!("/api/agent/self/devices{query}");
+        let tok = token.to_string();
+        async move {
+            let r = app.auth_get(&path, &tok).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            r.json::<Value>().await.unwrap()
+        }
     };
-    // Both changes leave this recipient authorized. Rejection must compare the
-    // displayed/security snapshot, rather than just ask whether SSH is allowed.
-    for (idx, _) in [0, 1].into_iter().enumerate() {
-        if idx == 0 {
-            sqlx::query(
-                "UPDATE agents \
-                 SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', $1::jsonb, true) \
-                 WHERE id = $2",
-            )
-            .bind(json!([f.recipient.id.to_hex()]))
-            .bind(f.device)
+
+    // 0. Legacy v7.19 daemon (without `include_shared=1`) gets ZERO shared rows
+    //    and no `facets.shared` field so pre-v7.20 Desktop dedup stays intact!
+    let legacy_page = get_devices("", &origin_token).await;
+    assert!(
+        legacy_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != f.device.to_hex()),
+        "legacy caller without include_shared=1 must not receive is_shared rows: {legacy_page}"
+    );
+    assert!(
+        legacy_page["facets"].get("shared").is_none() || legacy_page["facets"]["shared"].is_null(),
+        "legacy caller must not receive facets.shared: {legacy_page}"
+    );
+
+    // 1. v7.20+ view (`?include_shared=1`) returns own device + sanitized shared device + facets.shared=1.
+    let page = get_devices("?include_shared=1", &origin_token).await;
+    assert_eq!(page["facets"]["shared"], 1);
+    let items = page["items"].as_array().unwrap();
+    let shared_row = items
+        .iter()
+        .find(|r| r["id"] == f.device.to_hex())
+        .expect("received share must appear in /api/agent/self/devices?include_shared=1");
+    assert_eq!(shared_row["is_shared"], true);
+    assert_eq!(shared_row["share_id"], grant);
+    assert_eq!(shared_row["share_owner"], "share_owner");
+    assert_eq!(shared_row["share_ssh"], true);
+    assert_eq!(shared_row["share_account"], "alice");
+    assert_eq!(shared_row["reachable"], false, "shared device is never an overlay peer");
+    for forbidden in [
+        "overlay_ip",
+        "overlay_node_id",
+        "magic_dns_name",
+        "magic_dns_fqdn",
+        "public_ip",
+        "physical_public_ip",
+        "tags",
+    ] {
+        assert!(
+            shared_row.get(forbidden).is_none() || shared_row[forbidden].is_null(),
+            "shared row must not leak {forbidden}: {shared_row}"
+        );
+    }
+
+    // 2. `?access=shared` returns ONLY the shared row; `?access=owned` excludes it.
+    let shared_only = get_devices("?access=shared", &origin_token).await;
+    assert_eq!(shared_only["total"], 1);
+    assert_eq!(shared_only["items"][0]["id"], f.device.to_hex());
+    let owned_only = get_devices("?access=owned", &origin_token).await;
+    assert!(
+        owned_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != f.device.to_hex()),
+        "?access=owned must exclude cross-account shared devices"
+    );
+
+    // 3. Contained, guest, and ephemeral callers must NEVER discover received shares.
+    for col in ["external_contained", "is_guest", "ephemeral"] {
+        sqlx::query(&format!("UPDATE agents SET {col} = TRUE WHERE id = $1"))
+            .bind(origin_agent)
             .execute(f.app.db.pool())
             .await
             .unwrap();
-        } else {
-            sqlx::query("UPDATE agents SET name = 'Renamed shared host' WHERE id = $1")
-                .bind(f.device)
-                .execute(f.app.db.pool())
-                .await
-                .unwrap();
-        }
-        let refused = decision(&preview["scope_revision"]).send().await.unwrap();
-        assert_eq!(refused.status().as_u16(), 403);
-        assert_browser_ssh_request_pending(&f, device_code, &verifier).await;
-        let fresh = browser_ssh_preview(&f, authorization, user_code).await;
-        assert!(fresh["scope_revision"] != preview["scope_revision"]);
-        // Rotating a preview also invalidates the previous token even though
-        // the current server scope now matches the newly displayed scope.
+        let restricted = get_devices("?access=shared", &origin_token).await;
         assert_eq!(
-            decision(&preview["scope_revision"])
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            403
+            restricted["total"], 0,
+            "{col}=true caller must see 0 shared devices"
         );
-        preview = fresh;
-    }
-    assert_eq!(preview["device"]["name"], "Renamed shared host");
-    assert_eq!(
-        decision(&preview["scope_revision"])
-            .send()
+        sqlx::query(&format!("UPDATE agents SET {col} = FALSE WHERE id = $1"))
+            .bind(origin_agent)
+            .execute(f.app.db.pool())
             .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    // A relaxation after approval cannot silently replace the approved policy.
-    sqlx::query(
-        "UPDATE agents \
-         SET access_policy = jsonb_set(access_policy, '{allowed_user_ids}', '[]'::jsonb, true) \
-         WHERE id = $1",
-    )
-    .bind(f.device)
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    let refused = f
+            .unwrap();
+    }
+
+    // 4. Revocation removes the shared row immediately.
+    let rev = f
         .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations/exchange"))
-        .json(&json!({"device_code":device_code,"code_verifier":verifier}))
+        .auth_post(&format!("/api/device-shares/{grant}/revoke"), &f.owner.token)
+        .json(&json!({"expected_revision": 0}))
         .send()
         .await
         .unwrap();
-    assert_eq!(refused.status().as_u16(), 403);
-    assert!(
-        refused
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let refused: Value = refused.json().await.unwrap();
-    for field in ["grant", "access_token", "refresh_token"] {
-        assert!(refused.get(field).is_none());
-    }
+    assert!(rev.status().is_success());
+    let after_revoke = get_devices("?access=shared", &origin_token).await;
+    assert_eq!(after_revoke["total"], 0);
 }
 
+/// Unified v7.20.0 `mh ssh <device>` origin policy, ambiguity refusal, and
+/// managed-domain enforcement:
+/// - Pinned management device in a managed domain gets a single-use bridge ticket.
+/// - Unpinned ordinary device in the SAME managed org is refused.
+/// - Contained / guest / ephemeral origin is refused without enumerating shares.
+/// - Duplicate shared device names refuse ambiguity and require `<owner>/<device>`.
 #[tokio::test]
-async fn browser_shared_ssh_legacy_approval_without_preview_binding_cannot_exchange() {
-    let f = shared_ssh_fixture().await;
-    let (device_code, verifier) = approved_browser_ssh_request(&f).await;
-    // Simulate an unexpired approval produced before displayed-scope binding.
-    let changed = sqlx::query(
-        "UPDATE native_ssh_authorizations SET scope = scope - 'binding' WHERE state = 'approved'",
-    )
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    let refused = f
-        .app
-        .client
-        .post(f.app.url("/api/native/share-ssh/authorizations/exchange"))
-        .json(&json!({"device_code":device_code,"code_verifier":verifier}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status().as_u16(), 403);
-    assert!(
-        refused
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let refused: Value = refused.json().await.unwrap();
-    for field in ["grant", "access_token", "refresh_token"] {
-        assert!(refused.get(field).is_none());
-    }
-}
+async fn unified_agent_ssh_enforces_managed_domain_and_origin_containment_and_ambiguity() {
+    use meshharbor_remote_control::signaling::ServerMsg;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn browser_shared_ssh_exchange_rejects_wrong_proof_and_is_single_use_under_concurrency() {
-    let f = shared_ssh_fixture().await;
-    let (device_code, verifier) = approved_browser_ssh_request(&f).await;
-    let url = f.app.url("/api/native/share-ssh/authorizations/exchange");
-    // Same length and valid PKCE characters: this must exercise proof matching,
-    // not just the request parser's malformed-input rejection.
-    let wrong_verifier = format!("{}X", &verifier[..verifier.len() - 1]);
-    assert_eq!(wrong_verifier.len(), verifier.len());
-    assert_ne!(wrong_verifier, verifier);
-    let wrong = f
-        .app
-        .client
-        .post(&url)
-        .json(&json!({"device_code": device_code, "code_verifier": wrong_verifier}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status().as_u16(), 401);
-    assert!(
-        wrong
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let wrong: Value = wrong.json().await.unwrap();
-    for field in ["grant", "access_token", "refresh_token"] {
-        assert!(wrong.get(field).is_none());
-    }
-
-    let proof = json!({"device_code": device_code, "code_verifier": verifier});
-    let ready = std::sync::Arc::new(tokio::sync::Barrier::new(5));
-    let mut requests = Vec::new();
-    for _ in 0..4 {
-        let client = f.app.client.clone();
-        let url = url.clone();
-        let proof = proof.clone();
-        let ready = ready.clone();
-        requests.push(tokio::spawn(async move {
-            ready.wait().await;
-            client.post(url).json(&proof).send().await.unwrap()
-        }));
-    }
-    // Release all four real HTTP requests together, without a production hook
-    // or inspecting Mongo's authorization state to decide the outcome.
-    ready.wait().await;
-    let mut responses = Vec::new();
-    for request in requests {
-        responses.push(request.await.unwrap());
-    }
-    let mut statuses = Vec::new();
-    let mut winner = None;
-    for response in responses {
-        let status = response.status().as_u16();
-        statuses.push(status);
-        assert!(
-            response
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .next()
-                .is_none()
-        );
-        let body: Value = response.json().await.unwrap();
-        assert!(body.get("access_token").is_none());
-        assert!(body.get("refresh_token").is_none());
-        if status == 200 {
-            let grant = body["grant"].as_str().unwrap();
-            assert!(!grant.is_empty());
-            assert!(
-                winner.replace(grant.to_owned()).is_none(),
-                "only one exchange may win"
-            );
-        } else {
-            assert_eq!(status, 403);
-            assert!(body.get("grant").is_none());
+    let admin_id = ObjectId::new();
+    let admin_tenant_id = ObjectId::new();
+    let admin_mgmt_dev = ObjectId::new();
+    let recipient_id = ObjectId::new();
+    let recipient_tenant_id = ObjectId::new();
+    let recipient_pinned_dev = ObjectId::new();
+    let domain_json = json!({
+        "administrator": admin_id.to_hex(),
+        "homes": {
+            admin_id.to_hex(): {
+                "tenant": admin_tenant_id.to_hex(),
+                "devices": [admin_mgmt_dev.to_hex()],
+            },
+            recipient_id.to_hex(): {
+                "tenant": recipient_tenant_id.to_hex(),
+                "devices": [recipient_pinned_dev.to_hex()],
+            },
         }
-    }
-    statuses.sort_unstable();
-    assert_eq!(statuses, vec![200, 403, 403, 403]);
-    let winner = winner.expect("the wrong verifier must not consume the approved request");
-    let replay = f.app.client.post(&url).json(&proof).send().await.unwrap();
-    assert_eq!(replay.status().as_u16(), 403);
-    assert!(
-        replay
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .next()
-            .is_none()
-    );
-    let replay: Value = replay.json().await.unwrap();
-    for field in ["grant", "access_token", "refresh_token"] {
-        assert!(replay.get(field).is_none());
-    }
-    assert_eq!(
-        f.app
-            .auth_get("/api/auth/me", &f.recipient.token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200,
-        "positive control: the account endpoint accepts the fixture recipient"
-    );
-    assert_eq!(
-        f.app
-            .auth_get("/api/auth/me", &winner)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        401,
-        "even the successful exchange must not issue an account credential"
-    );
-}
+    })
+    .to_string();
 
-#[tokio::test]
-async fn native_shared_ssh_login_real_http_nonmember_general_access_no_refresh_cookie() {
-    let f = fixture().await;
-    let id = create(&f).await["id"].as_str().unwrap().to_owned();
-    let other = f
-        .app
+    let app = TestApp::spawn_with_settings(move |s| {
+        s.auth.account_approval.enabled = true;
+        s.auth.account_approval.owner_user_id = Some(admin_id.to_hex());
+        s.stats.platform_admins = Some(admin_id.to_hex());
+        s.auth.management_domain = Some(domain_json);
+    })
+    .await;
+
+    let owner = actor(&app, "dom_owner", Some(admin_id), AccountApprovalState::Approved).await;
+    let recipient = actor(
+        &app,
+        "dom_recipient",
+        Some(recipient_id),
+        AccountApprovalState::Approved,
+    )
+    .await;
+    let outsider = actor(&app, "dom_outsider", None, AccountApprovalState::Approved).await;
+    let pending = actor(&app, "dom_pending", None, AccountApprovalState::Pending).await;
+
+    // Create sharer org & recipient home org with pinned IDs.
+    let created_owner_tid = app
         .state
         .tenants
+        .create("Owner Home".into(), "owner-home".into(), owner.id)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    sqlx::query("UPDATE tenants SET id = $1 WHERE id = $2")
+        .bind(admin_tenant_id)
+        .bind(created_owner_tid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tenant_members SET tenant_id = $1 WHERE tenant_id = $2")
+        .bind(admin_tenant_id)
+        .bind(created_owner_tid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(admin_tenant_id)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+
+    let created_rec_tid = app
+        .state
+        .tenants
+        .create("Recipient Home".into(), "recipient-home".into(), recipient.id)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    sqlx::query("UPDATE tenants SET id = $1 WHERE id = $2")
+        .bind(recipient_tenant_id)
+        .bind(created_rec_tid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tenant_members SET tenant_id = $1 WHERE tenant_id = $2")
+        .bind(recipient_tenant_id)
+        .bind(created_rec_tid)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+
+    // Seed management_grants for BOTH homes (pinned device -> autogroup:devices with ssh).
+    for (tid, dev) in [
+        (admin_tenant_id, admin_mgmt_dev),
+        (recipient_tenant_id, recipient_pinned_dev),
+    ] {
+        let policy = json!({
+            "groups": {},
+            "tags": {},
+            "postures": {},
+            "grants": [{
+                "src": [format!("device:{}", dev.to_hex())],
+                "dst": ["autogroup:devices"],
+                "app": ["ssh"],
+            }],
+            "tests": []
+        });
+        sqlx::query(
+            "INSERT INTO management_grants (tenant_id, revision, policy, updated_at, updated_by) \
+             VALUES ($1, 1, $2, NOW(), $3)",
+        )
+        .bind(tid)
+        .bind(&policy)
+        .bind(owner.id)
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    }
+
+    // Create target shared device in owner's org.
+    let device = AgentDao::new(&app.db)
         .create(
-            "Other MFA org".into(),
-            "other-native-mfa".into(),
-            f.owner.id,
+            admin_tenant_id,
+            owner.id,
+            "shared-gpu".into(),
+            "shared-gpu-machine".into(),
+            OsKind::Linux,
+            "7.20.0".into(),
+            "target-tok".into(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let pubkey = shared_ssh_public_key();
+    sqlx::query(
+        "UPDATE agents \
+         SET status = 'online', ssh_host_pubkey = $1, \
+             ssh_policy = ssh_policy || '{\"mode\":\"on\",\"consent_mode\":\"auto\"}'::jsonb, \
+             capabilities = jsonb_set(capabilities, '{rpc}', $2::jsonb, true) \
+         WHERE id = $3",
+    )
+    .bind(&pubkey)
+    .bind(json!([
+        "ssh",
+        "ssh-consent",
+        "shared-session-lease-v1",
+        "shared-ssh-stream-v1"
+    ]))
+    .bind(device)
+    .execute(app.db.pool())
+    .await
+    .unwrap();
+
+    // Create recipient's pinned management device AND unpinned ordinary device.
+    let pinned_created = AgentDao::new(&app.db)
+        .create(
+            recipient_tenant_id,
+            recipient.id,
+            "rec-macmini".into(),
+            "rec-macmini-machine".into(),
+            OsKind::Macos,
+            "7.20.0".into(),
+            "pinned-tok".into(),
+            None,
         )
         .await
         .unwrap()
         .id
         .unwrap();
     sqlx::query(
-        "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
+        "UPDATE agents SET id = $1, status = 'online', ssh_policy = ssh_policy || '{\"can_originate\":true}'::jsonb WHERE id = $2",
     )
-    .bind(other)
-    .execute(f.app.db.pool())
+    .bind(recipient_pinned_dev)
+    .bind(pinned_created)
+    .execute(app.db.pool())
     .await
     .unwrap();
-    let r = native_ssh_login(
-        &f,
-        "share_recipient",
-        "not-a-real-share-fixture-password",
-        &id,
-    )
-    .await;
-    assert_eq!(r.status().as_u16(), 200);
-    assert!(r.headers().get_all("set-cookie").iter().next().is_none());
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body.as_object().unwrap().len(), 3);
-    assert_eq!(body["user_id"], f.recipient.id.to_hex());
-    assert!(body.get("refresh_token").is_none());
-    let token = body["access_token"].as_str().unwrap();
-    let claims = f.app.state.auth.verify_access_token(token).unwrap();
-    assert_eq!(claims.sub, f.recipient.id.to_hex());
-    assert_eq!(claims.approval_revision, 0);
-    assert_eq!(body["expires_in"], f.app.settings.jwt.access_token_ttl_secs);
-    assert!(
-        f.app
-            .auth_get("/api/auth/me", token)
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success(),
-        "ordinary account Access authority, not a share-only token"
-    );
-    assert!(
-        !f.app
-            .state
-            .tenants
-            .is_member(f.tenant, f.recipient.id)
-            .await
-            .unwrap()
-    );
-    let tenant_url = format!("/api/tenant/{}", f.tenant);
-    let owner_response = f
-        .app
-        .auth_get(&tenant_url, &f.owner.token)
-        .send()
+
+    let ordinary_dev = AgentDao::new(&app.db)
+        .create(
+            recipient_tenant_id,
+            recipient.id,
+            "rec-desktop".into(),
+            "rec-desktop-machine".into(),
+            OsKind::Linux,
+            "7.20.0".into(),
+            "ordinary-tok".into(),
+            None,
+        )
         .await
+        .unwrap()
+        .id
         .unwrap();
-    assert_eq!(
-        owner_response.status().as_u16(),
-        200,
-        "positive control: the actual tenant endpoint exists for its owner"
-    );
-    let denied = f.app.auth_get(&tenant_url, token).send().await.unwrap();
-    assert_eq!(denied.status().as_u16(), 403);
-    let denied: Value = denied.json().await.unwrap();
-    assert_eq!(denied["error"], "not_a_member");
-}
-#[tokio::test]
-async fn native_shared_ssh_login_real_http_account_lifecycle_and_exact_grant_denials() {
-    let f = fixture().await;
-    let id = create(&f).await["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        native_ssh_login(&f, "share_recipient", "wrong-password", &id)
-            .await
-            .status()
-            .as_u16(),
-        401
-    );
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_outsider",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        404
-    );
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &ObjectId::new().to_hex()
-        )
-        .await
-        .status()
-        .as_u16(),
-        404
-    );
-    for state in ["pending", "legacy_unreviewed", "rejected", "suspended"] {
-        sqlx::query(
-            "UPDATE users \
-             SET account_approval = jsonb_set(account_approval, '{state}', to_jsonb($1::text), true) \
-             WHERE id = $2",
-        )
-        .bind(state)
-        .bind(f.recipient.id)
-        .execute(f.app.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            native_ssh_login(
-                &f,
-                "share_recipient",
-                "not-a-real-share-fixture-password",
-                &id
-            )
-            .await
-            .status()
-            .as_u16(),
-            403,
-            "{state}"
-        );
-    }
     sqlx::query(
-        "UPDATE users \
-         SET account_approval = jsonb_set(account_approval, '{state}', '\"approved\"'::jsonb, true), \
-             is_verified = FALSE \
-         WHERE id = $1",
+        "UPDATE agents SET status = 'online', ssh_policy = ssh_policy || '{\"can_originate\":true}'::jsonb WHERE id = $1",
     )
-    .bind(f.recipient.id)
-    .execute(f.app.db.pool())
+    .bind(ordinary_dev)
+    .execute(app.db.pool())
     .await
     .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        403
-    );
-    sqlx::query("UPDATE users SET is_verified = TRUE, deleted_at = $1 WHERE id = $2")
-        .bind(now_ms_truncated())
-        .bind(f.recipient.id)
-        .execute(f.app.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        401
-    );
-    assert_eq!(
-        native_ssh_login(&f, "share_owner", "not-a-real-share-fixture-password", &id)
-            .await
-            .status()
-            .as_u16(),
-        403,
-        "owner bootstrap cannot substitute explicit recipient approval"
-    );
+
+    let f = Fixture {
+        app,
+        owner,
+        recipient,
+        outsider,
+        pending,
+        device,
+        tenant: admin_tenant_id,
+    };
+
+    let grant_id = ObjectId::new();
+    let now = now_ms_truncated();
+    let perms_json = serde_json::to_value(meshharbor_db::models::DeviceSharePermissions {
+        ssh: true,
+        ..Default::default()
+    })
+    .unwrap();
     sqlx::query(
-        "UPDATE users SET is_verified = TRUE, deleted_at = NULL, password_hash = NULL WHERE id = $1",
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account, trusted_share) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, 'alice', TRUE)",
     )
+    .bind(grant_id)
+    .bind(f.device)
+    .bind(f.tenant)
+    .bind(f.owner.id)
     .bind(f.recipient.id)
+    .bind(&perms_json)
+    .bind(now)
+    .bind(from_millis(now.timestamp_millis() + 300_000))
     .execute(f.app.db.pool())
     .await
     .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        401,
-        "OAuth-only account must not get a password fallback"
-    );
-}
-#[tokio::test]
-async fn native_shared_ssh_mfa_real_metadata_ws_and_web_refresh_cannot_bypass() {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let f = shared_ssh_fixture().await;
-    let id = create(&f).await["id"].as_str().unwrap().to_owned();
-    let _registration = f
+    let grant = grant_id.to_hex();
+    let _registered = f
         .app
         .state
         .modules
@@ -3160,618 +2513,319 @@ async fn native_shared_ssh_mfa_real_metadata_ws_and_web_refresh_cannot_bypass() 
             false,
             false,
         );
-    let refresh = f
+
+    // 1. Pinned recipient management device succeeds via unified `mh ssh shared-gpu`.
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        recipient_pinned_dev,
+        "shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: Some(b),
+            error: None,
+            ..
+        } => {
+            assert_eq!(b.share_id, grant);
+            assert_eq!(b.account, "alice");
+        }
+        other => panic!("pinned management device must succeed, got {other:?}"),
+    }
+
+    // 2. Unpinned ordinary device in the SAME managed org MUST be denied (without enumerating)
+    //    and must also see ZERO shared rows in `/api/agent/self/devices?include_shared=1`!
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        ordinary_dev,
+        "shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: None,
+            error: Some(err),
+            ..
+        } => assert_eq!(
+            err, "no device named \"shared-gpu\" in this org",
+            "unpinned managed-domain device must not enumerate shares: {err}"
+        ),
+        other => panic!("unpinned ordinary device in managed org must be denied, got {other:?}"),
+    }
+    let ordinary_token = f
         .app
         .state
+        .core
         .auth
-        .generate_tokens_at_revision(
-            f.recipient.id,
-            "share_recipient@share.example.test",
-            "share_recipient",
-            0,
-        )
-        .unwrap()
-        .refresh_token;
-    for target in ["account", "tenant"] {
-        if target == "account" {
-            sqlx::query("UPDATE users SET is_mfa_enabled = TRUE WHERE id = $1")
-                .bind(f.recipient.id)
-                .execute(f.app.db.pool())
-                .await
-                .unwrap();
-        } else {
-            sqlx::query(
-                "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
-            )
-            .bind(f.tenant)
-            .execute(f.app.db.pool())
-            .await
-            .unwrap();
-        }
-        assert_eq!(
-            native_ssh_login(
-                &f,
-                "share_recipient",
-                "not-a-real-share-fixture-password",
-                &id
-            )
-            .await
-            .status()
-            .as_u16(),
-            403
-        );
-        // Ordinary Web refresh remains unchanged in this narrowly scoped fix.
-        let r = f
-            .app
-            .client
-            .post(f.app.url("/api/auth/refresh"))
-            .json(&json!({"refresh_token":refresh}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 200);
-        let body: Value = r.json().await.unwrap();
-        let token = body["access_token"].as_str().unwrap();
-        for bearer in [f.recipient.token.as_str(), token] {
-            assert_eq!(
-                f.app
-                    .auth_get(&format!("/api/device-shares/{id}/ssh"), bearer)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status()
-                    .as_u16(),
-                403
-            );
-            let mut url = reqwest::Url::parse(&format!(
-                "ws://{}/api/device-shares/{id}/ssh/ws",
-                f.app.addr
-            ))
-            .unwrap();
-            url.query_pairs_mut()
-                .append_pair("public_key", &shared_ssh_public_key());
-            let mut request = url.as_str().into_client_request().unwrap();
-            request
-                .headers_mut()
-                .insert("Authorization", format!("Bearer {bearer}").parse().unwrap());
-            let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
-            assert!(
-                matches!(error,tokio_tungstenite::tungstenite::Error::Http(r) if r.status().as_u16()==403)
-            );
-        }
-        sqlx::query("UPDATE users SET is_mfa_enabled = FALSE WHERE id = $1")
-            .bind(f.recipient.id)
-            .execute(f.app.db.pool())
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE tenants SET settings = settings || '{\"mfa_required\":false}'::jsonb WHERE id = $1",
-        )
-        .bind(f.tenant)
+        .issue_agent_token(ordinary_dev, recipient_tenant_id, 0, None)
+        .unwrap();
+    sqlx::query("UPDATE agents SET agent_token_hash = $1 WHERE id = $2")
+        .bind(meshharbor_services::auth::sha256_hex(&ordinary_token))
+        .bind(ordinary_dev)
         .execute(f.app.db.pool())
         .await
         .unwrap();
-    }
-}
-#[tokio::test]
-async fn native_shared_ssh_mfa_real_live_lease_stops_after_account_or_tenant_change() {
-    use meshharbor_core::AgentMsgHandler;
-    use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
-    for target in ["account", "tenant"] {
-        let f = shared_ssh_fixture().await;
-        let (_grant, _ws, sid, setup, ctx, handler, mut peer) = shared_ssh_start(&f).await;
-        if target == "account" {
-            sqlx::query("UPDATE users SET is_mfa_enabled = TRUE WHERE id = $1")
-                .bind(f.recipient.id)
-                .execute(f.app.db.pool())
-                .await
-                .unwrap();
-        } else {
-            sqlx::query(
-                "UPDATE tenants SET settings = settings || '{\"mfa_required\":true}'::jsonb WHERE id = $1",
-            )
-            .bind(f.tenant)
-            .execute(f.app.db.pool())
-            .await
-            .unwrap();
-        }
-        handler
-            .handle(
-                &ctx,
-                ClientMsg::SharedSshLeaseChallenge {
-                    session_id: sid,
-                    grant_id: setup.shared_lease.grant_id,
-                    lease_epoch: setup.shared_lease.lease_epoch,
-                    challenge_id: 1,
-                },
-            )
-            .await;
-        tokio::time::timeout(std::time::Duration::from_secs(6),async {
-            loop {let msg=peer.recv().await.expect("target stream unexpectedly closed");
-                assert!(!matches!(msg,ServerMsg::SharedSshLeaseRenewal{session_id,..} if session_id==sid),"MFA-required shared session cannot renew");
-                if matches!(msg,ServerMsg::TunnelTerminate{session_id,..} if session_id==sid){break;}
-            }
-        }).await.expect("current MFA requirement must terminate real shared scope");
-    }
-}
-#[tokio::test]
-async fn native_shared_ssh_login_real_http_credential_rate_limit_is_wired() {
-    let app = TestApp::spawn_with_settings(|s| {
-        s.app.auth_rate_limit_burst = 1;
-        s.app.auth_rate_limit_per_min = 1;
-    })
-    .await;
-    let body = json!({"email":"native_rate_fixture@share.example.test","password":"wrong","share_grant_id":ObjectId::new().to_hex()});
-    let first = app
-        .client
-        .post(app.url("/api/auth/native/share-ssh/login"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(first.status().as_u16(), 401);
-    let second = app
-        .client
-        .post(app.url("/api/auth/native/share-ssh/login"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(second.status().as_u16(), 429);
-}
-#[tokio::test]
-async fn native_shared_ssh_login_real_http_expiry_revoke_and_service_scope() {
-    let f = fixture().await;
-    let id = create(&f).await["id"].as_str().unwrap().to_owned();
-    let gid = ObjectId::parse_str(&id).unwrap();
-    sqlx::query("UPDATE device_share_grants SET expires_at = $1 WHERE id = $2")
-        .bind(from_millis(1))
-        .bind(gid)
-        .execute(f.app.db.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        403
-    );
-    sqlx::query(
-        "UPDATE device_share_grants \
-         SET expires_at = $1, permissions = permissions || '{\"ssh\":false}'::jsonb \
-         WHERE id = $2",
-    )
-    .bind(from_millis(now_ms_truncated().timestamp_millis() + 60_000))
-    .bind(gid)
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        403
-    );
-    sqlx::query(
-        "UPDATE device_share_grants \
-         SET permissions = permissions || '{\"ssh\":true}'::jsonb, revoked_at = $1 \
-         WHERE id = $2",
-    )
-    .bind(now_ms_truncated())
-    .bind(gid)
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        native_ssh_login(
-            &f,
-            "share_recipient",
-            "not-a-real-share-fixture-password",
-            &id
-        )
-        .await
-        .status()
-        .as_u16(),
-        403
-    );
-}
-
-// Linux composed native-login oracle. Separate child HOME/controlling PTY, real
-// TestApp auth/PDP + signaling loop + WebRTC/DC + embedded SSH; no mock agent.
-#[cfg(all(target_os = "linux", feature = "native-shared-ssh-composed"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "private agent child invoked only by composed parent"]
-async fn native_login_agent_child() {
-    tracing_subscriber::fmt()
-        .with_env_filter("off,webrtc_ice::agent::agent_internal=warn")
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .try_init()
-        .expect("isolated agent tracing must install");
-    let path = std::path::PathBuf::from(std::env::var("MH_NATIVE_LOGIN_AGENT_CONFIG").unwrap());
-    let cfg = meshharbord::config::load(&path).unwrap();
-    let (stop, rx) = tokio::sync::watch::channel(false);
-    let broker = meshharbord::consent::ConsentBroker::new(
-        meshharbord::consent::Mode::AutoGrant,
-        path.parent().unwrap().join("consent"),
-    )
-    .unwrap();
-    let (view, _) = tokio::sync::watch::channel(Default::default());
-    let device = tokio::spawn(meshharbord::signaling::run(
-        meshharbord::signaling::OrgCtx::primary(meshharbord::token_slot::TokenSlot::new(
-            cfg.agent_token.clone(),
-        )),
-        meshharbord::delegate::Delegation::Off,
-        cfg,
-        meshharbord::encode::EncoderPreference::Software,
-        rx,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        view,
-        Default::default(),
-        broker,
-        meshharbord::tunnel::client_mgr::TunnelClientHub::new("native-login-fixture".into()),
-        meshharbord::remote_config::RemoteConfigServices::new(
-            path,
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            false,
-            false,
-        ),
-        meshharbord::rc_sessions::RcSessionRegistry::new(),
-    ));
-    tokio::task::spawn_blocking(|| {
-        let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut b).unwrap();
-    })
-    .await
-    .unwrap();
-    let _ = stop.send(true);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), device).await;
-}
-#[cfg(all(target_os = "linux", feature = "native-shared-ssh-composed"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "private actual CLI child invoked only through controlling PTY"]
-async fn native_login_cli_child() {
-    let path = std::env::var("MH_NATIVE_LOGIN_CLI_CASE").unwrap();
-    let x: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let nonce = x["nonce"].as_str().unwrap();
-    assert_eq!(nonce.len(), 24);
-    assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
-    let mode = x["mode"].as_str().unwrap();
-    assert!(matches!(mode, "nonce" | "live" | "reopen"));
-    let command = if mode == "live" {
-        format!("printf 'MH_NATIVE_LOGIN_READY_{nonce}\\n'; sleep 20")
-    } else {
-        format!("printf 'MH_NATIVE_LOGIN_NONCE_{nonce}\\n'")
-    };
-    meshharbor_cli::cli::run_from(
-        vec![
-            "meshharbor".to_owned(),
-            "share-ssh".into(),
-            "--server".into(),
-            x["server"].as_str().unwrap().into(),
-            "--share".into(),
-            x["grant"].as_str().unwrap().into(),
-            "--login".into(),
-            "--email".into(),
-            "share_recipient@share.example.test".into(),
-            "--session-secs".into(),
-            "30".into(),
-            "--".into(),
-            command,
-        ],
-        meshharbor_cli::cli::Origin::Standalone,
-    )
-    .await
-    .expect("synthetic native CLI failed");
-}
-#[cfg(all(target_os = "linux", feature = "native-shared-ssh-composed"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_shared_ssh_composed_hidden_prompt_nonce_live_revoke_and_reopen() {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    // Only the test's explicitly created fixture identities. No human account.
-    let f = fixture().await;
-    assert!(
-        f.app.settings.turn.url.is_none() && f.app.settings.turn.worker_urls.is_none(),
-        "composed fixture must not use a public TURN server"
-    );
-    let root = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let enroll: Value = f
+    let ordinary_page: Value = f
         .app
-        .auth_post(
-            &format!("/api/tenant/{}/agent/enroll-token", f.tenant),
-            &f.owner.token,
-        )
+        .auth_get("/api/agent/self/devices?include_shared=1", &ordinary_token)
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let mut cfg = meshharbord::enrollment::enroll(meshharbord::enrollment::EnrollInputs {
-        server_url: &f.app.base_url,
-        enrollment_token: enroll["enrollment_token"].as_str().unwrap(),
-        machine_id: &format!("native-login-{}", ObjectId::new()),
-        machine_name: "native-login-fixture",
-        install: None,
-    })
+    assert_eq!(
+        ordinary_page["facets"]["shared"], 0,
+        "unpinned device in managed domain must see 0 shared rows: {ordinary_page}"
+    );
+    assert!(
+        ordinary_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != f.device.to_hex()),
+        "unpinned device must not enumerate cross-account shares"
+    );
+
+    // 2b. Unmanaged second org created by `recipient` MUST NOT bypass `recipient`'s
+    //     managed-domain home pin!
+    let unmanaged_tid = f
+        .app
+        .state
+        .tenants
+        .create("Recipient Side Org".into(), "rec-side-org".into(), f.recipient.id)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let side_dev = AgentDao::new(&f.app.db)
+        .create(
+            unmanaged_tid,
+            f.recipient.id,
+            "rec-side-box".into(),
+            "rec-side-machine".into(),
+            OsKind::Linux,
+            "7.20.0".into(),
+            "side-tok".into(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    sqlx::query(
+        "UPDATE agents SET status = 'online', ssh_policy = ssh_policy || '{\"can_originate\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(side_dev)
+    .execute(f.app.db.pool())
     .await
     .unwrap();
-    cfg.ssh_enabled = true;
-    cfg.ssh_host_key = Some(meshharbord::ssh::generate_host_key().unwrap());
-    cfg.ssh_account_mode = Some("daemon".into());
-    cfg.enable_remote_browse = false;
-    cfg.auto_grant_session = false;
-    cfg.exec_enabled = false;
-    cfg.remote_config_enabled = false;
-    cfg.overlay_enabled = false;
-    let expected_host = meshharbord::ssh::host_public_key(&cfg);
-    let device = ObjectId::parse_str(&cfg.agent_id).unwrap();
+    match request_unified_shared_ssh(&f, unmanaged_tid, side_dev, &grant, &pubkey, 60).await {
+        ServerMsg::SshResponse {
+            shared_bridge: None,
+            error: Some(_),
+            ..
+        } => {}
+        other => panic!("managed-domain actor must not escape home via unmanaged org, got {other:?}"),
+    }
+
+    // 2c. `GET /api/device-shares/{id}/ssh` enforces `grants::share_ceiling`!
+    //     Without a paired browser cookie, managed-domain recipient is denied 403!
+    let meta_unpaired = f
+        .app
+        .auth_get(&format!("/api/device-shares/{grant}/ssh"), &f.recipient.token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(
+        meta_unpaired, 403,
+        "GET /api/device-shares/{{id}}/ssh must enforce share_ceiling for managed-domain recipients"
+    );
+
+    // 2d. Multiple active SSH grants for the SAME `(owner, device)` deduplicate
+    //     cleanly without causing false ambiguity on bare name `shared-gpu`.
+    let dup_grant_id = ObjectId::new();
+    sqlx::query(
+        "INSERT INTO device_share_grants \
+         (id, device_id, tenant_id, owner_user_id, recipient_user_id, permissions, tcp_ports, \
+          created_at, expires_at, revoked_at, revision, ssh_account, trusted_share) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', $7, $8, NULL, 0, 'alice', TRUE)",
+    )
+    .bind(dup_grant_id)
+    .bind(f.device)
+    .bind(f.tenant)
+    .bind(f.owner.id)
+    .bind(f.recipient.id)
+    .bind(&perms_json)
+    .bind(now)
+    .bind(from_millis(now.timestamp_millis() + 600_000))
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        recipient_pinned_dev,
+        "shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: Some(b),
+            error: None,
+            ..
+        } => assert_eq!(
+            b.share_id,
+            dup_grant_id.to_hex(),
+            "same-device duplicate grants must deduplicate to the longest-lived active SSH grant"
+        ),
+        other => panic!("same-device duplicate grants must not cause false ambiguity, got {other:?}"),
+    }
+    sqlx::query("DELETE FROM device_share_grants WHERE id = $1")
+        .bind(dup_grant_id)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
+
+    // 3. Contained pinned device MUST NOT enumerate or mint a bridge ticket.
+    sqlx::query("UPDATE agents SET external_contained = TRUE WHERE id = $1")
+        .bind(recipient_pinned_dev)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        recipient_pinned_dev,
+        "shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: None,
+            error: Some(err),
+            ..
+        } => assert_eq!(
+            err, "no device named \"shared-gpu\" in this org",
+            "contained origin must receive generic not-found without enumerating shares: {err}"
+        ),
+        other => panic!("contained origin must be denied without enumerating, got {other:?}"),
+    }
+    sqlx::query("UPDATE agents SET external_contained = FALSE WHERE id = $1")
+        .bind(recipient_pinned_dev)
+        .execute(f.app.db.pool())
+        .await
+        .unwrap();
+
+    // 4. Duplicate shared device name from a second owner refuses bare name and accepts `<owner>/<device>`.
+    let other_tid = f
+        .app
+        .state
+        .tenants
+        .create("Other Org".into(), "other-org".into(), f.outsider.id)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
     sqlx::query(
         "UPDATE tenants SET settings = settings || '{\"remote_ssh_enabled\":true}'::jsonb WHERE id = $1",
     )
-    .bind(f.tenant)
+    .bind(other_tid)
     .execute(f.app.db.pool())
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE agents \
-         SET ssh_policy = ssh_policy || '{\"mode\":\"on\",\"account_mode\":\"daemon\",\"consent_mode\":\"auto\"}'::jsonb \
-         WHERE id = $1",
-    )
-    .bind(device)
-    .execute(f.app.db.pool())
-    .await
-    .unwrap();
-    let config = root.path().join("agent.toml");
-    meshharbord::config::save(&config, &cfg).unwrap();
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let agent_log = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(root.path().join("agent.stderr"))
-        .unwrap();
-    let mut agent = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "device_share_tests::native_login_agent_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("MH_NATIVE_LOGIN_AGENT_CONFIG", &config)
-        .env("HOME", root.path())
-        .env("XDG_CONFIG_HOME", root.path().join("xdg"))
-        .env("TMPDIR", root.path())
-        .env("RUST_LOG", "off")
-        .env("NO_PROXY", "127.0.0.1,::1,localhost")
-        .env("no_proxy", "127.0.0.1,::1,localhost")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(agent_log)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut agent_stdin = agent.stdin.take();
-    use futures::FutureExt;
-    let outcome=std::panic::AssertUnwindSafe(async {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        assert!(
-            agent.try_wait().unwrap().is_none(),
-            "real agent exited before online"
-        );
-        let row = AgentDao::new(&f.app.db).find_by_id(device).await.unwrap();
-        if f.app
-            .state
-            .modules
-            .fleet
-            .as_ref()
-            .unwrap()
-            .rc_hub
-            .is_agent_online(device)
-            && row.ssh_host_pubkey == expected_host
-        {
-            use meshharbor_remote_control::models::RpcCap;
-            assert!(
-                [
-                    RpcCap::Ssh,
-                    RpcCap::SshConsent,
-                    RpcCap::SharedSessionLease,
-                    RpcCap::SharedSshStream
-                ]
-                .iter()
-                .all(|c| row.capabilities.has_rpc(*c)),
-                "actual agent must advertise real shared SSH enforcement"
-            );
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < end,
-            "real agent/hostkey not published"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let response=f.app.auth_post("/api/device-shares",&f.owner.token).json(&json!({"device_id":device.to_hex(),"recipient_user_id":f.recipient.id.to_hex(),"permissions":{"ssh":true},"tcp_ports":[],"expires_in_secs":120,"ssh_account":std::env::var("MESHHARBOR_SHARED_SSH_TEST_ACCOUNT").unwrap_or_else(|_| "nobody".into())})).send().await.unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let share: Value = response.json().await.unwrap();
-    let grant = share["id"].as_str().unwrap();
-    let nonce = ObjectId::new().to_hex();
-    assert!(
-        !f.app
-            .state
-            .tenants
-            .is_member(f.tenant, f.recipient.id)
-            .await
-            .unwrap()
-    );
-    let script = root.path().join("native_login_pty_helper.py");
-    std::fs::write(&script, include_str!("fixtures/native_login_pty.py")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut carrier_offset = 0u64;
-    for mode in ["nonce", "live", "reopen"] {
-        let case = root.path().join(format!("{mode}.json"));
-        let transcript = root.path().join(format!("{mode}.transcript"));
-        std::fs::write(
-            &case,
-            serde_json::to_vec(
-                &json!({"mode":mode,"nonce":nonce,"server":f.app.base_url,"grant":grant}),
-            )
-            .unwrap(),
+    let other_dev = AgentDao::new(&f.app.db)
+        .create(
+            other_tid,
+            f.outsider.id,
+            "shared-gpu".into(),
+            "other-gpu-machine".into(),
+            OsKind::Linux,
+            "7.20.0".into(),
+            "other-dev-tok".into(),
+            None,
         )
-        .unwrap();
-        std::fs::set_permissions(&case, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
-            .arg(&script)
-            .arg(std::env::current_exe().unwrap())
-            .arg(&case)
-            .arg(&transcript)
-            .arg(mode)
-            .env("HOME", root.path())
-            .env("XDG_CONFIG_HOME", root.path().join("xdg"))
-            .env("TMPDIR", root.path())
-            .env("RUST_LOG", "off")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input
-            .write_all(b"not-a-real-share-fixture-password\n")
-            .await
-            .unwrap();
-        // Keep the private pipe open: EOF requests helper cleanup on any stage failure.
-        let stage = std::panic::AssertUnwindSafe(async {
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut terminal = None;
-        let mut hidden = false;
-        let mut revoke_at = None;
-        tokio::time::timeout(std::time::Duration::from_secs(45), async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let event: Value = serde_json::from_str(&line).unwrap();
-                match event["event"].as_str().unwrap() {
-                    "password-entered" => {
-                        assert_eq!(event["echo_off"], true);
-                        hidden = true;
-                    }
-                    "remote-ready" => {
-                        assert_eq!(mode, "live");
-                        assert!(revoke_at.is_none());
-                        revoke_at = Some(std::time::Instant::now());
-                        let r = f
-                            .app
-                            .auth_post(
-                                &format!("/api/device-shares/{grant}/revoke"),
-                                &f.owner.token,
-                            )
-                            .json(&json!({"expected_revision":0}))
-                            .send()
-                            .await
-                            .unwrap();
-                        assert_eq!(r.status().as_u16(), 200);
-                    }
-                    "cleanup" => {
-                        assert_eq!(event["pty_child_reaped"], true);
-                    }
-                    "terminal" => {
-                        terminal = Some(event);
-                        break;
-                    }
-                    _ => panic!("private PTY harness failed; no raw transcript printed"),
-                }
-            }
-        })
-        .await
-        .expect("composed CLI terminal deadline");
-        let result = terminal.expect("PTY helper must give authoritative child terminal");
-        println!("COMPOSED_SAFE_TERMINAL mode={mode} evidence={result}");
-        assert!(hidden);
-        assert_eq!(result["password_absent"], true);
-        let raw = std::fs::read(&transcript).unwrap();
-        assert!(
-            !raw.windows(b"not-a-real-share-fixture-password".len())
-                .any(|w| w == b"not-a-real-share-fixture-password")
-        );
-        if mode != "reopen" {
-            let check = tokio::time::timeout(std::time::Duration::from_secs(3),
-                tokio::process::Command::new("/usr/bin/python3")
-                .arg(&script).arg("--carrier-check")
-                .arg(root.path().join("agent.stderr"))
-                .arg(carrier_offset.to_string()).output()).await.unwrap().unwrap();
-            assert!(check.status.success(), "actual carrier endpoints not proved host-local; private logs retained");
-            let carrier: Value = serde_json::from_slice(&check.stdout).unwrap();
-            assert_eq!(carrier["host_local_both_endpoints"], true);
-            carrier_offset = carrier["end_offset"].as_u64().unwrap();
-            println!("COMPOSED_SAFE_CARRIER mode={mode} evidence={carrier}");
-        }
-        if mode == "nonce" {
-            assert_eq!(result["exit"], 0);
-            assert_eq!(result["nonce_count"], 1);
-        }
-        if mode == "live" {
-            assert!(revoke_at.unwrap().elapsed() < std::time::Duration::from_secs(8));
-            assert_ne!(result["exit"], 0);
-            assert_eq!(result["nonce_count"], 1);
-        }
-        if mode == "reopen" {
-            assert_ne!(result["exit"], 0);
-            assert_eq!(result["nonce_count"], 0);
-            assert_eq!(result["native_login_http403"], true);
-            // Same real endpoint/grant/recipient independently confirms actual status;
-            // do not infer metadata authorization from arbitrary transcript text.
-            let denied = f.app.auth_get(&format!("/api/device-shares/{grant}/ssh"), &f.recipient.token)
-                .send().await.unwrap();
-            assert_eq!(denied.status().as_u16(), 403);
-        }
-        }).catch_unwind().await;
-        // Never drop/kill the helper before giving it bounded exact-group cleanup.
-        drop(input);
-        let helper = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-            .await.expect("owned helper cleanup terminal not observed; FAIL, not clean")
-            .expect("owned helper wait failed");
-        let cleanup_path = std::path::PathBuf::from(format!("{}.cleanup.json", transcript.display()));
-        let cleanup: Value = serde_json::from_slice(&std::fs::read(cleanup_path)
-            .expect("owned PTY cleanup receipt missing; FAIL, not clean")).unwrap();
-        assert_eq!(cleanup["pty_child_reaped"], true);
-        if let Err(panic) = stage { std::panic::resume_unwind(panic); }
-        assert!(helper.success());
-    }
-    }).catch_unwind().await;
-    drop(agent_stdin.take());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), agent.wait())
         .await
         .unwrap()
+        .id
         .unwrap();
-    assert!(status.success());
-    if let Err(panic) = outcome {
-        let path = root.keep();
-        eprintln!("PRIVATE_COMPOSED_FAILURE_EVIDENCE={}", path.display());
-        std::panic::resume_unwind(panic);
+    sqlx::query(
+        "UPDATE agents SET status = 'online', ssh_host_pubkey = $1, ssh_policy = ssh_policy || '{\"mode\":\"on\",\"consent_mode\":\"auto\"}'::jsonb, capabilities = jsonb_set(capabilities, '{rpc}', $2::jsonb, true) WHERE id = $3",
+    )
+    .bind(&pubkey)
+    .bind(json!(["ssh", "ssh-consent", "shared-session-lease-v1", "shared-ssh-stream-v1"]))
+    .bind(other_dev)
+    .execute(f.app.db.pool())
+    .await
+    .unwrap();
+    let r2 = f
+        .app
+        .auth_post("/api/device-shares", &f.outsider.token)
+        .json(&json!({
+            "device_id": other_dev.to_hex(),
+            "recipient_user_id": f.recipient.id.to_hex(),
+            "permissions": {"ssh": true},
+            "ssh_account": "bob",
+            "expires_in_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    // Bare name is now ambiguous.
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        recipient_pinned_dev,
+        "shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: None,
+            error: Some(err),
+            ..
+        } => assert!(
+            err.contains("multiple shared devices match"),
+            "expected ambiguity error, got: {err}"
+        ),
+        other => panic!("duplicate shared name must refuse ambiguity, got {other:?}"),
     }
-    assert!(
-        !f.app
-            .state
-            .tenants
-            .is_member(f.tenant, f.recipient.id)
-            .await
-            .unwrap()
-    );
+    // Qualified `<owner>/<device>` resolves deterministically!
+    match request_unified_shared_ssh(
+        &f,
+        recipient_tenant_id,
+        recipient_pinned_dev,
+        "dom_owner/shared-gpu",
+        &pubkey,
+        60,
+    )
+    .await
+    {
+        ServerMsg::SshResponse {
+            shared_bridge: Some(b),
+            error: None,
+            ..
+        } => {
+            assert_eq!(b.share_id, grant);
+            assert_eq!(b.account, "alice");
+        }
+        other => panic!("qualified <owner>/<device> must resolve deterministically, got {other:?}"),
+    }
 }
 
 /// An SSH share names the device account it runs as. Without one, with a malformed one, on a

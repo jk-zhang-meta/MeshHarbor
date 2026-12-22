@@ -118,7 +118,8 @@ pub async fn run_with_options(
         )
     {
         crate::ssh_resume::hint_detached_sessions(parsed.device);
-        let (node, socks_port) = localclient::ssh_target(parsed.device).await?;
+        let target = localclient::ssh_target(parsed.device).await?;
+        let node = target.node.clone();
         let key = mint_session_key().context("minting a session key")?;
         let public_openssh = key
             .public_key()
@@ -128,6 +129,36 @@ pub async fn run_with_options(
         if let Some(err) = grant.error {
             bail!("{err}");
         }
+        if let Some(bridge) = grant.shared_bridge {
+            let Some(host_pubkey) = grant.host_pubkey else {
+                bail!(
+                    "{} has not published an SSH host key, so this connection cannot be \
+                     verified.\nRefusing rather than trusting it on first use.",
+                    parsed.device
+                );
+            };
+            crate::ssh_config::record_verified_host_key(
+                &bridge.device_id,
+                parsed.device,
+                None,
+                crate::ssh_config::DEFAULT_SSH_PORT,
+                &host_pubkey,
+            );
+            let (force_tty, bridge_args) = match plan.command {
+                Some(cmd) => (true, vec![cmd]),
+                None => (false, Vec::new()),
+            };
+            return crate::share_sshcmd::run_bridge(
+                &host_pubkey,
+                bridge,
+                key,
+                None,
+                force_tty,
+                &bridge_args,
+            )
+            .await;
+        }
+        let socks_port = target.require_overlay_socks()?;
         let (address, port) = match (grant.address, grant.port) {
             (Some(a), Some(p)) => (a, p),
             _ => bail!("the server did not say where to dial and gave no reason"),
@@ -165,15 +196,128 @@ pub async fn run_with_options(
         .await;
     }
 
-    let grant = Grant::obtain_with_user(parsed.device, session_secs, parsed.requested_user).await?;
-    let ssh_user = parsed.requested_user.unwrap_or(SSH_USER);
-    let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(grant.client_options_for_args(args))
-        .arg("-p")
-        .arg(grant.ssh_port.to_string())
-        .arg(format!("{ssh_user}@{}", grant.ssh_address))
-        .args(args);
-    grant.launch("ssh", cmd).await
+    match ObtainedSsh::obtain_with_user(parsed.device, session_secs, parsed.requested_user).await? {
+        ObtainedSsh::Shared {
+            host_pubkey,
+            bridge,
+            key,
+        } => {
+            crate::share_sshcmd::run_bridge(
+                &host_pubkey,
+                bridge,
+                key,
+                parsed.requested_user,
+                false,
+                args,
+            )
+            .await
+        }
+        ObtainedSsh::Overlay(grant) => {
+            let ssh_user = parsed.requested_user.unwrap_or(SSH_USER);
+            let mut cmd = tokio::process::Command::new("ssh");
+            cmd.args(grant.client_options_for_args(args))
+                .arg("-p")
+                .arg(grant.ssh_port.to_string())
+                .arg(format!("{ssh_user}@{}", grant.ssh_address))
+                .args(args);
+            grant.launch("ssh", cmd).await
+        }
+    }
+}
+
+enum ObtainedSsh {
+    Overlay(Grant),
+    Shared {
+        host_pubkey: String,
+        bridge: tunnel_core::localapi::LocalSharedSshBridge,
+        key: ssh_key::PrivateKey,
+    },
+}
+
+impl ObtainedSsh {
+    async fn obtain_with_user(
+        device: &str,
+        session_secs: u64,
+        requested_user: Option<&str>,
+    ) -> Result<Self> {
+        let target = localclient::ssh_target(device).await?;
+        let node = target.node.clone();
+        let key = mint_session_key().context("minting a session key")?;
+        let public_openssh = key
+            .public_key()
+            .to_openssh()
+            .context("encoding the session public key")?;
+        let grant = localclient::ssh_session(&node, &public_openssh, session_secs).await?;
+        if let Some(err) = grant.error {
+            bail!("{err}");
+        }
+        let Some(host_pubkey) = grant.host_pubkey else {
+            bail!(
+                "{device} has not published an SSH host key, so this connection cannot be \
+                 verified.\nRefusing rather than trusting it on first use. The device needs \
+                 an agent that has had SSH enabled at least once (rc.444+)."
+            );
+        };
+        if let Some(bridge) = grant.shared_bridge {
+            crate::ssh_config::record_verified_host_key(
+                &bridge.device_id,
+                device,
+                None,
+                crate::ssh_config::DEFAULT_SSH_PORT,
+                &host_pubkey,
+            );
+            return Ok(Self::Shared {
+                host_pubkey,
+                bridge,
+                key,
+            });
+        }
+        let socks_port = target.require_overlay_socks()?;
+        let (address, port) = match (grant.address, grant.port) {
+            (Some(a), Some(p)) => (a, p),
+            _ => bail!("the server did not say where to dial and gave no reason"),
+        };
+        crate::ssh_config::record_verified_host_key(
+            &node,
+            device,
+            Some(&address),
+            port,
+            &host_pubkey,
+        );
+        let front = if socks_port.is_some() {
+            Some(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?)
+        } else {
+            None
+        };
+        let (ssh_address, ssh_port) = match &front {
+            Some(listener) => ("127.0.0.1".to_string(), listener.local_addr()?.port()),
+            None => (address.clone(), port),
+        };
+        let dir = PrivateDir::new().context("creating a private directory for the session")?;
+        write_private(
+            &dir.path().join("id"),
+            key.to_openssh(ssh_key::LineEnding::LF)?.as_bytes(),
+        )
+        .context("writing the session key")?;
+        write_private(
+            &dir.path().join("known_hosts"),
+            format!("[{ssh_address}]:{ssh_port} {host_pubkey}\n").as_bytes(),
+        )
+        .context("writing known_hosts")?;
+        let (mux_socket, mux_persist_secs) =
+            resolve_mux_socket(&node, requested_user.unwrap_or(SSH_USER), session_secs);
+        Ok(Self::Overlay(Grant {
+            dir,
+            ssh_address,
+            ssh_port,
+            front,
+            socks_port,
+            address,
+            port,
+            mux_socket,
+            mux_persist_secs,
+        }))
+    }
 }
 
 /// One connection's worth of grant: a single-use identity, the place to dial,
@@ -195,99 +339,6 @@ struct Grant {
 }
 
 impl Grant {
-    #[allow(dead_code)]
-    async fn obtain(device: &str, session_secs: u64) -> Result<Self> {
-        Self::obtain_with_user(device, session_secs, None).await
-    }
-
-    async fn obtain_with_user(
-        device: &str,
-        session_secs: u64,
-        requested_user: Option<&str>,
-    ) -> Result<Self> {
-        let (node, socks_port) = localclient::ssh_target(device).await?;
-        // 1. A fresh identity per session. Never reused, never written anywhere
-        //    but the private temp dir below, and the daemon never sees the
-        //    private half.
-        let key = mint_session_key().context("minting a session key")?;
-        let public_openssh = key
-            .public_key()
-            .to_openssh()
-            .context("encoding the session public key")?;
-
-        // 2. Ask the daemon, which relays to the server over its authenticated WS.
-        //    A dashboard display name is turned into the hex agent id first
-        //    (`docs/device-naming.md`); anything the server resolves itself —
-        //    a fleet name, an id — goes exactly as typed.
-        let grant = localclient::ssh_session(&node, &public_openssh, session_secs).await?;
-
-        if let Some(err) = grant.error {
-            bail!("{err}");
-        }
-        let (address, port) = match (grant.address, grant.port) {
-            (Some(a), Some(p)) => (a, p),
-            // The server answers either a place to dial or a reason; neither is a
-            // protocol violation we should paper over with a guess.
-            _ => bail!("the server did not say where to dial and gave no reason"),
-        };
-        let Some(host_pubkey) = grant.host_pubkey else {
-            bail!(
-                "{device} has not published an SSH host key, so this connection cannot be \
-                 verified.\nRefusing rather than trusting it on first use. The device needs \
-                 an agent that has had SSH enabled at least once (rc.444+)."
-            );
-        };
-        crate::ssh_config::record_verified_host_key(
-            &node,
-            device,
-            Some(&address),
-            port,
-            &host_pubkey,
-        );
-
-        // The netstack installs no OS route. Own a loopback listener for this
-        // client process and bridge connections through the primary's SOCKS front.
-        let front = if socks_port.is_some() {
-            Some(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?)
-        } else {
-            None
-        };
-        let (ssh_address, ssh_port) = match &front {
-            Some(listener) => ("127.0.0.1".to_string(), listener.local_addr()?.port()),
-            None => (address.clone(), port),
-        };
-
-        // 3. Everything the client needs, in a directory only this user can read.
-        let dir = PrivateDir::new().context("creating a private directory for the session")?;
-        write_private(
-            &dir.path().join("id"),
-            key.to_openssh(ssh_key::LineEnding::LF)?.as_bytes(),
-        )
-        .context("writing the session key")?;
-        // Bracketed host form — required whenever the port is not 22, which for
-        // meshharbor SSH is the normal case (default 2222).
-        write_private(
-            &dir.path().join("known_hosts"),
-            format!("[{ssh_address}]:{ssh_port} {host_pubkey}\n").as_bytes(),
-        )
-        .context("writing known_hosts")?;
-
-        let (mux_socket, mux_persist_secs) =
-            resolve_mux_socket(&node, requested_user.unwrap_or(SSH_USER), session_secs);
-
-        Ok(Self {
-            dir,
-            ssh_address,
-            ssh_port,
-            front,
-            socks_port,
-            address,
-            port,
-            mux_socket,
-            mux_persist_secs,
-        })
-    }
-
     fn client_options_for_args(&self, user_args: &[String]) -> Vec<std::ffi::OsString> {
         let include_mux = !user_overrides_mux(user_args);
         self.build_client_options(include_mux)
@@ -766,20 +817,39 @@ async fn proxy_grant(host: &str) -> Result<()> {
 
     let public_openssh = discover_local_ed25519_pubkey().await?;
     let target = localclient::strip_mesh_suffix(host).await;
-    let (node, socks_port) = localclient::ssh_target(&target).await?;
+    let resolved = localclient::ssh_target(&target).await?;
+    let node = resolved.node.clone();
     let grant = localclient::ssh_session(&node, &public_openssh, 0).await?;
     if let Some(err) = grant.error {
         bail!("{err}");
     }
-    let (address, grant_port) = match (grant.address, grant.port) {
-        (Some(a), Some(p)) => (a, p),
-        _ => bail!("the server did not say where to dial and gave no reason"),
-    };
     let Some(host_pubkey) = grant.host_pubkey else {
         bail!(
             "{target} has not published an SSH host key, so this connection cannot be \
              verified.\nRefusing rather than trusting it on first use."
         );
+    };
+    if let Some(bridge) = grant.shared_bridge {
+        crate::ssh_config::record_verified_host_key(
+            &bridge.device_id,
+            &target,
+            None,
+            crate::ssh_config::DEFAULT_SSH_PORT,
+            &host_pubkey,
+        );
+        let (addr, _guard) =
+            crate::share_sshcmd::open_bridge_listener(&host_pubkey, bridge, &public_openssh, 0)
+                .await?;
+        let sock = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connecting to shared SSH bridge on {addr}"))?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
+        return pump(sock, tokio::io::stdin(), tokio::io::stdout()).await;
+    }
+    let socks_port = resolved.require_overlay_socks()?;
+    let (address, grant_port) = match (grant.address, grant.port) {
+        (Some(a), Some(p)) => (a, p),
+        _ => bail!("the server did not say where to dial and gave no reason"),
     };
     crate::ssh_config::record_verified_host_key(
         &node,

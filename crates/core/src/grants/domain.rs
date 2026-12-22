@@ -189,3 +189,10 @@ pub(super) fn pinned(core: &Core, home: ObjectId, actor: ObjectId, source: Objec
         })
     })
 }
+
+pub(super) fn home_for_actor(
+    core: &Core,
+    actor: ObjectId,
+) -> Result<Option<(ObjectId, BTreeSet<ObjectId>)>, ApiError> {
+    Ok(domain(core)?.and_then(|mut d| d.homes.remove(&actor).map(|h| (h.tenant, h.devices))))
+}

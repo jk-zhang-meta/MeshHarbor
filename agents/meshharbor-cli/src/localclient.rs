@@ -428,9 +428,9 @@ async fn primary_devices(client: &mut localapi::Client) -> Option<Vec<DeviceRowL
     }
 }
 
-/// `exec` / `ssh`: the selector to SEND for what a person typed — as typed,
-/// or the hex agent id of the one device whose display name it is. Refuses an
-/// ambiguous display name; a command runs as SYSTEM/root on whatever it names.
+/// `exec`: the selector to SEND for what a person typed — as typed, or the hex
+/// agent id of the one same-organization device whose display name it is.
+/// Shared cross-account devices are excluded (fleet `exec` is same-org only).
 pub async fn agent_selector(target: &str) -> Result<String> {
     if names::is_literal(target) {
         return Ok(target.to_string());
@@ -440,7 +440,9 @@ pub async fn agent_selector(target: &str) -> Result<String> {
     let Ok(mut client) = localapi::connect().await else {
         return Ok(target.to_string());
     };
-    let rows = primary_devices(&mut client).await;
+    let rows = primary_devices(&mut client)
+        .await
+        .map(|list| list.into_iter().filter(|r| !r.is_shared).collect::<Vec<_>>());
     match names::resolve_selector(target, rows.as_deref(), Need::AgentId) {
         Resolution::AsTyped => Ok(target.to_string()),
         Resolution::Device(r) => Ok(r.id.clone()),
@@ -448,13 +450,58 @@ pub async fn agent_selector(target: &str) -> Result<String> {
     }
 }
 
-/// SSH uses the primary's grant authority and its own userspace front. Neither
-/// a literal overlay IP nor a daemon-only SOCKS environment variable is a
-/// server-side agent selector or an OS route.
-pub async fn ssh_target(target: &str) -> Result<(String, Option<u16>)> {
+/// Resolved SSH selector plus deferred overlay SOCKS5 validation.
+///
+/// Shared cross-account SSH uses the management WebSocket and isolated WebRTC
+/// bridge rather than the primary overlay, so `require_overlay_socks()` is
+/// evaluated only when the server returns a same-org overlay grant.
+pub struct SshTarget {
+    pub node: String,
+    socks_port: std::result::Result<Option<u16>, String>,
+}
+
+impl SshTarget {
+    pub fn require_overlay_socks(&self) -> Result<Option<u16>> {
+        self.socks_port.clone().map_err(|msg| anyhow!("{msg}"))
+    }
+}
+
+/// Pure selector resolution for `mh ssh` / `mh proxy --grant`:
+/// same-org devices ALWAYS take precedence over received shared devices, so an
+/// external sharer can never shadow or cause ambiguity against an owned device.
+fn resolve_ssh_selector_from_rows(target: &str, rows: Option<&[DeviceRowLite]>) -> Result<String> {
+    let Some(rows) = rows else {
+        return Ok(target.to_string());
+    };
+    let own_rows: Vec<DeviceRowLite> = rows.iter().filter(|r| !r.is_shared).cloned().collect();
+    match names::resolve_selector(target, Some(&own_rows), Need::AgentId) {
+        Resolution::Device(row) => return Ok(row.id.clone()),
+        Resolution::Ambiguous(matches) => return Err(names::ambiguity_error(target, &matches)),
+        Resolution::AsTyped => {
+            if names::has_resolvable_name(target, &own_rows) {
+                return Ok(target.to_string());
+            }
+        }
+    }
+    let shared_rows: Vec<DeviceRowLite> = rows
+        .iter()
+        .filter(|r| r.is_shared && r.share_ssh)
+        .cloned()
+        .collect();
+    match names::resolve_selector(target, Some(&shared_rows), Need::AgentId) {
+        Resolution::Device(row) => Ok(row.share_id.clone().unwrap_or_else(|| row.id.clone())),
+        Resolution::Ambiguous(matches) => Err(names::ambiguity_error(target, &matches)),
+        Resolution::AsTyped => Ok(target.to_string()),
+    }
+}
+
+/// SSH uses the primary's grant authority and (for same-org overlay targets)
+/// its userspace SOCKS5 front. Overlay SOCKS readiness is deferred so shared
+/// cross-account SSH works even before a netstack overlay finishes joining.
+pub async fn ssh_target(target: &str) -> Result<SshTarget> {
     let mut client = localapi::connect().await.map_err(daemon_err)?;
     let status = client.status().await.map_err(daemon_err)?;
-    let socks = ssh_socks_port(&status)?;
+    let socks_port = ssh_socks_port(&status).map_err(|e| e.to_string());
     let node = if let Ok(ip) = target.parse::<std::net::IpAddr>() {
         let peers = client.peers().await.map_err(daemon_err)?;
         let primary = status
@@ -467,13 +514,9 @@ pub async fn ssh_target(target: &str) -> Result<(String, Option<u16>)> {
         target.to_string()
     } else {
         let rows = primary_devices(&mut client).await;
-        match names::resolve_selector(target, rows.as_deref(), Need::AgentId) {
-            Resolution::AsTyped => target.to_string(),
-            Resolution::Device(row) => row.id.clone(),
-            Resolution::Ambiguous(rows) => return Err(names::ambiguity_error(target, &rows)),
-        }
+        resolve_ssh_selector_from_rows(target, rows.as_deref())?
     };
-    Ok((node, socks))
+    Ok(SshTarget { node, socks_port })
 }
 
 /// The overlay SOCKS5 front `mh proxy` must dial through — the same answer
@@ -516,7 +559,9 @@ async fn ping_target(
     if names::is_literal(target) {
         return Ok(target.to_string());
     }
-    let rows = primary_devices(client).await;
+    let rows = primary_devices(client)
+        .await
+        .map(|list| list.into_iter().filter(|r| !r.is_shared).collect::<Vec<_>>());
     match names::resolve_selector(target, rows.as_deref(), Need::OverlayIp) {
         Resolution::AsTyped => Ok(target.to_string()),
         Resolution::Device(r) => {
@@ -1422,6 +1467,8 @@ pub struct SshGrant {
     pub bulk_v3_allowed: bool,
     pub bulk_v3_max_lanes: Option<u8>,
     pub bulk_v3_session_ref: Option<String>,
+    /// MeshHarbor v7.20.0 — isolated cross-account shared SSH bridge ticket.
+    pub shared_bridge: Option<localapi::LocalSharedSshBridge>,
 }
 
 /// Typed `BulkProtocol::V3` plan returned by the local daemon's origin broker.
@@ -1696,6 +1743,7 @@ async fn ssh_session_once(
         public_key: public_key.to_string(),
         session_secs,
         two_factor_code: two_factor_code.map(localapi::Secret),
+        supports_shared_bridge: true,
     };
     match client.request(&req).await.map_err(|e| anyhow!("{e}"))? {
         localapi::Response::SshSession {
@@ -1712,6 +1760,7 @@ async fn ssh_session_once(
             bulk_v3_allowed,
             bulk_v3_max_lanes,
             bulk_v3_session_ref,
+            shared_bridge,
             ..
         } => Ok((
             SshGrant {
@@ -1727,6 +1776,7 @@ async fn ssh_session_once(
                 bulk_v3_allowed,
                 bulk_v3_max_lanes,
                 bulk_v3_session_ref,
+                shared_bridge,
             },
             two_factor,
         )),
@@ -3842,6 +3892,9 @@ fn device_name_parts(r: &localapi::DeviceRowLite) -> (String, String) {
     if r.is_guest {
         suffix.push_str(" [guest]");
     }
+    if r.is_shared {
+        suffix.push_str(" [shared]");
+    }
     if r.is_self {
         suffix.push_str(" (this device)");
     }
@@ -3907,13 +3960,27 @@ fn fmt_device_row(r: &localapi::DeviceRowLite, peer: Option<&PeerInfo>, name_w: 
         _ => '○',
     };
     let name = fit_device_name(r, name_w);
-    let dns = r
-        .magic_dns_fqdn
-        .as_deref()
-        .or(r.magic_dns_name.as_deref())
-        .unwrap_or(DASH);
+    let dns = if r.is_shared {
+        r.share_owner
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+            .map(|o| format!("from {o}"))
+            .unwrap_or_else(|| DASH.to_string())
+    } else {
+        r.magic_dns_fqdn
+            .as_deref()
+            .or(r.magic_dns_name.as_deref())
+            .unwrap_or(DASH)
+            .to_string()
+    };
     let conn = if r.is_self {
         "self".to_string()
+    } else if r.is_shared {
+        if r.share_ssh {
+            "shared · ssh".to_string()
+        } else {
+            "shared".to_string()
+        }
     } else {
         match peer {
             Some(p) => {
@@ -5698,6 +5765,76 @@ mod display_name_tests {
         assert!(
             val.get("service").is_none(),
             "must not inject 'service' into legacy bare peer JSON: {raw}"
+        );
+    }
+
+    #[test]
+    fn resolve_ssh_selector_prioritizes_own_org_and_resolves_shared_to_share_id() {
+        let own = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000101".into(),
+            name: "workbox".into(),
+            display_name: Some("Workstation".into()),
+            overlay_ip: Some("100.64.0.10".into()),
+            is_shared: false,
+            share_id: None,
+            share_ssh: false,
+            ..Default::default()
+        };
+        let shared_same_display = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000201".into(),
+            name: "ext-box".into(),
+            display_name: Some("Workstation".into()),
+            overlay_ip: None,
+            is_shared: true,
+            share_id: Some("65f000000000000000000901".into()),
+            share_ssh: true,
+            ..Default::default()
+        };
+        let shared_unique = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000202".into(),
+            name: "gpu-node".into(),
+            display_name: Some("Partner GPU".into()),
+            overlay_ip: None,
+            is_shared: true,
+            share_id: Some("65f000000000000000000902".into()),
+            share_ssh: true,
+            ..Default::default()
+        };
+        let shared_desktop_only = DeviceRowLite {
+            kind: "agent".into(),
+            id: "65f000000000000000000203".into(),
+            name: "win-desktop".into(),
+            display_name: Some("Partner Desktop".into()),
+            overlay_ip: None,
+            is_shared: true,
+            share_id: Some("65f000000000000000000903".into()),
+            share_ssh: false,
+            ..Default::default()
+        };
+        let rows = vec![own, shared_same_display, shared_unique, shared_desktop_only];
+
+        // 1. Owned display_name collision with shared device resolves unambiguously to own org!
+        assert_eq!(
+            resolve_ssh_selector_from_rows("Workstation", Some(&rows)).unwrap(),
+            "65f000000000000000000101"
+        );
+        // 2. Owned fleet name stays as typed even if shared devices exist.
+        assert_eq!(
+            resolve_ssh_selector_from_rows("workbox", Some(&rows)).unwrap(),
+            "workbox"
+        );
+        // 3. Unique shared SSH display_name resolves directly to its share_id!
+        assert_eq!(
+            resolve_ssh_selector_from_rows("Partner GPU", Some(&rows)).unwrap(),
+            "65f000000000000000000902"
+        );
+        // 4. Shared desktop-only device (share_ssh=false) is not selected as SSH display_name.
+        assert_eq!(
+            resolve_ssh_selector_from_rows("Partner Desktop", Some(&rows)).unwrap(),
+            "Partner Desktop"
         );
     }
 }

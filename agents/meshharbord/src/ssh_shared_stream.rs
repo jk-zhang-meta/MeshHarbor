@@ -29,7 +29,6 @@ pub struct SharedSshSpec {
     pub consent_mode: Option<ConsentMode>,
     pub expires_at_ms: u64,
     pub session_secs: u64,
-    pub return_context: Option<crate::ssh::ReturnContextInput>,
 }
 /// Prepared once, consumed once. The grant is private to this stream; it never
 /// enters the process-global GRANTS table or authenticates an overlay SSH port.
@@ -77,8 +76,6 @@ impl SharedSshStream {
         }
         let ctx = crate::ssh::sshd::Ctx::build(cfg, services)
             .context("device has no usable embedded SSH host key")?;
-        let return_session =
-            crate::ssh::ReturnSession::bind(cfg, &spec.grant_id, spec.return_context)?;
         let grant = crate::ssh::Grant::for_shared_stream(
             spec.recipient_user_id,
             spec.grant_id,
@@ -93,7 +90,6 @@ impl SharedSshStream {
             }),
             ssh_limits::clamp_session_secs(spec.session_secs),
             Instant::now() + window,
-            return_session,
         );
         Ok(Self { ctx, grant, refresh })
     }
@@ -217,7 +213,6 @@ mod tests {
                 .as_millis() as u64
                 + 30_000,
             session_secs: 30,
-            return_context: None,
         }
     }
     fn prepared(key: &PrivateKey, listed: Option<&PrivateKey>) -> SharedSshStream {
@@ -284,138 +279,6 @@ mod tests {
         .unwrap()
         .success()
     }
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ssh_return_context_is_private_to_the_authenticated_shared_shell() {
-        use meshharbor_remote_control::signaling::ReturnContext;
-        // Another recipient and a returned SSH child have distinct specs,
-        // even when running under the same target OS account.
-        for (seed, handle) in [(184, Some("ab")), (185, Some("cd")), (186, None)] {
-            let target = key(seed);
-            let mut setup = spec(&target);
-            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-            let outbox = crate::ssh::ReturnWorkOutbox::new(&tx);
-            setup.return_context = handle.map(|s| (ReturnContext(s.repeat(32)), outbox.clone()));
-            let cancel = CancellationToken::new();
-            let _guard = cancel.clone().drop_guard();
-            let stream = prepared_spec(setup, None, false)
-                .socket_pair(cancel)
-                .await
-                .unwrap();
-            let mut client = connect(stream).await;
-            assert!(auth(&mut client, target).await);
-            let mut ch = client.channel_open_session().await.unwrap();
-            ch.request_pty(true, "xterm", 80, 24, 0, 0, &[])
-                .await
-                .unwrap();
-            ch.request_shell(true).await.unwrap();
-            if handle.is_some() {
-                assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(5), outbox.next(&mut rx))
-                        .await
-                        .unwrap(),
-                    Some(
-                        meshharbor_remote_control::signaling::ClientMsg::ReturnWork {
-                            active: true,
-                            ..
-                        }
-                    )
-                ));
-            }
-            ch.data(b"printf '\\nSSH_WORK=%s|%s\\n' \"$MESHHARBOR_RETURN_CONTEXT\" \"$MESHHARBOR_RETURN_SERVER\"; exit\n".as_slice())
-                .await
-                .unwrap();
-            let expected = match handle {
-                Some(s) => format!("SSH_WORK={}|https://work.test/shared", s.repeat(32)),
-                None => "SSH_WORK=|".into(),
-            };
-            let seen = tokio::time::timeout(Duration::from_secs(8), async {
-                let mut out = Vec::new();
-                while let Some(msg) = ch.wait().await {
-                    if let russh::ChannelMsg::Data { data } = msg {
-                        out.extend_from_slice(&data);
-                        if String::from_utf8_lossy(&out)
-                            .lines()
-                            .any(|line| line == expected)
-                        {
-                            return true;
-                        }
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap();
-            assert!(
-                seen,
-                "wrong work environment in the authenticated shared shell"
-            );
-            if handle.is_some() {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while let Some(meshharbor_remote_control::signaling::ClientMsg::ReturnWork {
-                        grant_id,
-                        active,
-                    }) = outbox.next(&mut rx).await
-                    {
-                        assert_eq!(grant_id, "shared-stream-fixture");
-                        if !active {
-                            return;
-                        }
-                    }
-                    panic!("missing shell close report");
-                })
-                .await
-                .unwrap();
-            }
-            assert!(rx.try_recv().is_err());
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ssh_return_context_closing_one_shell_ends_work_on_a_live_connection() {
-        use meshharbor_remote_control::signaling::{ClientMsg, ReturnContext};
-        let target = key(187);
-        let mut setup = spec(&target);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let outbox = crate::ssh::ReturnWorkOutbox::new(&tx);
-        setup.return_context = Some((ReturnContext("ef".repeat(32)), outbox.clone()));
-        let cancel = CancellationToken::new();
-        let _guard = cancel.clone().drop_guard();
-        let stream = prepared_spec(setup, None, false)
-            .socket_pair(cancel)
-            .await
-            .unwrap();
-        let mut client = connect(stream).await;
-        assert!(auth(&mut client, target).await);
-        let mut shell = client.channel_open_session().await.unwrap();
-        shell
-            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
-            .await
-            .unwrap();
-        shell.request_shell(true).await.unwrap();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), outbox.next(&mut rx))
-                .await
-                .unwrap(),
-            Some(ClientMsg::ReturnWork { active: true, .. })
-        ));
-        shell.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while let Some(ClientMsg::ReturnWork { active, .. }) = outbox.next(&mut rx).await {
-                if !active {
-                    return;
-                }
-            }
-            panic!("missing close report");
-        })
-        .await
-        .unwrap();
-        let second = client.channel_open_session().await.unwrap();
-        second.close().await.unwrap();
-        assert!(rx.try_recv().is_err());
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_ssh_real_socketpair_exact_grant_no_key_list_fallback_or_subsystem_forward() {
         let target = key(77);

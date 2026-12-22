@@ -29,18 +29,6 @@
       >
         {{ t('mh.deviceInvitations.account') }}
       </v-btn>
-      <v-btn
-        v-if="returnUser"
-        class="text-none"
-        :variant="activeSection === 'return' ? 'tonal' : 'outlined'"
-        :color="activeSection === 'return' ? 'primary' : undefined"
-        :aria-pressed="activeSection === 'return'"
-        prepend-icon="mdi-console"
-        data-testid="invite-return"
-        @click="choose('return')"
-      >
-        {{ t('mh.returnSsh.title') }}
-      </v-btn>
     </div>
     <TemporaryDevicesSection
       v-if="organization && activeSection === 'device'"
@@ -48,7 +36,7 @@
       :tenant-id="organization.id"
       @updated="emit('updated', $event)"
     />
-    <DeviceSharesView v-else embedded :hide-return-tab="Boolean(organization)" />
+    <DeviceSharesView v-else embedded />
   </section>
 </template>
 
@@ -58,7 +46,6 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import TemporaryDevicesSection from '@/components/admin/TemporaryDevicesSection.vue'
 import DeviceSharesView from '@/views/account/DeviceSharesView.vue'
-import { usePersonalReturnUser } from '@/composables/useReturnAccess'
 import { useAuthStore } from '@/stores/auth'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import { useTenantStore } from '@/stores/tenant'
@@ -69,7 +56,6 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const returnUser = usePersonalReturnUser()
 const tenants = useTenantStore()
 const caps = useCapabilitiesStore()
 
@@ -85,21 +71,19 @@ const organization = computed(() => {
 // Keep both legacy links and native sent/received shortcuts working.
 const deviceSelected = computed(() => {
   const { invite, tab, direction, share_device } = route.query
-  if (share_device || direction === 'sent' || direction === 'received' || direction === 'return') return false
+  if (share_device || direction === 'sent' || direction === 'received') return false
   return invite === 'device' || (invite !== 'account' && tab === 'temporary')
 })
 
-const activeSection = computed<'device' | 'account' | 'return'>(() => {
-  if (returnUser.value && route.query.direction === 'return') return 'return'
-  return deviceSelected.value ? 'device' : 'account'
-})
+const activeSection = computed<'device' | 'account'>(() =>
+  deviceSelected.value ? 'device' : 'account',
+)
 
-function choose(next: 'device' | 'account' | 'return') {
+function choose(next: 'device' | 'account') {
   if (activeSection.value === next) return
   const query = { ...route.query }
-  query.invite = next === 'return' ? 'account' : next
-  if (next === 'return') query.direction = 'return'
-  else delete query.direction
+  query.invite = next
+  delete query.direction
   delete query.share_device
   void router.replace({ query })
 }

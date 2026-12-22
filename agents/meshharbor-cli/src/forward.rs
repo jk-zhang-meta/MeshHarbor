@@ -684,29 +684,6 @@ pub async fn run_shared_ssh_transport(
     run_embedded_ssh_transport(socket, agent, ready).await
 }
 
-/// The return request already pins its duration and target. The upgrade
-/// repeats only the originating ephemeral public key.
-pub(crate) async fn run_return_ssh_transport(
-    request_endpoint: String,
-    poll_token: String,
-    public_key: String,
-    agent: ObjectId,
-    ready: tunnel_core::driver::ListeningHook,
-) -> Result<SessionOutcome> {
-    let url = format!(
-        "{}?public_key={}",
-        derive_ws_url(&request_endpoint)?,
-        urlencoding_lite(&public_key)
-    );
-    let request = ws_request(&url, Some(&poll_token))
-        .map_err(|_| anyhow::anyhow!("Invalid return SSH WebSocket request"))?;
-    drop(poll_token);
-    let (socket, _) = connect_ws_direct(request, std::time::Duration::from_secs(8))
-        .await
-        .map_err(|_| anyhow::anyhow!("Return SSH WebSocket authorization failed"))?;
-    run_embedded_ssh_transport(socket, agent, ready).await
-}
-
 async fn run_embedded_ssh_transport(
     socket: CliWs,
     agent: ObjectId,

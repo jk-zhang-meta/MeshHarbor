@@ -74,7 +74,7 @@ pub struct DeviceListQuery {
     /// `online` | `stale` | `offline` | `unhealthy` (`stale` or `offline`).
     #[serde(default)]
     pub presence: Option<String>,
-    /// `owned` | `guest` | `invited` | `ephemeral`.
+    /// `owned` | `guest` | `invited` | `ephemeral` | `shared`.
     #[serde(default)]
     pub access: Option<String>,
     /// `linux` | `windows` | `macos` | `android` | `ios` (case-insensitive).
@@ -98,6 +98,11 @@ pub struct DeviceListQuery {
     /// Case-insensitive tag match (comma-separated multi-tag AND match).
     #[serde(default)]
     pub tag: Option<String>,
+    /// MeshHarbor v7.20 — opt-in flag (`1` / `true`) sent by v7.20+ daemons on
+    /// `/api/agent/self/devices` to include received cross-account shares and
+    /// populate `facets.shared`. Omitted by v7.19 daemons for safe rolling upgrades.
+    #[serde(default)]
+    pub include_shared: Option<String>,
 }
 
 /// Distinct owner account entry for the Web UI Account Filter dropdown,
@@ -233,6 +238,17 @@ pub struct DeviceRow {
     /// Super-admin only: true for auto-enrolled fresh Guest devices; omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_guest: bool,
+    /// Cross-account device shared with the calling device's owner (agent-self view only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_shared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_ssh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_account: Option<String>,
     /// True for devices pinned as management devices in `management_domain`; omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_management_device: bool,
@@ -902,6 +918,7 @@ pub enum AccessFilter {
     Guest,
     Invited,
     Ephemeral,
+    Shared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1048,7 +1065,10 @@ pub fn compute_device_facets(rows: &[DeviceRow]) -> DeviceListFacets {
         if r.ephemeral {
             facets.ephemeral += 1;
         }
-        if r.invite.is_none() && !r.ephemeral && !r.is_guest {
+        if r.is_shared {
+            *facets.shared.get_or_insert(0) += 1;
+        }
+        if r.invite.is_none() && !r.ephemeral && !r.is_guest && !r.is_shared {
             facets.owned += 1;
         }
         if let Some(role) = r.vpn_role.as_deref() {
@@ -1233,6 +1253,7 @@ pub fn parse_query(params: &DeviceListQuery) -> Result<DeviceQuery, ApiError> {
             "guest" => Some(AccessFilter::Guest),
             "invited" => Some(AccessFilter::Invited),
             "ephemeral" => Some(AccessFilter::Ephemeral),
+            "shared" => Some(AccessFilter::Shared),
             _ => return Err(ApiError::BadRequest(format!("Unknown access: {raw}"))),
         },
     };
@@ -1368,10 +1389,13 @@ fn row_matches_filters(r: &DeviceRow, query: &DeviceQuery) -> bool {
     }
     if let Some(access) = query.access {
         let ok = match access {
-            AccessFilter::Owned => r.invite.is_none() && !r.ephemeral && !r.is_guest,
+            AccessFilter::Owned => {
+                r.invite.is_none() && !r.ephemeral && !r.is_guest && !r.is_shared
+            }
             AccessFilter::Guest => r.is_guest,
             AccessFilter::Invited => r.invite.is_some(),
             AccessFilter::Ephemeral => r.ephemeral,
+            AccessFilter::Shared => r.is_shared,
         };
         if !ok {
             return false;
@@ -1612,6 +1636,11 @@ pub(crate) fn agent_row(
         gpu_server: a.gpu_server,
         is_outdated,
         is_guest: a.is_guest,
+        is_shared: false,
+        share_id: None,
+        share_owner: None,
+        share_ssh: false,
+        share_account: None,
         is_management_device: false,
         gpu_inventory: a.gpu_inventory,
     }
@@ -1704,6 +1733,11 @@ pub(crate) fn client_row(
         gpu_server: false,
         is_outdated,
         is_guest: false,
+        is_shared: false,
+        share_id: None,
+        share_owner: None,
+        share_ssh: false,
+        share_account: None,
         is_management_device: false,
         gpu_inventory: None,
     }
@@ -1794,6 +1828,9 @@ fn row_matches(r: &DeviceRow, needle: &str) -> bool {
         || r.tenant_name
             .as_deref()
             .is_some_and(|t| t.to_lowercase().contains(needle))
+        || r.share_owner
+            .as_deref()
+            .is_some_and(|o| o.to_lowercase().contains(needle))
 }
 
 /// `None` sorts LAST ascending — a grid sorted by overlay ip should lead
@@ -1899,6 +1936,11 @@ mod tests {
             gpu_server: false,
             is_outdated: false,
             is_guest: false,
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_ssh: false,
+            share_account: None,
             is_management_device: false,
             gpu_inventory: None,
         }
@@ -1979,7 +2021,7 @@ mod tests {
     fn parse_query_rejects_unknown_filter_values_with_bad_request() {
         let bad_cases = [
             DeviceListQuery { presence: Some("awake".into()), ..Default::default() },
-            DeviceListQuery { access: Some("shared".into()), ..Default::default() },
+            DeviceListQuery { access: Some("bogus".into()), ..Default::default() },
             DeviceListQuery { os: Some("freebsd".into()), ..Default::default() },
             DeviceListQuery { role: Some("master".into()), ..Default::default() },
             DeviceListQuery { version_state: Some("beta".into()), ..Default::default() },
@@ -2011,6 +2053,12 @@ mod tests {
         let parsed = parse_query(&valid).unwrap();
         assert_eq!(parsed.presence, Some(PresenceFilter::Unhealthy));
         assert_eq!(parsed.access, Some(AccessFilter::Invited));
+        let shared_q = parse_query(&DeviceListQuery {
+            access: Some("shared".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(shared_q.access, Some(AccessFilter::Shared));
         assert_eq!(parsed.os, Some(OsKind::Macos));
         assert_eq!(parsed.role, Some(RoleFilter::VpnExit));
         assert_eq!(parsed.version_state, Some(VersionStateFilter::Outdated));
@@ -2512,6 +2560,11 @@ mod tests {
             gpu_server: r.gpu_server,
             is_outdated: r.is_outdated,
             is_guest: r.is_guest,
+            is_shared: r.is_shared,
+            share_id: r.share_id.clone(),
+            share_owner: r.share_owner.clone(),
+            share_ssh: r.share_ssh,
+            share_account: r.share_account.clone(),
             is_management_device: r.is_management_device,
             gpu_inventory: r.gpu_inventory.clone(),
         }

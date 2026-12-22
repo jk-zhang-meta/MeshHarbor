@@ -3840,6 +3840,7 @@ impl LocalApiState for DaemonState {
         public_key: &str,
         session_secs: u64,
         two_factor_code: Option<&str>,
+        supports_shared_bridge: bool,
     ) -> Response {
         if self.is_receive_only() {
             return tunnel_core::localapi::receive_only_refused();
@@ -3880,6 +3881,7 @@ impl LocalApiState for DaemonState {
                 target: node.to_string(),
                 public_key: public_key.to_string(),
                 session_secs,
+                supports_shared_bridge,
                 // A person's request: no agent session's ticket (FR-90 P3-8).
             })
             .await
@@ -3959,6 +3961,15 @@ impl LocalApiState for DaemonState {
             (false, None, None)
         };
 
+        let shared_bridge = if answer.error.is_none()
+            && !self.is_receive_only()
+            && !self.is_primary_retired()
+        {
+            answer.shared_bridge
+        } else {
+            None
+        };
+
         Response::SshSession {
             request_id,
             node: node.to_string(),
@@ -3976,6 +3987,7 @@ impl LocalApiState for DaemonState {
             bulk_v3_allowed,
             bulk_v3_max_lanes,
             bulk_v3_session_ref,
+            shared_bridge,
         }
     }
 
@@ -14779,7 +14791,7 @@ mod tests {
         assert!(state.gpu_alerts(0).alerts.is_empty());
 
         // Verify ssh_session (allowed on Scope::Person!) and exec_remote refuse immediately.
-        match state.ssh_session("peer-one", "ssh-ed25519 AAAA", 60, None).await {
+        match state.ssh_session("peer-one", "ssh-ed25519 AAAA", 60, None, true).await {
             Response::Error { message } => assert!(
                 message.contains("signed out"),
                 "ssh_session must refuse retired primary: {message}"
@@ -14802,6 +14814,7 @@ mod tests {
                 public_key: "ssh-ed25519 AAAA".into(),
                 session_secs: 60,
                 two_factor_code: None,
+                supports_shared_bridge: true,
             })
             .unwrap();
             let (serve_res, client_res) = tokio::join!(
@@ -18497,7 +18510,7 @@ mod tests {
         }
         for resp in [
             state.grants_pair(None).await,
-            state.ssh_session("prod", "ssh-ed25519 AAAA", 60, None).await,
+            state.ssh_session("prod", "ssh-ed25519 AAAA", 60, None, true).await,
             state.exec_remote("prod", "sh", "id", 1000, None).await,
             state.ping("prod", 500, false).await,
             state.gpu_fleet("", false, 0, &[], None).await,

@@ -1398,6 +1398,36 @@ pub struct ExternalPasswordState {
     pub max_permissions: Option<String>,
 }
 
+/// LocalAPI projection of a server-authorized single-device shared SSH bridge.
+/// Returned on [`Response::SshSession`] when `mh ssh <device>` resolves to a
+/// cross-account received share rather than an overlay peer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSharedSshBridge {
+    /// Active `device_share_grants` ID (24-hex ObjectId).
+    pub share_id: String,
+    /// Target device's agent ID (24-hex ObjectId).
+    pub device_id: String,
+    /// Authorized OS login account on the shared device.
+    pub account: String,
+    /// Single-use, short-lived, key-bound bearer ticket for the WS bridge.
+    pub token: String,
+    /// Base HTTPS server URL (from the local daemon's enrollment) to dial
+    /// `{server_url}/api/device-shares/{share_id}/ssh/ws`.
+    pub server_url: String,
+}
+
+impl std::fmt::Debug for LocalSharedSshBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalSharedSshBridge")
+            .field("share_id", &self.share_id)
+            .field("device_id", &self.device_id)
+            .field("account", &self.account)
+            .field("server_url", &self.server_url)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 const fn default_bulk_v3_lanes() -> u8 {
     1
 }
@@ -1642,6 +1672,10 @@ pub enum Request {
         /// FR-129 — the person's two-factor code for a target that asks for one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         two_factor_code: Option<Secret>,
+        /// MeshHarbor v7.20 — set by CLIs that understand
+        /// `Response::SshSession.shared_bridge`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_shared_bridge: bool,
     },
     /// MeshHarbor v7.9.0 — plan a `BulkProtocol::V3` HarborFabric split-TCP trunk path
     /// for an already-authorized origin SSH session (`session_ref`). Never carries `fabricd`
@@ -2927,6 +2961,10 @@ pub enum Response {
         /// for `Request::BulkV3*` calls (never exposes `grant_token` or `fabricd` secrets).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bulk_v3_session_ref: Option<String>,
+        /// MeshHarbor v7.20.0 — present when the target resolved to a cross-account
+        /// shared device. Clients connect via the isolated single-device SSH bridge.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_bridge: Option<LocalSharedSshBridge>,
     },
     /// Answer to [`Request::BulkV3Plan`].
     BulkV3Plan {
@@ -4250,6 +4288,7 @@ pub trait LocalApiState: Send + Sync {
         _public_key: &str,
         _session_secs: u64,
         _two_factor_code: Option<&str>,
+        _supports_shared_bridge: bool,
     ) -> Response {
         Response::Error {
             message: "this node cannot originate SSH sessions (no server connection)".into(),
@@ -5675,6 +5714,7 @@ where
                     public_key,
                     session_secs,
                     two_factor_code,
+                    supports_shared_bridge,
                 }) => {
                     state
                         .ssh_session(
@@ -5682,6 +5722,7 @@ where
                             &public_key,
                             session_secs,
                             two_factor_code.as_ref().map(|c| c.0.as_str()),
+                            supports_shared_bridge,
                         )
                         .await
                 }
@@ -14874,6 +14915,7 @@ mod personal_system_status_tests {
                 _pk: &str,
                 _secs: u64,
                 _tf: Option<&str>,
+                _supports_shared_bridge: bool,
             ) -> Response {
                 Response::SshSession {
                     request_id: "r1".into(),
@@ -14892,6 +14934,7 @@ mod personal_system_status_tests {
                     bulk_v3_allowed: false,
                     bulk_v3_max_lanes: None,
                     bulk_v3_session_ref: None,
+                    shared_bridge: None,
                 }
             }
             async fn exec_remote(
@@ -14947,6 +14990,7 @@ mod personal_system_status_tests {
                 public_key: "ssh-ed25519 AAAA".into(),
                 session_secs: 60,
                 two_factor_code: None,
+                supports_shared_bridge: true,
             },
             Request::BulkV3Plan {
                 session_ref: "sess-1".into(),
@@ -15063,6 +15107,7 @@ mod personal_system_status_tests {
                     public_key: "ssh-ed25519 AAAA".into(),
                     session_secs: 60,
                     two_factor_code: None,
+                    supports_shared_bridge: true,
                 })
                 .await
                 .unwrap()

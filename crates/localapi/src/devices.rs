@@ -64,7 +64,7 @@ pub struct DevicesQuery {
     /// `online` | `stale` | `offline` | `unhealthy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<String>,
-    /// `owned` | `guest` | `invited` | `ephemeral`.
+    /// `owned` | `guest` | `invited` | `ephemeral` | `shared`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
     /// `linux` | `windows` | `macos` | `android` | `ios`.
@@ -108,6 +108,8 @@ pub struct DeviceListFacetsLite {
     pub invited: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub ephemeral: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<u64>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub vpn_nodes: u64,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -215,6 +217,30 @@ pub struct DeviceRowLite {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub is_guest: bool,
+    /// Cross-account shared device received by this device's owner. Serialised
+    /// only when true; never exposes the sharer's overlay network or org.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_shared: bool,
+    /// Active `device_share_grants` ID for a shared row (`is_shared == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    /// Owner username/label for a shared row (used for disambiguation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_owner: Option<String>,
+    /// Whether the active share grants SSH access.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub share_ssh: bool,
+    /// Authorized SSH login account on the shared device (when `share_ssh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_account: Option<String>,
     /// Present only for a device in the org through a live invitation: when
     /// it joined and when its access ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +590,11 @@ mod tests {
             reachable: true,
             ephemeral: false,
             is_guest: false,
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_ssh: false,
+            share_account: None,
             invite: None,
             is_self: false,
             public_ip: None,

@@ -1176,6 +1176,12 @@ pub enum ClientMsg {
         /// device and checked there; the centre never checks or keeps it. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         two_factor_code: Option<crate::models::Confidential>,
+        /// MeshHarbor v7.20 — set by daemons and CLIs that understand
+        /// `ServerMsg::SshResponse.shared_bridge`. Older v7.19 origins omit
+        /// this field so the server can fail clearly with an upgrade message
+        /// instead of handing back a bridge payload they would silently drop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_shared_bridge: bool,
     },
 
     /// FR-85 P3 — the device reports one thing that happened to a REMOTE
@@ -3296,6 +3302,33 @@ pub struct SharedSshSetup {
     pub return_context: Option<ReturnContext>,
 }
 
+/// Scoped single-device shared SSH WebSocket bridge authorization returned on
+/// [`ServerMsg::SshResponse`] when `mh ssh <device>` resolves to a live
+/// cross-account share instead of a same-organization overlay device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSshBridgeInfo {
+    /// Active `device_share_grants` ID (24-hex ObjectId).
+    pub share_id: String,
+    /// Target device's agent ID (24-hex ObjectId).
+    pub device_id: String,
+    /// The authorized OS login account on the shared device (e.g. `root`).
+    pub account: String,
+    /// Single-use, short-lived, key-bound bearer ticket for
+    /// `GET /api/device-shares/{share_id}/ssh/ws`.
+    pub token: String,
+}
+
+impl std::fmt::Debug for SharedSshBridgeInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSshBridgeInfo")
+            .field("share_id", &self.share_id)
+            .field("device_id", &self.device_id)
+            .field("account", &self.account)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Messages the server sends.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -4261,6 +4294,11 @@ pub enum ServerMsg {
         /// `<=30s` opening / `<=15s` active lease bounds. Absent defaults to `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bulk_v3_grant: Option<BulkV3Grant>,
+        /// v7.20.0 — present when the target resolved to a cross-account shared
+        /// device rather than a same-org overlay peer. Clients dial the isolated
+        /// single-device SSH WebSocket bridge instead of an overlay IP.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_bridge: Option<SharedSshBridgeInfo>,
     },
 
     /// v7.9.0 (§4.6) — authoritative server answer to
@@ -7083,6 +7121,7 @@ mod tests {
             resume: false,
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
+            shared_bridge: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""host_pubkey""#), "must reach the wire");
@@ -7109,6 +7148,7 @@ mod tests {
             resume: false,
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
+            shared_bridge: None,
         };
         let s = serde_json::to_string(&refused).unwrap();
         assert!(!s.contains("host_pubkey"), "absent, not null");
@@ -13010,6 +13050,7 @@ mod fr130_wire_tests {
             resume: false,
             bulk_v3_allowed: true,
             bulk_v3_grant: Some(grant.clone()),
+            shared_bridge: None,
         };
         let wire = serde_json::to_string(&msg).unwrap();
         assert!(wire.contains(r#""bulk_v3_allowed":true"#));

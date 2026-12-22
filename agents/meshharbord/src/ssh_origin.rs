@@ -40,6 +40,9 @@ pub struct SshGrantAnswer {
     /// MeshHarbor v7.9.0 — server-issued bounded Bulk V3 capability grant (kept daemon-internal;
     /// NEVER forwarded verbatim over LocalAPI).
     pub bulk_v3_grant: Option<meshharbor_remote_control::signaling::BulkV3Grant>,
+    /// MeshHarbor v7.20.0 — isolated single-device WebSocket bridge ticket when
+    /// `mh ssh <device>` resolved to a received cross-account device share.
+    pub shared_bridge: Option<tunnel_core::localapi::LocalSharedSshBridge>,
 }
 
 type Pending = HashMap<String, oneshot::Sender<SshGrantAnswer>>;

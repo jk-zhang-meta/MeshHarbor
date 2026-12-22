@@ -248,15 +248,6 @@ pub(crate) struct SshLease {
 }
 
 impl SshLease {
-    pub(crate) fn work_identity(&self) -> Option<(ObjectId, ObjectId, ObjectId, &str)> {
-        (self.managed && !self.resume_allowed && !self.via_service).then_some((
-            self.caller.user_id,
-            self.tenant_id,
-            self.agent_id,
-            &self.grant_id,
-        ))
-    }
-
     pub(crate) async fn current(&self, state: &NetworkState) -> bool {
         let (tid, aid) = (self.tenant_id, self.agent_id);
         // The first policy fences every older key, including resumable keys.
@@ -1894,15 +1885,8 @@ async fn decide_after_auth(
         access_epoch: access_epoch.clone(),
         until: redeem_by + std::time::Duration::from_secs(session_secs),
     });
-    let (return_context, work_registration) = if !bulk_v3_allowed && bulk_v3_grant.is_none() {
-        crate::return_access::invite_context(state, lease.clone(), session_secs)
-            .await
-            .unzip()
-    } else {
-        (None, None)
-    };
     let msg = ServerMsg::SshGrant {
-        return_context,
+        return_context: None,
         two_factor_code: two_factor_code.cloned(),
         grant_id: grant_id.clone(),
         public_key: public_key.to_string(),
@@ -1938,12 +1922,11 @@ async fn decide_after_auth(
         }
         return Err(SshDenyReason::CallerNotAllowed);
     }
-    let acks = match state.fleet.rc_hub.push_ssh_grant_on(
-        agent_id,
-        tenant_id,
-        msg,
-        work_registration.as_ref().map(|reg| &reg.connection),
-    ) {
+    let acks = match state
+        .fleet
+        .rc_hub
+        .push_ssh_grant_on(agent_id, tenant_id, msg, None)
+    {
         Ok(acks) => acks,
         // The hub distinguishes "not connected" from "connected but cannot
         // honour it", and the caller needs that difference: one is wait and
@@ -2043,7 +2026,6 @@ async fn decide_after_auth(
     tokio::spawn(grants::with_browser(
         grants::current_browser(),
         async move {
-            let _work = work_registration;
             lease.watch(lease_state).await;
         },
     ));

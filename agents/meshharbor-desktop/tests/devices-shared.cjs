@@ -859,6 +859,160 @@ async function runTests() {
   const afterResetRows = hLeak.renderedSnapshots[hLeak.renderedSnapshots.length - 1] || [];
   assert.equal(afterResetRows.some((r) => r.shared), false, 'Late cmd_received_device_shares from old authEpoch must NEVER leak');
 
+  // 10) v7.20.0: When /api/agent/self/devices returns unified is_shared=true rows +
+  //     facets.shared, Desktop enriches them from cmd_received_device_shares with ZERO
+  //     duplicates, accurate pill counts, and native access=shared filtering!
+  const sampleSharedItems = sampleShares();
+  const sharedServerRow = {
+    kind: 'agent',
+    id: sampleSharedItems[0].device_id,
+    name: sampleSharedItems[0].device_name,
+    display_name: sampleSharedItems[0].device_display_name || null,
+    os: sampleSharedItems[0].device_os,
+    version: sampleSharedItems[0].device_version,
+    presence: sampleSharedItems[0].device_presence,
+    is_online: true,
+    is_self: false,
+    is_shared: true,
+    share_id: sampleSharedItems[0].id,
+    share_owner: sampleSharedItems[0].owner_username,
+    share_ssh: Boolean(sampleSharedItems[0].permissions.ssh),
+    share_account: sampleSharedItems[0].ssh_account || null,
+  };
+  const unifiedAccessCalls = [];
+  const hUnified = createHarness(async (cmd, args) => {
+    if (cmd === 'cmd_devices') {
+      unifiedAccessCalls.push(args && args.access ? args.access : null);
+      const allItems = orgItems.concat([sharedServerRow]);
+      const filtered = args && args.access === 'shared' ? [sharedServerRow] : allItems;
+      return {
+        items: filtered,
+        total: filtered.length,
+        page: 1,
+        per_page: 25,
+        total_pages: 1,
+        overlay: 'ok',
+        facets: {
+          total: allItems.length,
+          online: allItems.length,
+          stale: 0,
+          offline: 0,
+          owned: orgItems.length,
+          invited: 0,
+          shared: 1,
+        },
+      };
+    }
+    if (cmd === 'cmd_received_device_shares') {
+      return { items: [sampleSharedItems[0]], total: 1, page: 1 };
+    }
+    if (cmd === 'cmd_mesh') return { enabled: false };
+    return {};
+  });
+  hUnified.doc.dispatch('meshharbor:view', 'devices');
+  await flushMicrotasks();
+  const unifiedDefaultRows = hUnified.renderedSnapshots[hUnified.renderedSnapshots.length - 1] || [];
+  const matchingInDefault = unifiedDefaultRows.filter((r) => r.id === sharedServerRow.id);
+  assert.equal(matchingInDefault.length, 1, 'v7.20.0: shared row from cmd_devices must NOT duplicate cmd_received_device_shares');
+  assert.equal(matchingInDefault[0].shared, true, 'v7.20.0: unified row must carry shared=true');
+  assert.equal(matchingInDefault[0].share_permissions.desktop_view, Boolean(sampleSharedItems[0].permissions.desktop_view), 'v7.20.0: unified row must retain enriched desktop_view permission');
+  assert.ok(
+    pillText(hUnified.pillMap.shared).includes('1'),
+    `v7.20.0: Shared pill count must show 1 (not 0), got: ${pillText(hUnified.pillMap.shared)}`,
+  );
+  assert.ok(
+    pillText(hUnified.pillMap.all).includes(String(orgItems.length + 1)),
+    `v7.20.0: All pill count must not double-count shared row, got: ${pillText(hUnified.pillMap.all)}`,
+  );
+
+  // Unconditionally click the real Shared pill!
+  hUnified.pillMap.shared.click();
+  await flushMicrotasks();
+  assert.ok(
+    unifiedAccessCalls.includes('shared'),
+    `v7.20.0: clicking Shared pill against unified server must send access=shared, got ${JSON.stringify(unifiedAccessCalls)}`,
+  );
+  const unifiedSharedOnly = hUnified.renderedSnapshots[hUnified.renderedSnapshots.length - 1] || [];
+  assert.equal(unifiedSharedOnly.length, 1, 'v7.20.0: access=shared filter must show exactly 1 shared row');
+  assert.equal(unifiedSharedOnly[0].id, sharedServerRow.id);
+
+  // 11) v7.20.0 multi-page pagination: 10 owned + 1 shared at per_page=10 must NOT
+  //     double-count or duplicate the shared device across pages 1 and 2!
+  const tenOwned = Array.from({ length: 10 }, (_, idx) => ({
+    kind: 'agent',
+    id: `65f0000000000000000000${String(10 + idx)}`,
+    name: `owned-${idx}`,
+    os: 'linux',
+    version: '7.20.0',
+    presence: 'online',
+    is_online: true,
+    is_self: idx === 0,
+  }));
+  const hUnifiedMulti = createHarness(async (cmd, args) => {
+    if (cmd === 'cmd_devices') {
+      const p = (args && args.page) || 1;
+      const items = p === 1 ? tenOwned : [sharedServerRow];
+      return {
+        items,
+        total: 11,
+        page: p,
+        per_page: 10,
+        total_pages: 2,
+        overlay: 'ok',
+        facets: { total: 11, online: 11, stale: 0, offline: 0, owned: 10, invited: 0, shared: 1 },
+      };
+    }
+    if (cmd === 'cmd_received_device_shares') {
+      return { items: [sampleSharedItems[0]], total: 1, page: 1 };
+    }
+    if (cmd === 'cmd_mesh') return { enabled: false };
+    return {};
+  });
+  hUnifiedMulti.doc.dispatch('meshharbor:view', 'devices');
+  await flushMicrotasks();
+  const up1 = hUnifiedMulti.renderedSnapshots[hUnifiedMulti.renderedSnapshots.length - 1] || [];
+  assert.equal(up1.length, 10, 'v7.20.0 multi-page: page 1 must render 10 rows');
+  assert.ok(hUnifiedMulti.byId.get('dv-pager-range').textContent.includes('1–10') && hUnifiedMulti.byId.get('dv-pager-range').textContent.includes('11'));
+  assert.ok(pillText(hUnifiedMulti.pillMap.all).includes('11'), `v7.20.0 multi-page: All pill must be 11 (not 12), got: ${pillText(hUnifiedMulti.pillMap.all)}`);
+  hUnifiedMulti.byId.get('dv-next').click();
+  await flushMicrotasks();
+  const up2 = hUnifiedMulti.renderedSnapshots[hUnifiedMulti.renderedSnapshots.length - 1] || [];
+  assert.equal(up2.length, 1, 'v7.20.0 multi-page: page 2 must render 1 shared row (not 2)');
+  assert.equal(up2[0].id, sharedServerRow.id);
+  assert.ok(hUnifiedMulti.byId.get('dv-pager-range').textContent.includes('11–11') && hUnifiedMulti.byId.get('dv-pager-range').textContent.includes('11'));
+
+  // 12) v7.20.0 failed enrichment: if cmd_received_device_shares fails, server-provided
+  //     is_shared rows still appear in both default and Shared filter with conservative perms!
+  const hEnrichFail = createHarness(async (cmd, args) => {
+    if (cmd === 'cmd_devices') {
+      const allItems = orgItems.concat([sharedServerRow]);
+      const filtered = args && args.access === 'shared' ? [sharedServerRow] : allItems;
+      return {
+        items: filtered,
+        total: filtered.length,
+        page: 1,
+        per_page: 25,
+        total_pages: 1,
+        overlay: 'ok',
+        facets: { total: allItems.length, online: allItems.length, stale: 0, offline: 0, owned: orgItems.length, invited: 0, shared: 1 },
+      };
+    }
+    if (cmd === 'cmd_received_device_shares') {
+      throw new Error('temporary enrichment outage');
+    }
+    if (cmd === 'cmd_mesh') return { enabled: false };
+    return {};
+  });
+  hEnrichFail.doc.dispatch('meshharbor:view', 'devices');
+  await flushMicrotasks();
+  hEnrichFail.pillMap.shared.click();
+  await flushMicrotasks();
+  const enrichFailShared = hEnrichFail.renderedSnapshots[hEnrichFail.renderedSnapshots.length - 1] || [];
+  assert.equal(enrichFailShared.length, 1, 'v7.20.0: Shared filter must preserve server shared row when enrichment fails');
+  assert.equal(enrichFailShared[0].id, sharedServerRow.id);
+  assert.equal(enrichFailShared[0].share_permissions.desktop_view, false, 'v7.20.0: unavailable permissions must fail conservative');
+  assert.equal(enrichFailShared[0].share_permissions.ssh, Boolean(sharedServerRow.share_ssh));
+
   console.log('devices-shared.cjs: all assertions passed');
 }
 

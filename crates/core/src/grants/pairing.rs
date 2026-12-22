@@ -109,7 +109,6 @@ pub async fn redeem(
 pub(super) enum Purpose {
     Browser,
     Platform(ObjectId, String),
-    SharedSsh(ObjectId, u32),
 }
 pub(super) async fn exchange(
     core: &Core,
@@ -142,10 +141,6 @@ pub(super) async fn exchange(
     let token = secret();
     let (stored, ttl) = match &purpose {
         Purpose::Browser => (digest(&token), PAIR_SECONDS),
-        Purpose::SharedSsh(grant, revision) => (
-            shared_login::record(*grant, *revision, &token),
-            meshharbor_services::auth::SSH_PAIR_SECONDS,
-        ),
         Purpose::Platform(device, base) if *device == id => {
             (platform::record(base, &digest(&token)), platform::SECONDS)
         }

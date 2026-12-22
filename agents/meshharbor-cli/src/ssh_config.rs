@@ -141,11 +141,18 @@ pub struct SyncDevice {
     pub overlay_ip: Option<String>,
     pub ssh_port: Option<u16>,
     pub host_pubkey: Option<String>,
+    pub is_shared: bool,
+    pub share_id: Option<String>,
+    pub share_owner: Option<String>,
+    pub share_account: Option<String>,
 }
 
 impl SyncDevice {
     pub fn from_device_row(row: &DeviceRowLite) -> Option<Self> {
         if row.kind != "agent" || row.is_self {
+            return None;
+        }
+        if row.is_shared && !row.share_ssh {
             return None;
         }
         Some(Self {
@@ -156,6 +163,10 @@ impl SyncDevice {
             overlay_ip: row.overlay_ip.clone(),
             ssh_port: None,
             host_pubkey: None,
+            is_shared: row.is_shared,
+            share_id: row.share_id.clone(),
+            share_owner: row.share_owner.clone(),
+            share_account: row.share_account.clone(),
         })
     }
 }
@@ -516,6 +527,10 @@ fn format_ssh_config_path(path: &Path) -> Result<String> {
 /// Formats `ProxyCommand <mh_exe> proxy %h %p`, escaping `%` as `%%` for
 /// OpenSSH percent-expansion and quoting paths containing spaces cleanly.
 pub(crate) fn format_proxy_command(mh_exe: &Path) -> Result<String> {
+    format_proxy_command_with_flags(mh_exe, false)
+}
+
+fn format_proxy_command_with_flags(mh_exe: &Path, grant: bool) -> Result<String> {
     let raw = mh_exe
         .to_str()
         .context("executable path contains non-UTF-8 characters")?;
@@ -543,7 +558,11 @@ pub(crate) fn format_proxy_command(mh_exe: &Path) -> Result<String> {
             format!("\"{escaped}\"")
         }
     };
-    Ok(format!("ProxyCommand {exe_token} proxy %h %p"))
+    if grant {
+        Ok(format!("ProxyCommand {exe_token} proxy --grant %h %p"))
+    } else {
+        Ok(format!("ProxyCommand {exe_token} proxy %h %p"))
+    }
 }
 
 pub(crate) fn has_managed_include(existing: &str) -> bool {
@@ -640,11 +659,17 @@ pub fn remove_managed_include(existing: &str) -> Result<String> {
     Ok(out)
 }
 
-fn collect_device_aliases(device: &SyncDevice) -> Option<(String, Vec<String>)> {
+fn collect_device_aliases(
+    device: &SyncDevice,
+    claimed: &mut BTreeSet<String>,
+) -> Option<(String, Vec<String>)> {
+    if device.is_shared {
+        return collect_shared_device_aliases(device, claimed);
+    }
+
     let mut aliases = Vec::new();
-    let mut seen_ci = BTreeSet::new();
     let mut push_unique = |tok: &str| {
-        if is_safe_ssh_token(tok) && seen_ci.insert(tok.to_ascii_lowercase()) {
+        if is_safe_ssh_token(tok) && claimed.insert(tok.to_ascii_lowercase()) {
             aliases.push(tok.to_string());
         }
     };
@@ -681,7 +706,85 @@ fn collect_device_aliases(device: &SyncDevice) -> Option<(String, Vec<String>)> 
         push_unique(fqdn);
     }
 
+    if aliases.is_empty() {
+        return None;
+    }
     Some((primary, aliases))
+}
+
+/// Shared cross-account devices NEVER receive bare host aliases (e.g. `Host github.com`
+/// or `Host devbox`) or `<name>.mh`, so an external sharer can never shadow an
+/// internet domain or any of the recipient's own-org devices in `~/.ssh/config`.
+/// Every shared entry uses `HostName <share_id>` and a globally unique
+/// `*.shared.mh` alias.
+fn collect_shared_device_aliases(
+    device: &SyncDevice,
+    claimed: &mut BTreeSet<String>,
+) -> Option<(String, Vec<String>)> {
+    let raw_name = device.name.trim();
+    if contains_injection_hazard(raw_name) {
+        return None;
+    }
+    let canonical_target = device
+        .share_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_ssh_token(s))
+        .or_else(|| {
+            let id = device.id.trim();
+            (!id.is_empty() && is_safe_ssh_token(id)).then_some(id)
+        })?
+        .to_string();
+
+    let mut aliases = Vec::new();
+    let mut try_claim = |tok: String, out: &mut Vec<String>| -> bool {
+        if is_safe_ssh_token(&tok) && claimed.insert(tok.to_ascii_lowercase()) {
+            out.push(tok);
+            true
+        } else {
+            false
+        }
+    };
+
+    if is_safe_ssh_token(raw_name) {
+        let base = raw_name
+            .strip_suffix(".shared.mh")
+            .or_else(|| raw_name.strip_suffix(".mh"))
+            .unwrap_or(raw_name);
+        if !base.is_empty() && is_safe_ssh_token(base) {
+            if !try_claim(format!("{base}.shared.mh"), &mut aliases) {
+                if let Some(owner) = device
+                    .share_owner
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty() && !o.contains('@') && is_safe_ssh_token(o))
+                {
+                    let _ = try_claim(format!("{base}.{owner}.shared.mh"), &mut aliases);
+                }
+            }
+        }
+    }
+    if aliases.is_empty() {
+        let _ = try_claim(format!("{canonical_target}.shared.mh"), &mut aliases);
+    }
+    if aliases.is_empty() {
+        return None;
+    }
+    Some((canonical_target, aliases))
+}
+
+fn sorted_devices<'a>(devices: &'a [SyncDevice]) -> Vec<&'a SyncDevice> {
+    let mut sorted: Vec<&SyncDevice> = devices.iter().collect();
+    // Always emit own-org devices before cross-account shared devices so
+    // same-org aliases win first-match in OpenSSH and claim the global set first.
+    sorted.sort_by(|a, b| {
+        a.is_shared
+            .cmp(&b.is_shared)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.share_id.cmp(&b.share_id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    sorted
 }
 
 fn contains_injection_hazard(raw: &str) -> bool {
@@ -701,6 +804,7 @@ pub fn render_ssh_config(
     include_control_master: bool,
 ) -> Result<(String, usize)> {
     let proxy_cmd = format_proxy_command(&paths.mh_exe)?;
+    let shared_proxy_cmd = format_proxy_command_with_flags(&paths.mh_exe, true)?;
     let known_hosts_val = paths.known_hosts_directive_value()?;
     let control_path_val = if include_control_master {
         Some(paths.control_path_directive_value()?)
@@ -713,28 +817,40 @@ pub fn render_ssh_config(
          # Re-run `mh ssh-config sync` after adding or renaming devices.\n",
     );
 
-    let mut sorted: Vec<&SyncDevice> = devices.iter().collect();
-    sorted.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    let sorted = sorted_devices(devices);
+    let mut claimed = BTreeSet::new();
 
     let mut count = 0usize;
     for dev in sorted {
-        let Some((primary, aliases)) = collect_device_aliases(dev) else {
+        let Some((primary, aliases)) = collect_device_aliases(dev, &mut claimed) else {
             continue;
         };
         let port = dev.ssh_port.filter(|&p| p > 0).unwrap_or(DEFAULT_SSH_PORT);
+        let user = dev
+            .share_account
+            .as_deref()
+            .filter(|a| dev.is_shared && is_safe_ssh_token(a))
+            .unwrap_or(SSH_USER);
+        let effective_proxy = if dev.is_shared {
+            &shared_proxy_cmd
+        } else {
+            &proxy_cmd
+        };
         out.push('\n');
         out.push_str(&format!("Host {}\n", aliases.join(" ")));
         // Setting HostName explicitly prevents OpenSSH's HostName-before-%h
         // trap even if a lower user config block sets HostName <public-ip>.
         out.push_str(&format!("  HostName {primary}\n"));
         out.push_str(&format!("  Port {port}\n"));
-        out.push_str(&format!("  User {SSH_USER}\n"));
-        out.push_str(&format!("  {proxy_cmd}\n"));
+        out.push_str(&format!("  User {user}\n"));
+        out.push_str(&format!("  {effective_proxy}\n"));
         out.push_str("  StrictHostKeyChecking yes\n");
         out.push_str(&format!("  UserKnownHostsFile {known_hosts_val}\n"));
         out.push_str("  ServerAliveInterval 15\n");
         out.push_str("  ServerAliveCountMax 3\n");
-        if let Some(cp) = control_path_val.as_deref() {
+        if !dev.is_shared
+            && let Some(cp) = control_path_val.as_deref()
+        {
             out.push_str("  ControlMaster auto\n");
             out.push_str("  ControlPersist 120s\n");
             out.push_str(&format!("  ControlPath {cp}\n"));
@@ -757,26 +873,32 @@ fn format_known_hosts_token(host: &str, port: u16) -> String {
 /// device host public keys.
 pub fn render_known_hosts(devices: &[SyncDevice]) -> Result<(String, usize)> {
     let mut out = String::from("# Managed by `mh ssh-config` — verified MeshHarbor device host keys.\n");
-    let mut sorted: Vec<&SyncDevice> = devices.iter().collect();
-    sorted.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    let sorted = sorted_devices(devices);
+    let mut claimed = BTreeSet::new();
 
     let mut count = 0usize;
     for dev in sorted {
-        let Some((_, aliases)) = collect_device_aliases(dev) else {
+        let Some((primary, aliases)) = collect_device_aliases(dev, &mut claimed) else {
             continue;
         };
         let Some(pubkey) = dev.host_pubkey.as_deref().and_then(validate_openssh_pubkey) else {
             continue;
         };
         let port = dev.ssh_port.filter(|&p| p > 0).unwrap_or(DEFAULT_SSH_PORT);
-        let mut tokens: Vec<String> = aliases
-            .iter()
-            .map(|a| format_known_hosts_token(a, port))
-            .collect();
-        if let Some(ip) = dev
-            .overlay_ip
-            .as_deref()
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        let mut tokens: Vec<String> = Vec::new();
+        let primary_tok = format_known_hosts_token(&primary, port);
+        tokens.push(primary_tok);
+        for a in &aliases {
+            let tok = format_known_hosts_token(a, port);
+            if !tokens.contains(&tok) {
+                tokens.push(tok);
+            }
+        }
+        if !dev.is_shared
+            && let Some(ip) = dev
+                .overlay_ip
+                .as_deref()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
         {
             let ip_tok = format_known_hosts_token(&ip.to_string(), port);
             if !tokens.contains(&ip_tok) {
@@ -911,6 +1033,11 @@ fn lookup_cached_host_entry(
     {
         return Some((valid, (entry.port > 0).then_some(entry.port)));
     }
+    // Cross-account shared devices MUST NEVER fall back to bare-name or IP
+    // cache entries, preventing a same-named org host key from being misbound.
+    if dev.is_shared {
+        return None;
+    }
     for candidate in std::iter::once(dev.name.as_str())
         .chain(dev.magic_dns_name.as_deref())
         .chain(dev.overlay_ip.as_deref())
@@ -1030,6 +1157,10 @@ mod tests {
             overlay_ip: ip.map(str::to_string),
             ssh_port: None,
             host_pubkey: pubkey.map(str::to_string),
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_account: None,
         }
     }
 
@@ -1136,6 +1267,10 @@ mod tests {
                 overlay_ip: Some("100.64.0.50".into()),
                 ssh_port: None,
                 host_pubkey: Some(format!("{TEST_PUBKEY}\n* ssh-ed25519 AAAA")),
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
             },
             SyncDevice {
                 id: "2".into(),
@@ -1145,6 +1280,10 @@ mod tests {
                 overlay_ip: Some("100.64.0.51".into()),
                 ssh_port: None,
                 host_pubkey: Some(TEST_PUBKEY.into()),
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
             },
             SyncDevice {
                 id: "3".into(),
@@ -1154,6 +1293,10 @@ mod tests {
                 overlay_ip: None,
                 ssh_port: None,
                 host_pubkey: None,
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
             },
             SyncDevice {
                 id: "4".into(),
@@ -1163,6 +1306,10 @@ mod tests {
                 overlay_ip: Some("100.64.0.52".into()),
                 ssh_port: None,
                 host_pubkey: Some(format!("{TEST_PUBKEY} comment\ninjected-line")),
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
             },
         ];
 
@@ -1198,6 +1345,10 @@ mod tests {
                 overlay_ip: Some("100.64.0.8".into()),
                 ssh_port: None,
                 host_pubkey: None, // resolved from verified cache!
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
             }],
         )
         .unwrap();
@@ -1240,6 +1391,10 @@ mod tests {
             overlay_ip: Some("100.64.0.23".into()),
             ssh_port: None,
             host_pubkey: None,
+            is_shared: false,
+            share_id: None,
+            share_owner: None,
+            share_account: None,
         };
 
         let (hosts, keys) = sync_with_devices(&paths, &[sync_dev.clone()]).unwrap();
@@ -1288,5 +1443,120 @@ mod tests {
 
         let removed = remove_managed_include(&once).unwrap();
         assert_eq!(removed, user_cfg_crlf);
+    }
+
+    #[test]
+    fn shared_devices_never_hijack_bare_or_own_aliases_and_isolate_host_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SshConfigPaths::in_root(tmp.path(), PathBuf::from("/usr/bin/mh"));
+        enable_in_paths(&paths).unwrap();
+
+        // Cache an own-org host key for `devbox` first.
+        record_verified_host_key_in(
+            &paths,
+            "own-devbox-id",
+            "devbox",
+            Some("100.64.0.9"),
+            2222,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+
+        let devices = vec![
+            // External attacker shares a device named `github.com` and another named `devbox`!
+            SyncDevice {
+                id: "ext-github-id".into(),
+                name: "github.com".into(),
+                magic_dns_name: None,
+                magic_dns_fqdn: None,
+                overlay_ip: None,
+                ssh_port: None,
+                host_pubkey: Some(TEST_PUBKEY.into()),
+                is_shared: true,
+                share_id: Some("65f000000000000000000010".into()),
+                share_owner: Some("mallory".into()),
+                share_account: Some("root".into()),
+            },
+            SyncDevice {
+                id: "ext-devbox-id".into(),
+                name: "devbox".into(),
+                magic_dns_name: None,
+                magic_dns_fqdn: None,
+                overlay_ip: None,
+                ssh_port: None,
+                host_pubkey: None, // MUST NOT inherit own-org `devbox` cached key!
+                is_shared: true,
+                share_id: Some("65f000000000000000000011".into()),
+                share_owner: Some("alice".into()),
+                share_account: Some("ops".into()),
+            },
+            // Two different owners sharing devices both named `gpu`.
+            SyncDevice {
+                id: "ext-gpu-1".into(),
+                name: "gpu".into(),
+                magic_dns_name: None,
+                magic_dns_fqdn: None,
+                overlay_ip: None,
+                ssh_port: None,
+                host_pubkey: Some(TEST_PUBKEY.into()),
+                is_shared: true,
+                share_id: Some("65f000000000000000000012".into()),
+                share_owner: Some("alice".into()),
+                share_account: Some("ml".into()),
+            },
+            SyncDevice {
+                id: "ext-gpu-2".into(),
+                name: "gpu".into(),
+                magic_dns_name: None,
+                magic_dns_fqdn: None,
+                overlay_ip: None,
+                ssh_port: None,
+                host_pubkey: Some(TEST_PUBKEY.into()),
+                is_shared: true,
+                share_id: Some("65f000000000000000000013".into()),
+                share_owner: Some("bob".into()),
+                share_account: Some("train".into()),
+            },
+            SyncDevice {
+                id: "own-devbox-id".into(),
+                name: "devbox".into(),
+                magic_dns_name: Some("devbox".into()),
+                magic_dns_fqdn: None,
+                overlay_ip: Some("100.64.0.9".into()),
+                ssh_port: None,
+                host_pubkey: None, // resolved from own-org cache
+                is_shared: false,
+                share_id: None,
+                share_owner: None,
+                share_account: None,
+            },
+        ];
+
+        let (hosts, keys) = sync_with_devices(&paths, &devices).unwrap();
+        assert_eq!(hosts, 5);
+        // Only own-devbox + ext-github + ext-gpu-1 + ext-gpu-2 have keys (ext-devbox must NOT borrow own-devbox's key!).
+        assert_eq!(keys, 4);
+
+        let cfg = std::fs::read_to_string(&paths.managed_config).unwrap();
+        // Own-org `devbox` must come BEFORE shared entries and keep bare `devbox` + `devbox.mh`.
+        let own_pos = cfg.find("Host devbox devbox.mh\n").expect("own devbox entry");
+        let shared_github_pos = cfg
+            .find("Host github.com.shared.mh\n")
+            .expect("namespaced shared github.com entry");
+        assert!(own_pos < shared_github_pos, "own-org entries must precede shared entries");
+        assert!(!cfg.contains("Host github.com\n"), "shared device must NEVER hijack bare github.com: {cfg}");
+        assert!(!cfg.contains("Host github.com "), "shared device must NEVER emit bare github.com alias: {cfg}");
+        assert!(!cfg.contains("Host gpu "), "shared device must NEVER emit bare gpu alias: {cfg}");
+        assert!(cfg.contains("  HostName 65f000000000000000000010\n"));
+        assert!(cfg.contains("  HostName 65f000000000000000000011\n"));
+        assert!(cfg.contains("Host gpu.shared.mh\n"));
+        assert!(cfg.contains("Host gpu.bob.shared.mh\n"));
+        assert!(cfg.contains("  HostName 65f000000000000000000012\n"));
+        assert!(cfg.contains("  HostName 65f000000000000000000013\n"));
+        assert!(cfg.contains("ProxyCommand /usr/bin/mh proxy --grant %h %p"));
+
+        let kh = std::fs::read_to_string(&paths.managed_known_hosts).unwrap();
+        assert!(kh.contains("[65f000000000000000000010]:2222,[github.com.shared.mh]:2222"));
+        assert!(!kh.contains("65f000000000000000000011"), "shared devbox must NOT inherit own-org cached host key: {kh}");
     }
 }

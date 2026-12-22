@@ -157,15 +157,14 @@ impl AgentMsgHandler for NetworkAgentSocket {
     async fn handle(&self, ctx: &AgentCtx, msg: ClientMsg) -> Option<ClientMsg> {
         let state = &self.state;
         let msg = match msg {
-            ClientMsg::ReturnWork { grant_id, active } => {
-                state.return_access.activity(ctx, &grant_id, active);
+            ClientMsg::ReturnWork { .. } => {
                 return None;
             }
             ClientMsg::SharedSshPrepared {
                 session_id,
                 accepted,
             } => {
-                crate::shared_ssh::prepared(state, ctx, session_id, accepted).await;
+                crate::shared_ssh::handle_prepared(state, ctx, session_id, accepted).await;
                 return None;
             }
             ClientMsg::SharedSshLeaseChallenge {
@@ -174,7 +173,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 lease_epoch,
                 challenge_id,
             } => {
-                crate::shared_ssh::renew(
+                crate::shared_ssh::handle_lease_challenge(
                     state,
                     ctx,
                     session_id,
@@ -268,6 +267,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 public_key,
                 session_secs,
                 two_factor_code,
+                supports_shared_bridge,
             } => {
                 let state = state.clone();
                 let (tenant_id, agent_id, reply_tx) = (ctx.tenant_id, ctx.agent_id, ctx.tx.clone());
@@ -281,6 +281,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
                         public_key,
                         session_secs,
                         two_factor_code,
+                        supports_shared_bridge,
                         reply_tx,
                     )
                     .await;
@@ -347,13 +348,6 @@ impl AgentMsgHandler for NetworkAgentSocket {
             } => {
                 let state = state.clone();
                 let (tenant_id, agent_id) = (ctx.tenant_id, ctx.agent_id);
-                if matches!(
-                    kind,
-                    meshharbor_remote_control::models::SshActivityKind::SessionClose
-                ) && let Some(key) = grant_id.as_deref()
-                {
-                    state.return_access.activity(ctx, key, false);
-                }
                 tokio::spawn(async move {
                     record_ssh_activity(
                         &state, tenant_id, agent_id, grant_id, caller, kind, detail, exit_code,
@@ -622,7 +616,6 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
 
     fn revoked(&self, ctx: &AgentCtx) {
         self.state.fleet.rc_hub.unbind_control_connection(ctx);
-        self.state.return_access.disconnect(ctx);
         self.synced_zone_policies.remove(&ctx.agent_id);
         crate::overlay::revoke_agent_admission(&self.state, ctx.agent_id);
         let events = crate::org_relay::revoke_agent_sync(
@@ -659,7 +652,6 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
     /// connection instance (P7 flap resilience).
     async fn closing(&self, ctx: &AgentCtx) {
         self.state.fleet.rc_hub.unbind_control_connection(ctx);
-        self.state.return_access.disconnect(ctx);
         // MeshHarbor `auto`: what this connection's zone vouched for ends here.
         if self
             .state

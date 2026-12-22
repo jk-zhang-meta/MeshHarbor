@@ -29,10 +29,8 @@ pub mod mesh;
 /// Display names on the CLI: the peers↔devices join and the device-selector
 /// rule for `ping` / `exec` / `ssh` (pure; `docs/device-naming.md`).
 pub mod names;
-pub mod native_auth;
 /// FR-139 — `mh nvitop` (alias `mh gpu`) fleet GPU viewer, TUI watch, users, and free picker.
 pub mod nvitop;
-mod return_ssh;
 pub mod servicecmd;
 pub mod share_sshcmd;
 /// Zero-config `~/.ssh/config` and `known_hosts` synchronization (`mh ssh-config`).
