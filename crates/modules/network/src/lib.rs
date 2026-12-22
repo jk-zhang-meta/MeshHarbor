@@ -67,6 +67,7 @@ pub mod org_relay;
 pub mod overlay;
 pub mod path_quality;
 pub mod public_ingress;
+pub mod public_ingress_bridge;
 pub mod relay_allowance;
 pub mod service_registry;
 pub mod shared_ssh;
@@ -141,6 +142,24 @@ pub struct NetworkState {
     /// Per-edge strictly monotonic, wall-clock-ms seeded revision watermarks
     /// updated strictly while holding `public_ingress_edge_locks[edge_agent_id]`.
     pub public_ingress_edge_revisions: Arc<DashMap<ObjectId, u64>>,
+    /// Cross-tenant single-service reverse-tunnel fallback relay broker (v7.21).
+    pub public_ingress_bridge: Arc<public_ingress_bridge::PublicIngressBridgeHub>,
+    /// Short-TTL cache (5 s) for the resolved platform default forwarding edge
+    /// (`default_edge_name` owned by a `platform_admins` user), avoiding full
+    /// `agents` table scans on every dial or telemetry batch.
+    pub public_ingress_default_edge_cache: Arc<
+        std::sync::RwLock<
+            Option<(
+                std::time::Instant,
+                Option<meshharbor_remote_control::models::Agent>,
+            )>,
+        >,
+    >,
+    /// Per-`(route_id, edge_agent_id)` active connection gauges reported by
+    /// forwarding edges (120 s TTL), summed per `route_id` before writing to DB
+    /// so an idle regional edge never clobbers another active edge's count.
+    pub public_ingress_edge_active_conns:
+        Arc<DashMap<(ObjectId, ObjectId), (u32, std::time::Instant)>>,
     /// Unified Smart Mesh VPN DAO (grants, transit policies, user profiles, router gateways).
     pub vpn: Arc<VpnDao>,
     /// Connection-lifetime WS outbound channels for **tunnel-client**
@@ -406,6 +425,9 @@ impl Module for NetworkState {
             public_ingress: Arc::new(PublicIngressDao::new(db)),
             public_ingress_edge_locks: Arc::new(DashMap::new()),
             public_ingress_edge_revisions: Arc::new(DashMap::new()),
+            public_ingress_bridge: Arc::new(public_ingress_bridge::PublicIngressBridgeHub::new()),
+            public_ingress_default_edge_cache: Arc::new(std::sync::RwLock::new(None)),
+            public_ingress_edge_active_conns: Arc::new(DashMap::new()),
             vpn: Arc::new(VpnDao::new(db)),
             overlay_nodes_by_id: Arc::new(DashMap::new()),
             tunnel_client_cancels: Arc::new(DashMap::new()),
@@ -894,6 +916,18 @@ impl Module for NetworkState {
             .route(
                 "/agent/self/public-ingress",
                 post(routes::public_ingress::expose_self_public_ingress),
+            )
+            .route(
+                "/agent/self/public-ingress/relay/{stream_id}",
+                get(public_ingress_bridge::target_relay_ws),
+            )
+            .route(
+                "/internal/public-ingress/relay/{stream_id}",
+                get(public_ingress_bridge::edge_relay_ws),
+            )
+            .route(
+                "/public-ingress/account-handoff",
+                get(routes::public_ingress_proxy::account_handoff),
             )
             .route(
                 "/public-ingress/edges",

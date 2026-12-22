@@ -16,15 +16,13 @@
   </v-container>
 </template>
 
-<script setup lang="ts">
-import { appPath } from '@/utils/deployment'
-import { ref, onMounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { useAuthStore } from '@/stores/auth'
-import { useWsStore } from '@/stores/ws'
-import { useI18n } from 'vue-i18n'
+<script lang="ts">
+import { normalizeBasePath, stripDeploymentBase } from '@/utils/deploymentPath'
 
-function sanitizeRedirect(raw: unknown): string | null {
+const SERVER_HANDLED_APP_PATH_RE = /^\/(?:api\/public-ingress\/account-handoff$|s\/)/
+const SERVER_HANDLED_LEGACY_PREFIX_RE = /^\/meshharbor\/(?:api\/public-ingress\/account-handoff$|s\/)/
+
+export function sanitizeRedirect(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   if (!trimmed || !trimmed.startsWith('/')) return null
@@ -35,11 +33,61 @@ function sanitizeRedirect(raw: unknown): string | null {
   try {
     const resolved = new URL(trimmed, 'https://meshharbor.local')
     if (resolved.origin !== 'https://meshharbor.local') return null
+    if (!resolved.pathname.startsWith('/') || resolved.pathname.startsWith('//')) return null
+    if (resolved.pathname.includes(':') || resolved.pathname.includes('\\')) return null
     return resolved.pathname + resolved.search + resolved.hash
   } catch {
     return null
   }
 }
+
+export function resolveServerHandledRedirect(
+  rawTarget: unknown,
+  baseUrl = import.meta.env.BASE_URL || '/',
+): string | null {
+  const target = sanitizeRedirect(rawTarget)
+  if (!target) return null
+  const pathname = target.split(/[?#]/, 1)[0]
+  try {
+    const decoded = decodeURIComponent(pathname)
+    if (
+      decoded.includes('\\') ||
+      /[\u0000-\u001f\u007f]/.test(decoded) ||
+      decoded.split('/').some((segment) => segment === '.' || segment === '..')
+    ) {
+      return null
+    }
+  } catch {
+    return null
+  }
+  const base = normalizeBasePath(baseUrl)
+  if (base !== '/') {
+    const stripped = stripDeploymentBase(pathname, base)
+    if (stripped && SERVER_HANDLED_APP_PATH_RE.test(stripped)) {
+      return target
+    }
+    if (SERVER_HANDLED_APP_PATH_RE.test(pathname)) {
+      return `${base.slice(0, -1)}${target}`
+    }
+    return null
+  }
+  if (
+    SERVER_HANDLED_APP_PATH_RE.test(pathname) ||
+    SERVER_HANDLED_LEGACY_PREFIX_RE.test(pathname)
+  ) {
+    return target
+  }
+  return null
+}
+</script>
+
+<script setup lang="ts">
+import { appPath } from '@/utils/deployment'
+import { ref, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
+import { useWsStore } from '@/stores/ws'
+import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
 
@@ -95,7 +143,12 @@ onMounted(async () => {
     }
     const target = queryRedirect || storageRedirect
     if (target) {
-      router.push(target)
+      const serverTarget = resolveServerHandledRedirect(target)
+      if (serverTarget) {
+        window.location.assign(serverTarget)
+      } else {
+        router.push(target)
+      }
     } else {
       router.push({ name: 'dashboard' })
     }

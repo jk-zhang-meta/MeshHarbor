@@ -978,6 +978,10 @@ impl Module for FleetState {
         let public_setup = Router::new()
             .route("/latest-release", get(setup_release::setup_latest_release))
             .route("/install.sh", get(setup_release::install_script_sh))
+            .route(
+                "/install-router.sh",
+                get(setup_release::install_script_router_sh),
+            )
             .route("/install.ps1", get(setup_release::install_script_ps1))
             .route(
                 "/diagnostics",

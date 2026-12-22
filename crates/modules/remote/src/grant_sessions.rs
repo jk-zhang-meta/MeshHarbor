@@ -53,20 +53,29 @@ impl Operator {
         }
     }
 
-    async fn current(&self, state: &RemoteState, binding: &Binding, held: Permissions) -> bool {
+    async fn current(
+        &self,
+        state: &RemoteState,
+        binding: &Binding,
+        held: Permissions,
+    ) -> Result<bool, Refusal> {
         if !self.requested.contains(held) || held.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let Ok(agent) = state
+        let agent = match state
             .fleet
             .agents
             .find_live_in_tenant(binding.tenant, binding.agent)
             .await
-        else {
-            return false;
+        {
+            Ok(agent) => agent,
+            Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+            Err(_) => return Err(Refusal::Unavailable),
         };
-        let Ok(tenant) = state.tenants.find_by_id(binding.tenant).await else {
-            return false;
+        let tenant = match state.tenants.find_by_id(binding.tenant).await {
+            Ok(tenant) => tenant,
+            Err(meshharbor_services::dao::base::DaoError::NotFound) => return Ok(false),
+            Err(_) => return Err(Refusal::Unavailable),
         };
         let policy = crate::session_policy::wire(&tenant.settings.rc_session);
         if agent.status == AgentStatus::Quarantined
@@ -80,11 +89,13 @@ impl Operator {
             || (held.contains(Permissions::FILES) && policy.files != FeaturePolicy::On)
             || (held.contains(Permissions::CLIPBOARD) && policy.clipboard != FeaturePolicy::On)
         {
-            return false;
+            return Ok(false);
         }
-        operator_epoch(state, binding.user, binding.agent)
-            .await
-            .is_ok_and(|epoch| epoch.as_ref() == Some(&self.epoch))
+        match operator_epoch(state, binding.user, binding.agent).await {
+            Ok(epoch) => Ok(epoch.as_ref() == Some(&self.epoch)),
+            Err(Refusal::Denied) => Ok(false),
+            Err(Refusal::Unavailable) => Err(Refusal::Unavailable),
+        }
     }
 }
 
@@ -283,34 +294,54 @@ impl Binding {
     }
 
     async fn permits(&self, state: &RemoteState, held: Permissions) -> bool {
+        matches!(self.check_permits(state, held).await, Ok(true))
+    }
+
+    /// Distinguishes an explicit denial (`Ok(false)`) from a transient storage
+    /// error (`Err(Refusal::Unavailable)`), so the live session watcher does
+    /// not falsely terminate an active session with `AdminTerminated` during a
+    /// brief database I/O spike while still enforcing immediate revocation on
+    /// explicit permission changes.
+    async fn check_permits(&self, state: &RemoteState, held: Permissions) -> Result<bool, Refusal> {
         if let Some(operator) = &self.operator {
             let Ok(home) = grants::authority_tenant(&state.core, self.tenant, self.user) else {
-                return false;
+                return Ok(false);
             };
             let Some(browser) = grants::current_browser() else {
-                return false;
+                return Ok(false);
             };
             if !self
                 .browser
                 .as_ref()
                 .is_some_and(|prior| prior.same_platform(&browser, home))
-                || !operator.current(state, self, held).await
             {
-                return false;
+                return Ok(false);
             }
-        } else if self.browser.is_some()
-            && ordinary_scope(state, self.tenant, self.user, self.agent)
-                .await
-                .is_err()
-        {
-            return false;
+            if !operator.current(state, self, held).await? {
+                return Ok(false);
+            }
+        } else if self.browser.is_some() {
+            match ordinary_scope(state, self.tenant, self.user, self.agent).await {
+                Ok(()) => {}
+                Err(Refusal::Denied) => return Ok(false),
+                Err(Refusal::Unavailable) => return Err(Refusal::Unavailable),
+            }
         }
-        grants::access(&state.core, self.tenant, self.user, None, self.agent)
-            .await
-            .permits_session(held)
+        let access = grants::access(&state.core, self.tenant, self.user, None, self.agent).await;
+        if access.revision() == Some(-1) {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(access.permits_session(held))
     }
 
     fn watch(self, state: RemoteState, session: ObjectId) {
+        /// Per-probe budget for the background grant recheck. High enough to
+        /// ride out a 1–3s Postgres checkpoint spike without false kills.
+        const WATCH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+        /// Consecutive transient DB/timeout failures tolerated before failing
+        /// closed. Explicit denials (`Ok(false)`) still terminate immediately.
+        const MAX_TRANSIENT_FAILURES: u8 = 3;
+
         let binding = Arc::new(self);
         state.grant_sessions.insert(session, binding.clone());
         tokio::spawn(async move {
@@ -324,6 +355,7 @@ impl Binding {
                 0
             };
             let mut detached = None;
+            let mut transient_failures: u8 = 0;
             // A viewer may rejoin on a freshly paired connection while an
             // earlier check is awaiting storage. Only the latest binding acts.
             let current = |_: &ObjectId, v: &Arc<Binding>| Arc::ptr_eq(v, &binding);
@@ -337,23 +369,72 @@ impl Binding {
                 }
                 if let Some(p) = hub.held_parties(session) {
                     detached = None;
-                    let allowed = p.tenant_id == binding.tenant
-                        && p.agent_id == binding.agent
-                        && p.controller_user_id == binding.user
-                        && tokio::time::timeout(
-                            Duration::from_secs(3),
-                            grants::with_browser(
-                                binding.browser.clone(),
-                                binding.permits(&state, p.permissions),
-                            ),
-                        )
-                        .await
-                        .unwrap_or(false);
-                    if !allowed {
+                    if p.tenant_id != binding.tenant
+                        || p.agent_id != binding.agent
+                        || p.controller_user_id != binding.user
+                    {
+                        tracing::warn!(
+                            session = %session.to_hex(),
+                            agent = %binding.agent.to_hex(),
+                            "grant watcher: session party mismatch — terminating"
+                        );
                         if state.grant_sessions.remove_if(&session, current).is_some() {
                             let _ = hub.terminate(session, EndReason::AdminTerminated);
                         }
                         return;
+                    }
+                    match tokio::time::timeout(
+                        WATCH_PROBE_TIMEOUT,
+                        grants::with_browser(
+                            binding.browser.clone(),
+                            binding.check_permits(&state, p.permissions),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(true)) => {
+                            transient_failures = 0;
+                        }
+                        Ok(Ok(false)) => {
+                            tracing::info!(
+                                session = %session.to_hex(),
+                                agent = %binding.agent.to_hex(),
+                                user = %binding.user.to_hex(),
+                                "grant watcher: access revoked or policy changed — terminating"
+                            );
+                            if state.grant_sessions.remove_if(&session, current).is_some() {
+                                let _ = hub.terminate(session, EndReason::AdminTerminated);
+                            }
+                            return;
+                        }
+                        Ok(Err(Refusal::Denied)) => {
+                            tracing::info!(
+                                session = %session.to_hex(),
+                                agent = %binding.agent.to_hex(),
+                                user = %binding.user.to_hex(),
+                                "grant watcher: access denied — terminating"
+                            );
+                            if state.grant_sessions.remove_if(&session, current).is_some() {
+                                let _ = hub.terminate(session, EndReason::AdminTerminated);
+                            }
+                            return;
+                        }
+                        Ok(Err(Refusal::Unavailable)) | Err(_) => {
+                            transient_failures = transient_failures.saturating_add(1);
+                            tracing::warn!(
+                                session = %session.to_hex(),
+                                agent = %binding.agent.to_hex(),
+                                consecutive = transient_failures,
+                                limit = MAX_TRANSIENT_FAILURES,
+                                "grant watcher: transient DB/timeout error during recheck"
+                            );
+                            if transient_failures >= MAX_TRANSIENT_FAILURES {
+                                if state.grant_sessions.remove_if(&session, current).is_some() {
+                                    let _ = hub.terminate(session, EndReason::AdminTerminated);
+                                }
+                                return;
+                            }
+                        }
                     }
                 } else if detached
                     .get_or_insert_with(tokio::time::Instant::now)

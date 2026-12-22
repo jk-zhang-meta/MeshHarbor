@@ -88,7 +88,7 @@
           <div class="ingress-kpi-meta text-truncate">
             {{
               store.defaultEdge
-                ? t('mh.ingress.kpi.defaultEdge', { name: store.defaultEdge.display_name || store.defaultEdge.name })
+                ? t('mh.ingress.kpi.defaultEdge', { name: formatEdgeLabel(store.defaultEdge) })
                 : t('mh.ingress.kpi.noEdgeOnline')
             }}
           </div>
@@ -376,6 +376,53 @@
             </div>
           </div>
 
+          <!-- Regional Nearest-Edge Copy Pills -->
+          <div
+            v-if="item.regional_urls && item.regional_urls.length > 0"
+            class="ingress-regional-row"
+            :data-testid="`ingress-regional-urls-${item.id}`"
+          >
+            <span class="ingress-regional-label">
+              <v-icon size="12">mdi-earth</v-icon>
+              <span>{{ t('mh.ingress.url.nearestEdge') }}</span>
+            </span>
+            <div class="ingress-regional-pills">
+              <button
+                v-for="reg in item.regional_urls"
+                :key="reg.region"
+                type="button"
+                class="ingress-region-pill mh-mono"
+                :class="{
+                  'ingress-region-pill--done': copiedKey === `region:${item.id}:${reg.region}`,
+                }"
+                :title="reg.url"
+                :aria-label="
+                  t('mh.ingress.url.copyRegionalAria', {
+                    region: reg.region.toUpperCase(),
+                    url: reg.url,
+                  })
+                "
+                :data-testid="`ingress-region-pill-${item.id}-${reg.region.toLowerCase()}`"
+                @click="copyText(reg.url, `region:${item.id}:${reg.region}`)"
+              >
+                <v-icon
+                  v-if="copiedKey === `region:${item.id}:${reg.region}`"
+                  size="11"
+                >
+                  mdi-check
+                </v-icon>
+                <span>{{ reg.region.toUpperCase() }}</span>
+              </button>
+            </div>
+            <span
+              v-if="copiedRegionForRoute(item.id)"
+              class="ingress-regional-copied"
+              :data-testid="`ingress-region-copied-${item.id}`"
+            >
+              {{ t('mh.ingress.url.regionalCopied', { region: copiedRegionForRoute(item.id) }) }}
+            </span>
+          </div>
+
           <!-- Custom Domain Badge + DNS CNAME/A Popover -->
           <div v-if="item.custom_domain" class="ingress-custom-domain-row">
             <a
@@ -402,7 +449,7 @@
               </span>
             </button>
 
-            <v-menu v-if="item.edge_public_ip" :close-on-content-click="false" location="bottom start">
+            <v-menu v-if="item.edge_public_ip && !isPlatformPoolRoute(item)" :close-on-content-click="false" location="bottom start">
               <template #activator="{ props: dnsMenuProps }">
                 <button
                   v-bind="dnsMenuProps"
@@ -469,10 +516,13 @@
             <span
               class="ingress-hop-pill ingress-hop-pill--edge"
               :title="
-                item.edge_public_ip
-                  ? `${item.edge_display_name || item.edge_name} (${item.edge_public_ip})`
-                  : item.edge_display_name || item.edge_name
+                isPlatformPoolRoute(item)
+                  ? t('mh.ingress.edge.platformPool')
+                  : item.edge_public_ip
+                    ? `${item.edge_display_name || item.edge_name} (${item.edge_public_ip})`
+                    : item.edge_display_name || item.edge_name
               "
+              :data-testid="`ingress-edge-badge-${item.id}`"
             >
               <span
                 class="ingress-mini-dot"
@@ -480,8 +530,17 @@
                 aria-hidden="true"
               />
               <span aria-hidden="true">🛡️</span>
-              <span class="font-weight-medium">{{ item.edge_display_name || item.edge_name }}</span>
-              <span v-if="item.edge_public_ip" class="mh-mono text-medium-emphasis">
+              <span class="font-weight-medium">
+                {{
+                  isPlatformPoolRoute(item)
+                    ? t('mh.ingress.edge.platformPool')
+                    : item.edge_display_name || item.edge_name
+                }}
+              </span>
+              <span
+                v-if="!isPlatformPoolRoute(item) && item.edge_public_ip"
+                class="mh-mono text-medium-emphasis"
+              >
                 ({{ item.edge_public_ip }})
               </span>
             </span>
@@ -840,7 +899,10 @@
                     :class="item.raw.online ? 'ingress-mini-dot--on' : 'ingress-mini-dot--off'"
                   />
                   <span class="font-weight-medium text-truncate">{{ item.raw.displayLabel }}</span>
-                  <span v-if="item.raw.public_ip" class="mh-mono text-caption text-medium-emphasis">
+                  <span
+                    v-if="!item.raw.isPlatformPool && item.raw.public_ip"
+                    class="mh-mono text-caption text-medium-emphasis"
+                  >
                     {{ item.raw.public_ip }}
                   </span>
                 </div>
@@ -862,7 +924,16 @@
                       {{ t('mh.ingress.drawer.edgeOfflineTag') }}
                     </v-chip>
                   </v-list-item-title>
-                  <v-list-item-subtitle class="mh-mono text-caption">
+                  <v-list-item-subtitle
+                    v-if="item.raw.isPlatformPool"
+                    class="text-caption"
+                  >
+                    {{ t('mh.ingress.edge.platformPoolSubtitle') }}
+                  </v-list-item-subtitle>
+                  <v-list-item-subtitle
+                    v-else-if="item.raw.public_ip || item.raw.overlay_ip"
+                    class="mh-mono text-caption"
+                  >
                     {{ [item.raw.public_ip, item.raw.overlay_ip].filter(Boolean).join(' · ') }}
                   </v-list-item-subtitle>
                 </v-list-item>
@@ -911,19 +982,29 @@
                 <div class="min-width-0">
                   <div class="text-caption font-weight-semibold d-flex align-center ga-1">
                     <v-icon size="14" color="primary">mdi-dns-outline</v-icon>
-                    <span>{{ t('mh.ingress.drawer.dnsLiveTitle') }}</span>
+                    <span>
+                      {{
+                        isPlatformPoolEdge(selectedEdge)
+                          ? t('mh.ingress.drawer.dnsPlatformTitle')
+                          : t('mh.ingress.drawer.dnsLiveTitle')
+                      }}
+                    </span>
                   </div>
                   <div class="text-caption text-medium-emphasis mt-0.5">
                     {{
-                      t('mh.ingress.drawer.dnsLiveBody', {
-                        ip: selectedEdge?.public_ip || '—',
-                        edge: selectedEdge?.display_name || selectedEdge?.name || 'Edge',
-                      })
+                      isPlatformPoolEdge(selectedEdge)
+                        ? store.baseDomain
+                          ? t('mh.ingress.drawer.dnsPlatformCname', { target: store.baseDomain })
+                          : t('mh.ingress.drawer.dnsPlatformGeneric')
+                        : t('mh.ingress.drawer.dnsLiveBody', {
+                            ip: selectedEdge?.public_ip || '—',
+                            edge: selectedEdge?.display_name || selectedEdge?.name || 'Edge',
+                          })
                     }}
                   </div>
                 </div>
                 <button
-                  v-if="selectedEdge?.public_ip"
+                  v-if="selectedEdge?.public_ip && !isPlatformPoolEdge(selectedEdge)"
                   type="button"
                   class="ingress-copy-pill flex-shrink-0"
                   :class="{ 'ingress-copy-pill--done': copiedKey === 'drawer-edge-ip' }"
@@ -1187,11 +1268,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
 import {
+  PLATFORM_EDGE_AGENT_ID,
   PUBLIC_INGRESS_EXPIRY_PRESETS,
   PUBLIC_INGRESS_PRESETS,
   formatIngressBytes,
   formatIngressCount,
   generateStrongPassphrase,
+  isPlatformPoolEdge,
+  isPlatformPoolRoute,
   sanitizeIngressSlug,
   validateIngressSlug,
   type CreatePublicIngressRouteRequest,
@@ -1322,8 +1406,8 @@ const filteredRoutes = computed(() => {
       item.custom_domain ?? '',
       item.target_device_display_name,
       item.target_device_name,
-      item.edge_display_name,
-      item.edge_name,
+      isPlatformPoolRoute(item) ? t('mh.ingress.edge.platformPool') : item.edge_display_name,
+      isPlatformPoolRoute(item) ? '' : item.edge_name,
       item.target_summary,
     ]
       .join(' ')
@@ -1349,10 +1433,30 @@ const deviceSelectItems = computed(() =>
   }),
 )
 
+function formatEdgeLabel(edge: PublicIngressEdgeOption): string {
+  if (isPlatformPoolEdge(edge)) {
+    const count =
+      typeof edge.edge_count === 'number' && Number.isFinite(edge.edge_count) && edge.edge_count >= 0
+        ? Math.floor(edge.edge_count)
+        : null
+    if (count === 1) return t('mh.ingress.edge.platformPoolOne')
+    if (count !== null) return t('mh.ingress.edge.platformPoolWithCount', { count })
+    return t('mh.ingress.edge.platformPool')
+  }
+  return edge.display_name || edge.name || edge.agent_id
+}
+
+function copiedRegionForRoute(routeId: string): string | null {
+  const prefix = `region:${routeId}:`
+  if (!copiedKey.value || !copiedKey.value.startsWith(prefix)) return null
+  return copiedKey.value.slice(prefix.length).toUpperCase()
+}
+
 const edgeSelectItems = computed(() =>
   store.edges.map((e: PublicIngressEdgeOption) => ({
     ...e,
-    displayLabel: e.display_name || e.name || e.agent_id,
+    isPlatformPool: isPlatformPoolEdge(e),
+    displayLabel: formatEdgeLabel(e),
   })),
 )
 
@@ -1440,8 +1544,18 @@ const expiryOptions = computed<
 const trimmedCustomDomain = computed(() => String(form.custom_domain || '').trim())
 
 const livePublicUrlPreview = computed(() => {
-  const base = (store.basePublicUrl || 'https://www.itachi.fans/meshharbor').replace(/\/+$/, '')
+  const customDomain = trimmedCustomDomain.value
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+  if (customDomain) {
+    return `https://${customDomain}/`
+  }
   const slug = form.slug.trim() || '<slug>'
+  if (store.baseDomain) {
+    const portSuffix = store.publicPort && store.publicPort !== 443 ? `:${store.publicPort}` : ''
+    return `https://${slug}.${store.baseDomain}${portSuffix}/`
+  }
+  const base = (store.basePublicUrl || 'https://www.itachi.fans/meshharbor').replace(/\/+$/, '')
   return `${base}/s/${slug}/`
 })
 
@@ -1453,7 +1567,7 @@ const validationErrors = computed<string[]>(() => {
   if (!form.display_name.trim()) {
     errs.push(t('mh.ingress.validation.displayNameRequired'))
   }
-  const slugErr = validateIngressSlug(form.slug)
+  const slugErr = validateIngressSlug(form.slug, store.regionSubdomains)
   if (slugErr === 'empty') {
     errs.push(t('mh.ingress.validation.slugRequired'))
   } else if (slugErr === 'reserved') {
@@ -1824,7 +1938,9 @@ function openEditDrawer(item: PublicIngressRoute) {
   form.listen_port = item.listen_port
   form.upstream_scheme = item.upstream_scheme
   form.display_name = item.display_name
-  form.edge_agent_id = item.edge_agent_id || store.defaultEdge?.agent_id || ''
+  form.edge_agent_id =
+    item.edge_agent_id ||
+    (item.is_platform_pool ? PLATFORM_EDGE_AGENT_ID : store.defaultEdge?.agent_id || '')
   form.slug = item.slug
   form.custom_domain = item.custom_domain ?? ''
   form.strip_prefix = item.strip_prefix
@@ -2630,6 +2746,71 @@ onUnmounted(() => {
   gap: 7px;
 }
 
+.ingress-regional-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.ingress-regional-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.71rem;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  flex-shrink: 0;
+}
+
+.ingress-regional-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ingress-region-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  min-height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--mh-hairline, rgba(var(--v-theme-on-surface), 0.14));
+  background: rgba(var(--v-theme-on-surface), 0.03);
+  color: rgba(var(--v-theme-on-surface), 0.8);
+  font-size: 0.69rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.ingress-region-pill:hover {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  background: rgba(var(--v-theme-primary), 0.08);
+  color: rgb(var(--v-theme-primary));
+}
+
+.ingress-region-pill:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.ingress-region-pill--done {
+  border-color: rgba(var(--v-theme-success), 0.45);
+  background: rgba(var(--v-theme-success), 0.11);
+  color: rgb(var(--v-theme-success));
+}
+
+.ingress-regional-copied {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: rgb(var(--v-theme-success));
+}
+
 .ingress-domain-chip {
   display: inline-flex;
   align-items: center;
@@ -2965,7 +3146,8 @@ onUnmounted(() => {
   .mh-ios-switch__thumb,
   .ingress-kpi-card,
   .ingress-service-card,
-  .ingress-copy-pill {
+  .ingress-copy-pill,
+  .ingress-region-pill {
     transition: none;
   }
 }

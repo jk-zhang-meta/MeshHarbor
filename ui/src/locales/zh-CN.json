@@ -4859,11 +4859,20 @@
         "copied": "已复制",
         "openTab": "新标签页打开",
         "customDomain": "自定义域名",
+        "nearestEdge": "就近入口",
+        "regionalCopied": "已复制 {region}",
+        "copyRegionalAria": "复制 {region} 区域就近链接（{url}）",
         "dnsHelperTitle": "自定义域名 DNS 配置",
         "dnsHelperInstruction": "请将 {domain} 的 A 记录指向 {ip}",
         "dnsHelperNote": "公网 HTTPS 终止于边缘节点 {edge}，再经由加密 MeshHarbor 叠加网络私有转发。",
         "copyIp": "复制 IP",
         "ipCopied": "已复制 IP"
+      },
+      "edge": {
+        "platformPool": "平台全球就近转发",
+        "platformPoolOne": "平台全球就近转发（1 节点在线）",
+        "platformPoolWithCount": "平台全球就近转发（{count} 节点在线）",
+        "platformPoolSubtitle": "自动就近接入全球边缘转发节点"
       },
       "chain": {
         "publicHttps": "公网 HTTPS",
@@ -4921,6 +4930,9 @@
         "customDomainPlaceholder": "例如 jupyter.itachi.fans",
         "dnsLiveTitle": "DNS 解析指引",
         "dnsLiveBody": "将 A 记录指向 {ip}（{edge}）",
+        "dnsPlatformTitle": "自定义域名 DNS 解析",
+        "dnsPlatformCname": "请将 CNAME 记录指向 {target}，自动接入全球就近边缘节点。",
+        "dnsPlatformGeneric": "请将自定义域名解析至平台全球就近转发池。",
         "stripPrefixLabel": "剥离路径前缀 (Strip Prefix)",
         "stripPrefixHint": "转发到本地上游服务前自动移除 /meshharbor/s/slug 路径前缀。",
         "step4Title": "Zero-Trust 安全门禁",

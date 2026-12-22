@@ -185,6 +185,7 @@ pub fn pick_setup_asset<'a>(
 /// download → verify → install → enroll steps). Short cache so script
 /// fixes roll out within minutes of a web deploy.
 const INSTALL_SH: &str = include_str!("../../../../scripts/install.sh");
+const INSTALL_ROUTER_SH: &str = include_str!("../../../../scripts/install-router.sh");
 const INSTALL_PS1: &str = include_str!("../../../../scripts/install.ps1");
 
 /// FR-50 — the exact text of each script's server default, held here so the
@@ -315,6 +316,22 @@ pub async fn install_script_sh(
 ) -> Response {
     let body = with_server_default(
         INSTALL_SH,
+        SERVER_NEEDLE_SH,
+        |o| format!("SERVER=\"{o}\""),
+        &state.settings.app.frontend_url,
+    );
+    script_response(body, "text/x-shellscript; charset=utf-8")
+}
+
+/// `GET /api/setup/install-router.sh` — the OpenWrt / arm64 musl router
+/// one-line installer (`curl ... | sh -s -- --token <jwt>`).
+pub async fn install_script_router_sh(
+    State(state): State<FleetState>,
+    PeerAddr(_peer): PeerAddr,
+    _headers: HeaderMap,
+) -> Response {
+    let body = with_server_default(
+        INSTALL_ROUTER_SH,
         SERVER_NEEDLE_SH,
         |o| format!("SERVER=\"{o}\""),
         &state.settings.app.frontend_url,
@@ -553,12 +570,19 @@ mod tests {
         assert!(INSTALL_SH.starts_with("#!/bin/sh"), "install.sh shebang");
         assert!(INSTALL_SH.contains("/api/agent/latest-release"));
         assert!(INSTALL_SH.contains("--role"));
+        assert!(
+            INSTALL_ROUTER_SH.starts_with("#!/bin/sh"),
+            "install-router.sh shebang"
+        );
+        assert!(INSTALL_ROUTER_SH.contains("/api/agent/latest-release"));
+        assert!(INSTALL_ROUTER_SH.contains("meshharbor-router-"));
         assert!(INSTALL_PS1.contains("daemon-user"));
         assert!(INSTALL_PS1.contains("/api/agent/installer/"));
         assert!(INSTALL_PS1.contains("tunnel-client"));
         // The served scripts must never embed a JWT (base64url JWTs
         // start with "eyJ" — the {"typ"/{"alg" header).
         assert!(!INSTALL_SH.contains("eyJ"));
+        assert!(!INSTALL_ROUTER_SH.contains("eyJ"));
         assert!(!INSTALL_PS1.contains("eyJ"));
     }
 
@@ -573,6 +597,12 @@ mod tests {
             INSTALL_SH.matches(SERVER_NEEDLE_SH).count(),
             1,
             "install.sh must contain exactly one `{SERVER_NEEDLE_SH}` — if you \
+             edited that line, update SERVER_NEEDLE_SH in the same commit"
+        );
+        assert_eq!(
+            INSTALL_ROUTER_SH.matches(SERVER_NEEDLE_SH).count(),
+            1,
+            "install-router.sh must contain exactly one `{SERVER_NEEDLE_SH}` — if you \
              edited that line, update SERVER_NEEDLE_SH in the same commit"
         );
         assert_eq!(

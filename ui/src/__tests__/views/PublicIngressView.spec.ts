@@ -282,10 +282,48 @@ describe('publicIngress pure helpers', () => {
     expect(validateIngressSlug('-app')).toBe('format')
     expect(validateIngressSlug('app-')).toBe('format')
     expect(validateIngressSlug('MyApp')).toBe('format')
-    for (const reserved of ['api', 'ws', 'admin', 'well-known', 'meshharbor', 'health']) {
+    for (const reserved of [
+      'api',
+      'ws',
+      'admin',
+      'well-known',
+      'meshharbor',
+      'health',
+      // v7.21 multi-tenant global nearest-edge reserved labels (synced with crates/db/src/models/public_ingress.rs)
+      'www',
+      'mail',
+      'ns1',
+      'ns2',
+      'cn',
+      'hk',
+      'sg',
+      'jp',
+      'us',
+      'au',
+      'eu',
+      'edge',
+      'relay',
+      'status',
+      'app',
+      'berth',
+      'vpn',
+      'proxy',
+      'cdn',
+      'ingress',
+      'platform',
+      'portal',
+      'dashboard',
+      'console',
+    ]) {
       expect(RESERVED_INGRESS_SLUGS).toContain(reserved)
       expect(validateIngressSlug(reserved)).toBe('reserved')
     }
+    expect(RESERVED_INGRESS_SLUGS.length).toBe(45)
+
+    // Optional dynamic regionSubdomains validation (backwards-compatible)
+    expect(validateIngressSlug('fra')).toBeNull()
+    expect(validateIngressSlug('fra', ['cn', 'FRA', 'syd'])).toBe('reserved')
+    expect(validateIngressSlug('my-fra-app', ['cn', 'fra', 'syd'])).toBeNull()
 
     const pwd = generateStrongPassphrase()
     expect(pwd).toMatch(/^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/)
@@ -957,5 +995,180 @@ describe('PublicIngressView', () => {
     expect(wrapper!.find('[data-testid="ingress-route-card-route-live"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="ingress-route-card-route-target-off"]').exists()).toBe(true)
     expect(wrapper!.find('[data-testid="ingress-route-card-route-edge-off"]').exists()).toBe(true)
+  })
+
+  it('previews isolated subdomain URL with base_domain & public_port (omitting :443) and prioritizes custom_domain', async () => {
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue({
+      ...makeEdgesResponse(),
+      base_domain: 's.itachi.fans',
+      public_port: 2083,
+      region_subdomains: ['cn', 'hk', 'sg', 'jp', 'us', 'au', 'eu'],
+    })
+    vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [],
+    })
+
+    const { store } = await mountView()
+    expect(store.baseDomain).toBe('s.itachi.fans')
+    expect(store.publicPort).toBe(2083)
+    expect(store.regionSubdomains).toEqual(['cn', 'hk', 'sg', 'jp', 'us', 'au', 'eu'])
+
+    await wrapper!.find('[data-testid="ingress-create-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper!.find('[data-testid="ingress-slug-input"] input').setValue('demo')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-url-preview"]').text()).toContain(
+      'https://demo.s.itachi.fans:2083/',
+    )
+
+    // Custom domain takes precedence over base_domain preview
+    await wrapper!.find('[data-testid="ingress-custom-domain-input"] input').setValue('demo.example.com')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-url-preview"]').text()).toContain(
+      'https://demo.example.com/',
+    )
+
+    // Clearing custom_domain with public_port=443 omits :443
+    await wrapper!.find('[data-testid="ingress-custom-domain-input"] input').setValue('')
+    store.publicPort = 443
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="ingress-url-preview"]').text()).toContain(
+      'https://demo.s.itachi.fans/',
+    )
+    expect(wrapper!.find('[data-testid="ingress-url-preview"]').text()).not.toContain(':443')
+  })
+
+  it('renders localized platform global forwarding label without leaking overlay/public IP in both en and zh-CN', async () => {
+    const platformEdges: PublicIngressEdgesResponse = {
+      ...makeEdgesResponse(),
+      base_domain: 's.itachi.fans',
+      public_port: 2083,
+      default_edge_agent_id: 'platform',
+      edges: [
+        {
+          agent_id: 'platform',
+          name: 'platform',
+          display_name: null,
+          online: true,
+          overlay_ip: '100.65.99.99',
+          public_ip: '198.51.100.77',
+          is_default: true,
+          is_platform_pool: true,
+          edge_count: 7,
+        },
+      ],
+    }
+    const platformRoute = makeRoute({
+      id: 'route-platform',
+      slug: 'demo',
+      public_url: 'https://demo.s.itachi.fans:2083/',
+      custom_domain: null,
+      custom_domain_url: null,
+      edge_agent_id: 'platform',
+      edge_name: 'internal-admin-edge',
+      edge_display_name: 'Internal Admin Edge',
+      edge_public_ip: '198.51.100.77',
+      edge_online: true,
+      is_platform_pool: true,
+    })
+
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue(platformEdges)
+    vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [platformRoute],
+    })
+    const createSpy = vi.spyOn(publicIngressApi, 'createRoute').mockResolvedValue(platformRoute)
+
+    await mountView()
+
+    // KPI default edge shows localized global forwarding label with node count, no admin/overlay IP
+    const kpiEdges = wrapper!.find('[data-testid="kpi-edges"]').text()
+    expect(kpiEdges).toContain('Platform Global Forwarding (7 nodes online)')
+    expect(kpiEdges).not.toContain('100.65.99.99')
+    expect(kpiEdges).not.toContain('198.51.100.77')
+
+    // Route card chain shows localized platform forwarding badge instead of raw internal hostname/IP
+    const edgeBadge = wrapper!.find('[data-testid="ingress-edge-badge-route-platform"]').text()
+    expect(edgeBadge).toContain('Platform Global Forwarding')
+    expect(edgeBadge).not.toContain('internal-admin-edge')
+    expect(edgeBadge).not.toContain('Internal Admin Edge')
+    expect(edgeBadge).not.toContain('198.51.100.77')
+
+    // Create drawer edge selector shows localized platform label without leaking overlay/public IP
+    await wrapper!.find('[data-testid="ingress-create-btn"]').trigger('click')
+    await flushPromises()
+    const edgeSelectText = wrapper!.find('[data-testid="ingress-edge-select"]').text()
+    expect(edgeSelectText).toContain('Platform Global Forwarding (7 nodes online)')
+    expect(edgeSelectText).not.toContain('100.65.99.99')
+    expect(edgeSelectText).not.toContain('198.51.100.77')
+
+    // Submits edge_agent_id = "platform"
+    await wrapper!.find('[data-testid="ingress-drawer-submit"]').trigger('click')
+    await flushPromises()
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createSpy.mock.calls[0][0].edge_agent_id).toBe('platform')
+
+    // zh-CN localization check
+    await setLocale('zh-CN')
+    await flushPromises()
+    expect(wrapper!.find('[data-testid="kpi-edges"]').text()).toContain(
+      '平台全球就近转发（7 节点在线）',
+    )
+    expect(wrapper!.find('[data-testid="ingress-edge-badge-route-platform"]').text()).toContain(
+      '平台全球就近转发',
+    )
+  })
+
+  it('renders regional nearest-edge pills and copies the regional URL on click', async () => {
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined)
+    mockClipboard(writeTextSpy)
+
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue({
+      ...makeEdgesResponse(),
+      base_domain: 's.itachi.fans',
+      public_port: 2083,
+      region_subdomains: ['cn', 'hk', 'sg'],
+    })
+    vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [
+        makeRoute({
+          id: 'route-reg',
+          slug: 'demo',
+          public_url: 'https://demo.s.itachi.fans:2083/',
+          is_platform_pool: true,
+          edge_agent_id: 'platform',
+          regional_urls: [
+            { region: 'cn', url: 'https://demo.cn.s.itachi.fans:2083/' },
+            { region: 'hk', url: 'https://demo.hk.s.itachi.fans:2083/' },
+            { region: 'sg', url: 'https://demo.sg.s.itachi.fans:2083/' },
+          ],
+        }),
+      ],
+    })
+
+    await mountView()
+
+    const regionalRow = wrapper!.find('[data-testid="ingress-regional-urls-route-reg"]')
+    expect(regionalRow.exists()).toBe(true)
+
+    const cnPill = wrapper!.find('[data-testid="ingress-region-pill-route-reg-cn"]')
+    const hkPill = wrapper!.find('[data-testid="ingress-region-pill-route-reg-hk"]')
+    const sgPill = wrapper!.find('[data-testid="ingress-region-pill-route-reg-sg"]')
+    expect(cnPill.text()).toBe('CN')
+    expect(cnPill.attributes('title')).toBe('https://demo.cn.s.itachi.fans:2083/')
+    expect(hkPill.text()).toBe('HK')
+    expect(hkPill.attributes('title')).toBe('https://demo.hk.s.itachi.fans:2083/')
+    expect(sgPill.text()).toBe('SG')
+
+    await cnPill.trigger('click')
+    await flushPromises()
+    expect(writeTextSpy).toHaveBeenCalledWith('https://demo.cn.s.itachi.fans:2083/')
+    expect(cnPill.classes()).toContain('ingress-region-pill--done')
+    expect(wrapper!.find('[data-testid="ingress-region-copied-route-reg"]').text()).toContain(
+      'Copied CN',
+    )
   })
 })

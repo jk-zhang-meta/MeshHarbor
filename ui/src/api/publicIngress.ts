@@ -10,15 +10,38 @@ export type PublicIngressTarget =
 export type PublicIngressUpstreamScheme = 'http' | 'https' | 'https_insecure'
 export type PublicIngressAccessMode = 'public' | 'password' | 'account'
 
+export const PLATFORM_EDGE_AGENT_ID = 'platform'
+
 export interface PublicIngressEdgeOption {
   agent_id: string
-  node_id: string
+  node_id?: string
   name: string
-  display_name: string
+  display_name?: string | null
   overlay_ip: string
-  public_ip: string | null
+  public_ip?: string | null
   online: boolean
   is_default: boolean
+  is_platform_pool?: boolean
+  edge_count?: number
+}
+
+export type PublicIngressEdge = PublicIngressEdgeOption
+
+export interface PublicIngressRegionalUrl {
+  region: string
+  url: string
+}
+
+export function isPlatformPoolEdge(
+  edge: Pick<PublicIngressEdgeOption, 'agent_id' | 'is_platform_pool'> | null | undefined,
+): boolean {
+  return Boolean(edge && (edge.is_platform_pool || edge.agent_id === PLATFORM_EDGE_AGENT_ID))
+}
+
+export function isPlatformPoolRoute(
+  route: Pick<PublicIngressRoute, 'edge_agent_id' | 'is_platform_pool'> | null | undefined,
+): boolean {
+  return Boolean(route && (route.is_platform_pool || route.edge_agent_id === PLATFORM_EDGE_AGENT_ID))
 }
 
 export interface PublicIngressDeviceOption {
@@ -35,7 +58,10 @@ export interface PublicIngressDeviceOption {
 
 export interface PublicIngressEdgesResponse {
   base_public_url: string
-  default_edge_agent_id: string | null
+  base_domain?: string | null
+  public_port?: number
+  region_subdomains?: string[]
+  default_edge_agent_id?: string | null
   edges: PublicIngressEdgeOption[]
   devices: PublicIngressDeviceOption[]
 }
@@ -65,6 +91,8 @@ export interface PublicIngressRoute {
   edge_display_name: string
   edge_public_ip: string | null
   edge_online: boolean
+  is_platform_pool?: boolean
+  regional_urls?: PublicIngressRegionalUrl[]
   upstream_scheme: PublicIngressUpstreamScheme
   strip_prefix: boolean
   access_mode: PublicIngressAccessMode
@@ -221,7 +249,7 @@ export const PUBLIC_INGRESS_EXPIRY_PRESETS: readonly PublicIngressExpiryPreset[]
 export const INGRESS_SLUG_MIN_LEN = 2
 export const INGRESS_SLUG_MAX_LEN = 48
 
-/** Slugs reserved by the MeshHarbor control plane, SPA, static docs, and proxy paths. */
+/** Slugs reserved by the MeshHarbor control plane, SPA, static docs, proxy paths, and regional forwarding subdomains. */
 export const RESERVED_INGRESS_SLUGS = [
   'api',
   'ws',
@@ -244,6 +272,30 @@ export const RESERVED_INGRESS_SLUGS = [
   'well-known',
   'favicon',
   'robots',
+  'www',
+  'mail',
+  'ns1',
+  'ns2',
+  'cn',
+  'hk',
+  'sg',
+  'jp',
+  'us',
+  'au',
+  'eu',
+  'edge',
+  'relay',
+  'status',
+  'app',
+  'berth',
+  'vpn',
+  'proxy',
+  'cdn',
+  'ingress',
+  'platform',
+  'portal',
+  'dashboard',
+  'console',
 ] as const
 
 const RESERVED_INGRESS_SLUG_SET = new Set<string>(RESERVED_INGRESS_SLUGS)
@@ -255,9 +307,12 @@ export type IngressSlugValidationError = 'empty' | 'length' | 'format' | 'reserv
  * - 2..=48 characters
  * - lowercase ASCII letters, digits, and '-' (double hyphens allowed)
  * - cannot start or end with '-'
- * - not in `RESERVED_INGRESS_SLUGS`
+ * - not in `RESERVED_INGRESS_SLUGS` or optional dynamic `regionSubdomains`
  */
-export function validateIngressSlug(raw: string): IngressSlugValidationError | null {
+export function validateIngressSlug(
+  raw: string,
+  regionSubdomains?: Iterable<string> | null,
+): IngressSlugValidationError | null {
   const slug = raw.trim()
   if (!slug) return 'empty'
   if (slug.length < INGRESS_SLUG_MIN_LEN || slug.length > INGRESS_SLUG_MAX_LEN) {
@@ -268,6 +323,13 @@ export function validateIngressSlug(raw: string): IngressSlugValidationError | n
   }
   if (RESERVED_INGRESS_SLUG_SET.has(slug)) {
     return 'reserved'
+  }
+  if (regionSubdomains) {
+    for (const region of regionSubdomains) {
+      if (typeof region === 'string' && region.trim().toLowerCase() === slug) {
+        return 'reserved'
+      }
+    }
   }
   return null
 }

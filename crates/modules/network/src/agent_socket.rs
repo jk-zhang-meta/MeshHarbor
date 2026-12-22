@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use meshharbor_id::ObjectId;
 use dashmap::DashMap;
 use meshharbor_core::{AgentCtx, AgentMsgHandler, AgentSocketLifecycle};
-use meshharbor_remote_control::signaling::ClientMsg;
-use tokio::sync::Mutex;
+use meshharbor_remote_control::signaling::{ClientMsg, ServerMsg};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::debug;
 
 use crate::NetworkState;
@@ -41,6 +41,10 @@ use crate::tunnel::{
     teardown_agent_originated_sessions, terminate_sessions_targeting_agent,
 };
 
+/// Maximum concurrent `ClientMsg::PublicIngressDial` tasks per agent WebSocket
+/// connection so a flooding edge cannot spawn unbounded control-plane tasks.
+const MAX_CONCURRENT_PUBLIC_INGRESS_DIALS_PER_CONN: usize = 64;
+
 /// What the network arms keep per connection. The originator is shared
 /// (`Arc`) so the teardown can take the sessions out from under a handler
 /// call that still holds the lock, without a `Clone` on the originator.
@@ -51,6 +55,27 @@ struct NetConn {
     last_probe_persist: Option<std::time::Instant>,
     /// MeshHarbor #19 — the inventory snapshot this connection is sending.
     inventory: crate::net_inventory::Assembly,
+    /// Per-connection concurrency guard for `ClientMsg::PublicIngressDial`.
+    public_ingress_dial_sem: Arc<Semaphore>,
+}
+
+fn try_acquire_public_ingress_dial_permit(
+    sem: &Arc<Semaphore>,
+    stream_id: &str,
+    reply_tx: &mpsc::Sender<ServerMsg>,
+) -> Option<OwnedSemaphorePermit> {
+    match sem.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            let _ = reply_tx.try_send(ServerMsg::PublicIngressDialError {
+                stream_id: stream_id.to_string(),
+                code: "dial_rate_limited".to_string(),
+                reason: "too many concurrent public ingress dial requests on this connection"
+                    .to_string(),
+            });
+            None
+        }
+    }
 }
 
 const MAX_TRACKED_AGENT_ZONE_POLICIES: usize = 8192;
@@ -203,6 +228,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
             transports,
             last_probe_persist,
             inventory,
+            public_ingress_dial_sem,
         } = &mut *conn;
         // P3b-2 — this agent as a tunnel ORIGINATOR (declared routes).
         let msg =
@@ -477,6 +503,30 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 });
                 None
             }
+            ClientMsg::PublicIngressDial {
+                stream_id,
+                route_id,
+            } => {
+                if let Some(permit) =
+                    try_acquire_public_ingress_dial_permit(public_ingress_dial_sem, &stream_id, &ctx.tx)
+                {
+                    let state = state.clone();
+                    let agent_id = ctx.agent_id;
+                    let reply_tx = ctx.tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        crate::public_ingress_bridge::handle_public_ingress_dial(
+                            &state,
+                            agent_id,
+                            &reply_tx,
+                            stream_id,
+                            route_id,
+                        )
+                        .await;
+                    });
+                }
+                None
+            }
             other => Some(other),
         }
     }
@@ -515,6 +565,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 transports: Vec::new(),
                 last_probe_persist: None,
                 inventory: Default::default(),
+                public_ingress_dial_sem: Arc::new(Semaphore::new(
+                    MAX_CONCURRENT_PUBLIC_INGRESS_DIALS_PER_CONN,
+                )),
             })),
         );
         // MeshHarbor `auto`: this connection's opening observation is the
@@ -675,6 +728,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                         transports: std::mem::take(&mut guard.transports),
                         last_probe_persist: guard.last_probe_persist.take(),
                         inventory: Default::default(),
+                        public_ingress_dial_sem: guard.public_ingress_dial_sem.clone(),
                     }
                 }
             };
@@ -751,5 +805,34 @@ mod tests {
             classify_zoned_hello_refan(Some(&cn_policy), &cn_relaxed),
             HelloZoneRefanDecision::PolicyChanged
         );
+    }
+
+    #[test]
+    fn public_ingress_dial_semaphore_fails_fast_with_dial_rate_limited() {
+        assert_eq!(MAX_CONCURRENT_PUBLIC_INGRESS_DIALS_PER_CONN, 64);
+        let sem = Arc::new(Semaphore::new(2));
+        let (tx, mut rx) = mpsc::channel::<ServerMsg>(8);
+
+        let p1 = try_acquire_public_ingress_dial_permit(&sem, "stream_0001", &tx)
+            .expect("permit 1");
+        let p2 = try_acquire_public_ingress_dial_permit(&sem, "stream_0002", &tx)
+            .expect("permit 2");
+        assert!(
+            try_acquire_public_ingress_dial_permit(&sem, "stream_0003", &tx).is_none(),
+            "third concurrent dial must fail fast"
+        );
+        match rx.try_recv().expect("dial error frame") {
+            ServerMsg::PublicIngressDialError {
+                stream_id, code, ..
+            } => {
+                assert_eq!(stream_id, "stream_0003");
+                assert_eq!(code, "dial_rate_limited");
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        drop(p1);
+        drop(p2);
+        assert!(try_acquire_public_ingress_dial_permit(&sem, "stream_0004", &tx).is_some());
     }
 }

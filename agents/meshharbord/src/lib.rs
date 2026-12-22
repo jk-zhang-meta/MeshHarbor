@@ -177,6 +177,8 @@ pub mod privacy;
 pub mod probe_target;
 /// Built-in opt-in Edge Public Ingress reverse proxy (`MESHHARBORD_PUBLIC_INGRESS_BIND`).
 pub mod public_ingress;
+/// Public Ingress v7.21 — Target-side cross-tenant reverse-tunnel acceptor & relay stream.
+pub mod public_ingress_target;
 /// Pseudo-terminals for MeshHarbor SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).
 pub mod pty;

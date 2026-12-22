@@ -80,10 +80,33 @@ pub struct Settings {
 /// Public Ingress — `[public_ingress]`, env `MESHHARBOR__PUBLIC_INGRESS__*`.
 #[derive(Debug, Deserialize, Clone)]
 pub struct PublicIngressSettings {
-    /// Public base URL where `/s/<slug>/` links are exposed.
+    /// Public base URL where legacy `/s/<slug>/` links and API callbacks live.
     /// Env: `MESHHARBOR__PUBLIC_INGRESS__BASE_PUBLIC_URL`.
     #[serde(default = "public_ingress_default_base_url")]
     pub base_public_url: String,
+    /// Isolated wildcard base domain for multi-tenant per-app Origin isolation
+    /// (e.g. `s.itachi.fans` -> `https://<slug>.s.itachi.fans:<public_port>/`).
+    /// When set, non-admin routes are served strictly on this isolated origin
+    /// rather than same-origin `/s/<slug>/` under the control-plane domain.
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__BASE_DOMAIN`.
+    #[serde(default)]
+    pub base_domain: Option<String>,
+    /// Public HTTPS port bound on shared platform forwarding edges (default `2083`,
+    /// avoiding ICP 80/443 blocks and main-site nginx conflicts).
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__PUBLIC_PORT`.
+    #[serde(default = "public_ingress_default_public_port")]
+    pub public_port: u16,
+    /// Comma-separated regional subdomain labels served by regional forwarding
+    /// edges under `base_domain` (e.g. `"cn,hk,sg,jp,us,au,eu"` ->
+    /// `<slug>.cn.s.itachi.fans:2083`).
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__REGION_SUBDOMAINS`.
+    #[serde(default = "public_ingress_default_region_subdomains")]
+    pub region_subdomains: Option<String>,
+    /// Maximum active Public Ingress routes allowed per non-admin tenant
+    /// (`0` = unlimited; platform admins are always exempt).
+    /// Env: `MESHHARBOR__PUBLIC_INGRESS__MAX_ROUTES_PER_TENANT`.
+    #[serde(default = "public_ingress_default_max_routes_per_tenant")]
+    pub max_routes_per_tenant: u32,
     /// Internal HTTP base URL of the local/bridge Edge Ingress listener on
     /// `meshharbord` (e.g. `http://172.20.0.1:18480`).
     /// Env: `MESHHARBOR__PUBLIC_INGRESS__EDGE_URL`.
@@ -95,8 +118,72 @@ pub struct PublicIngressSettings {
     pub default_edge_name: String,
 }
 
+impl PublicIngressSettings {
+    /// Trimmed lowercase isolated base domain if configured (e.g. `"s.itachi.fans"`).
+    pub fn normalized_base_domain(&self) -> Option<String> {
+        self.base_domain
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('.').trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+
+    /// Parsed lowercase regional subdomain prefixes (e.g. `["cn", "hk", ...]`).
+    pub fn parsed_region_subdomains(&self) -> Vec<String> {
+        self.region_subdomains
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .collect()
+    }
+
+    /// All host suffixes matched by forwarding edges (`[base_domain, "<r>.<base_domain>", ...]`).
+    pub fn domain_suffixes(&self) -> Vec<String> {
+        let Some(base) = self.normalized_base_domain() else {
+            return Vec::new();
+        };
+        let mut out = vec![base.clone()];
+        for r in self.parsed_region_subdomains() {
+            let sub = format!("{r}.{base}");
+            if !out.contains(&sub) {
+                out.push(sub);
+            }
+        }
+        out
+    }
+
+    /// Format a public URL for `slug` under optional `region` (e.g. `https://demo.s.itachi.fans:2083/`).
+    pub fn format_subdomain_url(&self, slug: &str, region: Option<&str>) -> Option<String> {
+        let base = self.normalized_base_domain()?;
+        let host = match region.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => format!("{slug}.{r}.{base}"),
+            None => format!("{slug}.{base}"),
+        };
+        if self.public_port == 0 || self.public_port == 443 {
+            Some(format!("https://{host}/"))
+        } else {
+            Some(format!("https://{host}:{}/", self.public_port))
+        }
+    }
+}
+
 fn public_ingress_default_base_url() -> String {
     "https://www.itachi.fans/meshharbor".to_string()
+}
+
+fn public_ingress_default_public_port() -> u16 {
+    2083
+}
+
+fn public_ingress_default_region_subdomains() -> Option<String> {
+    Some("cn,hk,sg,jp,us,au,eu".to_string())
+}
+
+fn public_ingress_default_max_routes_per_tenant() -> u32 {
+    20
 }
 
 fn public_ingress_default_edge_url() -> Option<String> {
@@ -111,6 +198,10 @@ impl Default for PublicIngressSettings {
     fn default() -> Self {
         Self {
             base_public_url: public_ingress_default_base_url(),
+            base_domain: None,
+            public_port: public_ingress_default_public_port(),
+            region_subdomains: public_ingress_default_region_subdomains(),
+            max_routes_per_tenant: public_ingress_default_max_routes_per_tenant(),
             edge_url: public_ingress_default_edge_url(),
             default_edge_name: public_ingress_default_edge_name(),
         }
@@ -2069,6 +2160,19 @@ impl Settings {
             .set_default(
                 "public_ingress.base_public_url",
                 public_ingress_default_base_url(),
+            )?
+            .set_default("public_ingress.base_domain", None::<String>)?
+            .set_default(
+                "public_ingress.public_port",
+                i64::from(public_ingress_default_public_port()),
+            )?
+            .set_default(
+                "public_ingress.region_subdomains",
+                public_ingress_default_region_subdomains(),
+            )?
+            .set_default(
+                "public_ingress.max_routes_per_tenant",
+                i64::from(public_ingress_default_max_routes_per_tenant()),
             )?
             .set_default("public_ingress.edge_url", public_ingress_default_edge_url())?
             .set_default(

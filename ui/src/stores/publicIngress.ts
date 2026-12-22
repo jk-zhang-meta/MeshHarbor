@@ -63,6 +63,9 @@ export function isPublicIngressRouteRunning(
 
 export const usePublicIngressStore = defineStore('publicIngress', () => {
   const basePublicUrl = ref(DEFAULT_BASE_PUBLIC_URL)
+  const baseDomain = ref<string | null>(null)
+  const publicPort = ref<number>(443)
+  const regionSubdomains = ref<string[]>([])
   const defaultEdgeAgentId = ref<string | null>(null)
   const edges = ref<PublicIngressEdgeOption[]>([])
   const devices = ref<PublicIngressDeviceOption[]>([])
@@ -112,6 +115,9 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
   )
 
   function clearScopeData() {
+    baseDomain.value = null
+    publicPort.value = 443
+    regionSubdomains.value = []
     defaultEdgeAgentId.value = null
     edges.value = []
     devices.value = []
@@ -167,6 +173,19 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
           /\/+$/,
           '',
         )
+      baseDomain.value = edgesResp.base_domain?.trim() || null
+      publicPort.value =
+        typeof edgesResp.public_port === 'number' &&
+        Number.isInteger(edgesResp.public_port) &&
+        edgesResp.public_port >= 1 &&
+        edgesResp.public_port <= 65535
+          ? edgesResp.public_port
+          : 443
+      regionSubdomains.value = Array.isArray(edgesResp.region_subdomains)
+        ? edgesResp.region_subdomains
+            .map((r) => (typeof r === 'string' ? r.trim() : ''))
+            .filter(Boolean)
+        : []
       defaultEdgeAgentId.value = edgesResp.default_edge_agent_id ?? null
       edges.value = Array.isArray(edgesResp.edges) ? edgesResp.edges : []
       devices.value = Array.isArray(edgesResp.devices) ? edgesResp.devices : []
@@ -337,6 +356,9 @@ export const usePublicIngressStore = defineStore('publicIngress', () => {
 
   return {
     basePublicUrl,
+    baseDomain,
+    publicPort,
+    regionSubdomains,
     defaultEdgeAgentId,
     edges,
     devices,

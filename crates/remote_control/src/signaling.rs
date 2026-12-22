@@ -2657,6 +2657,15 @@ pub enum ClientMsg {
         #[serde(default)]
         reports: Vec<PublicIngressTelemetryDelta>,
     },
+
+    /// Public Ingress v7.21 — forwarding edge requests an isolated single-service
+    /// reverse tunnel to a cross-tenant target device for `route_id`.
+    #[serde(rename = "rc:ingress.dial")]
+    PublicIngressDial {
+        stream_id: String,
+        #[serde(with = "oid_hex")]
+        route_id: ObjectId,
+    },
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2809,6 +2818,7 @@ impl ClientMsg {
             ClientMsg::VpnGatewayProbeResult { .. } => "rc:vpn.gateway_probe_result",
             ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
             ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
+            ClientMsg::PublicIngressDial { .. } => "rc:ingress.dial",
         }
     }
 
@@ -2913,7 +2923,8 @@ impl ClientMsg {
             | ClientMsg::VpnGatewayStatus { .. }
             | ClientMsg::VpnGatewayProbeResult { .. }
             | ClientMsg::VpnUsageReport { .. }
-            | ClientMsg::PublicIngressTelemetry { .. } => Owner::Network,
+            | ClientMsg::PublicIngressTelemetry { .. }
+            | ClientMsg::PublicIngressDial { .. } => Owner::Network,
         }
     }
 }
@@ -3014,6 +3025,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:vpn.gateway_probe_result", Owner::Network),
     ("rc:vpn.usage_report", Owner::Network),
     ("rc:ingress.telemetry", Owner::Network),
+    ("rc:ingress.dial", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -5033,6 +5045,58 @@ pub enum ServerMsg {
         hmac_key_b64: String,
         #[serde(default)]
         routes: Vec<PublicIngressRouteWire>,
+        /// v7.21 — isolated base & regional domain suffixes matched as
+        /// `<slug>.<suffix>` (e.g. `["s.itachi.fans", "cn.s.itachi.fans", ...]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domain_suffixes: Vec<String>,
+        /// v7.21 — public TLS port advertised on shared forwarding edges (e.g. `2083`).
+        #[serde(default)]
+        public_port: u16,
+        /// v7.21 — control-plane URL for `Account`-mode cross-origin handoff
+        /// (e.g. `https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_handoff_url: Option<String>,
+    },
+
+    /// Public Ingress v7.21 — server -> forwarding edge: fail-fast error when a
+    /// cross-tenant `PublicIngressDial` cannot be fulfilled (target offline,
+    /// route disabled/expired, or unauthorized).
+    #[serde(rename = "rc:ingress.dial_error")]
+    PublicIngressDialError {
+        stream_id: String,
+        #[serde(default)]
+        code: String,
+        reason: String,
+    },
+
+    /// Public Ingress v7.21 — server -> target device: open an isolated,
+    /// single-service outbound reverse tunnel for `route_id` strictly to
+    /// `target` (never arbitrary ports or cross-tenant overlay access).
+    #[serde(rename = "rc:ingress.accept")]
+    PublicIngressAccept {
+        stream_id: String,
+        #[serde(with = "oid_hex")]
+        route_id: ObjectId,
+        target: ServiceTargetWire,
+        /// Direct edge TLS hostname (verified against public CA, e.g. `hk.s.itachi.fans`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_tls_host: Option<String>,
+        #[serde(default)]
+        edge_tls_port: u16,
+        /// Single-use, short-lived HMAC proof bound to `(stream_id, route_id, edge, target)`.
+        stream_token: String,
+        /// Control-plane WebSocket relay fallback URL when direct TLS to edge fails.
+        fallback_ws_url: String,
+    },
+
+    /// Public Ingress v7.21 — server -> forwarding edge: target device attached
+    /// to the control-plane relay fallback for `stream_id`; dial `relay_ws_url`
+    /// with `relay_token` to splice the byte stream.
+    #[serde(rename = "rc:ingress.use_relay")]
+    PublicIngressUseRelay {
+        stream_id: String,
+        relay_ws_url: String,
+        relay_token: String,
     },
 }
 
@@ -5093,6 +5157,11 @@ pub struct PublicIngressRouteWire {
     pub expires_at_ms: Option<i64>,
     #[serde(default)]
     pub revision: u64,
+    /// v7.21 — `true` when `route.tenant_id != edge.tenant_id` (forwarding edge
+    /// opens an isolated single-service reverse tunnel via `ClientMsg::PublicIngressDial`
+    /// rather than dialing `vip_v4` on its own tenant overlay).
+    #[serde(default)]
+    pub cross_tenant: bool,
 }
 
 /// Batched traffic telemetry delta reported by an Edge Ingress node.

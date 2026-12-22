@@ -73,6 +73,71 @@
   </auth-shell>
 </template>
 
+<script lang="ts">
+import { normalizeBasePath, stripDeploymentBase } from '@/utils/deploymentPath'
+
+const SERVER_HANDLED_APP_PATH_RE = /^\/(?:api\/public-ingress\/account-handoff$|s\/)/
+const SERVER_HANDLED_LEGACY_PREFIX_RE = /^\/meshharbor\/(?:api\/public-ingress\/account-handoff$|s\/)/
+
+export function sanitizeRedirect(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('/')) return null
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const pathOnly = trimmed.split(/[?#]/, 1)[0]
+  if (pathOnly.includes(':')) return null
+  try {
+    const resolved = new URL(trimmed, 'https://meshharbor.local')
+    if (resolved.origin !== 'https://meshharbor.local') return null
+    if (!resolved.pathname.startsWith('/') || resolved.pathname.startsWith('//')) return null
+    if (resolved.pathname.includes(':') || resolved.pathname.includes('\\')) return null
+    return resolved.pathname + resolved.search + resolved.hash
+  } catch {
+    return null
+  }
+}
+
+export function resolveServerHandledRedirect(
+  rawTarget: unknown,
+  baseUrl = import.meta.env.BASE_URL || '/',
+): string | null {
+  const target = sanitizeRedirect(rawTarget)
+  if (!target) return null
+  const pathname = target.split(/[?#]/, 1)[0]
+  try {
+    const decoded = decodeURIComponent(pathname)
+    if (
+      decoded.includes('\\') ||
+      /[\u0000-\u001f\u007f]/.test(decoded) ||
+      decoded.split('/').some((segment) => segment === '.' || segment === '..')
+    ) {
+      return null
+    }
+  } catch {
+    return null
+  }
+  const base = normalizeBasePath(baseUrl)
+  if (base !== '/') {
+    const stripped = stripDeploymentBase(pathname, base)
+    if (stripped && SERVER_HANDLED_APP_PATH_RE.test(stripped)) {
+      return target
+    }
+    if (SERVER_HANDLED_APP_PATH_RE.test(pathname)) {
+      return `${base.slice(0, -1)}${target}`
+    }
+    return null
+  }
+  if (
+    SERVER_HANDLED_APP_PATH_RE.test(pathname) ||
+    SERVER_HANDLED_LEGACY_PREFIX_RE.test(pathname)
+  ) {
+    return target
+  }
+  return null
+}
+</script>
+
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -102,23 +167,6 @@ const showPassword = ref(false)
 const oauthProviders = [
   { name: 'google', label: 'Google', icon: 'mdi-google', color: '#DB4437' },
 ]
-
-function sanitizeRedirect(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed || !trimmed.startsWith('/')) return null
-  if (trimmed.startsWith('//') || trimmed.includes('\\')) return null
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null
-  const pathOnly = trimmed.split(/[?#]/, 1)[0]
-  if (pathOnly.includes(':')) return null
-  try {
-    const resolved = new URL(trimmed, 'https://meshharbor.local')
-    if (resolved.origin !== 'https://meshharbor.local') return null
-    return resolved.pathname + resolved.search + resolved.hash
-  } catch {
-    return null
-  }
-}
 
 function resolveRedirectTarget(): string | null {
   const q = Array.isArray(route.query.redirect) ? route.query.redirect[0] : route.query.redirect
@@ -172,7 +220,12 @@ async function handleLogin() {
       } catch {
         // ignore storage errors
       }
-      router.push(target)
+      const serverTarget = resolveServerHandledRedirect(target)
+      if (serverTarget) {
+        window.location.assign(serverTarget)
+      } else {
+        router.push(target)
+      }
     } else {
       router.push({ name: 'dashboard' })
     }

@@ -10,7 +10,13 @@ use chrono::{DateTime, Utc};
 use meshharbor_id::ObjectId;
 use serde::{Deserialize, Serialize};
 
-/// Slugs reserved by the MeshHarbor control plane, SPA, static docs, and proxy paths.
+/// Logical sentinel edge ID used by non-admin tenants to select the platform's
+/// shared global forwarding edge pool (`peer_relay_policy.serve == true`)
+/// without exposing internal hostnames, overlay IPs, or physical public IPs.
+pub const PLATFORM_EDGE_SENTINEL: &str = "platform";
+
+/// Slugs reserved by the MeshHarbor control plane, SPA, static docs, proxy paths,
+/// and regional forwarding subdomains.
 pub const RESERVED_INGRESS_SLUGS: &[&str] = &[
     "api",
     "ws",
@@ -33,6 +39,30 @@ pub const RESERVED_INGRESS_SLUGS: &[&str] = &[
     "well-known",
     "favicon",
     "robots",
+    "www",
+    "mail",
+    "ns1",
+    "ns2",
+    "cn",
+    "hk",
+    "sg",
+    "jp",
+    "us",
+    "au",
+    "eu",
+    "edge",
+    "relay",
+    "status",
+    "app",
+    "berth",
+    "vpn",
+    "proxy",
+    "cdn",
+    "ingress",
+    "platform",
+    "portal",
+    "dashboard",
+    "console",
 ];
 
 /// Maximum number of CIDR/IP entries permitted in an ingress route allowlist.

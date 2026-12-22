@@ -20,6 +20,33 @@ const SELECT_COLS: &str = "id, tenant_id, service_id, display_name, slug, custom
                            active_connections, last_access_at, revision, created_by, \
                            created_at, updated_at";
 
+/// SQL counting ONLY active (enabled and unexpired) routes for a tenant's
+/// Public Ingress quota check.
+pub const ACTIVE_TENANT_ROUTES_COUNT_SQL: &str =
+    "SELECT COUNT(*)::BIGINT FROM public_ingress_routes \
+     WHERE tenant_id = $1 AND enabled = TRUE AND (expires_at IS NULL OR expires_at > NOW())";
+
+/// SQL listing routes bound to an edge agent while excluding soft-deleted or
+/// archived tenants.
+pub const LIST_BY_EDGE_AGENT_SQL: &str =
+    "SELECT r.id, r.tenant_id, r.service_id, r.display_name, r.slug, r.custom_domain, \
+            r.edge_agent_id, r.edge_node_id, r.upstream_scheme, r.strip_prefix, \
+            r.access_mode, r.password_hash, r.ip_allowlist, r.rate_limit_rpm, \
+            r.enabled, r.expires_at, r.requests_total, r.bytes_in, r.bytes_out, \
+            r.active_connections, r.last_access_at, r.revision, r.created_by, \
+            r.created_at, r.updated_at \
+     FROM public_ingress_routes r \
+     INNER JOIN tenants t ON t.id = r.tenant_id \
+     WHERE r.edge_agent_id = $1 \
+       AND t.deleted_at IS NULL \
+       AND NOT t.is_archived \
+     ORDER BY r.created_at DESC, r.id DESC";
+
+/// Advisory-lock key serializing concurrent quota-consuming mutations for a tenant.
+pub fn tenant_quota_lock_key(tenant_id: ObjectId) -> String {
+    format!("public_ingress_quota:{tenant_id}")
+}
+
 fn validate_expected_revision(expected_revision: u64) -> DaoResult<i64> {
     i64::try_from(expected_revision)
         .map_err(|_| DaoError::Validation("public ingress revision overflow".to_string()))
@@ -260,6 +287,18 @@ where
     row.as_ref().map(row_to_route).transpose()
 }
 
+async fn count_by_tenant_exec<'e, E>(executor: E, tenant_id: ObjectId) -> DaoResult<u64>
+where
+    E: PgExecutor<'e>,
+{
+    let count: i64 = sqlx::query_scalar(ACTIVE_TENANT_ROUTES_COUNT_SQL)
+        .bind(tenant_id)
+        .fetch_one(executor)
+        .await
+        .map_err(map_pg_err)?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
 /// CRUD + telemetry DAO for `public_ingress_routes`.
 #[derive(Clone)]
 pub struct PublicIngressDao {
@@ -345,6 +384,34 @@ impl PublicIngressDao {
         rows.iter().map(row_to_route).collect()
     }
 
+    pub async fn count_by_tenant(&self, tenant_id: ObjectId) -> DaoResult<u64> {
+        count_by_tenant_exec(self.db.pool(), tenant_id).await
+    }
+
+    pub async fn count_by_tenant_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+    ) -> DaoResult<u64> {
+        count_by_tenant_exec(&mut **tx, tenant_id).await
+    }
+
+    /// Acquire a PostgreSQL transaction-scoped advisory lock serializing
+    /// concurrent quota-consuming Public Ingress route mutations for `tenant_id`.
+    pub async fn lock_tenant_quota_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant_id: ObjectId,
+    ) -> DaoResult<()> {
+        let key = tenant_quota_lock_key(tenant_id);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(key)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
     /// List all routes across every active (non-deleted, non-archived) tenant.
     pub async fn list_all_active(&self) -> DaoResult<Vec<PublicIngressRoute>> {
         let sql = format!(
@@ -365,12 +432,7 @@ impl PublicIngressDao {
         &self,
         edge_agent_id: ObjectId,
     ) -> DaoResult<Vec<PublicIngressRoute>> {
-        let sql = format!(
-            "SELECT {SELECT_COLS} FROM public_ingress_routes \
-             WHERE edge_agent_id = $1 \
-             ORDER BY created_at DESC, id DESC"
-        );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(LIST_BY_EDGE_AGENT_SQL)
             .bind(edge_agent_id)
             .fetch_all(self.db.pool())
             .await
@@ -472,5 +534,23 @@ mod tests {
         assert_eq!(validate_expected_revision(1).unwrap(), 1);
         assert_eq!(validate_expected_revision(42).unwrap(), 42);
         assert!(validate_expected_revision(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn quota_count_advisory_lock_and_active_tenant_edge_queries_match_invariants() {
+        assert!(ACTIVE_TENANT_ROUTES_COUNT_SQL.contains("enabled = TRUE"));
+        assert!(
+            ACTIVE_TENANT_ROUTES_COUNT_SQL.contains("(expires_at IS NULL OR expires_at > NOW())")
+        );
+
+        let tid = ObjectId::new();
+        assert_eq!(
+            tenant_quota_lock_key(tid),
+            format!("public_ingress_quota:{tid}")
+        );
+
+        assert!(LIST_BY_EDGE_AGENT_SQL.contains("INNER JOIN tenants t ON t.id = r.tenant_id"));
+        assert!(LIST_BY_EDGE_AGENT_SQL.contains("t.deleted_at IS NULL"));
+        assert!(LIST_BY_EDGE_AGENT_SQL.contains("NOT t.is_archived"));
     }
 }

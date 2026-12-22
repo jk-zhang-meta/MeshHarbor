@@ -4089,6 +4089,15 @@ async fn connect_once(
                                 sup.requeue_telemetry(reports);
                             }
                         }
+                        ClientMsg::PublicIngressDial { stream_id, .. } => {
+                            if let Some(sup) = ctx.public_ingress.as_ref() {
+                                sup.handle_dial_error(
+                                    &stream_id,
+                                    "control_ws_disconnected".to_string(),
+                                    "control websocket disconnected while dialing target".to_string(),
+                                );
+                            }
+                        }
                         _ => {}
                     }
                     // A failed control-WS write means the connection is
@@ -8845,11 +8854,21 @@ async fn handle_server_msg(
             revision,
             hmac_key_b64,
             routes,
+            domain_suffixes,
+            public_port,
+            account_handoff_url,
         } => {
             if ctx.is_primary
                 && let Some(sup) = ctx.public_ingress.as_ref()
             {
-                sup.apply_map(revision, hmac_key_b64, routes);
+                sup.apply_map(
+                    revision,
+                    hmac_key_b64,
+                    routes,
+                    domain_suffixes,
+                    public_port,
+                    account_handoff_url,
+                );
             } else {
                 debug!(
                     revision,
@@ -8857,6 +8876,66 @@ async fn handle_server_msg(
                     "received public ingress map (edge ingress disabled on this node)"
                 );
             }
+        }
+        ServerMsg::PublicIngressDialError {
+            stream_id,
+            code,
+            reason,
+        } => {
+            if ctx.is_primary
+                && let Some(sup) = ctx.public_ingress.as_ref()
+            {
+                sup.handle_dial_error(&stream_id, code, reason);
+            }
+        }
+        ServerMsg::PublicIngressUseRelay {
+            stream_id,
+            relay_ws_url,
+            relay_token,
+        } => {
+            if ctx.is_primary
+                && let Some(sup) = ctx.public_ingress.as_ref()
+            {
+                sup.handle_use_relay(stream_id, relay_ws_url, relay_token, ctx.token.get());
+            }
+        }
+        ServerMsg::PublicIngressAccept {
+            stream_id,
+            route_id,
+            target,
+            edge_tls_host,
+            edge_tls_port,
+            stream_token,
+            fallback_ws_url,
+        } => {
+            let org_key = agent_cfg.org_runtime_key();
+            #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+            let is_receive_only = crate::p2pctl::is_org_receive_only(&org_key)
+                || crate::overlay_cache::is_any_receive_only(remote_cfg.config_path())
+                || crate::bulk_v3_broker::is_bulk_v3_contained();
+            #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+            let is_receive_only = crate::p2pctl::is_org_receive_only(&org_key)
+                || crate::bulk_v3_broker::is_bulk_v3_contained();
+            let policy = crate::public_ingress_target::TargetAcceptPolicy {
+                is_receive_only,
+                is_ephemeral: agent_cfg.ephemeral,
+                is_guest: agent_cfg.is_guest_only(),
+                is_primary_retired: ctx.retired.load(Ordering::Acquire),
+                is_unenrolled: ctx.unenrolled,
+            };
+            crate::public_ingress_target::spawn_accept(
+                crate::public_ingress_target::PublicIngressAcceptParams {
+                    stream_id,
+                    route_id,
+                    target,
+                    edge_tls_host,
+                    edge_tls_port,
+                    stream_token,
+                    fallback_ws_url,
+                    agent_token: ctx.token.get(),
+                },
+                policy,
+            );
         }
 
         // Remaining tunnel-flow `ServerMsg` variants

@@ -394,6 +394,7 @@ pub async fn set_policy(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
+    let serve_changed = agent.peer_relay_policy.serve != requested.serve;
     let Some(_revision) = state
         .fleet
         .agents
@@ -462,6 +463,10 @@ pub async fn set_policy(
         Some(aid),
     )
     .await;
+    if serve_changed {
+        crate::public_ingress::invalidate_default_edge_cache(&state);
+        crate::public_ingress::broadcast_public_ingress_map_for_edge(&state, aid).await;
+    }
     Ok(Json(requested))
 }
 

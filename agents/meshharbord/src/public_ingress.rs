@@ -26,14 +26,18 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
+};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::{
@@ -56,13 +60,17 @@ use ring::{hmac, pbkdf2, rand as ring_rand};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, watch};
-use tokio_rustls::TlsConnector;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 use tunnel_core::localapi::OverlayView;
+
+use crate::public_ingress_target::{RelayWsByteStream, connect_relay_ws};
 
 /// Comma-separated socket addresses to bind on an Edge Ingress node.
 pub const ENV_PUBLIC_INGRESS_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_BIND";
@@ -70,9 +78,24 @@ pub const ENV_PUBLIC_INGRESS_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_BIND";
 /// globally routable public IPs. Loopback (`127.0.0.1`, `::1`) and private
 /// bridge/overlay addresses (e.g. `172.20.0.1:18480`) are always permitted.
 pub const ENV_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_ALLOW_PUBLIC_BIND";
+/// Optional comma-separated socket addresses for the native `rustls` edge TLS
+/// listener (e.g. `0.0.0.0:2083`). Activated only when cert and key paths are
+/// also set.
+pub const ENV_PUBLIC_INGRESS_TLS_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_TLS_BIND";
+/// Path to the PEM fullchain certificate for the native edge TLS listener.
+pub const ENV_PUBLIC_INGRESS_TLS_CERT: &str = "MESHHARBORD_PUBLIC_INGRESS_TLS_CERT";
+/// Path to the PEM private key for the native edge TLS listener.
+pub const ENV_PUBLIC_INGRESS_TLS_KEY: &str = "MESHHARBORD_PUBLIC_INGRESS_TLS_KEY";
 
 const AUTH_POST_SUBPATH: &str = "/_mh_ingress_auth";
+const ACCOUNT_CB_SUBPATH: &str = "/_mh_ingress_acct_cb";
+const ACCOUNT_COOKIE_NAME: &str = "__mh_ingress_acct";
+const TUNNEL_UPGRADE_PREFIX: &str = "/_mh_ingress_tunnel/";
+const TUNNEL_UPGRADE_PROTOCOL: &str = "mh-ingress-tunnel";
 const HDR_EDGE_AUTH: &str = "x-meshharbor-edge-auth";
+const HDR_ACCOUNT_VERIFIED: &str = "x-meshharbor-account-verified";
+const HDR_VERIFIED_USER: &str = "x-meshharbor-verified-user";
+const HDR_STREAM_TOKEN: &str = "x-meshharbor-stream-token";
 const HDR_PUBLIC_PREFIX: &str = "x-meshharbor-public-prefix";
 const HDR_X_REAL_IP: &str = "x-real-ip";
 const HDR_X_FORWARDED_FOR: &str = "x-forwarded-for";
@@ -81,6 +104,9 @@ const HDR_X_FORWARDED_HOST: &str = "x-forwarded-host";
 const HDR_X_FORWARDED_PREFIX: &str = "x-forwarded-prefix";
 
 const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const TLS_CERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const TLS_CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(300);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TELEMETRY_BATCH: usize = 256;
 const ACTIVE_CONN_UNREPORTED: u32 = u32::MAX;
 const SUPERVISOR_TASK_STOP_TIMEOUT: Duration = Duration::from_millis(200);
@@ -90,10 +116,18 @@ const SHUTDOWN_GRACE_WINDOW: Duration = Duration::from_millis(750);
 const SHUTDOWN_ABORT_WAIT: Duration = Duration::from_millis(500);
 const WS_CLOSE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-const COOKIE_MAX_AGE_SECS: i64 = 43_200; // 12 hours
+const CROSS_TENANT_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const TUNNEL_UPGRADE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const COOKIE_MAX_AGE_SECS: i64 = 43_200; // 12 hours (password gate cookie)
+const ACCOUNT_COOKIE_MAX_AGE_SECS: i64 = 3_600; // 1 hour
+const ACCOUNT_COOKIE_TTL_MS: i64 = 3_600_000; // 1 hour
 const MAX_AUTH_FORM_BYTES: usize = 8_192;
 const MAX_PASSWORD_BYTES: usize = 1_024;
 const MAX_RATE_LIMIT_ENTRIES: usize = 16_384;
+const MAX_HANDOFF_NONCES: usize = 16_384;
+const MAX_PENDING_TUNNELS: usize = 512;
+const MAX_PENDING_TUNNELS_PER_ROUTE: usize = 32;
 const RATE_LIMIT_STALE_SECS: u64 = 120;
 const WS_SPLICE_BUF_BYTES: usize = 65_536;
 const PBKDF2_MIN_ITERS: u32 = 1_000;
@@ -132,11 +166,45 @@ impl Drop for PublicIngressWsSinkGuard {
     }
 }
 
+#[derive(Debug)]
+enum TunnelDialErr {
+    DialError { code: String, reason: String },
+    Transport(String),
+    Timeout,
+    NoControlLink,
+    CapacityExceeded,
+}
+
+struct PendingTunnel {
+    route_id: ObjectId,
+    created_at: Instant,
+    tx: Option<oneshot::Sender<Result<RawUpstreamIo, TunnelDialErr>>>,
+}
+
+struct PendingTunnelCleanupGuard<'a> {
+    map: &'a DashMap<String, PendingTunnel>,
+    stream_id: String,
+}
+
+impl Drop for PendingTunnelCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.map.remove(&self.stream_id);
+    }
+}
+
+struct TlsListenerEnvConfig {
+    addrs: Vec<SocketAddr>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
 /// Built-in Edge Public Ingress Reverse Proxy supervisor.
 pub struct PublicIngressSupervisor {
     table: Arc<RwLock<IngressTable>>,
     stats: Arc<DashMap<ObjectId, Arc<RouteStats>>>,
     rate_limiter: Arc<BoundedRateLimiter>,
+    used_handoff_nonces: Mutex<HashMap<String, i64>>,
+    pending_tunnels: Arc<DashMap<String, PendingTunnel>>,
     overlay_view: watch::Receiver<OverlayView>,
     ws_sink: Arc<RwLock<Option<(u64, mpsc::Sender<ClientMsg>)>>>,
     ws_sink_gen: AtomicU64,
@@ -148,7 +216,8 @@ pub struct PublicIngressSupervisor {
 
 impl PublicIngressSupervisor {
     /// Start the Edge Public Ingress reverse proxy ONLY when
-    /// `MESHHARBORD_PUBLIC_INGRESS_BIND` is set and non-empty.
+    /// `MESHHARBORD_PUBLIC_INGRESS_BIND` and/or native TLS env vars
+    /// (`MESHHARBORD_PUBLIC_INGRESS_TLS_BIND` + `CERT` + `KEY`) are set.
     ///
     /// Returns `None` immediately (zero listeners, zero tasks, zero table state)
     /// on all desktop/client/router/non-edge hosts.
@@ -156,27 +225,45 @@ impl PublicIngressSupervisor {
         overlay_view: watch::Receiver<OverlayView>,
         daemon_shutdown: watch::Receiver<bool>,
     ) -> Option<Arc<Self>> {
-        let raw = std::env::var(ENV_PUBLIC_INGRESS_BIND).ok()?;
-        let addrs = parse_bind_addrs(&raw);
-        if addrs.is_empty() {
+        let http_addrs = std::env::var(ENV_PUBLIC_INGRESS_BIND)
+            .ok()
+            .map(|raw| parse_bind_addrs(&raw))
+            .unwrap_or_default();
+        let tls_env = read_tls_listener_env();
+
+        if http_addrs.is_empty() && tls_env.is_none() {
             return None;
         }
         info!(
-            bind_addrs = ?addrs,
+            http_bind_addrs = ?http_addrs,
+            tls_bind_addrs = ?tls_env.as_ref().map(|c| &c.addrs),
             "public_ingress: starting built-in edge reverse proxy"
         );
-        Some(Self::start_with_addrs(addrs, overlay_view, daemon_shutdown).await)
+        Some(
+            Self::start_with_listeners(
+                http_addrs,
+                tls_env,
+                TLS_CERT_RETRY_INTERVAL,
+                overlay_view,
+                daemon_shutdown,
+            )
+            .await,
+        )
     }
 
-    /// Start with explicit bind addresses (retrying transient bind failures
-    /// like a not-yet-ready Docker bridge interface).
-    async fn start_with_addrs(
+    /// Start with explicit HTTP and/or native TLS listeners (retrying transient
+    /// bind failures like a not-yet-ready Docker bridge interface, and retrying
+    /// initial TLS cert/key loading in the background if files are not yet provisioned).
+    async fn start_with_listeners(
         addrs: Vec<SocketAddr>,
+        tls_env: Option<TlsListenerEnvConfig>,
+        tls_cert_retry_interval: Duration,
         overlay_view: watch::Receiver<OverlayView>,
         daemon_shutdown: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let sup = Self::new_unstarted(overlay_view);
-        let mut handles = Vec::with_capacity(addrs.len() + 2);
+        let tls_addr_count = tls_env.as_ref().map_or(0, |c| c.addrs.len() + 1);
+        let mut handles = Vec::with_capacity(addrs.len() + tls_addr_count + 2);
 
         // Bridge daemon shutdown watch into our internal stop watch.
         {
@@ -199,7 +286,7 @@ impl PublicIngressSupervisor {
             }));
         }
 
-        // Bind each listener (with retry if transient failure on boot).
+        // Bind each HTTP listener (with retry if transient failure on boot).
         for addr in addrs {
             let sup_clone = Arc::clone(&sup);
             let mut stop_rx = sup.stop_tx.subscribe();
@@ -238,6 +325,124 @@ impl PublicIngressSupervisor {
                                 }
                             }
                         }
+                    }));
+                }
+            }
+        }
+
+        // Bind each native TLS listener + spawn 5-minute atomic cert hot-reload loop.
+        // If initial cert/key loading fails (e.g. cert not yet provisioned at boot),
+        // retry periodically in the background and boot the TLS listener(s) + reload loop
+        // as soon as the cert loads cleanly.
+        if let Some(tls_cfg) = tls_env {
+            match load_tls_acceptor_from_files(&tls_cfg.cert_path, &tls_cfg.key_path) {
+                Ok(acceptor) => {
+                    let initial_mtimes = (
+                        file_mtime(&tls_cfg.cert_path),
+                        file_mtime(&tls_cfg.key_path),
+                    );
+                    let acceptor_slot = Arc::new(RwLock::new(acceptor));
+                    for addr in tls_cfg.addrs {
+                        let sup_clone = Arc::clone(&sup);
+                        let slot_clone = Arc::clone(&acceptor_slot);
+                        let stop_rx = sup.stop_tx.subscribe();
+                        handles.push(tokio::spawn(async move {
+                            run_tls_addr_with_bind_retry(sup_clone, addr, slot_clone, stop_rx)
+                                .await;
+                        }));
+                    }
+
+                    let reload_stop_rx = sup.stop_tx.subscribe();
+                    handles.push(tokio::spawn(async move {
+                        run_tls_cert_reload_loop(
+                            acceptor_slot,
+                            tls_cfg.cert_path,
+                            tls_cfg.key_path,
+                            initial_mtimes,
+                            TLS_CERT_RELOAD_INTERVAL,
+                            reload_stop_rx,
+                        )
+                        .await;
+                    }));
+                }
+                Err(err) => {
+                    warn!(
+                        cert = %tls_cfg.cert_path.display(),
+                        key = %tls_cfg.key_path.display(),
+                        retry_secs = tls_cert_retry_interval.as_secs(),
+                        error = %err,
+                        "public_ingress: initial TLS cert/key load failed; retrying in background until provisioned"
+                    );
+                    let sup_clone = Arc::clone(&sup);
+                    let mut stop_rx = sup.stop_tx.subscribe();
+                    handles.push(tokio::spawn(async move {
+                        let (acceptor, initial_mtimes) = loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(tls_cert_retry_interval) => {}
+                                _ = wait_for_stop(&mut stop_rx) => return,
+                            }
+                            if *stop_rx.borrow_and_update() {
+                                return;
+                            }
+                            let cpath = tls_cfg.cert_path.clone();
+                            let kpath = tls_cfg.key_path.clone();
+                            let loaded = tokio::task::spawn_blocking(move || {
+                                load_tls_acceptor_from_files(&cpath, &kpath).map(|acc| {
+                                    let mtimes = (file_mtime(&cpath), file_mtime(&kpath));
+                                    (acc, mtimes)
+                                })
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(anyhow::anyhow!("TLS cert retry task join failed: {e}"))
+                            });
+                            match loaded {
+                                Ok(pair) => {
+                                    info!(
+                                        addrs = ?tls_cfg.addrs,
+                                        cert = %tls_cfg.cert_path.display(),
+                                        "public_ingress: loaded edge TLS cert/key after retry; starting native TLS listener(s)"
+                                    );
+                                    break pair;
+                                }
+                                Err(retry_err) => {
+                                    debug!(
+                                        cert = %tls_cfg.cert_path.display(),
+                                        key = %tls_cfg.key_path.display(),
+                                        error = %retry_err,
+                                        "public_ingress: edge TLS cert/key retry failed; will retry"
+                                    );
+                                }
+                            }
+                        };
+
+                        if *stop_rx.borrow_and_update() {
+                            return;
+                        }
+
+                        let acceptor_slot = Arc::new(RwLock::new(acceptor));
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for addr in tls_cfg.addrs {
+                            let s = Arc::clone(&sup_clone);
+                            let slot = Arc::clone(&acceptor_slot);
+                            let rx = sup_clone.stop_tx.subscribe();
+                            join_set.spawn(async move {
+                                run_tls_addr_with_bind_retry(s, addr, slot, rx).await;
+                            });
+                        }
+                        let reload_rx = sup_clone.stop_tx.subscribe();
+                        join_set.spawn(async move {
+                            run_tls_cert_reload_loop(
+                                acceptor_slot,
+                                tls_cfg.cert_path,
+                                tls_cfg.key_path,
+                                initial_mtimes,
+                                TLS_CERT_RELOAD_INTERVAL,
+                                reload_rx,
+                            )
+                            .await;
+                        });
+                        while join_set.join_next().await.is_some() {}
                     }));
                 }
             }
@@ -293,6 +498,46 @@ impl PublicIngressSupervisor {
         Ok((sup, bound_addrs))
     }
 
+    /// Start a native TLS listener bound synchronously (used by tests and
+    /// callers embedding a TLS edge with explicit PEM paths).
+    #[allow(dead_code)]
+    pub(crate) async fn start_bound_tls(
+        addrs: Vec<SocketAddr>,
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        overlay_view: watch::Receiver<OverlayView>,
+    ) -> anyhow::Result<(Arc<Self>, Vec<SocketAddr>, Arc<RwLock<Arc<TlsAcceptor>>>)> {
+        let acceptor = load_tls_acceptor_from_files(&cert_path, &key_path)?;
+        let acceptor_slot = Arc::new(RwLock::new(acceptor));
+        let mut listeners = Vec::with_capacity(addrs.len());
+        let mut bound_addrs = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let listener = TcpListener::bind(addr).await?;
+            bound_addrs.push(listener.local_addr()?);
+            listeners.push(listener);
+        }
+
+        let sup = Self::new_unstarted(overlay_view);
+        let mut handles = Vec::with_capacity(listeners.len() + 1);
+        for listener in listeners {
+            let sup_clone = Arc::clone(&sup);
+            let slot_clone = Arc::clone(&acceptor_slot);
+            let stop_rx = sup.stop_tx.subscribe();
+            handles.push(tokio::spawn(async move {
+                serve_tls_listener(sup_clone, listener, slot_clone, stop_rx).await;
+            }));
+        }
+        {
+            let sup_clone = Arc::clone(&sup);
+            let stop_rx = sup.stop_tx.subscribe();
+            handles.push(tokio::spawn(async move {
+                run_telemetry_and_gc_loop(sup_clone, stop_rx).await;
+            }));
+        }
+        *sup.tasks.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+        Ok((sup, bound_addrs, acceptor_slot))
+    }
+
     fn new_unstarted(overlay_view: watch::Receiver<OverlayView>) -> Arc<Self> {
         let (stop_tx, _) = watch::channel(false);
         let mut fallback_cookie_key = [0u8; 32];
@@ -303,6 +548,8 @@ impl PublicIngressSupervisor {
             table: Arc::new(RwLock::new(IngressTable::default())),
             stats: Arc::new(DashMap::new()),
             rate_limiter: Arc::new(BoundedRateLimiter::new()),
+            used_handoff_nonces: Mutex::new(HashMap::new()),
+            pending_tunnels: Arc::new(DashMap::new()),
             overlay_view,
             ws_sink: Arc::new(RwLock::new(None)),
             ws_sink_gen: AtomicU64::new(0),
@@ -319,6 +566,9 @@ impl PublicIngressSupervisor {
         revision: u64,
         hmac_key_b64: String,
         routes: Vec<PublicIngressRouteWire>,
+        domain_suffixes: Vec<String>,
+        public_port: u16,
+        account_handoff_url: Option<String>,
     ) {
         if revision != 0 {
             let current_rev = self.table_revision();
@@ -336,6 +586,11 @@ impl PublicIngressSupervisor {
         if !hmac_key_b64.trim().is_empty() && hmac_key.is_none() {
             warn!("public_ingress: ignoring malformed hmac_key_b64 in PublicIngressMap");
         }
+
+        let normalized_suffixes = normalize_domain_suffixes(domain_suffixes);
+        let normalized_handoff_url = account_handoff_url
+            .as_deref()
+            .and_then(sanitize_handoff_url);
 
         let mut by_slug = HashMap::with_capacity(routes.len());
         let mut by_domain = HashMap::new();
@@ -355,12 +610,21 @@ impl PublicIngressSupervisor {
                 by_slug.insert(compiled.slug_lower.clone(), Arc::clone(&compiled));
             }
             if let Some(ref domain) = compiled.custom_domain_lower {
-                by_domain.insert(domain.clone(), Arc::clone(&compiled));
+                if domain_matches_any_suffix(domain, &normalized_suffixes) {
+                    warn!(
+                        slug = %compiled.slug_lower,
+                        custom_domain = %domain,
+                        "public_ingress: refusing custom_domain that shadows a configured domain suffix"
+                    );
+                } else {
+                    by_domain.insert(domain.clone(), Arc::clone(&compiled));
+                }
             }
         }
 
         let slug_count = by_slug.len();
         let domain_count = by_domain.len();
+        let suffix_count = normalized_suffixes.len();
 
         {
             let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
@@ -377,6 +641,9 @@ impl PublicIngressSupervisor {
                 hmac_key,
                 by_slug,
                 by_domain,
+                domain_suffixes: normalized_suffixes,
+                public_port,
+                account_handoff_url: normalized_handoff_url,
                 active_route_ids,
             };
         }
@@ -385,8 +652,175 @@ impl PublicIngressSupervisor {
             revision,
             routes = slug_count,
             custom_domains = domain_count,
+            domain_suffixes = suffix_count,
+            public_port,
             "public_ingress: applied route map snapshot"
         );
+    }
+
+    /// Wake a pending cross-tenant dial waiter immediately on
+    /// `ServerMsg::PublicIngressDialError` (fail-fast `503`/`502`/`410`).
+    pub fn handle_dial_error(&self, stream_id: &str, code: String, reason: String) {
+        if let Some((_, mut pending)) = self.pending_tunnels.remove(stream_id) {
+            if let Some(tx) = pending.tx.take() {
+                let _ = tx.send(Err(TunnelDialErr::DialError { code, reason }));
+            }
+        }
+    }
+
+    /// Attach a pending cross-tenant stream to the control-plane WebSocket
+    /// relay fallback on `ServerMsg::PublicIngressUseRelay`.
+    pub fn handle_use_relay(
+        self: &Arc<Self>,
+        stream_id: String,
+        relay_ws_url: String,
+        relay_token: String,
+        agent_token: String,
+    ) {
+        let Some((_, mut pending)) = self.pending_tunnels.remove(&stream_id) else {
+            debug!(
+                %stream_id,
+                "public_ingress: ignoring PublicIngressUseRelay (stream already attached or expired)"
+            );
+            return;
+        };
+        let Some(waiter_tx) = pending.tx.take() else {
+            return;
+        };
+        let mut stop_rx = self.stop_tx.subscribe();
+        self.active_tasks.spawn_tracked(async move {
+            let connect_fut = connect_relay_ws(
+                &relay_ws_url,
+                &agent_token,
+                Some(&relay_token),
+                tls_config_strict(),
+            );
+            let res = tokio::select! {
+                r = connect_fut => r,
+                _ = wait_for_stop(&mut stop_rx) => {
+                    let _ = waiter_tx.send(Err(TunnelDialErr::Transport("edge shutting down".into())));
+                    return;
+                }
+            };
+            match res {
+                Ok(ws_io) => {
+                    let _ = waiter_tx.send(Ok(RawUpstreamIo::Ws(ws_io)));
+                }
+                Err(err) => {
+                    debug!(
+                        %stream_id,
+                        error = %err,
+                        "public_ingress: control-plane WS relay attach failed"
+                    );
+                    let _ = waiter_tx.send(Err(TunnelDialErr::Transport(format!(
+                        "relay websocket attach failed: {err}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    /// Initiate an isolated cross-tenant reverse tunnel for `route_id` via
+    /// `ClientMsg::PublicIngressDial` and await either a direct inbound edge
+    /// tunnel (`POST /_mh_ingress_tunnel/{stream_id}`) or control-plane WS relay.
+    async fn open_cross_tenant_stream(
+        &self,
+        route_id: ObjectId,
+    ) -> Result<RawUpstreamIo, TunnelDialErr> {
+        if self.pending_tunnels.len() >= MAX_PENDING_TUNNELS {
+            return Err(TunnelDialErr::CapacityExceeded);
+        }
+        let route_pending = self
+            .pending_tunnels
+            .iter()
+            .filter(|entry| entry.value().route_id == route_id)
+            .count();
+        if route_pending >= MAX_PENDING_TUNNELS_PER_ROUTE {
+            return Err(TunnelDialErr::CapacityExceeded);
+        }
+        let ws_tx = {
+            let guard = self.ws_sink.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|(_, tx)| tx.clone())
+        }
+        .ok_or(TunnelDialErr::NoControlLink)?;
+
+        let mut rand_bytes = [0u8; 16];
+        let rng = ring_rand::SystemRandom::new();
+        ring_rand::SecureRandom::fill(&rng, &mut rand_bytes)
+            .map_err(|_| TunnelDialErr::Transport("random stream_id generation failed".into()))?;
+        let stream_id = hex::encode(rand_bytes);
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_tunnels.insert(
+            stream_id.clone(),
+            PendingTunnel {
+                route_id,
+                created_at: Instant::now(),
+                tx: Some(tx),
+            },
+        );
+        let _cleanup = PendingTunnelCleanupGuard {
+            map: &self.pending_tunnels,
+            stream_id: stream_id.clone(),
+        };
+
+        let dial_msg = ClientMsg::PublicIngressDial {
+            stream_id: stream_id.clone(),
+            route_id,
+        };
+        match tokio::time::timeout(CONTROL_SEND_TIMEOUT, ws_tx.send(dial_msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return Err(TunnelDialErr::NoControlLink),
+        }
+
+        let mut stop_rx = self.stop_tx.subscribe();
+        tokio::select! {
+            waited = tokio::time::timeout(CROSS_TENANT_DIAL_TIMEOUT, rx) => {
+                match waited {
+                    Ok(Ok(Ok(io))) => Ok(io),
+                    Ok(Ok(Err(err))) => Err(err),
+                    Ok(Err(_closed)) => Err(TunnelDialErr::Transport("tunnel waiter closed".into())),
+                    Err(_elapsed) => Err(TunnelDialErr::Timeout),
+                }
+            }
+            _ = wait_for_stop(&mut stop_rx) => {
+                Err(TunnelDialErr::Transport("edge shutting down".into()))
+            }
+        }
+    }
+
+    /// Record a single-use Account handoff nonce. Returns `true` if fresh, or
+    /// `false` if replayed.
+    fn record_handoff_nonce(&self, nonce: &str, exp_ms: i64, now_ms: i64) -> bool {
+        let mut map = self
+            .used_handoff_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(nonce) {
+            return false;
+        }
+        if map.len() >= MAX_HANDOFF_NONCES {
+            map.retain(|_, exp| *exp >= now_ms);
+            if map.len() >= MAX_HANDOFF_NONCES {
+                let mut entries: Vec<(String, i64)> =
+                    map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                entries.sort_unstable_by_key(|(_, exp)| *exp);
+                let drop_n = map.len() / 2;
+                for (old_k, _) in entries.into_iter().take(drop_n) {
+                    map.remove(&old_k);
+                }
+            }
+        }
+        map.insert(nonce.to_string(), exp_ms);
+        true
+    }
+
+    fn evict_expired_handoff_nonces(&self, now_ms: i64) {
+        let mut map = self
+            .used_handoff_nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp >= now_ms);
     }
 
     /// Bind the active primary control WS outbound channel for periodic
@@ -506,6 +940,7 @@ impl PublicIngressSupervisor {
     /// within a bounded shutdown window.
     pub async fn shutdown(&self) {
         let _ = self.stop_tx.send(true);
+        self.pending_tunnels.clear();
         let handles = {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -535,6 +970,14 @@ impl PublicIngressSupervisor {
         self.active_tasks.len()
     }
 
+    /// Current advertised public TLS port from the latest `PublicIngressMap`.
+    pub fn public_port(&self) -> u16 {
+        self.table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .public_port
+    }
+
     /// Current loaded map revision.
     pub fn table_revision(&self) -> u64 {
         self.table
@@ -544,7 +987,12 @@ impl PublicIngressSupervisor {
     }
 
     fn gc_stale_state(&self) {
-        self.rate_limiter.evict_stale(Instant::now());
+        let now = Instant::now();
+        self.rate_limiter.evict_stale(now);
+        self.evict_expired_handoff_nonces(now_unix_ms());
+        let stale_tunnel_cutoff = CROSS_TENANT_DIAL_TIMEOUT + Duration::from_secs(5);
+        self.pending_tunnels
+            .retain(|_, pending| now.saturating_duration_since(pending.created_at) < stale_tunnel_cutoff);
 
         let active_ids = {
             let guard = self.table.read().unwrap_or_else(|e| e.into_inner());
@@ -702,6 +1150,10 @@ struct IngressTable {
     hmac_key: Option<Arc<[u8]>>,
     by_slug: HashMap<String, Arc<CompiledRoute>>,
     by_domain: HashMap<String, Arc<CompiledRoute>>,
+    /// Normalized lowercase suffixes sorted longest-first (e.g. `cn.s.itachi.fans` before `s.itachi.fans`).
+    domain_suffixes: Vec<String>,
+    public_port: u16,
+    account_handoff_url: Option<String>,
     active_route_ids: HashSet<ObjectId>,
 }
 
@@ -895,6 +1347,130 @@ impl BoundedRateLimiter {
 // Server Accept Loop & Telemetry Background Loop
 // ────────────────────────────────────────────────────────────────────────────
 
+fn read_tls_listener_env() -> Option<TlsListenerEnvConfig> {
+    let raw_bind = std::env::var(ENV_PUBLIC_INGRESS_TLS_BIND).ok()?;
+    let raw_cert = std::env::var(ENV_PUBLIC_INGRESS_TLS_CERT).ok()?;
+    let raw_key = std::env::var(ENV_PUBLIC_INGRESS_TLS_KEY).ok()?;
+    let bind_trimmed = raw_bind.trim();
+    let cert_trimmed = raw_cert.trim();
+    let key_trimmed = raw_key.trim();
+    if bind_trimmed.is_empty() || cert_trimmed.is_empty() || key_trimmed.is_empty() {
+        return None;
+    }
+    let addrs = parse_bind_addrs_with_policy(bind_trimmed, true);
+    if addrs.is_empty() {
+        return None;
+    }
+    Some(TlsListenerEnvConfig {
+        addrs,
+        cert_path: PathBuf::from(cert_trimmed),
+        key_path: PathBuf::from(key_trimmed),
+    })
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn load_tls_acceptor_from_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> anyhow::Result<Arc<TlsAcceptor>> {
+    let cert_bytes = std::fs::read(cert_path)
+        .with_context(|| format!("read TLS cert PEM from {}", cert_path.display()))?;
+    let key_bytes = std::fs::read(key_path)
+        .with_context(|| format!("read TLS key PEM from {}", key_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .context("parse TLS certificate chain PEM")?;
+    if certs.is_empty() {
+        anyhow::bail!("TLS certificate PEM contains no certificates");
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_bytes).context("parse TLS private key PEM")?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure rustls TLS versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("build rustls ServerConfig from cert/key")?;
+    // Support HTTP/2 for browsers AND HTTP/1.1 for WebSocket & `mh-ingress-tunnel` upgrades.
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(TlsAcceptor::from(Arc::new(cfg))))
+}
+
+async fn maybe_reload_tls_acceptor(
+    slot: &Arc<RwLock<Arc<TlsAcceptor>>>,
+    cert_path: &Path,
+    key_path: &Path,
+    last_mtimes: &mut (Option<SystemTime>, Option<SystemTime>),
+) -> bool {
+    let cert_mtime = tokio::fs::metadata(cert_path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let key_mtime = tokio::fs::metadata(key_path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let cur_mtimes = (cert_mtime, key_mtime);
+    if cur_mtimes == *last_mtimes {
+        return false;
+    }
+
+    let cpath = cert_path.to_path_buf();
+    let kpath = key_path.to_path_buf();
+    let loaded = tokio::task::spawn_blocking(move || load_tls_acceptor_from_files(&cpath, &kpath))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("TLS reload task join failed: {e}")));
+
+    match loaded {
+        Ok(new_acceptor) => {
+            {
+                let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+                *guard = new_acceptor;
+            }
+            *last_mtimes = cur_mtimes;
+            info!(
+                cert = %cert_path.display(),
+                "public_ingress: atomically hot-reloaded edge TLS certificate"
+            );
+            true
+        }
+        Err(err) => {
+            warn!(
+                cert = %cert_path.display(),
+                key = %key_path.display(),
+                error = %err,
+                "public_ingress: TLS certificate hot-reload failed; retaining active certificate"
+            );
+            false
+        }
+    }
+}
+
+async fn run_tls_cert_reload_loop(
+    slot: Arc<RwLock<Arc<TlsAcceptor>>>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    mut last_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    interval: Duration,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                maybe_reload_tls_acceptor(&slot, &cert_path, &key_path, &mut last_mtimes).await;
+            }
+            _ = wait_for_stop(&mut stop_rx) => break,
+        }
+    }
+}
+
 async fn serve_listener(
     sup: Arc<PublicIngressSupervisor>,
     listener: TcpListener,
@@ -931,7 +1507,9 @@ async fn serve_listener(
             let svc = service_fn(move |req: Request<Incoming>| {
                 let sup_req = Arc::clone(&sup_conn);
                 async move {
-                    Ok::<Response<ProxyBody>, Infallible>(handle_request(sup_req, peer_ip, req).await)
+                    Ok::<Response<ProxyBody>, Infallible>(
+                        handle_request(sup_req, peer_ip, false, req).await,
+                    )
                 }
             });
 
@@ -950,6 +1528,130 @@ async fn serve_listener(
             };
             if let Some(Err(e)) = res {
                 debug!(%peer_ip, %e, "public_ingress: downstream connection ended");
+            }
+        });
+    }
+}
+
+async fn run_tls_addr_with_bind_retry(
+    sup: Arc<PublicIngressSupervisor>,
+    addr: SocketAddr,
+    acceptor_slot: Arc<RwLock<Arc<TlsAcceptor>>>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => {
+            info!(%addr, "public_ingress: listening for native edge TLS traffic");
+            serve_tls_listener(sup, listener, acceptor_slot, stop_rx).await;
+        }
+        Err(e) => {
+            warn!(
+                %addr,
+                %e,
+                "public_ingress: initial TLS bind failed — will retry until shutdown"
+            );
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = wait_for_stop(&mut stop_rx) => return,
+                }
+                if *stop_rx.borrow_and_update() {
+                    return;
+                }
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        info!(%addr, "public_ingress: bound TLS listener after retry");
+                        serve_tls_listener(sup, listener, acceptor_slot, stop_rx).await;
+                        return;
+                    }
+                    Err(err) => {
+                        debug!(%addr, %err, "public_ingress: TLS bind retry failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve_tls_listener(
+    sup: Arc<PublicIngressSupervisor>,
+    listener: TcpListener,
+    acceptor_slot: Arc<RwLock<Arc<TlsAcceptor>>>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop_rx.borrow_and_update() {
+            break;
+        }
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = wait_for_stop(&mut stop_rx) => break,
+        };
+
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                debug!(%e, "public_ingress: TLS accept error");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    _ = wait_for_stop(&mut stop_rx) => break,
+                }
+                continue;
+            }
+        };
+
+        tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+        let sup_conn = Arc::clone(&sup);
+        let acceptor = {
+            let guard = acceptor_slot.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&*guard)
+        };
+        let peer_ip = peer_addr.ip().to_canonical();
+        let mut conn_stop_rx = sup.stop_tx.subscribe();
+
+        sup.active_tasks.spawn_tracked(async move {
+            let tls_stream = tokio::select! {
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            debug!(%peer_ip, %e, "public_ingress: TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(%peer_ip, "public_ingress: TLS handshake timed out");
+                            return;
+                        }
+                    }
+                }
+                _ = wait_for_stop(&mut conn_stop_rx) => return,
+            };
+
+            let io = TokioIo::new(tls_stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let sup_req = Arc::clone(&sup_conn);
+                async move {
+                    Ok::<Response<ProxyBody>, Infallible>(
+                        handle_request(sup_req, peer_ip, true, req).await,
+                    )
+                }
+            });
+
+            let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(io, svc);
+            tokio::pin!(conn);
+
+            let res = tokio::select! {
+                res = conn.as_mut() => Some(res),
+                _ = wait_for_stop(&mut conn_stop_rx) => {
+                    conn.as_mut().graceful_shutdown();
+                    tokio::time::timeout(CONN_GRACEFUL_SHUTDOWN_TIMEOUT, conn.as_mut())
+                        .await
+                        .ok()
+                }
+            };
+            if let Some(Err(e)) = res {
+                debug!(%peer_ip, %e, "public_ingress: downstream TLS connection ended");
             }
         });
     }
@@ -984,7 +1686,10 @@ async fn run_telemetry_and_gc_loop(
 // ────────────────────────────────────────────────────────────────────────────
 
 enum RouteMatch {
+    /// Matched by exact `custom_domain`.
     CustomDomain,
+    /// Matched by `<slug>.<domain_suffix>`.
+    SubdomainSuffix,
     PathPrefix {
         /// Whether the request targeted bare `/s/<slug>` without a trailing slash.
         bare_slug: bool,
@@ -993,25 +1698,320 @@ enum RouteMatch {
     },
 }
 
+/// Handle direct target-to-edge cross-tenant reverse-tunnel upgrade
+/// (`POST /_mh_ingress_tunnel/{stream_id}` with `Upgrade: mh-ingress-tunnel`
+/// and HMAC-signed `X-MeshHarbor-Stream-Token`).
+///
+/// Security invariant: `stream_id` is PEEKED (never removed) before verifying
+/// `X-MeshHarbor-Stream-Token`, so an attacker sending forged tokens cannot
+/// evict or DoS a live pending dial!
+async fn handle_direct_tunnel_upgrade(
+    sup: &Arc<PublicIngressSupervisor>,
+    req: Request<Incoming>,
+) -> Response<ProxyBody> {
+    if req.method() != Method::POST {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Method Not Allowed",
+            "Tunnel endpoint requires POST with HTTP/1.1 Upgrade.",
+            true,
+        );
+    }
+    if !is_tunnel_upgrade_request(req.headers()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "upgrade_required",
+            "Bad Request",
+            "Missing Connection: Upgrade and Upgrade: mh-ingress-tunnel headers.",
+            true,
+        );
+    }
+    let Some(stream_id) = req
+        .uri()
+        .path()
+        .strip_prefix(TUNNEL_UPGRADE_PREFIX)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .map(ToString::to_string)
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_stream_id",
+            "Bad Request",
+            "Malformed reverse-tunnel stream identifier.",
+            true,
+        );
+    };
+
+    let Some(stream_token) = req
+        .headers()
+        .get(HDR_STREAM_TOKEN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "missing_stream_token",
+            "Forbidden",
+            "Missing X-MeshHarbor-Stream-Token header.",
+            true,
+        );
+    };
+
+    let hmac_key = {
+        let guard = sup.table.read().unwrap_or_else(|e| e.into_inner());
+        guard.hmac_key.clone()
+    };
+    let Some(hmac_key) = hmac_key else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "hmac_key_unavailable",
+            "Forbidden",
+            "Edge tunnel verification key is not configured.",
+            true,
+        );
+    };
+
+    // Peek `route_id` WITHOUT removing from `pending_tunnels`!
+    let route_id = match sup.pending_tunnels.get(&stream_id) {
+        Some(entry) => entry.route_id,
+        None => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "unknown_stream_id",
+                "Not Found",
+                "No pending cross-tenant tunnel matches this stream identifier.",
+                true,
+            );
+        }
+    };
+
+    if !verify_tunnel_stream_token(
+        &hmac_key,
+        &stream_id,
+        &route_id,
+        stream_token,
+        now_unix_ms(),
+    ) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "invalid_stream_token",
+            "Forbidden",
+            "Invalid or expired reverse-tunnel stream token.",
+            true,
+        );
+    }
+
+    // Token verified! Atomically remove (single-use) so no second caller can attach.
+    let Some((_, mut pending)) = sup.pending_tunnels.remove(&stream_id) else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "stream_already_attached",
+            "Conflict",
+            "Stream was already attached or expired.",
+            true,
+        );
+    };
+    let Some(waiter_tx) = pending.tx.take() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "stream_already_attached",
+            "Conflict",
+            "Stream waiter already consumed.",
+            true,
+        );
+    };
+
+    let upgrade_fut = hyper::upgrade::on(req);
+    let mut stop_rx = sup.stop_tx.subscribe();
+    sup.active_tasks.spawn_tracked(async move {
+        let res = tokio::select! {
+            r = tokio::time::timeout(TUNNEL_UPGRADE_WAIT_TIMEOUT, upgrade_fut) => Some(r),
+            _ = wait_for_stop(&mut stop_rx) => None,
+        };
+        match res {
+            Some(Ok(Ok(upgraded))) => {
+                let _ = waiter_tx.send(Ok(RawUpstreamIo::Upgraded(TokioIo::new(upgraded))));
+            }
+            Some(Ok(Err(e))) => {
+                debug!(%stream_id, %e, "public_ingress: direct tunnel HTTP upgrade failed");
+                let _ = waiter_tx.send(Err(TunnelDialErr::Transport(format!(
+                    "direct tunnel upgrade failed: {e}"
+                ))));
+            }
+            Some(Err(_)) => {
+                debug!(%stream_id, "public_ingress: direct tunnel HTTP upgrade timed out");
+                let _ = waiter_tx.send(Err(TunnelDialErr::Timeout));
+            }
+            None => {
+                let _ = waiter_tx.send(Err(TunnelDialErr::Transport(
+                    "edge shutting down".into(),
+                )));
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, TUNNEL_UPGRADE_PROTOCOL)
+        .body(ProxyBody::empty())
+        .unwrap_or_else(|_| Response::new(ProxyBody::empty()))
+}
+
+/// Handle `GET /_mh_ingress_acct_cb?token=<tok>&return_path=<path>` on an
+/// `Account`-mode route: verifies constant-time HMAC handoff token, enforces
+/// single-use nonce replay protection, prevents open redirects, issues signed
+/// `__mh_ingress_acct` cookie, and redirects `302 Found` to `return_path`.
+fn handle_account_callback(
+    sup: &PublicIngressSupervisor,
+    req: &Request<Incoming>,
+    route: &CompiledRoute,
+    raw_host: Option<&str>,
+    hmac_key: Option<&[u8]>,
+    is_https: bool,
+    wants_json: bool,
+) -> Response<ProxyBody> {
+    let Some(hmac_key) = hmac_key else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "hmac_key_unavailable",
+            "Authentication Unavailable",
+            "Edge session verification key is not configured.",
+            wants_json,
+        );
+    };
+
+    let Some(host_lower) = raw_host.and_then(normalize_host_for_lookup) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_handoff_token",
+            "Authentication Failed",
+            "Missing or invalid request host for account handoff callback.",
+            wants_json,
+        );
+    };
+
+    let query = parse_form_urlencoded(req.uri().query().unwrap_or(""));
+    let return_path = match query.get("return_path") {
+        Some(p) => p.as_str(),
+        None => "/",
+    };
+    if !is_safe_return_path(return_path) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_return_path",
+            "Invalid Redirect",
+            "The callback return_path must be a relative path starting with '/'.",
+            wants_json,
+        );
+    }
+
+    let Some(token) = query.get("token").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing_token",
+            "Invalid Callback",
+            "Missing account handoff token.",
+            wants_json,
+        );
+    };
+
+    let now_ms = now_unix_ms();
+    let Some((route_id_hex, user_id_hex, exp_ms, nonce_hex)) = verify_account_handoff_token(
+        hmac_key,
+        &route.wire.route_id,
+        &host_lower,
+        return_path,
+        token,
+        now_ms,
+    ) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_handoff_token",
+            "Authentication Failed",
+            "Account handoff token is invalid or expired.",
+            wants_json,
+        );
+    };
+
+    if !sup.record_handoff_nonce(&nonce_hex, exp_ms, now_ms) {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "replayed_handoff_token",
+            "Authentication Failed",
+            "Account handoff token has already been redeemed.",
+            wants_json,
+        );
+    }
+
+    let cookie_exp_ms = now_ms.saturating_add(ACCOUNT_COOKIE_TTL_MS);
+    let cookie_val = sign_account_cookie(
+        hmac_key,
+        &route_id_hex,
+        &user_id_hex,
+        route.wire.revision,
+        cookie_exp_ms,
+    );
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    let set_cookie = format!(
+        "{ACCOUNT_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={ACCOUNT_COOKIE_MAX_AGE_SECS}{secure_attr}"
+    );
+
+    let mut resp = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(LOCATION, return_path)
+        .header(CACHE_CONTROL, "no-store")
+        .body(ProxyBody::empty())
+        .unwrap_or_else(|_| Response::new(ProxyBody::empty()));
+    if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
+        resp.headers_mut().insert(SET_COOKIE, hv);
+    }
+    resp
+}
+
 async fn handle_request(
     sup: Arc<PublicIngressSupervisor>,
     peer_ip: IpAddr,
+    is_tls: bool,
     mut req: Request<Incoming>,
 ) -> Response<ProxyBody> {
-    let trusted_proxy = is_trusted_proxy(peer_ip);
+    // 0. Intercept direct target-to-edge cross-tenant reverse-tunnel upgrades
+    //    BEFORE route resolution (available on both native TLS and HTTP listeners).
+    if req.uri().path().starts_with(TUNNEL_UPGRADE_PREFIX) {
+        return handle_direct_tunnel_upgrade(&sup, req).await;
+    }
+
+    // Never trust client-supplied proxy or internal `X-MeshHarbor-*` headers from
+    // external TLS visitors or non-trusted HTTP peers!
+    let trusted_proxy = !is_tls && is_trusted_proxy(peer_ip);
+    if !trusted_proxy {
+        req.headers_mut().remove(HDR_ACCOUNT_VERIFIED);
+        req.headers_mut().remove(HDR_VERIFIED_USER);
+        req.headers_mut().remove(HDR_EDGE_AUTH);
+        req.headers_mut().remove(HDR_PUBLIC_PREFIX);
+    }
+
     let client_ip = extract_client_ip(req.headers(), peer_ip, trusted_proxy);
     let wants_json = client_prefers_json(req.headers());
-    let is_https = trusted_proxy
+    let x_forwarded_proto_https = trusted_proxy
         && req
             .headers()
             .get(HDR_X_FORWARDED_PROTO)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    let is_https = is_tls || x_forwarded_proto_https;
 
     let raw_host = extract_request_host(&req);
 
     // 1. Resolve route from atomic IngressTable snapshot.
-    let (route, match_mode, hmac_key) = {
+    let (route, match_mode, hmac_key, account_handoff_url, public_port) = {
         let guard = sup.table.read().unwrap_or_else(|e| e.into_inner());
         let Some((route, mode)) = resolve_route(&guard, raw_host.as_deref(), req.uri().path())
         else {
@@ -1023,11 +2023,18 @@ async fn handle_request(
                 wants_json,
             );
         };
-        (route, mode, guard.hmac_key.clone())
+        (
+            route,
+            mode,
+            guard.hmac_key.clone(),
+            guard.account_handoff_url.clone(),
+            guard.public_port,
+        )
     };
 
+    let is_subdomain_suffix = matches!(match_mode, RouteMatch::SubdomainSuffix);
     let (public_prefix, cookie_path, is_path_mode, bare_slug, sub_path) = match match_mode {
-        RouteMatch::CustomDomain => (
+        RouteMatch::CustomDomain | RouteMatch::SubdomainSuffix => (
             String::new(),
             "/".to_string(),
             false,
@@ -1111,7 +2118,7 @@ async fn handle_request(
         return resp;
     }
 
-    // Tier 5: access_mode gate (+ bare `/s/<slug>` canonical redirect + Password Auth POST)
+    // Tier 5: access_mode gate (+ bare `/s/<slug>` canonical redirect + Account CB + Password POST)
     let mut strip_authorization_header = false;
     match route.wire.access_mode {
         IngressAccessModeWire::Public => {
@@ -1120,21 +2127,96 @@ async fn handle_request(
             }
         }
         IngressAccessModeWire::Account => {
-            let auth_hdr = req
-                .headers()
-                .get(HDR_EDGE_AUTH)
-                .and_then(|v| v.to_str().ok());
-            let verified = match (hmac_key.as_deref(), auth_hdr) {
-                (Some(key), Some(hdr)) => verify_edge_auth(
-                    key,
-                    &route.wire.route_id,
-                    client_ip,
-                    hdr,
-                    now_unix_secs(),
-                ),
-                _ => false,
+            // Handle edge-side Account handoff callback `GET /_mh_ingress_acct_cb`.
+            if req.method() == Method::GET && sub_path == ACCOUNT_CB_SUBPATH {
+                return handle_account_callback(
+                    &sup,
+                    &req,
+                    &route,
+                    raw_host.as_deref(),
+                    hmac_key.as_deref(),
+                    is_https,
+                    wants_json,
+                );
+            }
+
+            // (a) Trusted local non-TLS proxy cryptographic verification
+            //     (strictly HMAC-signed `X-MeshHarbor-Edge-Auth`; never unsigned headers).
+            let proxy_verified = trusted_proxy
+                && match (
+                    hmac_key.as_deref(),
+                    req.headers()
+                        .get(HDR_EDGE_AUTH)
+                        .and_then(|v| v.to_str().ok()),
+                ) {
+                    (Some(key), Some(hdr)) => verify_edge_auth(
+                        key,
+                        &route.wire.route_id,
+                        client_ip,
+                        hdr,
+                        now_unix_secs(),
+                    ),
+                    _ => false,
+                };
+
+            // (b) Edge-side signed `__mh_ingress_acct` cookie (bound to route_id + revision).
+            let cookie_verified = if proxy_verified {
+                true
+            } else {
+                match (
+                    hmac_key.as_deref(),
+                    extract_cookie(req.headers(), ACCOUNT_COOKIE_NAME),
+                ) {
+                    (Some(key), Some(cookie_val)) => verify_account_cookie(
+                        key,
+                        &route.wire.route_id,
+                        route.wire.revision,
+                        &cookie_val,
+                        now_unix_ms(),
+                    )
+                    .is_some(),
+                    _ => false,
+                }
             };
-            if !verified {
+
+            if !cookie_verified {
+                let allow_browser_redirect =
+                    !wants_json && matches!(*req.method(), Method::GET | Method::HEAD);
+                if allow_browser_redirect
+                    && let Some(handoff_url) = account_handoff_url.as_deref()
+                    && let Some(safe_host) = raw_host.as_deref().and_then(sanitize_host_for_url)
+                {
+                    let scheme = if is_https { "https" } else { "http" };
+                    let append_public_port = is_https
+                        && !is_path_mode
+                        && (is_subdomain_suffix || is_tls)
+                        && public_port != 0
+                        && public_port != 443
+                        && !host_has_explicit_port(safe_host);
+                    let effective_host = if append_public_port {
+                        format!("{safe_host}:{public_port}")
+                    } else {
+                        safe_host.to_string()
+                    };
+                    let uri_pq = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or("/");
+                    let return_to = format!("{scheme}://{effective_host}{uri_pq}");
+                    let sep = if handoff_url.contains('?') { '&' } else { '?' };
+                    let location = format!(
+                        "{handoff_url}{sep}route_id={}&return_to={}",
+                        route.wire.route_id.to_hex(),
+                        percent_encode_query_component(&return_to)
+                    );
+                    return Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(LOCATION, location)
+                        .header(CACHE_CONTROL, "no-store")
+                        .body(ProxyBody::empty())
+                        .unwrap_or_else(|_| Response::new(ProxyBody::empty()));
+                }
                 return error_response(
                     StatusCode::UNAUTHORIZED,
                     "account_auth_required",
@@ -1218,70 +2300,192 @@ async fn handle_request(
         }
     }
 
-    // 3. Dial target service strictly over the encrypted MeshHarbor overlay!
-    let vip_v4: Ipv4Addr = match route.wire.vip_v4.trim().parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            warn!(
-                slug = %route.slug_lower,
-                vip_v4 = %route.wire.vip_v4,
-                "public_ingress: refusing non-IPv4 upstream target"
-            );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "invalid_upstream_vip",
-                "Bad Gateway",
-                "Route target overlay address is invalid.",
-                wants_json,
-            );
-        }
-    };
+    // 3. Dial target service:
+    //    - Same-tenant: strictly over encrypted MeshHarbor overlay (`vip_v4:listen_port`).
+    //    - Cross-tenant: isolated single-service reverse tunnel via `ClientMsg::PublicIngressDial`.
+    let (upstream_io, fallback_host) = if route.wire.cross_tenant {
+        let raw_io = match sup.open_cross_tenant_stream(route.wire.route_id).await {
+            Ok(io) => io,
+            Err(TunnelDialErr::DialError { code, reason }) => {
+                debug!(
+                    slug = %route.slug_lower,
+                    %code,
+                    %reason,
+                    "public_ingress: cross-tenant dial rejected by control plane"
+                );
+                let status = match code.as_str() {
+                    "target_offline"
+                    | "route_disabled"
+                    | "capacity_exceeded"
+                    | "bridge_capacity_exceeded"
+                    | "dial_rate_limited"
+                    | "no_control_link" => StatusCode::SERVICE_UNAVAILABLE,
+                    "route_expired" => StatusCode::GONE,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                return error_response(
+                    status,
+                    if code.is_empty() {
+                        "cross_tenant_dial_failed"
+                    } else {
+                        &code
+                    },
+                    "Service Unavailable",
+                    &reason,
+                    wants_json,
+                );
+            }
+            Err(TunnelDialErr::NoControlLink) => {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "edge_control_offline",
+                    "Edge Temporarily Unavailable",
+                    "Edge control link is reconnecting. Please retry shortly.",
+                    wants_json,
+                );
+            }
+            Err(TunnelDialErr::CapacityExceeded) => {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "edge_tunnel_capacity",
+                    "Service Busy",
+                    "Edge reverse-tunnel concurrency limit reached. Please retry shortly.",
+                    wants_json,
+                );
+            }
+            Err(TunnelDialErr::Timeout) => {
+                return error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "Gateway Timeout",
+                    "Timed out establishing cross-tenant reverse tunnel to target device.",
+                    wants_json,
+                );
+            }
+            Err(TunnelDialErr::Transport(reason)) => {
+                debug!(
+                    slug = %route.slug_lower,
+                    %reason,
+                    "public_ingress: cross-tenant tunnel transport failed"
+                );
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    "Service Unreachable",
+                    "Failed to attach cross-tenant reverse tunnel to target service.",
+                    wants_json,
+                );
+            }
+        };
 
-    let overlay_socks_port = sup.overlay_view.borrow().overlay_socks5_port;
-    let upstream_io = match tokio::time::timeout(
-        UPSTREAM_DIAL_TIMEOUT,
-        dial_upstream_overlay(
-            vip_v4,
-            route.wire.listen_port,
-            route.wire.upstream_scheme,
-            route.custom_domain_lower.as_deref(),
-            overlay_socks_port,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(io)) => io,
-        Ok(Err(e)) => {
-            debug!(
-                slug = %route.slug_lower,
-                %vip_v4,
-                port = route.wire.listen_port,
-                %e,
-                "public_ingress: upstream overlay dial failed"
-            );
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                "Service Unreachable",
-                "The target device service could not be reached over the MeshHarbor overlay.",
-                wants_json,
-            );
-        }
-        Err(_) => {
-            debug!(
-                slug = %route.slug_lower,
-                %vip_v4,
-                port = route.wire.listen_port,
-                "public_ingress: upstream overlay dial timed out"
-            );
-            return error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "upstream_timeout",
-                "Gateway Timeout",
-                "Timed out connecting to the target service over the MeshHarbor overlay.",
-                wants_json,
-            );
-        }
+        let parsed_vip = route.wire.vip_v4.trim().parse::<Ipv4Addr>().ok();
+        let io = match tokio::time::timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            wrap_upstream_tls(
+                raw_io,
+                route.wire.upstream_scheme,
+                route.custom_domain_lower.as_deref(),
+                parsed_vip,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(io)) => io,
+            Ok(Err(e)) => {
+                debug!(
+                    slug = %route.slug_lower,
+                    %e,
+                    "public_ingress: cross-tenant upstream TLS handshake failed"
+                );
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_tls_failed",
+                    "Bad Gateway",
+                    "TLS handshake with upstream service over reverse tunnel failed.",
+                    wants_json,
+                );
+            }
+            Err(_) => {
+                return error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "Gateway Timeout",
+                    "Timed out during upstream TLS handshake over reverse tunnel.",
+                    wants_json,
+                );
+            }
+        };
+        let host_fallback = route
+            .custom_domain_lower
+            .clone()
+            .unwrap_or_else(|| "localhost".to_string());
+        (io, host_fallback)
+    } else {
+        let vip_v4: Ipv4Addr = match route.wire.vip_v4.trim().parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                warn!(
+                    slug = %route.slug_lower,
+                    vip_v4 = %route.wire.vip_v4,
+                    "public_ingress: refusing non-IPv4 upstream target"
+                );
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid_upstream_vip",
+                    "Bad Gateway",
+                    "Route target overlay address is invalid.",
+                    wants_json,
+                );
+            }
+        };
+
+        let overlay_socks_port = sup.overlay_view.borrow().overlay_socks5_port;
+        let io = match tokio::time::timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            dial_upstream_overlay(
+                vip_v4,
+                route.wire.listen_port,
+                route.wire.upstream_scheme,
+                route.custom_domain_lower.as_deref(),
+                overlay_socks_port,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(io)) => io,
+            Ok(Err(e)) => {
+                debug!(
+                    slug = %route.slug_lower,
+                    %vip_v4,
+                    port = route.wire.listen_port,
+                    %e,
+                    "public_ingress: upstream overlay dial failed"
+                );
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    "Service Unreachable",
+                    "The target device service could not be reached over the MeshHarbor overlay.",
+                    wants_json,
+                );
+            }
+            Err(_) => {
+                debug!(
+                    slug = %route.slug_lower,
+                    %vip_v4,
+                    port = route.wire.listen_port,
+                    "public_ingress: upstream overlay dial timed out"
+                );
+                return error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "Gateway Timeout",
+                    "Timed out connecting to the target service over the MeshHarbor overlay.",
+                    wants_json,
+                );
+            }
+        };
+        (io, format!("{vip_v4}:{}", route.wire.listen_port))
     };
 
     // 4. Prepare upstream HTTP/1.1 request, capturing upgrade handle if needed.
@@ -1320,8 +2524,7 @@ async fn handle_request(
         is_https,
         is_path_mode && route.wire.strip_prefix,
         &public_prefix,
-        vip_v4,
-        route.wire.listen_port,
+        &fallback_host,
     );
 
     req_parts.uri = upstream_uri;
@@ -1600,9 +2803,59 @@ async fn verify_route_password(route: &CompiledRoute, password: String) -> bool 
 // Upstream Overlay Dialer + TLS
 // ────────────────────────────────────────────────────────────────────────────
 
+enum RawUpstreamIo {
+    Tcp(TcpStream),
+    Upgraded(TokioIo<hyper::upgrade::Upgraded>),
+    Ws(RelayWsByteStream),
+}
+
+impl AsyncRead for RawUpstreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RawUpstreamIo::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_read(cx, buf),
+            RawUpstreamIo::Ws(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RawUpstreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            RawUpstreamIo::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_write(cx, buf),
+            RawUpstreamIo::Ws(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RawUpstreamIo::Tcp(s) => Pin::new(s).poll_flush(cx),
+            RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_flush(cx),
+            RawUpstreamIo::Ws(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RawUpstreamIo::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_shutdown(cx),
+            RawUpstreamIo::Ws(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 enum UpstreamIo {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(RawUpstreamIo),
+    Tls(Box<tokio_rustls::client::TlsStream<RawUpstreamIo>>),
 }
 
 impl AsyncRead for UpstreamIo {
@@ -1645,6 +2898,29 @@ impl AsyncWrite for UpstreamIo {
     }
 }
 
+async fn wrap_upstream_tls(
+    raw: RawUpstreamIo,
+    scheme: UpstreamSchemeWire,
+    custom_domain: Option<&str>,
+    vip_v4: Option<Ipv4Addr>,
+) -> anyhow::Result<UpstreamIo> {
+    match scheme {
+        UpstreamSchemeWire::Http => Ok(UpstreamIo::Plain(raw)),
+        UpstreamSchemeWire::Https => {
+            let connector = TlsConnector::from(tls_config_strict());
+            let server_name = upstream_server_name(custom_domain, vip_v4);
+            let tls = connector.connect(server_name, raw).await?;
+            Ok(UpstreamIo::Tls(Box::new(tls)))
+        }
+        UpstreamSchemeWire::HttpsInsecure => {
+            let connector = TlsConnector::from(tls_config_insecure());
+            let server_name = upstream_server_name(custom_domain, vip_v4);
+            let tls = connector.connect(server_name, raw).await?;
+            Ok(UpstreamIo::Tls(Box::new(tls)))
+        }
+    }
+}
+
 async fn dial_upstream_overlay(
     vip_v4: Ipv4Addr,
     listen_port: u16,
@@ -1666,33 +2942,25 @@ async fn dial_upstream_overlay(
     // Ensure TCP_NODELAY / tuning is active before handing off.
     let _ = tcp.set_nodelay(true);
 
-    match scheme {
-        UpstreamSchemeWire::Http => Ok(UpstreamIo::Plain(tcp)),
-        UpstreamSchemeWire::Https => {
-            let connector = TlsConnector::from(tls_config_strict());
-            let server_name = upstream_server_name(custom_domain, vip_v4);
-            let tls = connector.connect(server_name, tcp).await?;
-            Ok(UpstreamIo::Tls(Box::new(tls)))
-        }
-        UpstreamSchemeWire::HttpsInsecure => {
-            let connector = TlsConnector::from(tls_config_insecure());
-            let server_name = upstream_server_name(custom_domain, vip_v4);
-            let tls = connector.connect(server_name, tcp).await?;
-            Ok(UpstreamIo::Tls(Box::new(tls)))
-        }
-    }
+    wrap_upstream_tls(RawUpstreamIo::Tcp(tcp), scheme, custom_domain, Some(vip_v4)).await
 }
 
-fn upstream_server_name(custom_domain: Option<&str>, vip_v4: Ipv4Addr) -> ServerName<'static> {
+fn upstream_server_name(
+    custom_domain: Option<&str>,
+    vip_v4: Option<Ipv4Addr>,
+) -> ServerName<'static> {
     if let Some(domain) = custom_domain {
         if let Ok(sn) = ServerName::try_from(domain.to_string()) {
             return sn;
         }
     }
-    ServerName::IpAddress(IpAddr::V4(vip_v4).into())
+    if let Some(ip) = vip_v4 {
+        return ServerName::IpAddress(IpAddr::V4(ip).into());
+    }
+    ServerName::try_from("localhost".to_string()).expect("localhost is a valid DNS name")
 }
 
-fn tls_config_strict() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config_strict() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     Arc::clone(CONFIG.get_or_init(|| {
         let mut roots = RootCertStore::empty();
@@ -2037,19 +3305,138 @@ fn extract_request_host<B>(req: &Request<B>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn normalize_domain_suffixes(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .filter_map(|s| {
+            let clean = s.trim().trim_matches('.').to_ascii_lowercase();
+            if clean.is_empty()
+                || clean.contains("..")
+                || clean.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return None;
+            }
+            Some(clean)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    // Longer suffixes first so `cn.s.itachi.fans` is always checked before `s.itachi.fans`!
+    out.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out
+}
+
+fn sanitize_handoff_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_host_for_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 260
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn host_has_explicit_port(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        rest.contains("]:")
+    } else {
+        host.contains(':')
+    }
+}
+
+fn is_single_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.contains('.')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_safe_return_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn domain_matches_any_suffix(domain: &str, suffixes: &[String]) -> bool {
+    suffixes.iter().any(|suffix| {
+        domain == suffix.as_str()
+            || domain
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 fn resolve_route(
     table: &IngressTable,
     raw_host: Option<&str>,
     path: &str,
 ) -> Option<(Arc<CompiledRoute>, RouteMatch)> {
-    // 1. Custom domain Host lookup takes priority when matched.
+    // 1. Exact `custom_domain` match takes priority when matched.
     if let Some(host_norm) = raw_host.and_then(normalize_host_for_lookup) {
         if let Some(route) = table.by_domain.get(&host_norm) {
             return Some((Arc::clone(route), RouteMatch::CustomDomain));
         }
+
+        // 2. Multi-suffix `<slug>.<suffix>` match (longest suffix first, single
+        //    valid DNS label, excluding bare apex/regional suffix hosts).
+        if !table.domain_suffixes.is_empty() {
+            if table.domain_suffixes.iter().any(|s| s == &host_norm) {
+                return None;
+            }
+            for suffix in &table.domain_suffixes {
+                if let Some(prefix) = host_norm
+                    .strip_suffix(suffix.as_str())
+                    .and_then(|p| p.strip_suffix('.'))
+                {
+                    if is_single_dns_label(prefix) {
+                        if let Some(route) = table.by_slug.get(prefix) {
+                            return Some((Arc::clone(route), RouteMatch::SubdomainSuffix));
+                        }
+                    }
+                    // Host belongs to a configured wildcard suffix (`*.<suffix>`);
+                    // fail closed instead of falling through to shorter suffix or `/s/<slug>`.
+                    return None;
+                }
+            }
+        }
     }
 
-    // 2. Path-prefix `/s/<slug>` and `/s/<slug>/*`.
+    // 3. Legacy `/s/<slug>` and `/s/<slug>/*` path fallback.
     let rest = path.strip_prefix("/s/")?;
     if rest.is_empty() {
         return None;
@@ -2113,10 +3500,14 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trusted_proxy: bool) 
     {
         return real_ip.to_canonical();
     }
-    if let Some(xff) = headers.get(HDR_X_FORWARDED_FOR).and_then(|v| v.to_str().ok()) {
-        for part in xff.split(',') {
-            if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                return ip.to_canonical();
+    // Take the right-most valid IP in `X-Forwarded-For` (added by the trusted proxy,
+    // never spoofable by a client-supplied left-most entry).
+    for hv in headers.get_all(HDR_X_FORWARDED_FOR).iter().rev() {
+        if let Ok(xff) = hv.to_str() {
+            for part in xff.rsplit(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    return ip.to_canonical();
+                }
             }
         }
     }
@@ -2220,6 +3611,18 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
         .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
 }
 
+fn is_tunnel_upgrade_request(headers: &HeaderMap) -> bool {
+    if !is_upgrade_request(headers) {
+        return false;
+    }
+    headers
+        .get_all(UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case(TUNNEL_UPGRADE_PROTOCOL))
+}
+
 fn collect_connection_tokens(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all(CONNECTION)
@@ -2243,8 +3646,7 @@ fn sanitize_request_headers(
     is_https: bool,
     send_forwarded_prefix: bool,
     public_prefix: &str,
-    vip_v4: Ipv4Addr,
-    listen_port: u16,
+    fallback_host: &str,
 ) {
     let preserved_upgrade = if is_upgrade {
         headers.get(UPGRADE).cloned()
@@ -2291,22 +3693,25 @@ fn sanitize_request_headers(
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
     }
 
-    // Always strip internal edge auth + prefix headers before forwarding upstream!
+    // Always strip internal edge auth, account-verification, and prefix headers before forwarding upstream!
     headers.remove(HDR_EDGE_AUTH);
+    headers.remove(HDR_ACCOUNT_VERIFIED);
+    headers.remove(HDR_VERIFIED_USER);
     headers.remove(HDR_PUBLIC_PREFIX);
 
     if strip_authorization {
         headers.remove(AUTHORIZATION);
     }
 
-    // Strip our password-gate unlock cookie while keeping all upstream cookies intact.
+    // Strip our password-gate & account-gate unlock cookies while keeping all upstream cookies intact.
     strip_cookie_from_headers(headers, &password_cookie_name(slug_lower));
+    strip_cookie_from_headers(headers, ACCOUNT_COOKIE_NAME);
 
     // Set explicit HTTP/1.1 Host header (required when downstream spoke HTTP/2 `:authority`).
     let effective_host = existing_xfh
         .clone()
         .or_else(|| raw_host.map(ToString::to_string))
-        .unwrap_or_else(|| format!("{vip_v4}:{listen_port}"));
+        .unwrap_or_else(|| fallback_host.to_string());
     if let Ok(hv) = HeaderValue::from_str(&effective_host) {
         headers.insert(HOST, hv.clone());
         headers.insert(HeaderName::from_static(HDR_X_FORWARDED_HOST), hv);
@@ -2326,6 +3731,7 @@ fn sanitize_request_headers(
         HeaderValue::from_static(if is_https { "https" } else { "http" }),
     );
 
+    headers.remove(HDR_X_FORWARDED_PREFIX);
     if send_forwarded_prefix && !public_prefix.is_empty() {
         if let Ok(hv) = HeaderValue::from_str(public_prefix) {
             headers.insert(HeaderName::from_static(HDR_X_FORWARDED_PREFIX), hv);
@@ -2625,6 +4031,192 @@ pub fn verify_edge_auth(
     let msg = format!("mh-edge-auth:v1:{rid}:{exp_unix}:{canonical_ip}");
     let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
     hmac::verify(&key, msg.as_bytes(), &sig_bytes).is_ok()
+}
+
+/// Sign an edge-side `Account`-mode session cookie (`__mh_ingress_acct`):
+/// `{route_id_hex}.{user_id_hex}.{revision}.{exp_ms}.{sig_b64url}`
+pub fn sign_account_cookie(
+    hmac_key: &[u8],
+    route_id_hex: &str,
+    user_id_hex: &str,
+    revision: u64,
+    exp_ms: i64,
+) -> String {
+    let msg = format!(
+        "mh-ingress-acct-cookie-v2:{route_id_hex}:{user_id_hex}:{revision}:{exp_ms}"
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let tag = hmac::sign(&key, msg.as_bytes());
+    let sig_b64url = B64_URL_NO_PAD.encode(tag.as_ref());
+    format!("{route_id_hex}.{user_id_hex}.{revision}.{exp_ms}.{sig_b64url}")
+}
+
+/// Constant-time verification of `__mh_ingress_acct`. Returns the verified `user_id_hex`.
+pub fn verify_account_cookie(
+    hmac_key: &[u8],
+    expected_route_id: &ObjectId,
+    expected_revision: u64,
+    cookie_val: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let mut parts = cookie_val.trim().split('.');
+    let (Some(rid), Some(uid), Some(rev_str), Some(exp_str), Some(sig_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    if rid != expected_route_id.to_hex() || uid.is_empty() {
+        return None;
+    }
+    let rev = rev_str.parse::<u64>().ok()?;
+    if rev != expected_revision {
+        return None;
+    }
+    let exp_ms = exp_str.parse::<i64>().ok()?;
+    if exp_ms <= 0 || now_ms > exp_ms {
+        return None;
+    }
+    let sig_bytes = B64_URL_NO_PAD.decode(sig_b64).ok()?;
+    if sig_bytes.len() != 32 {
+        return None;
+    }
+    let msg = format!("mh-ingress-acct-cookie-v2:{rid}:{uid}:{rev}:{exp_ms}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let expected = hmac::sign(&key, msg.as_bytes());
+    if bool::from(expected.as_ref().ct_eq(&sig_bytes)) {
+        Some(uid.to_string())
+    } else {
+        None
+    }
+}
+
+/// Sign an `Account`-mode handoff callback token:
+/// `{route_id_hex}.{user_id_hex}.{exp_ms}.{nonce_hex}.{sig_b64url}`
+pub fn sign_account_handoff_token(
+    hmac_key: &[u8],
+    route_id_hex: &str,
+    user_id_hex: &str,
+    host_lower: &str,
+    exp_ms: i64,
+    nonce_hex: &str,
+    return_path: &str,
+) -> String {
+    let msg = format!(
+        "mh-ingress-acct-handoff-v2:{route_id_hex}:{user_id_hex}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}"
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let tag = hmac::sign(&key, msg.as_bytes());
+    let sig_b64url = B64_URL_NO_PAD.encode(tag.as_ref());
+    format!("{route_id_hex}.{user_id_hex}.{exp_ms}.{nonce_hex}.{sig_b64url}")
+}
+
+/// Constant-time verification of `GET /_mh_ingress_acct_cb` handoff token.
+/// Returns `(route_id_hex, user_id_hex, exp_ms, nonce_hex)` when valid.
+fn verify_account_handoff_token(
+    hmac_key: &[u8],
+    expected_route_id: &ObjectId,
+    host_lower: &str,
+    return_path: &str,
+    token: &str,
+    now_ms: i64,
+) -> Option<(String, String, i64, String)> {
+    if host_lower.is_empty() {
+        return None;
+    }
+    let mut parts = token.trim().split('.');
+    let (Some(rid), Some(uid), Some(exp_str), Some(nonce), Some(sig_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    if rid != expected_route_id.to_hex() {
+        return None;
+    }
+    if uid.is_empty()
+        || uid.len() > 64
+        || !uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if nonce.is_empty() || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let exp_ms = exp_str.parse::<i64>().ok()?;
+    if exp_ms <= 0 || now_ms > exp_ms {
+        return None;
+    }
+    let sig_bytes = B64_URL_NO_PAD.decode(sig_b64).ok()?;
+    if sig_bytes.len() != 32 {
+        return None;
+    }
+    let msg = format!(
+        "mh-ingress-acct-handoff-v2:{rid}:{uid}:{host_lower}:{exp_ms}:{nonce}:{return_path}"
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let expected = hmac::sign(&key, msg.as_bytes());
+    if bool::from(expected.as_ref().ct_eq(&sig_bytes)) {
+        Some((rid.to_string(), uid.to_string(), exp_ms, nonce.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Sign a direct reverse-tunnel stream token (`X-MeshHarbor-Stream-Token`):
+/// `{exp_ms}.{sig_b64url}`
+pub fn sign_tunnel_stream_token(
+    hmac_key: &[u8],
+    stream_id: &str,
+    route_id: &ObjectId,
+    exp_ms: i64,
+) -> String {
+    let rid = route_id.to_hex();
+    let msg = format!("mh-ingress-tunnel-v1:{stream_id}:{rid}:{exp_ms}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let tag = hmac::sign(&key, msg.as_bytes());
+    let sig_b64url = B64_URL_NO_PAD.encode(tag.as_ref());
+    format!("{exp_ms}.{sig_b64url}")
+}
+
+/// Constant-time verification of `X-MeshHarbor-Stream-Token`.
+pub fn verify_tunnel_stream_token(
+    hmac_key: &[u8],
+    stream_id: &str,
+    route_id: &ObjectId,
+    token: &str,
+    now_ms: i64,
+) -> bool {
+    let Some((exp_str, sig_b64)) = token.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(exp_ms) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    if exp_ms <= 0 || now_ms > exp_ms {
+        return false;
+    }
+    let Ok(sig_bytes) = B64_URL_NO_PAD.decode(sig_b64) else {
+        return false;
+    };
+    if sig_bytes.len() != 32 {
+        return false;
+    }
+    let rid = route_id.to_hex();
+    let msg = format!("mh-ingress-tunnel-v1:{stream_id}:{rid}:{exp_ms}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    let expected = hmac::sign(&key, msg.as_bytes());
+    bool::from(expected.as_ref().ct_eq(&sig_bytes))
 }
 
 fn sign_password_cookie(
@@ -3007,7 +4599,17 @@ mod tests {
             enabled: true,
             expires_at_ms: None,
             revision: 1,
+            cross_tenant: false,
         }
+    }
+
+    fn apply_basic_map(
+        sup: &PublicIngressSupervisor,
+        revision: u64,
+        hmac_key_b64: String,
+        routes: Vec<PublicIngressRouteWire>,
+    ) {
+        sup.apply_map(revision, hmac_key_b64, routes, Vec::new(), 0, None);
     }
 
     async fn start_test_proxy() -> (Arc<PublicIngressSupervisor>, SocketAddr) {
@@ -3094,7 +4696,7 @@ mod tests {
 
         let mut route = base_route(upstream_addr.port(), "my-app");
         route.custom_domain = Some("app.example.test".to_string());
-        sup.apply_map(1, key_b64, vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let client = http_client();
 
@@ -3214,7 +4816,7 @@ mod tests {
         let (sup, proxy_addr) = start_test_proxy().await;
         let (_key, key_b64) = test_hmac_key();
         let route = base_route(ws_upstream_addr.port(), "jupyter");
-        sup.apply_map(1, key_b64, vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let url = format!("ws://{proxy_addr}/s/jupyter/api/kernels/ws");
         let (mut ws, resp) = tokio_tungstenite::connect_async(&url)
@@ -3285,7 +4887,7 @@ mod tests {
         let (sup, proxy_addr) = start_test_proxy().await;
         let (_key, key_b64) = test_hmac_key();
         let route = base_route(sse_addr.port(), "llm");
-        sup.apply_map(1, key_b64, vec![route]);
+        apply_basic_map(&sup, 1, key_b64, vec![route]);
 
         let client = http_client();
         let mut resp = client
@@ -3333,7 +4935,7 @@ mod tests {
         route.access_mode = IngressAccessModeWire::Password;
         route.password_hash = Some(make_pbkdf2_hash("s3cr3t+pass&1", 10_000));
         route.revision = 1;
-        sup.apply_map(1, key_b64.clone(), vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64.clone(), vec![route.clone()]);
 
         let client = http_client();
 
@@ -3406,7 +5008,7 @@ mod tests {
 
         // (e) Bumping route `revision` IMMEDIATELY invalidates prior cookie!
         route.revision = 2;
-        sup.apply_map(2, key_b64, vec![route]);
+        apply_basic_map(&sup, 2, key_b64, vec![route]);
         let after_bump = client
             .get(format!("http://{proxy_addr}/s/vault/dashboard"))
             .header(COOKIE, &cookie_kv)
@@ -3441,7 +5043,7 @@ mod tests {
 
         let mut route = base_route(upstream_addr.port(), "private-app");
         route.access_mode = IngressAccessModeWire::Account;
-        sup.apply_map(1, key_b64, vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let client = http_client();
         let visitor_ip: IpAddr = "198.51.100.42".parse().unwrap();
@@ -3517,7 +5119,8 @@ mod tests {
         let mut rl_route = base_route(upstream_addr.port(), "ratelimit");
         rl_route.rate_limit_rpm = 2;
 
-        sup.apply_map(
+        apply_basic_map(
+            &sup,
             1,
             key_b64,
             vec![disabled_route, expired_route, cidr_route, rl_route],
@@ -3621,7 +5224,7 @@ mod tests {
         let (_key, key_b64) = test_hmac_key();
         let mut route = base_route(tls_addr.port(), "proxmox");
         route.upstream_scheme = UpstreamSchemeWire::HttpsInsecure;
-        sup.apply_map(1, key_b64, vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(4);
         let _sink_guard = sup.attach_ws_sink(ws_tx);
@@ -3736,7 +5339,7 @@ mod tests {
         let mut route = base_route(8888, "nb");
         route.vip_v4 = "100.65.72.41".to_string();
         route.strip_prefix = false;
-        sup.apply_map(1, key_b64, vec![route]);
+        apply_basic_map(&sup, 1, key_b64, vec![route]);
 
         let client = http_client();
         let resp = client
@@ -3769,7 +5372,7 @@ mod tests {
         let gamma = base_route(upstream_addr.port(), "gamma");
         let reset = base_route(upstream_addr.port(), "reset");
 
-        sup.apply_map(10, key_b64.clone(), vec![alpha]);
+        apply_basic_map(&sup, 10, key_b64.clone(), vec![alpha]);
         assert_eq!(sup.table_revision(), 10);
 
         let client = http_client();
@@ -3781,7 +5384,7 @@ mod tests {
         assert_eq!(ok_alpha.status(), reqwest::StatusCode::OK);
 
         // Obsolete revision 9 must be ignored completely — table stays at revision 10 with `alpha`.
-        sup.apply_map(9, key_b64.clone(), vec![stale]);
+        apply_basic_map(&sup, 9, key_b64.clone(), vec![stale]);
         assert_eq!(sup.table_revision(), 10);
 
         let still_alpha = client
@@ -3799,7 +5402,7 @@ mod tests {
         assert_eq!(no_stale.status(), reqwest::StatusCode::NOT_FOUND);
 
         // Same revision (10) replaces cleanly.
-        sup.apply_map(10, key_b64.clone(), vec![beta]);
+        apply_basic_map(&sup, 10, key_b64.clone(), vec![beta]);
         assert_eq!(sup.table_revision(), 10);
         let ok_beta = client
             .get(format!("http://{proxy_addr}/s/beta/"))
@@ -3809,7 +5412,7 @@ mod tests {
         assert_eq!(ok_beta.status(), reqwest::StatusCode::OK);
 
         // Strictly newer revision (11) replaces cleanly.
-        sup.apply_map(11, key_b64.clone(), vec![gamma]);
+        apply_basic_map(&sup, 11, key_b64.clone(), vec![gamma]);
         assert_eq!(sup.table_revision(), 11);
         let ok_gamma = client
             .get(format!("http://{proxy_addr}/s/gamma/"))
@@ -3819,7 +5422,7 @@ mod tests {
         assert_eq!(ok_gamma.status(), reqwest::StatusCode::OK);
 
         // Revision 0 is permitted as an explicit reset/unversioned map.
-        sup.apply_map(0, key_b64, vec![reset]);
+        apply_basic_map(&sup, 0, key_b64, vec![reset]);
         assert_eq!(sup.table_revision(), 0);
         let ok_reset = client
             .get(format!("http://{proxy_addr}/s/reset/"))
@@ -3875,7 +5478,7 @@ mod tests {
         let (_key, key_b64) = test_hmac_key();
         let ws_route = base_route(ws_addr.port(), "live-ws");
         let sse_route = base_route(sse_addr.port(), "live-sse");
-        sup.apply_map(1, key_b64, vec![ws_route.clone(), sse_route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![ws_route.clone(), sse_route.clone()]);
 
         // Establish live WebSocket tunnel and verify active traffic.
         let ws_url = format!("ws://{proxy_addr}/s/live-ws/socket");
@@ -3978,7 +5581,7 @@ mod tests {
         let (sup, proxy_addr) = start_test_proxy().await;
         let (_key, key_b64) = test_hmac_key();
         let route = base_route(sse_addr.port(), "idle-sse");
-        sup.apply_map(1, key_b64, vec![route.clone()]);
+        apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let client = http_client();
         let mut resp = client
@@ -4058,7 +5661,7 @@ mod tests {
             .map(|i| base_route(9000, &format!("svc-{i}")))
             .collect();
         let expected_ids: HashSet<ObjectId> = routes.iter().map(|r| r.route_id).collect();
-        sup.apply_map(1, key_b64, routes);
+        apply_basic_map(&sup, 1, key_b64, routes);
 
         let seed_all_routes = || {
             for id in &expected_ids {
@@ -4161,5 +5764,1415 @@ mod tests {
             .collect();
         assert_eq!(recovered_seen, expected_ids);
         assert!(sup.drain_telemetry_deltas().is_empty());
+    }
+
+    // 13. v7.21 Multi-suffix Host routing: longest suffix first, case-insensitive,
+    //     strips port, custom domain priority, rejects multi-label & bare suffix hosts.
+    #[tokio::test]
+    async fn multi_suffix_host_resolution_and_rejection() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+
+        let mut demo = base_route(upstream_addr.port(), "demo");
+        demo.custom_domain = Some("custom.example.org".to_string());
+        let cn_slug = base_route(upstream_addr.port(), "cn");
+
+        // Deliberately pass shorter suffix BEFORE longer regional suffixes to prove sorting!
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![demo.clone(), cn_slug.clone()],
+            vec![
+                "s.itachi.fans".to_string(),
+                "cn.s.itachi.fans".to_string(),
+                "HK.S.ITACHI.FANS.".to_string(),
+            ],
+            2083,
+            None,
+        );
+
+        // Unit checks on `resolve_route`:
+        {
+            let guard = sup.table.read().unwrap();
+            assert_eq!(
+                guard.domain_suffixes,
+                vec![
+                    "cn.s.itachi.fans".to_string(),
+                    "hk.s.itachi.fans".to_string(),
+                    "s.itachi.fans".to_string(),
+                ]
+            );
+
+            // Base suffix match
+            let (r1, m1) = resolve_route(&guard, Some("demo.s.itachi.fans"), "/hello").unwrap();
+            assert_eq!(r1.wire.route_id, demo.route_id);
+            assert!(matches!(m1, RouteMatch::SubdomainSuffix));
+
+            // Regional suffix with :2083 port
+            let (r2, m2) = resolve_route(&guard, Some("demo.cn.s.itachi.fans:2083"), "/api").unwrap();
+            assert_eq!(r2.wire.route_id, demo.route_id);
+            assert!(matches!(m2, RouteMatch::SubdomainSuffix));
+
+            // Mixed-case regional suffix
+            let (r3, m3) = resolve_route(&guard, Some("Demo.HK.S.ITACHI.FANS"), "/").unwrap();
+            assert_eq!(r3.wire.route_id, demo.route_id);
+            assert!(matches!(m3, RouteMatch::SubdomainSuffix));
+
+            // Custom domain match
+            let (r4, m4) = resolve_route(&guard, Some("CUSTOM.EXAMPLE.ORG:443"), "/").unwrap();
+            assert_eq!(r4.wire.route_id, demo.route_id);
+            assert!(matches!(m4, RouteMatch::CustomDomain));
+
+            // Reject multi-label prefix `a.b.s.itachi.fans`
+            assert!(resolve_route(&guard, Some("a.b.s.itachi.fans"), "/").is_none());
+            // Reject multi-label prefix `a.b.cn.s.itachi.fans`
+            assert!(resolve_route(&guard, Some("a.b.cn.s.itachi.fans"), "/").is_none());
+            // Reject bare regional suffix `cn.s.itachi.fans` EVEN THOUGH slug `cn` exists!
+            assert!(resolve_route(&guard, Some("cn.s.itachi.fans"), "/").is_none());
+            // Reject bare base suffix `s.itachi.fans`
+            assert!(resolve_route(&guard, Some("s.itachi.fans"), "/").is_none());
+            // Legacy `/s/demo/` path fallback still works on non-suffix hosts (e.g. 127.0.0.1)
+            let (r5, m5) = resolve_route(&guard, Some("127.0.0.1:18480"), "/s/demo/hi").unwrap();
+            assert_eq!(r5.wire.route_id, demo.route_id);
+            assert!(matches!(m5, RouteMatch::PathPrefix { .. }));
+        }
+
+        // Live proxy check over HTTP
+        let client = http_client();
+        let ok = client
+            .get(format!("http://{proxy_addr}/v1/status?ok=1"))
+            .header(HOST, "Demo.CN.S.ITACHI.FANS:2083")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(json["uri"], "/v1/status?ok=1");
+
+        let bad_multi = client
+            .get(format!("http://{proxy_addr}/"))
+            .header(HOST, "a.b.s.itachi.fans")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_multi.status(), reqwest::StatusCode::NOT_FOUND);
+
+        sup.shutdown().await;
+    }
+
+    // Helper: build a temporary PEM cert/key + matching rustls ClientConfig trusting that CA/cert.
+    fn make_test_tls_pem_files(
+        sans: Vec<String>,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, Arc<rustls::ClientConfig>) {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(sans).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let cert_path = dir.path().join("fullchain.pem");
+        let key_path = dir.path().join("privkey.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        (dir, cert_path, key_path, Arc::new(client_cfg))
+    }
+
+    // 14. v7.21 Account-mode callback & cookie verification, replay protection,
+    //     open-redirect rejection, and external TLS header-spoofing stripping!
+    #[tokio::test]
+    async fn account_mode_callback_cookie_replay_open_redirect_and_tls_spoof_strip() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (_dir, cert_path, key_path, _tls_client_cfg) =
+            make_test_tls_pem_files(vec!["localhost".into(), "127.0.0.1".into()]);
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let (sup, tls_addrs, _slot) = PublicIngressSupervisor::start_bound_tls(
+            vec!["127.0.0.1:0".parse().unwrap()],
+            cert_path.clone(),
+            key_path,
+            ov_rx,
+        )
+        .await
+        .unwrap();
+        let tls_addr = tls_addrs[0];
+
+        let (key, key_b64) = test_hmac_key();
+        let mut acct_route = base_route(upstream_addr.port(), "secure-app");
+        acct_route.access_mode = IngressAccessModeWire::Account;
+        let pub_route = base_route(upstream_addr.port(), "public-app");
+
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![acct_route.clone(), pub_route.clone()],
+            vec!["s.itachi.fans".to_string()],
+            tls_addr.port(),
+            Some("https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff".into()),
+        );
+
+        let cert_pem_bytes = std::fs::read(&cert_path).unwrap();
+        let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem_bytes).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .unwrap();
+
+        let route_id_hex = acct_route.route_id.to_hex();
+        let user_id_hex = ObjectId::new().to_hex();
+        let host_hdr = format!("secure-app.s.itachi.fans:{}", tls_addr.port());
+
+        // (a) Unauthenticated hit on TLS redirects 302 to account_handoff_url with encoded return_to
+        //     EVEN IF the external TLS visitor tries to spoof `X-MeshHarbor-Account-Verified: 1`!
+        let spoofed = tls_client
+            .get(format!("https://127.0.0.1:{}/private?x=1", tls_addr.port()))
+            .header(HOST, &host_hdr)
+            .header(HDR_ACCOUNT_VERIFIED, "1")
+            .header(HDR_VERIFIED_USER, "spoofed-admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoofed.status(), reqwest::StatusCode::FOUND);
+        let loc = spoofed.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(loc.starts_with(
+            "https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff?route_id="
+        ));
+        assert!(loc.contains(&format!("route_id={route_id_hex}")));
+        assert!(loc.contains("return_to=https%3A%2F%2F"));
+
+        // (b) External TLS visitor spoofing `X-MeshHarbor-Account-Verified` / `X-MeshHarbor-Verified-User`
+        //     on a Public route MUST have those headers stripped before reaching upstream!
+        let pub_resp = tls_client
+            .get(format!("https://127.0.0.1:{}/check", tls_addr.port()))
+            .header(HOST, format!("public-app.s.itachi.fans:{}", tls_addr.port()))
+            .header(HDR_ACCOUNT_VERIFIED, "1")
+            .header(HDR_VERIFIED_USER, "evil-user")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), reqwest::StatusCode::OK);
+        let pub_json: serde_json::Value = pub_resp.json().await.unwrap();
+        assert!(pub_json["headers"].get(HDR_ACCOUNT_VERIFIED).is_none());
+        assert!(pub_json["headers"].get(HDR_VERIFIED_USER).is_none());
+
+        // (c) Open redirect `//evil.com` in callback is rejected with 400!
+        let exp_ms = now_unix_ms() + 60_000;
+        let host_lower = "secure-app.s.itachi.fans";
+        let open_redir_tok = sign_account_handoff_token(
+            &key,
+            &route_id_hex,
+            &user_id_hex,
+            host_lower,
+            exp_ms,
+            "aa11",
+            "//evil.com",
+        );
+        let open_redir_resp = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2F%2Fevil.com",
+                tls_addr.port(),
+                open_redir_tok
+            ))
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_redir_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(open_redir_resp.headers().get(SET_COOKIE).is_none());
+
+        // (d) Forged HMAC rejected (401)
+        let forged_tok = format!(
+            "{route_id_hex}.{user_id_hex}.{exp_ms}.bb22.{}",
+            B64_URL_NO_PAD.encode([0x99u8; 32])
+        );
+        let forged_resp = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fapp",
+                tls_addr.port(),
+                forged_tok
+            ))
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // (e) Wrong route_id rejected (401)
+        let wrong_rid = ObjectId::new().to_hex();
+        let wrong_rid_tok = sign_account_handoff_token(
+            &key,
+            &wrong_rid,
+            &user_id_hex,
+            host_lower,
+            exp_ms,
+            "cc33",
+            "/app",
+        );
+        let wrong_rid_resp = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fapp",
+                tls_addr.port(),
+                wrong_rid_tok
+            ))
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_rid_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // (f) Expired token rejected (401)
+        let expired_tok = sign_account_handoff_token(
+            &key,
+            &route_id_hex,
+            &user_id_hex,
+            host_lower,
+            now_unix_ms() - 5_000,
+            "dd44",
+            "/app",
+        );
+        let expired_resp = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fapp",
+                tls_addr.port(),
+                expired_tok
+            ))
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // (g) Valid HMAC callback sets `__mh_ingress_acct` (HttpOnly; SameSite=Lax; Path=/; Max-Age=3600; Secure)
+        //     and redirects 302 to `return_path` with `Cache-Control: no-store`!
+        let valid_tok = sign_account_handoff_token(
+            &key,
+            &route_id_hex,
+            &user_id_hex,
+            host_lower,
+            exp_ms,
+            "ee55ff66",
+            "/dashboard?tab=1",
+        );
+        let cb_url = format!(
+            "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fdashboard%3Ftab%3D1",
+            tls_addr.port(),
+            valid_tok
+        );
+        let valid_cb = tls_client
+            .get(&cb_url)
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_cb.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            valid_cb.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            "/dashboard?tab=1"
+        );
+        assert_eq!(
+            valid_cb
+                .headers()
+                .get(CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        let set_cookie = valid_cb
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.starts_with("__mh_ingress_acct="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Path=/"));
+        assert!(set_cookie.contains("Max-Age=3600"));
+        assert!(set_cookie.contains("Secure"));
+        let acct_cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+
+        // (h) Replaying the exact same single-use nonce MUST be rejected (401)!
+        let replay_cb = tls_client
+            .get(&cb_url)
+            .header(HOST, &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_cb.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(replay_cb.headers().get(SET_COOKIE).is_none());
+
+        // (i) Subsequent GET with `__mh_ingress_acct` succeeds AND strips `__mh_ingress_acct` upstream
+        //     while preserving sibling app cookies!
+        let authed = tls_client
+            .get(format!("https://127.0.0.1:{}/dashboard?tab=1", tls_addr.port()))
+            .header(HOST, &host_hdr)
+            .header(COOKIE, format!("sid=abc; {acct_cookie_kv}; lang=en"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        let authed_json: serde_json::Value = authed.json().await.unwrap();
+        assert_eq!(authed_json["uri"], "/dashboard?tab=1");
+        let upstream_cookie = authed_json["headers"]["cookie"].as_str().unwrap();
+        assert!(!upstream_cookie.contains("__mh_ingress_acct"));
+        assert!(upstream_cookie.contains("sid=abc"));
+        assert!(upstream_cookie.contains("lang=en"));
+
+        sup.shutdown().await;
+    }
+
+    // 15. v7.21 Direct tunnel upgrade (`POST /_mh_ingress_tunnel/{stream_id}`):
+    //     forged token returns 403 WITHOUT deleting pending waiter; valid token
+    //     returns 101 and proxies a full HTTP request/response end-to-end!
+    #[tokio::test]
+    async fn direct_tunnel_upgrade_forged_token_preserves_waiter_and_valid_token_proxies_http() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (key, key_b64) = test_hmac_key();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(8);
+        let _sink_guard = sup.attach_ws_sink(ws_tx);
+
+        let mut ct_route = base_route(0, "tenant-b-app");
+        ct_route.vip_v4 = String::new();
+        ct_route.cross_tenant = true;
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![ct_route.clone()],
+            vec!["s.itachi.fans".to_string()],
+            0,
+            None,
+        );
+
+        let client = http_client();
+        let visitor_fut = tokio::spawn(async move {
+            client
+                .get(format!("http://{proxy_addr}/hello-cross-tenant?from=visitor"))
+                .header(HOST, "tenant-b-app.s.itachi.fans")
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // 1. Edge MUST emit `ClientMsg::PublicIngressDial { stream_id, route_id }`.
+        let (stream_id, dialed_route_id) =
+            match tokio::time::timeout(Duration::from_secs(3), ws_rx.recv())
+                .await
+                .expect("expected PublicIngressDial on ws_sink")
+                .unwrap()
+            {
+                ClientMsg::PublicIngressDial { stream_id, route_id } => (stream_id, route_id),
+                other => panic!("unexpected ClientMsg: {other:?}"),
+            };
+        assert_eq!(dialed_route_id, ct_route.route_id);
+        assert!(sup.pending_tunnels.contains_key(&stream_id));
+
+        // 2. Forged `X-MeshHarbor-Stream-Token` MUST return 403 AND leave pending waiter intact!
+        let bad_tok = format!(
+            "{}.{}",
+            now_unix_ms() + 60_000,
+            B64_URL_NO_PAD.encode([0x55u8; 32])
+        );
+        let mut attacker = TcpStream::connect(proxy_addr).await.unwrap();
+        let bad_req = format!(
+            "POST /_mh_ingress_tunnel/{stream_id} HTTP/1.1\r\n\
+             Host: {proxy_addr}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: mh-ingress-tunnel\r\n\
+             X-MeshHarbor-Stream-Token: {bad_tok}\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        attacker.write_all(bad_req.as_bytes()).await.unwrap();
+        let mut attacker_resp = [0u8; 512];
+        let n = attacker.read(&mut attacker_resp).await.unwrap();
+        let attacker_head = String::from_utf8_lossy(&attacker_resp[..n]);
+        assert!(
+            attacker_head.starts_with("HTTP/1.1 403"),
+            "expected 403 on forged stream_token, got: {attacker_head}"
+        );
+        assert!(
+            sup.pending_tunnels.contains_key(&stream_id),
+            "forged token MUST NOT delete pending waiter!"
+        );
+
+        // 3. Valid `X-MeshHarbor-Stream-Token` returns 101 and splices to live upstream!
+        let valid_tok = sign_tunnel_stream_token(
+            &key,
+            &stream_id,
+            &ct_route.route_id,
+            now_unix_ms() + 60_000,
+        );
+        let mut target_sock = TcpStream::connect(proxy_addr).await.unwrap();
+        let ok_req = format!(
+            "POST /_mh_ingress_tunnel/{stream_id} HTTP/1.1\r\n\
+             Host: {proxy_addr}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: mh-ingress-tunnel\r\n\
+             X-MeshHarbor-Stream-Token: {valid_tok}\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        target_sock.write_all(ok_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let header_end = loop {
+            let n = target_sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            resp_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let status_head = String::from_utf8_lossy(&resp_buf[..header_end]);
+        assert!(
+            status_head.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {status_head}"
+        );
+
+        // Splice target_sock (with any leftover bytes) to the real echo upstream!
+        let leftover = Bytes::copy_from_slice(&resp_buf[header_end..]);
+        let mut remote_io = crate::public_ingress_target::PrefixedIo::new(target_sock, leftover);
+        let mut local_io = TcpStream::connect(upstream_addr).await.unwrap();
+        let splice_task = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut remote_io, &mut local_io).await;
+        });
+
+        let visitor_resp = tokio::time::timeout(Duration::from_secs(5), visitor_fut)
+            .await
+            .expect("visitor response must arrive across direct reverse tunnel")
+            .unwrap();
+        assert_eq!(visitor_resp.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = visitor_resp.json().await.unwrap();
+        assert_eq!(json["uri"], "/hello-cross-tenant?from=visitor");
+
+        drop(splice_task);
+        sup.shutdown().await;
+    }
+
+    // 16. v7.21 Cross-tenant fail-fast `PublicIngressDialError` AND `PublicIngressUseRelay` WS fallback!
+    #[tokio::test]
+    async fn cross_tenant_dial_error_and_ws_relay_fallback_end_to_end() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(8);
+        let _sink_guard = sup.attach_ws_sink(ws_tx);
+
+        let mut ct_route = base_route(0, "relay-app");
+        ct_route.vip_v4 = String::new();
+        ct_route.cross_tenant = true;
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![ct_route.clone()],
+            vec!["s.itachi.fans".to_string()],
+            0,
+            None,
+        );
+
+        // (a) `PublicIngressDialError` (`target_offline`) fails fast with 503!
+        let client = http_client();
+        let client_a = client.clone();
+        let req_a = tokio::spawn(async move {
+            client_a
+                .get(format!("http://{proxy_addr}/fail-fast"))
+                .header(HOST, "relay-app.s.itachi.fans")
+                .send()
+                .await
+                .unwrap()
+        });
+        let stream_a = match ws_rx.recv().await.unwrap() {
+            ClientMsg::PublicIngressDial { stream_id, .. } => stream_id,
+            other => panic!("unexpected ClientMsg: {other:?}"),
+        };
+        sup.handle_dial_error(&stream_a, "target_offline".into(), "device offline".into());
+        let resp_a = tokio::time::timeout(Duration::from_secs(2), req_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp_a.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // (b) `PublicIngressUseRelay` connects WS with `Authorization: Bearer` and proxies HTTP end-to-end!
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let seen_auth = Arc::new(Mutex::new(None::<String>));
+        let seen_auth_srv = Arc::clone(&seen_auth);
+        let _relay = tokio::spawn(async move {
+            let (tcp, _) = relay_listener.accept().await.unwrap();
+            let cb = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                if let Some(v) = req.headers().get(AUTHORIZATION) {
+                    *seen_auth_srv.lock().unwrap() = v.to_str().ok().map(ToString::to_string);
+                }
+                Ok(resp)
+            };
+            let ws = tokio_tungstenite::accept_hdr_async(tcp, cb).await.unwrap();
+            let mut ws_io = crate::public_ingress_target::WsByteStream::new(ws);
+            let mut local_io = TcpStream::connect(upstream_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut ws_io, &mut local_io).await;
+        });
+
+        let client_b = client.clone();
+        let req_b = tokio::spawn(async move {
+            client_b
+                .get(format!("http://{proxy_addr}/via-relay?ok=yes"))
+                .header(HOST, "relay-app.s.itachi.fans")
+                .send()
+                .await
+                .unwrap()
+        });
+        let stream_b = match ws_rx.recv().await.unwrap() {
+            ClientMsg::PublicIngressDial { stream_id, .. } => stream_id,
+            other => panic!("unexpected ClientMsg: {other:?}"),
+        };
+        sup.handle_use_relay(
+            stream_b,
+            format!("ws://{relay_addr}/api/public-ingress/relay/s1"),
+            "relay-tok-1".into(),
+            "edge-agent-token-99".into(),
+        );
+
+        let resp_b = tokio::time::timeout(Duration::from_secs(5), req_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = resp_b.json().await.unwrap();
+        assert_eq!(json["uri"], "/via-relay?ok=yes");
+        assert_eq!(
+            seen_auth.lock().unwrap().as_deref(),
+            Some("Bearer edge-agent-token-99")
+        );
+
+        sup.shutdown().await;
+    }
+
+    // 17. v7.21 Native TLS cert hot-reload (bad PEM keeps old cert; good PEM swaps cleanly)
+    //     + full Edge TLS <-> Target `handle_accept_with_tls` direct TLS reverse tunnel!
+    #[tokio::test]
+    async fn native_tls_hot_reload_and_target_direct_tls_reverse_tunnel() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (_dir, cert_path, key_path, tls_client_cfg) =
+            make_test_tls_pem_files(vec!["localhost".into(), "127.0.0.1".into()]);
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let (sup, tls_addrs, acceptor_slot) = PublicIngressSupervisor::start_bound_tls(
+            vec!["127.0.0.1:0".parse().unwrap()],
+            cert_path.clone(),
+            key_path.clone(),
+            ov_rx,
+        )
+        .await
+        .unwrap();
+        let tls_addr = tls_addrs[0];
+
+        // 1. Test atomic cert hot-reload resilience:
+        let mut last_mtimes = (None, None);
+        // First check loads/syncs mtime (file unchanged -> returns true because last_mtimes was None).
+        assert!(
+            maybe_reload_tls_acceptor(&acceptor_slot, &cert_path, &key_path, &mut last_mtimes)
+                .await
+        );
+        // Unchanged mtime -> no-op (returns false).
+        assert!(
+            !maybe_reload_tls_acceptor(&acceptor_slot, &cert_path, &key_path, &mut last_mtimes)
+                .await
+        );
+        // Corrupt cert PEM on disk -> reload fails gracefully and keeps old cert intact!
+        let saved_cert = std::fs::read(&cert_path).unwrap();
+        std::fs::write(&cert_path, b"not-a-valid-pem").unwrap();
+        let mut forced_stale = (None, None);
+        assert!(
+            !maybe_reload_tls_acceptor(&acceptor_slot, &cert_path, &key_path, &mut forced_stale)
+                .await
+        );
+        // Restore valid cert and confirm reload succeeds.
+        std::fs::write(&cert_path, &saved_cert).unwrap();
+        assert!(
+            maybe_reload_tls_acceptor(&acceptor_slot, &cert_path, &key_path, &mut forced_stale)
+                .await
+        );
+
+        // 2. End-to-end Target `handle_accept_with_tls` -> Edge native TLS listener!
+        let (key, key_b64) = test_hmac_key();
+        let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(8);
+        let _sink_guard = sup.attach_ws_sink(ws_tx);
+
+        let mut ct_route = base_route(0, "direct-tls-app");
+        ct_route.vip_v4 = String::new();
+        ct_route.cross_tenant = true;
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![ct_route.clone()],
+            vec!["s.itachi.fans".to_string()],
+            tls_addr.port(),
+            None,
+        );
+
+        let reqwest_cert = reqwest::Certificate::from_pem(&saved_cert).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .unwrap();
+
+        let visitor_fut = tokio::spawn(async move {
+            tls_client
+                .get(format!(
+                    "https://127.0.0.1:{}/end-to-end-tls?v=721",
+                    tls_addr.port()
+                ))
+                .header(HOST, format!("direct-tls-app.s.itachi.fans:{}", tls_addr.port()))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        let (stream_id, dialed_route_id) = match ws_rx.recv().await.unwrap() {
+            ClientMsg::PublicIngressDial { stream_id, route_id } => (stream_id, route_id),
+            other => panic!("unexpected ClientMsg: {other:?}"),
+        };
+        assert_eq!(dialed_route_id, ct_route.route_id);
+
+        let stream_token = sign_tunnel_stream_token(
+            &key,
+            &stream_id,
+            &ct_route.route_id,
+            now_unix_ms() + 60_000,
+        );
+        let target_task = tokio::spawn(async move {
+            crate::public_ingress_target::handle_accept_with_tls(
+                crate::public_ingress_target::PublicIngressAcceptParams {
+                    stream_id,
+                    route_id: ct_route.route_id,
+                    target: meshharbor_remote_control::signaling::ServiceTargetWire::Loopback {
+                        port: upstream_addr.port(),
+                        bind_ip: None,
+                    },
+                    edge_tls_host: Some("localhost".to_string()),
+                    edge_tls_port: tls_addr.port(),
+                    stream_token,
+                    fallback_ws_url: String::new(),
+                    agent_token: String::new(),
+                },
+                crate::public_ingress_target::TargetAcceptPolicy::default(),
+                tls_client_cfg,
+            )
+            .await
+            .expect("target direct TLS reverse tunnel should succeed");
+        });
+
+        let visitor_resp = tokio::time::timeout(Duration::from_secs(5), visitor_fut)
+            .await
+            .expect("HTTPS visitor response via direct TLS reverse tunnel")
+            .unwrap();
+        assert_eq!(visitor_resp.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = visitor_resp.json().await.unwrap();
+        assert_eq!(json["uri"], "/end-to-end-tls?v=721");
+
+        drop(target_task);
+        sup.shutdown().await;
+    }
+
+    // 18. C1 defense-in-depth: `custom_domain` matching or subdomain of any configured
+    //     `domain_suffixes` is refused in `by_domain` so it can never shadow `<slug>.<suffix>`.
+    #[tokio::test]
+    async fn c1_custom_domain_matching_domain_suffixes_refused_in_by_domain() {
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let sup = PublicIngressSupervisor::new_unstarted(ov_rx);
+        let (_key, key_b64) = test_hmac_key();
+
+        let victim = base_route(9001, "victim");
+        let mut shadow_sub = base_route(9002, "attacker1");
+        shadow_sub.custom_domain = Some("victim.s.itachi.fans".to_string());
+        let mut shadow_apex = base_route(9003, "attacker2");
+        shadow_apex.custom_domain = Some("s.itachi.fans".to_string());
+        let mut shadow_regional = base_route(9004, "attacker3");
+        shadow_regional.custom_domain = Some("VICTIM.HK.S.ITACHI.FANS.".to_string());
+        let mut legit = base_route(9005, "legit");
+        legit.custom_domain = Some("app.external.example".to_string());
+        let mut lookalike = base_route(9006, "lookalike");
+        lookalike.custom_domain = Some("evils.itachi.fans".to_string());
+
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![
+                victim.clone(),
+                shadow_sub,
+                shadow_apex,
+                shadow_regional,
+                legit.clone(),
+                lookalike.clone(),
+            ],
+            vec!["s.itachi.fans".into(), "hk.s.itachi.fans".into()],
+            2083,
+            None,
+        );
+
+        let guard = sup.table.read().unwrap();
+        assert!(!guard.by_domain.contains_key("victim.s.itachi.fans"));
+        assert!(!guard.by_domain.contains_key("s.itachi.fans"));
+        assert!(!guard.by_domain.contains_key("victim.hk.s.itachi.fans"));
+        assert!(guard.by_domain.contains_key("app.external.example"));
+        assert!(guard.by_domain.contains_key("evils.itachi.fans"));
+
+        let (r_base, m_base) = resolve_route(&guard, Some("victim.s.itachi.fans"), "/").unwrap();
+        assert_eq!(r_base.wire.route_id, victim.route_id);
+        assert!(matches!(m_base, RouteMatch::SubdomainSuffix));
+
+        let (r_reg, m_reg) = resolve_route(&guard, Some("victim.hk.s.itachi.fans"), "/").unwrap();
+        assert_eq!(r_reg.wire.route_id, victim.route_id);
+        assert!(matches!(m_reg, RouteMatch::SubdomainSuffix));
+
+        assert!(resolve_route(&guard, Some("s.itachi.fans"), "/").is_none());
+
+        let (r_legit, m_legit) = resolve_route(&guard, Some("app.external.example"), "/").unwrap();
+        assert_eq!(r_legit.wire.route_id, legit.route_id);
+        assert!(matches!(m_legit, RouteMatch::CustomDomain));
+
+        let (r_look, m_look) = resolve_route(&guard, Some("evils.itachi.fans"), "/").unwrap();
+        assert_eq!(r_look.wire.route_id, lookalike.route_id);
+        assert!(matches!(m_look, RouteMatch::CustomDomain));
+    }
+
+    // 19. C3: Unsigned `X-MeshHarbor-Account-Verified: 1` is REJECTED even from a trusted
+    //     proxy (`127.0.0.1`), and `X-MeshHarbor-Account-Verified` / `X-MeshHarbor-Verified-User`
+    //     are unconditionally stripped before reaching upstream regardless of `trusted_proxy`.
+    #[tokio::test]
+    async fn c3_unsigned_account_verified_rejected_from_trusted_proxy_and_headers_stripped() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (key, key_b64) = test_hmac_key();
+
+        let mut acct_route = base_route(upstream_addr.port(), "acct-strict");
+        acct_route.access_mode = IngressAccessModeWire::Account;
+        let pub_route = base_route(upstream_addr.port(), "pub-strip");
+        apply_basic_map(&sup, 1, key_b64, vec![acct_route.clone(), pub_route]);
+
+        let client = http_client();
+        let visitor_ip: IpAddr = "198.51.100.77".parse().unwrap();
+
+        // Unsigned `X-MeshHarbor-Account-Verified: 1` from loopback (trusted_proxy == true) -> MUST be 401!
+        let rejected = client
+            .get(format!("http://{proxy_addr}/s/acct-strict/secret"))
+            .header(HDR_X_REAL_IP, visitor_ip.to_string())
+            .header(HDR_ACCOUNT_VERIFIED, "1")
+            .header(HDR_VERIFIED_USER, "spoofed-root")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Cryptographic `X-MeshHarbor-Edge-Auth` succeeds AND strips all internal headers!
+        let valid_proof = sign_edge_auth(&key, &acct_route.route_id, now_unix_secs() + 60, visitor_ip);
+        let ok = client
+            .get(format!("http://{proxy_addr}/s/acct-strict/secret"))
+            .header(HDR_X_REAL_IP, visitor_ip.to_string())
+            .header(HDR_EDGE_AUTH, valid_proof)
+            .header(HDR_ACCOUNT_VERIFIED, "1")
+            .header(HDR_VERIFIED_USER, "should-be-stripped")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let ok_json: serde_json::Value = ok.json().await.unwrap();
+        assert!(ok_json["headers"].get(HDR_EDGE_AUTH).is_none());
+        assert!(ok_json["headers"].get(HDR_ACCOUNT_VERIFIED).is_none());
+        assert!(ok_json["headers"].get(HDR_VERIFIED_USER).is_none());
+
+        // Public route over trusted proxy (`127.0.0.1`) MUST ALSO strip account-verified headers!
+        let pub_resp = client
+            .get(format!("http://{proxy_addr}/s/pub-strip/ping"))
+            .header(HDR_ACCOUNT_VERIFIED, "true")
+            .header(HDR_VERIFIED_USER, "injected-user")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), reqwest::StatusCode::OK);
+        let pub_json: serde_json::Value = pub_resp.json().await.unwrap();
+        assert!(pub_json["headers"].get(HDR_ACCOUNT_VERIFIED).is_none());
+        assert!(pub_json["headers"].get(HDR_VERIFIED_USER).is_none());
+
+        sup.shutdown().await;
+    }
+
+    // 20. H1: `bridge_capacity_exceeded` & `dial_rate_limited` map to 503, and
+    //     per-route pending tunnel cap (32) prevents one route from starving siblings.
+    #[tokio::test]
+    async fn h1_dial_error_503_codes_and_per_route_pending_tunnel_cap() {
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+        let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(16);
+        let _sink_guard = sup.attach_ws_sink(ws_tx);
+
+        let mut route_a = base_route(0, "route-a");
+        route_a.vip_v4 = String::new();
+        route_a.cross_tenant = true;
+        let mut route_b = base_route(0, "route-b");
+        route_b.vip_v4 = String::new();
+        route_b.cross_tenant = true;
+
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![route_a.clone(), route_b.clone()],
+            vec!["s.itachi.fans".into()],
+            0,
+            None,
+        );
+
+        let client = http_client();
+
+        // (a) `bridge_capacity_exceeded` and `dial_rate_limited` both map to 503.
+        for code in ["bridge_capacity_exceeded", "dial_rate_limited"] {
+            let c = client.clone();
+            let req_fut = tokio::spawn(async move {
+                c.get(format!("http://{proxy_addr}/err-test"))
+                    .header(HOST, "route-a.s.itachi.fans")
+                    .header(ACCEPT, "application/json")
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            let sid = match tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ClientMsg::PublicIngressDial { stream_id, .. } => stream_id,
+                other => panic!("unexpected ClientMsg: {other:?}"),
+            };
+            sup.handle_dial_error(&sid, code.to_string(), "overloaded".into());
+            let resp = tokio::time::timeout(Duration::from_secs(2), req_fut)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], code);
+        }
+
+        // (b) Saturate `route_a` to `MAX_PENDING_TUNNELS_PER_ROUTE` (32):
+        //     33rd dial for `route_a` fails immediately with 503 (`edge_tunnel_capacity`),
+        //     while sibling `route_b` still dials cleanly!
+        for i in 0..MAX_PENDING_TUNNELS_PER_ROUTE {
+            let (tx, _rx) = oneshot::channel();
+            sup.pending_tunnels.insert(
+                format!("pinned-a-{i}"),
+                PendingTunnel {
+                    route_id: route_a.route_id,
+                    created_at: Instant::now(),
+                    tx: Some(tx),
+                },
+            );
+        }
+
+        let capped_resp = client
+            .get(format!("http://{proxy_addr}/capped"))
+            .header(HOST, "route-a.s.itachi.fans")
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(capped_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let capped_json: serde_json::Value = capped_resp.json().await.unwrap();
+        assert_eq!(capped_json["error"], "edge_tunnel_capacity");
+
+        // Sibling `route_b` MUST NOT be starved by `route_a`!
+        let c_b = client.clone();
+        let sibling_fut = tokio::spawn(async move {
+            c_b.get(format!("http://{proxy_addr}/sibling"))
+                .header(HOST, "route-b.s.itachi.fans")
+                .send()
+                .await
+                .unwrap()
+        });
+        let (sid_b, rid_b) = match tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ClientMsg::PublicIngressDial { stream_id, route_id } => (stream_id, route_id),
+            other => panic!("unexpected ClientMsg: {other:?}"),
+        };
+        assert_eq!(rid_b, route_b.route_id);
+        sup.handle_dial_error(&sid_b, "target_offline".into(), "done".into());
+        let resp_b = tokio::time::timeout(Duration::from_secs(2), sibling_fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp_b.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        sup.shutdown().await;
+    }
+
+    // 21. M1: Account handoff token host binding rejects cross-region replay (`hk` -> `jp`),
+    //     and `__mh_ingress_acct` v2 cookie binds `route.revision` with 1h TTL so revision
+    //     bumps immediately invalidate old cookies.
+    #[tokio::test]
+    async fn m1_handoff_host_binding_rejects_cross_region_replay_and_cookie_revision_invalidation() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (_dir, cert_path, key_path, _tls_client_cfg) =
+            make_test_tls_pem_files(vec!["localhost".into(), "127.0.0.1".into()]);
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let (sup, tls_addrs, _slot) = PublicIngressSupervisor::start_bound_tls(
+            vec!["127.0.0.1:0".parse().unwrap()],
+            cert_path.clone(),
+            key_path,
+            ov_rx,
+        )
+        .await
+        .unwrap();
+        let tls_addr = tls_addrs[0];
+
+        let (key, key_b64) = test_hmac_key();
+        let mut route = base_route(upstream_addr.port(), "geo-app");
+        route.access_mode = IngressAccessModeWire::Account;
+        route.revision = 3;
+
+        let suffixes = vec!["hk.s.itachi.fans".into(), "jp.s.itachi.fans".into()];
+        sup.apply_map(1, key_b64.clone(), vec![route.clone()], suffixes.clone(), tls_addr.port(), None);
+
+        // Unit check on v2 cookie format + revision mismatch rejection
+        let rid_hex = route.route_id.to_hex();
+        let uid_hex = ObjectId::new().to_hex();
+        let exp_ms = now_unix_ms() + ACCOUNT_COOKIE_TTL_MS;
+        let v2_cookie = sign_account_cookie(&key, &rid_hex, &uid_hex, 3, exp_ms);
+        assert_eq!(v2_cookie.split('.').count(), 5);
+        assert_eq!(
+            verify_account_cookie(&key, &route.route_id, 3, &v2_cookie, now_unix_ms()).as_deref(),
+            Some(uid_hex.as_str())
+        );
+        assert!(verify_account_cookie(&key, &route.route_id, 4, &v2_cookie, now_unix_ms()).is_none());
+
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .unwrap();
+
+        // Mint handoff token bound to `geo-app.hk.s.itachi.fans`
+        let hk_tok = sign_account_handoff_token(
+            &key,
+            &rid_hex,
+            &uid_hex,
+            "geo-app.hk.s.itachi.fans",
+            now_unix_ms() + 60_000,
+            "deadbeef01",
+            "/home",
+        );
+
+        // Cross-region replay to `geo-app.jp.s.itachi.fans` MUST be rejected (401) and NOT burn nonce!
+        let jp_replay = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fhome",
+                tls_addr.port(),
+                hk_tok
+            ))
+            .header(HOST, format!("geo-app.jp.s.itachi.fans:{}", tls_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(jp_replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(jp_replay.headers().get(SET_COOKIE).is_none());
+
+        // Redeeming on the bound host `geo-app.hk.s.itachi.fans` succeeds and issues 1h revision-3 cookie!
+        let hk_ok = tls_client
+            .get(format!(
+                "https://127.0.0.1:{}/_mh_ingress_acct_cb?token={}&return_path=%2Fhome",
+                tls_addr.port(),
+                hk_tok
+            ))
+            .header(HOST, format!("geo-app.hk.s.itachi.fans:{}", tls_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hk_ok.status(), reqwest::StatusCode::FOUND);
+        let set_cookie = hk_ok
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("Max-Age=3600"));
+        let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+
+        // Works while route.revision == 3
+        let ok_rev3 = tls_client
+            .get(format!("https://127.0.0.1:{}/home", tls_addr.port()))
+            .header(HOST, format!("geo-app.hk.s.itachi.fans:{}", tls_addr.port()))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_rev3.status(), reqwest::StatusCode::OK);
+
+        // Bump route.revision -> 4: old cookie MUST be invalidated immediately!
+        route.revision = 4;
+        sup.apply_map(2, key_b64, vec![route], suffixes, tls_addr.port(), None);
+        let stale_rev3 = tls_client
+            .get(format!("https://127.0.0.1:{}/home", tls_addr.port()))
+            .header(HOST, format!("geo-app.hk.s.itachi.fans:{}", tls_addr.port()))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_rev3.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        sup.shutdown().await;
+    }
+
+    // 22. M5 / Codex #4: Custom-domain Account redirect over reverse proxy preserves portless
+    //     authority (no `:2083`), SubdomainSuffix appends `:2083`, and POST / JSON gets 401.
+    #[tokio::test]
+    async fn m5_custom_domain_port_preservation_and_non_get_json_401() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+
+        let mut route = base_route(upstream_addr.port(), "portal");
+        route.access_mode = IngressAccessModeWire::Account;
+        route.custom_domain = Some("app.example.org".to_string());
+
+        sup.apply_map(
+            1,
+            key_b64.clone(),
+            vec![route.clone()],
+            vec!["hk.s.itachi.fans".into()],
+            2083,
+            Some("https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff".into()),
+        );
+
+        let client = http_client();
+
+        // (a) CustomDomain behind reverse proxy (`is_tls == false`, `X-Forwarded-Proto: https`) ->
+        //     MUST NOT append `:2083` to `return_to`!
+        let custom_redir = client
+            .get(format!("http://{proxy_addr}/panel?a=1"))
+            .header(HOST, "app.example.org")
+            .header(HDR_X_FORWARDED_PROTO, "https")
+            .header(ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(custom_redir.status(), reqwest::StatusCode::FOUND);
+        let custom_loc = custom_redir.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(
+            custom_loc.contains("return_to=https%3A%2F%2Fapp.example.org%2Fpanel%3Fa%3D1"),
+            "custom domain over :443 reverse proxy must keep portless authority, got: {custom_loc}"
+        );
+        assert!(
+            !custom_loc.contains("2083"),
+            "custom domain over :443 reverse proxy must NEVER append :2083, got: {custom_loc}"
+        );
+
+        // (b) SubdomainSuffix (`portal.hk.s.itachi.fans`) -> DOES append `:2083` when portless!
+        let sub_redir = client
+            .get(format!("http://{proxy_addr}/panel"))
+            .header(HOST, "portal.hk.s.itachi.fans")
+            .header(HDR_X_FORWARDED_PROTO, "https")
+            .header(ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sub_redir.status(), reqwest::StatusCode::FOUND);
+        let sub_loc = sub_redir.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(
+            sub_loc.contains("return_to=https%3A%2F%2Fportal.hk.s.itachi.fans%3A2083%2Fpanel"),
+            "subdomain suffix should append public_port :2083, got: {sub_loc}"
+        );
+
+        // (c) Non-GET (`POST`) on unauthenticated Account route returns 401 (NOT 302)!
+        let post_unauth = client
+            .post(format!("http://{proxy_addr}/api/mutate"))
+            .header(HOST, "app.example.org")
+            .header(HDR_X_FORWARDED_PROTO, "https")
+            .header(ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(post_unauth.headers().get(LOCATION).is_none());
+
+        // (d) `GET` with `Accept: application/json` returns 401 JSON (`account_auth_required`), NOT 302!
+        let json_unauth = client
+            .get(format!("http://{proxy_addr}/api/data"))
+            .header(HOST, "app.example.org")
+            .header(HDR_X_FORWARDED_PROTO, "https")
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(json_unauth.headers().get(LOCATION).is_none());
+        let err_body: serde_json::Value = json_unauth.json().await.unwrap();
+        assert_eq!(err_body["error"], "account_auth_required");
+
+        sup.shutdown().await;
+
+        // (e) CustomDomain directly on native TLS listener (`is_tls == true`, portless Host) ->
+        //     DOES append `:public_port` because client is directly on the non-443 TLS listener!
+        let (_dir, cert_path, key_path, _) =
+            make_test_tls_pem_files(vec!["localhost".into(), "127.0.0.1".into()]);
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let (tls_sup, tls_addrs, _) = PublicIngressSupervisor::start_bound_tls(
+            vec!["127.0.0.1:0".parse().unwrap()],
+            cert_path.clone(),
+            key_path,
+            ov_rx,
+        )
+        .await
+        .unwrap();
+        let tls_addr = tls_addrs[0];
+        tls_sup.apply_map(
+            1,
+            key_b64,
+            vec![route],
+            vec!["hk.s.itachi.fans".into()],
+            2083,
+            Some("https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff".into()),
+        );
+        let reqwest_cert = reqwest::Certificate::from_pem(&std::fs::read(&cert_path).unwrap()).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .unwrap();
+        let tls_custom_redir = tls_client
+            .get(format!("https://127.0.0.1:{}/direct-tls", tls_addr.port()))
+            .header(HOST, "app.example.org")
+            .header(ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tls_custom_redir.status(), reqwest::StatusCode::FOUND);
+        let tls_loc = tls_custom_redir
+            .headers()
+            .get(LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            tls_loc.contains("return_to=https%3A%2F%2Fapp.example.org%3A2083%2Fdirect-tls"),
+            "direct TLS listener portless host should append :2083, got: {tls_loc}"
+        );
+        tls_sup.shutdown().await;
+    }
+
+    // 23. Codex #5: Delayed TLS cert creation boots native TLS listener cleanly after retry,
+    //     and shutting down while cert is still missing exits cleanly without hanging.
+    #[tokio::test]
+    async fn codex5_delayed_tls_cert_creation_boots_listener_and_shuts_down_cleanly() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("delayed-fullchain.pem");
+        let key_path = dir.path().join("delayed-privkey.pem");
+
+        // Reserve an available loopback port for the delayed TLS listener.
+        let free_addr = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+
+        let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let sup = PublicIngressSupervisor::start_with_listeners(
+            Vec::new(),
+            Some(TlsListenerEnvConfig {
+                addrs: vec![free_addr],
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            }),
+            Duration::from_millis(50),
+            ov_rx,
+            sd_rx,
+        )
+        .await;
+
+        let (_key, key_b64) = test_hmac_key();
+        let route = base_route(upstream_addr.port(), "delayed-tls");
+        sup.apply_map(
+            1,
+            key_b64,
+            vec![route],
+            vec!["s.itachi.fans".into()],
+            free_addr.port(),
+            None,
+        );
+
+        // Before cert files exist, the TLS listener must not yet be listening.
+        assert!(TcpStream::connect(free_addr).await.is_err());
+
+        // Provision valid PEM cert + key files on disk.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+
+        let reqwest_cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest_cert)
+            .build()
+            .unwrap();
+
+        // Poll until retry task loads cert and starts the TLS listener.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let resp = loop {
+            match tls_client
+                .get(format!("https://127.0.0.1:{}/ready", free_addr.port()))
+                .header(HOST, format!("delayed-tls.s.itachi.fans:{}", free_addr.port()))
+                .send()
+                .await
+            {
+                Ok(r) => break r,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Err(e) => panic!("delayed TLS listener failed to come up after cert creation: {e}"),
+            }
+        };
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["uri"], "/ready");
+
+        tokio::time::timeout(Duration::from_secs(2), sup.shutdown())
+            .await
+            .expect("shutdown after delayed TLS boot must finish promptly");
+        assert_eq!(sup.active_task_count(), 0);
+
+        // Also verify shutting down while cert is still missing exits cleanly.
+        let (_ov_tx2, ov_rx2) = watch::channel(OverlayView::default());
+        let (_sd_tx2, sd_rx2) = watch::channel(false);
+        let sup_never = PublicIngressSupervisor::start_with_listeners(
+            Vec::new(),
+            Some(TlsListenerEnvConfig {
+                addrs: vec![free_addr],
+                cert_path: dir.path().join("never-created.pem"),
+                key_path: dir.path().join("never-created.key"),
+            }),
+            Duration::from_secs(30),
+            ov_rx2,
+            sd_rx2,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), sup_never.shutdown())
+            .await
+            .expect("shutdown while retrying missing TLS cert must not hang");
+    }
+
+    // 24. L2: Right-most valid `X-Forwarded-For` IP selection and unconditional
+    //     `X-Forwarded-Prefix` stripping.
+    #[tokio::test]
+    async fn l2_rightmost_xff_client_ip_and_unconditional_forwarded_prefix_strip() {
+        // Unit checks on `extract_client_ip`:
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static(HDR_X_FORWARDED_FOR),
+            HeaderValue::from_static("198.51.100.1, 203.0.113.99"),
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, peer, true),
+            "203.0.113.99".parse::<IpAddr>().unwrap(),
+            "must take right-most valid IP from X-Forwarded-For"
+        );
+        // Untrusted proxy ignores XFF completely.
+        assert_eq!(extract_client_ip(&hdrs, peer, false), peer);
+
+        // Multiple X-Forwarded-For headers: take right-most valid IP in the last header.
+        hdrs.append(
+            HeaderName::from_static(HDR_X_FORWARDED_FOR),
+            HeaderValue::from_static("192.0.2.5, 192.0.2.88, invalid-token"),
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, peer, true),
+            "192.0.2.88".parse::<IpAddr>().unwrap()
+        );
+
+        // X-Real-IP takes precedence over X-Forwarded-For when present.
+        hdrs.insert(
+            HeaderName::from_static(HDR_X_REAL_IP),
+            HeaderValue::from_static("198.51.100.50"),
+        );
+        assert_eq!(
+            extract_client_ip(&hdrs, peer, true),
+            "198.51.100.50".parse::<IpAddr>().unwrap()
+        );
+
+        // Live proxy checks: IP allowlist cannot be bypassed by client-spoofed left-most XFF,
+        // and spoofed `X-Forwarded-Prefix` is unconditionally stripped when not in strip_prefix path mode.
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+
+        let mut cidr_route = base_route(upstream_addr.port(), "xff-cidr");
+        cidr_route.ip_allowlist = vec!["198.51.100.0/24".to_string()];
+
+        let mut host_route = base_route(upstream_addr.port(), "prefix-strip");
+        host_route.custom_domain = Some("clean.example.test".to_string());
+
+        apply_basic_map(&sup, 1, key_b64, vec![cidr_route, host_route]);
+        let client = http_client();
+
+        // Spoofed left-most allowed IP + real right-most disallowed IP -> 403 Forbidden!
+        let spoof_denied = client
+            .get(format!("http://{proxy_addr}/s/xff-cidr/check"))
+            .header(HDR_X_FORWARDED_FOR, "198.51.100.5, 203.0.113.9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Real right-most allowed IP -> 200 OK!
+        let real_allowed = client
+            .get(format!("http://{proxy_addr}/s/xff-cidr/check"))
+            .header(HDR_X_FORWARDED_FOR, "203.0.113.9, 198.51.100.5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(real_allowed.status(), reqwest::StatusCode::OK);
+        let ok_json: serde_json::Value = real_allowed.json().await.unwrap();
+        assert_eq!(ok_json["headers"]["x-real-ip"], "198.51.100.5");
+
+        // Spoofed `X-Forwarded-Prefix: /evil` on host-mode route MUST be stripped unconditionally!
+        let prefix_resp = client
+            .get(format!("http://{proxy_addr}/hello"))
+            .header(HOST, "clean.example.test")
+            .header(HDR_X_FORWARDED_PREFIX, "/evil-prefix")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prefix_resp.status(), reqwest::StatusCode::OK);
+        let prefix_json: serde_json::Value = prefix_resp.json().await.unwrap();
+        assert!(
+            prefix_json["headers"].get(HDR_X_FORWARDED_PREFIX).is_none(),
+            "spoofed X-Forwarded-Prefix must be unconditionally stripped before upstream"
+        );
+
+        sup.shutdown().await;
     }
 }

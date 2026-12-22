@@ -36,6 +36,7 @@ impl FleetLifecycle for NetworkHooks {
         reason: &str,
     ) -> anyhow::Result<Option<ReleasedLease>> {
         self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::public_ingress::invalidate_default_edge_cache(&self.state);
         crate::overlay::invalidate_current_node(&self.state, tenant_id, machine_id);
         let released = crate::overlay::release_overlay_node_for(
             &self.state,
@@ -59,6 +60,7 @@ impl FleetLifecycle for NetworkHooks {
         agent_id: ObjectId,
         name: &str,
     ) -> anyhow::Result<RenamePropagation> {
+        crate::public_ingress::invalidate_default_edge_cache(&self.state);
         let Some(node) = self
             .state
             .overlay_nodes
@@ -105,6 +107,7 @@ impl FleetLifecycle for NetworkHooks {
 
     async fn agent_updated(&self, tenant_id: ObjectId, agent_id: ObjectId) -> anyhow::Result<()> {
         self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::public_ingress::invalidate_default_edge_cache(&self.state);
         crate::overlay::invalidate_tenant_overlay_caches(&self.state, tenant_id);
         // A temporary device's invitations may be what changed: its mark
         // follows them BEFORE the fan, or an ended inviter would keep it.
@@ -140,6 +143,7 @@ impl FleetLifecycle for NetworkHooks {
         agent_id: ObjectId,
     ) -> anyhow::Result<()> {
         self.state.core.control_cache.invalidate_agent(tenant_id, agent_id);
+        crate::public_ingress::invalidate_default_edge_cache(&self.state);
         crate::overlay::invalidate_tenant_overlay_caches(&self.state, tenant_id);
         crate::overlay::refresh_access_authority(&self.state, tenant_id, agent_id).await?;
         let _ = self.state.fleet.rc_hub.push_ssh_revoke_agent(
@@ -280,6 +284,24 @@ impl TenantLifecycle for NetworkTenantHooks {
                 .unwrap_or(false)
         {
             block_quarantined = Some(block.cidr);
+        }
+
+        // Immediately evict archived tenant's Public Ingress routes across all
+        // platform forwarding edges and any tenant BYO edges.
+        crate::public_ingress::invalidate_default_edge_cache(state);
+        let mut edges_to_refresh = std::collections::HashSet::new();
+        if let Ok(routes) = state.public_ingress.list_by_tenant(tenant_id).await {
+            for route in routes {
+                edges_to_refresh.insert(route.edge_agent_id);
+            }
+        }
+        if let Ok(Some(def_edge)) = crate::public_ingress::resolve_default_edge_agent(state).await
+            && let Some(def_id) = def_edge.id
+        {
+            edges_to_refresh.insert(def_id);
+        }
+        for edge_id in edges_to_refresh {
+            crate::public_ingress::broadcast_public_ingress_map_for_edge(state, edge_id).await;
         }
 
         Ok(TenantArchived {

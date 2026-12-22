@@ -4859,11 +4859,20 @@
         "copied": "Copied",
         "openTab": "Open in new tab",
         "customDomain": "Custom domain",
+        "nearestEdge": "Nearest edge",
+        "regionalCopied": "Copied {region}",
+        "copyRegionalAria": "Copy {region} regional URL ({url})",
         "dnsHelperTitle": "Custom Domain DNS Setup",
         "dnsHelperInstruction": "Point an A record for {domain} to {ip}",
         "dnsHelperNote": "HTTPS terminates on edge node {edge} and forwards privately over the encrypted MeshHarbor overlay.",
         "copyIp": "Copy IP",
         "ipCopied": "IP Copied"
+      },
+      "edge": {
+        "platformPool": "Platform Global Forwarding",
+        "platformPoolOne": "Platform Global Forwarding (1 node online)",
+        "platformPoolWithCount": "Platform Global Forwarding ({count} nodes online)",
+        "platformPoolSubtitle": "Automatic nearest-edge routing across global nodes"
       },
       "chain": {
         "publicHttps": "Public HTTPS",
@@ -4921,6 +4930,9 @@
         "customDomainPlaceholder": "e.g. jupyter.itachi.fans",
         "dnsLiveTitle": "DNS A Record",
         "dnsLiveBody": "Point A record to {ip} ({edge})",
+        "dnsPlatformTitle": "Custom Domain DNS",
+        "dnsPlatformCname": "Point a CNAME record to {target} for global nearest-edge routing.",
+        "dnsPlatformGeneric": "Route your custom domain to the platform global forwarding pool.",
         "stripPrefixLabel": "Strip URL path prefix (Strip Prefix)",
         "stripPrefixHint": "Remove the /meshharbor/s/slug path prefix before forwarding to the local upstream service.",
         "step4Title": "Zero-Trust Access Gate",

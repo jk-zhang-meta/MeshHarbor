@@ -141,6 +141,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/agent/self/public-ingress/relay/{stream_id}",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/agent/self/renew",
       "methods": "POST"
     },
@@ -293,6 +297,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/internal/public-ingress/relay/{stream_id}",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/invite/{code}",
       "methods": "GET,HEAD"
     },
@@ -421,6 +429,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/public-ingress/account-handoff",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/public-ingress/edges",
       "methods": "GET,HEAD"
     },
@@ -455,6 +467,10 @@
     {
       "path": "/api/setup/diagnostics",
       "methods": "POST"
+    },
+    {
+      "path": "/api/setup/install-router.sh",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/setup/install.ps1",
@@ -6660,6 +6676,7 @@
     "rc:vpn.gateway_probe_result",
     "rc:vpn.usage_report",
     "rc:ingress.telemetry",
+    "rc:ingress.dial",
     "rc:accounts.request",
     "rc:agent.two_factor",
     "rc:share.ssh.setup",
@@ -6759,6 +6776,9 @@
     "rc:vpn.gateway_config",
     "rc:vpn.gateway_probe",
     "rc:ingress.map",
+    "rc:ingress.dial_error",
+    "rc:ingress.accept",
+    "rc:ingress.use_relay",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -6790,6 +6810,7 @@
     "rc:file.sdp.offer": "remote",
     "rc:forward.status": "network",
     "rc:ice": "remote",
+    "rc:ingress.dial": "network",
     "rc:ingress.telemetry": "network",
     "rc:overlay.endpoints": "network",
     "rc:overlay.join": "network",

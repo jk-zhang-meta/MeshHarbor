@@ -23,27 +23,38 @@ use std::time::Duration;
 
 use axum::{
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header,
     },
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hyper_util::rt::TokioIo;
+use meshharbor_config::PublicIngressSettings;
 use meshharbor_core::{client_ip::PeerAddr, guards};
 use meshharbor_db::models::public_ingress::IngressAccessMode;
 use meshharbor_id::{ObjectId, now_ms_truncated};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::Deserialize;
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 use crate::NetworkState;
 use crate::public_ingress::{
     EDGE_AUTH_HEADER, EDGE_AUTH_TTL_SECS, PUBLIC_PREFIX_HEADER, edge_hmac_key,
-    sign_edge_account_auth,
+    effective_edge_hmac_key, sign_edge_account_auth,
 };
 
 const EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCOUNT_HANDOFF_TTL_MS: i64 = 30_000;
+const MAX_RETURN_PATH_LEN: usize = 2048;
+const ACCOUNT_VERIFIED_HEADER: &str = "x-meshharbor-account-verified";
+const VERIFIED_USER_HEADER: &str = "x-meshharbor-verified-user";
 
 const STANDARD_HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -255,6 +266,314 @@ pub fn build_account_login_redirect(base_public_url: &str, path_and_query: &str)
         return format!("{origin}{rel}");
     }
     rel
+}
+
+/// Standard RFC 3986 percent-encoding for a query parameter component
+/// (encodes every byte outside unreserved `[A-Za-z0-9._~-]`).
+pub fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Build the `307 Temporary Redirect` target URL to a route's isolated origin
+/// when `public_ingress.base_domain` is configured (preventing untrusted tenant
+/// HTML/JS from executing same-origin under the control-plane domain).
+pub fn build_isolated_origin_redirect(
+    settings: &PublicIngressSettings,
+    slug: &str,
+    custom_domain: Option<&str>,
+    uri: &Uri,
+) -> Option<String> {
+    let origin = if let Some(domain) = custom_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("https://{domain}")
+    } else {
+        settings
+            .format_subdomain_url(slug, None)?
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let prefix = format!("/s/{slug}");
+    let path = uri.path();
+    let suffix = path.strip_prefix(&prefix).unwrap_or(path);
+    let subpath = if suffix.is_empty() {
+        "/"
+    } else if suffix.starts_with('/') {
+        suffix
+    } else {
+        "/"
+    };
+    match uri.query() {
+        Some(q) if !q.is_empty() => Some(format!("{origin}{subpath}?{q}")),
+        _ => Some(format!("{origin}{subpath}")),
+    }
+}
+
+/// Produce the fail-closed `307 Temporary Redirect` response whenever
+/// `public_ingress.base_domain` is configured. Returns `None` ONLY when
+/// `base_domain` is unset (legacy path-proxy mode); when `base_domain` IS set,
+/// NEVER falls through to same-origin `forward_to_edge_url` (returns `400` if
+/// building a safe `Location` header fails).
+pub fn isolated_origin_redirect_response(
+    settings: &PublicIngressSettings,
+    headers: &HeaderMap,
+    slug: &str,
+    custom_domain: Option<&str>,
+    uri: &Uri,
+) -> Option<Response> {
+    settings.normalized_base_domain()?;
+    if let Some(location) = build_isolated_origin_redirect(settings, slug, custom_domain, uri)
+        && let Ok(loc_val) = HeaderValue::from_str(&location)
+    {
+        return Some(
+            Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(header::LOCATION, loc_val)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::TEMPORARY_REDIRECT.into_response()),
+        );
+    }
+    Some(error_response(
+        headers,
+        StatusCode::BAD_REQUEST,
+        "invalid_redirect_uri",
+        "Cannot construct a safe isolated-origin redirect URL for this request.",
+    ))
+}
+
+/// Validated isolated target extracted from `GET /api/public-ingress/account-handoff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedHandoffTarget {
+    pub origin: String,
+    pub host: String,
+    pub return_path: String,
+}
+
+/// Strictly validate `return_to` against a route's OWN allowed isolated origin(s)
+/// (`route.custom_domain` or `<route.slug>.<suffix>` for `domain_suffixes`) to
+/// guarantee ZERO open redirects. Rejects `@` inside the authority (userinfo)
+/// while permitting legitimate `@` in path/query (e.g. `/@profile`, `?email=a@b.com`).
+pub fn validate_handoff_return_to(
+    return_to: &str,
+    slug: &str,
+    custom_domain: Option<&str>,
+    domain_suffixes: &[String],
+    public_port: u16,
+) -> Result<ValidatedHandoffTarget, String> {
+    if return_to.is_empty()
+        || return_to.len() > 4096
+        || return_to.chars().any(|c| c.is_control() || c.is_whitespace())
+        || return_to.contains('\\')
+        || return_to.contains('#')
+    {
+        return Err("return_to contains forbidden characters or is empty".to_string());
+    }
+
+    let uri: Uri = return_to
+        .parse()
+        .map_err(|_| "return_to is not a valid absolute URL".to_string())?;
+    let scheme = uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "return_to must include a URL scheme".to_string())?;
+    let auth = uri
+        .authority()
+        .ok_or_else(|| "return_to must include a host authority".to_string())?;
+    if auth.as_str().contains('@') {
+        return Err("return_to must not contain userinfo".to_string());
+    }
+
+    let host = auth.host().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("return_to host is empty".to_string());
+    }
+    let port = auth.port_u16();
+
+    let is_test_localhost = cfg!(test) && (host == "localhost" || host == "127.0.0.1");
+    if scheme != "https" && !(scheme == "http" && is_test_localhost) {
+        return Err("return_to scheme must be https".to_string());
+    }
+
+    let expected_port = if public_port == 0 { 443 } else { public_port };
+    let matches_custom_domain = custom_domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cd| {
+            host == cd.to_ascii_lowercase()
+                && (port.is_none()
+                    || port == Some(443)
+                    || port == Some(expected_port)
+                    || is_test_localhost)
+        });
+
+    let slug_lower = slug.to_ascii_lowercase();
+    let matches_subdomain_suffix = domain_suffixes.iter().any(|suffix| {
+        let expected_host = format!("{slug_lower}.{}", suffix.trim().to_ascii_lowercase());
+        if host != expected_host {
+            return false;
+        }
+        let effective_port = port.unwrap_or(443);
+        effective_port == expected_port
+    });
+
+    if !matches_custom_domain && !matches_subdomain_suffix {
+        return Err("return_to host or port is not allowed for this route".to_string());
+    }
+
+    let return_path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    if !return_path.starts_with('/')
+        || return_path.starts_with("//")
+        || return_path.starts_with("/\\")
+        || return_path.len() > MAX_RETURN_PATH_LEN
+    {
+        return Err("return_to path is invalid".to_string());
+    }
+
+    let origin = match (scheme.as_str(), port) {
+        ("https", None) | ("https", Some(443)) => format!("https://{host}"),
+        ("http", None) | ("http", Some(80)) => format!("http://{host}"),
+        (s, Some(p)) => format!("{s}://{host}:{p}"),
+        (s, None) => format!("{s}://{host}"),
+    };
+
+    Ok(ValidatedHandoffTarget {
+        origin,
+        host,
+        return_path: return_path.to_string(),
+    })
+}
+
+fn account_handoff_mac_input(
+    route_id: ObjectId,
+    user_id: ObjectId,
+    host_lower: &str,
+    exp_ms: i64,
+    nonce_hex: &str,
+    return_path: &str,
+) -> String {
+    format!(
+        "mh-ingress-acct-handoff-v2:{}:{}:{host_lower}:{exp_ms}:{nonce_hex}:{return_path}",
+        route_id.to_hex(),
+        user_id.to_hex(),
+    )
+}
+
+/// Mint a 30-second single-use HMAC handoff token bound to
+/// `(route_id, user_id, host_lower, exp_ms, nonce_hex, return_path)`:
+/// `<route_id_hex>.<user_id_hex>.<exp_ms>.<nonce_hex>.<sig_b64url>`.
+pub fn sign_account_handoff_token(
+    key: &[u8; 32],
+    route_id: ObjectId,
+    user_id: ObjectId,
+    host: &str,
+    exp_ms: i64,
+    nonce_hex: &str,
+    return_path: &str,
+) -> String {
+    let host_lower = host.trim().to_ascii_lowercase();
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mac_input =
+        account_handoff_mac_input(route_id, user_id, &host_lower, exp_ms, nonce_hex, return_path);
+    let tag = hmac::sign(&signing_key, mac_input.as_bytes());
+    let sig_b64url = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    format!(
+        "{}.{}.{exp_ms}.{nonce_hex}.{sig_b64url}",
+        route_id.to_hex(),
+        user_id.to_hex(),
+    )
+}
+
+/// Constant-time verification of a `sign_account_handoff_token` proof.
+pub fn verify_account_handoff_token(
+    key: &[u8; 32],
+    token: &str,
+    expected_route_id: ObjectId,
+    expected_host: &str,
+    expected_return_path: &str,
+    now_ms: i64,
+) -> Option<ObjectId> {
+    let mut parts = token.trim().split('.');
+    let (Some(route_hex), Some(user_hex), Some(exp_str), Some(nonce_hex), Some(sig_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    if route_hex != expected_route_id.to_hex() {
+        return None;
+    }
+    let user_id = ObjectId::parse_str(user_hex).ok()?;
+    if user_id.to_hex() != user_hex {
+        return None;
+    }
+    let exp_ms = exp_str.parse::<i64>().ok()?;
+    if exp_ms < now_ms || exp_ms > now_ms.saturating_add(300_000) {
+        return None;
+    }
+    if nonce_hex.len() != 32 || !nonce_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
+    if sig_bytes.len() != 32 {
+        return None;
+    }
+    let host_lower = expected_host.trim().to_ascii_lowercase();
+    let verify_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mac_input = account_handoff_mac_input(
+        expected_route_id,
+        user_id,
+        &host_lower,
+        exp_ms,
+        nonce_hex,
+        expected_return_path,
+    );
+    hmac::verify(&verify_key, mac_input.as_bytes(), &sig_bytes).ok()?;
+    Some(user_id)
+}
+
+/// Build the `302 Found` login redirect for an unauthenticated browser reaching
+/// `/api/public-ingress/account-handoff`.
+pub fn build_handoff_login_redirect(
+    base_public_url: &str,
+    route_id_hex: &str,
+    return_to: &str,
+) -> String {
+    let base = base_public_url.trim().trim_end_matches('/');
+    let prefix = base_path_prefix(base);
+    let handoff_path = format!(
+        "{prefix}/api/public-ingress/account-handoff?route_id={}&return_to={}",
+        url_encode_component(route_id_hex),
+        url_encode_component(return_to),
+    );
+    format!("{base}/login?redirect={}", url_encode_component(&handoff_path))
+}
+
+/// Build the `302 Found` callback redirect returning the verified user to the
+/// route's isolated origin with the 30-second single-use HMAC handoff token.
+pub fn build_handoff_callback_redirect(origin: &str, token: &str, return_path: &str) -> String {
+    format!(
+        "{origin}/_mh_ingress_acct_cb?token={}&return_path={}",
+        url_encode_component(token),
+        url_encode_component(return_path),
+    )
 }
 
 /// Build the `307 Temporary Redirect` target URL when a path-based `/s/<slug>`
@@ -554,8 +873,12 @@ pub async fn forward_to_edge_url(
     let (resp_proto, resp_host) = if let Some(dst) = upstream_req_builder.headers_mut() {
         for (name, value) in &orig_headers {
             let lower = name.as_str().to_ascii_lowercase();
-            // ALWAYS strip any client-supplied internal auth / prefix headers!
-            if lower == EDGE_AUTH_HEADER || lower == PUBLIC_PREFIX_HEADER {
+            // ALWAYS strip any client-supplied internal auth / prefix / account-verified headers!
+            if lower == EDGE_AUTH_HEADER
+                || lower == PUBLIC_PREFIX_HEADER
+                || lower == ACCOUNT_VERIFIED_HEADER
+                || lower == VERIFIED_USER_HEADER
+            {
                 continue;
             }
             if lower == "authorization" && strip_authorization {
@@ -771,7 +1094,7 @@ async fn authorize_account_mode(
     state: &NetworkState,
     tenant_id: ObjectId,
     headers: &HeaderMap,
-) -> Result<bool, AccountAuthFailure> {
+) -> Result<(ObjectId, bool), AccountAuthFailure> {
     let (token, used_bearer_header) = if let Some(tok) = header_bearer_token(headers) {
         (tok.to_string(), true)
     } else if let Some(cookie) = meshharbor_core::cookies::get(headers, "access_token") {
@@ -786,9 +1109,12 @@ async fn authorize_account_mode(
         .verify_access_token(&token)
         .map_err(|_| AccountAuthFailure::Unauthenticated)?;
 
-    meshharbor_core::admission::authorize_claims(&state.core, &claims)
-        .await
-        .map_err(|_| AccountAuthFailure::Unauthenticated)?;
+    if let Err(err) = meshharbor_core::admission::authorize_claims(&state.core, &claims).await {
+        return Err(match err {
+            meshharbor_core::ApiError::Forbidden(_) => AccountAuthFailure::Forbidden,
+            _ => AccountAuthFailure::Unauthenticated,
+        });
+    }
 
     let user_id = ObjectId::parse_str(&claims.sub)
         .map_err(|_| AccountAuthFailure::Unauthenticated)?;
@@ -797,13 +1123,173 @@ async fn authorize_account_mode(
         guards::require_member_or_platform_admin(&state.core, tenant_id, user_id)
             .await
             .map_err(|_| AccountAuthFailure::Forbidden)?;
-        return Ok(used_bearer_header);
+        return Ok((user_id, used_bearer_header));
     }
 
-    match state.core.tenants.is_member(tenant_id, user_id).await {
-        Ok(true) => Ok(used_bearer_header),
+    // Verify organization is active (not deleted or archived) and caller holds
+    // active (non-pending) membership in `route.tenant_id`.
+    match state.core.tenants.find_by_id(tenant_id).await {
+        Ok(t) if t.deleted_at.is_none() && !t.is_archived => {}
+        _ => return Err(AccountAuthFailure::Forbidden),
+    }
+    match state.core.tenants.find_member(tenant_id, user_id).await {
+        Ok(Some(member)) if !member.is_pending => Ok((user_id, used_bearer_header)),
         _ => Err(AccountAuthFailure::Forbidden),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccountHandoffQuery {
+    pub route_id: String,
+    pub return_to: String,
+}
+
+/// `GET /api/public-ingress/account-handoff`
+///
+/// Cross-origin zero-trust account handoff from the control-plane origin
+/// (`www.itachi.fans`) to a route's isolated origin (`<slug>.<base_domain>:<port>`
+/// or `<custom_domain>`). Unauthenticated browsers receive a clean `302` to
+/// `/login?redirect=...`; authorized users receive a 30-second single-use
+/// HMAC-SHA256 handoff token bound to `(route_id, user_id, exp_ms, nonce, return_path)`.
+pub async fn account_handoff(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountHandoffQuery>,
+) -> Response {
+    let Ok(route_id) = ObjectId::parse_str(query.route_id.trim()) else {
+        return error_response(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_route_id",
+            "Invalid public ingress route_id.",
+        );
+    };
+
+    let route = match state.public_ingress.find_by_id(route_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                &headers,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "This MeshHarbor public ingress route does not exist.",
+            );
+        }
+        Err(e) => {
+            warn!(%route_id, %e, "account-handoff: route lookup failed");
+            return error_response(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "route_lookup_failed",
+                "Temporary database error resolving public ingress route.",
+            );
+        }
+    };
+
+    if !route.enabled {
+        return error_response(
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "route_disabled",
+            "This public ingress service is currently paused by its owner.",
+        );
+    }
+    let now = now_ms_truncated();
+    if route.is_expired_at(now) {
+        return error_response(
+            &headers,
+            StatusCode::GONE,
+            "route_expired",
+            "This public ingress link has expired.",
+        );
+    }
+    if route.access_mode != IngressAccessMode::Account {
+        return error_response(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_access_mode",
+            "Account handoff is only available for Account-protected routes.",
+        );
+    }
+
+    // Strict origin & return_path validation BEFORE auth/login redirect so
+    // open-redirect probes fail immediately with 400 Bad Request.
+    let domain_suffixes = state.settings.public_ingress.domain_suffixes();
+    let public_port = state.settings.public_ingress.public_port;
+    let target = match validate_handoff_return_to(
+        &query.return_to,
+        &route.slug,
+        route.custom_domain.as_deref(),
+        &domain_suffixes,
+        public_port,
+    ) {
+        Ok(t) => t,
+        Err(reason) => {
+            return error_response(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "invalid_return_to",
+                &reason,
+            );
+        }
+    };
+
+    let user_id = match authorize_account_mode(&state, route.tenant_id, &headers).await {
+        Ok((uid, _used_bearer)) => uid,
+        Err(AccountAuthFailure::Unauthenticated) => {
+            let login_url = build_handoff_login_redirect(
+                &state.settings.public_ingress.base_public_url,
+                &route_id.to_hex(),
+                &query.return_to,
+            );
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, login_url)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::FOUND.into_response());
+        }
+        Err(AccountAuthFailure::Forbidden) => {
+            return error_response(
+                &headers,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Your MeshHarbor account does not have access to this organization's service.",
+            );
+        }
+    };
+
+    let mut nonce_bytes = [0u8; 16];
+    if SystemRandom::new().fill(&mut nonce_bytes).is_err() {
+        return error_response(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rng_failure",
+            "Failed to generate handoff nonce.",
+        );
+    }
+    let nonce_hex = hex::encode(nonce_bytes);
+    let exp_ms = Utc::now()
+        .timestamp_millis()
+        .saturating_add(ACCOUNT_HANDOFF_TTL_MS);
+    let key = effective_edge_hmac_key(&state, route.edge_agent_id).await;
+    let token = sign_account_handoff_token(
+        &key,
+        route_id,
+        user_id,
+        &target.host,
+        exp_ms,
+        &nonce_hex,
+        &target.return_path,
+    );
+    let callback_url = build_handoff_callback_redirect(&target.origin, &token, &target.return_path);
+
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, callback_url)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::FOUND.into_response())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,7 +1349,7 @@ async fn proxy_inner(
     // wrong local edge listener.
     let is_local_default_edge = match state.fleet.agents.find_by_id(route.edge_agent_id).await {
         Ok(agent) => {
-            agent.deleted_at.is_none()
+            crate::public_ingress::is_permanent_trusted_agent(&agent)
                 && crate::public_ingress::is_default_edge_agent(&state, &agent)
         }
         Err(meshharbor_services::dao::base::DaoError::NotFound) => false,
@@ -890,6 +1376,20 @@ async fn proxy_inner(
         );
     }
 
+    // Same-Origin Isolation (v7.21): when `base_domain` is configured, NEVER
+    // proxy untrusted tenant HTML/JS under the control-plane origin; issue a
+    // `307 Temporary Redirect` straight to the route's isolated origin (or fail
+    // closed with 400 if constructing a safe Location header fails).
+    if let Some(resp) = isolated_origin_redirect_response(
+        &state.settings.public_ingress,
+        req.headers(),
+        &route.slug,
+        route.custom_domain.as_deref(),
+        req.uri(),
+    ) {
+        return resp;
+    }
+
     let Some(edge_url) = state
         .settings
         .public_ingress
@@ -913,7 +1413,7 @@ async fn proxy_inner(
 
     let (edge_auth, strip_authorization) = if route.access_mode == IngressAccessMode::Account {
         match authorize_account_mode(&state, route.tenant_id, req.headers()).await {
-            Ok(used_bearer_header) => {
+            Ok((_user_id, used_bearer_header)) => {
                 let Some(route_id) = route.id else {
                     return error_response(
                         req.headers(),
@@ -1166,6 +1666,16 @@ mod public_ingress_proxy_tests {
                             .get(EDGE_AUTH_HEADER)
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
+                        let seen_account_verified = req
+                            .headers()
+                            .get(ACCOUNT_VERIFIED_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let seen_verified_user = req
+                            .headers()
+                            .get(VERIFIED_USER_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
                         let seen_prefix = req
                             .headers()
                             .get(PUBLIC_PREFIX_HEADER)
@@ -1201,6 +1711,8 @@ mod public_ingress_proxy_tests {
                             "host": seen_host,
                             "forwarded_host": seen_forwarded_host,
                             "edge_auth": seen_auth,
+                            "account_verified": seen_account_verified,
+                            "verified_user": seen_verified_user,
                             "public_prefix": seen_prefix,
                             "real_ip": seen_real_ip,
                             "cookie": seen_cookie,
@@ -1307,6 +1819,8 @@ mod public_ingress_proxy_tests {
                 .uri("/s/public/api/ping?x=1")
                 .header(header::HOST, "www.itachi.fans")
                 .header(EDGE_AUTH_HEADER, "forged.9999999999.deadbeef")
+                .header("X-MeshHarbor-Account-Verified", "1")
+                .header("X-MeshHarbor-Verified-User", "spoofed-admin")
                 .header(PUBLIC_PREFIX_HEADER, "/evil")
                 .header(
                     header::COOKIE,
@@ -1330,6 +1844,14 @@ mod public_ingress_proxy_tests {
             assert!(
                 json["edge_auth"].is_null(),
                 "client-forged X-MeshHarbor-Edge-Auth MUST be stripped!"
+            );
+            assert!(
+                json["account_verified"].is_null(),
+                "client-forged X-MeshHarbor-Account-Verified MUST be stripped!"
+            );
+            assert!(
+                json["verified_user"].is_null(),
+                "client-forged X-MeshHarbor-Verified-User MUST be stripped!"
             );
             assert_eq!(json["public_prefix"], "/meshharbor/s/public");
             assert_eq!(json["real_ip"], "203.0.113.77");
@@ -1606,5 +2128,281 @@ mod public_ingress_proxy_tests {
         let uri: Uri = "/s/demo/app".parse().unwrap();
         let resp = misdirected_edge_response(&headers, None, "demo", &uri);
         assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[test]
+    fn isolated_origin_redirect_preserves_subpath_and_query() {
+        let mut settings = PublicIngressSettings::default();
+        settings.base_domain = Some("s.itachi.fans".to_string());
+        settings.public_port = 2083;
+
+        for (req_uri, custom_domain, expected) in [
+            ("/s/demo", None, "https://demo.s.itachi.fans:2083/"),
+            ("/s/demo/", None, "https://demo.s.itachi.fans:2083/"),
+            ("/s/demo?a=1", None, "https://demo.s.itachi.fans:2083/?a=1"),
+            (
+                "/s/demo/lab/tree?token=xyz",
+                None,
+                "https://demo.s.itachi.fans:2083/lab/tree?token=xyz",
+            ),
+            (
+                "/s/demo/lab/tree?token=xyz",
+                Some("app.example.com"),
+                "https://app.example.com/lab/tree?token=xyz",
+            ),
+        ] {
+            let uri: Uri = req_uri.parse().unwrap();
+            let got = build_isolated_origin_redirect(&settings, "demo", custom_domain, &uri);
+            assert_eq!(got.as_deref(), Some(expected), "{req_uri}");
+        }
+
+        // Without base_domain (and no custom_domain), returns None so legacy proxy runs.
+        settings.base_domain = None;
+        let uri: Uri = "/s/demo/".parse().unwrap();
+        assert_eq!(build_isolated_origin_redirect(&settings, "demo", None, &uri), None);
+        assert!(
+            isolated_origin_redirect_response(&settings, &HeaderMap::new(), "demo", None, &uri)
+                .is_none()
+        );
+
+        // M6: When base_domain IS configured, constructing an invalid Location header
+        // MUST fail closed (400 Bad Request), NEVER returning None to fall through!
+        settings.base_domain = Some("s.itachi.fans".to_string());
+        let ok_resp = isolated_origin_redirect_response(
+            &settings,
+            &HeaderMap::new(),
+            "demo",
+            None,
+            &"/s/demo/app?x=1".parse().unwrap(),
+        )
+        .expect("must return redirect response when base_domain is set");
+        assert_eq!(ok_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://demo.s.itachi.fans:2083/app?x=1")
+        );
+
+        let bad_resp = isolated_origin_redirect_response(
+            &settings,
+            &HeaderMap::new(),
+            "demo",
+            Some("bad\r\nheader.example.com"),
+            &"/s/demo/".parse().unwrap(),
+        )
+        .expect("must fail closed when base_domain is set and Location header fails");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn account_handoff_strict_origin_validation_blocks_open_redirects() {
+        let suffixes = vec![
+            "s.itachi.fans".to_string(),
+            "cn.s.itachi.fans".to_string(),
+            "hk.s.itachi.fans".to_string(),
+        ];
+
+        // Valid base isolated origin + path + query.
+        let ok = validate_handoff_return_to(
+            "https://demo.s.itachi.fans:2083/dashboard?x=1&y=2",
+            "demo",
+            None,
+            &suffixes,
+            2083,
+        )
+        .expect("valid isolated origin");
+        assert_eq!(ok.origin, "https://demo.s.itachi.fans:2083");
+        assert_eq!(ok.host, "demo.s.itachi.fans");
+        assert_eq!(ok.return_path, "/dashboard?x=1&y=2");
+
+        // Codex #11: `@` in path or query MUST be allowed while userinfo `@` stays blocked!
+        let ok_at = validate_handoff_return_to(
+            "https://demo.s.itachi.fans:2083/@profile?email=alice@example.com",
+            "demo",
+            None,
+            &suffixes,
+            2083,
+        )
+        .expect("valid @ in path and query");
+        assert_eq!(ok_at.origin, "https://demo.s.itachi.fans:2083");
+        assert_eq!(ok_at.host, "demo.s.itachi.fans");
+        assert_eq!(ok_at.return_path, "/@profile?email=alice@example.com");
+
+        // Valid regional subdomain origin (case-insensitive host).
+        let ok_cn = validate_handoff_return_to(
+            "https://DEMO.CN.S.ITACHI.FANS:2083/",
+            "demo",
+            None,
+            &suffixes,
+            2083,
+        )
+        .expect("valid regional origin");
+        assert_eq!(ok_cn.origin, "https://demo.cn.s.itachi.fans:2083");
+        assert_eq!(ok_cn.host, "demo.cn.s.itachi.fans");
+        assert_eq!(ok_cn.return_path, "/");
+
+        // Valid custom domain on default 443.
+        let ok_cd = validate_handoff_return_to(
+            "https://app.example.com/chat",
+            "demo",
+            Some("app.example.com"),
+            &suffixes,
+            2083,
+        )
+        .expect("valid custom domain");
+        assert_eq!(ok_cd.origin, "https://app.example.com");
+        assert_eq!(ok_cd.host, "app.example.com");
+        assert_eq!(ok_cd.return_path, "/chat");
+
+        // Valid port-443 subdomain when public_port == 443.
+        let ok_443 = validate_handoff_return_to(
+            "https://demo.s.itachi.fans/lab",
+            "demo",
+            None,
+            &suffixes,
+            443,
+        )
+        .expect("valid 443 origin");
+        assert_eq!(ok_443.origin, "https://demo.s.itachi.fans");
+        assert_eq!(ok_443.host, "demo.s.itachi.fans");
+        assert_eq!(ok_443.return_path, "/lab");
+
+        // Strict rejections: ZERO open redirects (including userinfo `@`)!
+        for bad in [
+            "",
+            "https://evil.com/",
+            "https://evil.com:2083/",
+            "https://other.s.itachi.fans:2083/",
+            "https://sub.demo.s.itachi.fans:2083/",
+            "https://demo.s.itachi.fans:9999/",
+            "https://demo.s.itachi.fans/", // port mismatch when public_port=2083
+            "http://demo.s.itachi.fans:2083/", // plaintext HTTP rejected
+            "https://demo.s.itachi.fans:2083//evil.com",
+            "https://demo.s.itachi.fans:2083@evil.com/",
+            "https://user@demo.s.itachi.fans:2083/",
+            "https://demo.s.itachi.fans:2083/\\evil.com",
+            "https://demo.s.itachi.fans:2083/ok#frag",
+            "//evil.com/path",
+            "/relative/path",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_handoff_return_to(bad, "demo", None, &suffixes, 2083).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_handoff_token_hmac_format_verification_and_redirect_urls() {
+        let edge_id = ObjectId::new();
+        let route_id = ObjectId::new();
+        let other_route = ObjectId::new();
+        let user_id = ObjectId::new();
+        let key = derive_edge_hmac_key("handoff-test-secret", edge_id);
+        let other_key = derive_edge_hmac_key("handoff-test-secret", ObjectId::new());
+        let now_ms = 1_760_000_000_000_i64;
+        let exp_ms = now_ms + ACCOUNT_HANDOFF_TTL_MS;
+        let nonce_hex = "0123456789abcdef0123456789abcdef";
+        let host = "demo.s.itachi.fans";
+        let return_path = "/dashboard?x=1";
+
+        // Verify exact v2 shared wire contract with daemon.
+        assert_eq!(
+            account_handoff_mac_input(route_id, user_id, host, exp_ms, nonce_hex, return_path),
+            format!(
+                "mh-ingress-acct-handoff-v2:{}:{}:{host}:{exp_ms}:{nonce_hex}:{return_path}",
+                route_id.to_hex(),
+                user_id.to_hex(),
+            )
+        );
+
+        let token = sign_account_handoff_token(
+            &key,
+            route_id,
+            user_id,
+            host,
+            exp_ms,
+            nonce_hex,
+            return_path,
+        );
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0], route_id.to_hex());
+        assert_eq!(parts[1], user_id.to_hex());
+        assert_eq!(parts[2], exp_ms.to_string());
+        assert_eq!(parts[3], nonce_hex);
+        assert_eq!(parts[4].len(), 43);
+
+        assert_eq!(
+            verify_account_handoff_token(&key, &token, route_id, host, return_path, now_ms),
+            Some(user_id)
+        );
+        // Case-insensitive host normalization matches.
+        assert_eq!(
+            verify_account_handoff_token(
+                &key,
+                &token,
+                route_id,
+                "DEMO.S.ITACHI.FANS",
+                return_path,
+                now_ms
+            ),
+            Some(user_id)
+        );
+        // M1: Reject wrong host (prevents replay across regional/custom hosts!), wrong route,
+        // wrong return_path, wrong key, and expired token.
+        assert_eq!(
+            verify_account_handoff_token(
+                &key,
+                &token,
+                route_id,
+                "demo.cn.s.itachi.fans",
+                return_path,
+                now_ms
+            ),
+            None
+        );
+        assert_eq!(
+            verify_account_handoff_token(
+                &key,
+                &token,
+                route_id,
+                "app.example.com",
+                return_path,
+                now_ms
+            ),
+            None
+        );
+        assert_eq!(
+            verify_account_handoff_token(&key, &token, other_route, host, return_path, now_ms),
+            None
+        );
+        assert_eq!(
+            verify_account_handoff_token(&key, &token, route_id, host, "/other", now_ms),
+            None
+        );
+        assert_eq!(
+            verify_account_handoff_token(&other_key, &token, route_id, host, return_path, now_ms),
+            None
+        );
+        assert_eq!(
+            verify_account_handoff_token(&key, &token, route_id, host, return_path, exp_ms + 1),
+            None
+        );
+
+        let cb = build_handoff_callback_redirect("https://demo.s.itachi.fans:2083", &token, return_path);
+        assert!(cb.starts_with("https://demo.s.itachi.fans:2083/_mh_ingress_acct_cb?token="));
+        assert!(cb.contains("&return_path=%2Fdashboard%3Fx%3D1"));
+
+        let login = build_handoff_login_redirect(
+            "https://www.itachi.fans/meshharbor",
+            &route_id.to_hex(),
+            "https://demo.s.itachi.fans:2083/dashboard?x=1",
+        );
+        assert!(login.starts_with("https://www.itachi.fans/meshharbor/login?redirect="));
+        assert!(login.contains("%2Fmeshharbor%2Fapi%2Fpublic-ingress%2Faccount-handoff"));
     }
 }

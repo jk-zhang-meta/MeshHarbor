@@ -162,7 +162,9 @@ pub(crate) fn filter_component_releases(
 fn order_assets_daemon_first(assets: &mut [AgentReleaseAsset]) {
     assets.sort_by_key(|a| {
         let lower = a.name.to_lowercase();
-        lower.starts_with("meshharbor-desktop-") || lower.starts_with("meshharbor-desktop_")
+        lower.starts_with("meshharbor-desktop-")
+            || lower.starts_with("meshharbor-desktop_")
+            || lower.starts_with("meshharbor-router-")
     });
 }
 

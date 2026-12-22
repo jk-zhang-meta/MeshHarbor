@@ -8,9 +8,11 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Duration, Utc};
+use meshharbor_config::PublicIngressSettings;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser, guards};
 use meshharbor_db::models::{
     overlay_service::{
@@ -18,9 +20,9 @@ use meshharbor_db::models::{
         validate_service_target_for_proto,
     },
     public_ingress::{
-        DEFAULT_INGRESS_RATE_LIMIT_RPM, IngressAccessMode, PublicIngressRoute, UpstreamScheme,
-        ingress_backing_service_name, validate_custom_domain, validate_ingress_slug,
-        validate_ip_allowlist,
+        DEFAULT_INGRESS_RATE_LIMIT_RPM, IngressAccessMode, PLATFORM_EDGE_SENTINEL,
+        PublicIngressRoute, UpstreamScheme, ingress_backing_service_name, validate_custom_domain,
+        validate_ingress_slug, validate_ip_allowlist,
     },
     role::permissions,
 };
@@ -32,11 +34,213 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::NetworkState;
 use crate::public_ingress::{
     broadcast_public_ingress_map_for_edge, hash_ingress_password, is_default_edge_agent,
+    is_permanent_trusted_agent, is_platform_forwarding_edge_pure, list_platform_forwarding_edges,
+    resolve_default_edge_agent,
 };
 use crate::service_registry::{broadcast_service_map_for_tenant, check_gateway_service_support};
 
 const MAX_RATE_LIMIT_RPM: u32 = 60_000;
 const MAX_EXPIRY_SECS: u64 = 10 * 365 * 86_400;
+const PLATFORM_POOL_DISPLAY_NAME: &str = "Platform Global Forwarding";
+
+/// Handler error wrapper allowing HTTP `429 Too Many Requests` for per-tenant
+/// route quota enforcement while delegating all other errors to [`ApiError`].
+#[derive(Debug)]
+pub enum PublicIngressError {
+    Api(ApiError),
+    TooManyRequests(String),
+}
+
+impl IntoResponse for PublicIngressError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api(err) => err.into_response(),
+            Self::TooManyRequests(message) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "too_many_requests",
+                    "message": message,
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+impl<T: Into<ApiError>> From<T> for PublicIngressError {
+    fn from(err: T) -> Self {
+        Self::Api(err.into())
+    }
+}
+
+/// Pure tenant quota check for Public Ingress route creation / activation.
+/// Platform admins are always exempt; `max_routes_per_tenant == 0` disables the cap.
+pub(crate) fn check_tenant_route_quota(
+    is_platform_admin: bool,
+    existing_count: u64,
+    max_routes_per_tenant: u32,
+) -> Result<(), String> {
+    if is_platform_admin || max_routes_per_tenant == 0 {
+        return Ok(());
+    }
+    if existing_count >= u64::from(max_routes_per_tenant) {
+        return Err(format!(
+            "Organization has reached the limit of {max_routes_per_tenant} public ingress routes"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a route state transition consumes an active tenant quota slot.
+pub(crate) const fn route_consumes_quota_slot(was_active: bool, will_be_active: bool) -> bool {
+    !was_active && will_be_active
+}
+
+/// Whether a caller may select an explicit edge device by ObjectId or hostname.
+/// Non-admins may only explicitly address non-platform BYO edges in their own
+/// tenant; the platform forwarding pool is selectable strictly via
+/// `None` / `""` / `"platform"`.
+pub(crate) fn can_select_explicit_edge_pure(
+    is_platform_admin: bool,
+    target_tenant_id: ObjectId,
+    edge_tenant_id: ObjectId,
+    is_platform_pool_member: bool,
+) -> bool {
+    is_platform_admin || (edge_tenant_id == target_tenant_id && !is_platform_pool_member)
+}
+
+/// Whether a `PATCH /api/public-ingress/routes/{id}` request touches or
+/// modifies an existing `Lan`-target route and therefore requires org-admin
+/// (`MANAGE_AGENTS`) or platform-admin privileges.
+pub(crate) fn route_patch_requires_lan_admin(
+    requested_target: Option<&ServiceTargetModel>,
+    existing_service: Option<&OverlayService>,
+) -> bool {
+    let body_wants_lan =
+        requested_target.is_some_and(|t| matches!(t, ServiceTargetModel::Lan { .. }));
+    let existing_svc_has_lan_target = existing_service.is_some_and(|svc| {
+        svc.backends
+            .iter()
+            .any(|b| matches!(b.target, ServiceTargetModel::Lan { .. }))
+    });
+    body_wants_lan || existing_svc_has_lan_target
+}
+
+/// Logical sentinel edge option presented for the shared platform global
+/// forwarding pool (zero leakage of admin hostnames, overlay IPs, or public IPs).
+pub(crate) fn build_platform_pool_edge_entry(online_edge_count: usize) -> EdgeCandidateResponse {
+    EdgeCandidateResponse {
+        agent_id: PLATFORM_EDGE_SENTINEL.to_string(),
+        node_id: PLATFORM_EDGE_SENTINEL.to_string(),
+        name: PLATFORM_EDGE_SENTINEL.to_string(),
+        display_name: PLATFORM_POOL_DISPLAY_NAME.to_string(),
+        overlay_ip: String::new(),
+        public_ip: None,
+        online: online_edge_count > 0,
+        is_default: true,
+        is_platform_pool: true,
+        edge_count: u32::try_from(online_edge_count).unwrap_or(u32::MAX),
+    }
+}
+
+/// Compute the canonical user-facing `public_url` for a Public Ingress route:
+/// 1. `https://<custom_domain>/` when `custom_domain` is configured;
+/// 2. `settings.format_subdomain_url(slug, None)` when `base_domain` is configured;
+/// 3. `<base_public_url>/s/<slug>/` fallback.
+pub(crate) fn compute_route_public_url(
+    settings: &PublicIngressSettings,
+    slug: &str,
+    custom_domain: Option<&str>,
+) -> String {
+    if let Some(domain) = custom_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("https://{domain}/");
+    }
+    if let Some(sub_url) = settings.format_subdomain_url(slug, None) {
+        return sub_url;
+    }
+    let base = settings.base_public_url.trim().trim_end_matches('/');
+    format!("{base}/s/{slug}/")
+}
+
+/// Compute per-region isolated subdomain URLs when `base_domain` is configured
+/// and the route is served by the platform global forwarding pool.
+pub(crate) fn compute_regional_urls(
+    settings: &PublicIngressSettings,
+    slug: &str,
+    is_platform_pool: bool,
+) -> Vec<PublicIngressRegionalUrl> {
+    if !is_platform_pool || settings.normalized_base_domain().is_none() {
+        return Vec::new();
+    }
+    settings
+        .parsed_region_subdomains()
+        .into_iter()
+        .filter_map(|region| {
+            settings
+                .format_subdomain_url(slug, Some(&region))
+                .map(|url| PublicIngressRegionalUrl { region, url })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaskedEdgeFields {
+    pub edge_agent_id: String,
+    pub edge_node_id: String,
+    pub edge_name: String,
+    pub edge_display_name: String,
+    pub edge_overlay_ip: String,
+    pub edge_public_ip: Option<String>,
+    pub edge_online: bool,
+}
+
+/// Enforce zero admin/foreign-infrastructure leakage for non-admin callers on
+/// routes served by the shared platform global forwarding pool OR any edge that
+/// does not belong to the route's own tenant.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mask_route_edge_fields(
+    is_platform_admin: bool,
+    is_platform_pool: bool,
+    edge_belongs_to_route_tenant: bool,
+    any_online_platform_edge: bool,
+    raw_edge_agent_id: ObjectId,
+    raw_edge_node_id: ObjectId,
+    raw_edge_name: String,
+    raw_edge_display_name: String,
+    raw_edge_overlay_ip: String,
+    raw_edge_public_ip: Option<String>,
+    raw_edge_online: bool,
+) -> MaskedEdgeFields {
+    if !is_platform_admin && (is_platform_pool || !edge_belongs_to_route_tenant) {
+        MaskedEdgeFields {
+            edge_agent_id: PLATFORM_EDGE_SENTINEL.to_string(),
+            edge_node_id: PLATFORM_EDGE_SENTINEL.to_string(),
+            edge_name: PLATFORM_POOL_DISPLAY_NAME.to_string(),
+            edge_display_name: PLATFORM_POOL_DISPLAY_NAME.to_string(),
+            edge_overlay_ip: String::new(),
+            edge_public_ip: None,
+            edge_online: if is_platform_pool {
+                any_online_platform_edge
+            } else {
+                false
+            },
+        }
+    } else {
+        MaskedEdgeFields {
+            edge_agent_id: raw_edge_agent_id.to_hex(),
+            edge_node_id: raw_edge_node_id.to_hex(),
+            edge_name: raw_edge_name,
+            edge_display_name: raw_edge_display_name,
+            edge_overlay_ip: raw_edge_overlay_ip,
+            edge_public_ip: raw_edge_public_ip,
+            edge_online: if is_platform_pool {
+                any_online_platform_edge || raw_edge_online
+            } else {
+                raw_edge_online
+            },
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -102,12 +306,15 @@ fn base_public_url(state: &NetworkState) -> String {
 
 pub(crate) fn validate_edge_and_domain_consistency_pure(
     is_default_edge: bool,
+    is_platform_admin: bool,
     default_edge_name: &str,
     edge_name: &str,
     custom_domain: Option<&str>,
 ) -> Result<(), String> {
     if !is_default_edge && custom_domain.is_none() {
-        let default_label = if default_edge_name.is_empty() {
+        let default_label = if !is_platform_admin {
+            PLATFORM_POOL_DISPLAY_NAME
+        } else if default_edge_name.is_empty() {
             "the default gateway edge"
         } else {
             default_edge_name
@@ -123,9 +330,11 @@ fn validate_edge_and_domain_consistency(
     state: &NetworkState,
     edge_agent: &Agent,
     custom_domain: Option<&str>,
+    is_platform_admin: bool,
 ) -> Result<(), ApiError> {
     validate_edge_and_domain_consistency_pure(
         is_default_edge_agent(state, edge_agent),
+        is_platform_admin,
         state.settings.public_ingress.default_edge_name.trim(),
         &edge_agent.name,
         custom_domain,
@@ -245,6 +454,12 @@ pub struct ListRoutesQuery {
     pub all: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicIngressRegionalUrl {
+    pub region: String,
+    pub url: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct EdgeCandidateResponse {
     pub agent_id: String,
@@ -255,6 +470,8 @@ pub struct EdgeCandidateResponse {
     pub public_ip: Option<String>,
     pub online: bool,
     pub is_default: bool,
+    pub is_platform_pool: bool,
+    pub edge_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -273,6 +490,9 @@ pub struct TargetDeviceResponse {
 #[derive(Debug, Serialize)]
 pub struct PublicIngressEdgesResponse {
     pub base_public_url: String,
+    pub base_domain: Option<String>,
+    pub public_port: u16,
+    pub region_subdomains: Vec<String>,
     pub default_edge_agent_id: Option<String>,
     pub edges: Vec<EdgeCandidateResponse>,
     pub devices: Vec<TargetDeviceResponse>,
@@ -302,8 +522,11 @@ pub struct PublicIngressRouteResponse {
     pub edge_node_id: String,
     pub edge_name: String,
     pub edge_display_name: String,
+    pub edge_overlay_ip: String,
     pub edge_public_ip: Option<String>,
     pub edge_online: bool,
+    pub is_platform_pool: bool,
+    pub regional_urls: Vec<PublicIngressRegionalUrl>,
     pub upstream_scheme: UpstreamScheme,
     pub strip_prefix: bool,
     pub access_mode: IngressAccessMode,
@@ -482,13 +705,126 @@ fn resolve_expires_at(
     Ok(None)
 }
 
-fn normalize_optional_domain(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some(domain) => validate_custom_domain(domain)
-            .map(Some)
-            .map_err(ApiError::BadRequest),
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let uri: axum::http::Uri = candidate.parse().ok()?;
+    let host = uri
+        .host()?
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn domain_eq_or_subdomain(domain: &str, root: &str) -> bool {
+    domain == root || domain.ends_with(&format!(".{root}"))
+}
+
+fn parent_domain_if_three_or_more_labels(host: &str) -> Option<&str> {
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() >= 3 {
+        host.split_once('.').map(|(_, parent)| parent)
+    } else {
+        None
+    }
+}
+
+/// Validate a Public Ingress slug against both the static reserved slug table
+/// and the deployment's dynamically configured `region_subdomains`.
+pub(crate) fn validate_ingress_slug_with_settings(
+    raw: &str,
+    settings: &PublicIngressSettings,
+) -> Result<String, ApiError> {
+    let slug = validate_ingress_slug(raw.trim()).map_err(ApiError::BadRequest)?;
+    if settings
+        .parsed_region_subdomains()
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(&slug))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "ingress slug {slug:?} is reserved by a configured regional subdomain"
+        )));
+    }
+    Ok(slug)
+}
+
+/// Validate and normalize an optional `custom_domain`, blocking cross-tenant
+/// route hijacking and platform/control-plane domain hijacking:
+/// - ALWAYS rejects `base_domain` and any `*.{base_domain}` for ALL callers;
+/// - ALWAYS rejects the exact host of `base_public_url` or `frontend_url` for ALL callers;
+/// - For non-platform-admins, ALSO rejects the parent domain (and any subdomain
+///   of it) whenever `base_domain`, `base_public_url` host, or `frontend_url`
+///   host has >= 3 DNS labels (e.g. `s.itachi.fans` / `www.itachi.fans` ->
+///   blocks `itachi.fans` and `*.itachi.fans`).
+pub(crate) fn normalize_optional_domain(
+    raw: Option<&str>,
+    settings: &PublicIngressSettings,
+    frontend_url: Option<&str>,
+    is_platform_admin: bool,
+) -> Result<Option<String>, ApiError> {
+    let Some(domain_raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let domain = validate_custom_domain(domain_raw).map_err(ApiError::BadRequest)?;
+
+    if let Some(base_domain) = settings.normalized_base_domain() {
+        if domain_eq_or_subdomain(&domain, &base_domain) {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot use the platform public ingress base domain".to_string(),
+            ));
+        }
+        if !is_platform_admin
+            && let Some(parent) = parent_domain_if_three_or_more_labels(&base_domain)
+            && domain_eq_or_subdomain(&domain, parent)
+        {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot use a platform-reserved parent domain".to_string(),
+            ));
+        }
+    }
+
+    if let Some(pub_host) = extract_url_host(&settings.base_public_url) {
+        if domain == pub_host {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot match the control-plane public host".to_string(),
+            ));
+        }
+        if !is_platform_admin
+            && let Some(parent) = parent_domain_if_three_or_more_labels(&pub_host)
+            && domain_eq_or_subdomain(&domain, parent)
+        {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot use the control-plane parent domain".to_string(),
+            ));
+        }
+    }
+
+    if let Some(fe_host) = frontend_url.and_then(extract_url_host) {
+        if domain == fe_host {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot match the control-plane frontend host".to_string(),
+            ));
+        }
+        if !is_platform_admin
+            && let Some(parent) = parent_domain_if_three_or_more_labels(&fe_host)
+            && domain_eq_or_subdomain(&domain, parent)
+        {
+            return Err(ApiError::BadRequest(
+                "custom_domain cannot use the control-plane frontend parent domain".to_string(),
+            ));
+        }
+    }
+
+    Ok(Some(domain))
 }
 
 fn map_duplicate_ingress_err(err: DaoError) -> ApiError {
@@ -603,9 +939,8 @@ async fn ensure_permanent_agent_and_node(
         })?;
     if grant.is_some()
         || contained
-        || agent.external_contained
+        || !is_permanent_trusted_agent(&agent)
         || node.temporary.is_some()
-        || agent.ephemeral
     {
         return Err(ApiError::Forbidden(format!(
             "temporary/guest or externally contained (receive-only) device '{}' cannot be used as a {role_label}",
@@ -616,135 +951,179 @@ async fn ensure_permanent_agent_and_node(
 }
 
 /// Resolve an explicit or default forwarding Edge Ingress `(Agent, OverlayNode)`.
+/// Accepts `None`, `Some("")`, or `Some("platform")` to select the platform's
+/// shared global forwarding pool (resolved internally to `default_edge_id`).
 async fn resolve_edge_agent_and_node(
     state: &NetworkState,
     target_tenant_id: ObjectId,
     requested_edge: Option<&str>,
     is_platform_admin: bool,
 ) -> Result<(Agent, OverlayNode), ApiError> {
-    if let Some(selector) = requested_edge.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(oid) = ObjectId::parse_str(selector) {
-            // Try as agent_id first, then as overlay node_id.
-            let agent_id = if state.fleet.agents.find_by_id(oid).await.is_ok() {
-                oid
-            } else if let Ok(node) = state.overlay_nodes.find_by_id(oid).await {
-                match node.node_ref {
-                    NodeRef::Agent { agent_id } => agent_id,
-                    _ => {
-                        return Err(ApiError::BadRequest(
-                            "edge must be an enrolled agent device".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                return Err(ApiError::NotFound(format!("edge device '{selector}' not found")));
-            };
-            let (edge_agent, edge_node) =
-                ensure_permanent_agent_and_node(state, agent_id, "edge").await?;
-            if !is_platform_admin
-                && edge_agent.tenant_id != target_tenant_id
-                && !is_default_edge_agent(state, &edge_agent)
-            {
-                return Err(ApiError::Forbidden(
-                    "edge device belongs to a different organization".to_string(),
-                ));
-            }
-            return Ok((edge_agent, edge_node));
+    let trimmed = requested_edge.map(str::trim).unwrap_or("");
+    let explicit_platform = trimmed.eq_ignore_ascii_case(PLATFORM_EDGE_SENTINEL);
+    if trimmed.is_empty() || explicit_platform {
+        // Resolve the platform default edge (`default_edge_name`) first so
+        // `None`, `""`, and `"platform"` consistently bind to the global pool.
+        if let Ok(Some(default_agent)) = resolve_default_edge_agent(state).await
+            && let Some(aid) = default_agent.id
+            && let Ok(pair) = ensure_permanent_agent_and_node(state, aid, "edge").await
+        {
+            return Ok(pair);
+        }
+        if explicit_platform {
+            return Err(ApiError::Conflict(
+                "platform global forwarding edge pool is not configured or unavailable".to_string(),
+            ));
         }
 
-        // Selector is a name or display_name.
+        // Fallback (when no platform default edge exists at all): best online
+        // eligible edge in target tenant.
         let tenant_agents = state
             .fleet
             .agents
             .list_all_active_for_tenant(target_tenant_id)
             .await?;
-        let found = tenant_agents
+        let mut ranked: Vec<(bool, bool, bool, Agent)> = tenant_agents
             .into_iter()
-            .find(|a| {
-                a.name.eq_ignore_ascii_case(selector)
-                    || agent_display_name(a).eq_ignore_ascii_case(selector)
-            });
-        let matched = match found {
-            Some(a) => Some(a),
-            None if is_platform_admin
-                || selector.eq_ignore_ascii_case(
-                    state.settings.public_ingress.default_edge_name.trim(),
-                ) =>
+            .filter(is_permanent_trusted_agent)
+            .map(|a| {
+                let is_def = is_default_edge_agent(state, &a);
+                let online = is_agent_online(state, &a);
+                let relay = a.peer_relay_policy.serve;
+                (is_def, online, relay, a)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.name.cmp(&b.3.name))
+        });
+
+        for (is_def, online, relay, agent) in ranked {
+            if !(is_def
+                || relay
+                || (online && agent.os == OsKind::Linux && agent_public_ip(&agent).is_some()))
             {
-                state
-                    .fleet
-                    .agents
-                    .list_all_active()
-                    .await?
-                    .into_iter()
-                    .find(|a| {
-                        a.name.eq_ignore_ascii_case(selector)
-                            || agent_display_name(a).eq_ignore_ascii_case(selector)
-                    })
+                continue;
             }
-            None => None,
-        };
-        let edge_agent = matched.ok_or_else(|| {
-            ApiError::NotFound(format!("edge device '{selector}' not found"))
-        })?;
-        let edge_id = edge_agent
-            .id
-            .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
-        return ensure_permanent_agent_and_node(state, edge_id, "edge").await;
-    }
-
-    // Default edge resolution: prefer default_edge_name in target tenant, then
-    // global default_edge_name, then best online eligible edge in target tenant.
-    let tenant_agents = state
-        .fleet
-        .agents
-        .list_all_active_for_tenant(target_tenant_id)
-        .await?;
-    let mut ranked: Vec<(bool, bool, bool, Agent)> = tenant_agents
-        .into_iter()
-        .filter(|a| !a.ephemeral && a.deleted_at.is_none())
-        .map(|a| {
-            let is_def = is_default_edge_agent(state, &a);
-            let online = is_agent_online(state, &a);
-            let relay = a.peer_relay_policy.serve;
-            (is_def, online, relay, a)
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.name.cmp(&b.3.name))
-    });
-
-    for (is_def, online, relay, agent) in ranked {
-        if !(is_def || relay || (online && agent.os == OsKind::Linux && agent_public_ip(&agent).is_some())) {
-            continue;
-        }
-        if let Some(aid) = agent.id
-            && let Ok(pair) = ensure_permanent_agent_and_node(state, aid, "edge").await
-        {
-            return Ok(pair);
-        }
-    }
-
-    // Fallback to global default_edge_name across active tenants (e.g. `isvoro-hk`).
-    let default_name = state.settings.public_ingress.default_edge_name.trim();
-    if !default_name.is_empty() {
-        let all_agents = state.fleet.agents.list_all_active().await?;
-        for agent in all_agents {
-            if is_default_edge_agent(state, &agent)
-                && let Some(aid) = agent.id
+            if let Some(aid) = agent.id
                 && let Ok(pair) = ensure_permanent_agent_and_node(state, aid, "edge").await
             {
                 return Ok(pair);
             }
         }
+
+        return Err(ApiError::Conflict(
+            "no eligible forwarding edge ingress node is available".to_string(),
+        ));
     }
 
-    Err(ApiError::Conflict(
-        "no eligible forwarding edge ingress node is available".to_string(),
-    ))
+    let selector = trimmed;
+    let platform_default_edge = resolve_default_edge_agent(state)
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to resolve platform default edge: {e}")))?;
+    let default_edge_name = state.settings.public_ingress.default_edge_name.trim();
+    let is_platform_member = |agent: &Agent| -> bool {
+        platform_default_edge.as_ref().is_some_and(|def| {
+            is_platform_forwarding_edge_pure(
+                agent,
+                def.tenant_id,
+                default_edge_name,
+                &state.core.platform_admins,
+            )
+        })
+    };
+
+    if let Ok(oid) = ObjectId::parse_str(selector) {
+        // Try as agent_id first, then as overlay node_id.
+        // Authorize tenant & platform-pool scope BEFORE `ensure_permanent_agent_and_node`
+        // returning a uniform 404 on mismatch so foreign device names/existence never leak.
+        let agent = if let Ok(agent) = state.fleet.agents.find_by_id(oid).await {
+            agent
+        } else if let Ok(node) = state.overlay_nodes.find_by_id(oid).await {
+            if !is_platform_admin && node.tenant_id != target_tenant_id {
+                return Err(ApiError::NotFound("Edge device not found".to_string()));
+            }
+            let agent_id = match node.node_ref {
+                NodeRef::Agent { agent_id } => agent_id,
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "edge must be an enrolled agent device".to_string(),
+                    ));
+                }
+            };
+            state
+                .fleet
+                .agents
+                .find_by_id(agent_id)
+                .await
+                .map_err(|_| ApiError::NotFound("Edge device not found".to_string()))?
+        } else {
+            return Err(ApiError::NotFound("Edge device not found".to_string()));
+        };
+
+        if agent.deleted_at.is_some()
+            || !can_select_explicit_edge_pure(
+                is_platform_admin,
+                target_tenant_id,
+                agent.tenant_id,
+                is_platform_member(&agent),
+            )
+        {
+            return Err(ApiError::NotFound("Edge device not found".to_string()));
+        }
+        let agent_id = agent
+            .id
+            .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
+        return ensure_permanent_agent_and_node(state, agent_id, "edge").await;
+    }
+
+    // Selector is a name or display_name.
+    // Non-admins may ONLY select non-platform BYO edges in `target_tenant_id`
+    // (the platform pool must be selected via `None` / `""` / `"platform"`).
+    let tenant_agents = state
+        .fleet
+        .agents
+        .list_all_active_for_tenant(target_tenant_id)
+        .await?;
+    let found = tenant_agents.into_iter().find(|a| {
+        can_select_explicit_edge_pure(
+            is_platform_admin,
+            target_tenant_id,
+            a.tenant_id,
+            is_platform_member(a),
+        ) && (a.name.eq_ignore_ascii_case(selector)
+            || agent_display_name(a).eq_ignore_ascii_case(selector))
+    });
+    let matched = match found {
+        Some(a) => Some(a),
+        None if is_platform_admin => state
+            .fleet
+            .agents
+            .list_all_active()
+            .await?
+            .into_iter()
+            .find(|a| {
+                a.name.eq_ignore_ascii_case(selector)
+                    || agent_display_name(a).eq_ignore_ascii_case(selector)
+            }),
+        None => None,
+    };
+    let edge_agent =
+        matched.ok_or_else(|| ApiError::NotFound("Edge device not found".to_string()))?;
+    if !can_select_explicit_edge_pure(
+        is_platform_admin,
+        target_tenant_id,
+        edge_agent.tenant_id,
+        is_platform_member(&edge_agent),
+    ) {
+        return Err(ApiError::NotFound("Edge device not found".to_string()));
+    }
+    let edge_id = edge_agent
+        .id
+        .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
+    ensure_permanent_agent_and_node(state, edge_id, "edge").await
 }
 
 fn build_managed_backing_service_doc(
@@ -791,18 +1170,37 @@ fn build_managed_backing_service_doc(
 async fn hydrate_routes(
     state: &NetworkState,
     routes: Vec<PublicIngressRoute>,
+    is_platform_admin: bool,
 ) -> Result<Vec<PublicIngressRouteResponse>, ApiError> {
     if routes.is_empty() {
         return Ok(Vec::new());
     }
-    let base = base_public_url(state);
     let now = now_ms_truncated();
+
+    let (default_edge_id, any_online_platform_edge) =
+        match list_platform_forwarding_edges(state).await {
+            Ok(Some((def_edge, pool))) => (
+                def_edge.id,
+                pool.iter().any(|a| is_agent_online(state, a)),
+            ),
+            Ok(None) => (None, false),
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "failed to resolve platform forwarding edges: {e}"
+                )));
+            }
+        };
 
     let mut tenant_ids: HashSet<ObjectId> = HashSet::new();
     let mut agent_ids: HashSet<ObjectId> = HashSet::new();
+    let mut visible_edge_node_ids: HashSet<ObjectId> = HashSet::new();
     for r in &routes {
         tenant_ids.insert(r.tenant_id);
-        agent_ids.insert(r.edge_agent_id);
+        let is_pool = default_edge_id == Some(r.edge_agent_id);
+        if is_platform_admin || !is_pool {
+            agent_ids.insert(r.edge_agent_id);
+            visible_edge_node_ids.insert(r.edge_node_id);
+        }
     }
 
     let mut services_by_id: HashMap<ObjectId, OverlayService> = HashMap::new();
@@ -824,12 +1222,18 @@ async fn hydrate_routes(
         .fleet
         .agents
         .list_active_by_ids(&agent_id_vec)
-        .await
-        .unwrap_or_default();
+        .await?;
     let agents_by_id: HashMap<ObjectId, Agent> = agents
         .into_iter()
         .filter_map(|a| a.id.map(|id| (id, a)))
         .collect();
+
+    let mut edge_overlay_ips: HashMap<ObjectId, String> = HashMap::new();
+    for nid in visible_edge_node_ids {
+        if let Ok(node) = state.overlay_nodes.find_by_id(nid).await {
+            edge_overlay_ips.insert(nid, node.overlay_ip);
+        }
+    }
 
     let mut out = Vec::with_capacity(routes.len());
     for route in routes {
@@ -881,8 +1285,11 @@ async fn hydrate_routes(
                 None => (String::new(), String::new(), false),
             };
 
-        let (edge_name, edge_display_name, edge_public_ip, edge_online) =
-            match agents_by_id.get(&route.edge_agent_id) {
+        let is_platform_pool = default_edge_id == Some(route.edge_agent_id);
+        let edge_agent_opt = agents_by_id.get(&route.edge_agent_id);
+        let edge_agent_tenant_id = edge_agent_opt.map(|a| a.tenant_id);
+        let (raw_edge_name, raw_edge_display_name, raw_edge_public_ip, raw_edge_online) =
+            match edge_agent_opt {
                 Some(a) => (
                     a.name.clone(),
                     agent_display_name(a),
@@ -891,8 +1298,34 @@ async fn hydrate_routes(
                 ),
                 None => (String::new(), String::new(), None, false),
             };
+        let raw_edge_overlay_ip = edge_overlay_ips
+            .get(&route.edge_node_id)
+            .cloned()
+            .unwrap_or_default();
+        let masked_edge = mask_route_edge_fields(
+            is_platform_admin,
+            is_platform_pool,
+            edge_agent_tenant_id == Some(route.tenant_id),
+            any_online_platform_edge,
+            route.edge_agent_id,
+            route.edge_node_id,
+            raw_edge_name,
+            raw_edge_display_name,
+            raw_edge_overlay_ip,
+            raw_edge_public_ip,
+            raw_edge_online,
+        );
 
-        let public_url = format!("{base}/s/{}/", route.slug);
+        let public_url = compute_route_public_url(
+            &state.settings.public_ingress,
+            &route.slug,
+            route.custom_domain.as_deref(),
+        );
+        let regional_urls = compute_regional_urls(
+            &state.settings.public_ingress,
+            &route.slug,
+            is_platform_pool,
+        );
         let custom_domain_url = route
             .custom_domain
             .as_deref()
@@ -920,12 +1353,15 @@ async fn hydrate_routes(
             target,
             vip_v4,
             listen_port,
-            edge_agent_id: route.edge_agent_id.to_hex(),
-            edge_node_id: route.edge_node_id.to_hex(),
-            edge_name,
-            edge_display_name,
-            edge_public_ip,
-            edge_online,
+            edge_agent_id: masked_edge.edge_agent_id,
+            edge_node_id: masked_edge.edge_node_id,
+            edge_name: masked_edge.edge_name,
+            edge_display_name: masked_edge.edge_display_name,
+            edge_overlay_ip: masked_edge.edge_overlay_ip,
+            edge_public_ip: masked_edge.edge_public_ip,
+            edge_online: masked_edge.edge_online,
+            is_platform_pool,
+            regional_urls,
             upstream_scheme: route.upstream_scheme,
             strip_prefix: route.strip_prefix,
             access_mode: route.access_mode,
@@ -1082,14 +1518,37 @@ pub async fn list_edges(
         (agents, admin_map, refs)
     };
 
+    let (platform_default_edge, online_platform_edge_count) =
+        match list_platform_forwarding_edges(&state).await {
+            Ok(Some((def_edge, pool))) => {
+                let online_count = pool.iter().filter(|a| is_agent_online(&state, a)).count();
+                (Some(def_edge), online_count)
+            }
+            Ok(None) => (None, 0),
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "failed to resolve platform forwarding edges: {e}"
+                )));
+            }
+        };
+    let platform_default_tenant_id = platform_default_edge.as_ref().map(|a| a.tenant_id);
+    let default_edge_name = state.settings.public_ingress.default_edge_name.trim();
+
     let mut temp_by_tenant: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
     let mut edges = Vec::new();
     let mut devices = Vec::new();
     let mut seen_edge_ids = HashSet::new();
 
+    // Always advertise the logical `"platform"` global forwarding pool entry
+    // whenever a platform default edge exists (with zero admin node details!).
+    let has_platform_pool = platform_default_edge.is_some();
+    if has_platform_pool {
+        edges.push(build_platform_pool_edge_entry(online_platform_edge_count));
+    }
+
     for agent in &agents {
         let Some(agent_id) = agent.id else { continue };
-        if agent.ephemeral || agent.external_contained || agent.deleted_at.is_some() {
+        if !is_permanent_trusted_agent(agent) {
             continue;
         }
         let temp_set = if let Some(existing) = temp_by_tenant.get(&agent.tenant_id) {
@@ -1133,9 +1592,21 @@ pub async fn list_edges(
         let Some(node_id) = node.id else { continue };
         let online = is_agent_online(&state, agent);
         let disp = agent_display_name(agent);
-        let is_default = is_default_edge_agent(&state, agent);
+        let is_platform_member = platform_default_tenant_id.is_some_and(|tid| {
+            is_platform_forwarding_edge_pure(
+                agent,
+                tid,
+                default_edge_name,
+                &state.core.platform_admins,
+            )
+        });
 
-        if is_eligible_edge_candidate(&state, agent, online, &referenced_edges)
+        // Non-admin callers NEVER receive platform/admin edge node identities,
+        // hostnames, overlay IPs, or public IPs — they see only the logical
+        // `"platform"` entry plus their own tenant's BYO edges.
+        let allow_individual_edge = is_padmin || !is_platform_member;
+        if allow_individual_edge
+            && is_eligible_edge_candidate(&state, agent, online, &referenced_edges)
             && seen_edge_ids.insert(agent_id)
         {
             edges.push(EdgeCandidateResponse {
@@ -1146,7 +1617,9 @@ pub async fn list_edges(
                 overlay_ip: node.overlay_ip.clone(),
                 public_ip: agent_public_ip(agent),
                 online,
-                is_default,
+                is_default: !has_platform_pool && is_default_edge_agent(&state, agent),
+                is_platform_pool: false,
+                edge_count: u32::from(online),
             });
         }
 
@@ -1171,51 +1644,25 @@ pub async fn list_edges(
         }
     }
 
-    // If a tenant-scoped view has no default edge yet, surface the configured
-    // global default edge (e.g. `isvoro-hk`) when online.
-    if !edges.iter().any(|e| e.is_default) {
-        let default_name = state.settings.public_ingress.default_edge_name.trim();
-        if !default_name.is_empty()
-            && let Ok(all_agents) = state.fleet.agents.list_all_active().await
-        {
-            for agent in all_agents {
-                if is_default_edge_agent(&state, &agent)
-                    && !agent.external_contained
-                    && let Some(aid) = agent.id
-                    && seen_edge_ids.insert(aid)
-                    && let Ok(Some(node)) = state
-                        .overlay_nodes
-                        .find_live_by_agent(agent.tenant_id, aid)
-                        .await
-                    && node.temporary.is_none()
-                    && let Some(nid) = node.id
-                {
-                    edges.push(EdgeCandidateResponse {
-                        agent_id: aid.to_hex(),
-                        node_id: nid.to_hex(),
-                        name: agent.name.clone(),
-                        display_name: agent_display_name(&agent),
-                        overlay_ip: node.overlay_ip,
-                        public_ip: agent_public_ip(&agent),
-                        online: is_agent_online(&state, &agent),
-                        is_default: true,
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
     edges.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
+        b.is_platform_pool
+            .cmp(&a.is_platform_pool)
+            .then_with(|| b.is_default.cmp(&a.is_default))
             .then_with(|| b.online.cmp(&a.online))
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
     });
     devices.sort_by(|a, b| {
         b.online
             .cmp(&a.online)
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
     });
 
     let default_edge_agent_id = edges
@@ -1227,6 +1674,9 @@ pub async fn list_edges(
 
     Ok(Json(PublicIngressEdgesResponse {
         base_public_url: base_public_url(&state),
+        base_domain: state.settings.public_ingress.normalized_base_domain(),
+        public_port: state.settings.public_ingress.public_port,
+        region_subdomains: state.settings.public_ingress.parsed_region_subdomains(),
         default_edge_agent_id,
         edges,
         devices,
@@ -1322,7 +1772,7 @@ pub async fn list_routes(
         combined
     };
 
-    let routes = hydrate_routes(&state, raw_routes).await?;
+    let routes = hydrate_routes(&state, raw_routes, is_padmin).await?;
     Ok(Json(PublicIngressRoutesResponse {
         base_public_url: base_public_url(&state),
         routes,
@@ -1335,15 +1785,21 @@ pub async fn create_route(
     auth: AuthUser,
     headers: HeaderMap,
     Json(body): Json<CreatePublicIngressRequest>,
-) -> Result<Json<PublicIngressRouteResponse>, ApiError> {
+) -> Result<Json<PublicIngressRouteResponse>, PublicIngressError> {
     let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
-    let slug = validate_ingress_slug(body.slug.trim()).map_err(ApiError::BadRequest)?;
-    let custom_domain = normalize_optional_domain(body.custom_domain.as_deref())?;
+    let slug = validate_ingress_slug_with_settings(&body.slug, &state.settings.public_ingress)?;
+    let custom_domain = normalize_optional_domain(
+        body.custom_domain.as_deref(),
+        &state.settings.public_ingress,
+        Some(&state.settings.app.frontend_url),
+        is_padmin,
+    )?;
     let ip_allowlist = validate_ip_allowlist(&body.ip_allowlist).map_err(ApiError::BadRequest)?;
     if body.rate_limit_rpm > MAX_RATE_LIMIT_RPM {
         return Err(ApiError::BadRequest(format!(
             "rate_limit_rpm must be <= {MAX_RATE_LIMIT_RPM}"
-        )));
+        ))
+        .into());
     }
     let validated_target = validate_service_target_for_proto(ServiceProto::Tcp, &body.target)
         .map_err(ApiError::BadRequest)?;
@@ -1353,7 +1809,8 @@ pub async fn create_route(
     if listen_port == 0 {
         return Err(ApiError::BadRequest(
             "listen_port must be between 1 and 65535".to_string(),
-        ));
+        )
+        .into());
     }
 
     let password_hash = match body.access_mode {
@@ -1393,7 +1850,8 @@ pub async fn create_route(
         if parsed != tenant_id {
             return Err(ApiError::BadRequest(
                 "tenant_id does not match target device's organization".to_string(),
-            ));
+            )
+            .into());
         }
     }
 
@@ -1412,12 +1870,14 @@ pub async fn create_route(
         return Err(ApiError::Forbidden(
             "only organization administrators can expose services on another member's device"
                 .to_string(),
-        ));
+        )
+        .into());
     }
     if matches!(validated_target, ServiceTargetModel::Lan { .. }) && !is_admin {
         return Err(ApiError::Forbidden(
             "LAN service exposure requires organization administrator permissions".to_string(),
-        ));
+        )
+        .into());
     }
     check_gateway_service_support(
         &target_node.name,
@@ -1425,18 +1885,29 @@ pub async fn create_route(
     )
     .map_err(ApiError::BadRequest)?;
 
+    // Enforce per-tenant active Public Ingress route quota for non-admin tenants.
+    let max_routes = state.settings.public_ingress.max_routes_per_tenant;
+    let new_route_is_active = body.enabled && expires_at.is_none_or(|exp| exp > now);
+    if !is_padmin && max_routes > 0 && new_route_is_active {
+        let existing_count = state.public_ingress.count_by_tenant(tenant_id).await?;
+        check_tenant_route_quota(is_padmin, existing_count, max_routes)
+            .map_err(PublicIngressError::TooManyRequests)?;
+    }
+
     // Reject duplicate slug/domain upfront before allocating a VIP.
     if state.public_ingress.find_by_slug(&slug).await?.is_some() {
         return Err(ApiError::Conflict(format!(
             "Public ingress slug '{slug}' is already in use"
-        )));
+        ))
+        .into());
     }
     if let Some(ref domain) = custom_domain
         && state.public_ingress.find_by_domain(domain).await?.is_some()
     {
         return Err(ApiError::Conflict(format!(
             "Custom domain '{domain}' is already in use"
-        )));
+        ))
+        .into());
     }
 
     let (edge_agent, edge_node) = resolve_edge_agent_and_node(
@@ -1446,7 +1917,7 @@ pub async fn create_route(
         is_padmin,
     )
     .await?;
-    validate_edge_and_domain_consistency(&state, &edge_agent, custom_domain.as_deref())?;
+    validate_edge_and_domain_consistency(&state, &edge_agent, custom_domain.as_deref(), is_padmin)?;
     let edge_agent_id = edge_agent
         .id
         .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
@@ -1486,7 +1957,7 @@ pub async fn create_route(
         Ok(doc) => doc,
         Err(err) => {
             vip_guard.release_now().await;
-            return Err(err);
+            return Err(err.into());
         }
     };
 
@@ -1525,7 +1996,19 @@ pub async fn create_route(
             return Err(map_pg_err(e).into());
         }
     };
-    let write_res: Result<PublicIngressRoute, ApiError> = async {
+    let write_res: Result<PublicIngressRoute, PublicIngressError> = async {
+        if !is_padmin && max_routes > 0 && new_route_is_active {
+            state
+                .public_ingress
+                .lock_tenant_quota_tx(&mut tx, tenant_id)
+                .await?;
+            let existing_count = state
+                .public_ingress
+                .count_by_tenant_tx(&mut tx, tenant_id)
+                .await?;
+            check_tenant_route_quota(is_padmin, existing_count, max_routes)
+                .map_err(PublicIngressError::TooManyRequests)?;
+        }
         state.overlay_services.insert_tx(&mut tx, &svc_doc).await?;
         let created = state
             .public_ingress
@@ -1548,7 +2031,7 @@ pub async fn create_route(
                 } else {
                     vip_guard.disarm();
                 }
-                return Err(map_duplicate_ingress_err(map_pg_err(e)));
+                return Err(map_duplicate_ingress_err(map_pg_err(e)).into());
             }
         },
         Err(err) => {
@@ -1562,7 +2045,7 @@ pub async fn create_route(
     broadcast_service_map_for_tenant(&state, tenant_id).await;
     broadcast_public_ingress_map_for_edge(&state, edge_agent_id).await;
 
-    let mut hydrated = hydrate_routes(&state, vec![created]).await?;
+    let mut hydrated = hydrate_routes(&state, vec![created], is_padmin).await?;
     let resp = hydrated
         .pop()
         .ok_or_else(|| ApiError::Internal("failed to hydrate created route".to_string()))?;
@@ -1575,7 +2058,7 @@ pub async fn update_route(
     auth: AuthUser,
     Path(raw_id): Path<String>,
     Json(body): Json<UpdatePublicIngressRequest>,
-) -> Result<Json<PublicIngressRouteResponse>, ApiError> {
+) -> Result<Json<PublicIngressRouteResponse>, PublicIngressError> {
     let route_id = ObjectId::parse_str(raw_id.trim())
         .map_err(|_| ApiError::BadRequest("Invalid route id".to_string()))?;
     let mut route = state
@@ -1585,31 +2068,40 @@ pub async fn update_route(
         .ok_or_else(|| ApiError::NotFound("Public ingress route not found".to_string()))?;
 
     let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
-    let wants_lan = body
-        .target
-        .as_ref()
-        .is_some_and(|t| matches!(t, ServiceTargetModel::Lan { .. }));
+    // Load existing backing OverlayService BEFORE authorization so a non-admin
+    // device owner cannot weaken `access_mode`/`ip_allowlist` on an admin-created
+    // `Lan` route simply by omitting `target`.
+    let existing_svc = state
+        .overlay_services
+        .find_by_id(route.tenant_id, route.service_id)
+        .await?;
+    let wants_lan = route_patch_requires_lan_admin(body.target.as_ref(), existing_svc.as_ref());
     authorize_route_mutation(&state, &auth, &route, wants_lan).await?;
 
     let expected_revision = resolve_expected_revision(body.expected_revision, route.revision)?;
 
     let old_edge_agent_id = route.edge_agent_id;
     let now = now_ms_truncated();
+    let was_active = route.is_active_at(now);
 
     if let Some(dn) = body.display_name {
         let trimmed = dn.trim();
         if trimmed.is_empty() {
-            return Err(ApiError::BadRequest(
-                "display_name cannot be empty".to_string(),
-            ));
+            return Err(ApiError::BadRequest("display_name cannot be empty".to_string()).into());
         }
         route.display_name = trimmed.to_string();
     }
     if let Some(raw_slug) = body.slug {
-        route.slug = validate_ingress_slug(raw_slug.trim()).map_err(ApiError::BadRequest)?;
+        route.slug =
+            validate_ingress_slug_with_settings(&raw_slug, &state.settings.public_ingress)?;
     }
     if let Some(domain_opt) = body.custom_domain {
-        route.custom_domain = normalize_optional_domain(domain_opt.as_deref())?;
+        route.custom_domain = normalize_optional_domain(
+            domain_opt.as_deref(),
+            &state.settings.public_ingress,
+            Some(&state.settings.app.frontend_url),
+            is_padmin,
+        )?;
     }
     let mut resolved_edge_agent: Option<Agent> = None;
     if let Some(ref edge_sel) = body.edge_agent_id {
@@ -1646,7 +2138,7 @@ pub async fn update_route(
                     other => other.into(),
                 })?,
         };
-        validate_edge_and_domain_consistency(&state, &edge_agent, None)?;
+        validate_edge_and_domain_consistency(&state, &edge_agent, None, is_padmin)?;
     }
     if let Some(scheme) = body.upstream_scheme {
         route.upstream_scheme = scheme;
@@ -1661,7 +2153,8 @@ pub async fn update_route(
         if rpm > MAX_RATE_LIMIT_RPM {
             return Err(ApiError::BadRequest(format!(
                 "rate_limit_rpm must be <= {MAX_RATE_LIMIT_RPM}"
-            )));
+            ))
+            .into());
         }
         route.rate_limit_rpm = rpm;
     }
@@ -1679,7 +2172,8 @@ pub async fn update_route(
             if route.password_hash.is_none() {
                 return Err(ApiError::BadRequest(
                     "password is required when access_mode is 'password'".to_string(),
-                ));
+                )
+                .into());
             }
         }
         IngressAccessMode::Public | IngressAccessMode::Account => {
@@ -1692,6 +2186,11 @@ pub async fn update_route(
     } else if body.expires_at.is_some() || body.expires_in_secs.is_some() {
         route.expires_at = resolve_expires_at(now, body.expires_at, body.expires_in_secs)?;
     }
+
+    let will_be_active = route.is_active_at(now);
+    let max_routes = state.settings.public_ingress.max_routes_per_tenant;
+    let needs_quota_check =
+        !is_padmin && max_routes > 0 && route_consumes_quota_slot(was_active, will_be_active);
 
     // Validate service target / port updates BEFORE opening the DB transaction.
     let validated_target = match body.target {
@@ -1706,7 +2205,8 @@ pub async fn update_route(
     {
         return Err(ApiError::BadRequest(
             "listen_port must be between 1 and 65535".to_string(),
-        ));
+        )
+        .into());
     }
 
     let mut tx = state
@@ -1717,7 +2217,19 @@ pub async fn update_route(
         .await
         .map_err(map_pg_err)?;
 
-    let write_res: Result<PublicIngressRoute, ApiError> = async {
+    let write_res: Result<PublicIngressRoute, PublicIngressError> = async {
+        if needs_quota_check {
+            state
+                .public_ingress
+                .lock_tenant_quota_tx(&mut tx, route.tenant_id)
+                .await?;
+            let existing_count = state
+                .public_ingress
+                .count_by_tenant_tx(&mut tx, route.tenant_id)
+                .await?;
+            check_tenant_route_quota(is_padmin, existing_count, max_routes)
+                .map_err(PublicIngressError::TooManyRequests)?;
+        }
         if validated_target.is_some() || body.listen_port.is_some() {
             let svc = state
                 .overlay_services
@@ -1730,7 +2242,8 @@ pub async fn update_route(
                 return Err(ApiError::Conflict(
                     "linked overlay service is not managed by public ingress; update the private service directly"
                         .to_string(),
-                ));
+                )
+                .into());
             }
             let next_port = body.listen_port.unwrap_or(svc.listen_port);
             let mut next_backends = svc.backends.clone();
@@ -1796,7 +2309,7 @@ pub async fn update_route(
         broadcast_public_ingress_map_for_edge(&state, old_edge_agent_id).await;
     }
 
-    let mut hydrated = hydrate_routes(&state, vec![updated]).await?;
+    let mut hydrated = hydrate_routes(&state, vec![updated], is_padmin).await?;
     let resp = hydrated
         .pop()
         .ok_or_else(|| ApiError::Internal("failed to hydrate updated route".to_string()))?;
@@ -1903,33 +2416,40 @@ pub async fn expose_self_public_ingress(
     State(state): State<NetworkState>,
     headers: HeaderMap,
     Json(body): Json<AgentSelfPublicIngressRequest>,
-) -> Result<Json<PublicIngressRouteResponse>, ApiError> {
+) -> Result<Json<PublicIngressRouteResponse>, PublicIngressError> {
     let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, &headers).await?;
     let (target_agent, target_node) =
         ensure_permanent_agent_and_node(&state, auth_agent.agent_id, "target").await?;
     let tenant_id = auth_agent.tenant_id;
 
+    let is_padmin = guards::is_platform_admin(&state.core, target_agent.owner_user_id);
     let perms = state
         .tenants
         .get_member_permissions(tenant_id, target_agent.owner_user_id)
         .await?;
-    let owner_is_admin = permissions::has(perms, permissions::MANAGE_AGENTS)
-        || guards::is_platform_admin(&state.core, target_agent.owner_user_id);
+    let owner_is_admin = permissions::has(perms, permissions::MANAGE_AGENTS) || is_padmin;
 
-    let slug = validate_ingress_slug(body.slug.trim()).map_err(ApiError::BadRequest)?;
-    let custom_domain = normalize_optional_domain(body.custom_domain.as_deref())?;
+    let slug = validate_ingress_slug_with_settings(&body.slug, &state.settings.public_ingress)?;
+    let custom_domain = normalize_optional_domain(
+        body.custom_domain.as_deref(),
+        &state.settings.public_ingress,
+        Some(&state.settings.app.frontend_url),
+        is_padmin,
+    )?;
     let ip_allowlist = validate_ip_allowlist(&body.ip_allowlist).map_err(ApiError::BadRequest)?;
     if body.rate_limit_rpm > MAX_RATE_LIMIT_RPM {
         return Err(ApiError::BadRequest(format!(
             "rate_limit_rpm must be <= {MAX_RATE_LIMIT_RPM}"
-        )));
+        ))
+        .into());
     }
     let validated_target = validate_service_target_for_proto(ServiceProto::Tcp, &body.target)
         .map_err(ApiError::BadRequest)?;
     if matches!(validated_target, ServiceTargetModel::Lan { .. }) && !owner_is_admin {
         return Err(ApiError::Forbidden(
             "LAN service exposure requires organization administrator permissions".to_string(),
-        ));
+        )
+        .into());
     }
     check_gateway_service_support(
         &target_node.name,
@@ -1943,7 +2463,8 @@ pub async fn expose_self_public_ingress(
     if listen_port == 0 {
         return Err(ApiError::BadRequest(
             "listen_port must be between 1 and 65535".to_string(),
-        ));
+        )
+        .into());
     }
 
     let now = now_ms_truncated();
@@ -1952,10 +2473,10 @@ pub async fn expose_self_public_ingress(
         &state,
         tenant_id,
         body.edge.as_deref(),
-        guards::is_platform_admin(&state.core, target_agent.owner_user_id),
+        is_padmin,
     )
     .await?;
-    validate_edge_and_domain_consistency(&state, &edge_agent, custom_domain.as_deref())?;
+    validate_edge_and_domain_consistency(&state, &edge_agent, custom_domain.as_deref(), is_padmin)?;
     let edge_agent_id = edge_agent
         .id
         .ok_or_else(|| ApiError::Internal("edge agent missing _id".to_string()))?;
@@ -1978,7 +2499,8 @@ pub async fn expose_self_public_ingress(
         if existing.tenant_id != tenant_id {
             return Err(ApiError::Conflict(format!(
                 "Public ingress slug '{slug}' is already in use"
-            )));
+            ))
+            .into());
         }
         let existing_route_id = existing
             .id
@@ -1995,10 +2517,28 @@ pub async fn expose_self_public_ingress(
                     .iter()
                     .any(|b| b.gateway_agent_id == auth_agent.agent_id)
             });
+        if !owner_is_admin && route_patch_requires_lan_admin(None, existing_svc.as_ref()) {
+            return Err(ApiError::Forbidden(
+                "LAN service exposure requires organization administrator permissions".to_string(),
+            )
+            .into());
+        }
         if !caller_owns_route {
             return Err(ApiError::Conflict(format!(
                 "Public ingress slug '{slug}' is already owned by another member"
-            )));
+            ))
+            .into());
+        }
+
+        let max_routes = state.settings.public_ingress.max_routes_per_tenant;
+        let was_active = existing.is_active_at(now);
+        let will_be_active = expires_at.is_none_or(|exp| exp > now);
+        let needs_quota_check =
+            !is_padmin && max_routes > 0 && route_consumes_quota_slot(was_active, will_be_active);
+        if needs_quota_check {
+            let existing_count = state.public_ingress.count_by_tenant(tenant_id).await?;
+            check_tenant_route_quota(is_padmin, existing_count, max_routes)
+                .map_err(PublicIngressError::TooManyRequests)?;
         }
 
         // Validate password / access_mode BEFORE any VIP allocation or DB write.
@@ -2011,7 +2551,8 @@ pub async fn expose_self_public_ingress(
                 if next_password_hash.is_none() {
                     return Err(ApiError::BadRequest(
                         "password is required when access_mode is 'password'".to_string(),
-                    ));
+                    )
+                    .into());
                 }
             }
             IngressAccessMode::Public | IngressAccessMode::Account => {
@@ -2066,7 +2607,7 @@ pub async fn expose_self_public_ingress(
                 Ok(doc) => doc,
                 Err(err) => {
                     guard.release_now().await;
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             existing.service_id = new_svc_id;
@@ -2083,7 +2624,19 @@ pub async fn expose_self_public_ingress(
             }
         };
 
-        let write_res: Result<PublicIngressRoute, ApiError> = async {
+        let write_res: Result<PublicIngressRoute, PublicIngressError> = async {
+            if needs_quota_check {
+                state
+                    .public_ingress
+                    .lock_tenant_quota_tx(&mut tx, tenant_id)
+                    .await?;
+                let existing_count = state
+                    .public_ingress
+                    .count_by_tenant_tx(&mut tx, tenant_id)
+                    .await?;
+                check_tenant_route_quota(is_padmin, existing_count, max_routes)
+                    .map_err(PublicIngressError::TooManyRequests)?;
+            }
             if let Some(svc) = managed_svc_to_update {
                 let sid = svc
                     .id
@@ -2146,7 +2699,7 @@ pub async fn expose_self_public_ingress(
                             guard.disarm();
                         }
                     }
-                    return Err(map_duplicate_ingress_err(map_pg_err(e)));
+                    return Err(map_duplicate_ingress_err(map_pg_err(e)).into());
                 }
             },
             Err(err) => {
@@ -2165,7 +2718,7 @@ pub async fn expose_self_public_ingress(
             broadcast_public_ingress_map_for_edge(&state, old_edge_agent_id).await;
         }
 
-        let mut hydrated = hydrate_routes(&state, vec![updated]).await?;
+        let mut hydrated = hydrate_routes(&state, vec![updated], is_padmin).await?;
         let resp = hydrated
             .pop()
             .ok_or_else(|| ApiError::Internal("failed to hydrate updated route".to_string()))?;
@@ -2174,6 +2727,13 @@ pub async fn expose_self_public_ingress(
 
     // Create new route + dedicated immutable `ing-<route_id>` OverlayService
     // (`ingress_managed = true`). Never touch any user service by `service_name`.
+    let max_routes = state.settings.public_ingress.max_routes_per_tenant;
+    if !is_padmin && max_routes > 0 {
+        let existing_count = state.public_ingress.count_by_tenant(tenant_id).await?;
+        check_tenant_route_quota(is_padmin, existing_count, max_routes)
+            .map_err(PublicIngressError::TooManyRequests)?;
+    }
+
     let password_hash = match body.access_mode {
         IngressAccessMode::Password => {
             let pw = body
@@ -2195,7 +2755,8 @@ pub async fn expose_self_public_ingress(
     {
         return Err(ApiError::Conflict(format!(
             "Custom domain '{domain}' is already in use"
-        )));
+        ))
+        .into());
     }
 
     let route_id = ObjectId::new();
@@ -2222,7 +2783,7 @@ pub async fn expose_self_public_ingress(
         Ok(doc) => doc,
         Err(err) => {
             vip_guard.release_now().await;
-            return Err(err);
+            return Err(err.into());
         }
     };
 
@@ -2261,7 +2822,19 @@ pub async fn expose_self_public_ingress(
             return Err(map_pg_err(e).into());
         }
     };
-    let write_res: Result<PublicIngressRoute, ApiError> = async {
+    let write_res: Result<PublicIngressRoute, PublicIngressError> = async {
+        if !is_padmin && max_routes > 0 {
+            state
+                .public_ingress
+                .lock_tenant_quota_tx(&mut tx, tenant_id)
+                .await?;
+            let existing_count = state
+                .public_ingress
+                .count_by_tenant_tx(&mut tx, tenant_id)
+                .await?;
+            check_tenant_route_quota(is_padmin, existing_count, max_routes)
+                .map_err(PublicIngressError::TooManyRequests)?;
+        }
         state.overlay_services.insert_tx(&mut tx, &svc_doc).await?;
         let created = state
             .public_ingress
@@ -2284,7 +2857,7 @@ pub async fn expose_self_public_ingress(
                 } else {
                     vip_guard.disarm();
                 }
-                return Err(map_duplicate_ingress_err(map_pg_err(e)));
+                return Err(map_duplicate_ingress_err(map_pg_err(e)).into());
             }
         },
         Err(err) => {
@@ -2298,7 +2871,7 @@ pub async fn expose_self_public_ingress(
     broadcast_service_map_for_tenant(&state, tenant_id).await;
     broadcast_public_ingress_map_for_edge(&state, edge_agent_id).await;
 
-    let mut hydrated = hydrate_routes(&state, vec![created]).await?;
+    let mut hydrated = hydrate_routes(&state, vec![created], is_padmin).await?;
     let resp = hydrated
         .pop()
         .ok_or_else(|| ApiError::Internal("failed to hydrate created route".to_string()))?;
@@ -2313,11 +2886,13 @@ mod public_ingress_route_tests {
     fn multi_edge_consistency_requires_custom_domain_for_non_default_edge() {
         // Default edge allows path-based /s/<slug>/ links without a custom domain.
         assert!(
-            validate_edge_and_domain_consistency_pure(true, "isvoro-hk", "isvoro-hk", None).is_ok()
+            validate_edge_and_domain_consistency_pure(true, false, "isvoro-hk", "isvoro-hk", None)
+                .is_ok()
         );
         // Non-default edge WITH custom domain is allowed.
         assert!(
             validate_edge_and_domain_consistency_pure(
+                false,
                 false,
                 "isvoro-hk",
                 "edge-eu",
@@ -2325,11 +2900,20 @@ mod public_ingress_route_tests {
             )
             .is_ok()
         );
-        // Non-default edge WITHOUT custom domain MUST be rejected with clear guidance.
-        let err = validate_edge_and_domain_consistency_pure(false, "isvoro-hk", "edge-eu", None)
-            .unwrap_err();
-        assert!(err.contains("isvoro-hk"), "{err}");
-        assert!(err.contains("custom_domain"), "{err}");
+        // Non-default edge WITHOUT custom domain for platform admin includes default edge name.
+        let admin_err =
+            validate_edge_and_domain_consistency_pure(false, true, "isvoro-hk", "edge-eu", None)
+                .unwrap_err();
+        assert!(admin_err.contains("isvoro-hk"), "{admin_err}");
+        assert!(admin_err.contains("custom_domain"), "{admin_err}");
+
+        // Non-default edge WITHOUT custom domain for non-admin MUST NOT leak `isvoro-hk`!
+        let user_err =
+            validate_edge_and_domain_consistency_pure(false, false, "isvoro-hk", "edge-eu", None)
+                .unwrap_err();
+        assert!(!user_err.contains("isvoro-hk"), "{user_err}");
+        assert!(user_err.contains("Platform Global Forwarding"), "{user_err}");
+        assert!(user_err.contains("custom_domain"), "{user_err}");
     }
 
     #[test]
@@ -2358,5 +2942,314 @@ mod public_ingress_route_tests {
                 .expect("with expected_revision");
         assert_eq!(with.expected_revision, Some(7));
         assert_eq!(with.enabled, Some(true));
+    }
+
+    #[test]
+    fn tenant_privacy_masking_and_platform_pool_entry_leak_zero_admin_details() {
+        let pool_entry = build_platform_pool_edge_entry(3);
+        assert_eq!(pool_entry.agent_id, "platform");
+        assert_eq!(pool_entry.node_id, "platform");
+        assert_eq!(pool_entry.name, "platform");
+        assert_eq!(pool_entry.display_name, "Platform Global Forwarding");
+        assert_eq!(pool_entry.overlay_ip, "");
+        assert_eq!(pool_entry.public_ip, None);
+        assert!(pool_entry.online);
+        assert!(pool_entry.is_default);
+        assert!(pool_entry.is_platform_pool);
+        assert_eq!(pool_entry.edge_count, 3);
+
+        let offline_pool = build_platform_pool_edge_entry(0);
+        assert!(!offline_pool.online);
+        assert_eq!(offline_pool.edge_count, 0);
+
+        let admin_edge_id = ObjectId::new();
+        let admin_node_id = ObjectId::new();
+
+        // Non-admin caller on a platform-pool route sees ZERO admin infrastructure.
+        let masked = mask_route_edge_fields(
+            false,
+            true,
+            false,
+            true,
+            admin_edge_id,
+            admin_node_id,
+            "isvoro-hk".into(),
+            "Isvoro HK Edge".into(),
+            "100.64.0.1".into(),
+            Some("203.0.113.10".into()),
+            false,
+        );
+        assert_eq!(masked.edge_agent_id, "platform");
+        assert_eq!(masked.edge_node_id, "platform");
+        assert_eq!(masked.edge_name, "Platform Global Forwarding");
+        assert_eq!(masked.edge_display_name, "Platform Global Forwarding");
+        assert_eq!(masked.edge_overlay_ip, "");
+        assert_eq!(masked.edge_public_ip, None);
+        assert!(masked.edge_online);
+
+        // Non-admin caller on a non-pool route bound to a FOREIGN tenant's edge
+        // MUST ALSO be masked so foreign edge details never leak!
+        let foreign_masked = mask_route_edge_fields(
+            false,
+            false,
+            false,
+            true,
+            admin_edge_id,
+            admin_node_id,
+            "edge-jp".into(),
+            "JP Edge".into(),
+            "100.64.0.9".into(),
+            Some("203.0.113.99".into()),
+            true,
+        );
+        assert_eq!(foreign_masked.edge_agent_id, "platform");
+        assert_eq!(foreign_masked.edge_node_id, "platform");
+        assert_eq!(foreign_masked.edge_name, "Platform Global Forwarding");
+        assert_eq!(foreign_masked.edge_overlay_ip, "");
+        assert_eq!(foreign_masked.edge_public_ip, None);
+        assert!(!foreign_masked.edge_online);
+
+        // Platform admin sees real edge details.
+        let admin_view = mask_route_edge_fields(
+            true,
+            true,
+            false,
+            true,
+            admin_edge_id,
+            admin_node_id,
+            "isvoro-hk".into(),
+            "Isvoro HK Edge".into(),
+            "100.64.0.1".into(),
+            Some("203.0.113.10".into()),
+            true,
+        );
+        assert_eq!(admin_view.edge_agent_id, admin_edge_id.to_hex());
+        assert_eq!(admin_view.edge_name, "isvoro-hk");
+        assert_eq!(admin_view.edge_overlay_ip, "100.64.0.1");
+        assert_eq!(admin_view.edge_public_ip.as_deref(), Some("203.0.113.10"));
+
+        // Non-admin caller on their own BYO edge sees their own edge details.
+        let byo_id = ObjectId::new();
+        let byo_nid = ObjectId::new();
+        let byo_view = mask_route_edge_fields(
+            false,
+            false,
+            true,
+            true,
+            byo_id,
+            byo_nid,
+            "my-vps".into(),
+            "My VPS".into(),
+            "100.65.1.5".into(),
+            Some("198.51.100.8".into()),
+            true,
+        );
+        assert_eq!(byo_view.edge_agent_id, byo_id.to_hex());
+        assert_eq!(byo_view.edge_name, "my-vps");
+        assert_eq!(byo_view.edge_overlay_ip, "100.65.1.5");
+    }
+
+    #[test]
+    fn route_url_precedence_and_regional_urls() {
+        let mut settings = PublicIngressSettings::default();
+        settings.base_public_url = "https://www.itachi.fans/meshharbor".to_string();
+        settings.base_domain = None;
+        assert_eq!(
+            compute_route_public_url(&settings, "demo", None),
+            "https://www.itachi.fans/meshharbor/s/demo/"
+        );
+        assert!(compute_regional_urls(&settings, "demo", true).is_empty());
+
+        settings.base_domain = Some("s.itachi.fans".to_string());
+        settings.public_port = 2083;
+        settings.region_subdomains = Some("cn,hk,us".to_string());
+        assert_eq!(
+            compute_route_public_url(&settings, "demo", None),
+            "https://demo.s.itachi.fans:2083/"
+        );
+        assert_eq!(
+            compute_route_public_url(&settings, "demo", Some("app.example.com")),
+            "https://app.example.com/"
+        );
+
+        let regional = compute_regional_urls(&settings, "demo", true);
+        assert_eq!(
+            regional,
+            vec![
+                PublicIngressRegionalUrl {
+                    region: "cn".into(),
+                    url: "https://demo.cn.s.itachi.fans:2083/".into(),
+                },
+                PublicIngressRegionalUrl {
+                    region: "hk".into(),
+                    url: "https://demo.hk.s.itachi.fans:2083/".into(),
+                },
+                PublicIngressRegionalUrl {
+                    region: "us".into(),
+                    url: "https://demo.us.s.itachi.fans:2083/".into(),
+                },
+            ]
+        );
+        assert!(compute_regional_urls(&settings, "demo", false).is_empty());
+    }
+
+    #[test]
+    fn tenant_quota_and_expanded_reserved_slugs_enforced() {
+        assert!(check_tenant_route_quota(false, 19, 20).is_ok());
+        assert!(check_tenant_route_quota(false, 20, 20).is_err());
+        assert!(check_tenant_route_quota(false, 25, 20).is_err());
+        // Platform admin always exempt; max == 0 disables limit.
+        assert!(check_tenant_route_quota(true, 100, 20).is_ok());
+        assert!(check_tenant_route_quota(false, 100, 0).is_ok());
+
+        for reserved in [
+            "cn", "hk", "sg", "jp", "us", "au", "eu", "edge", "relay", "platform", "ingress",
+            "console", "dashboard", "portal",
+        ] {
+            assert!(
+                validate_ingress_slug(reserved).is_err(),
+                "reserved slug {reserved:?} must be rejected"
+            );
+        }
+
+        // Dynamic region_subdomains reservation (Codex #8).
+        let mut settings = PublicIngressSettings::default();
+        settings.region_subdomains = Some("cn,hk,tw,kr,in".to_string());
+        for dynamic_region in ["tw", "kr", "in"] {
+            assert!(
+                validate_ingress_slug_with_settings(dynamic_region, &settings).is_err(),
+                "dynamic region slug {dynamic_region:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            validate_ingress_slug_with_settings("my-demo", &settings).unwrap(),
+            "my-demo"
+        );
+
+        // Active-route quota transition check (H4 + Codex #7).
+        assert!(route_consumes_quota_slot(false, true));
+        assert!(!route_consumes_quota_slot(true, true));
+        assert!(!route_consumes_quota_slot(true, false));
+        assert!(!route_consumes_quota_slot(false, false));
+    }
+
+    #[test]
+    fn custom_domain_validation_blocks_platform_and_cross_tenant_hijacking() {
+        let mut settings = PublicIngressSettings::default();
+        settings.base_domain = Some("s.itachi.fans".to_string());
+        settings.base_public_url = "https://www.itachi.fans/meshharbor".to_string();
+        let frontend = Some("https://panel.itachi.fans");
+
+        // ALWAYS blocked for ALL callers (including platform admins!):
+        for always_blocked in [
+            "s.itachi.fans",
+            "victim.s.itachi.fans",
+            "victim.cn.s.itachi.fans",
+            "isvoro-hk.edge.s.itachi.fans",
+            "www.itachi.fans",
+            "panel.itachi.fans",
+        ] {
+            assert!(
+                normalize_optional_domain(Some(always_blocked), &settings, frontend, false)
+                    .is_err(),
+                "non-admin must be blocked from {always_blocked:?}"
+            );
+            assert!(
+                normalize_optional_domain(Some(always_blocked), &settings, frontend, true).is_err(),
+                "even platform admin must be blocked from {always_blocked:?}"
+            );
+        }
+
+        // Parent domain & sibling subdomains blocked for non-admins, allowed for platform admins:
+        for parent_scope in ["itachi.fans", "jupyter.itachi.fans", "api.itachi.fans"] {
+            assert!(
+                normalize_optional_domain(Some(parent_scope), &settings, frontend, false).is_err(),
+                "non-admin must be blocked from platform parent scope {parent_scope:?}"
+            );
+            assert_eq!(
+                normalize_optional_domain(Some(parent_scope), &settings, frontend, true)
+                    .expect("platform admin may use sibling domain under parent"),
+                Some(parent_scope.to_string())
+            );
+        }
+
+        // Third-party tenant domain allowed for everyone:
+        assert_eq!(
+            normalize_optional_domain(Some("app.customer.org"), &settings, frontend, false)
+                .unwrap(),
+            Some("app.customer.org".to_string())
+        );
+    }
+
+    #[test]
+    fn explicit_edge_selection_blocks_non_admin_platform_and_foreign_edges() {
+        let tenant_a = ObjectId::new();
+        let tenant_b = ObjectId::new();
+
+        // Non-admin selecting own non-platform BYO edge: allowed.
+        assert!(can_select_explicit_edge_pure(false, tenant_a, tenant_a, false));
+        // Non-admin selecting platform edge by OID/hostname (even in same tenant!): blocked.
+        assert!(!can_select_explicit_edge_pure(false, tenant_a, tenant_a, true));
+        // Non-admin selecting foreign tenant edge: blocked.
+        assert!(!can_select_explicit_edge_pure(false, tenant_a, tenant_b, false));
+        assert!(!can_select_explicit_edge_pure(false, tenant_a, tenant_b, true));
+        // Platform admin: allowed.
+        assert!(can_select_explicit_edge_pure(true, tenant_a, tenant_b, true));
+        assert!(can_select_explicit_edge_pure(true, tenant_a, tenant_b, false));
+    }
+
+    #[test]
+    fn patch_protects_existing_admin_lan_routes_even_when_target_omitted() {
+        let now = now_ms_truncated();
+        let mk_svc = |target: ServiceTargetModel| OverlayService {
+            id: Some(ObjectId::new()),
+            tenant_id: ObjectId::new(),
+            network_id: ObjectId::new(),
+            name: "ing-test".to_string(),
+            vip_v4: "100.65.0.10".to_string(),
+            listen_port: 8080,
+            proto: ServiceProto::Tcp,
+            backends: vec![OverlayServiceBackend {
+                gateway_node_id: ObjectId::new(),
+                gateway_agent_id: ObjectId::new(),
+                target,
+                enabled: true,
+                owner_user_id: Some(ObjectId::new()),
+            }],
+            revision: 1,
+            ingress_managed: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let lan_svc = mk_svc(ServiceTargetModel::Lan {
+            host: "192.168.1.50".to_string(),
+            port: 8080,
+        });
+        let loopback_svc = mk_svc(ServiceTargetModel::Loopback {
+            port: 8080,
+            bind_ip: None,
+        });
+
+        // Omitting `target` on an existing LAN route MUST still require LAN admin!
+        assert!(route_patch_requires_lan_admin(None, Some(&lan_svc)));
+        // Attempting to change an existing LAN route to Loopback also requires LAN admin.
+        assert!(route_patch_requires_lan_admin(
+            Some(&ServiceTargetModel::Loopback {
+                port: 8080,
+                bind_ip: None,
+            }),
+            Some(&lan_svc)
+        ));
+        // Upgrading a Loopback route to LAN requires LAN admin.
+        assert!(route_patch_requires_lan_admin(
+            Some(&ServiceTargetModel::Lan {
+                host: "10.0.0.5".to_string(),
+                port: 80,
+            }),
+            Some(&loopback_svc)
+        ));
+        // Ordinary Loopback route patch without LAN target does not require LAN admin.
+        assert!(!route_patch_requires_lan_admin(None, Some(&loopback_svc)));
     }
 }
