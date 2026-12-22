@@ -461,9 +461,9 @@ patch_base_path() {
 
 # Support BusyBox xz -dc fallback inside boot.sh if `unxz` binary is absent.
 patch_boot_unxz() {
-    f="$1"
+    boot_file="$1"
     if ! command -v unxz >/dev/null 2>&1; then
-        sed "s|unxz -c|${UNXZ_CMD}|g" "$f" > "${f}.tmp" && mv -f "${f}.tmp" "$f"
+        sed "s|unxz -c|${UNXZ_CMD}|g" "$boot_file" > "${boot_file}.tmp" && mv -f "${boot_file}.tmp" "$boot_file"
     fi
 }
 

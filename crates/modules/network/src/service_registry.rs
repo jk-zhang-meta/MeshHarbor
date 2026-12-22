@@ -756,9 +756,64 @@ impl TenantServiceSnapshot {
                 .iter()
                 .filter_map(|n| n.id.map(|id| (id, n)))
                 .collect();
+            let active_by_agent_id: HashMap<ObjectId, &OverlayNode> = active_nodes
+                .iter()
+                .filter_map(|n| match n.node_ref {
+                    NodeRef::Agent { agent_id } => Some((agent_id, n)),
+                    _ => None,
+                })
+                .collect();
+            let (default_edge_opt, platform_pool_edges) =
+                match crate::public_ingress::list_platform_forwarding_edges(state).await {
+                    Ok(Some((def, edges))) => (Some(def), edges),
+                    Ok(None) => (None, Vec::new()),
+                    Err(e) => {
+                        tracing::warn!(
+                            tenant = %tenant_id.to_hex(),
+                            error = %e,
+                            "service_registry: failed to list platform forwarding edges for public ingress"
+                        );
+                        (None, Vec::new())
+                    }
+                };
+            let default_edge_id = default_edge_opt.as_ref().and_then(|a| a.id);
             for route in ingress_routes {
                 if !route.is_active_at(now) {
                     continue;
+                }
+                // v7.21 — when a same-tenant route binds to the platform global
+                // forwarding pool (`route.edge_agent_id == default_edge_id`),
+                // every active forwarding edge in that pool needs the backing
+                // service VIP route + gateway `allowed_source_ips` entry so
+                // regional edges (CN/HK/SG/JP/US/AU/EU) can dial the service
+                // directly over the encrypted overlay.
+                if default_edge_id == Some(route.edge_agent_id)
+                    && default_edge_opt
+                        .as_ref()
+                        .is_some_and(|d| d.tenant_id == tenant_id)
+                {
+                    for pool_edge in &platform_pool_edges {
+                        let Some(pool_aid) = pool_edge.id else {
+                            continue;
+                        };
+                        let Some(edge_node) = active_by_agent_id.get(&pool_aid) else {
+                            continue;
+                        };
+                        let Some(edge_nid) = edge_node.id else {
+                            continue;
+                        };
+                        if is_node_temporary(edge_node, &temporary_agent_ids)
+                            || !edge_node.is_key_authorized_at(now)
+                        {
+                            continue;
+                        }
+                        if edge_node.overlay_ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                            let entry = public_ingress_edges.entry(route.service_id).or_default();
+                            if !entry.iter().any(|(nid, _)| *nid == edge_nid) {
+                                entry.push((edge_nid, edge_node.overlay_ip.clone()));
+                            }
+                        }
+                    }
                 }
                 let edge_ip = if let Some(edge_node) = active_by_id.get(&route.edge_node_id) {
                     if is_node_temporary(edge_node, &temporary_agent_ids)
