@@ -310,23 +310,14 @@ async fn handle_ss2022_tcp(
         }
     }
 
-    // Send SIP022 server response salt + encrypted fixed response header (init_len=0)
+    // Prepare SIP022 server response salt & AEAD cipher; defer writing the fixed
+    // response header until the first upstream payload chunk so `initial_payload_len > 0`
+    // carries the first chunk directly at nonce=1 (strictly required by SIP022 /
+    // sing-shadowsocks / mihomo / shadowsocks-rust / Shadowrocket).
     let mut resp_salt = vec![0u8; salt_len];
     rand::rng().fill_bytes(&mut resp_salt);
     let tx_subkey = derive_subkey(cfg.cipher, upsk, &resp_salt)?;
-    let mut tx_nonce = [0u8; 12];
-
-    let mut resp_fixed = Vec::with_capacity(1 + 8 + salt_len + 2);
-    resp_fixed.push(SIP022_HEADER_TYPE_SERVER);
-    resp_fixed.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
-    resp_fixed.extend_from_slice(&req_salt);
-    resp_fixed.extend_from_slice(&0u16.to_be_bytes()); // init_len = 0
-    let enc_rf = aead_encrypt(cfg.cipher, &tx_subkey, &tx_nonce, &resp_fixed)?;
-    increment_nonce_le(&mut tx_nonce);
-
-    stream.write_all(&resp_salt).await?;
-    stream.write_all(&enc_rf).await?;
-    stream.flush().await?;
+    let tx_nonce = [0u8; 12];
 
     let mut ss_stream = Ss2022ServerTcpStream {
         inner: stream,
@@ -334,6 +325,7 @@ async fn handle_ss2022_tcp(
         rx_nonce,
         tx_aead: ExpandedSsAead::new(cfg.cipher, &tx_subkey)?,
         tx_nonce,
+        pending_resp_header: Some((resp_salt, req_salt)),
         rx_buf: vec![0u8; 2 + AEAD_TAG_LEN],
         rx_state: SrvRxState::ReadLen { pos: 0 },
         rx_plain: VecDeque::new(),
@@ -363,6 +355,8 @@ struct Ss2022ServerTcpStream {
     rx_nonce: [u8; 12],
     tx_aead: ExpandedSsAead,
     tx_nonce: [u8; 12],
+    /// `(resp_salt, req_salt)` deferred until the first non-empty response payload write.
+    pending_resp_header: Option<(Vec<u8>, Vec<u8>)>,
     rx_buf: Vec<u8>,
     rx_state: SrvRxState,
     rx_plain: VecDeque<u8>,
@@ -486,20 +480,40 @@ impl AsyncWrite for Ss2022ServerTcpStream {
             return Poll::Ready(Ok(0));
         }
         let chunk = &buf[..buf.len().min(SIP022_MAX_PAYLOAD)];
-        this.tx_pending
-            .reserve(2 + AEAD_TAG_LEN + chunk.len() + AEAD_TAG_LEN);
-        this.tx_aead
-            .encrypt_append(
-                &this.tx_nonce,
-                &(chunk.len() as u16).to_be_bytes(),
-                &mut this.tx_pending,
-            )
-            .map_err(io::Error::other)?;
-        increment_nonce_le(&mut this.tx_nonce);
-        this.tx_aead
-            .encrypt_append(&this.tx_nonce, chunk, &mut this.tx_pending)
-            .map_err(io::Error::other)?;
-        increment_nonce_le(&mut this.tx_nonce);
+        if let Some((resp_salt, req_salt)) = this.pending_resp_header.take() {
+            let mut resp_fixed = Vec::with_capacity(1 + 8 + req_salt.len() + 2);
+            resp_fixed.push(SIP022_HEADER_TYPE_SERVER);
+            resp_fixed.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+            resp_fixed.extend_from_slice(&req_salt);
+            resp_fixed.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            this.tx_pending.reserve(
+                resp_salt.len() + resp_fixed.len() + AEAD_TAG_LEN + chunk.len() + AEAD_TAG_LEN,
+            );
+            this.tx_pending.extend_from_slice(&resp_salt);
+            this.tx_aead
+                .encrypt_append(&this.tx_nonce, &resp_fixed, &mut this.tx_pending)
+                .map_err(io::Error::other)?;
+            increment_nonce_le(&mut this.tx_nonce);
+            this.tx_aead
+                .encrypt_append(&this.tx_nonce, chunk, &mut this.tx_pending)
+                .map_err(io::Error::other)?;
+            increment_nonce_le(&mut this.tx_nonce);
+        } else {
+            this.tx_pending
+                .reserve(2 + AEAD_TAG_LEN + chunk.len() + AEAD_TAG_LEN);
+            this.tx_aead
+                .encrypt_append(
+                    &this.tx_nonce,
+                    &(chunk.len() as u16).to_be_bytes(),
+                    &mut this.tx_pending,
+                )
+                .map_err(io::Error::other)?;
+            increment_nonce_le(&mut this.tx_nonce);
+            this.tx_aead
+                .encrypt_append(&this.tx_nonce, chunk, &mut this.tx_pending)
+                .map_err(io::Error::other)?;
+            increment_nonce_le(&mut this.tx_nonce);
+        }
 
         while this.tx_pending_pos < this.tx_pending.len() {
             match Pin::new(&mut this.inner)
@@ -983,7 +997,7 @@ mod tests {
             while let Ok((mut s, _)) = tcp_echo.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 256];
-                    if let Ok(n) = s.read(&mut buf).await
+                    while let Ok(n) = s.read(&mut buf).await
                         && n > 0
                     {
                         let _ = s.write_all(&buf[..n]).await;
@@ -1102,19 +1116,49 @@ mod tests {
             assert_eq!(rf[0], SIP022_HEADER_TYPE_SERVER);
             assert_eq!(&rf[9..41], &req_salt);
 
-            let mut enc_len = [0u8; 2 + AEAD_TAG_LEN];
-            raw.read_exact(&mut enc_len).await.unwrap();
-            let plen =
-                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_len)
+            // SIP022 spec: fixed response header MUST carry non-zero `init_len`
+            // matching the first payload chunk encrypted directly at nonce=1.
+            let init_len = u16::from_be_bytes([rf[41], rf[42]]) as usize;
+            assert_eq!(init_len, b"raw-sip023-ok".len());
+            let mut enc_init = vec![0u8; init_len + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_init).await.unwrap();
+            let body =
+                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_init)
                     .unwrap();
             increment_nonce_le(&mut rx_nonce);
-            let dlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
-            let mut enc_body = vec![0u8; dlen + AEAD_TAG_LEN];
-            raw.read_exact(&mut enc_body).await.unwrap();
-            let body =
-                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_body)
-                    .unwrap();
             assert_eq!(&body, b"raw-sip023-ok");
+
+            // Second chunk on the same stream uses standard `[AEAD(len)] + [AEAD(body)]`.
+            increment_nonce_le(&mut tx_nonce);
+            let msg2 = b"-chunk2";
+            let enc_l2 = aead_encrypt(
+                SsCipherKind::Blake3Aes256Gcm2022,
+                &tx_subkey,
+                &tx_nonce,
+                &(msg2.len() as u16).to_be_bytes(),
+            )
+            .unwrap();
+            increment_nonce_le(&mut tx_nonce);
+            let enc_b2 =
+                aead_encrypt(SsCipherKind::Blake3Aes256Gcm2022, &tx_subkey, &tx_nonce, msg2)
+                    .unwrap();
+            raw.write_all(&enc_l2).await.unwrap();
+            raw.write_all(&enc_b2).await.unwrap();
+            raw.flush().await.unwrap();
+
+            let mut enc_rl2 = [0u8; 2 + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_rl2).await.unwrap();
+            let rl2 =
+                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_rl2)
+                    .unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            let dlen2 = u16::from_be_bytes([rl2[0], rl2[1]]) as usize;
+            let mut enc_rb2 = vec![0u8; dlen2 + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_rb2).await.unwrap();
+            let body2 =
+                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_rb2)
+                    .unwrap();
+            assert_eq!(&body2, msg2);
         }
 
         srv.stop().await;
