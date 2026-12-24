@@ -3458,17 +3458,21 @@ async fn read_file_chunk_at(
     }
     #[cfg(windows)]
     {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        let _io = entry.win_io_lock.lock().await;
         let std_file = entry.std_file.clone();
         match tokio::task::spawn_blocking(move || {
-            let mut f = &*std_file;
-            if let Err(e) = f.seek(SeekFrom::Start(offset)) {
-                return (buf, Err(e));
-            }
+            use std::os::windows::fs::FileExt as _;
             let mut filled = 0usize;
             while filled < want {
-                match f.read(&mut buf[filled..want]) {
+                let Some(pos) = offset.checked_add(filled as u64) else {
+                    return (
+                        buf,
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "offset overflow",
+                        )),
+                    );
+                };
+                match std_file.seek_read(&mut buf[filled..want], pos) {
                     Ok(0) => break,
                     Ok(n) => filled += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -3516,15 +3520,36 @@ async fn write_file_chunk_at(
     }
     #[cfg(windows)]
     {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        let _io = entry.win_io_lock.lock().await;
         let std_file = entry.std_file.clone();
         match tokio::task::spawn_blocking(move || {
-            let mut f = &*std_file;
-            let res = f
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| f.write_all(&buf[..len]));
-            (buf, res)
+            use std::os::windows::fs::FileExt as _;
+            let mut written = 0usize;
+            while written < len {
+                let Some(pos) = offset.checked_add(written as u64) else {
+                    return (
+                        buf,
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "offset overflow",
+                        )),
+                    );
+                };
+                match std_file.seek_write(&buf[written..len], pos) {
+                    Ok(0) => {
+                        return (
+                            buf,
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "failed to write whole buffer",
+                            )),
+                        );
+                    }
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return (buf, Err(e)),
+                }
+            }
+            (buf, Ok(()))
         })
         .await
         {
