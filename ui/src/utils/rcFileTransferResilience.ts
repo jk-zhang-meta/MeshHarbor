@@ -173,7 +173,13 @@ export async function tryOpenOpfsStreamingSink(
 
     return {
       async write(data: ArrayBuffer | Uint8Array): Promise<void> {
-        await inner.write(data)
+        const chunk: FileSystemWriteChunkType =
+          data instanceof Uint8Array
+            ? data.buffer instanceof ArrayBuffer
+              ? (data as Uint8Array<ArrayBuffer>)
+              : new Uint8Array(data)
+            : data
+        await inner.write(chunk)
       },
       async seek(position: number): Promise<void> {
         if (typeof inner.seek === 'function') {
