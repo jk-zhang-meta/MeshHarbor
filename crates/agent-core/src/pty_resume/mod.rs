@@ -15,6 +15,7 @@ pub mod frame;
 pub mod ipc;
 pub mod proof;
 pub mod seq;
+pub mod v2;
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};

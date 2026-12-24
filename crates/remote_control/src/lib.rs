@@ -61,6 +61,8 @@ pub mod session;
 /// `POST /api/setup/diagnostics` and the vocabularies both ends check.
 pub mod setup_diagnostics;
 pub mod signaling;
+/// Transport-independent resumable byte-stream protocol (`meshharbor-stream@v2`).
+pub mod stream_v2;
 pub mod turn_creds;
 pub mod turn_url;
 pub mod worker_pick;

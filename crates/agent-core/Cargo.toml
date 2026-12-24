@@ -53,6 +53,10 @@ zeroize = { workspace = true }
 # FR-141 resumable SSH: VT100 screen tracker for >4 MiB snapshot fallback and
 # client-side shadow screen (non-corrupting reconnect status overlay). Pure Rust, MIT.
 vt100 = "0.16"
+# Wave 0B: sideband DEC/OSC/Kitty mode parser for `pty_resume::v2::terminal`
+# and 4 MiB chunk-tree / WAL integrity hashing for `transfer_v2` + `catalog`.
+vte = "0.15"
+blake3 = "1.8"
 sha1 = { workspace = true }
 hex = { workspace = true }
 meshharbor-id = { workspace = true }

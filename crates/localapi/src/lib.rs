@@ -2035,6 +2035,212 @@ pub enum Request {
     /// (`Response::Events`) and then pushes a new `Response::Events` frame
     /// whenever any revision counter advances, until the client disconnects.
     SubscribeEvents,
+    /// SSH v2 — list durable SSH sessions (optionally filtered to one node).
+    SshSessionsList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        #[serde(default)]
+        include_exited: bool,
+    },
+    /// SSH v2 — inspect one durable SSH session by ID, prefix, or name.
+    SshSessionInspect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        session_ref: String,
+    },
+    /// SSH v2 — mutate or lifecycle-manage a durable SSH session without attaching.
+    SshSessionMutate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        session_ref: String,
+        action: SshSessionAction,
+    },
+    /// Durable `mh exec` v2 — submit a remote command job (optionally detached/streaming).
+    ExecJobStart {
+        node: String,
+        command: String,
+        #[serde(default)]
+        detach: bool,
+        #[serde(default)]
+        stream: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    /// Durable `mh exec` v2 — list tracked remote jobs.
+    ExecJobList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        #[serde(default)]
+        include_finished: bool,
+    },
+    /// Durable `mh exec` v2 — query one remote job's status.
+    ExecJobStatus {
+        job_id: String,
+    },
+    /// Durable `mh exec` v2 — read bounded incremental logs starting at `offset`.
+    ExecJobLogs {
+        job_id: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default = "default_exec_job_log_max_bytes")]
+        max_bytes: usize,
+    },
+    /// Durable `mh exec` v2 — cancel a running remote job.
+    ExecJobCancel {
+        job_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Transfer v2 (`mh cp`) — list durable file transfers from the ledger.
+    TransferList {
+        #[serde(default)]
+        include_completed: bool,
+    },
+    /// Transfer v2 (`mh cp`) — pause, resume, cancel, or clean a tracked transfer.
+    TransferControl {
+        transfer_id: String,
+        action: TransferControlAction,
+    },
+}
+
+fn default_exec_job_log_max_bytes() -> usize {
+    64 * 1024
+}
+
+/// Lifecycle/metadata mutation action for [`Request::SshSessionMutate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SshSessionAction {
+    Rename {
+        name: String,
+    },
+    Tag {
+        tag: String,
+    },
+    Untag {
+        tag: String,
+    },
+    SetTtl {
+        ttl: String,
+    },
+    Signal {
+        signal: String,
+    },
+    Kill {
+        #[serde(default)]
+        force: bool,
+    },
+    Delete,
+    Forget,
+    Prune {
+        #[serde(default)]
+        stale_only: bool,
+        #[serde(default)]
+        exited_only: bool,
+    },
+}
+
+/// Summary of one durable SSH v2 session surfaced by LocalAPI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshSessionSummary {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub host_agent_id: String,
+    pub host_name: String,
+    pub principal: String,
+    pub run_as_user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_or_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub state: String,
+    pub persistence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    pub created_ms: u64,
+    pub last_attached_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_detached_ms: Option<u64>,
+    pub last_output_ms: u64,
+    pub ttl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub attached_clients: u32,
+    pub watcher_clients: u32,
+    pub s2c_head: u64,
+    pub c2s_acked: u64,
+    pub ring_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<String>,
+    pub revision: u64,
+}
+
+/// Status view of one durable `mh exec` v2 remote job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecJobView {
+    pub job_id: String,
+    pub node: String,
+    pub command: String,
+    /// `starting` | `running` | `exited` | `cancelled` | `unknown`.
+    pub state: String,
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Control action for [`Request::TransferControl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransferControlAction {
+    Pause,
+    Resume,
+    Cancel {
+        #[serde(default)]
+        clean_stage: bool,
+    },
+    Clean,
+}
+
+/// Status view of one durable `transfer_v2` (`mh cp`) entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferView {
+    pub transfer_id: String,
+    /// `upload` | `download`.
+    pub direction: String,
+    /// `pending` | `running` | `paused` | `committing` | `committed` | `failed` | `cancelled`.
+    pub state: String,
+    pub node: String,
+    pub src_path: String,
+    pub dest_path: String,
+    pub total_size: u64,
+    pub bytes_completed: u64,
+    pub chunk_size: u32,
+    pub chunks_total: u32,
+    pub chunks_completed: u32,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-entry live concurrency, latency, and health telemetry reported by [`LocalVpnStatus`].
@@ -3202,6 +3408,58 @@ pub enum Response {
     VpnProbe(Vec<LocalVpnProbeItem>),
     /// Streaming push frame for [`Request::SubscribeEvents`].
     Events(EventRevisions),
+    /// Answer to [`Request::SshSessionsList`].
+    SshSessionsList {
+        sessions: Vec<SshSessionSummary>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    /// Answer to [`Request::SshSessionInspect`].
+    SshSessionInspect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SshSessionSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Answer to [`Request::SshSessionMutate`].
+    SshSessionMutate {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Answer to [`Request::ExecJobStart`], [`Request::ExecJobStatus`], and [`Request::ExecJobCancel`].
+    ExecJobStatus {
+        job: ExecJobView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Answer to [`Request::ExecJobList`].
+    ExecJobList {
+        jobs: Vec<ExecJobView>,
+    },
+    /// Answer to [`Request::ExecJobLogs`].
+    ExecJobLogs {
+        job_id: String,
+        offset: u64,
+        next_offset: u64,
+        data: String,
+        eof: bool,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Answer to [`Request::TransferList`].
+    TransferList {
+        transfers: Vec<TransferView>,
+    },
+    /// Answer to [`Request::TransferControl`].
+    TransferControl {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// FR-85 — options for a LOCAL recording. The microphone and system audio are
@@ -4734,6 +4992,94 @@ pub trait LocalApiState: Send + Sync {
             "event streaming is not supported on this daemon".into(),
         ))
     }
+    /// SSH v2 — list durable SSH sessions. Default: empty list.
+    async fn ssh_sessions_list(&self, _node: Option<&str>, _include_exited: bool) -> Response {
+        Response::SshSessionsList {
+            sessions: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+    /// SSH v2 — inspect one durable SSH session. Default: unsupported.
+    async fn ssh_session_inspect(&self, _node: Option<&str>, _session_ref: &str) -> Response {
+        Response::SshSessionInspect {
+            session: None,
+            error: Some("ssh v2 session inspection is not supported on this daemon".into()),
+        }
+    }
+    /// SSH v2 — mutate or terminate a durable SSH session. Default: unsupported.
+    async fn ssh_session_mutate(
+        &self,
+        _node: Option<&str>,
+        _session_ref: &str,
+        _action: SshSessionAction,
+    ) -> Response {
+        Response::SshSessionMutate {
+            ok: false,
+            session_id: None,
+            error: Some("ssh v2 session mutation is not supported on this daemon".into()),
+        }
+    }
+    /// Durable `mh exec` v2 — start a remote job. Default: unsupported.
+    async fn exec_job_start(
+        &self,
+        _node: &str,
+        _command: &str,
+        _detach: bool,
+        _stream: bool,
+        _timeout_secs: Option<u64>,
+    ) -> Response {
+        Response::ExecJobStatus {
+            job: ExecJobView::default(),
+            error: Some("durable exec jobs are not supported on this daemon".into()),
+        }
+    }
+    /// Durable `mh exec` v2 — list remote jobs. Default: empty list.
+    async fn exec_job_list(&self, _node: Option<&str>, _include_finished: bool) -> Response {
+        Response::ExecJobList { jobs: Vec::new() }
+    }
+    /// Durable `mh exec` v2 — inspect one remote job. Default: unsupported.
+    async fn exec_job_status(&self, _job_id: &str) -> Response {
+        Response::ExecJobStatus {
+            job: ExecJobView::default(),
+            error: Some("durable exec jobs are not supported on this daemon".into()),
+        }
+    }
+    /// Durable `mh exec` v2 — fetch incremental job output logs. Default: unsupported.
+    async fn exec_job_logs(&self, job_id: &str, offset: u64, _max_bytes: usize) -> Response {
+        Response::ExecJobLogs {
+            job_id: job_id.to_string(),
+            offset,
+            next_offset: offset,
+            data: String::new(),
+            eof: true,
+            state: "unsupported".into(),
+            error: Some("durable exec job logs are not supported on this daemon".into()),
+        }
+    }
+    /// Durable `mh exec` v2 — cancel a remote job. Default: unsupported.
+    async fn exec_job_cancel(&self, _job_id: &str, _force: bool) -> Response {
+        Response::ExecJobStatus {
+            job: ExecJobView::default(),
+            error: Some("durable exec job cancellation is not supported on this daemon".into()),
+        }
+    }
+    /// Transfer v2 (`mh cp`) — list tracked transfers. Default: empty list.
+    async fn transfer_list(&self, _include_completed: bool) -> Response {
+        Response::TransferList {
+            transfers: Vec::new(),
+        }
+    }
+    /// Transfer v2 (`mh cp`) — control a tracked transfer. Default: unsupported.
+    async fn transfer_control(
+        &self,
+        _transfer_id: &str,
+        _action: TransferControlAction,
+    ) -> Response {
+        Response::TransferControl {
+            ok: false,
+            error: Some("transfer v2 control is not supported on this daemon".into()),
+        }
+    }
 }
 
 /// Default maximum concurrent [`Request::SubscribeEvents`] subscribers allowed
@@ -4927,6 +5273,11 @@ pub fn person_may(req: &Request) -> bool {
         // screen reaches the devices the machine's owner may reach by SSH —
         // the same seat this socket already trusts with consent answers.
         | Request::SshSession { .. }
+        | Request::SshSessionsList { .. }
+        | Request::SshSessionInspect { .. }
+        | Request::SshSessionMutate { .. }
+        | Request::TransferList { .. }
+        | Request::TransferControl { .. }
         | Request::BulkV3Plan { .. }
         | Request::BulkV3OpenLane { .. }
         | Request::BulkV3CloseFlow { .. }
@@ -5012,6 +5363,11 @@ pub fn person_may(req: &Request) -> bool {
         | Request::ExternalPasswordStatus
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
+        | Request::ExecJobStart { .. }
+        | Request::ExecJobList { .. }
+        | Request::ExecJobStatus { .. }
+        | Request::ExecJobLogs { .. }
+        | Request::ExecJobCancel { .. }
         | Request::RecordStart { .. }
         | Request::RecordStop
         | Request::RecordingsList
@@ -5092,9 +5448,19 @@ pub fn receive_only_may(req: &Request) -> bool {
         // saved profile/account mutations, invitations, diagnostics, logs,
         // recording mutations, and config/password mutations.
         Request::SshSession { .. }
+        | Request::SshSessionsList { .. }
+        | Request::SshSessionInspect { .. }
+        | Request::SshSessionMutate { .. }
         | Request::BulkV3Plan { .. }
         | Request::BulkV3OpenLane { .. }
         | Request::ExecRemote { .. }
+        | Request::ExecJobStart { .. }
+        | Request::ExecJobList { .. }
+        | Request::ExecJobStatus { .. }
+        | Request::ExecJobLogs { .. }
+        | Request::ExecJobCancel { .. }
+        | Request::TransferList { .. }
+        | Request::TransferControl { .. }
         | Request::Ping { .. }
         | Request::Flows
         | Request::CreateForward { .. }
@@ -5355,6 +5721,16 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
         | Request::VpnSyncCore
+        | Request::SshSessionsList { .. }
+        | Request::SshSessionInspect { .. }
+        | Request::SshSessionMutate { .. }
+        | Request::ExecJobStart { .. }
+        | Request::ExecJobList { .. }
+        | Request::ExecJobStatus { .. }
+        | Request::ExecJobLogs { .. }
+        | Request::ExecJobCancel { .. }
+        | Request::TransferList { .. }
+        | Request::TransferControl { .. }
         | Request::SubscribeEvents => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
@@ -6003,6 +6379,63 @@ where
                     state.vpn_close_connections(connection_id.as_deref()).await
                 }
                 Ok(Request::VpnSyncCore) => state.vpn_sync_core().await,
+                Ok(Request::SshSessionsList {
+                    node,
+                    include_exited,
+                }) => {
+                    state
+                        .ssh_sessions_list(node.as_deref(), include_exited)
+                        .await
+                }
+                Ok(Request::SshSessionInspect { node, session_ref }) => {
+                    state
+                        .ssh_session_inspect(node.as_deref(), &session_ref)
+                        .await
+                }
+                Ok(Request::SshSessionMutate {
+                    node,
+                    session_ref,
+                    action,
+                }) => {
+                    state
+                        .ssh_session_mutate(node.as_deref(), &session_ref, action)
+                        .await
+                }
+                Ok(Request::ExecJobStart {
+                    node,
+                    command,
+                    detach,
+                    stream,
+                    timeout_secs,
+                }) => {
+                    state
+                        .exec_job_start(&node, &command, detach, stream, timeout_secs)
+                        .await
+                }
+                Ok(Request::ExecJobList {
+                    node,
+                    include_finished,
+                }) => {
+                    state
+                        .exec_job_list(node.as_deref(), include_finished)
+                        .await
+                }
+                Ok(Request::ExecJobStatus { job_id }) => state.exec_job_status(&job_id).await,
+                Ok(Request::ExecJobLogs {
+                    job_id,
+                    offset,
+                    max_bytes,
+                }) => state.exec_job_logs(&job_id, offset, max_bytes).await,
+                Ok(Request::ExecJobCancel { job_id, force }) => {
+                    state.exec_job_cancel(&job_id, force).await
+                }
+                Ok(Request::TransferList { include_completed }) => {
+                    state.transfer_list(include_completed).await
+                }
+                Ok(Request::TransferControl {
+                    transfer_id,
+                    action,
+                }) => state.transfer_control(&transfer_id, action).await,
                 Ok(Request::SubscribeEvents) => unreachable!("handled above"),
                 Ok(req) => handle(&req, state),
                 Err(e) => Response::Error {
@@ -8431,6 +8864,163 @@ impl Client {
     pub async fn vpn_sync_core(&mut self) -> std::io::Result<LocalVpnStatus> {
         match self.request(&Request::VpnSyncCore).await? {
             Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// SSH v2 — list durable SSH sessions.
+    pub async fn ssh_sessions_list(
+        &mut self,
+        node: Option<String>,
+        include_exited: bool,
+    ) -> std::io::Result<(Vec<SshSessionSummary>, Vec<String>)> {
+        let req = Request::SshSessionsList {
+            node,
+            include_exited,
+        };
+        match self.request(&req).await? {
+            Response::SshSessionsList { sessions, warnings } => Ok((sessions, warnings)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// SSH v2 — inspect one durable SSH session.
+    pub async fn ssh_session_inspect(
+        &mut self,
+        node: Option<String>,
+        session_ref: String,
+    ) -> std::io::Result<(Option<SshSessionSummary>, Option<String>)> {
+        let req = Request::SshSessionInspect { node, session_ref };
+        match self.request(&req).await? {
+            Response::SshSessionInspect { session, error } => Ok((session, error)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// SSH v2 — mutate or lifecycle-manage a durable SSH session.
+    pub async fn ssh_session_mutate(
+        &mut self,
+        node: Option<String>,
+        session_ref: String,
+        action: SshSessionAction,
+    ) -> std::io::Result<(bool, Option<String>, Option<String>)> {
+        let req = Request::SshSessionMutate {
+            node,
+            session_ref,
+            action,
+        };
+        match self.request(&req).await? {
+            Response::SshSessionMutate {
+                ok,
+                session_id,
+                error,
+            } => Ok((ok, session_id, error)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Durable `mh exec` v2 — submit a remote job.
+    pub async fn exec_job_start(
+        &mut self,
+        node: String,
+        command: String,
+        detach: bool,
+        stream: bool,
+        timeout_secs: Option<u64>,
+    ) -> std::io::Result<(ExecJobView, Option<String>)> {
+        let req = Request::ExecJobStart {
+            node,
+            command,
+            detach,
+            stream,
+            timeout_secs,
+        };
+        match self.request(&req).await? {
+            Response::ExecJobStatus { job, error } => Ok((job, error)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Durable `mh exec` v2 — list remote jobs.
+    pub async fn exec_job_list(
+        &mut self,
+        node: Option<String>,
+        include_finished: bool,
+    ) -> std::io::Result<Vec<ExecJobView>> {
+        let req = Request::ExecJobList {
+            node,
+            include_finished,
+        };
+        match self.request(&req).await? {
+            Response::ExecJobList { jobs } => Ok(jobs),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Durable `mh exec` v2 — query one remote job's status.
+    pub async fn exec_job_status(
+        &mut self,
+        job_id: String,
+    ) -> std::io::Result<(ExecJobView, Option<String>)> {
+        let req = Request::ExecJobStatus { job_id };
+        match self.request(&req).await? {
+            Response::ExecJobStatus { job, error } => Ok((job, error)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Durable `mh exec` v2 — read incremental logs for one remote job.
+    pub async fn exec_job_logs(
+        &mut self,
+        job_id: String,
+        offset: u64,
+        max_bytes: usize,
+    ) -> std::io::Result<Response> {
+        let req = Request::ExecJobLogs {
+            job_id,
+            offset,
+            max_bytes,
+        };
+        self.request(&req).await
+    }
+
+    /// Durable `mh exec` v2 — cancel a remote job.
+    pub async fn exec_job_cancel(
+        &mut self,
+        job_id: String,
+        force: bool,
+    ) -> std::io::Result<(ExecJobView, Option<String>)> {
+        let req = Request::ExecJobCancel { job_id, force };
+        match self.request(&req).await? {
+            Response::ExecJobStatus { job, error } => Ok((job, error)),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Transfer v2 (`mh cp`) — list tracked transfers.
+    pub async fn transfer_list(
+        &mut self,
+        include_completed: bool,
+    ) -> std::io::Result<Vec<TransferView>> {
+        let req = Request::TransferList { include_completed };
+        match self.request(&req).await? {
+            Response::TransferList { transfers } => Ok(transfers),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// Transfer v2 (`mh cp`) — control a tracked transfer.
+    pub async fn transfer_control(
+        &mut self,
+        transfer_id: String,
+        action: TransferControlAction,
+    ) -> std::io::Result<(bool, Option<String>)> {
+        let req = Request::TransferControl {
+            transfer_id,
+            action,
+        };
+        match self.request(&req).await? {
+            Response::TransferControl { ok, error } => Ok((ok, error)),
             other => Err(unexpected_response(other)),
         }
     }
@@ -15493,5 +16083,161 @@ mod personal_system_status_tests {
         );
         // After flushing its final response, the connection closes cleanly.
         assert!(client.status().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wave0b_v2_localapi_verbs_roundtrip_defaults_and_scope_containment() {
+        let ssh_list = Request::SshSessionsList {
+            node: Some("siat63".into()),
+            include_exited: false,
+        };
+        let ssh_inspect = Request::SshSessionInspect {
+            node: None,
+            session_ref: "abc12345".into(),
+        };
+        let ssh_mutate = Request::SshSessionMutate {
+            node: Some("siat63".into()),
+            session_ref: "abc12345".into(),
+            action: SshSessionAction::SetTtl {
+                ttl: "forever".into(),
+            },
+        };
+        let exec_start = Request::ExecJobStart {
+            node: "siat63".into(),
+            command: "nvidia-smi".into(),
+            detach: true,
+            stream: false,
+            timeout_secs: Some(60),
+        };
+        let exec_list = Request::ExecJobList {
+            node: None,
+            include_finished: true,
+        };
+        let exec_status = Request::ExecJobStatus {
+            job_id: "job-1".into(),
+        };
+        let exec_logs = Request::ExecJobLogs {
+            job_id: "job-1".into(),
+            offset: 128,
+            max_bytes: 4096,
+        };
+        let exec_cancel = Request::ExecJobCancel {
+            job_id: "job-1".into(),
+            force: true,
+        };
+        let xfer_list = Request::TransferList {
+            include_completed: false,
+        };
+        let xfer_ctrl = Request::TransferControl {
+            transfer_id: "tx-1".into(),
+            action: TransferControlAction::Cancel { clean_stage: true },
+        };
+
+        // Scope::Person mirrors SshSession/BulkV3 (allowed) vs ExecRemote (denied).
+        assert!(person_may(&ssh_list));
+        assert!(person_may(&ssh_inspect));
+        assert!(person_may(&ssh_mutate));
+        assert!(person_may(&xfer_list));
+        assert!(person_may(&xfer_ctrl));
+        assert!(!person_may(&exec_start));
+        assert!(!person_may(&exec_list));
+        assert!(!person_may(&exec_status));
+        assert!(!person_may(&exec_logs));
+        assert!(!person_may(&exec_cancel));
+
+        // ReceiveOnly containment is strictly fail-closed on ALL 10 new verbs.
+        for req in [
+            &ssh_list,
+            &ssh_inspect,
+            &ssh_mutate,
+            &exec_start,
+            &exec_list,
+            &exec_status,
+            &exec_logs,
+            &exec_cancel,
+            &xfer_list,
+            &xfer_ctrl,
+        ] {
+            assert!(
+                !receive_only_may(req),
+                "expected ReceiveOnly refusal for {req:?}"
+            );
+            let encoded = serde_json::to_string(req).unwrap();
+            let decoded: Request = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+        }
+
+        // Backward-compatible minimal JSON defaults deserialize cleanly.
+        let min_ssh_list: Request =
+            serde_json::from_str(r#"{"t":"ssh_sessions_list","d":{}}"#).unwrap();
+        assert!(matches!(
+            min_ssh_list,
+            Request::SshSessionsList {
+                node: None,
+                include_exited: false
+            }
+        ));
+        let min_logs: Request =
+            serde_json::from_str(r#"{"t":"exec_job_logs","d":{"job_id":"j1"}}"#).unwrap();
+        assert!(matches!(
+            min_logs,
+            Request::ExecJobLogs {
+                ref job_id,
+                offset: 0,
+                max_bytes: 65536
+            } if job_id == "j1"
+        ));
+
+        // Serve default LocalApiState impl over in-memory duplex stream (zero breakage).
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let srv = tokio::spawn(async move { serve_connection(s_end, &crate::tests::Mock).await });
+        let mut client = Client::from_stream(c_end);
+
+        let (sessions, warnings) = client.ssh_sessions_list(None, false).await.unwrap();
+        assert!(sessions.is_empty());
+        assert!(warnings.is_empty());
+
+        let (inspected, err) = client
+            .ssh_session_inspect(None, "abc12345".into())
+            .await
+            .unwrap();
+        assert!(inspected.is_none());
+        assert!(err.is_some());
+
+        let (ok, _, err) = client
+            .ssh_session_mutate(
+                None,
+                "abc12345".into(),
+                SshSessionAction::Prune {
+                    stale_only: true,
+                    exited_only: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!ok);
+        assert!(err.is_some());
+
+        let jobs = client.exec_job_list(None, false).await.unwrap();
+        assert!(jobs.is_empty());
+
+        let (_, err) = client
+            .exec_job_start("box".into(), "id".into(), true, false, None)
+            .await
+            .unwrap();
+        assert!(err.is_some());
+
+        let transfers = client.transfer_list(false).await.unwrap();
+        assert!(transfers.is_empty());
+
+        let (ok, err) = client
+            .transfer_control("tx-1".into(), TransferControlAction::Pause)
+            .await
+            .unwrap();
+        assert!(!ok);
+        assert!(err.is_some());
+
+        drop(client);
+        srv.await.unwrap().unwrap();
     }
 }

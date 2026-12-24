@@ -73,5 +73,9 @@ pub mod recording_dir;
 pub mod tcc;
 /// FR-103 — one enrollment's live agent token, read at the moment of use.
 pub mod token_slot;
+/// Wave 0B — receiver-authoritative 4 MiB BLAKE3 chunk-tree manifest,
+/// exclusive chunk lease coordinator with write-drain fence, and crash-safe
+/// dual-end transfer ledger + committed receipts.
+pub mod transfer_v2;
 pub mod two_factor;
 pub mod user_session;

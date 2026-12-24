@@ -5235,6 +5235,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "directories",
  "futures",
  "hex",
@@ -5261,6 +5262,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "vt100",
+ "vte",
  "windows-sys 0.59.0",
  "zeroize",
 ]
