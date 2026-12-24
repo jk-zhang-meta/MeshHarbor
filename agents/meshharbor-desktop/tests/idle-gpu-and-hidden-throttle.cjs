@@ -162,7 +162,7 @@ function checkCssAndRustContracts() {
   assert.match(trayRs, /localapi_pool::with_client/, 'tray.rs watchers must reuse pooled persistent LocalAPI connections');
   assert.match(trayRs, /TASKBAR_DARK_CACHE/, 'tray.rs must cache Windows taskbar_dark() with 60s TTL');
   assert.match(trayRs, /const\s+MENU_INSERT_POS:\s*usize\s*=\s*7/, 'tray.rs must preserve GPU MENU_INSERT_POS = 7');
-  assert.match(trayRs, /&sep,\s*&vpn_status,\s*&vpn_toggle,\s*&vpn_mode_sub,\s*&vpn_sysproxy,\s*&vpn_group_sub/, 'tray.rs must insert VPN block after sep');
+  assert.match(trayRs, /&sep,\s*&vpn_status,\s*&vpn_sysproxy,\s*&vpn_tun,\s*&vpn_mode_sub,\s*&vpn_group_sub/, 'tray.rs must insert VPN block after sep');
   assert.equal((trayRs.match(/\.set_menu\(/g) || []).length, 1, 'tray.rs must NEVER call TrayIcon::set_menu() after install()');
   assert.match(trayRs, /tray_vpn_grp:/, 'tray.rs must use opaque generation-bound VPN group member menu IDs');
   assert.match(trayRs, /restore_vpn_checkmarks/, 'tray.rs must protect against native OS CheckMenuItem auto-toggle');

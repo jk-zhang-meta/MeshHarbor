@@ -394,10 +394,18 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
-    let vpn_toggle = CheckMenuItem::with_id(
+    let vpn_sysproxy = CheckMenuItem::with_id(
         app,
-        VPN_TOGGLE_ITEM_ID,
-        tray_i18n::vpn_enable(lang),
+        VPN_SYSPROXY_ITEM_ID,
+        tray_i18n::vpn_system_proxy(lang),
+        false,
+        false,
+        None::<&str>,
+    )?;
+    let vpn_tun = CheckMenuItem::with_id(
+        app,
+        VPN_TUN_ITEM_ID,
+        tray_i18n::vpn_tun_mode(lang),
         false,
         false,
         None::<&str>,
@@ -433,14 +441,6 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         &[&vpn_mode_rule, &vpn_mode_global, &vpn_mode_direct],
     )?;
-    let vpn_sysproxy = CheckMenuItem::with_id(
-        app,
-        VPN_SYSPROXY_ITEM_ID,
-        tray_i18n::vpn_system_proxy(lang),
-        false,
-        false,
-        None::<&str>,
-    )?;
     let vpn_no_nodes = MenuItem::with_id(
         app,
         "tray_vpn_grp:empty",
@@ -466,12 +466,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let vpn_sep = PredefinedMenuItem::separator(app)?;
     let vpn_items = VpnMenuItems {
         status: vpn_status.clone(),
-        toggle: vpn_toggle.clone(),
+        sysproxy: vpn_sysproxy.clone(),
+        tun: vpn_tun.clone(),
         mode_sub: vpn_mode_sub.clone(),
         mode_rule: vpn_mode_rule.clone(),
         mode_global: vpn_mode_global.clone(),
         mode_direct: vpn_mode_direct.clone(),
-        sysproxy: vpn_sysproxy.clone(),
         group_sub: vpn_group_sub.clone(),
     };
     app.manage(vpn_items.clone());
@@ -505,9 +505,9 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &devices,
             &sep,
             &vpn_status,
-            &vpn_toggle,
-            &vpn_mode_sub,
             &vpn_sysproxy,
+            &vpn_tun,
+            &vpn_mode_sub,
             &vpn_group_sub,
             &vpn_sep,
             &open_status,
@@ -526,11 +526,11 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         "open_globe" => open_network_globe(app),
         "open_web" => open_meshharbor_web(app),
         GPU_ITEM_ID => open_gpu_servers(app),
-        VPN_TOGGLE_ITEM_ID => handle_vpn_toggle(app),
+        VPN_SYSPROXY_ITEM_ID => handle_vpn_sysproxy(app),
+        VPN_TUN_ITEM_ID => handle_vpn_tun(app),
         VPN_MODE_RULE_ID => handle_vpn_mode(app, "rule"),
         VPN_MODE_GLOBAL_ID => handle_vpn_mode(app, "global"),
         VPN_MODE_DIRECT_ID => handle_vpn_mode(app, "direct"),
-        VPN_SYSPROXY_ITEM_ID => handle_vpn_sysproxy(app),
         VPN_ALL_GROUPS_ITEM_ID => show_window(app, "/vpn?tab=proxies"),
         id if id.starts_with(VPN_GROUP_MEMBER_PREFIX) => handle_vpn_group_member(app, id),
         ADD_ACCOUNT_ITEM_ID => start_add_account_from_tray(app),
@@ -4450,12 +4450,12 @@ mod account_tests {
 // ─── Pillar 2: Native OS Tray Quick-Control VPN Menu ───────────────────────
 
 const VPN_STATUS_ITEM_ID: &str = "tray_vpn_status";
-const VPN_TOGGLE_ITEM_ID: &str = "tray_vpn_toggle";
+const VPN_SYSPROXY_ITEM_ID: &str = "tray_vpn_sysproxy";
+const VPN_TUN_ITEM_ID: &str = "tray_vpn_tun";
 const VPN_MODE_SUBMENU_ID: &str = "tray_vpn_mode";
 const VPN_MODE_RULE_ID: &str = "tray_vpn_mode:rule";
 const VPN_MODE_GLOBAL_ID: &str = "tray_vpn_mode:global";
 const VPN_MODE_DIRECT_ID: &str = "tray_vpn_mode:direct";
-const VPN_SYSPROXY_ITEM_ID: &str = "tray_vpn_sysproxy";
 const VPN_GROUP_SUBMENU_ID: &str = "tray_vpn_group";
 const VPN_ALL_GROUPS_ITEM_ID: &str = "tray_vpn_open_all";
 const VPN_GROUP_MEMBER_PREFIX: &str = "tray_vpn_grp:";
@@ -4472,12 +4472,12 @@ const VPN_UNAVAILABLE_REPROBE_INTERVAL: std::time::Duration = std::time::Duratio
 /// in-place via `muda` setters (ZERO `TrayIcon::set_menu()` calls after install).
 struct VpnMenuItems<R: Runtime> {
     status: MenuItem<R>,
-    toggle: CheckMenuItem<R>,
+    sysproxy: CheckMenuItem<R>,
+    tun: CheckMenuItem<R>,
     mode_sub: Submenu<R>,
     mode_rule: CheckMenuItem<R>,
     mode_global: CheckMenuItem<R>,
     mode_direct: CheckMenuItem<R>,
-    sysproxy: CheckMenuItem<R>,
     group_sub: Submenu<R>,
 }
 
@@ -4486,12 +4486,12 @@ impl<R: Runtime> Clone for VpnMenuItems<R> {
     fn clone(&self) -> Self {
         Self {
             status: self.status.clone(),
-            toggle: self.toggle.clone(),
+            sysproxy: self.sysproxy.clone(),
+            tun: self.tun.clone(),
             mode_sub: self.mode_sub.clone(),
             mode_rule: self.mode_rule.clone(),
             mode_global: self.mode_global.clone(),
             mode_direct: self.mode_direct.clone(),
-            sysproxy: self.sysproxy.clone(),
             group_sub: self.group_sub.clone(),
         }
     }
@@ -4559,25 +4559,18 @@ impl VpnConfirmedSnapshot {
             auth_epoch,
             enabled,
             configured_failed_error,
+            system_proxy_enabled: enabled && gateway_mode == "proxy" && status.system_proxy_enabled,
             gateway_mode,
             route_mode,
-            system_proxy_enabled: enabled && status.system_proxy_enabled,
             active_target,
             primary_group,
             unsupported,
         }
     }
-}
 
-/// System proxy toggle is only effective when VPN is confirmed running in
-/// local proxy mode (P1-14: Off, TUN, and `router_mix` all disable desktop
-/// system proxy on the daemon).
-fn sysproxy_control_allowed(snap: &VpnConfirmedSnapshot) -> bool {
-    snap.enabled && snap.gateway_mode == "proxy"
-}
-
-fn is_active_vpn_gateway_mode(mode: &str) -> bool {
-    matches!(mode, "proxy" | "tun" | "router_mix")
+    fn tun_enabled(&self) -> bool {
+        self.enabled && self.gateway_mode == "tun"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4595,7 +4588,6 @@ struct VpnTrayState {
     group_gen: u64,
     group_slots: HashMap<String, VpnGroupSlotEntry>,
     last_confirmed: Option<VpnConfirmedSnapshot>,
-    remembered_gateway_mode: Option<String>,
     runtime_unavailable_epoch: Option<u64>,
     runtime_unavailable_conn_gen: u64,
     runtime_unavailable_at: Option<std::time::Instant>,
@@ -4668,10 +4660,9 @@ struct VpnMenuModel {
     lang_gen: u64,
     status_text: String,
     controls_enabled: bool,
-    sysproxy_enabled: bool,
-    vpn_checked: bool,
-    route_mode: String,
     sysproxy_checked: bool,
+    tun_checked: bool,
+    route_mode: String,
     group_sub_text: String,
     group_sub_enabled: bool,
     group_raw_name: Option<String>,
@@ -4851,27 +4842,6 @@ fn vpn_poll_allowed(account_state: u8, signing_out: bool) -> bool {
     !signing_out && account_state == TRAY_ACCOUNT_SIGNED_IN
 }
 
-fn build_vpn_toggle_req(
-    desired_enabled: bool,
-    remembered_gateway_mode: Option<&str>,
-) -> meshharbor_localapi::LocalVpnApplyReq {
-    let gateway_mode = if desired_enabled {
-        let mode = match remembered_gateway_mode {
-            Some("tun") => "tun",
-            Some("router_mix") => "router_mix",
-            _ => "proxy",
-        };
-        Some(mode.to_string())
-    } else {
-        Some("off".to_string())
-    };
-    meshharbor_localapi::LocalVpnApplyReq {
-        enabled: Some(desired_enabled),
-        gateway_mode,
-        ..Default::default()
-    }
-}
-
 fn build_vpn_mode_req(mode: &str) -> meshharbor_localapi::LocalVpnApplyReq {
     meshharbor_localapi::LocalVpnApplyReq {
         route_mode: Some(normalize_vpn_route_mode(mode).to_string()),
@@ -4879,10 +4849,44 @@ fn build_vpn_mode_req(mode: &str) -> meshharbor_localapi::LocalVpnApplyReq {
     }
 }
 
+/// Clash Verge Rev parity: turning System Proxy ON activates VPN directly in
+/// `proxy` mode with OS system proxy enabled (switching off TUN if active);
+/// turning it OFF disables OS system proxy and stops VPN.
 fn build_vpn_sysproxy_req(desired: bool) -> meshharbor_localapi::LocalVpnApplyReq {
-    meshharbor_localapi::LocalVpnApplyReq {
-        system_proxy: Some(desired),
-        ..Default::default()
+    if desired {
+        meshharbor_localapi::LocalVpnApplyReq {
+            enabled: Some(true),
+            gateway_mode: Some("proxy".to_string()),
+            system_proxy: Some(true),
+            ..Default::default()
+        }
+    } else {
+        meshharbor_localapi::LocalVpnApplyReq {
+            enabled: Some(false),
+            gateway_mode: Some("off".to_string()),
+            system_proxy: Some(false),
+            ..Default::default()
+        }
+    }
+}
+
+/// Clash Verge Rev parity: turning TUN Mode ON activates VPN directly in
+/// `tun` mode (and clears OS system proxy); turning it OFF stops VPN.
+fn build_vpn_tun_req(desired: bool) -> meshharbor_localapi::LocalVpnApplyReq {
+    if desired {
+        meshharbor_localapi::LocalVpnApplyReq {
+            enabled: Some(true),
+            gateway_mode: Some("tun".to_string()),
+            system_proxy: Some(false),
+            ..Default::default()
+        }
+    } else {
+        meshharbor_localapi::LocalVpnApplyReq {
+            enabled: Some(false),
+            gateway_mode: Some("off".to_string()),
+            system_proxy: Some(false),
+            ..Default::default()
+        }
     }
 }
 
@@ -4901,10 +4905,9 @@ fn build_vpn_menu_model(
             lang_gen,
             status_text: tray_i18n::vpn_status_unavailable(lang).to_string(),
             controls_enabled: false,
-            sysproxy_enabled: false,
-            vpn_checked: false,
-            route_mode: "rule".to_string(),
             sysproxy_checked: false,
+            tun_checked: false,
+            route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
             group_sub_enabled: false,
             group_raw_name: None,
@@ -4920,10 +4923,9 @@ fn build_vpn_menu_model(
             lang_gen,
             status_text: tray_i18n::vpn_status_unavailable(lang).to_string(),
             controls_enabled: false,
-            sysproxy_enabled: false,
-            vpn_checked: false,
-            route_mode: "rule".to_string(),
             sysproxy_checked: false,
+            tun_checked: false,
+            route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
             group_sub_enabled: false,
             group_raw_name: None,
@@ -4949,10 +4951,9 @@ fn build_vpn_menu_model(
             lang_gen,
             status_text,
             controls_enabled: false,
-            sysproxy_enabled: false,
-            vpn_checked: false,
-            route_mode: "rule".to_string(),
             sysproxy_checked: false,
+            tun_checked: false,
+            route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
             group_sub_enabled: false,
             group_raw_name: None,
@@ -4975,7 +4976,13 @@ fn build_vpn_menu_model(
             .as_deref()
             .map(|t| sanitize_tray_label(t, 28))
             .filter(|s| !s.is_empty());
-        tray_i18n::vpn_status_on(lang, &snap.route_mode, target.as_deref())
+        tray_i18n::vpn_status_on(
+            lang,
+            &snap.gateway_mode,
+            snap.system_proxy_enabled,
+            &snap.route_mode,
+            target.as_deref(),
+        )
     } else if let Some(ref cfg_err) = snap.configured_failed_error {
         if cfg_err.is_empty() {
             tray_i18n::vpn_status_start_failed(lang).to_string()
@@ -4991,7 +4998,6 @@ fn build_vpn_menu_model(
     };
 
     let controls_enabled = !write_in_flight;
-    let sysproxy_enabled = controls_enabled && sysproxy_control_allowed(snap);
     let (group_sub_text, group_raw_name, group_members) = match snap.primary_group.as_ref() {
         Some(group) => {
             let clean_group = sanitize_tray_label(&group.raw_name, 28);
@@ -5020,10 +5026,9 @@ fn build_vpn_menu_model(
         lang_gen,
         status_text,
         controls_enabled,
-        sysproxy_enabled,
-        vpn_checked: snap.enabled,
-        route_mode: snap.route_mode.clone(),
         sysproxy_checked: snap.system_proxy_enabled,
+        tun_checked: snap.tun_enabled(),
+        route_mode: snap.route_mode.clone(),
         group_sub_text,
         group_sub_enabled: true,
         group_raw_name,
@@ -5040,16 +5045,16 @@ fn restore_vpn_checkmarks<R: Runtime>(
     confirmed: Option<&VpnConfirmedSnapshot>,
     group_slots: &HashMap<String, VpnGroupSlotEntry>,
 ) {
-    let vpn_checked = confirmed.is_some_and(|c| c.enabled);
+    let sysproxy_checked = confirmed.is_some_and(|c| c.system_proxy_enabled);
+    let tun_checked = confirmed.is_some_and(VpnConfirmedSnapshot::tun_enabled);
     let route_mode = confirmed
         .map(|c| c.route_mode.as_str())
         .unwrap_or("rule");
-    let sysproxy_checked = confirmed.is_some_and(|c| c.system_proxy_enabled);
-    let _ = items.toggle.set_checked(vpn_checked);
+    let _ = items.sysproxy.set_checked(sysproxy_checked);
+    let _ = items.tun.set_checked(tun_checked);
     let _ = items.mode_rule.set_checked(route_mode == "rule");
     let _ = items.mode_global.set_checked(route_mode == "global");
     let _ = items.mode_direct.set_checked(route_mode == "direct");
-    let _ = items.sysproxy.set_checked(sysproxy_checked);
 
     let selected_member = confirmed
         .and_then(|c| c.primary_group.as_ref())
@@ -5118,8 +5123,12 @@ fn apply_vpn_menu_model<R: Runtime>(
 
     if force || lang_changed {
         all_ok &= items
-            .toggle
-            .set_text(tray_i18n::vpn_enable(model.lang))
+            .sysproxy
+            .set_text(tray_i18n::vpn_system_proxy(model.lang))
+            .is_ok();
+        all_ok &= items
+            .tun
+            .set_text(tray_i18n::vpn_tun_mode(model.lang))
             .is_ok();
         all_ok &= items
             .mode_sub
@@ -5137,14 +5146,11 @@ fn apply_vpn_menu_model<R: Runtime>(
             .mode_direct
             .set_text(tray_i18n::vpn_mode_direct(model.lang))
             .is_ok();
-        all_ok &= items
-            .sysproxy
-            .set_text(tray_i18n::vpn_system_proxy(model.lang))
-            .is_ok();
     }
 
     if force || prev.is_none_or(|p| p.controls_enabled != model.controls_enabled) {
-        all_ok &= items.toggle.set_enabled(model.controls_enabled).is_ok();
+        all_ok &= items.sysproxy.set_enabled(model.controls_enabled).is_ok();
+        all_ok &= items.tun.set_enabled(model.controls_enabled).is_ok();
         all_ok &= items.mode_sub.set_enabled(model.controls_enabled).is_ok();
         all_ok &= items.mode_rule.set_enabled(model.controls_enabled).is_ok();
         all_ok &= items
@@ -5157,12 +5163,12 @@ fn apply_vpn_menu_model<R: Runtime>(
             .is_ok();
     }
 
-    if force || prev.is_none_or(|p| p.sysproxy_enabled != model.sysproxy_enabled) {
-        all_ok &= items.sysproxy.set_enabled(model.sysproxy_enabled).is_ok();
+    if force || prev.is_none_or(|p| p.sysproxy_checked != model.sysproxy_checked) {
+        all_ok &= items.sysproxy.set_checked(model.sysproxy_checked).is_ok();
     }
 
-    if force || prev.is_none_or(|p| p.vpn_checked != model.vpn_checked) {
-        all_ok &= items.toggle.set_checked(model.vpn_checked).is_ok();
+    if force || prev.is_none_or(|p| p.tun_checked != model.tun_checked) {
+        all_ok &= items.tun.set_checked(model.tun_checked).is_ok();
     }
 
     if force || prev.is_none_or(|p| p.route_mode != model.route_mode) {
@@ -5178,10 +5184,6 @@ fn apply_vpn_menu_model<R: Runtime>(
             .mode_direct
             .set_checked(model.route_mode == "direct")
             .is_ok();
-    }
-
-    if force || prev.is_none_or(|p| p.sysproxy_checked != model.sysproxy_checked) {
-        all_ok &= items.sysproxy.set_checked(model.sysproxy_checked).is_ok();
     }
 
     if force || prev.is_none_or(|p| p.group_sub_text != model.group_sub_text) {
@@ -5431,9 +5433,9 @@ fn dispatch_vpn_tray_write<R: Runtime>(
 
     let lang = tray_i18n::current_lang();
     let _ = items.status.set_text(tray_i18n::vpn_status_applying(lang));
-    let _ = items.toggle.set_enabled(false);
-    let _ = items.mode_sub.set_enabled(false);
     let _ = items.sysproxy.set_enabled(false);
+    let _ = items.tun.set_enabled(false);
+    let _ = items.mode_sub.set_enabled(false);
     VPN_WATCH_WAKE.notify_one();
 
     tauri::async_runtime::spawn(async move {
@@ -5480,9 +5482,6 @@ fn dispatch_vpn_tray_write<R: Runtime>(
             match outcome {
                 Ok(status) => {
                     let snap = VpnConfirmedSnapshot::from_status(&status, epoch_now);
-                    if is_active_vpn_gateway_mode(&snap.gateway_mode) {
-                        st.remembered_gateway_mode = Some(snap.gateway_mode.clone());
-                    }
                     if snap.unsupported {
                         st.runtime_unavailable_epoch = Some(epoch_now);
                         st.runtime_unavailable_conn_gen = conn_gen;
@@ -5508,19 +5507,6 @@ fn dispatch_vpn_tray_write<R: Runtime>(
     });
 }
 
-fn handle_vpn_toggle<R: Runtime>(app: &AppHandle<R>) {
-    dispatch_vpn_tray_write(app, |st, _| {
-        let cur = st.last_confirmed.as_ref()?;
-        let desired = !cur.enabled;
-        let remembered = st.remembered_gateway_mode.as_deref().or_else(|| {
-            is_active_vpn_gateway_mode(&cur.gateway_mode).then_some(cur.gateway_mode.as_str())
-        });
-        Some(VpnTrayWriteOp::Apply(build_vpn_toggle_req(
-            desired, remembered,
-        )))
-    });
-}
-
 fn handle_vpn_mode<R: Runtime>(app: &AppHandle<R>, target_mode: &'static str) {
     dispatch_vpn_tray_write(app, |st, _| {
         let cur = st.last_confirmed.as_ref()?;
@@ -5534,13 +5520,16 @@ fn handle_vpn_mode<R: Runtime>(app: &AppHandle<R>, target_mode: &'static str) {
 fn handle_vpn_sysproxy<R: Runtime>(app: &AppHandle<R>) {
     dispatch_vpn_tray_write(app, |st, _| {
         let cur = st.last_confirmed.as_ref()?;
-        // P1-14: gate dispatch on confirmed running proxy mode so Off/TUN/router_mix
-        // never persist an ineffective latent system-proxy preference.
-        if !sysproxy_control_allowed(cur) {
-            return None;
-        }
         let desired = !cur.system_proxy_enabled;
         Some(VpnTrayWriteOp::Apply(build_vpn_sysproxy_req(desired)))
+    });
+}
+
+fn handle_vpn_tun<R: Runtime>(app: &AppHandle<R>) {
+    dispatch_vpn_tray_write(app, |st, _| {
+        let cur = st.last_confirmed.as_ref()?;
+        let desired = !cur.tun_enabled();
+        Some(VpnTrayWriteOp::Apply(build_vpn_tun_req(desired)))
     });
 }
 
@@ -5591,7 +5580,6 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                     st.group_gen = st.group_gen.saturating_add(1);
                     st.group_slots.clear();
                     st.last_confirmed = None;
-                    st.remembered_gateway_mode = None;
                     st.runtime_unavailable_epoch = None;
                     st.runtime_unavailable_conn_gen = 0;
                     st.runtime_unavailable_at = None;
@@ -5645,9 +5633,6 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                             let snap = VpnConfirmedSnapshot::from_status(&status, epoch_after);
                             let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
                             if !st.write_in_flight {
-                                if is_active_vpn_gateway_mode(&snap.gateway_mode) {
-                                    st.remembered_gateway_mode = Some(snap.gateway_mode.clone());
-                                }
                                 if snap.unsupported {
                                     st.runtime_unavailable_epoch = Some(epoch_after);
                                     st.runtime_unavailable_conn_gen = conn_gen;
@@ -5881,12 +5866,14 @@ mod vpn_tray_tests {
         let m1 = build_vpn_menu_model(true, false, false, Some(&c1), None, Lang::En, 1);
         let m2 = build_vpn_menu_model(true, false, false, Some(&c2), None, Lang::En, 1);
         assert_eq!(m1, m2, "volatile byte/RTT counters must never diff menu");
-        assert_eq!(m1.status_text, "VPN: ON · Rule · HK-01");
+        assert_eq!(m1.status_text, "VPN: System Proxy · Rule · HK-01");
+        assert!(m1.sysproxy_checked);
+        assert!(!m1.tun_checked);
 
         // Language generation change must diff cleanly.
         let m_zh = build_vpn_menu_model(true, false, false, Some(&c1), None, Lang::ZhCn, 2);
         assert_ne!(m1, m_zh);
-        assert_eq!(m_zh.status_text, "VPN：已开启 · 规则模式 · HK-01");
+        assert_eq!(m_zh.status_text, "VPN：系统代理 · 规则模式 · HK-01");
 
         // Unsupported status disables controls and shows Unavailable.
         st1.apply_state = "unsupported".into();
@@ -5897,7 +5884,7 @@ mod vpn_tray_tests {
     }
 
     #[test]
-    fn opaque_group_member_ids_round_trip_and_minimal_patches_only_set_target_fields() {
+    fn opaque_group_member_ids_round_trip_and_clash_verge_requests_couple_takeover_and_vpn() {
         let id = format_vpn_group_member_id(0x2a, 11);
         assert_eq!(id, "tray_vpn_grp:0000002a:0b");
         assert_eq!(parse_vpn_group_member_id(&id), Some((0x2a, 11)));
@@ -5908,52 +5895,76 @@ mod vpn_tray_tests {
         assert!(mode_req.enabled.is_none());
         assert!(mode_req.system_proxy.is_none());
 
-        let sp_req = build_vpn_sysproxy_req(true);
-        assert_eq!(sp_req.system_proxy, Some(true));
-        assert!(sp_req.enabled.is_none());
-        assert!(sp_req.route_mode.is_none());
+        // System Proxy ON enables VPN in proxy mode + system_proxy=true in one call.
+        let sp_on = build_vpn_sysproxy_req(true);
+        assert_eq!(sp_on.enabled, Some(true));
+        assert_eq!(sp_on.gateway_mode.as_deref(), Some("proxy"));
+        assert_eq!(sp_on.system_proxy, Some(true));
+        assert!(sp_on.route_mode.is_none());
 
-        let on_req = build_vpn_toggle_req(true, Some("tun"));
-        assert_eq!(on_req.enabled, Some(true));
-        assert_eq!(on_req.gateway_mode.as_deref(), Some("tun"));
-        assert!(on_req.route_mode.is_none());
+        // System Proxy OFF disables system_proxy and turns VPN off cleanly.
+        let sp_off = build_vpn_sysproxy_req(false);
+        assert_eq!(sp_off.enabled, Some(false));
+        assert_eq!(sp_off.gateway_mode.as_deref(), Some("off"));
+        assert_eq!(sp_off.system_proxy, Some(false));
 
-        let off_req = build_vpn_toggle_req(false, Some("tun"));
-        assert_eq!(off_req.enabled, Some(false));
-        assert_eq!(off_req.gateway_mode.as_deref(), Some("off"));
+        // TUN Mode ON enables VPN in tun mode and clears system_proxy.
+        let tun_on = build_vpn_tun_req(true);
+        assert_eq!(tun_on.enabled, Some(true));
+        assert_eq!(tun_on.gateway_mode.as_deref(), Some("tun"));
+        assert_eq!(tun_on.system_proxy, Some(false));
 
-        // P1-15: router_mix must be recognized and preserved across Off/On toggle.
+        // TUN Mode OFF turns VPN off cleanly.
+        let tun_off = build_vpn_tun_req(false);
+        assert_eq!(tun_off.enabled, Some(false));
+        assert_eq!(tun_off.gateway_mode.as_deref(), Some("off"));
+        assert_eq!(tun_off.system_proxy, Some(false));
+
         assert_eq!(normalize_vpn_gateway_mode("router_mix"), "router_mix");
         assert_eq!(normalize_vpn_gateway_mode("ROUTER-MIX"), "router_mix");
-        assert!(is_active_vpn_gateway_mode("router_mix"));
-        let mix_req = build_vpn_toggle_req(true, Some("router_mix"));
-        assert_eq!(mix_req.enabled, Some(true));
-        assert_eq!(mix_req.gateway_mode.as_deref(), Some("router_mix"));
     }
 
     #[test]
-    fn vpn_failed_start_stays_unchecked_and_sysproxy_gated_on_running_proxy_p1_13_p1_14() {
+    fn vpn_failed_start_stays_unchecked_and_sysproxy_and_tun_are_always_directly_switchable() {
         // P1-13: configured proxy mode that failed to start (`running = false`)
-        // must NOT report checked/enabled, and keeps failure visible persistently.
+        // must NOT report checked, and keeps failure visible persistently.
         let failed = meshharbor_localapi::LocalVpnStatus {
             running: false,
             gateway_mode: "proxy".into(),
             route_mode: "rule".into(),
+            system_proxy_enabled: true,
             apply_state: "failed".into(),
             apply_error: Some("address already in use".into()),
             ..Default::default()
         };
         let snap_failed = VpnConfirmedSnapshot::from_status(&failed, 1);
         assert!(!snap_failed.enabled, "failed start must not report enabled");
+        assert!(!snap_failed.system_proxy_enabled);
+        assert!(!snap_failed.tun_enabled());
         assert!(snap_failed.configured_failed_error.is_some());
-        assert!(!sysproxy_control_allowed(&snap_failed));
         let model_failed =
             build_vpn_menu_model(true, false, false, Some(&snap_failed), None, Lang::En, 1);
-        assert!(!model_failed.vpn_checked);
-        assert!(!model_failed.sysproxy_enabled);
+        assert!(!model_failed.sysproxy_checked);
+        assert!(!model_failed.tun_checked);
+        assert!(model_failed.controls_enabled);
         assert!(model_failed.status_text.starts_with("VPN: Error"));
 
-        // P1-14: System proxy enabled ONLY when running in `proxy` mode (never Off/TUN/router_mix).
+        // Off state: both System Proxy and TUN Mode are unchecked yet directly clickable.
+        let off = meshharbor_localapi::LocalVpnStatus {
+            running: false,
+            gateway_mode: "off".into(),
+            route_mode: "rule".into(),
+            ..Default::default()
+        };
+        let snap_off = VpnConfirmedSnapshot::from_status(&off, 1);
+        let model_off =
+            build_vpn_menu_model(true, false, false, Some(&snap_off), None, Lang::En, 1);
+        assert!(model_off.controls_enabled);
+        assert!(!model_off.sysproxy_checked);
+        assert!(!model_off.tun_checked);
+        assert_eq!(model_off.status_text, "VPN: OFF");
+
+        // TUN running: TUN checked, System Proxy unchecked, controls remain enabled for 1-click switch.
         let tun_running = meshharbor_localapi::LocalVpnStatus {
             running: true,
             gateway_mode: "tun".into(),
@@ -5962,33 +5973,30 @@ mod vpn_tray_tests {
         };
         let snap_tun = VpnConfirmedSnapshot::from_status(&tun_running, 1);
         assert!(snap_tun.enabled);
-        assert!(!sysproxy_control_allowed(&snap_tun));
+        assert!(snap_tun.tun_enabled());
+        assert!(!snap_tun.system_proxy_enabled);
         let model_tun =
             build_vpn_menu_model(true, false, false, Some(&snap_tun), None, Lang::En, 1);
         assert!(model_tun.controls_enabled);
-        assert!(!model_tun.sysproxy_enabled);
+        assert!(model_tun.tun_checked);
+        assert!(!model_tun.sysproxy_checked);
+        assert_eq!(model_tun.status_text, "VPN: TUN · Rule");
 
-        let mix_running = meshharbor_localapi::LocalVpnStatus {
-            running: true,
-            gateway_mode: "router_mix".into(),
-            route_mode: "rule".into(),
-            ..Default::default()
-        };
-        let snap_mix = VpnConfirmedSnapshot::from_status(&mix_running, 1);
-        assert!(snap_mix.enabled);
-        assert!(!sysproxy_control_allowed(&snap_mix));
-
-        let proxy_running = meshharbor_localapi::LocalVpnStatus {
+        // Local proxy running without OS system proxy: neither switch checked, status clarifies Local Proxy.
+        let local_proxy = meshharbor_localapi::LocalVpnStatus {
             running: true,
             gateway_mode: "proxy".into(),
             route_mode: "rule".into(),
+            system_proxy_enabled: false,
             ..Default::default()
         };
-        let snap_proxy = VpnConfirmedSnapshot::from_status(&proxy_running, 1);
-        assert!(sysproxy_control_allowed(&snap_proxy));
-        let model_proxy =
-            build_vpn_menu_model(true, false, false, Some(&snap_proxy), None, Lang::En, 1);
-        assert!(model_proxy.sysproxy_enabled);
+        let snap_local = VpnConfirmedSnapshot::from_status(&local_proxy, 1);
+        let model_local =
+            build_vpn_menu_model(true, false, false, Some(&snap_local), None, Lang::En, 1);
+        assert!(model_local.controls_enabled);
+        assert!(!model_local.sysproxy_checked);
+        assert!(!model_local.tun_checked);
+        assert_eq!(model_local.status_text, "VPN: Local Proxy · Rule");
     }
 
     #[test]

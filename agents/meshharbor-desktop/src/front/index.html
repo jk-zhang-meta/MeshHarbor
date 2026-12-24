@@ -972,33 +972,32 @@
                 </div>
               </div>
 
-              <!-- Module 2 & 3: Network Takeover & Proxy Mode -->
+              <!-- Module 2 & 3: Network Takeover & Proxy Mode (Clash Verge Rev parity) -->
               <div class="card vpn-home-card vpn-network-mode-card">
                 <div class="card-title-row vpn-card-head">
                   <h3 id="vpn-controls-title" data-i18n="vpn.controls.title">This Device VPN</h3>
-                  <label class="vpn-toggle-label vpn-switch-label vpn-master-switch">
-                    <input type="checkbox" id="vpn-enabled" class="vpn-switch-input" />
-                    <span class="vpn-switch-track" aria-hidden="true"></span>
-                    <span data-i18n="vpn.controls.enable">Enable VPN</span>
-                  </label>
+                  <button type="button" id="vpn-btn-stop-local" class="ghost sm" hidden data-i18n="vpn.local.stopLocal">Stop</button>
                 </div>
 
                 <div class="vpn-mode-section">
-                  <div class="vpn-mode-row">
-                    <span class="vpn-mode-label" data-i18n="vpn.home.networkModeLabel">Takeover Mode</span>
-                    <div class="vpn-seg-group" id="vpn-local-mode" role="group">
-                      <button type="button" class="vpn-seg-btn active" data-vpn-local-mode="off" data-i18n="vpn.local.modeOff">Off</button>
-                      <button type="button" class="vpn-seg-btn" data-vpn-local-mode="proxy" data-i18n="vpn.local.modeProxy">Proxy :7890</button>
-                      <button type="button" class="vpn-seg-btn" data-vpn-local-mode="tun" data-i18n="vpn.local.modeTun">TUN</button>
-                    </div>
-                  </div>
-                  <p class="vpn-mode-hint" id="vpn-local-mode-hint" data-i18n="vpn.home.hintLocalOff">Local proxy and TUN interface are stopped.</p>
-                  <div class="vpn-hero-toggles">
-                    <label class="vpn-switch-label vpn-switch-compact">
-                      <input type="checkbox" id="vpn-system-proxy-quick" class="vpn-switch-input" />
-                      <span class="vpn-switch-track" aria-hidden="true"></span>
-                      <span data-i18n="vpn.local.systemProxy">System proxy</span>
+                  <div class="vpn-takeover-grid">
+                    <label class="vpn-takeover-tile" for="vpn-system-proxy-quick">
+                      <span class="vpn-takeover-tile-label" data-i18n="vpn.local.systemProxy">System proxy</span>
+                      <span class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-system-proxy-quick" class="vpn-switch-input" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </span>
                     </label>
+                    <label class="vpn-takeover-tile" for="vpn-tun-mode-quick">
+                      <span class="vpn-takeover-tile-label" data-i18n="vpn.local.tunMode">TUN Mode</span>
+                      <span class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-tun-mode-quick" class="vpn-switch-input" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </span>
+                    </label>
+                  </div>
+                  <p class="vpn-mode-hint" id="vpn-local-mode-hint" data-i18n="vpn.home.hintLocalOff">Turn on System Proxy or TUN Mode to start Smart Mesh VPN.</p>
+                  <div class="vpn-hero-toggles">
                     <label class="vpn-switch-label vpn-switch-compact">
                       <input type="checkbox" id="vpn-allow-lan-quick" class="vpn-switch-input" />
                       <span class="vpn-switch-track" aria-hidden="true"></span>

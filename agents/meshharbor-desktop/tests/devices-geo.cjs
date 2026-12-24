@@ -214,6 +214,9 @@ assert.equal(deviceCopyName({ name: '', display_name: '', id: '' }), '');
   const rowA = { id: '6af75e8652bb8c8c18ba347f', name: 'houston-host', display_name: 'Houston GPU', presence: 'online' };
   nameCol.update(cellState, rowA, ctx);
   assert.equal(cellState.title.textContent, 'Houston GPU');
+  assert.equal(cellState.title.title, 'Houston GPU (houston-host)');
+  assert.equal(cellState.sub, undefined);
+  assert.equal(td.children.length, 1);
   assert.equal(cellState.copyBtn.hidden, false);
   assert.match(cellState.copyBtn.title, /houston-host/);
 
@@ -233,6 +236,7 @@ assert.equal(deviceCopyName({ name: '', display_name: '', id: '' }), '');
 
   // Recycling the row for a different device clears the copied state immediately.
   nameCol.update(cellState, { id: '6af75e8652bb8c8c18ba347e', name: 'siat45', presence: 'online' }, ctx);
+  assert.equal(cellState.title.title, '');
   assert.equal(cellState.copyBtn.classList.contains('is-copied'), false);
   assert.equal(cellState.copyIcon.getAttribute('hidden'), null);
   assert.equal(cellState.copyIcon.style.display, '');

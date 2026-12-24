@@ -3135,6 +3135,10 @@
     profileSyncRunning: false,
     profileSyncPending: null,
     profileSyncPromise: null,
+    quickApplyRunning: false,
+    quickApplyPending: null,
+    quickApplyPromise: null,
+    quickApplySeq: 0,
     timer: null,
     pollSeq: 0,
     copyFeedbackTimer: null,
@@ -3663,9 +3667,13 @@
     } else if (isConnected) {
       pillCls = 'chip chip-ok vpn-presence-pill';
       dotCls = 'dot dot-on';
-      label = mode === 'tun'
-        ? t('vpn.hero.connectedTun', null, 'Connected · TUN')
-        : t('vpn.hero.connectedProxy', null, 'Connected · Proxy');
+      if (mode === 'tun') {
+        label = t('vpn.hero.connectedTun', null, 'Connected · TUN');
+      } else if (ls && ls.system_proxy_enabled) {
+        label = t('vpn.hero.connectedSysProxy', null, 'Connected · System Proxy');
+      } else {
+        label = t('vpn.hero.connectedLocalProxy', null, 'Connected · Local Proxy');
+      }
     }
 
     if (pill) pill.className = pillCls;
@@ -4618,43 +4626,52 @@
   function renderControls() {
     const draft = drafts.get('local');
     const locked = !isHydratedForSave() || isUnsupportedRuntime();
-    const isTun = (draft.gateway_mode || 'off') === 'tun';
+    const quickLocked = locked || st.saving;
+    const activeLocalMode = draft.enabled ? normalizeGatewayMode(draft.gateway_mode) : 'off';
+    const isTun = activeLocalMode === 'tun';
+    const isSysProxy = activeLocalMode === 'proxy' && Boolean(draft.system_proxy);
+    const isLocalOnlyProxy = activeLocalMode === 'proxy' && !draft.system_proxy;
 
-    const enabledEl = $('vpn-enabled');
-    if (enabledEl) {
-      enabledEl.checked = Boolean(draft.enabled);
-      enabledEl.disabled = locked;
+    const tunQuickEl = $('vpn-tun-mode-quick');
+    if (tunQuickEl) {
+      tunQuickEl.checked = isTun;
+      tunQuickEl.disabled = quickLocked;
+    }
+
+    const stopLocalBtn = $('vpn-btn-stop-local');
+    if (stopLocalBtn) {
+      stopLocalBtn.hidden = !isLocalOnlyProxy;
+      stopLocalBtn.disabled = quickLocked;
     }
 
     document.querySelectorAll('#vpn-route-mode .vpn-seg-btn').forEach((btn) => {
       const active = btn.dataset.vpnRouteMode === (draft.route_mode || 'rule');
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-      btn.disabled = locked;
+      btn.disabled = quickLocked;
     });
 
     const displayPort = parseStrictPort(draft.listen_port) || 7890;
-    const activeLocalMode = draft.gateway_mode || 'off';
     const activeRouteMode = draft.route_mode || 'rule';
-    document.querySelectorAll('#vpn-local-mode .vpn-seg-btn').forEach((btn) => {
-      const modeVal = btn.dataset.vpnLocalMode;
-      const active = modeVal === activeLocalMode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-      btn.disabled = locked;
-      if (modeVal === 'proxy') {
-        btn.textContent = t('vpn.local.modeProxyPort', { port: displayPort }, 'Proxy :' + displayPort);
-      }
-    });
 
     const localHintEl = $('vpn-local-mode-hint');
     if (localHintEl) {
-      if (activeLocalMode === 'tun') {
+      if (isTun) {
         localHintEl.textContent = t('vpn.home.hintLocalTun', null, 'Virtual TUN interface intercepts all device TCP/UDP traffic.');
-      } else if (activeLocalMode === 'proxy') {
-        localHintEl.textContent = t('vpn.home.hintLocalProxy', { port: displayPort }, 'Local HTTP & SOCKS5 mixed proxy listening on port ' + displayPort + '.');
+      } else if (isSysProxy) {
+        localHintEl.textContent = t(
+          'vpn.home.hintLocalSysProxy',
+          { port: displayPort },
+          'System proxy active · HTTP & SOCKS5 mixed proxy listening on port ' + displayPort + '.',
+        );
+      } else if (isLocalOnlyProxy) {
+        localHintEl.textContent = t(
+          'vpn.home.hintLocalProxy',
+          { port: displayPort },
+          'Local HTTP & SOCKS5 mixed proxy listening on port ' + displayPort + ' (system proxy off).',
+        );
       } else {
-        localHintEl.textContent = t('vpn.home.hintLocalOff', null, 'Local proxy and TUN interface are stopped.');
+        localHintEl.textContent = t('vpn.home.hintLocalOff', null, 'Turn on System Proxy or TUN Mode to start Smart Mesh VPN.');
       }
     }
 
@@ -4742,24 +4759,24 @@
 
     const sysEl = $('vpn-system-proxy');
     if (sysEl) {
-      sysEl.checked = isTun ? false : Boolean(draft.system_proxy);
-      sysEl.disabled = locked || isTun;
+      sysEl.checked = isSysProxy;
+      sysEl.disabled = quickLocked;
     }
     const sysQuickEl = $('vpn-system-proxy-quick');
     if (sysQuickEl) {
-      sysQuickEl.checked = isTun ? false : Boolean(draft.system_proxy);
-      sysQuickEl.disabled = locked || isTun;
+      sysQuickEl.checked = isSysProxy;
+      sysQuickEl.disabled = quickLocked;
     }
 
     const lanEl = $('vpn-allow-lan');
     if (lanEl) {
       lanEl.checked = Boolean(draft.allow_lan);
-      lanEl.disabled = locked;
+      lanEl.disabled = quickLocked;
     }
     const lanQuickEl = $('vpn-allow-lan-quick');
     if (lanQuickEl) {
       lanQuickEl.checked = Boolean(draft.allow_lan);
-      lanQuickEl.disabled = locked;
+      lanQuickEl.disabled = quickLocked;
     }
     const cnEl = $('vpn-cn-bypass');
     if (cnEl) {
@@ -5763,7 +5780,7 @@
                 ? normalizeTemplatePreset(job.template_preset)
                 : normalizeTemplatePreset(prof.template_preset || (st.localStatus && st.localStatus.template_preset) || DEFAULT_TEMPLATE_PRESET);
               const profilePayload = {
-                route_mode: prof.route_mode || 'rule',
+                route_mode: job.route_mode || prof.route_mode || 'rule',
                 template_preset: nextPreset,
                 group_selections: mergedSel,
                 custom_rules: Array.isArray(prof.custom_rules) ? prof.custom_rules.slice() : [],
@@ -5804,16 +5821,138 @@
   // other in-flight groups, and rebases once on revision conflicts.
   function syncProfileSelectionsInBackground(epoch, overrides) {
     if (!isSessionStillValid(epoch) || !st.topology || !st.topology.profile) return Promise.resolve();
-    const pending = st.profileSyncPending || { epoch, template_preset: null };
+    const pending = st.profileSyncPending || { epoch, template_preset: null, route_mode: null };
     pending.epoch = epoch;
     if (overrides && overrides.template_preset) {
       pending.template_preset = normalizeTemplatePreset(overrides.template_preset);
+    }
+    if (overrides && overrides.route_mode) {
+      pending.route_mode = overrides.route_mode;
     }
     st.profileSyncPending = pending;
     if (st.profileSyncRunning && st.profileSyncPromise) {
       return st.profileSyncPromise;
     }
     return drainProfileSyncQueue();
+  }
+
+  // Serialized, instant-apply queue for Clash Verge Rev quick controls (System Proxy,
+  // TUN Mode, Proxy Mode, Allow LAN). Never dirties Settings `Save & Apply`, coalesces
+  // rapid toggles to the latest intent, and rolls back cleanly on daemon errors.
+  function applyQuickVpnPatch(draftPatch, reqPatch, options) {
+    if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) {
+      renderControls();
+      return Promise.resolve();
+    }
+    const epoch = currentAuthEpoch();
+    const cur = drafts.get('local');
+    const rollbackFields = {};
+    for (const k of Object.keys(draftPatch || {})) {
+      rollbackFields[k] = cur[k];
+    }
+    drafts.patch('local', draftPatch);
+    st.pollSeq += 1;
+    clearPollTimer();
+    renderControls();
+    if (st.tab === 'home') renderNetworkInfoCard();
+    renderHeaderChrome();
+
+    const seq = ++st.quickApplySeq;
+    const nextReq = Object.assign({}, reqPatch);
+    if (nextReq.enabled === true && (!st.localStatus || !st.localStatus.template_sha256)) {
+      const normPreset = normalizeTemplatePreset(cur.template_preset);
+      const cachedTpl = activeTemplatePayload();
+      if (normPreset !== NONE_TEMPLATE_PRESET && isValidTemplatePayload(cachedTpl)) {
+        nextReq.template_preset = normPreset;
+        nextReq.template_payload_json = cachedTpl;
+      }
+    }
+    const syncProfile = options && options.syncProfile ? Object.assign({}, options.syncProfile) : null;
+    if (st.quickApplyPending) {
+      st.quickApplyPending.epoch = epoch;
+      st.quickApplyPending.seq = seq;
+      Object.assign(st.quickApplyPending.reqPatch, nextReq);
+      if (syncProfile) {
+        st.quickApplyPending.syncProfile = Object.assign(st.quickApplyPending.syncProfile || {}, syncProfile);
+      }
+      for (const [k, v] of Object.entries(rollbackFields)) {
+        if (!Object.prototype.hasOwnProperty.call(st.quickApplyPending.rollbackFields, k)) {
+          st.quickApplyPending.rollbackFields[k] = v;
+        }
+      }
+    } else {
+      st.quickApplyPending = {
+        epoch,
+        seq,
+        reqPatch: nextReq,
+        syncProfile,
+        rollbackFields,
+      };
+    }
+    return drainQuickApplyQueue();
+  }
+
+  function drainQuickApplyQueue() {
+    if (st.quickApplyRunning) return st.quickApplyPromise || Promise.resolve();
+    st.quickApplyRunning = true;
+    const run = (async () => {
+      try {
+        while (st.quickApplyPending) {
+          const job = st.quickApplyPending;
+          st.quickApplyPending = null;
+          if (!isSessionStillValid(job.epoch)) continue;
+          st.pollSeq += 1;
+          clearPollTimer();
+          const prevExitKey = currentExitKeyForIpInfo();
+          try {
+            const nextStatus = await invoke('cmd_vpn_apply', { req: job.reqPatch });
+            if (!isSessionStillValid(job.epoch)) return;
+            st.localStatus = nextStatus;
+            st.hasStatus = true;
+            st.statusUpdatedAt = Date.now();
+            recordTrafficSample(nextStatus, st.statusUpdatedAt);
+            updateRuntimeErrorFromStatus();
+            setActionError(null);
+            if (!st.quickApplyPending && job.seq === st.quickApplySeq) {
+              reconcileFromReturnedStatus(nextStatus, 0);
+              if (job.syncProfile) {
+                void syncProfileSelectionsInBackground(job.epoch, job.syncProfile);
+              }
+              if (currentView() === 'vpn' && !document.hidden) {
+                renderActiveTab(false);
+                if (st.tab === 'home' && currentExitKeyForIpInfo() !== prevExitKey) {
+                  st.ipInfoFetchedOnce = false;
+                  maybeLazyFetchIpInfo();
+                }
+              }
+            }
+          } catch (err) {
+            if (!isSessionStillValid(job.epoch)) return;
+            setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+            if (!st.quickApplyPending) {
+              if (st.localStatus) {
+                reconcileFromReturnedStatus(st.localStatus, 0);
+              } else {
+                drafts.patch('local', job.rollbackFields);
+              }
+              if (currentView() === 'vpn' && !document.hidden) {
+                renderActiveTab(false);
+              }
+            }
+          }
+        }
+      } finally {
+        st.quickApplyRunning = false;
+        st.quickApplyPromise = null;
+        if (st.quickApplyPending && isSessionStillValid(st.quickApplyPending.epoch)) {
+          void drainQuickApplyQueue();
+        } else if (currentView() === 'vpn' && !document.hidden && isPersonalReady()) {
+          scheduleNextPoll();
+        }
+      }
+    })();
+    st.quickApplyPromise = run;
+    return run;
   }
 
   async function drainGroupSelect(group, epoch) {
@@ -9987,7 +10126,9 @@
         if (adminPanel) adminPanel.hidden = false;
       }
 
-      hydrateLocalDraft(Boolean(forceHydrate));
+      if (!st.quickApplyRunning) {
+        hydrateLocalDraft(Boolean(forceHydrate));
+      }
 
       const draft = drafts.get('local');
       const wantedId = normalizeTemplatePreset(draft.template_preset);
@@ -10026,7 +10167,7 @@
   async function saveLocalSettings() {
     if (!isPersonalReady() || st.saving || !isHydratedForSave() || isUnsupportedRuntime()) return;
 
-    const draft = drafts.get('local');
+    let draft = drafts.get('local');
     const portSource = draft.listen_port_input != null ? draft.listen_port_input : draft.listen_port;
     const validPort = parseStrictPort(portSource);
     if (validPort === null) {
@@ -10047,18 +10188,23 @@
     setActionError(null);
     setNotice(null);
     renderSaveButtonState();
+    renderControls();
 
     const epoch = currentAuthEpoch();
-    const saveVersion = draft.version;
-    const normPreset = normalizeTemplatePreset(draft.template_preset);
-    const effectiveMode = draft.enabled
-      ? (draft.gateway_mode === 'off' ? (st.lastNonOffGatewayMode || 'proxy') : draft.gateway_mode)
-      : 'off';
-    const effectiveEnabled = effectiveMode !== 'off';
-    const effectiveSysProxy = effectiveMode === 'tun' ? false : Boolean(draft.system_proxy);
-    const effectiveIpv6 = normalizeIpv6Policy(draft.ipv6_policy || 'prefer_ipv4');
-
     try {
+      while (st.quickApplyRunning && st.quickApplyPromise) {
+        await st.quickApplyPromise;
+        if (!isSessionStillValid(epoch)) return;
+      }
+      draft = drafts.get('local');
+      const saveVersion = draft.version;
+      const normPreset = normalizeTemplatePreset(draft.template_preset);
+      const effectiveMode = draft.enabled
+        ? (draft.gateway_mode === 'off' ? 'proxy' : draft.gateway_mode)
+        : 'off';
+      const effectiveEnabled = effectiveMode !== 'off';
+      const effectiveSysProxy = effectiveMode === 'proxy' ? Boolean(draft.system_proxy) : false;
+      const effectiveIpv6 = normalizeIpv6Policy(draft.ipv6_policy || 'prefer_ipv4');
       let tplPayload = null;
       if (normPreset !== NONE_TEMPLATE_PRESET) {
         tplPayload = await ensureTemplateLoaded(normPreset, false);
@@ -10200,6 +10346,7 @@
       st.saving = false;
       syncVpnDraftLease();
       renderSaveButtonState();
+      renderControls();
       if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
@@ -11188,6 +11335,10 @@
     st.profileSyncRunning = false;
     st.profileSyncPending = null;
     st.profileSyncPromise = null;
+    st.quickApplyRunning = false;
+    st.quickApplyPending = null;
+    st.quickApplyPromise = null;
+    st.quickApplySeq += 1;
     st.expandedGroups = { [GROUP_NODE_SELECT]: true };
     st.userTouchedExpandedGroups = false;
     st._lastGroupsRenderKey = '';
@@ -11532,57 +11683,82 @@
       btn.addEventListener('click', () => switchAdminSubTab(btn.dataset.vpnAdminSub));
     });
 
-    const enabledEl = $('vpn-enabled');
-    if (enabledEl) {
-      enabledEl.addEventListener('change', () => {
-        if (!isHydratedForSave() || isUnsupportedRuntime()) {
+    const toggleSystemProxy = (nextOn) => {
+      if (nextOn) {
+        st.lastNonOffGatewayMode = 'proxy';
+        void applyQuickVpnPatch(
+          { enabled: true, gateway_mode: 'proxy', system_proxy: true },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: true },
+        );
+      } else {
+        void applyQuickVpnPatch(
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+        );
+      }
+    };
+
+    const toggleTunMode = (nextOn) => {
+      if (nextOn) {
+        st.lastNonOffGatewayMode = 'tun';
+        void applyQuickVpnPatch(
+          { enabled: true, gateway_mode: 'tun', system_proxy: false },
+          { enabled: true, gateway_mode: 'tun', system_proxy: false },
+        );
+      } else {
+        void applyQuickVpnPatch(
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+        );
+      }
+    };
+
+    const toggleAllowLan = (nextOn) => {
+      void applyQuickVpnPatch(
+        { allow_lan: Boolean(nextOn) },
+        { allow_lan: Boolean(nextOn) },
+      );
+    };
+
+    const bindQuickSwitch = (id, handler) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('change', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) {
           renderControls();
           return;
         }
-        const cur = drafts.get('local');
-        if (enabledEl.checked) {
-          const nextMode = cur.gateway_mode === 'off' ? (st.lastNonOffGatewayMode || 'proxy') : cur.gateway_mode;
-          st.lastNonOffGatewayMode = nextMode;
-          const patch = { enabled: true, gateway_mode: nextMode };
-          if (nextMode === 'tun') patch.system_proxy = false;
-          drafts.edit('local', patch);
-        } else {
-          if (cur.gateway_mode === 'proxy' || cur.gateway_mode === 'tun') {
-            st.lastNonOffGatewayMode = cur.gateway_mode;
-          }
-          drafts.edit('local', { enabled: false, gateway_mode: 'off' });
-        }
-        renderControls();
-        if (st.tab === 'home') renderNetworkInfoCard();
-        renderHeaderChrome();
+        handler(Boolean(el.checked));
+      });
+    };
+
+    bindQuickSwitch('vpn-system-proxy-quick', toggleSystemProxy);
+    bindQuickSwitch('vpn-system-proxy', toggleSystemProxy);
+    bindQuickSwitch('vpn-tun-mode-quick', toggleTunMode);
+    bindQuickSwitch('vpn-allow-lan-quick', toggleAllowLan);
+    bindQuickSwitch('vpn-allow-lan', toggleAllowLan);
+
+    const stopLocalBtn = $('vpn-btn-stop-local');
+    if (stopLocalBtn) {
+      stopLocalBtn.addEventListener('click', () => {
+        void applyQuickVpnPatch(
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+        );
       });
     }
 
     document.querySelectorAll('#vpn-route-mode .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
-        drafts.edit('local', { route_mode: btn.dataset.vpnRouteMode || 'rule' });
-        renderControls();
-        renderHeaderChrome();
+        if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) return;
+        const nextRouteMode = btn.dataset.vpnRouteMode || 'rule';
+        if (drafts.get('local').route_mode === nextRouteMode && !st.quickApplyPending) return;
+        void applyQuickVpnPatch(
+          { route_mode: nextRouteMode },
+          { route_mode: nextRouteMode },
+          { syncProfile: { route_mode: nextRouteMode } },
+        );
         if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
-      });
-    });
-
-    document.querySelectorAll('#vpn-local-mode .vpn-seg-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
-        const nextMode = normalizeGatewayMode(btn.dataset.vpnLocalMode || 'off');
-        if (nextMode === 'off') {
-          drafts.edit('local', { gateway_mode: 'off', enabled: false });
-        } else {
-          st.lastNonOffGatewayMode = nextMode;
-          const patch = { gateway_mode: nextMode, enabled: true };
-          if (nextMode === 'tun') patch.system_proxy = false;
-          drafts.edit('local', patch);
-        }
-        renderControls();
-        if (st.tab === 'home') renderNetworkInfoCard();
-        renderHeaderChrome();
       });
     });
 
@@ -11619,14 +11795,6 @@
     };
 
     bindInput('vpn-ipv6-policy', 'ipv6_policy', normalizeIpv6Policy);
-    bindInput('vpn-system-proxy', 'system_proxy', null);
-    bindInput('vpn-system-proxy-quick', 'system_proxy', null);
-    bindInput('vpn-allow-lan', 'allow_lan', null, () => {
-      if (st.tab === 'home') renderNetworkInfoCard();
-    });
-    bindInput('vpn-allow-lan-quick', 'allow_lan', null, () => {
-      if (st.tab === 'home') renderNetworkInfoCard();
-    });
     bindInput('vpn-cn-bypass', 'cn_bypass', null);
     bindInput('vpn-adblock', 'adblock_enabled', null, () => {
       if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);

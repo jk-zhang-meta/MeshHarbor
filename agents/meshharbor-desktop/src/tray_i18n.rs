@@ -1118,13 +1118,29 @@ pub const fn vpn_mode_label(lang: Lang, route_mode: &str) -> &'static str {
     }
 }
 
-pub fn vpn_status_on(lang: Lang, route_mode: &str, target: Option<&str>) -> String {
+pub fn vpn_status_on(
+    lang: Lang,
+    gateway_mode: &str,
+    system_proxy_enabled: bool,
+    route_mode: &str,
+    target: Option<&str>,
+) -> String {
     let mode = vpn_mode_label(lang, route_mode);
+    let takeover = match (lang, gateway_mode, system_proxy_enabled) {
+        (Lang::En, "tun", _) => "TUN",
+        (Lang::ZhCn, "tun", _) => "TUN",
+        (Lang::En, "router_mix", _) => "Router",
+        (Lang::ZhCn, "router_mix", _) => "网关模式",
+        (Lang::En, "proxy", true) => "System Proxy",
+        (Lang::ZhCn, "proxy", true) => "系统代理",
+        (Lang::En, _, _) => "Local Proxy",
+        (Lang::ZhCn, _, _) => "本地代理",
+    };
     match (lang, target.map(str::trim).filter(|s| !s.is_empty())) {
-        (Lang::En, Some(t)) => format!("VPN: ON · {mode} · {t}"),
-        (Lang::En, None) => format!("VPN: ON · {mode}"),
-        (Lang::ZhCn, Some(t)) => format!("VPN：已开启 · {mode} · {t}"),
-        (Lang::ZhCn, None) => format!("VPN：已开启 · {mode}"),
+        (Lang::En, Some(t)) => format!("VPN: {takeover} · {mode} · {t}"),
+        (Lang::En, None) => format!("VPN: {takeover} · {mode}"),
+        (Lang::ZhCn, Some(t)) => format!("VPN：{takeover} · {mode} · {t}"),
+        (Lang::ZhCn, None) => format!("VPN：{takeover} · {mode}"),
     }
 }
 
@@ -1163,10 +1179,10 @@ pub const fn vpn_status_start_failed(lang: Lang) -> &'static str {
     }
 }
 
-pub const fn vpn_enable(lang: Lang) -> &'static str {
+pub const fn vpn_tun_mode(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "Enable VPN",
-        Lang::ZhCn => "开启 VPN",
+        Lang::En => "TUN Mode",
+        Lang::ZhCn => "TUN 模式",
     }
 }
 
@@ -1645,8 +1661,8 @@ mod tests {
             ),
             (
                 "vpn_status_on",
-                vpn_status_on(Lang::En, "rule", Some("HK-01")),
-                vpn_status_on(Lang::ZhCn, "rule", Some("HK-01")),
+                vpn_status_on(Lang::En, "proxy", true, "rule", Some("HK-01")),
+                vpn_status_on(Lang::ZhCn, "proxy", true, "rule", Some("HK-01")),
             ),
             (
                 "vpn_status_off",
@@ -1674,9 +1690,9 @@ mod tests {
                 vpn_status_start_failed(Lang::ZhCn).into(),
             ),
             (
-                "vpn_enable",
-                vpn_enable(Lang::En).into(),
-                vpn_enable(Lang::ZhCn).into(),
+                "vpn_tun_mode",
+                vpn_tun_mode(Lang::En).into(),
+                vpn_tun_mode(Lang::ZhCn).into(),
             ),
             (
                 "vpn_mode_submenu",

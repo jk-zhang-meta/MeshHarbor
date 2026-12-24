@@ -1000,9 +1000,7 @@
         copyBtn.append(copyIcon, checkIcon);
         const chips = el('span', 'dv-chips');
         line.append(dot, title, copyBtn, chips);
-        const sub = el('div', 'muted small dv-sub');
-        sub.hidden = true;
-        td.append(line, sub);
+        td.append(line);
         const stCell = {
           dot,
           title,
@@ -1010,7 +1008,6 @@
           copyIcon,
           checkIcon,
           chips,
-          sub,
           chipKey: null,
           copyName: '',
           copied: false,
@@ -1067,6 +1064,11 @@
         setClass(s.dot, cls);
         if (s.dot.title !== tip) s.dot.title = tip;
         setText(s.title, row.display_name || row.name || shortId(row.id));
+        const titleTip =
+          row.display_name && row.name && row.display_name !== row.name
+            ? row.display_name + ' (' + row.name + ')'
+            : '';
+        if (s.title.title !== titleTip) s.title.title = titleTip;
         const copyName = deviceCopyName(row);
         if (copyName !== s.copyName) {
           s.copyName = copyName;
@@ -1085,10 +1087,6 @@
           const wantedTitle = s.copied ? t('dv.copied', null, 'Copied') : copyTip;
           if (s.copyBtn.title !== wantedTitle) s.copyBtn.title = wantedTitle;
         }
-        // The machine's own name, muted, when an admin label replaces it.
-        const showSub = !!(row.display_name && row.name && row.display_name !== row.name);
-        setText(s.sub, showSub ? row.name : '');
-        s.sub.hidden = !showSub;
         const zone = formatDeviceZone(row);
         const lang = window.MeshHarborI18n ? window.MeshHarborI18n.getLang() : 'en';
         const sp = row.shared && row.share_permissions ? row.share_permissions : null;

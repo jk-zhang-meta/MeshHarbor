@@ -57,7 +57,6 @@ function parseHtmlVpnMeta() {
   const tabs = [...sec.matchAll(/data-vpn-tab="([^"]+)"/g)].map((m) => m[1]);
   const adminSubs = [...sec.matchAll(/data-vpn-admin-sub="([^"]+)"/g)].map((m) => m[1]);
   const routeModes = [...sec.matchAll(/data-vpn-route-mode="([^"]+)"/g)].map((m) => m[1]);
-  const localModes = [...sec.matchAll(/data-vpn-local-mode="([^"]+)"/g)].map((m) => m[1]);
   const sortModes = [...sec.matchAll(/data-vpn-sort="([^"]+)"/g)].map((m) => m[1]);
   const groupLayouts = [...sec.matchAll(/data-vpn-group-layout="([^"]+)"/g)].map((m) => m[1]);
   const proxyCols = [...sec.matchAll(/data-vpn-cols="([^"]+)"/g)].map((m) => m[1]);
@@ -75,7 +74,6 @@ function parseHtmlVpnMeta() {
     tabs,
     adminSubs,
     routeModes,
-    localModes,
     sortModes,
     groupLayouts,
     proxyCols,
@@ -134,7 +132,6 @@ function checkStaticContracts() {
   assert.deepEqual(meta.tabs, ['home', 'proxies', 'connections', 'rules', 'settings', 'admin']);
   assert.deepEqual(meta.adminSubs, ['nodes', 'transit', 'grants', 'templates']);
   assert.deepEqual(meta.routeModes, ['rule', 'global', 'direct']);
-  assert.deepEqual(meta.localModes, ['off', 'proxy', 'tun']);
   assert.deepEqual(meta.sortModes, ['default', 'latency', 'name']);
   assert.deepEqual(meta.groupLayouts, ['2', '1']);
   assert.deepEqual(meta.proxyCols, ['auto', '2', '3', '4']);
@@ -171,15 +168,17 @@ function checkStaticContracts() {
     /id="vpn-home-entry-loads"[^>]*data-vpn-admin-only="1"[^>]*\bhidden\b/,
     '#vpn-home-entry-loads must carry data-vpn-admin-only="1" and hidden by default',
   );
+  assert.ok(!homeHtml.includes('id="vpn-enabled"'), 'Home must NOT contain redundant #vpn-enabled master switch');
+  assert.ok(!homeHtml.includes('id="vpn-local-mode"'), 'Home must NOT contain redundant #vpn-local-mode segmented control');
   for (const reqId of [
-    'vpn-enabled',
     'vpn-route-mode',
-    'vpn-local-mode',
     'vpn-local-mode-hint',
     'vpn-route-mode-hint',
     'vpn-home-quick-group',
     'vpn-home-quick-node',
     'vpn-system-proxy-quick',
+    'vpn-tun-mode-quick',
+    'vpn-btn-stop-local',
     'vpn-allow-lan-quick',
     'vpn-btn-copy-env',
     'vpn-stat-up-speed',
@@ -1244,9 +1243,9 @@ function createHarness(opts = {}) {
     ) {
       tag = 'select';
     } else if (
-      id === 'vpn-enabled' ||
       id === 'vpn-system-proxy' ||
       id === 'vpn-system-proxy-quick' ||
+      id === 'vpn-tun-mode-quick' ||
       id === 'vpn-allow-lan' ||
       id === 'vpn-allow-lan-quick' ||
       id === 'vpn-tun-strict-route' ||
@@ -1275,9 +1274,9 @@ function createHarness(opts = {}) {
     const el = makeEl(tag, id);
     if (
       [
-        'vpn-enabled',
         'vpn-system-proxy',
         'vpn-system-proxy-quick',
+        'vpn-tun-mode-quick',
         'vpn-allow-lan',
         'vpn-allow-lan-quick',
         'vpn-tun-strict-route',
@@ -1307,6 +1306,7 @@ function createHarness(opts = {}) {
     }
     if (
       id === 'vpn-tab-admin' ||
+      id === 'vpn-btn-stop-local' ||
       id === 'vpn-proxies-tpl-sha' ||
       id === 'vpn-info-tls-fallback' ||
       id === 'vpn-home-entry-loads' ||
@@ -1353,7 +1353,6 @@ function createHarness(opts = {}) {
   });
   const allAdminTabButtons = [adminTabBtn, ...adminSubtabs].filter(Boolean);
   const routeModeBtns = meta.routeModes.map((m) => Object.assign(makeEl('button'), { dataset: { vpnRouteMode: m } }));
-  const localModeBtns = meta.localModes.map((m) => Object.assign(makeEl('button'), { dataset: { vpnLocalMode: m } }));
   const proxyPresetBtns = ['xboard', 'none'].map((p) => Object.assign(makeEl('button'), { dataset: { vpnPreset: p } }));
   const sortBtns = meta.sortModes.map((s) => Object.assign(makeEl('button'), { dataset: { vpnSort: s } }));
   const groupLayoutBtns = meta.groupLayouts.map((l) => Object.assign(makeEl('button'), { dataset: { vpnGroupLayout: l } }));
@@ -1423,7 +1422,6 @@ function createHarness(opts = {}) {
       if (sel === '[data-vpn-admin-tab="1"]') return allAdminTabButtons;
       if (sel === '#vpn-admin-subtabs .vpn-seg-btn') return adminSubtabs;
       if (sel === '#vpn-route-mode .vpn-seg-btn') return routeModeBtns;
-      if (sel === '#vpn-local-mode .vpn-seg-btn') return localModeBtns;
       if (sel === '#vpn-preset .vpn-seg-btn') return proxyPresetBtns;
       if (sel === '#vpn-group-sort .vpn-seg-btn') return sortBtns;
       if (sel === '#vpn-group-layout .vpn-seg-btn') return groupLayoutBtns;
@@ -1507,7 +1505,6 @@ function createHarness(opts = {}) {
     adminTabBtn,
     adminSubtabs,
     routeModeBtns,
-    localModeBtns,
     proxyPresetBtns,
     sortBtns,
     groupLayoutBtns,
@@ -1664,7 +1661,8 @@ async function checkPrematureSaveGatingAndPerFieldDirtyTracking() {
   h.setView('vpn');
   await flushMicrotasks();
   assert.equal(h.byId.get('vpn-btn-save').disabled, true, 'Save must be disabled during initial hydration');
-  assert.equal(h.byId.get('vpn-enabled').disabled, true, 'Enable toggle must be disabled during initial hydration');
+  assert.equal(h.byId.get('vpn-system-proxy-quick').disabled, true, 'System Proxy toggle must be disabled during initial hydration');
+  assert.equal(h.byId.get('vpn-tun-mode-quick').disabled, true, 'TUN toggle must be disabled during initial hydration');
   assert.ok(h.byId.get('vpn-convergence-chip').textContent.includes('Loading'), 'Chip must show loading state');
 
   // Premature Save attempt sends ZERO IPC.
@@ -1679,19 +1677,22 @@ async function checkPrematureSaveGatingAndPerFieldDirtyTracking() {
   assert.equal(h.byId.get('vpn-btn-save').disabled, false, 'Save must unlock after initial hydration');
   assert.equal(h.byId.get('vpn-btn-save').classList.contains('primary'), false, 'Clean Save button must stay quiet secondary');
   assert.equal(h.byId.get('vpn-btn-save').classList.contains('is-dirty'), false, 'Clean Save button must not carry is-dirty');
-  assert.equal(h.byId.get('vpn-enabled').checked, true);
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, true);
+  assert.equal(h.byId.get('vpn-tun-mode-quick').checked, false);
   assert.ok(h.byId.get('vpn-hero-status-text').textContent.includes('Connected'), 'Header presence pill must show Connected when running');
 
-  // Edit `route_mode` to global -> promotes Save button to primary.is-dirty; background 5s poll merges untouched `allow_lan: true` without clobbering `route_mode`!
-  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
-  assert.equal(h.api.getDraft().route_mode, 'global');
+  // Edit Settings `cn_bypass` -> promotes Save button to primary.is-dirty; background 5s poll merges untouched `allow_lan: true` without clobbering `cn_bypass`!
+  const cnEl = h.byId.get('vpn-cn-bypass');
+  cnEl.checked = false;
+  cnEl.dispatchEvent('change');
+  assert.equal(h.api.getDraft().cn_bypass, false);
   assert.equal(h.api.getDraft().dirty, true);
   assert.equal(h.byId.get('vpn-btn-save').classList.contains('primary'), true, 'Dirty Save button must promote to primary');
   assert.equal(h.byId.get('vpn-btn-save').classList.contains('is-dirty'), true, 'Dirty Save button must carry is-dirty');
 
   h.clock.advance(5000);
   await flushMicrotasks();
-  assert.equal(h.api.getDraft().route_mode, 'global', 'Dirty route_mode must not be overwritten by poll');
+  assert.equal(h.api.getDraft().cn_bypass, false, 'Dirty cn_bypass must not be overwritten by poll');
   assert.equal(h.api.getDraft().allow_lan, true, 'Untouched allow_lan must merge from poll');
 
   // Start Save (passes expected_revision: 7); edit `adblock_enabled` while save is in flight!
@@ -1705,13 +1706,13 @@ async function checkPrematureSaveGatingAndPerFieldDirtyTracking() {
   adEl.checked = true;
   adEl.dispatchEvent('change');
 
-  saveProfDef.resolve(Object.assign(defaultTopology().profile, { route_mode: 'global', revision: 8 }));
-  saveApplyDef.resolve(defaultStatus({ route_mode: 'global', allow_lan: true }));
+  saveProfDef.resolve(Object.assign(defaultTopology().profile, { cn_bypass: false, revision: 8 }));
+  saveApplyDef.resolve(defaultStatus({ cn_bypass: false, allow_lan: true }));
   await savePromise;
   await flushMicrotasks();
 
   const dAfter = h.api.getDraft();
-  assert.equal(dAfter.dirtyFields.route_mode, undefined, 'Saved route_mode dirty flag must clear');
+  assert.equal(dAfter.dirtyFields.cn_bypass, undefined, 'Saved cn_bypass dirty flag must clear');
   assert.ok(dAfter.dirtyFields.adblock_enabled > 0, 'In-flight edit to adblock_enabled must remain dirty');
   assert.equal(dAfter.dirty, true);
 
@@ -1721,22 +1722,45 @@ async function checkPrematureSaveGatingAndPerFieldDirtyTracking() {
 
 async function checkEnableGatewayCouplingTunAndStrictPortValidation() {
   const applyReqs = [];
+  const profileSaves = [];
   let nextApplyStatus = null;
+  let failNextApply = false;
+  let nextApplyDeferred = null;
+  let currentStatus = defaultStatus({ running: false, gateway_mode: 'off', system_proxy_enabled: false, ipv6_policy: 'block_on_v4_only' });
   const h = createHarness({
     i18n: i18nMod,
     invoke: async (cmd, payload) => {
       if (cmd === 'cmd_vpn_topology') return defaultTopology();
-      if (cmd === 'cmd_vpn_status') return defaultStatus({ running: false, gateway_mode: 'off', system_proxy_enabled: false, ipv6_policy: 'block_on_v4_only' });
+      if (cmd === 'cmd_vpn_status') return currentStatus;
       if (cmd === 'cmd_vpn_template_get') return sampleServerXboardTemplate();
-      if (cmd === 'cmd_vpn_profile_save') return payload.profile;
+      if (cmd === 'cmd_vpn_profile_save') {
+        profileSaves.push(payload.profile);
+        return Object.assign({}, defaultTopology().profile, payload.profile, { revision: 8 });
+      }
       if (cmd === 'cmd_vpn_apply') {
         applyReqs.push(payload.req);
-        return nextApplyStatus || defaultStatus({
-          running: payload.req.enabled,
-          gateway_mode: payload.req.gateway_mode,
-          system_proxy_enabled: payload.req.system_proxy,
-          ipv6_policy: payload.req.ipv6_policy,
+        if (nextApplyDeferred) {
+          const d = nextApplyDeferred;
+          nextApplyDeferred = null;
+          const resolved = await d.promise;
+          currentStatus = resolved;
+          return resolved;
+        }
+        if (failNextApply) {
+          failNextApply = false;
+          throw new Error('tun requires administrator');
+        }
+        const merged = nextApplyStatus || defaultStatus({
+          running: payload.req.enabled !== undefined ? payload.req.enabled : currentStatus.running,
+          gateway_mode: payload.req.gateway_mode !== undefined ? payload.req.gateway_mode : currentStatus.gateway_mode,
+          system_proxy_enabled: payload.req.system_proxy !== undefined ? payload.req.system_proxy : currentStatus.system_proxy_enabled,
+          route_mode: payload.req.route_mode !== undefined ? payload.req.route_mode : currentStatus.route_mode,
+          allow_lan: payload.req.allow_lan !== undefined ? payload.req.allow_lan : currentStatus.allow_lan,
+          ipv6_policy: payload.req.ipv6_policy || 'disable',
         });
+        nextApplyStatus = null;
+        currentStatus = merged;
+        return merged;
       }
       return {};
     },
@@ -1749,37 +1773,114 @@ async function checkEnableGatewayCouplingTunAndStrictPortValidation() {
   assert.equal(h.api.getDraft().ipv6_policy, 'disable');
   assert.equal(h.api.getDraft().enabled, false);
   assert.equal(h.api.getDraft().gateway_mode, 'off');
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, false);
+  assert.equal(h.byId.get('vpn-tun-mode-quick').checked, false);
 
-  // Checking Enable when gateway_mode === 'off' automatically switches to 'proxy'.
-  const enEl = h.byId.get('vpn-enabled');
-  enEl.checked = true;
-  enEl.dispatchEvent('change');
+  // Clash Verge parity: toggling System Proxy ON immediately enables VPN in proxy mode (no Enable VPN, no Save & Apply!).
+  const sysQuickEl = h.byId.get('vpn-system-proxy-quick');
+  sysQuickEl.checked = true;
+  sysQuickEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 1);
+  assert.equal(applyReqs[0].enabled, true);
+  assert.equal(applyReqs[0].gateway_mode, 'proxy');
+  assert.equal(applyReqs[0].system_proxy, true);
   assert.equal(h.api.getDraft().enabled, true);
   assert.equal(h.api.getDraft().gateway_mode, 'proxy');
+  assert.equal(h.api.getDraft().system_proxy, true);
+  assert.equal(h.api.getDraft().dirty, false, 'Quick System Proxy toggle must not dirty Settings Save button');
+  assert.equal(h.byId.get('vpn-system-proxy').checked, true);
 
-  // Selecting 'tun' keeps enabled=true and disables & unchecks system_proxy.
-  h.localModeBtns.find((b) => b.dataset.vpnLocalMode === 'tun').click();
+  // Toggling TUN Mode ON directly switches from System Proxy -> TUN in 1 click without disabling System Proxy toggle!
+  const tunQuickEl = h.byId.get('vpn-tun-mode-quick');
+  tunQuickEl.checked = true;
+  tunQuickEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 2);
+  assert.equal(applyReqs[1].enabled, true);
+  assert.equal(applyReqs[1].gateway_mode, 'tun');
+  assert.equal(applyReqs[1].system_proxy, false);
   assert.equal(h.api.getDraft().gateway_mode, 'tun');
-  assert.equal(h.api.getDraft().enabled, true);
   assert.equal(h.api.getDraft().system_proxy, false);
-  assert.equal(h.byId.get('vpn-system-proxy-quick').disabled, true, 'system_proxy quick toggle must be disabled in TUN mode');
-  assert.equal(h.byId.get('vpn-system-proxy').disabled, true, 'system_proxy settings toggle must be disabled in TUN mode');
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, false);
+  assert.equal(h.byId.get('vpn-system-proxy-quick').disabled, false, 'System Proxy toggle must stay directly clickable in TUN mode');
+  assert.equal(h.byId.get('vpn-system-proxy').disabled, false, 'Settings System Proxy toggle must stay directly clickable in TUN mode');
 
-  // Unchecking Enable switches gateway_mode to 'off' and remembers 'tun'; re-checking restores 'tun'.
-  enEl.checked = false;
-  enEl.dispatchEvent('change');
-  assert.equal(h.api.getDraft().gateway_mode, 'off');
-  enEl.checked = true;
-  enEl.dispatchEvent('change');
-  assert.equal(h.api.getDraft().gateway_mode, 'tun');
+  // Clicking Settings System Proxy ON from TUN switches back to System Proxy in 1 click.
+  const sysSettingsEl = h.byId.get('vpn-system-proxy');
+  sysSettingsEl.checked = true;
+  sysSettingsEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 3);
+  assert.equal(applyReqs[2].gateway_mode, 'proxy');
+  assert.equal(applyReqs[2].system_proxy, true);
+  assert.equal(h.byId.get('vpn-tun-mode-quick').checked, false);
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, true);
 
-  // Selecting 'off' unchecks Enable.
-  h.localModeBtns.find((b) => b.dataset.vpnLocalMode === 'off').click();
+  // Toggling System Proxy OFF immediately stops VPN cleanly.
+  sysQuickEl.checked = false;
+  sysQuickEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 4);
+  assert.equal(applyReqs[3].enabled, false);
+  assert.equal(applyReqs[3].gateway_mode, 'off');
+  assert.equal(applyReqs[3].system_proxy, false);
   assert.equal(h.api.getDraft().enabled, false);
-  assert.equal(h.byId.get('vpn-enabled').checked, false);
+  assert.equal(h.api.getDraft().gateway_mode, 'off');
 
-  // Switch back to proxy + set invalid port BEFORE save -> ZERO IPC sent!
-  h.localModeBtns.find((b) => b.dataset.vpnLocalMode === 'proxy').click();
+  // Local-port-only mode (CLI / degraded OS proxy): Stop button appears and stops VPN in 1 click.
+  currentStatus = defaultStatus({ running: true, gateway_mode: 'proxy', system_proxy_enabled: false });
+  h.clock.advance(10_000);
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-btn-stop-local').hidden, false, 'Stop button must appear for local-port-only proxy');
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, false);
+  h.byId.get('vpn-btn-stop-local').click();
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 5);
+  assert.equal(applyReqs[4].enabled, false);
+  assert.equal(applyReqs[4].gateway_mode, 'off');
+  assert.equal(h.byId.get('vpn-btn-stop-local').hidden, true);
+
+  // Failed TUN activation rolls back cleanly to OFF and surfaces error banner.
+  failNextApply = true;
+  tunQuickEl.checked = true;
+  tunQuickEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 6);
+  assert.equal(h.byId.get('vpn-tun-mode-quick').checked, false, 'Failed TUN start must roll switch back to OFF');
+  assert.equal(h.byId.get('vpn-error').hidden, false);
+
+  // Proxy Mode (Rule/Global/Direct) applies immediately without Save & Apply AND syncs cloud profile!
+  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 7);
+  assert.equal(applyReqs[6].route_mode, 'global');
+  assert.equal(profileSaves.some((p) => p.route_mode === 'global'), true, 'Instant Proxy Mode switch must sync cloud profile');
+  assert.equal(h.api.getDraft().dirty, false);
+
+  // Coalescing & Refresh guard: rapid System Proxy ON -> TUN ON + Allow LAN ON while first apply is in flight!
+  nextApplyDeferred = makeDeferred();
+  const inFlightDef = nextApplyDeferred;
+  sysQuickEl.checked = true;
+  sysQuickEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 8);
+  // Click Refresh while quick-apply is still in flight -> must NOT snap switch back to OFF!
+  h.byId.get('vpn-btn-refresh').click();
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-system-proxy-quick').checked, true, 'Refresh mid quick-apply must not revert optimistic toggle');
+  // Rapidly click Allow LAN ON + back to System Proxy ON while first call is in flight -> coalesces cleanly.
+  const lanQuickEl = h.byId.get('vpn-allow-lan-quick');
+  lanQuickEl.checked = true;
+  lanQuickEl.dispatchEvent('change');
+  inFlightDef.resolve(defaultStatus({ running: true, gateway_mode: 'proxy', system_proxy_enabled: true, route_mode: 'global', allow_lan: false, ipv6_policy: 'disable' }));
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, 9);
+  assert.equal(applyReqs[8].allow_lan, true);
+  assert.equal(h.api.getDraft().allow_lan, true);
+  assert.equal(h.api.getDraft().system_proxy, true);
+
+  // Test invalid port validation blocks Settings Save IPC!
   const portEl = h.byId.get('vpn-listen-port');
   for (const badPort of ['0', '65536', '7890.5', 'abc', '']) {
     portEl.value = badPort;
@@ -1791,16 +1892,17 @@ async function checkEnableGatewayCouplingTunAndStrictPortValidation() {
   }
 
   // Valid port + IPv6 dual_stack -> Save succeeds and reconciles legacy daemon 'proxy' -> 'dual_stack'.
+  const applyBeforeSave = applyReqs.length;
   portEl.value = '8890';
   portEl.dispatchEvent('input');
   const ipv6El = h.byId.get('vpn-ipv6-policy');
   ipv6El.value = 'dual_stack';
   ipv6El.dispatchEvent('change');
-  nextApplyStatus = defaultStatus({ running: true, gateway_mode: 'proxy', listen_addr: '127.0.0.1:8890', ipv6_policy: 'proxy' });
+  nextApplyStatus = defaultStatus({ running: true, gateway_mode: 'proxy', system_proxy_enabled: true, listen_addr: '127.0.0.1:8890', ipv6_policy: 'proxy' });
   await h.api.saveLocalSettings();
-  assert.equal(applyReqs.length, 1);
-  assert.equal(applyReqs[0].listen_port, 8890);
-  assert.equal(applyReqs[0].ipv6_policy, 'dual_stack');
+  assert.equal(applyReqs.length, applyBeforeSave + 1);
+  assert.equal(applyReqs[applyBeforeSave].listen_port, 8890);
+  assert.equal(applyReqs[applyBeforeSave].ipv6_policy, 'dual_stack');
   assert.equal(h.api.getDraft().ipv6_policy, 'dual_stack', 'Daemon legacy "proxy" must round-trip cleanly to dual_stack');
   assert.equal(h.api.getDraft().dirty, false);
 
@@ -1838,7 +1940,9 @@ async function checkFailureSurfacingCoalescingAndPollRaceGuards() {
   await flushMicrotasks();
 
   // 1. Partial save failure: cmd_vpn_profile_save fails, cmd_vpn_apply succeeds -> NEVER swallowed, draft stays dirty!
-  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  const cnFailEl = h.byId.get('vpn-cn-bypass');
+  cnFailEl.checked = false;
+  cnFailEl.dispatchEvent('change');
   await h.api.saveLocalSettings();
   assert.equal(h.byId.get('vpn-error').hidden, false, 'Partial profile save failure must be surfaced');
   assert.ok(h.byId.get('vpn-error-msg').textContent.includes('409 revision conflict'));
@@ -2281,6 +2385,17 @@ async function checkHomeBentoSparklineCopyEnvAndConnectionsBreakdown() {
           ],
         });
       }
+      if (cmd === 'cmd_vpn_apply') {
+        return defaultStatus({
+          running: vpnRunning,
+          gateway_mode: vpnRunning ? 'proxy' : 'off',
+          allow_lan: payload && payload.req && typeof payload.req.allow_lan === 'boolean' ? payload.req.allow_lan : false,
+          bytes_tx: pollStep * 100_000,
+          bytes_rx: pollStep * 500_000,
+          tx_bps: vpnRunning ? pollStep * 10_240 : 0,
+          rx_bps: vpnRunning ? pollStep * 51_200 : 0,
+        });
+      }
       if (cmd === 'cmd_vpn_template_get') return sampleServerXboardTemplate('deadbeef1234');
       return {};
     },
@@ -2304,8 +2419,8 @@ async function checkHomeBentoSparklineCopyEnvAndConnectionsBreakdown() {
   h.clock.advance(2000);
   assert.equal(h.byId.get('vpn-btn-copy-env').classList.contains('is-copied'), false);
 
-  // Card 2: Sparkline updates ONLY on poll snapshots (zero timers/RAF), caps at 30 samples, clears when VPN OFF.
-  assert.equal(h.api.getState().speedHistory.length, 1);
+  // Card 2: Sparkline updates ONLY on daemon status snapshots (zero timers/RAF), caps at 30 samples, clears when VPN OFF.
+  assert.equal(h.api.getState().speedHistory.length, 2);
   assert.ok(h.byId.get('vpn-stat-up-speed').textContent.includes('KB/s'));
   assert.ok(h.byId.get('vpn-stat-down-speed').textContent.includes('KB/s'));
   assert.ok((h.byId.get('vpn-spark-rx-line').getAttribute('d') || '').startsWith('M '));
@@ -2619,12 +2734,14 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   assert.ok(h.copiedTexts[h.copiedTexts.length - 1].includes('127.0.0.1:7890'), 'P2-4: live running listen_addr port must take precedence over unsaved draft port');
 
   // P2-10: Clicking header Refresh (#vpn-btn-refresh) MUST NOT overwrite dirty local drafts!
-  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
-  assert.equal(h.api.getDraft().route_mode, 'global');
+  const cnDirtyEl = h.byId.get('vpn-cn-bypass');
+  cnDirtyEl.checked = false;
+  cnDirtyEl.dispatchEvent('change');
+  assert.equal(h.api.getDraft().cn_bypass, false);
   assert.equal(h.api.getDraft().dirty, true);
   h.byId.get('vpn-btn-refresh').click();
   await flushMicrotasks();
-  assert.equal(h.api.getDraft().route_mode, 'global', 'P2-10: header Refresh must preserve dirty local route_mode draft');
+  assert.equal(h.api.getDraft().cn_bypass, false, 'P2-10: header Refresh must preserve dirty local cn_bypass draft');
   assert.equal(h.api.getDraft().listen_port, 9999, 'P2-10: header Refresh must preserve dirty local listen_port draft');
 
   // When VPN is stopped, copyProxyEnv falls back to saved/draft port (9999).
@@ -3901,7 +4018,9 @@ async function checkClashVergeAsyncDelayStreamingAndImmediateGroupSelect() {
   assert.equal(h.byId.get('vpn-btn-save').hidden, true);
 
   // Editing an actual Settings field DOES mark draft dirty and reveal Save & Apply!
-  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  const cnSettingsEl = h.byId.get('vpn-cn-bypass');
+  cnSettingsEl.checked = false;
+  cnSettingsEl.dispatchEvent('change');
   assert.equal(h.api.getDraft().dirty, true);
   assert.equal(h.byId.get('vpn-btn-save').hidden, false, 'Unsaved Settings edit must reveal Save & Apply');
   assert.equal(h.byId.get('vpn-btn-save').classList.contains('primary'), true);
@@ -4125,7 +4244,9 @@ async function checkSerializedProfileSyncConflictRebaseAndPerTargetProbeGenerati
 
   // 3. P1 #3c: Overlapping Save & Apply waits for active background sync, uses latest revision,
   //    and excludes in-flight group switches from cmd_vpn_apply so it never restores stale values!
-  h.routeModeBtns.find((b) => b.dataset.vpnRouteMode === 'global').click();
+  const cnRaceEl = h.byId.get('vpn-cn-bypass');
+  cnRaceEl.checked = false;
+  cnRaceEl.dispatchEvent('change');
   // Start a new switch on AdBlock -> 'REJECT' (left in-flight while Save & Apply runs!).
   findCardInGroup(vpnMod.GROUP_ADBLOCK, 'REJECT').click();
   await flushMicrotasks();
