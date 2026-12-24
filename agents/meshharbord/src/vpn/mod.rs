@@ -908,6 +908,12 @@ mod runtime {
         ws_sink_gen: std::sync::atomic::AtomicU64,
         #[cfg(feature = "vpn-ingress")]
         auth_table: Arc<NodeAuthTable>,
+        /// Serializes `handle_node_auth_table` end-to-end (`auth_table`, `transit_routes`,
+        /// `carrier_meter`, `exit_endpoints`, and `reconcile_ingress_servers`) and tracks
+        /// `(last_applied_rev, last_applied_generated_at_ms)` so out-of-order spawned WS
+        /// handler tasks cannot overwrite a newer revision OR a newer equal-revision snapshot.
+        #[cfg(feature = "vpn-ingress")]
+        auth_table_apply_lock: tokio::sync::Mutex<(u64, u64)>,
         #[cfg(feature = "vpn-ingress")]
         exit_endpoints: Arc<parking_lot::RwLock<HashMap<String, SocketAddr>>>,
         #[cfg(feature = "vpn-ingress")]
@@ -1048,6 +1054,8 @@ mod runtime {
                 ws_sink_gen: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "vpn-ingress")]
                 auth_table: NodeAuthTable::new(),
+                #[cfg(feature = "vpn-ingress")]
+                auth_table_apply_lock: tokio::sync::Mutex::new((0, 0)),
                 #[cfg(feature = "vpn-ingress")]
                 exit_endpoints: Arc::new(parking_lot::RwLock::new(HashMap::new())),
                 #[cfg(feature = "vpn-ingress")]
@@ -1743,13 +1751,32 @@ mod runtime {
             }
             #[cfg(feature = "vpn-ingress")]
             {
+                let mut last_applied = self.auth_table_apply_lock.lock().await;
+                let (last_rev, last_gen_ms) = *last_applied;
+                let is_stale_rev = payload.revision > 0 && payload.revision < last_rev;
+                let is_stale_same_rev = payload.revision == last_rev
+                    && payload.generated_at_ms > 0
+                    && payload.generated_at_ms < last_gen_ms;
+                if is_stale_rev || is_stale_same_rev {
+                    tracing::info!(
+                        node_id = %payload.node_id,
+                        incoming_rev = payload.revision,
+                        incoming_gen_ms = payload.generated_at_ms,
+                        last_applied_rev = last_rev,
+                        last_applied_gen_ms = last_gen_ms,
+                        "vpn: ignoring stale out-of-order VpnNodeAuthTable snapshot"
+                    );
+                    drop(last_applied);
+                    return self.build_server_gateway_status().await;
+                }
+
                 let mut table_entries: Vec<(
                     [u8; 32],
                     Option<[u8; 32]>,
                     UserVpnGrant,
                     UserQuotaLimits,
                     HashSet<IpAddr>,
-                )> = Vec::with_capacity(payload.entries.len() * 2);
+                )> = Vec::with_capacity(payload.entries.len() * 3);
                 let mut next_exit_endpoints: HashMap<String, SocketAddr> = HashMap::new();
 
                 for entry in &payload.entries {
@@ -1806,6 +1833,33 @@ mod runtime {
                         ss2022_user_psk,
                         hy2_auth_token,
                     };
+                    // Overlap rows (prev/next UTC day) carry ONLY that day's own derived
+                    // VLESS/SS2022/Hy2 credentials (never copying today's creds onto overlap
+                    // rows) so secondary indexes are collision-free and cover all 3 UTC days.
+                    let prev_grant = UserVpnGrant {
+                        vless_uuid: entry
+                            .prev_vless_uuid_hex
+                            .as_deref()
+                            .and_then(decode_hex_16),
+                        ss2022_user_psk: entry
+                            .prev_ss2022_user_psk_hex
+                            .as_deref()
+                            .and_then(decode_hex_32),
+                        hy2_auth_token: entry.prev_hy2_auth_token.clone(),
+                        ..grant.clone()
+                    };
+                    let next_grant = UserVpnGrant {
+                        vless_uuid: entry
+                            .next_vless_uuid_hex
+                            .as_deref()
+                            .and_then(decode_hex_16),
+                        ss2022_user_psk: entry
+                            .next_ss2022_user_psk_hex
+                            .as_deref()
+                            .and_then(decode_hex_32),
+                        hy2_auth_token: entry.next_hy2_auth_token.clone(),
+                        ..grant.clone()
+                    };
                     let limits = UserQuotaLimits {
                         speed_limit_mbps: entry.speed_limit_mbps,
                         remaining_quota_bytes: entry.remaining_quota_bytes,
@@ -1819,17 +1873,37 @@ mod runtime {
                     table_entries.push((
                         token_hash,
                         raw_token,
-                        grant.clone(),
+                        grant,
                         limits.clone(),
                         authorized_entry_ips.clone(),
                     ));
-                    if let Some(prev_hash) = entry
+                    let prev_hash = entry
                         .prev_token_sha256
                         .as_deref()
                         .and_then(decode_hex_32)
-                        .filter(|h| *h != token_hash)
+                        .filter(|h| *h != token_hash);
+                    if let Some(prev_hash) = prev_hash {
+                        table_entries.push((
+                            prev_hash,
+                            None,
+                            prev_grant,
+                            limits.clone(),
+                            authorized_entry_ips.clone(),
+                        ));
+                    }
+                    if let Some(next_hash) = entry
+                        .next_token_sha256
+                        .as_deref()
+                        .and_then(decode_hex_32)
+                        .filter(|h| *h != token_hash && Some(*h) != prev_hash)
                     {
-                        table_entries.push((prev_hash, None, grant, limits, authorized_entry_ips));
+                        table_entries.push((
+                            next_hash,
+                            None,
+                            next_grant,
+                            limits,
+                            authorized_entry_ips,
+                        ));
                     }
                 }
 
@@ -1878,6 +1952,12 @@ mod runtime {
                 // Reconcile multi-protocol ingress listeners (MHVF1 + Reality + Hysteria2 + SS2022)
                 // and manage the 30 s usage-report task (stopped when no ingress server is active).
                 self.reconcile_ingress_servers(&payload).await;
+                if payload.revision > last_rev {
+                    *last_applied = (payload.revision, payload.generated_at_ms);
+                } else if payload.revision == last_rev {
+                    *last_applied = (last_rev, last_gen_ms.max(payload.generated_at_ms));
+                }
+                drop(last_applied);
 
                 tracing::info!(
                     node_id = %payload.node_id,
@@ -6476,13 +6556,20 @@ mod runtime {
                     user_id: "u1".into(),
                     token_sha256: hex::encode(token_hash),
                     prev_token_sha256: None,
+                    next_token_sha256: None,
                     allowed_exit_ids: vec!["node-both-1".into()],
                     allowed_exit_ips: vec!["100.64.0.1".into()],
                     allowed_exit_addrs: vec!["100.64.0.1:18443".into()],
                     allow_direct_exit: true,
                     vless_uuid_hex: Some(hex::encode(derive_vless_uuid(&raw_token))),
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
                     hy2_auth_token: Some(derive_hy2_auth_token(&raw_token)),
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
                     ss2022_user_psk_hex: Some(hex::encode(derive_ss2022_user_psk(&raw_token))),
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
                     authorized_entry_ips: vec![],
                     relay_token_hex: Some(hex::encode(raw_token)),
                     credential_rev: 2,
@@ -6669,6 +6756,234 @@ mod runtime {
 
         #[cfg(feature = "vpn-ingress")]
         #[tokio::test]
+        async fn node_auth_table_accepts_72h_overlap_preserves_vless_raw_token_and_revokes_on_rev_bump() {
+            let cfg = crate::config::test_fixture();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+
+            let prev_token = [0x11u8; 32];
+            let cur_token = [0x22u8; 32];
+            let next_token = [0x33u8; 32];
+            let prev_hash = meshharbor_vpn_core::flow_proto::hash_user_token(&prev_token);
+            let cur_hash = meshharbor_vpn_core::flow_proto::hash_user_token(&cur_token);
+            let next_hash = meshharbor_vpn_core::flow_proto::hash_user_token(&next_token);
+            let prev_vless = derive_vless_uuid(&prev_token);
+            let cur_vless = derive_vless_uuid(&cur_token);
+            let next_vless = derive_vless_uuid(&next_token);
+            let prev_hy2 = derive_hy2_auth_token(&prev_token);
+            let cur_hy2 = derive_hy2_auth_token(&cur_token);
+            let next_hy2 = derive_hy2_auth_token(&next_token);
+            let prev_ss = derive_ss2022_user_psk(&prev_token);
+            let cur_ss = derive_ss2022_user_psk(&cur_token);
+            let next_ss = derive_ss2022_user_psk(&next_token);
+            let future_ms = (meshharbor_vpn_core::flow_proto::now_unix_ms() as u64) + 3_600_000;
+
+            let payload_v1 = VpnNodeAuthTablePayload {
+                tenant_id: "tid1".into(),
+                node_id: "entry-overlap-1".into(),
+                role: VpnNodeRole::Entry,
+                revision: 1,
+                generated_at_ms: 1_700_000_000_000,
+                entries: vec![VpnNodeAuthEntry {
+                    user_id: "u-overlap".into(),
+                    token_sha256: hex::encode(cur_hash),
+                    prev_token_sha256: Some(hex::encode(prev_hash)),
+                    next_token_sha256: Some(hex::encode(next_hash)),
+                    allowed_exit_ids: vec!["exit-1".into()],
+                    allowed_exit_ips: vec!["100.64.0.10".into()],
+                    allowed_exit_addrs: vec!["100.64.0.10:18443".into()],
+                    allow_direct_exit: false,
+                    vless_uuid_hex: Some(hex::encode(cur_vless)),
+                    prev_vless_uuid_hex: Some(hex::encode(prev_vless)),
+                    next_vless_uuid_hex: Some(hex::encode(next_vless)),
+                    hy2_auth_token: Some(cur_hy2.clone()),
+                    prev_hy2_auth_token: Some(prev_hy2.clone()),
+                    next_hy2_auth_token: Some(next_hy2.clone()),
+                    ss2022_user_psk_hex: Some(hex::encode(cur_ss)),
+                    prev_ss2022_user_psk_hex: Some(hex::encode(prev_ss)),
+                    next_ss2022_user_psk_hex: Some(hex::encode(next_ss)),
+                    authorized_entry_ips: vec![],
+                    relay_token_hex: Some(hex::encode(cur_token)),
+                    credential_rev: 1,
+                    expires_at_ms: future_ms,
+                    is_admin: false,
+                    speed_limit_mbps: None,
+                    remaining_quota_bytes: None,
+                    device_limit: None,
+                    max_concurrent_flows: None,
+                    suspended: false,
+                    quota_exceeded: false,
+                    account_expires_at_ms: None,
+                }],
+                node_secret_config: None,
+                transit_routes: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+
+            let _ = mgr.handle_node_auth_table(payload_v1.clone()).await;
+
+            // All 3 UTC day tokens authenticate cleanly via MHVF1.
+            for tok in [&prev_token, &cur_token, &next_token] {
+                let (user, _watch) = mgr
+                    .auth_table
+                    .authenticate_mhvf(tok, 1, Some("exit-1"), false)
+                    .expect("all three overlap day tokens must authenticate");
+                assert_eq!(user.user_id, "u-overlap");
+            }
+            assert!(mgr.auth_table.user_can_forward("u-overlap"));
+
+            // All 3 UTC day secondary protocol credentials (VLESS, Hysteria2, SS2022)
+            // authenticate cleanly AND yield `raw_user_token == Some(cur_token)` for Entry relay!
+            for uuid in [&prev_vless, &cur_vless, &next_vless] {
+                let (vless_user, _watch) = mgr
+                    .auth_table
+                    .authenticate_vless_uuid(uuid, Some("exit-1"))
+                    .expect("overlap VLESS UUID must authenticate");
+                assert_eq!(vless_user.raw_user_token, Some(cur_token));
+            }
+            for hy2 in [&prev_hy2, &cur_hy2, &next_hy2] {
+                let (hy2_user, _watch) = mgr
+                    .auth_table
+                    .authenticate_hy2_token(hy2, Some("exit-1"))
+                    .expect("overlap Hysteria2 token must authenticate");
+                assert_eq!(hy2_user.raw_user_token, Some(cur_token));
+            }
+            for upsk in [&prev_ss, &cur_ss, &next_ss] {
+                let eih = meshharbor_vpn_core::flow_proto::compute_ss2022_eih_hash(upsk);
+                let (ss_user, got_psk, _watch) = mgr
+                    .auth_table
+                    .authenticate_ss2022_eih(&eih, Some("exit-1"))
+                    .expect("overlap SS2022 EIH must authenticate");
+                assert_eq!(got_psk, *upsk);
+                assert_eq!(ss_user.raw_user_token, Some(cur_token));
+            }
+
+            // Bumping credential_rev from 1 -> 2 immediately rejects all 3 prior-rev day credentials
+            // across MHVF1, VLESS, Hysteria2, and SS2022.
+            let rev2_token = [0x44u8; 32];
+            let rev2_hash = meshharbor_vpn_core::flow_proto::hash_user_token(&rev2_token);
+            let payload_v2 = VpnNodeAuthTablePayload {
+                tenant_id: "tid1".into(),
+                node_id: "entry-overlap-1".into(),
+                role: VpnNodeRole::Entry,
+                revision: 2,
+                generated_at_ms: 1_700_000_010_000,
+                entries: vec![VpnNodeAuthEntry {
+                    user_id: "u-overlap".into(),
+                    token_sha256: hex::encode(rev2_hash),
+                    prev_token_sha256: None,
+                    next_token_sha256: None,
+                    allowed_exit_ids: vec!["exit-1".into()],
+                    allowed_exit_ips: vec!["100.64.0.10".into()],
+                    allowed_exit_addrs: vec!["100.64.0.10:18443".into()],
+                    allow_direct_exit: false,
+                    vless_uuid_hex: None,
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
+                    hy2_auth_token: None,
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
+                    ss2022_user_psk_hex: None,
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
+                    authorized_entry_ips: vec![],
+                    relay_token_hex: Some(hex::encode(rev2_token)),
+                    credential_rev: 2,
+                    expires_at_ms: future_ms,
+                    is_admin: false,
+                    speed_limit_mbps: None,
+                    remaining_quota_bytes: None,
+                    device_limit: None,
+                    max_concurrent_flows: None,
+                    suspended: false,
+                    quota_exceeded: false,
+                    account_expires_at_ms: None,
+                }],
+                node_secret_config: None,
+                transit_routes: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+            let _ = mgr.handle_node_auth_table(payload_v2).await;
+
+            for old_tok in [&prev_token, &cur_token, &next_token] {
+                assert!(
+                    mgr.auth_table
+                        .authenticate_mhvf(old_tok, 1, Some("exit-1"), false)
+                        .is_err(),
+                    "prior credential_rev MHVF1 token must be rejected immediately after rev bump"
+                );
+            }
+            for old_uuid in [&prev_vless, &cur_vless, &next_vless] {
+                assert!(mgr.auth_table.authenticate_vless_uuid(old_uuid, Some("exit-1")).is_err());
+            }
+            for old_hy2 in [&prev_hy2, &cur_hy2, &next_hy2] {
+                assert!(mgr.auth_table.authenticate_hy2_token(old_hy2, Some("exit-1")).is_err());
+            }
+            for old_ss in [&prev_ss, &cur_ss, &next_ss] {
+                let eih = meshharbor_vpn_core::flow_proto::compute_ss2022_eih_hash(old_ss);
+                assert!(mgr.auth_table.authenticate_ss2022_eih(&eih, Some("exit-1")).is_err());
+            }
+            assert!(
+                mgr.auth_table
+                    .authenticate_mhvf(&rev2_token, 2, Some("exit-1"), false)
+                    .is_ok()
+            );
+
+            // Delayed stale revision (revision=1 < last_applied_rev=2) is ignored end-to-end
+            // without overwriting rev 2 grants, exit endpoints, or ingress state.
+            let _ = mgr.handle_node_auth_table(payload_v1).await;
+            assert!(
+                mgr.auth_table
+                    .authenticate_mhvf(&rev2_token, 2, Some("exit-1"), false)
+                    .is_ok(),
+                "stale revision=1 payload must not disturb revision=2 grants"
+            );
+            for old_tok in [&prev_token, &cur_token, &next_token] {
+                assert!(
+                    mgr.auth_table
+                        .authenticate_mhvf(old_tok, 1, Some("exit-1"), false)
+                        .is_err()
+                );
+            }
+
+            // Equal-revision snapshot with older `generated_at_ms` is also ignored so a
+            // delayed periodic refresh cannot roll back a fresher snapshot at the same revision.
+            let stale_same_rev = VpnNodeAuthTablePayload {
+                tenant_id: "tid1".into(),
+                node_id: "entry-overlap-1".into(),
+                role: VpnNodeRole::Entry,
+                revision: 2,
+                generated_at_ms: 1_700_000_005_000, // older than payload_v2's 1_700_000_010_000
+                entries: vec![],
+                node_secret_config: None,
+                transit_routes: vec![],
+                carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
+                carrier_hard_remaining_bytes: None,
+                carrier_hard_exhausted: false,
+                carrier_period_uplink_bytes: 0,
+                carrier_period_downlink_bytes: 0,
+            };
+            let _ = mgr.handle_node_auth_table(stale_same_rev).await;
+            assert!(
+                mgr.auth_table
+                    .authenticate_mhvf(&rev2_token, 2, Some("exit-1"), false)
+                    .is_ok(),
+                "equal-revision payload with older generated_at_ms must not roll back fresher snapshot"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[cfg(feature = "vpn-ingress")]
+        #[tokio::test]
         async fn exit_only_ss2022_auth_hysteria2_obfs_active_paths_and_unprivileged_linux_binder() {
             use meshharbor_vpn_core::outbounds::Outbound;
             use meshharbor_vpn_core::outbounds::shadowsocks::ShadowsocksOutbound;
@@ -6748,13 +7063,20 @@ mod runtime {
                     user_id: "u-exit-ss".into(),
                     token_sha256: hex::encode(token_hash),
                     prev_token_sha256: None,
+                    next_token_sha256: None,
                     allowed_exit_ids: vec!["exit-only-1".into()],
                     allowed_exit_ips: vec!["100.64.0.9".into()],
                     allowed_exit_addrs: vec![],
                     allow_direct_exit: true,
                     vless_uuid_hex: Some(hex::encode(derive_vless_uuid(&raw_token))),
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
                     hy2_auth_token: Some(derive_hy2_auth_token(&raw_token)),
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
                     ss2022_user_psk_hex: Some(hex::encode(user_psk)),
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
                     authorized_entry_ips: vec![],
                     relay_token_hex: None, // Strictly omitted on Exit-only nodes!
                     credential_rev: 1,
@@ -8384,13 +8706,20 @@ mod runtime {
                     user_id: "u-secret".into(),
                     token_sha256: hex::encode(token_hash),
                     prev_token_sha256: None,
+                    next_token_sha256: None,
                     allowed_exit_ids: vec!["exit-hk-1".into()],
                     allowed_exit_ips: vec!["100.64.0.22".into()],
                     allowed_exit_addrs: vec!["100.64.0.22:18443".into()],
                     allow_direct_exit: false,
                     vless_uuid_hex: None,
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
                     hy2_auth_token: None,
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
                     ss2022_user_psk_hex: None,
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
                     authorized_entry_ips: vec![],
                     relay_token_hex: Some(hex::encode(raw_token)),
                     credential_rev: 1,
@@ -8569,13 +8898,20 @@ mod runtime {
                             meshharbor_vpn_core::flow_proto::hash_user_token(&raw_token),
                         ),
                         prev_token_sha256: None,
+                        next_token_sha256: None,
                         allowed_exit_ids: vec!["exit-1".into()],
                         allowed_exit_ips: vec!["100.64.250.100".into()],
                         allowed_exit_addrs: vec!["100.64.250.100:18443".into()],
                         allow_direct_exit: false,
                         vless_uuid_hex: None,
+                        prev_vless_uuid_hex: None,
+                        next_vless_uuid_hex: None,
                         hy2_auth_token: None,
+                        prev_hy2_auth_token: None,
+                        next_hy2_auth_token: None,
                         ss2022_user_psk_hex: None,
+                        prev_ss2022_user_psk_hex: None,
+                        next_ss2022_user_psk_hex: None,
                         authorized_entry_ips: vec![],
                         relay_token_hex: Some(hex::encode(raw_token)),
                         credential_rev: 1,
@@ -8949,13 +9285,20 @@ mod runtime {
                     user_id: "u-e2e".into(),
                     token_sha256: hex::encode(token_hash),
                     prev_token_sha256: None,
+                    next_token_sha256: None,
                     allowed_exit_ids: vec!["exit-hk-e2e".into()],
                     allowed_exit_ips: vec![exit_addr.ip().to_string()],
                     allowed_exit_addrs: vec![exit_addr.to_string()],
                     allow_direct_exit: false,
                     vless_uuid_hex: None,
+                    prev_vless_uuid_hex: None,
+                    next_vless_uuid_hex: None,
                     hy2_auth_token: None,
+                    prev_hy2_auth_token: None,
+                    next_hy2_auth_token: None,
                     ss2022_user_psk_hex: None,
+                    prev_ss2022_user_psk_hex: None,
+                    next_ss2022_user_psk_hex: None,
                     authorized_entry_ips: vec![],
                     relay_token_hex: Some(hex::encode(raw_token)),
                     credential_rev: 1,

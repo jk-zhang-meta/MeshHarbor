@@ -12825,13 +12825,20 @@ mod fr130_wire_tests {
                     user_id: "u1".into(),
                     token_sha256: "abc".into(),
                     prev_token_sha256: Some("def".into()),
+                    next_token_sha256: Some("ghi".into()),
                     allowed_exit_ids: vec!["n1".into()],
                     allowed_exit_ips: vec!["100.64.0.2".into()],
                     allowed_exit_addrs: vec!["100.64.0.2:18443".into()],
                     allow_direct_exit: true,
-                    vless_uuid_hex: None,
-                    hy2_auth_token: None,
-                    ss2022_user_psk_hex: None,
+                    vless_uuid_hex: Some("11111111111111111111111111111111".into()),
+                    prev_vless_uuid_hex: Some("22222222222222222222222222222222".into()),
+                    next_vless_uuid_hex: Some("33333333333333333333333333333333".into()),
+                    hy2_auth_token: Some("hy2-cur".into()),
+                    prev_hy2_auth_token: Some("hy2-prev".into()),
+                    next_hy2_auth_token: Some("hy2-next".into()),
+                    ss2022_user_psk_hex: Some("aa".repeat(32)),
+                    prev_ss2022_user_psk_hex: Some("bb".repeat(32)),
+                    next_ss2022_user_psk_hex: Some("cc".repeat(32)),
                     authorized_entry_ips: vec![],
                     relay_token_hex: None,
                     credential_rev: 3,
@@ -12860,12 +12867,76 @@ mod fr130_wire_tests {
             serde_json::from_str::<ServerMsg>(&auth_json).unwrap(),
             ServerMsg::VpnNodeAuthTable { payload }
                 if payload.revision == 5
+                    && payload.entries[0].prev_token_sha256.as_deref() == Some("def")
+                    && payload.entries[0].next_token_sha256.as_deref() == Some("ghi")
+                    && payload.entries[0].prev_vless_uuid_hex.as_deref()
+                        == Some("22222222222222222222222222222222")
+                    && payload.entries[0].next_vless_uuid_hex.as_deref()
+                        == Some("33333333333333333333333333333333")
+                    && payload.entries[0].prev_hy2_auth_token.as_deref() == Some("hy2-prev")
+                    && payload.entries[0].next_hy2_auth_token.as_deref() == Some("hy2-next")
+                    && payload.entries[0].prev_ss2022_user_psk_hex.as_deref()
+                        == Some("bb".repeat(32).as_str())
+                    && payload.entries[0].next_ss2022_user_psk_hex.as_deref()
+                        == Some("cc".repeat(32).as_str())
                     && payload.carrier_billing_mode == crate::models::CarrierBillingMode::EgressOnly
                     && payload.carrier_hard_remaining_bytes == Some(50_000_000)
                     && !payload.carrier_hard_exhausted
                     && payload.carrier_period_uplink_bytes == 12_000_000
                     && payload.carrier_period_downlink_bytes == 34_000_000
         ));
+        // Direction 1 (old server -> new agent): payloads omitting new overlap fields deserialize to `None`.
+        let mut legacy_server_val: serde_json::Value = serde_json::from_str(&auth_json).unwrap();
+        if let Some(entry_obj) = legacy_server_val["entries"][0].as_object_mut() {
+            for field in [
+                "next_token_sha256",
+                "prev_vless_uuid_hex",
+                "next_vless_uuid_hex",
+                "prev_hy2_auth_token",
+                "next_hy2_auth_token",
+                "prev_ss2022_user_psk_hex",
+                "next_ss2022_user_psk_hex",
+            ] {
+                entry_obj.remove(field);
+            }
+        }
+        let legacy_server_json = serde_json::to_string(&legacy_server_val).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&legacy_server_json).unwrap(),
+            ServerMsg::VpnNodeAuthTable { payload }
+                if payload.entries[0].next_token_sha256.is_none()
+                    && payload.entries[0].prev_vless_uuid_hex.is_none()
+                    && payload.entries[0].next_vless_uuid_hex.is_none()
+                    && payload.entries[0].prev_hy2_auth_token.is_none()
+                    && payload.entries[0].next_hy2_auth_token.is_none()
+                    && payload.entries[0].prev_ss2022_user_psk_hex.is_none()
+                    && payload.entries[0].next_ss2022_user_psk_hex.is_none()
+        ));
+        // Direction 2 (new server -> pre-patch legacy agent): a legacy reader struct without any
+        // new overlap fields deserializes the full new server payload cleanly (no deny_unknown_fields).
+        #[derive(serde::Deserialize)]
+        struct LegacyVpnNodeAuthEntry {
+            user_id: String,
+            token_sha256: String,
+            #[serde(default)]
+            prev_token_sha256: Option<String>,
+            credential_rev: u64,
+            expires_at_ms: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct LegacyVpnNodeAuthTable {
+            entries: Vec<LegacyVpnNodeAuthEntry>,
+        }
+        let legacy_decoded: LegacyVpnNodeAuthTable = serde_json::from_str(&auth_json).unwrap();
+        assert_eq!(legacy_decoded.entries.len(), 1);
+        assert_eq!(legacy_decoded.entries[0].user_id, "u1");
+        assert_eq!(legacy_decoded.entries[0].token_sha256, "abc");
+        assert_eq!(
+            legacy_decoded.entries[0].prev_token_sha256.as_deref(),
+            Some("def")
+        );
+        assert_eq!(legacy_decoded.entries[0].credential_rev, 3);
+        assert_eq!(legacy_decoded.entries[0].expires_at_ms, 1_800_000_000_000);
 
         let gw_msg = ServerMsg::VpnGatewayConfig {
             payload: Box::new(VpnGatewayConfigPayload {

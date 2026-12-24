@@ -836,6 +836,14 @@ struct AuthSnapshot {
     min_rev_by_user: HashMap<String, u64>,
     by_token_hash: HashMap<[u8; 32], UserVpnGrant>,
     raw_token_by_hash: HashMap<[u8; 32], [u8; 32]>,
+    /// Primary (today's) raw relay token per user on Entry/Both nodes so overlap-day
+    /// VLESS/Hysteria2/SS2022 clients can still relay Entry -> Exit MHVF1 flows without
+    /// ever exposing raw tokens on Exit-only nodes.
+    raw_token_by_user: HashMap<String, [u8; 32]>,
+    /// Active primary grant per `user_id` for long-lived `FlowRevokeWatch` continuity
+    /// across daily token rotation (still strictly enforces `credential_rev`, exits,
+    /// `allow_direct_exit`, `expires_at_ms`, quota, and immediate revocation).
+    by_user_id: HashMap<String, UserVpnGrant>,
     by_vless_uuid: HashMap<[u8; 16], [u8; 32]>,
     by_ss2022_eih: HashMap<[u8; 16], [u8; 32]>,
     by_hy2_hash: HashMap<[u8; 32], [u8; 32]>,
@@ -858,18 +866,77 @@ impl AuthSnapshot {
         self.by_vless_uuid.clear();
         self.by_ss2022_eih.clear();
         self.by_hy2_hash.clear();
+        self.by_user_id.clear();
         for (&token_hash, grant) in &self.by_token_hash {
+            let has_raw = self.raw_token_by_hash.contains_key(&token_hash);
+            match self.by_user_id.get(&grant.user_id) {
+                Some(existing)
+                    if existing.credential_rev > grant.credential_rev
+                        || (existing.credential_rev == grant.credential_rev && !has_raw) => {}
+                _ => {
+                    self.by_user_id.insert(grant.user_id.clone(), grant.clone());
+                }
+            }
             if let Some(uuid) = grant.vless_uuid {
-                self.by_vless_uuid.insert(uuid, token_hash);
+                let overwrite = self
+                    .by_vless_uuid
+                    .get(&uuid)
+                    .is_none_or(|prev_h| has_raw && !self.raw_token_by_hash.contains_key(prev_h));
+                if overwrite {
+                    self.by_vless_uuid.insert(uuid, token_hash);
+                }
             }
             if let Some(upsk) = grant.ss2022_user_psk {
-                self.by_ss2022_eih
-                    .insert(compute_ss2022_eih_hash(&upsk), token_hash);
+                let eih = compute_ss2022_eih_hash(&upsk);
+                let overwrite = self
+                    .by_ss2022_eih
+                    .get(&eih)
+                    .is_none_or(|prev_h| has_raw && !self.raw_token_by_hash.contains_key(prev_h));
+                if overwrite {
+                    self.by_ss2022_eih.insert(eih, token_hash);
+                }
             }
             if let Some(ref hy2) = grant.hy2_auth_token {
-                self.by_hy2_hash.insert(hash_str_token(hy2), token_hash);
+                let h = hash_str_token(hy2);
+                let overwrite = self
+                    .by_hy2_hash
+                    .get(&h)
+                    .is_none_or(|prev_h| has_raw && !self.raw_token_by_hash.contains_key(prev_h));
+                if overwrite {
+                    self.by_hy2_hash.insert(h, token_hash);
+                }
             }
         }
+    }
+
+    fn validate_grant_constraints<'a>(
+        &self,
+        grant: &'a UserVpnGrant,
+        cred_rev: u64,
+        required_exit_id: Option<&str>,
+        require_direct_exit: bool,
+        now_ms: i64,
+    ) -> Result<&'a UserVpnGrant, MhvfStatus> {
+        if let Some(&min_rev) = self.min_rev_by_user.get(&grant.user_id)
+            && (cred_rev < min_rev || grant.credential_rev < min_rev)
+        {
+            return Err(MhvfStatus::Unauthorized);
+        }
+        if cred_rev < grant.credential_rev {
+            return Err(MhvfStatus::Unauthorized);
+        }
+        if grant.expires_at_ms > 0 && now_ms >= grant.expires_at_ms {
+            return Err(MhvfStatus::Unauthorized);
+        }
+        if let Some(exit_id) = required_exit_id
+            && !grant.allowed_exit_ids.contains(exit_id)
+        {
+            return Err(MhvfStatus::ExitDenied);
+        }
+        if require_direct_exit && !grant.allow_direct_exit {
+            return Err(MhvfStatus::Unauthorized);
+        }
+        Ok(grant)
     }
 
     fn is_grant_valid(
@@ -883,26 +950,36 @@ impl AuthSnapshot {
         let Some(grant) = self.by_token_hash.get(token_hash) else {
             return Err(MhvfStatus::Unauthorized);
         };
-        if let Some(&min_rev) = self.min_rev_by_user.get(&grant.user_id) {
-            if cred_rev < min_rev || grant.credential_rev < min_rev {
-                return Err(MhvfStatus::Unauthorized);
-            }
-        }
-        if cred_rev < grant.credential_rev {
-            return Err(MhvfStatus::Unauthorized);
-        }
-        if grant.expires_at_ms > 0 && now_ms >= grant.expires_at_ms {
-            return Err(MhvfStatus::Unauthorized);
-        }
-        if let Some(exit_id) = required_exit_id {
-            if !grant.allowed_exit_ids.contains(exit_id) {
-                return Err(MhvfStatus::ExitDenied);
-            }
-        }
-        if require_direct_exit && !grant.allow_direct_exit {
-            return Err(MhvfStatus::Unauthorized);
-        }
-        Ok(grant)
+        self.validate_grant_constraints(
+            grant,
+            cred_rev,
+            required_exit_id,
+            require_direct_exit,
+            now_ms,
+        )
+    }
+
+    fn is_active_flow_valid(
+        &self,
+        token_hash: &[u8; 32],
+        user_id: &str,
+        cred_rev: u64,
+        required_exit_id: Option<&str>,
+        require_direct_exit: bool,
+        now_ms: i64,
+    ) -> Result<&UserVpnGrant, MhvfStatus> {
+        let grant = self
+            .by_token_hash
+            .get(token_hash)
+            .or_else(|| self.by_user_id.get(user_id))
+            .ok_or(MhvfStatus::Unauthorized)?;
+        self.validate_grant_constraints(
+            grant,
+            cred_rev,
+            required_exit_id,
+            require_direct_exit,
+            now_ms,
+        )
     }
 }
 
@@ -1101,9 +1178,11 @@ impl NodeAuthTable {
         }
         next.min_rev_by_user
             .insert(grant.user_id.clone(), grant.credential_rev);
+        let uid = grant.user_id.clone();
         next.by_token_hash.insert(token_hash, grant);
         if let Some(raw) = raw_token {
             next.raw_token_by_hash.insert(token_hash, raw);
+            next.raw_token_by_user.insert(uid, raw);
         }
         next.rebuild_secondary_indexes();
         next.table_version = next.table_version.saturating_add(1);
@@ -1304,6 +1383,8 @@ impl NodeAuthTable {
             min_rev_by_user: prev.min_rev_by_user.clone(),
             by_token_hash: HashMap::with_capacity(entries.len()),
             raw_token_by_hash: HashMap::new(),
+            raw_token_by_user: HashMap::new(),
+            by_user_id: HashMap::new(),
             by_vless_uuid: HashMap::new(),
             by_ss2022_eih: HashMap::new(),
             by_hy2_hash: HashMap::new(),
@@ -1314,6 +1395,9 @@ impl NodeAuthTable {
             has_transit_routes_table: prev.has_transit_routes_table,
         };
 
+        let mut stale_users: HashSet<String> = HashSet::new();
+        let mut fresh_users: HashSet<String> = HashSet::new();
+
         for (token_hash, raw_token, grant, limits, entry_ips) in entries {
             let min_rev = next
                 .min_rev_by_user
@@ -1321,8 +1405,10 @@ impl NodeAuthTable {
                 .copied()
                 .unwrap_or(0);
             if grant.credential_rev < min_rev {
+                stale_users.insert(grant.user_id);
                 continue;
             }
+            fresh_users.insert(grant.user_id.clone());
             if let Some(lim) = limits {
                 self.quota.set_user_limits(grant.user_id.clone(), lim);
             }
@@ -1336,8 +1422,8 @@ impl NodeAuthTable {
             if has_per_user_entry_ips {
                 // On `replace_all_with_limits_and_entries` (populated from `VpnNodeAuthTablePayload`),
                 // `raw_token.is_some()` holds iff the server granted `can_use_as_entry` on this node.
-                // Merge with `|=`: the current-day row carries `raw_token`, while the prev-day overlap
-                // row passes `None` and must not clear `true`.
+                // Merge with `|=`: the current-day row carries `raw_token`, while overlap rows pass
+                // `None` and must not clear `true`.
                 let entry_flag = next
                     .can_forward_by_user
                     .entry(grant.user_id.clone())
@@ -1348,9 +1434,42 @@ impl NodeAuthTable {
             }
             next.min_rev_by_user
                 .insert(grant.user_id.clone(), grant.credential_rev);
+            let uid = grant.user_id.clone();
             next.by_token_hash.insert(token_hash, grant);
             if let Some(raw) = raw_token {
                 next.raw_token_by_hash.insert(token_hash, raw);
+                next.raw_token_by_user.insert(uid, raw);
+            }
+        }
+
+        // Preserve newer active entries from `prev` when an out-of-order delayed refresh
+        // arrives carrying a stale `credential_rev < min_rev` for a user (never affects
+        // genuine user removal or `revoke_user`, where either `uid` is absent from
+        // `stale_users` or `prev` already holds no active entries for `uid`).
+        for uid in stale_users {
+            if fresh_users.contains(&uid) {
+                continue;
+            }
+            let min_rev = next.min_rev_by_user.get(&uid).copied().unwrap_or(0);
+            for (&h, g) in &prev.by_token_hash {
+                if g.user_id == uid && g.credential_rev >= min_rev {
+                    next.by_token_hash.insert(h, g.clone());
+                    if let Some(&raw) = prev.raw_token_by_hash.get(&h) {
+                        next.raw_token_by_hash.insert(h, raw);
+                    }
+                }
+            }
+            if let Some(&raw) = prev.raw_token_by_user.get(&uid) {
+                next.raw_token_by_user.insert(uid.clone(), raw);
+            }
+            if let Some(eips) = prev.authorized_entry_ips_by_user.get(&uid) {
+                next.authorized_entry_ips_by_user
+                    .insert(uid.clone(), eips.clone());
+            }
+            if has_per_user_entry_ips
+                && let Some(&can_fwd) = prev.can_forward_by_user.get(&uid)
+            {
+                next.can_forward_by_user.insert(uid, can_fwd);
             }
         }
         next.rebuild_secondary_indexes();
@@ -1377,6 +1496,7 @@ impl NodeAuthTable {
             next.by_token_hash.remove(&h);
             next.raw_token_by_hash.remove(&h);
         }
+        next.raw_token_by_user.remove(user_id);
         next.min_rev_by_user
             .insert(user_id.to_string(), max_rev.saturating_add(1));
         next.rebuild_secondary_indexes();
@@ -1395,6 +1515,7 @@ impl NodeAuthTable {
                 grant.allowed_exit_ids.remove(exit_id);
             }
         }
+        next.rebuild_secondary_indexes();
         next.table_version = next.table_version.saturating_add(1);
         self.snapshot.store(Arc::new(next));
         self.wake_watchers();
@@ -1407,6 +1528,7 @@ impl NodeAuthTable {
         for grant in next.by_token_hash.values_mut() {
             grant.allowed_exit_ids.remove(exit_id);
         }
+        next.rebuild_secondary_indexes();
         next.table_version = next.table_version.saturating_add(1);
         self.snapshot.store(Arc::new(next));
         self.wake_watchers();
@@ -1448,6 +1570,7 @@ impl NodeAuthTable {
             table: Arc::clone(self),
             rx: self.rev_tx.subscribe(),
             token_hash,
+            user_id: grant.user_id.clone(),
             cred_rev,
             required_exit_id: required_exit_id.map(str::to_string),
             require_direct_exit,
@@ -1569,12 +1692,17 @@ impl NodeAuthTable {
             credential_rev: cred_rev,
             allowed_exit_ids: grant.allowed_exit_ids.clone(),
             allow_direct_exit: grant.allow_direct_exit,
-            raw_user_token: snap.raw_token_by_hash.get(&token_hash).copied(),
+            raw_user_token: snap
+                .raw_token_by_hash
+                .get(&token_hash)
+                .or_else(|| snap.raw_token_by_user.get(&grant.user_id))
+                .copied(),
         };
         let watch = FlowRevokeWatch {
             table: Arc::clone(self),
             rx: self.rev_tx.subscribe(),
             token_hash,
+            user_id: grant.user_id.clone(),
             cred_rev,
             required_exit_id: required_exit_id.map(str::to_string),
             require_direct_exit,
@@ -1592,6 +1720,7 @@ pub struct FlowRevokeWatch {
     table: Arc<NodeAuthTable>,
     rx: watch::Receiver<u64>,
     token_hash: [u8; 32],
+    user_id: String,
     cred_rev: u64,
     required_exit_id: Option<String>,
     require_direct_exit: bool,
@@ -1646,8 +1775,9 @@ impl FlowRevokeWatch {
         }
         let now = now_unix_ms();
         let snap = self.table.snapshot.load();
-        let Ok(grant) = snap.is_grant_valid(
+        let Ok(grant) = snap.is_active_flow_valid(
             &self.token_hash,
+            &self.user_id,
             self.cred_rev,
             self.required_exit_id.as_deref(),
             self.require_direct_exit,
@@ -1811,6 +1941,158 @@ mod tests {
                 .unwrap_err(),
             MhvfStatus::Unauthorized
         );
+    }
+
+    #[tokio::test]
+    async fn replace_all_preserves_newer_credential_rev_on_stale_out_of_order_table() {
+        let table = NodeAuthTable::new();
+        let tok_v1 = [0x11u8; 32];
+        let tok_v2 = [0x22u8; 32];
+        let h1 = hash_user_token(&tok_v1);
+        let h2 = hash_user_token(&tok_v2);
+        let exits: HashSet<String> = ["exit-hk".to_string()].into_iter().collect();
+        let exp = now_unix_ms() + 60_000;
+
+        let g2 = UserVpnGrant {
+            user_id: "user-bob".into(),
+            credential_rev: 2,
+            allowed_exit_ids: exits.clone(),
+            allow_direct_exit: true,
+            expires_at_ms: exp,
+            vless_uuid: Some(derive_vless_uuid(&tok_v2)),
+            ss2022_user_psk: Some(derive_ss2022_user_psk(&tok_v2)),
+            hy2_auth_token: Some(derive_hy2_auth_token(&tok_v2)),
+        };
+        table.replace_all_with_limits_and_entries(vec![(
+            h2,
+            Some(tok_v2),
+            g2,
+            UserQuotaLimits::default(),
+            HashSet::new(),
+        )]);
+
+        let (_, watch_v2) = table
+            .authenticate_mhvf(&tok_v2, 2, Some("exit-hk"), false)
+            .expect("rev 2 must authenticate");
+        assert!(watch_v2.is_valid());
+
+        // Delayed out-of-order snapshot carrying rev 1 arrives after rev 2 was installed.
+        let g1 = UserVpnGrant {
+            user_id: "user-bob".into(),
+            credential_rev: 1,
+            allowed_exit_ids: exits,
+            allow_direct_exit: true,
+            expires_at_ms: exp,
+            vless_uuid: Some(derive_vless_uuid(&tok_v1)),
+            ss2022_user_psk: Some(derive_ss2022_user_psk(&tok_v1)),
+            hy2_auth_token: Some(derive_hy2_auth_token(&tok_v1)),
+        };
+        table.replace_all_with_limits_and_entries(vec![(
+            h1,
+            Some(tok_v1),
+            g1,
+            UserQuotaLimits::default(),
+            HashSet::new(),
+        )]);
+
+        // Rev 1 MUST stay rejected, while Rev 2 MUST remain usable and active watch stays valid!
+        assert_eq!(
+            table
+                .authenticate_mhvf(&tok_v1, 1, Some("exit-hk"), false)
+                .unwrap_err(),
+            MhvfStatus::Unauthorized
+        );
+        let (u2, _) = table
+            .authenticate_mhvf(&tok_v2, 2, Some("exit-hk"), false)
+            .expect("rev 2 must survive delayed rev 1 replacement");
+        assert_eq!(u2.user_id, "user-bob");
+        assert!(table.user_can_forward("user-bob"));
+        let (vless_u2, _) = table
+            .authenticate_vless_uuid(&derive_vless_uuid(&tok_v2), Some("exit-hk"))
+            .expect("rev 2 VLESS must remain valid");
+        assert_eq!(vless_u2.raw_user_token, Some(tok_v2));
+        assert!(watch_v2.is_valid());
+
+        // Genuine authoritative removal (user omitted completely) still revokes immediately!
+        table.replace_all_with_limits_and_entries(vec![]);
+        assert!(!watch_v2.is_valid());
+        assert_eq!(
+            table
+                .authenticate_mhvf(&tok_v2, 2, Some("exit-hk"), false)
+                .unwrap_err(),
+            MhvfStatus::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn active_flow_survives_daily_token_rollover_but_cancels_on_rev_or_exit_revoke() {
+        let table = NodeAuthTable::new();
+        let day0_tok = [0xA1u8; 32];
+        let day2_tok = [0xA3u8; 32];
+        let day2_rev2_tok = [0xB3u8; 32];
+        let exits: HashSet<String> = ["exit-jp".to_string()].into_iter().collect();
+        let exp = now_unix_ms() + 120_000;
+
+        // Flow opens on day 0 at cred_rev = 1.
+        table.replace_all(vec![(
+            hash_user_token(&day0_tok),
+            Some(day0_tok),
+            UserVpnGrant {
+                user_id: "user-long".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits.clone(),
+                allow_direct_exit: true,
+                expires_at_ms: exp,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        )]);
+        let (_, watch) = table
+            .authenticate_mhvf(&day0_tok, 1, Some("exit-jp"), true)
+            .expect("day 0 auth");
+        assert!(watch.is_valid());
+
+        // Day 2 arrives: day0_tok rotates out of `by_token_hash`, replaced by day2_tok at SAME cred_rev=1.
+        table.replace_all(vec![(
+            hash_user_token(&day2_tok),
+            Some(day2_tok),
+            UserVpnGrant {
+                user_id: "user-long".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits.clone(),
+                allow_direct_exit: true,
+                expires_at_ms: exp,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        )]);
+        // New dials with expired day0_tok are rejected, but the ALREADY-OPEN flow stays valid!
+        assert_eq!(
+            table
+                .authenticate_mhvf(&day0_tok, 1, Some("exit-jp"), true)
+                .unwrap_err(),
+            MhvfStatus::Unauthorized
+        );
+        assert!(watch.is_valid());
+
+        // Bumping cred_rev to 2 cancels the active flow immediately!
+        table.replace_all(vec![(
+            hash_user_token(&day2_rev2_tok),
+            Some(day2_rev2_tok),
+            UserVpnGrant {
+                user_id: "user-long".into(),
+                credential_rev: 2,
+                allowed_exit_ids: exits,
+                allow_direct_exit: true,
+                expires_at_ms: exp,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        )]);
+        assert!(!watch.is_valid());
     }
 
     #[tokio::test]

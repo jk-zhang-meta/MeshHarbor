@@ -4800,6 +4800,20 @@ impl Hub {
             .collect()
     }
 
+    /// Snapshot distinct tenant IDs that currently have at least one locally-connected
+    /// agent advertising `vpn_caps: Some(_)`.
+    pub fn connected_vpn_tenant_ids(&self) -> Vec<ObjectId> {
+        let mut seen = std::collections::HashSet::new();
+        for entry in self.inner.agents.iter() {
+            if entry.vpn_caps.is_some() {
+                seen.insert(entry.tenant_id);
+            }
+        }
+        let mut ids: Vec<ObjectId> = seen.into_iter().collect();
+        ids.sort();
+        ids
+    }
+
     /// Register the post-construction `"vpn_sync"` applier channel owned by
     /// `meshharbor-mod-network` so cross-pod Redis `ctrl` events wake local fan-out.
     pub fn register_vpn_sync_sender(&self, tx: mpsc::Sender<serde_json::Value>) {
@@ -12913,6 +12927,39 @@ mod ice_zone_gate_tests {
             hub.send_vpn_to_agent_in_tenant(vpn_agent, other_tenant, auth_msg.clone()),
             Err(Error::AgentOffline(_))
         ));
+        // Distinct connected VPN tenant IDs include only tenants with vpn_caps: Some(_).
+        assert_eq!(hub.connected_vpn_tenant_ids(), vec![tenant]);
+        let other_vpn_agent = ObjectId::new();
+        let (_other_tx, _other_cancel, _other_rx) = hub.register_agent(
+            other_vpn_agent,
+            other_tenant,
+            owner,
+            OsKind::Linux,
+            1,
+            false,
+            false,
+        );
+        // Before setting vpn_caps, `other_tenant` is NOT listed.
+        assert_eq!(hub.connected_vpn_tenant_ids(), vec![tenant]);
+        hub.set_agent_vpn_caps(
+            other_vpn_agent,
+            Some(VpnCaps {
+                protocol_version: 1,
+                client: true,
+                entry: false,
+                exit: false,
+                gateway: false,
+                transports: vec![],
+                udp: true,
+                ipv6: false,
+                firewall_backend: None,
+                gateway_modes: vec![],
+                chain_mhvf: true,
+            }),
+        );
+        let mut expected_tenants = vec![tenant, other_tenant];
+        expected_tenants.sort();
+        assert_eq!(hub.connected_vpn_tenant_ids(), expected_tenants);
 
         // Correlated probe RPC round-trip via vpn_probe_waiters.
         let hub_bg = hub.clone();

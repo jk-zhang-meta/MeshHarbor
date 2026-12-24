@@ -52,6 +52,115 @@ use crate::NetworkState;
 pub const ACTIVE_DEVICE_WINDOW_MS: i64 = 120_000;
 const MAX_TRACKED_IPS_PER_USER: usize = 1024;
 
+/// Entry/Exit node auth table grant validity window (48 hours = 2x `VPN_TOKEN_TTL_MS`).
+/// Gives ample headroom beyond the 6-hour background refresh cadence and minor clock skew,
+/// while `credential_rev` bumps continue to revoke immediately via monotonic fencing.
+pub const VPN_NODE_AUTH_TABLE_TTL_MS: u64 = VPN_TOKEN_TTL_MS.saturating_mul(2);
+
+/// Periodic refresh cadence for connected VPN auth tables and client/gateway topologies (6 hours).
+pub const VPN_AUTH_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Post-midnight UTC best-effort grace window (3 minutes) during which client `VpnTopology`
+/// continues minting yesterday's (`today - 1`) token while Entry/Exit nodes roll forward at
+/// `00:00 UTC` to accept `{prev=today-1, cur=today, next=today+1}`.
+///
+/// Gives legacy Entry/Exit agents (which ignore `next_token_sha256`) across pods a bounded
+/// window to apply new-day MHVF1 tables before clients cut over. Seamless rollover across
+/// all four protocols (MHVF1, VLESS, Hysteria2, SS2022) and across severe pod/DB delays
+/// requires upgraded agents that ingest the 3-day overlap fields.
+pub const VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS: u64 = 3 * 60 * 1_000;
+
+/// Effective UTC epoch day for client `VpnTopology` token minting.
+/// During the first [`VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS`] after UTC midnight (when `day > 0`),
+/// clients stay on `day - 1` (accepted by both pre-rollover and post-rollover Entry/Exit nodes
+/// for MHVF1, and by upgraded Entry/Exit nodes for VLESS/Hysteria2/SS2022).
+pub fn client_token_epoch_day_from_ms(now_ms: u64) -> u64 {
+    let day = epoch_day_from_ms(now_ms);
+    let ms_into_day = now_ms % (86_400 * 1_000);
+    if day > 0 && ms_into_day < VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS {
+        day - 1
+    } else {
+        day
+    }
+}
+
+/// Per-tenant async mutex map serializing `VpnNodeAuthTable` DB snapshots and Hub enqueues
+/// on this pod so concurrent background refreshes, admin updates, demotions, and reconnects
+/// cannot enqueue an older snapshot after a newer revision. Idle entries are reclaimed when
+/// tenants disconnect.
+static TENANT_AUTH_PUSH_LOCKS: LazyLock<DashMap<ObjectId, Arc<Mutex<()>>>> =
+    LazyLock::new(DashMap::new);
+
+fn tenant_auth_push_lock(tenant_id: ObjectId) -> Arc<Mutex<()>> {
+    TENANT_AUTH_PUSH_LOCKS
+        .entry(tenant_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn sweep_idle_tenant_auth_push_locks(live_tenants: &HashSet<ObjectId>) {
+    TENANT_AUTH_PUSH_LOCKS
+        .retain(|tid, lock| live_tenants.contains(tid) || Arc::strong_count(lock) > 1);
+}
+
+/// Agents whose initial `reconcile_agent_on_connect` failed before hydrating `vpn_caps`
+/// in `Hub`, keyed by `agent_id -> tenant_id` so the 60 s background loop retries full
+/// connect reconciliation while the socket remains online.
+static PENDING_RECONCILE_AGENTS: LazyLock<DashMap<ObjectId, ObjectId>> =
+    LazyLock::new(DashMap::new);
+
+fn mark_agent_connect_reconcile_pending(agent_id: ObjectId, tenant_id: ObjectId) {
+    PENDING_RECONCILE_AGENTS.insert(agent_id, tenant_id);
+}
+
+fn drain_pending_connect_reconcile_agents() -> Vec<(ObjectId, ObjectId)> {
+    let keys: Vec<ObjectId> = PENDING_RECONCILE_AGENTS
+        .iter()
+        .map(|entry| *entry.key())
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(pair) = PENDING_RECONCILE_AGENTS.remove(&key) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// Tenants whose connect-time or event-driven VPN push failed with a retryable error
+/// `(dirty_auth, dirty_topo)`, drained on the next 60 s background tick so transient
+/// failures heal within 1 minute instead of waiting for the 6-hour periodic interval.
+static DIRTY_VPN_REFRESH_TENANTS: LazyLock<DashMap<ObjectId, (bool, bool)>> =
+    LazyLock::new(DashMap::new);
+
+fn mark_vpn_tenant_refresh_dirty(tenant_id: ObjectId, auth: bool, topo: bool) {
+    if !auth && !topo {
+        return;
+    }
+    DIRTY_VPN_REFRESH_TENANTS
+        .entry(tenant_id)
+        .and_modify(|(a, t)| {
+            *a |= auth;
+            *t |= topo;
+        })
+        .or_insert((auth, topo));
+}
+
+fn drain_dirty_vpn_refresh_tenants() -> Vec<(ObjectId, (bool, bool))> {
+    let keys: Vec<ObjectId> = DIRTY_VPN_REFRESH_TENANTS
+        .iter()
+        .map(|entry| *entry.key())
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some((tid, flags)) = DIRTY_VPN_REFRESH_TENANTS.remove(&key) {
+            out.push((tid, flags));
+        }
+    }
+    out
+}
+
 /// Cross-node active client IP sliding-window tracker keyed by `(tenant_id, user_id)`
 /// -> `{ ip_str -> last_seen_ms }`.
 pub struct ActiveDeviceTracker {
@@ -2490,7 +2599,7 @@ pub fn build_topology_payload_pure_with_carrier_and_names(
     // Mint per-account deterministic HMAC-SHA256 token only when entitled to use VPN.
     let entitled = eff.is_admin || !eff.allowed_exit_ids.is_empty();
     let (user_vpn_token, expires_at_ms) = if entitled {
-        let day = epoch_day_from_ms(now_ms);
+        let day = client_token_epoch_day_from_ms(now_ms);
         let tok = mint_vpn_token(secret, tenant_id, user_id, eff.credential_rev, day);
         (tok, now_ms.saturating_add(VPN_TOKEN_TTL_MS))
     } else {
@@ -2813,9 +2922,10 @@ pub fn compile_transit_routes_for_node(
 /// Pure, DB-free builder for [`VpnNodeAuthTablePayload`] delivered to an Entry
 /// or Exit node over its authenticated agent WS.
 ///
-/// Includes `SHA256(token)` for both today (`epoch_day`) and yesterday
-/// (`epoch_day - 1`, 48h overlap) at the user's current `credential_rev`. Any
-/// `credential_rev` increment immediately invalidates BOTH hashes!
+/// Includes `SHA256(token)` and derived VLESS/Hysteria2/SS2022 credentials for
+/// yesterday (`epoch_day - 1`), today (`epoch_day`), and tomorrow (`epoch_day + 1`)
+/// at the user's current `credential_rev` with a 48h `expires_at_ms` grant TTL. Any
+/// `credential_rev` increment immediately invalidates all three days' credentials.
 #[allow(clippy::too_many_arguments)]
 pub fn build_node_auth_table_pure(
     tenant_id: ObjectId,
@@ -2906,7 +3016,8 @@ pub fn build_node_auth_table_pure_with_carrier(
 
     let today = epoch_day_from_ms(now_ms);
     let prev_day = today.saturating_sub(1);
-    let expires_at_ms = now_ms.saturating_add(VPN_TOKEN_TTL_MS);
+    let next_day = today.saturating_add(1);
+    let expires_at_ms = now_ms.saturating_add(VPN_NODE_AUTH_TABLE_TTL_MS);
 
     let mut entries = Vec::new();
     for m in members {
@@ -2962,6 +3073,8 @@ pub fn build_node_auth_table_pure_with_carrier(
         let cur_bytes = mint_vpn_token_bytes(secret, tenant_id, m.user_id, eff.credential_rev, today);
         let prev_bytes =
             mint_vpn_token_bytes(secret, tenant_id, m.user_id, eff.credential_rev, prev_day);
+        let next_bytes =
+            mint_vpn_token_bytes(secret, tenant_id, m.user_id, eff.credential_rev, next_day);
 
         let grant_ref = m.grant.as_ref();
         let eff_used = grant_ref
@@ -2972,21 +3085,26 @@ pub fn build_node_auth_table_pure_with_carrier(
         let remaining_quota_bytes =
             node_remaining_quota_bytes(traffic_quota, eff_used, target_node.vpn_traffic_multiplier);
 
+        let has_prev = prev_day != today;
+        let has_next = next_day != today;
         entries.push(VpnNodeAuthEntry {
             user_id: m.user_id.to_hex(),
             token_sha256: vpn_token_bytes_sha256_hex(&cur_bytes),
-            prev_token_sha256: if prev_day != today {
-                Some(vpn_token_bytes_sha256_hex(&prev_bytes))
-            } else {
-                None
-            },
+            prev_token_sha256: has_prev.then(|| vpn_token_bytes_sha256_hex(&prev_bytes)),
+            next_token_sha256: has_next.then(|| vpn_token_bytes_sha256_hex(&next_bytes)),
             allowed_exit_ids,
             allowed_exit_ips,
             allowed_exit_addrs,
             allow_direct_exit: eff.allow_direct_exit,
             vless_uuid_hex: Some(derive_vless_uuid_hex(&cur_bytes)),
+            prev_vless_uuid_hex: has_prev.then(|| derive_vless_uuid_hex(&prev_bytes)),
+            next_vless_uuid_hex: has_next.then(|| derive_vless_uuid_hex(&next_bytes)),
             hy2_auth_token: Some(derive_hy2_auth_token(&cur_bytes)),
+            prev_hy2_auth_token: has_prev.then(|| derive_hy2_auth_token(&prev_bytes)),
+            next_hy2_auth_token: has_next.then(|| derive_hy2_auth_token(&next_bytes)),
             ss2022_user_psk_hex: Some(derive_ss2022_user_psk_hex(&cur_bytes)),
+            prev_ss2022_user_psk_hex: has_prev.then(|| derive_ss2022_user_psk_hex(&prev_bytes)),
+            next_ss2022_user_psk_hex: has_next.then(|| derive_ss2022_user_psk_hex(&next_bytes)),
             authorized_entry_ips,
             relay_token_hex: can_use_as_entry.then(|| {
                 mint_vpn_token(secret, tenant_id, m.user_id, eff.credential_rev, today)
@@ -3553,11 +3671,7 @@ pub async fn resolve_member_vpn_admin(
     user_id: ObjectId,
 ) -> Result<(Tenant, u64, bool), ApiError> {
     if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
-        let tenant = state
-            .tenants
-            .find_by_id(tenant_id)
-            .await
-            .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
+        let tenant = state.tenants.find_by_id(tenant_id).await?;
         if tenant.deleted_at.is_some() {
             return Err(ApiError::NotFound("Tenant not found".to_string()));
         }
@@ -3576,11 +3690,7 @@ pub async fn resolve_member_vpn_admin(
         .tenants
         .get_member_permissions(tenant_id, user_id)
         .await?;
-    let tenant = state
-        .tenants
-        .find_by_id(tenant_id)
-        .await
-        .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
+    let tenant = state.tenants.find_by_id(tenant_id).await?;
     let is_admin = is_vpn_admin(tenant.owner_id, user_id, perms);
     Ok((tenant, perms, is_admin))
 }
@@ -3593,6 +3703,7 @@ async fn find_active_hub_grant_for_user(
     own_tenant_id: ObjectId,
     user_id: ObjectId,
     now_ms: i64,
+    strict_db: bool,
 ) -> Result<Option<VpnUserGrant>, ApiError> {
     let candidates: Vec<VpnUserGrant> = state
         .vpn
@@ -3608,17 +3719,23 @@ async fn find_active_hub_grant_for_user(
         return Ok(candidates.into_iter().next());
     }
     for grant in &candidates {
-        if let Ok(nodes) = state.vpn.list_live_nodes_for_tenant(grant.tenant_id).await {
-            let has_live_exit = nodes.iter().any(|n| {
-                n.deleted_at.is_none()
-                    && n.temporary.is_none()
-                    && n.vpn_role.is_exit()
-                    && n.id
-                        .is_some_and(|nid| grant.allowed_exit_node_ids.contains(&nid))
-            });
-            if has_live_exit {
-                return Ok(Some(grant.clone()));
+        let nodes = if strict_db {
+            state.vpn.list_live_nodes_for_tenant(grant.tenant_id).await?
+        } else {
+            match state.vpn.list_live_nodes_for_tenant(grant.tenant_id).await {
+                Ok(n) => n,
+                Err(_) => continue,
             }
+        };
+        let has_live_exit = nodes.iter().any(|n| {
+            n.deleted_at.is_none()
+                && n.temporary.is_none()
+                && n.vpn_role.is_exit()
+                && n.id
+                    .is_some_and(|nid| grant.allowed_exit_node_ids.contains(&nid))
+        });
+        if has_live_exit {
+            return Ok(Some(grant.clone()));
         }
     }
     Ok(candidates.into_iter().next())
@@ -3650,7 +3767,8 @@ pub async fn resolve_effective_vpn_tenant(
         });
     }
     let now_ms = now_unix_ms() as i64;
-    if let Some(grant) = find_active_hub_grant_for_user(state, own_tenant_id, user_id, now_ms).await?
+    if let Some(grant) =
+        find_active_hub_grant_for_user(state, own_tenant_id, user_id, now_ms, false).await?
     {
         return Ok(EffectiveVpnTenant::HubGrant {
             hub_tenant_id: grant.tenant_id,
@@ -3808,28 +3926,87 @@ pub async fn lookup_agent_personal_owner(
     .flatten()
 }
 
+/// Strict variant of [`is_agent_vpn_restricted`] that propagates transient DB errors
+/// instead of silently treating an agent as restricted (used by periodic refreshes so
+/// transient DB blips preserve existing client topologies and retry cleanly).
+async fn try_is_agent_vpn_restricted(
+    state: &NetworkState,
+    agent_id: ObjectId,
+) -> Result<bool, ApiError> {
+    let has_invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id)
+        .await
+        .map_err(|e| ApiError::Internal(format!("device invite lookup failed: {e}")))?
+        .is_some();
+    if has_invite {
+        return Ok(true);
+    }
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("containment lookup failed: {e}")))?;
+    Ok(contained)
+}
+
 /// Fail-closed check for whether `agent_id` is forbidden from Smart Mesh VPN
 /// roles (temporary/invited OR persistently externally contained).
 pub(crate) async fn is_agent_vpn_restricted(state: &NetworkState, agent_id: ObjectId) -> bool {
-    if !matches!(
-        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, agent_id).await,
-        Ok(None)
-    ) {
-        return true;
-    }
-    !matches!(
-        meshharbor_core::containment::is_agent_contained(
-            &state.core,
-            agent_id,
-            meshharbor_id::now_ms_truncated(),
-        )
-        .await,
-        Ok(false)
-    )
+    !matches!(try_is_agent_vpn_restricted(state, agent_id).await, Ok(false))
 }
 
 /// Collect the set of temporary/invited AND externally contained agent IDs
 /// currently active in `tenant_id`. Fails closed on containment query errors.
+/// Strict variant of [`collect_temporary_agent_ids`] that propagates transient DB errors
+/// instead of silently marking all nodes as temporary (used by auth-table push paths so
+/// a transient DB blip preserves the existing auth table on agents and retries).
+async fn try_collect_temporary_agent_ids(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    live_nodes: &[OverlayNode],
+    active_agents: &[Agent],
+) -> Result<HashSet<ObjectId>, ApiError> {
+    let mut temp = HashSet::new();
+    for n in live_nodes {
+        if n.temporary.is_some()
+            && let NodeRef::Agent { agent_id } = n.node_ref
+        {
+            temp.insert(agent_id);
+        }
+    }
+    let facts = meshharbor_core::containment::contained_agents_in_tenant(
+        &state.core,
+        tenant_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("containment lookup failed: {e}")))?;
+    for (aid, fact) in facts {
+        if fact.contained {
+            temp.insert(aid);
+        }
+    }
+    for a in active_agents {
+        let Some(aid) = a.id else { continue };
+        if a.external_contained {
+            temp.insert(aid);
+            continue;
+        }
+        if temp.contains(&aid) {
+            continue;
+        }
+        if meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, aid)
+            .await
+            .map_err(|e| ApiError::Internal(format!("device invite lookup failed: {e}")))?
+            .is_some()
+        {
+            temp.insert(aid);
+        }
+    }
+    Ok(temp)
+}
+
 pub(crate) async fn collect_temporary_agent_ids(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -3987,6 +4164,30 @@ pub async fn build_topology_for_user_with_template(
     client_region_code: Option<String>,
     template_id_override: Option<&str>,
 ) -> Result<VpnTopologyPayload, ApiError> {
+    build_topology_for_user_inner(
+        state,
+        tenant_id,
+        user_id,
+        caller_is_temporary,
+        include_manageable_gateways,
+        client_region_code,
+        template_id_override,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_topology_for_user_inner(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    caller_is_temporary: bool,
+    include_manageable_gateways: bool,
+    client_region_code: Option<String>,
+    template_id_override: Option<&str>,
+    strict_db: bool,
+) -> Result<VpnTopologyPayload, ApiError> {
     if caller_is_temporary {
         let zero_secret = [0u8; 32];
         return Ok(build_topology_payload_pure(
@@ -4009,7 +4210,22 @@ pub async fn build_topology_for_user_with_template(
     let (own_tenant, own_perms, own_is_admin) =
         resolve_member_vpn_admin(state, tenant_id, user_id).await?;
     let own_live_nodes = state.vpn.list_live_nodes_for_tenant(tenant_id).await?;
-    let own_temp_agents = collect_temporary_agent_ids(state, tenant_id, &own_live_nodes).await;
+    let own_active_agents_opt = if strict_db {
+        Some(
+            state
+                .fleet
+                .agents
+                .list_all_active_for_tenant(tenant_id)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let own_temp_agents = if let Some(ref own_agents) = own_active_agents_opt {
+        try_collect_temporary_agent_ids(state, tenant_id, &own_live_nodes, own_agents).await?
+    } else {
+        collect_temporary_agent_ids(state, tenant_id, &own_live_nodes).await
+    };
     let own_grant = state.vpn.find_grant(tenant_id, user_id).await?;
     let now_ms = now_unix_ms();
 
@@ -4019,7 +4235,7 @@ pub async fn build_topology_for_user_with_template(
             && n.vpn_role.is_active()
     });
     let hub_grant = if own_grant.is_none() && !own_has_active_vpn_nodes {
-        find_active_hub_grant_for_user(state, tenant_id, user_id, now_ms as i64).await?
+        find_active_hub_grant_for_user(state, tenant_id, user_id, now_ms as i64, strict_db).await?
     } else {
         None
     };
@@ -4038,12 +4254,15 @@ pub async fn build_topology_for_user_with_template(
         // Manageable gateways ALWAYS come strictly from the caller's own tenant —
         // NEVER expose any devices or gateways from `hub_tid`!
         let manageable_gateways = if include_manageable_gateways {
-            let own_active_agents = state
-                .fleet
-                .agents
-                .list_all_active_for_tenant(tenant_id)
-                .await
-                .unwrap_or_default();
+            let own_active_agents = match own_active_agents_opt {
+                Some(a) => a,
+                None => state
+                    .fleet
+                    .agents
+                    .list_all_active_for_tenant(tenant_id)
+                    .await
+                    .unwrap_or_default(),
+            };
             let own_caps_by_agent = build_caps_map(state, &own_active_agents);
             build_manageable_gateways_list(
                 state,
@@ -4060,13 +4279,26 @@ pub async fn build_topology_for_user_with_template(
             Vec::new()
         };
         let hub_live_nodes = state.vpn.list_live_nodes_for_tenant(hub_tid).await?;
-        let hub_temp_agents = collect_temporary_agent_ids(state, hub_tid, &hub_live_nodes).await;
-        let hub_active_agents = state
-            .fleet
-            .agents
-            .list_all_active_for_tenant(hub_tid)
-            .await
-            .unwrap_or_default();
+        let hub_active_agents = if strict_db {
+            state
+                .fleet
+                .agents
+                .list_all_active_for_tenant(hub_tid)
+                .await?
+        } else {
+            state
+                .fleet
+                .agents
+                .list_all_active_for_tenant(hub_tid)
+                .await
+                .unwrap_or_default()
+        };
+        let hub_temp_agents = if strict_db {
+            try_collect_temporary_agent_ids(state, hub_tid, &hub_live_nodes, &hub_active_agents)
+                .await?
+        } else {
+            collect_temporary_agent_ids(state, hub_tid, &hub_live_nodes).await
+        };
         let hub_caps_by_agent = build_caps_map(state, &hub_active_agents);
         (
             hub_tid,
@@ -4079,12 +4311,15 @@ pub async fn build_topology_for_user_with_template(
             manageable_gateways,
         )
     } else {
-        let own_active_agents = state
-            .fleet
-            .agents
-            .list_all_active_for_tenant(tenant_id)
-            .await
-            .unwrap_or_default();
+        let own_active_agents = match own_active_agents_opt {
+            Some(a) => a,
+            None => state
+                .fleet
+                .agents
+                .list_all_active_for_tenant(tenant_id)
+                .await
+                .unwrap_or_default(),
+        };
         let own_caps_by_agent = build_caps_map(state, &own_active_agents);
         let manageable_gateways = if include_manageable_gateways {
             build_manageable_gateways_list(
@@ -4117,11 +4352,16 @@ pub async fn build_topology_for_user_with_template(
     let policies = state.vpn.list_transit_policies(effective_tid).await?;
     let profile = state.vpn.find_profile(effective_tid, user_id).await?;
     let active_devices = active_device_count_for_user(effective_tid, user_id, now_ms as i64);
-    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = state
-        .vpn
-        .find_all_tenant_node_usage(effective_tid)
-        .await
-        .unwrap_or_default()
+    let usage_rows = if strict_db {
+        state.vpn.find_all_tenant_node_usage(effective_tid).await?
+    } else {
+        state
+            .vpn
+            .find_all_tenant_node_usage(effective_tid)
+            .await
+            .unwrap_or_default()
+    };
+    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = usage_rows
         .into_iter()
         .map(|u| (u.node_id, u))
         .collect();
@@ -4415,6 +4655,15 @@ pub async fn build_gateway_config_payload(
     tenant_id: ObjectId,
     cfg: &VpnGatewayConfig,
 ) -> Result<VpnGatewayConfigPayload, ApiError> {
+    build_gateway_config_payload_inner(state, tenant_id, cfg, false).await
+}
+
+async fn build_gateway_config_payload_inner(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    cfg: &VpnGatewayConfig,
+    strict_db: bool,
+) -> Result<VpnGatewayConfigPayload, ApiError> {
     let gw_agent = state
         .fleet
         .agents
@@ -4436,7 +4685,7 @@ pub async fn build_gateway_config_payload(
                 .or_else(|| normalize_region_code(n.vpn_region.as_deref()))
         }),
     };
-    let mut topology = match build_topology_for_user_with_template(
+    let mut topology = match build_topology_for_user_inner(
         state,
         tenant_id,
         cfg.entitlement_user_id,
@@ -4444,6 +4693,7 @@ pub async fn build_gateway_config_payload(
         false,
         client_region_code,
         Some(cfg.template_preset.as_str()),
+        strict_db,
     )
     .await
     {
@@ -4513,11 +4763,7 @@ async fn load_tenant_member_contexts(
     state: &NetworkState,
     tenant_id: ObjectId,
 ) -> Result<Vec<TenantMemberVpnContext>, ApiError> {
-    let tenant = state
-        .tenants
-        .find_by_id(tenant_id)
-        .await
-        .map_err(|_| ApiError::NotFound("Tenant not found".to_string()))?;
+    let tenant = state.tenants.find_by_id(tenant_id).await?;
     let mut member_ids: HashSet<ObjectId> = state
         .tenants
         .member_user_ids(tenant_id)
@@ -4530,12 +4776,17 @@ async fn load_tenant_member_contexts(
 
     let mut member_perms = Vec::with_capacity(member_ids.len());
     for &uid in &member_ids {
-        let perms = state
-            .tenants
-            .get_member_permissions(tenant_id, uid)
-            .await
-            .unwrap_or(0);
-        member_perms.push((uid, perms));
+        match state.tenants.get_member_permissions(tenant_id, uid).await {
+            Ok(perms) => member_perms.push((uid, perms)),
+            Err(
+                meshharbor_services::dao::base::DaoError::NotAMember
+                | meshharbor_services::dao::base::DaoError::NotFound,
+            ) => {
+                // Member left concurrently between listing `member_ids` and loading permissions.
+                continue;
+            }
+            Err(e) => return Err(ApiError::from(e)),
+        }
     }
 
     let now_ms = now_unix_ms() as i64;
@@ -4552,8 +4803,7 @@ async fn load_tenant_member_contexts(
         state
             .users
             .find_by_ids(&cross_tenant_uids)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .filter_map(|u| u.id.map(|id| (id, u)))
             .collect()
@@ -4569,55 +4819,175 @@ async fn load_tenant_member_contexts(
     ))
 }
 
+/// Whether a Hub VPN frame delivery error is transient/retryable (e.g. channel backpressure)
+/// as opposed to an offline or pre-VPN legacy agent.
+pub fn is_retryable_vpn_send_err(err: &meshharbor_remote_control::error::Error) -> bool {
+    !matches!(
+        err,
+        meshharbor_remote_control::error::Error::AgentOffline(_)
+            | meshharbor_remote_control::error::Error::ExecUnsupported(_)
+    )
+}
+
+/// Whether an [`ApiError`] during periodic VPN build/refresh is transient/retryable
+/// (e.g. database error) rather than an expected non-member / missing-resource condition.
+pub fn is_retryable_vpn_api_err(err: &ApiError) -> bool {
+    !matches!(
+        err,
+        ApiError::NotFound(_)
+            | ApiError::NotAMember
+            | ApiError::Forbidden(_)
+            | ApiError::BadRequest(_)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthTablePushOutcome {
+    /// Auth table(s) were built and enqueued to all connected active Entry/Exit nodes.
+    Pushed,
+    /// Tenant has no connected active Entry/Exit nodes (or tenant was deleted).
+    NoActiveNodes,
+    /// Transient DB or Hub channel error occurred; preserve existing agent snapshot and retry.
+    RetryableError,
+}
+
 /// Push fresh `ServerMsg::VpnNodeAuthTable` to every locally-connected
 /// VPN-capable Entry/Exit agent in `tenant_id`.
 pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: ObjectId) {
+    if push_node_auth_tables_local_inner(state, tenant_id).await
+        == AuthTablePushOutcome::RetryableError
+    {
+        mark_vpn_tenant_refresh_dirty(tenant_id, true, false);
+    }
+}
+
+/// Serialized, fail-safe implementation of [`push_node_auth_tables_local`]:
+/// - Holds per-tenant push lock so concurrent refreshes cannot overtake newer revisions.
+/// - Reads `revision` before member grants so stale grants never claim a newer revision.
+/// - Propagates all authorization-critical DB errors (never pushes truncated grants/policies/usage).
+/// - Tracks retryable Hub `SendFailed` backpressure errors so the ticker retries cleanly.
+async fn push_node_auth_tables_local_inner(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+) -> AuthTablePushOutcome {
+    let tenant_lock = tenant_auth_push_lock(tenant_id);
+    let _guard = tenant_lock.lock().await;
+
     let connected = state
         .fleet
         .rc_hub
         .connected_vpn_agents_in_tenant(tenant_id);
     if connected.is_empty() {
-        return;
+        return AuthTablePushOutcome::NoActiveNodes;
     }
     let connected_ids: HashSet<ObjectId> = connected.into_iter().map(|(aid, _)| aid).collect();
 
-    let Ok(secret) = load_tenant_secret(state, tenant_id).await else {
-        return;
+    let live_nodes = match state.vpn.list_live_nodes_for_tenant(tenant_id).await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading live overlay nodes failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
     };
-    let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(tenant_id).await else {
-        return;
+    let has_connected_active_vpn_node = live_nodes.iter().any(|node| {
+        node.vpn_role.is_active()
+            && matches!(node.node_ref, NodeRef::Agent { agent_id } if connected_ids.contains(&agent_id))
+    });
+    if !has_connected_active_vpn_node {
+        return AuthTablePushOutcome::NoActiveNodes;
+    }
+
+    // Read tenant revision BEFORE loading member grants so an older grant snapshot can
+    // never be stamped with a newer revision.
+    let revision = match state.vpn.current_tenant_vpn_revision(tenant_id).await {
+        Ok(rev) => rev,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading tenant VPN revision failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
     };
-    let Ok(members) = load_tenant_member_contexts(state, tenant_id).await else {
-        return;
+    let secret = match load_tenant_secret(state, tenant_id).await {
+        Ok(secret) => secret,
+        Err(e) if !is_retryable_vpn_api_err(&e) => return AuthTablePushOutcome::NoActiveNodes,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading tenant VPN secret failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
     };
-    let policies = state
-        .vpn
-        .list_transit_policies(tenant_id)
-        .await
-        .unwrap_or_default();
-    let revision = state
-        .vpn
-        .current_tenant_vpn_revision(tenant_id)
-        .await
-        .unwrap_or(1);
-    let temp_agents = collect_temporary_agent_ids(state, tenant_id, &live_nodes).await;
-    let active_agents = state
-        .fleet
-        .agents
-        .list_all_active_for_tenant(tenant_id)
-        .await
-        .unwrap_or_default();
+    let members = match load_tenant_member_contexts(state, tenant_id).await {
+        Ok(members) => members,
+        Err(e) if !is_retryable_vpn_api_err(&e) => return AuthTablePushOutcome::NoActiveNodes,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading tenant member contexts failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
+    };
+    let policies = match state.vpn.list_transit_policies(tenant_id).await {
+        Ok(policies) => policies,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading transit policies failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
+    };
+    let active_agents = match state.fleet.agents.list_all_active_for_tenant(tenant_id).await {
+        Ok(agents) => agents,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping node auth table push because loading active agents failed"
+            );
+            return AuthTablePushOutcome::RetryableError;
+        }
+    };
+    let temp_agents =
+        match try_collect_temporary_agent_ids(state, tenant_id, &live_nodes, &active_agents).await {
+            Ok(temp) => temp,
+            Err(e) => {
+                warn!(
+                    tenant = %tenant_id,
+                    error = %e,
+                    "vpn: skipping node auth table push because containment/invite lookup failed"
+                );
+                return AuthTablePushOutcome::RetryableError;
+            }
+        };
     let caps_by_agent = build_caps_map(state, &active_agents);
-    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> = state
-        .vpn
-        .find_all_tenant_node_usage(tenant_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|u| (u.node_id, u))
-        .collect();
+    let usage_by_node: HashMap<ObjectId, VpnNodeCarrierUsageDoc> =
+        match state.vpn.find_all_tenant_node_usage(tenant_id).await {
+            Ok(rows) => rows.into_iter().map(|u| (u.node_id, u)).collect(),
+            Err(e) => {
+                warn!(
+                    tenant = %tenant_id,
+                    error = %e,
+                    "vpn: skipping node auth table push because loading node carrier usage failed"
+                );
+                return AuthTablePushOutcome::RetryableError;
+            }
+        };
     let now_ms = now_unix_ms();
 
+    let mut all_sent = true;
     for node in &live_nodes {
         if !node.vpn_role.is_active() || is_node_temporary(node, &temp_agents) {
             continue;
@@ -4642,27 +5012,42 @@ pub async fn push_node_auth_tables_local(state: &NetworkState, tenant_id: Object
             &policies,
             carrier_usage,
             Some(&NODE_CARRIER_TELEMETRY),
-        ) {
-            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                agent_id,
-                tenant_id,
-                ServerMsg::VpnNodeAuthTable {
-                    payload: Box::new(table),
-                },
+        ) && let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+            agent_id,
+            tenant_id,
+            ServerMsg::VpnNodeAuthTable {
+                payload: Box::new(table),
+            },
+        ) && is_retryable_vpn_send_err(&e)
+        {
+            warn!(
+                tenant = %tenant_id,
+                agent = %agent_id,
+                error = %e,
+                "vpn: retryable failure enqueueing VpnNodeAuthTable"
             );
+            all_sent = false;
         }
+    }
+    if all_sent {
+        AuthTablePushOutcome::Pushed
+    } else {
+        AuthTablePushOutcome::RetryableError
     }
 }
 
 /// Push a fresh `ServerMsg::VpnNodeAuthTable` to ONE locally connected Entry/Exit node
-/// (used on carrier `hard_exhausted` transitions in either direction without bumping
-/// `overlay_networks` revision). Returns `true` if delivered on this pod.
+/// (used on carrier `hard_exhausted` transitions in either direction and on agent connect).
+/// Returns `true` if delivered on this pod.
 pub async fn push_single_node_auth_table_local(
     state: &NetworkState,
     tenant_id: ObjectId,
     node_id: ObjectId,
     agent_id: ObjectId,
 ) -> bool {
+    let tenant_lock = tenant_auth_push_lock(tenant_id);
+    let _guard = tenant_lock.lock().await;
+
     if !state
         .fleet
         .rc_hub
@@ -4672,6 +5057,9 @@ pub async fn push_single_node_auth_table_local(
     {
         return false;
     }
+    let Ok(revision) = state.vpn.current_tenant_vpn_revision(tenant_id).await else {
+        return false;
+    };
     let Ok(secret) = load_tenant_secret(state, tenant_id).await else {
         return false;
     };
@@ -4687,33 +5075,24 @@ pub async fn push_single_node_auth_table_local(
     let Ok(members) = load_tenant_member_contexts(state, tenant_id).await else {
         return false;
     };
-    let policies = state
-        .vpn
-        .list_transit_policies(tenant_id)
-        .await
-        .unwrap_or_default();
-    let revision = state
-        .vpn
-        .current_tenant_vpn_revision(tenant_id)
-        .await
-        .unwrap_or(1);
-    let temp_agents = collect_temporary_agent_ids(state, tenant_id, &live_nodes).await;
+    let Ok(policies) = state.vpn.list_transit_policies(tenant_id).await else {
+        return false;
+    };
+    let Ok(active_agents) = state.fleet.agents.list_all_active_for_tenant(tenant_id).await else {
+        return false;
+    };
+    let Ok(temp_agents) =
+        try_collect_temporary_agent_ids(state, tenant_id, &live_nodes, &active_agents).await
+    else {
+        return false;
+    };
     if is_node_temporary(target_node, &temp_agents) {
         return false;
     }
-    let active_agents = state
-        .fleet
-        .agents
-        .list_all_active_for_tenant(tenant_id)
-        .await
-        .unwrap_or_default();
     let caps_by_agent = build_caps_map(state, &active_agents);
-    let carrier_usage = state
-        .vpn
-        .find_node_usage(tenant_id, node_id)
-        .await
-        .ok()
-        .flatten();
+    let Ok(carrier_usage) = state.vpn.find_node_usage(tenant_id, node_id).await else {
+        return false;
+    };
     if let Some(table) = build_node_auth_table_pure_with_carrier(
         tenant_id,
         target_node,
@@ -4773,116 +5152,10 @@ pub async fn push_topology_for_users_local(
     tenant_id: ObjectId,
     affected_users: Option<&HashSet<ObjectId>>,
 ) {
-    let connected = state
-        .fleet
-        .rc_hub
-        .connected_vpn_agents_in_tenant(tenant_id);
-    if !connected.is_empty() {
-        match state.vpn.list_gateway_configs(tenant_id).await {
-            Err(e) => {
-                warn!(
-                    tenant = %tenant_id,
-                    error = %e,
-                    "vpn: skipping same-tenant topology push because loading vpn_gateway_configs failed"
-                );
-            }
-            Ok(gw_configs) => {
-                let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
-                    gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
-
-                for (agent_id, caps) in connected {
-                    if is_agent_vpn_restricted(state, agent_id).await {
-                        continue;
-                    }
-                    let node = state
-                        .overlay_nodes
-                        .find_live_by_agent(tenant_id, agent_id)
-                        .await
-                        .ok()
-                        .flatten();
-                    if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
-                        continue;
-                    }
-
-                    let gw_cfg = gw_by_agent.get(&agent_id);
-                    if let Some(cfg) = gw_cfg
-                        && should_push_gateway_config(cfg)
-                    {
-                        if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id))
-                            && let Ok(payload) =
-                                build_gateway_config_payload(state, tenant_id, cfg).await
-                        {
-                            let mut topo_only = payload.topology.clone();
-                            topo_only.profile = None;
-                            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                                agent_id,
-                                tenant_id,
-                                ServerMsg::VpnTopology {
-                                    payload: Box::new(topo_only),
-                                },
-                            );
-                            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                                agent_id,
-                                tenant_id,
-                                ServerMsg::VpnGatewayConfig {
-                                    payload: Box::new(payload),
-                                },
-                            );
-                        }
-                        continue;
-                    }
-
-                    if !caps.client {
-                        continue;
-                    }
-
-                    let Ok(agent) = state
-                        .fleet
-                        .agents
-                        .find_live_in_tenant(tenant_id, agent_id)
-                        .await
-                    else {
-                        continue;
-                    };
-                    let entitlement_uid = gw_cfg
-                        .map(|c| c.entitlement_user_id)
-                        .unwrap_or(agent.owner_user_id);
-                    if affected_users.is_some_and(|f| !f.contains(&entitlement_uid)) {
-                        continue;
-                    }
-                    let client_region_code = resolve_agent_client_region_code(
-                        state,
-                        tenant_id,
-                        &agent,
-                        node.as_ref(),
-                        None,
-                    )
-                    .await;
-                    if let Ok(mut topo) = build_topology_for_user(
-                        state,
-                        tenant_id,
-                        entitlement_uid,
-                        false,
-                        false,
-                        client_region_code,
-                    )
-                    .await
-                    {
-                        if let Some(cfg) = gw_cfg {
-                            apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
-                            topo.scope_rev = gateway_config_scope_rev(cfg);
-                        }
-                        let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                            agent_id,
-                            tenant_id,
-                            ServerMsg::VpnTopology {
-                                payload: Box::new(topo),
-                            },
-                        );
-                    }
-                }
-            }
-        }
+    if push_same_tenant_topology_local(state, tenant_id, affected_users, None, false).await
+        != TopologyPushOutcome::AllSucceeded
+    {
+        mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
     }
 
     // Cross-tenant VPN hub fan-out: push updated topology / gateway configs to
@@ -5155,7 +5428,7 @@ pub async fn push_demoted_node_auth_table_cluster(
     agent_id: ObjectId,
     revision: u64,
 ) {
-    push_demoted_node_auth_table_local(state, tenant_id, node_id, agent_id, revision);
+    push_demoted_node_auth_table_local(state, tenant_id, node_id, agent_id, revision).await;
     let payload = serde_json::json!({
         "tenant_id": tenant_id.to_hex(),
         "scope": "demote_node",
@@ -5166,21 +5439,32 @@ pub async fn push_demoted_node_auth_table_cluster(
     meshharbor_mod_fleet::ctrl::publish_rc_ctrl(&state.core, "vpn_sync", payload).await;
 }
 
-fn push_demoted_node_auth_table_local(
+async fn push_demoted_node_auth_table_local(
     state: &NetworkState,
     tenant_id: ObjectId,
     node_id: ObjectId,
     agent_id: ObjectId,
     revision: u64,
 ) {
+    let tenant_lock = tenant_auth_push_lock(tenant_id);
+    let _guard = tenant_lock.lock().await;
     let table = build_demoted_empty_node_auth_table(tenant_id, node_id, revision, now_unix_ms());
-    let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+    if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
         agent_id,
         tenant_id,
         ServerMsg::VpnNodeAuthTable {
             payload: Box::new(table),
         },
-    );
+    ) && is_retryable_vpn_send_err(&e)
+    {
+        warn!(
+            tenant = %tenant_id,
+            agent = %agent_id,
+            error = %e,
+            "vpn: retryable failure enqueueing demoted VpnNodeAuthTable"
+        );
+        mark_vpn_tenant_refresh_dirty(tenant_id, true, false);
+    }
 }
 
 /// Apply VPN fan-out on THIS pod immediately AND publish a `"vpn_sync"` Redis
@@ -5241,18 +5525,712 @@ async fn apply_vpn_sync_local(
     }
 }
 
+/// Pure predicate deciding whether the background sync ticker should proactively
+/// refresh `VpnNodeAuthTable` or `VpnTopology` snapshots for connected VPN tenants.
+///
+/// Triggers immediately on UTC `epoch_day` rollover OR whenever
+/// `elapsed_since_refresh >= interval` (so long-lived Entry/Exit auth tables never reach
+/// `expires_at_ms`).
+pub fn should_refresh_vpn_auth_tables(
+    last_epoch_day: u64,
+    now_epoch_day: u64,
+    elapsed_since_refresh: std::time::Duration,
+    interval: std::time::Duration,
+) -> bool {
+    now_epoch_day != last_epoch_day || elapsed_since_refresh >= interval
+}
+
+/// Planned background refresh actions for one connected tenant on a ticker tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VpnRefreshPlan {
+    pub refresh_auth: bool,
+    pub refresh_topology: bool,
+}
+
+/// Compute independent auth-table vs client-topology refresh flags for a tenant.
+///
+/// `now_auth_day` rolls at `00:00:00 UTC` while `now_client_day` rolls after the best-effort
+/// [`VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS`] window, giving pods time to enqueue and apply
+/// new-day auth tables before clients switch to the new day's token.
+pub fn plan_vpn_tenant_refresh(
+    last_auth_day: u64,
+    now_auth_day: u64,
+    last_client_day: u64,
+    now_client_day: u64,
+    elapsed_since_auth: std::time::Duration,
+    elapsed_since_topo: std::time::Duration,
+    interval: std::time::Duration,
+) -> VpnRefreshPlan {
+    VpnRefreshPlan {
+        refresh_auth: should_refresh_vpn_auth_tables(
+            last_auth_day,
+            now_auth_day,
+            elapsed_since_auth,
+            interval,
+        ),
+        refresh_topology: should_refresh_vpn_auth_tables(
+            last_client_day,
+            now_client_day,
+            elapsed_since_topo,
+            interval,
+        ),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TopologyPushOutcome {
+    /// Every eligible connected agent in this tenant was pushed without retryable error.
+    AllSucceeded,
+    /// Tenant-wide DB load failed; retry the full tenant on the next tick.
+    TenantRetryableError,
+    /// Specific agents hit retryable DB or Hub send errors; retry ONLY these agents on the
+    /// next tick so already-updated healthy gateways in the same tenant are not reloaded again.
+    PartialAgentFailures(HashSet<ObjectId>),
+}
+
+/// Push fresh `ServerMsg::VpnTopology` (or `ServerMsg::VpnGatewayConfig`) strictly to
+/// locally-connected VPN-capable agents in `tenant_id` (same-tenant leg only).
+///
+/// When `periodic_refresh` is `true`:
+/// - Uses strict DB reads (`strict_db = true`) so transient DB errors abort that recipient
+///   and schedule a retry instead of pushing a truncated topology that could prune local
+///   group selections.
+/// - Managed router gateways (`desired_rev > 0`) receive a single coalesced
+///   `ServerMsg::VpnGatewayConfig` (which already embeds `payload.topology`).
+/// - Locally managed devices (`desired_rev == 0`) use [`prepare_scope_only_topology_push`]
+///   (`profile = None`) to preserve local routing preferences, templates, custom rules,
+///   and bypasses.
+async fn push_same_tenant_topology_local(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    affected_users: Option<&HashSet<ObjectId>>,
+    only_agents: Option<&HashSet<ObjectId>>,
+    periodic_refresh: bool,
+) -> TopologyPushOutcome {
+    let connected = state
+        .fleet
+        .rc_hub
+        .connected_vpn_agents_in_tenant(tenant_id);
+    if connected.is_empty() {
+        return TopologyPushOutcome::AllSucceeded;
+    }
+    let gw_configs = match state.vpn.list_gateway_configs(tenant_id).await {
+        Ok(cfgs) => cfgs,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                error = %e,
+                "vpn: skipping same-tenant topology push because loading vpn_gateway_configs failed"
+            );
+            return TopologyPushOutcome::TenantRetryableError;
+        }
+    };
+    let gw_by_agent: HashMap<ObjectId, VpnGatewayConfig> =
+        gw_configs.into_iter().map(|c| (c.agent_id, c)).collect();
+
+    let mut failed_agents: HashSet<ObjectId> = HashSet::new();
+    for (agent_id, caps) in connected {
+        if only_agents.is_some_and(|set| !set.contains(&agent_id)) {
+            continue;
+        }
+        let restricted = if periodic_refresh {
+            match try_is_agent_vpn_restricted(state, agent_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        tenant = %tenant_id,
+                        agent = %agent_id,
+                        error = %e,
+                        "vpn: retryable failure checking agent VPN restriction during periodic refresh"
+                    );
+                    failed_agents.insert(agent_id);
+                    continue;
+                }
+            }
+        } else {
+            is_agent_vpn_restricted(state, agent_id).await
+        };
+        if restricted {
+            continue;
+        }
+        let node = match state.overlay_nodes.find_live_by_agent(tenant_id, agent_id).await {
+            Ok(n) => n,
+            Err(e) => {
+                warn!(
+                    tenant = %tenant_id,
+                    agent = %agent_id,
+                    error = %e,
+                    "vpn: retryable failure loading overlay node during topology push"
+                );
+                failed_agents.insert(agent_id);
+                continue;
+            }
+        };
+        if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+            continue;
+        }
+
+        let gw_cfg = gw_by_agent.get(&agent_id);
+        if let Some(cfg) = gw_cfg
+            && should_push_gateway_config(cfg)
+        {
+            if affected_users.is_none_or(|f| f.contains(&cfg.entitlement_user_id)) {
+                match build_gateway_config_payload_inner(state, tenant_id, cfg, periodic_refresh)
+                    .await
+                {
+                    Ok(payload) => {
+                        if !periodic_refresh {
+                            let mut topo_only = payload.topology.clone();
+                            topo_only.profile = None;
+                            if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                                agent_id,
+                                tenant_id,
+                                ServerMsg::VpnTopology {
+                                    payload: Box::new(topo_only),
+                                },
+                            ) && is_retryable_vpn_send_err(&e)
+                            {
+                                warn!(
+                                    tenant = %tenant_id,
+                                    agent = %agent_id,
+                                    error = %e,
+                                    "vpn: retryable failure enqueueing gateway VpnTopology"
+                                );
+                                failed_agents.insert(agent_id);
+                            }
+                        }
+                        if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                            agent_id,
+                            tenant_id,
+                            ServerMsg::VpnGatewayConfig {
+                                payload: Box::new(payload),
+                            },
+                        ) && is_retryable_vpn_send_err(&e)
+                        {
+                            warn!(
+                                tenant = %tenant_id,
+                                agent = %agent_id,
+                                error = %e,
+                                "vpn: retryable failure enqueueing VpnGatewayConfig"
+                            );
+                            failed_agents.insert(agent_id);
+                        }
+                    }
+                    Err(e) if is_retryable_vpn_api_err(&e) => {
+                        warn!(
+                            tenant = %tenant_id,
+                            agent = %agent_id,
+                            error = %e,
+                            "vpn: retryable failure building VpnGatewayConfig payload"
+                        );
+                        failed_agents.insert(agent_id);
+                    }
+                    Err(_) => {}
+                }
+            }
+            continue;
+        }
+
+        if !caps.client {
+            continue;
+        }
+
+        let agent = match state
+            .fleet
+            .agents
+            .find_live_in_tenant(tenant_id, agent_id)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                let api_err = ApiError::from(e);
+                if is_retryable_vpn_api_err(&api_err) {
+                    warn!(
+                        tenant = %tenant_id,
+                        agent = %agent_id,
+                        error = %api_err,
+                        "vpn: retryable failure loading agent during topology push"
+                    );
+                    failed_agents.insert(agent_id);
+                }
+                continue;
+            }
+        };
+        let entitlement_uid = gw_cfg
+            .map(|c| c.entitlement_user_id)
+            .unwrap_or(agent.owner_user_id);
+        if affected_users.is_some_and(|f| !f.contains(&entitlement_uid)) {
+            continue;
+        }
+        let client_region_code =
+            resolve_agent_client_region_code(state, tenant_id, &agent, node.as_ref(), None).await;
+        match build_topology_for_user_inner(
+            state,
+            tenant_id,
+            entitlement_uid,
+            false,
+            false,
+            client_region_code,
+            None,
+            periodic_refresh,
+        )
+        .await
+        {
+            Ok(mut topo) => {
+                if periodic_refresh {
+                    prepare_scope_only_topology_push(&mut topo, gw_cfg);
+                } else if let Some(cfg) = gw_cfg {
+                    apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
+                    topo.scope_rev = gateway_config_scope_rev(cfg);
+                }
+                if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                    agent_id,
+                    tenant_id,
+                    ServerMsg::VpnTopology {
+                        payload: Box::new(topo),
+                    },
+                ) && is_retryable_vpn_send_err(&e)
+                {
+                    warn!(
+                        tenant = %tenant_id,
+                        agent = %agent_id,
+                        error = %e,
+                        "vpn: retryable failure enqueueing client VpnTopology"
+                    );
+                    failed_agents.insert(agent_id);
+                }
+            }
+            Err(e) if is_retryable_vpn_api_err(&e) => {
+                warn!(
+                    tenant = %tenant_id,
+                    agent = %agent_id,
+                    error = %e,
+                    "vpn: retryable failure building client VpnTopology"
+                );
+                failed_agents.insert(agent_id);
+            }
+            Err(_) => {}
+        }
+    }
+    if failed_agents.is_empty() {
+        TopologyPushOutcome::AllSucceeded
+    } else {
+        TopologyPushOutcome::PartialAgentFailures(failed_agents)
+    }
+}
+
+/// Proactively refresh `VpnNodeAuthTable` and `VpnTopology` / `VpnGatewayConfig` for every
+/// tenant with locally-connected VPN agents on this pod (one-shot local enqueue ordering:
+/// Phase 1 auth tables across connected tenants, then Phase 2 topologies).
+/// Returns `true` when every connected tenant enqueued without retryable errors.
+pub async fn refresh_all_connected_vpn_tenants_local(state: &NetworkState) -> bool {
+    let tenant_ids = state.fleet.rc_hub.connected_vpn_tenant_ids();
+    if tenant_ids.is_empty() {
+        return true;
+    }
+
+    let mut auth_outcomes: HashMap<ObjectId, AuthTablePushOutcome> =
+        HashMap::with_capacity(tenant_ids.len());
+    let mut any_auth_failed = false;
+    for &tid in &tenant_ids {
+        let outcome = push_node_auth_tables_local_inner(state, tid).await;
+        if outcome == AuthTablePushOutcome::RetryableError {
+            any_auth_failed = true;
+        }
+        auth_outcomes.insert(tid, outcome);
+    }
+
+    let mut topo_failed = 0usize;
+    let mut topo_deferred = 0usize;
+    for &tid in &tenant_ids {
+        match auth_outcomes.get(&tid).copied() {
+            Some(AuthTablePushOutcome::RetryableError) => {
+                topo_deferred += 1;
+                continue;
+            }
+            Some(AuthTablePushOutcome::NoActiveNodes) if any_auth_failed => {
+                topo_deferred += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if push_same_tenant_topology_local(state, tid, None, None, true).await
+            != TopologyPushOutcome::AllSucceeded
+        {
+            topo_failed += 1;
+        }
+    }
+
+    let all_ok = !any_auth_failed && topo_failed == 0 && topo_deferred == 0;
+    if all_ok {
+        info!(
+            tenants = tenant_ids.len(),
+            epoch_day = epoch_day_from_ms(now_unix_ms()),
+            "vpn: refreshed auth tables and topologies for connected tenants"
+        );
+    } else {
+        warn!(
+            tenants = tenant_ids.len(),
+            any_auth_failed,
+            topo_failed,
+            topo_deferred,
+            epoch_day = epoch_day_from_ms(now_unix_ms()),
+            "vpn: scheduled auth-table/topology refresh had retryable errors"
+        );
+    }
+    all_ok
+}
+
+#[derive(Debug, Clone)]
+struct TenantRefreshCursor {
+    auth_day: u64,
+    client_day: u64,
+    last_auth_at: tokio::time::Instant,
+    last_topo_at: tokio::time::Instant,
+    /// `Some(true)` once Phase 1 pushed active Entry/Exit nodes, `Some(false)` when this
+    /// tenant is client-only (may depend on a cross-tenant hub), `None` before first check.
+    has_active_nodes: Option<bool>,
+    dirty_auth: bool,
+    dirty_topo: bool,
+    /// Specific agents that failed a prior periodic topology push so retry avoids reloading
+    /// healthy gateways in the same tenant.
+    retry_topo_agents: HashSet<ObjectId>,
+}
+
+/// Pure, unit-testable per-tenant background refresh scheduler used by [`spawn_sync_applier`].
+#[derive(Default)]
+struct VpnRefreshScheduler {
+    cursors: HashMap<ObjectId, TenantRefreshCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopoDueBatch {
+    ready: Vec<(ObjectId, Option<HashSet<ObjectId>>)>,
+    deferred: usize,
+}
+
+impl VpnRefreshScheduler {
+    /// Synchronize live connected tenants, seeding unseen tenants and returning any
+    /// disconnected tenant IDs for lock reclamation.
+    fn sync_connected(
+        &mut self,
+        connected_tenants: &[ObjectId],
+        now_auth_day: u64,
+        now_client_day: u64,
+        now_inst: tokio::time::Instant,
+    ) -> Vec<ObjectId> {
+        let live_set: HashSet<ObjectId> = connected_tenants.iter().copied().collect();
+        let mut disconnected = Vec::new();
+        self.cursors.retain(|tid, _| {
+            if live_set.contains(tid) {
+                true
+            } else {
+                disconnected.push(*tid);
+                false
+            }
+        });
+        for &tid in connected_tenants {
+            // Seed newly observed tenants with `dirty_auth: true` so a node that connected
+            // just before UTC midnight (e.g. 23:59:30, receiving yesterday's table) and is
+            // first observed after midnight (00:00:15) immediately gets today's auth table
+            // before clients roll over at 00:03:00 — and so `has_active_nodes` is classified
+            // on the first tick.
+            self.cursors.entry(tid).or_insert_with(|| TenantRefreshCursor {
+                auth_day: now_auth_day,
+                client_day: now_client_day,
+                last_auth_at: now_inst,
+                last_topo_at: now_inst,
+                has_active_nodes: None,
+                dirty_auth: true,
+                dirty_topo: false,
+                retry_topo_agents: HashSet::new(),
+            });
+        }
+        disconnected
+    }
+
+    fn apply_dirty(&mut self, dirty: impl IntoIterator<Item = (ObjectId, (bool, bool))>) {
+        for (tid, (auth, topo)) in dirty {
+            if let Some(c) = self.cursors.get_mut(&tid) {
+                c.dirty_auth |= auth;
+                c.dirty_topo |= topo;
+            }
+        }
+    }
+
+    fn plan_auth_due(
+        &self,
+        connected_tenants: &[ObjectId],
+        now_auth_day: u64,
+        now_inst: tokio::time::Instant,
+        interval: std::time::Duration,
+    ) -> Vec<ObjectId> {
+        let mut due = Vec::new();
+        for &tid in connected_tenants {
+            if let Some(c) = self.cursors.get(&tid)
+                && (c.dirty_auth
+                    || should_refresh_vpn_auth_tables(
+                        c.auth_day,
+                        now_auth_day,
+                        now_inst.saturating_duration_since(c.last_auth_at),
+                        interval,
+                    ))
+            {
+                due.push(tid);
+            }
+        }
+        due
+    }
+
+    fn record_auth_outcome(
+        &mut self,
+        tid: ObjectId,
+        outcome: AuthTablePushOutcome,
+        now_auth_day: u64,
+        started_at: tokio::time::Instant,
+    ) {
+        if let Some(c) = self.cursors.get_mut(&tid) {
+            match outcome {
+                AuthTablePushOutcome::Pushed => {
+                    c.auth_day = now_auth_day;
+                    c.last_auth_at = started_at;
+                    c.has_active_nodes = Some(true);
+                    c.dirty_auth = false;
+                }
+                AuthTablePushOutcome::NoActiveNodes => {
+                    c.auth_day = now_auth_day;
+                    c.last_auth_at = started_at;
+                    c.has_active_nodes = Some(false);
+                    c.dirty_auth = false;
+                }
+                AuthTablePushOutcome::RetryableError => {
+                    c.dirty_auth = true;
+                }
+            }
+        }
+    }
+
+    /// Return `(due_with_filter, deferred_count)`.
+    ///
+    /// - Independent orgs with active nodes (`has_active_nodes == Some(true)`) are NEVER
+    ///   deferred by an unrelated tenant's auth failure.
+    /// - A tenant whose own auth refresh is unready is always deferred until its auth
+    ///   table catches up to `now_auth_day`.
+    /// - Client-only tenants (`has_active_nodes == Some(false)`) defer ONLY while another
+    ///   potential hub tenant still has unready auth for `now_auth_day`.
+    fn plan_topo_due(
+        &self,
+        connected_tenants: &[ObjectId],
+        now_auth_day: u64,
+        now_client_day: u64,
+        now_inst: tokio::time::Instant,
+        interval: std::time::Duration,
+    ) -> TopoDueBatch {
+        let any_hub_auth_unready = self.cursors.values().any(|c| {
+            c.has_active_nodes != Some(false) && (c.dirty_auth || c.auth_day != now_auth_day)
+        });
+
+        let mut ready = Vec::new();
+        let mut deferred = 0usize;
+        for &tid in connected_tenants {
+            let Some(c) = self.cursors.get(&tid) else {
+                continue;
+            };
+            let full_due = c.dirty_topo
+                || should_refresh_vpn_auth_tables(
+                    c.client_day,
+                    now_client_day,
+                    now_inst.saturating_duration_since(c.last_topo_at),
+                    interval,
+                );
+            let partial_due = !c.retry_topo_agents.is_empty();
+            if !full_due && !partial_due {
+                continue;
+            }
+
+            let own_auth_unready =
+                c.has_active_nodes != Some(false) && (c.dirty_auth || c.auth_day != now_auth_day);
+            let client_only_blocked_by_hub =
+                c.has_active_nodes == Some(false) && any_hub_auth_unready;
+            if own_auth_unready || client_only_blocked_by_hub {
+                deferred += 1;
+                continue;
+            }
+
+            let filter = if full_due {
+                None
+            } else {
+                Some(c.retry_topo_agents.clone())
+            };
+            ready.push((tid, filter));
+        }
+        TopoDueBatch { ready, deferred }
+    }
+
+    fn record_topo_outcome(
+        &mut self,
+        tid: ObjectId,
+        outcome: TopologyPushOutcome,
+        was_full_batch: bool,
+        now_client_day: u64,
+        started_at: tokio::time::Instant,
+    ) {
+        if let Some(c) = self.cursors.get_mut(&tid) {
+            match outcome {
+                TopologyPushOutcome::AllSucceeded => {
+                    if was_full_batch {
+                        c.client_day = now_client_day;
+                        c.last_topo_at = started_at;
+                        c.dirty_topo = false;
+                    }
+                    c.retry_topo_agents.clear();
+                }
+                TopologyPushOutcome::TenantRetryableError => {
+                    if was_full_batch {
+                        c.dirty_topo = true;
+                        c.retry_topo_agents.clear();
+                    }
+                }
+                TopologyPushOutcome::PartialAgentFailures(failed_agents) => {
+                    // Advance full-tenant cursor ONLY on a full batch; repeated filtered
+                    // retries of one failing agent MUST NOT postpone healthy recipients'
+                    // scheduled 6-hour refresh!
+                    if was_full_batch {
+                        c.client_day = now_client_day;
+                        c.last_topo_at = started_at;
+                        c.dirty_topo = false;
+                    }
+                    c.retry_topo_agents = failed_agents;
+                }
+            }
+        }
+    }
+}
+
 /// Spawn the background cross-pod `"vpn_sync"` applier registered into `Hub`,
-/// plus the 60 s background flusher for dirty per-node carrier byte accumulators.
+/// plus the 60 s background maintenance loop for dirty per-node carrier byte
+/// accumulators, billing-period rollovers, and per-tenant periodic / UTC-midnight
+/// VPN auth table & topology refreshes.
 pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json::Value>) {
     let flusher_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scheduler = VpnRefreshScheduler::default();
         ticker.tick().await;
         loop {
             ticker.tick().await;
             flush_pending_carrier_usage(&flusher_state).await;
             reconcile_rolled_over_hard_exhausted_nodes(&flusher_state).await;
+
+            // Retry agents whose initial connect reconciliation failed before hydrating
+            // `vpn_caps` in Hub (so they aren't invisible to `connected_vpn_tenant_ids()`).
+            for (aid, tid) in drain_pending_connect_reconcile_agents() {
+                if flusher_state.fleet.rc_hub.is_agent_online(aid) {
+                    reconcile_agent_on_connect(&flusher_state, tid, aid).await;
+                }
+            }
+
+            let now_ms = now_unix_ms();
+            let now_auth_day = epoch_day_from_ms(now_ms);
+            let now_client_day = client_token_epoch_day_from_ms(now_ms);
+            let now_inst = tokio::time::Instant::now();
+
+            let connected_tenants = flusher_state.fleet.rc_hub.connected_vpn_tenant_ids();
+            let live_set: HashSet<ObjectId> = connected_tenants.iter().copied().collect();
+            let _ = scheduler.sync_connected(
+                &connected_tenants,
+                now_auth_day,
+                now_client_day,
+                now_inst,
+            );
+            sweep_idle_tenant_auth_push_locks(&live_set);
+            scheduler.apply_dirty(drain_dirty_vpn_refresh_tenants());
+
+            let auth_due = scheduler.plan_auth_due(
+                &connected_tenants,
+                now_auth_day,
+                now_inst,
+                VPN_AUTH_REFRESH_INTERVAL,
+            );
+            let mut auth_pushed = 0usize;
+            let mut auth_failed = 0usize;
+            for &tid in &auth_due {
+                let started = tokio::time::Instant::now();
+                let outcome = push_node_auth_tables_local_inner(&flusher_state, tid).await;
+                match outcome {
+                    AuthTablePushOutcome::Pushed => auth_pushed += 1,
+                    AuthTablePushOutcome::NoActiveNodes => {}
+                    AuthTablePushOutcome::RetryableError => auth_failed += 1,
+                }
+                scheduler.record_auth_outcome(tid, outcome, now_auth_day, started);
+            }
+
+            let TopoDueBatch {
+                ready: topo_due,
+                deferred: topo_deferred,
+            } = scheduler.plan_topo_due(
+                &connected_tenants,
+                now_auth_day,
+                now_client_day,
+                now_inst,
+                VPN_AUTH_REFRESH_INTERVAL,
+            );
+            if auth_due.is_empty() && topo_due.is_empty() && topo_deferred == 0 {
+                continue;
+            }
+
+            let mut topo_pushed = 0usize;
+            let mut topo_failed = 0usize;
+            for (tid, only_agents) in &topo_due {
+                let was_full_batch = only_agents.is_none();
+                let started = tokio::time::Instant::now();
+                let outcome = push_same_tenant_topology_local(
+                    &flusher_state,
+                    *tid,
+                    None,
+                    only_agents.as_ref(),
+                    true,
+                )
+                .await;
+                if outcome == TopologyPushOutcome::AllSucceeded {
+                    topo_pushed += 1;
+                } else {
+                    topo_failed += 1;
+                }
+                scheduler.record_topo_outcome(
+                    *tid,
+                    outcome,
+                    was_full_batch,
+                    now_client_day,
+                    started,
+                );
+            }
+
+            if auth_failed > 0 || topo_failed > 0 || topo_deferred > 0 {
+                warn!(
+                    auth_due = auth_due.len(),
+                    auth_pushed,
+                    auth_failed,
+                    topo_due = topo_due.len(),
+                    topo_pushed,
+                    topo_failed,
+                    topo_deferred,
+                    auth_day = now_auth_day,
+                    client_day = now_client_day,
+                    "vpn: scheduled refresh completed with retryable failures; failed tenants will retry on next tick"
+                );
+            } else {
+                info!(
+                    auth_tenants = auth_due.len(),
+                    auth_pushed,
+                    topo_tenants = topo_due.len(),
+                    topo_pushed,
+                    auth_day = now_auth_day,
+                    client_day = now_client_day,
+                    "vpn: refreshed auth tables and topologies for connected tenants"
+                );
+            }
         }
     });
     tokio::spawn(async move {
@@ -5292,7 +6270,7 @@ pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json
                         .and_then(|s| ObjectId::parse_str(s).ok()),
                 ) {
                     let rev = ctrl.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
-                    push_demoted_node_auth_table_local(&state, tid, nid, aid, rev);
+                    push_demoted_node_auth_table_local(&state, tid, nid, aid, rev).await;
                 }
                 continue;
             }
@@ -5302,8 +6280,10 @@ pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json
                     ctrl.get("node_id")
                         .and_then(|v| v.as_str())
                         .and_then(|s| ObjectId::parse_str(s).ok()),
-                ) {
-                    let _ = push_single_node_auth_table_local(&state, tid, nid, aid).await;
+                ) && !push_single_node_auth_table_local(&state, tid, nid, aid).await
+                    && state.fleet.rc_hub.is_agent_online(aid)
+                {
+                    mark_vpn_tenant_refresh_dirty(tid, true, false);
                 }
                 continue;
             }
@@ -5324,13 +6304,19 @@ pub async fn reconcile_agent_on_connect(
     tenant_id: ObjectId,
     agent_id: ObjectId,
 ) {
-    let Ok(agent) = state
+    let agent = match state
         .fleet
         .agents
         .find_live_in_tenant(tenant_id, agent_id)
         .await
-    else {
-        return;
+    {
+        Ok(agent) => agent,
+        Err(e) => {
+            if is_retryable_vpn_api_err(&ApiError::from(e)) {
+                mark_agent_connect_reconcile_pending(agent_id, tenant_id);
+            }
+            return;
+        }
     };
     let vpn_caps = agent.capabilities.vpn.clone();
     state
@@ -5344,76 +6330,46 @@ pub async fn reconcile_agent_on_connect(
     };
 
     // Invited/temporary and externally contained devices unconditionally receive no VPN grants/configs.
-    if is_agent_vpn_restricted(state, agent_id).await {
-        return;
+    match try_is_agent_vpn_restricted(state, agent_id).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                agent = %agent_id,
+                error = %e,
+                "vpn: retryable failure checking restriction on connect; marking tenant dirty"
+            );
+            mark_vpn_tenant_refresh_dirty(tenant_id, true, true);
+            return;
+        }
     }
-    let node = state
-        .overlay_nodes
-        .find_live_by_agent(tenant_id, agent_id)
-        .await
-        .ok()
-        .flatten();
+    let node = match state.overlay_nodes.find_live_by_agent(tenant_id, agent_id).await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(
+                tenant = %tenant_id,
+                agent = %agent_id,
+                error = %e,
+                "vpn: retryable failure loading overlay node on connect; marking tenant dirty"
+            );
+            mark_vpn_tenant_refresh_dirty(tenant_id, true, true);
+            return;
+        }
+    };
     if node.as_ref().is_some_and(|n| n.temporary.is_some()) {
         return;
     }
 
-    // 1. Entry/Exit node auth table.
+    // 1. Entry/Exit node auth table (serialized under per-tenant lock with strict DB reads).
     if let Some(ref n) = node
         && n.vpn_role.is_active()
-        && let (Ok(secret), Ok(live_nodes), Ok(members)) = (
-            load_tenant_secret(state, tenant_id).await,
-            state.vpn.list_live_nodes_for_tenant(tenant_id).await,
-            load_tenant_member_contexts(state, tenant_id).await,
-        )
+        && let Some(nid) = n.id
     {
-        let policies = state
-            .vpn
-            .list_transit_policies(tenant_id)
-            .await
-            .unwrap_or_default();
-        let revision = state
-            .vpn
-            .current_tenant_vpn_revision(tenant_id)
-            .await
-            .unwrap_or(1);
-        let temp_agents = collect_temporary_agent_ids(state, tenant_id, &live_nodes).await;
-        let active_agents = state
-            .fleet
-            .agents
-            .list_all_active_for_tenant(tenant_id)
-            .await
-            .unwrap_or_default();
-        let caps_by_agent = build_caps_map(state, &active_agents);
-        let carrier_usage = match n.id {
-            Some(nid) => state
-                .vpn
-                .find_node_usage(tenant_id, nid)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        };
-        if let Some(table) = build_node_auth_table_pure_with_carrier(
-            tenant_id,
-            n,
-            revision,
-            &secret,
-            now_unix_ms(),
-            &members,
-            &live_nodes,
-            &temp_agents,
-            &caps_by_agent,
-            &policies,
-            carrier_usage.as_ref(),
-            Some(&NODE_CARRIER_TELEMETRY),
-        ) {
-            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                agent_id,
-                tenant_id,
-                ServerMsg::VpnNodeAuthTable {
-                    payload: Box::new(table),
-                },
-            );
+        if !push_single_node_auth_table_local(state, tenant_id, nid, agent_id).await
+            && state.fleet.rc_hub.is_agent_online(agent_id)
+        {
+            mark_vpn_tenant_refresh_dirty(tenant_id, true, false);
         }
     } else if let Some(ref n) = node
         && !n.vpn_role.is_active()
@@ -5428,7 +6384,7 @@ pub async fn reconcile_agent_on_connect(
             .current_tenant_vpn_revision(tenant_id)
             .await
             .unwrap_or(1);
-        push_demoted_node_auth_table_local(state, tenant_id, nid, agent_id, revision);
+        push_demoted_node_auth_table_local(state, tenant_id, nid, agent_id, revision).await;
     }
 
     // 2. Remote router gateway declarative reconciliation (ONLY when `desired_rev > 0`).
@@ -5441,29 +6397,39 @@ pub async fn reconcile_agent_on_connect(
                 error = %e,
                 "vpn: skipping topology/gateway reconcile on connect because loading vpn_gateway_config failed"
             );
+            mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
             return;
         }
     };
     if let Some(ref cfg) = gw_cfg
         && should_push_gateway_config(cfg)
     {
-        if should_reconcile_gateway_on_connect(cfg, true)
-            && let Ok(payload) = build_gateway_config_payload(state, tenant_id, cfg).await
-        {
-            info!(
-                tenant = %tenant_id,
-                agent = %agent_id,
-                desired_rev = cfg.desired_rev,
-                applied_rev = cfg.applied_rev,
-                "vpn: reconciling router gateway desired config on reconnect"
-            );
-            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                agent_id,
-                tenant_id,
-                ServerMsg::VpnGatewayConfig {
-                    payload: Box::new(payload),
-                },
-            );
+        if should_reconcile_gateway_on_connect(cfg, true) {
+            match build_gateway_config_payload_inner(state, tenant_id, cfg, true).await {
+                Ok(payload) => {
+                    info!(
+                        tenant = %tenant_id,
+                        agent = %agent_id,
+                        desired_rev = cfg.desired_rev,
+                        applied_rev = cfg.applied_rev,
+                        "vpn: reconciling router gateway desired config on reconnect"
+                    );
+                    if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                        agent_id,
+                        tenant_id,
+                        ServerMsg::VpnGatewayConfig {
+                            payload: Box::new(payload),
+                        },
+                    ) && is_retryable_vpn_send_err(&e)
+                    {
+                        mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
+                    }
+                }
+                Err(e) if is_retryable_vpn_api_err(&e) => {
+                    mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
+                }
+                Err(_) => {}
+            }
         }
         return;
     }
@@ -5477,27 +6443,38 @@ pub async fn reconcile_agent_on_connect(
             .as_ref()
             .map(|c| c.entitlement_user_id)
             .unwrap_or(agent.owner_user_id);
-        if let Ok(mut topo) = build_topology_for_user(
+        match build_topology_for_user_inner(
             state,
             tenant_id,
             entitlement_uid,
             false,
             false,
             client_region_code,
+            None,
+            true,
         )
         .await
         {
-            if let Some(ref cfg) = gw_cfg {
-                apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
-                topo.scope_rev = gateway_config_scope_rev(cfg);
+            Ok(mut topo) => {
+                if let Some(ref cfg) = gw_cfg {
+                    apply_device_exit_scope(&mut topo, &cfg.allowed_exit_node_ids);
+                    topo.scope_rev = gateway_config_scope_rev(cfg);
+                }
+                if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                    agent_id,
+                    tenant_id,
+                    ServerMsg::VpnTopology {
+                        payload: Box::new(topo),
+                    },
+                ) && is_retryable_vpn_send_err(&e)
+                {
+                    mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
+                }
             }
-            let _ = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-                agent_id,
-                tenant_id,
-                ServerMsg::VpnTopology {
-                    payload: Box::new(topo),
-                },
-            );
+            Err(e) if is_retryable_vpn_api_err(&e) => {
+                mark_vpn_tenant_refresh_dirty(tenant_id, false, true);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -9705,5 +10682,447 @@ mod tests {
             Some(admin_uid),
             true,
         ));
+    }
+
+    #[test]
+    fn should_refresh_vpn_auth_tables_triggers_on_utc_day_rollover_and_interval() {
+        use std::time::Duration;
+        let interval = VPN_AUTH_REFRESH_INTERVAL;
+        assert_eq!(interval, Duration::from_secs(6 * 60 * 60));
+
+        // Same UTC day and below the 6-hour cadence -> no refresh needed.
+        assert!(!should_refresh_vpn_auth_tables(
+            20_500,
+            20_500,
+            Duration::from_secs(0),
+            interval,
+        ));
+        assert!(!should_refresh_vpn_auth_tables(
+            20_500,
+            20_500,
+            interval - Duration::from_secs(1),
+            interval,
+        ));
+
+        // UTC midnight rollover -> immediate refresh even if just refreshed seconds ago.
+        assert!(should_refresh_vpn_auth_tables(
+            20_500,
+            20_501,
+            Duration::from_secs(1),
+            interval,
+        ));
+        // Clock step backward across UTC day boundary -> also refresh.
+        assert!(should_refresh_vpn_auth_tables(
+            20_500,
+            20_499,
+            Duration::from_secs(1),
+            interval,
+        ));
+
+        // Same UTC day once periodic interval elapses -> refresh to extend expires_at_ms.
+        assert!(should_refresh_vpn_auth_tables(
+            20_500,
+            20_500,
+            interval,
+            interval,
+        ));
+        assert!(should_refresh_vpn_auth_tables(
+            20_500,
+            20_500,
+            interval + Duration::from_secs(60),
+            interval,
+        ));
+
+        // Post-midnight client token rollover grace window:
+        // At 00:00:00..00:02:59 UTC, auth table day is D+1 while client day remains D!
+        let midnight_ms = 20_501u64 * 86_400 * 1_000;
+        assert_eq!(epoch_day_from_ms(midnight_ms), 20_501);
+        assert_eq!(client_token_epoch_day_from_ms(midnight_ms), 20_500);
+        assert_eq!(
+            client_token_epoch_day_from_ms(midnight_ms + VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS - 1),
+            20_500
+        );
+        assert_eq!(
+            client_token_epoch_day_from_ms(midnight_ms + VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS),
+            20_501
+        );
+        assert_eq!(client_token_epoch_day_from_ms(0), 0);
+
+        // Two-step midnight cutover plan:
+        // Step 1 (00:00:30 UTC): refresh auth table ONLY (clients stay on D).
+        assert_eq!(
+            plan_vpn_tenant_refresh(
+                20_500,
+                20_501,
+                20_500,
+                20_500,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                interval,
+            ),
+            VpnRefreshPlan {
+                refresh_auth: true,
+                refresh_topology: false,
+            }
+        );
+        // Step 2 (00:03:00 UTC): refresh client topology ONLY (nodes already applied D+1).
+        assert_eq!(
+            plan_vpn_tenant_refresh(
+                20_501,
+                20_501,
+                20_500,
+                20_501,
+                Duration::from_secs(180),
+                Duration::from_secs(240),
+                interval,
+            ),
+            VpnRefreshPlan {
+                refresh_auth: false,
+                refresh_topology: true,
+            }
+        );
+
+        // Retryable error classifiers distinguish transient backpressure/DB errors from offline/missing.
+        assert!(!is_retryable_vpn_send_err(
+            &meshharbor_remote_control::error::Error::AgentOffline("a1".into())
+        ));
+        assert!(!is_retryable_vpn_send_err(
+            &meshharbor_remote_control::error::Error::ExecUnsupported("a1".into())
+        ));
+        assert!(is_retryable_vpn_send_err(
+            &meshharbor_remote_control::error::Error::SendFailed
+        ));
+        assert!(!is_retryable_vpn_api_err(&ApiError::NotFound("gone".into())));
+        assert!(!is_retryable_vpn_api_err(&ApiError::NotAMember));
+        assert!(is_retryable_vpn_api_err(&ApiError::Internal("db timeout".into())));
+    }
+
+    #[test]
+    fn node_auth_table_covers_72h_day_window_48h_ttl_and_rev_bump_rejects_all_three_days() {
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let admin = ObjectId::new();
+        let secret = [0x5Au8; 32];
+        let now_ms = 1_798_070_400_000u64 + VPN_CLIENT_TOKEN_ROLLOVER_GRACE_MS + 1_000;
+        let today = epoch_day_from_ms(now_ms);
+        let prev_day = today - 1;
+        let next_day = today + 1;
+
+        let exit = mk_vpn_node(tid, "jp-exit", "100.64.0.10", VpnNodeRole::Exit, Some("JP"), false);
+        let entry = mk_vpn_node(tid, "hk-entry", "100.64.0.11", VpnNodeRole::Entry, Some("HK"), false);
+        let nodes = vec![exit.clone(), entry.clone()];
+        let grant_v1 = VpnUserGrant {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            allowed_exit_node_ids: vec![exit.id.unwrap()],
+            allowed_entry_node_ids: vec![entry.id.unwrap()],
+            allow_direct_exit: false,
+            credential_rev: 1,
+            speed_limit_mbps: None,
+            traffic_quota_bytes: None,
+            traffic_used_bytes: 0,
+            traffic_reset_day: DEFAULT_TRAFFIC_RESET_DAY,
+            traffic_period_start_ms: 0,
+            device_limit: None,
+            max_concurrent_flows: None,
+            suspended: false,
+            expires_at_ms: None,
+            updated_by: admin,
+            updated_at: now_ms_truncated(),
+        };
+
+        let table_v1 = build_node_auth_table_pure(
+            tid,
+            &entry,
+            1,
+            &secret,
+            now_ms,
+            &[TenantMemberVpnContext {
+                user_id: uid,
+                is_admin: false,
+                grant: Some(grant_v1.clone()),
+            }],
+            &nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(table_v1.entries.len(), 1);
+        let e1 = &table_v1.entries[0];
+
+        let prev_b1 = mint_vpn_token_bytes(&secret, tid, uid, 1, prev_day);
+        let cur_b1 = mint_vpn_token_bytes(&secret, tid, uid, 1, today);
+        let next_b1 = mint_vpn_token_bytes(&secret, tid, uid, 1, next_day);
+        let prev_h1 = vpn_token_bytes_sha256_hex(&prev_b1);
+        let cur_h1 = vpn_token_bytes_sha256_hex(&cur_b1);
+        let next_h1 = vpn_token_bytes_sha256_hex(&next_b1);
+        assert_ne!(prev_h1, cur_h1);
+        assert_ne!(cur_h1, next_h1);
+        assert_ne!(prev_h1, next_h1);
+        assert_eq!(e1.prev_token_sha256.as_deref(), Some(prev_h1.as_str()));
+        assert_eq!(e1.token_sha256, cur_h1);
+        assert_eq!(e1.next_token_sha256.as_deref(), Some(next_h1.as_str()));
+        assert_eq!(e1.prev_vless_uuid_hex.as_deref(), Some(derive_vless_uuid_hex(&prev_b1).as_str()));
+        assert_eq!(e1.vless_uuid_hex.as_deref(), Some(derive_vless_uuid_hex(&cur_b1).as_str()));
+        assert_eq!(e1.next_vless_uuid_hex.as_deref(), Some(derive_vless_uuid_hex(&next_b1).as_str()));
+        assert_eq!(e1.prev_hy2_auth_token.as_deref(), Some(derive_hy2_auth_token(&prev_b1).as_str()));
+        assert_eq!(e1.hy2_auth_token.as_deref(), Some(derive_hy2_auth_token(&cur_b1).as_str()));
+        assert_eq!(e1.next_hy2_auth_token.as_deref(), Some(derive_hy2_auth_token(&next_b1).as_str()));
+        assert_eq!(e1.prev_ss2022_user_psk_hex.as_deref(), Some(derive_ss2022_user_psk_hex(&prev_b1).as_str()));
+        assert_eq!(e1.ss2022_user_psk_hex.as_deref(), Some(derive_ss2022_user_psk_hex(&cur_b1).as_str()));
+        assert_eq!(e1.next_ss2022_user_psk_hex.as_deref(), Some(derive_ss2022_user_psk_hex(&next_b1).as_str()));
+        assert_eq!(e1.expires_at_ms, now_ms + VPN_NODE_AUTH_TABLE_TTL_MS);
+        assert_eq!(VPN_NODE_AUTH_TABLE_TTL_MS, 2 * VPN_TOKEN_TTL_MS);
+
+        // During the post-midnight grace window, client topology mints `prev_day` which
+        // matches BOTH pre-rollover nodes (token_sha256) and post-rollover nodes (prev_token_sha256).
+        let midnight_ms = 1_798_070_400_000u64;
+        let grace_topo = build_topology_payload_pure(
+            tid,
+            uid,
+            false,
+            false,
+            &secret,
+            midnight_ms + 30_000,
+            Some(&grant_v1),
+            &nodes,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            None,
+            vec![],
+        );
+        assert_eq!(
+            meshharbor_services::dao::vpn::vpn_token_sha256_hex(&grace_topo.user_vpn_token),
+            prev_h1
+        );
+
+        // Epoch day 0: prev_day saturates to 0 == today (omitted), next_day is 1 (present).
+        let table_day0 = build_node_auth_table_pure(
+            tid,
+            &entry,
+            1,
+            &secret,
+            0,
+            &[TenantMemberVpnContext {
+                user_id: uid,
+                is_admin: false,
+                grant: Some(grant_v1.clone()),
+            }],
+            &nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(table_day0.entries[0].prev_token_sha256.is_none());
+        assert!(table_day0.entries[0].prev_vless_uuid_hex.is_none());
+        assert!(table_day0.entries[0].next_token_sha256.is_some());
+        assert!(table_day0.entries[0].next_vless_uuid_hex.is_some());
+
+        // Bumping credential_rev from 1 -> 2 immediately invalidates ALL THREE prior-rev day hashes
+        // and all three days' derived VLESS/Hy2/SS2022 credentials.
+        let mut grant_v2 = grant_v1;
+        grant_v2.credential_rev = 2;
+        let table_v2 = build_node_auth_table_pure(
+            tid,
+            &entry,
+            2,
+            &secret,
+            now_ms,
+            &[TenantMemberVpnContext {
+                user_id: uid,
+                is_admin: false,
+                grant: Some(grant_v2),
+            }],
+            &nodes,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let e2 = &table_v2.entries[0];
+        let v2_hashes: HashSet<&str> = [
+            Some(e2.token_sha256.as_str()),
+            e2.prev_token_sha256.as_deref(),
+            e2.next_token_sha256.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(v2_hashes.len(), 3);
+        for old_hash in [prev_h1.as_str(), cur_h1.as_str(), next_h1.as_str()] {
+            assert!(
+                !v2_hashes.contains(old_hash),
+                "prior credential_rev token hash must be absent after rev bump"
+            );
+        }
+        let v2_vless: HashSet<&str> = [
+            e2.vless_uuid_hex.as_deref(),
+            e2.prev_vless_uuid_hex.as_deref(),
+            e2.next_vless_uuid_hex.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(v2_vless.len(), 3);
+        for old_b in [&prev_b1, &cur_b1, &next_b1] {
+            assert!(!v2_vless.contains(derive_vless_uuid_hex(old_b).as_str()));
+        }
+    }
+
+    #[test]
+    fn vpn_refresh_scheduler_handles_dirty_connect_isolation_partial_retry_and_delayed_midnight() {
+        use std::time::Duration;
+
+        let t_a = ObjectId::new(); // Hub org A (will experience transient DB failure)
+        let t_b = ObjectId::new(); // Independent healthy org B with its own active nodes
+        let t_c = ObjectId::new(); // Client-only personal tenant C (potential cross-tenant grantee)
+        let connected = vec![t_a, t_b, t_c];
+        let interval = VPN_AUTH_REFRESH_INTERVAL;
+        let t0 = tokio::time::Instant::now();
+
+        let mut sched = VpnRefreshScheduler::default();
+        assert!(sched.sync_connected(&connected, 20_500, 20_500, t0).is_empty());
+
+        // 0. Newly observed tenants start with `dirty_auth = true` so a node that connected
+        //    at 23:59:30 (yesterday's table) and is first seen at 00:00:15 immediately gets
+        //    today's auth table BEFORE clients roll at 00:03:00!
+        assert_eq!(
+            sched.plan_auth_due(&connected, 20_500, t0, interval),
+            vec![t_a, t_b, t_c]
+        );
+        sched.record_auth_outcome(t_a, AuthTablePushOutcome::Pushed, 20_500, t0);
+        sched.record_auth_outcome(t_b, AuthTablePushOutcome::Pushed, 20_500, t0);
+        sched.record_auth_outcome(t_c, AuthTablePushOutcome::NoActiveNodes, 20_500, t0);
+
+        // 1. Failed connect/admin push marks `t_b` dirty -> next tick immediately retries
+        //    instead of waiting 6 hours!
+        sched.apply_dirty(vec![(t_b, (true, true))]);
+        assert_eq!(
+            sched.plan_auth_due(&connected, 20_500, t0 + Duration::from_secs(60), interval),
+            vec![t_b]
+        );
+        sched.record_auth_outcome(
+            t_b,
+            AuthTablePushOutcome::Pushed,
+            20_500,
+            t0 + Duration::from_secs(60),
+        );
+        let batch = sched.plan_topo_due(
+            &connected,
+            20_500,
+            20_500,
+            t0 + Duration::from_secs(60),
+            interval,
+        );
+        assert_eq!(batch.deferred, 0);
+        assert_eq!(batch.ready, vec![(t_b, None)]);
+        // Partial recipient failure on `t_b`: only failed agent `a_bad` is retried on next tick.
+        let a_bad = ObjectId::new();
+        sched.record_topo_outcome(
+            t_b,
+            TopologyPushOutcome::PartialAgentFailures(HashSet::from([a_bad])),
+            true,
+            20_500,
+            t0 + Duration::from_secs(60),
+        );
+        let retry_batch = sched.plan_topo_due(
+            &connected,
+            20_500,
+            20_500,
+            t0 + Duration::from_secs(120),
+            interval,
+        );
+        assert_eq!(retry_batch.deferred, 0);
+        assert_eq!(retry_batch.ready, vec![(t_b, Some(HashSet::from([a_bad])))]);
+        // Repeated filtered failure MUST NOT postpone the full 6-hour refresh for healthy agents!
+        sched.record_topo_outcome(
+            t_b,
+            TopologyPushOutcome::PartialAgentFailures(HashSet::from([a_bad])),
+            false,
+            20_500,
+            t0 + Duration::from_secs(120),
+        );
+        let six_h_batch = sched.plan_topo_due(
+            &connected,
+            20_500,
+            20_500,
+            t0 + Duration::from_secs(60) + interval,
+            interval,
+        );
+        assert!(
+            six_h_batch.ready.contains(&(t_b, None)),
+            "filtered retries must not postpone full 6h tenant topology refresh"
+        );
+        sched.record_topo_outcome(
+            t_b,
+            TopologyPushOutcome::AllSucceeded,
+            false,
+            20_500,
+            t0 + Duration::from_secs(180),
+        );
+
+        // 2. UTC midnight (00:00:30): auth_day rolls 20_500 -> 20_501; client_day stays 20_500.
+        let t_mid = t0 + Duration::from_secs(300);
+        let auth_due = sched.plan_auth_due(&connected, 20_501, t_mid, interval);
+        assert_eq!(auth_due, vec![t_a, t_b, t_c]);
+        // Hub A fails transiently; independent org B succeeds; client-only C has no active nodes.
+        sched.record_auth_outcome(t_a, AuthTablePushOutcome::RetryableError, 20_501, t_mid);
+        sched.record_auth_outcome(t_b, AuthTablePushOutcome::Pushed, 20_501, t_mid);
+        sched.record_auth_outcome(t_c, AuthTablePushOutcome::NoActiveNodes, 20_501, t_mid);
+
+        // 3. Grace window ends (00:03:30): client_day rolls 20_500 -> 20_501 while Hub A STILL fails!
+        let t_grace_end = t_mid + Duration::from_secs(200);
+        // Only Hub A retries auth (B and C already succeeded for day 20_501).
+        assert_eq!(
+            sched.plan_auth_due(&connected, 20_501, t_grace_end, interval),
+            vec![t_a]
+        );
+        sched.record_auth_outcome(
+            t_a,
+            AuthTablePushOutcome::RetryableError,
+            20_501,
+            t_grace_end,
+        );
+        // Independent healthy org B MUST proceed with topology cutover (NEVER starved by A!),
+        // while A (own auth unready) and client-only C (potential grantee of unready hub A) defer!
+        let grace_batch =
+            sched.plan_topo_due(&connected, 20_501, 20_501, t_grace_end, interval);
+        assert_eq!(grace_batch.ready, vec![(t_b, None)]);
+        assert_eq!(grace_batch.deferred, 2);
+        sched.record_topo_outcome(
+            t_b,
+            TopologyPushOutcome::AllSucceeded,
+            true,
+            20_501,
+            t_grace_end,
+        );
+
+        // 4. Hub A recovers on the next tick -> A and C immediately catch up without touching B!
+        let t_recover = t_grace_end + Duration::from_secs(60);
+        assert_eq!(
+            sched.plan_auth_due(&connected, 20_501, t_recover, interval),
+            vec![t_a]
+        );
+        sched.record_auth_outcome(t_a, AuthTablePushOutcome::Pushed, 20_501, t_recover);
+        let recover_batch =
+            sched.plan_topo_due(&connected, 20_501, 20_501, t_recover, interval);
+        assert_eq!(recover_batch.deferred, 0);
+        assert_eq!(recover_batch.ready, vec![(t_a, None), (t_c, None)]);
+        sched.record_topo_outcome(
+            t_a,
+            TopologyPushOutcome::AllSucceeded,
+            true,
+            20_501,
+            t_recover,
+        );
+        sched.record_topo_outcome(
+            t_c,
+            TopologyPushOutcome::AllSucceeded,
+            true,
+            20_501,
+            t_recover,
+        );
+
+        // 5. Disconnecting `t_c` returns `t_c` for cleanup.
+        let disconnected = sched.sync_connected(&[t_a, t_b], 20_501, 20_501, t_recover);
+        assert_eq!(disconnected, vec![t_c]);
     }
 }

@@ -8281,9 +8281,15 @@ pub struct VpnNodeAuthEntry {
     /// Lowercase hex SHA-256 of the active per-account HMAC-SHA256 token (today's UTC epoch_day).
     pub token_sha256: String,
     /// Lowercase hex SHA-256 of yesterday's UTC epoch_day token at the SAME `credential_rev`
-    /// (48h overlap across UTC midnight; immediately invalidated when `credential_rev` increments).
+    /// (3-day UTC token window with `token_sha256` and `next_token_sha256`; immediately
+    /// invalidated when `credential_rev` increments).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_token_sha256: Option<String>,
+    /// Lowercase hex SHA-256 of tomorrow's UTC epoch_day token at the SAME `credential_rev`
+    /// (3-day UTC token window for midnight rollover & cross-pod clock skew; immediately
+    /// invalidated when `credential_rev` increments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_token_sha256: Option<String>,
     /// Allowed destination Exit node IDs for this account.
     #[serde(default)]
     pub allowed_exit_ids: Vec<String>,
@@ -8300,15 +8306,33 @@ pub struct VpnNodeAuthEntry {
     /// Deterministically derived 16-byte VLESS-Reality UUID (32-char lowercase hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vless_uuid_hex: Option<String>,
+    /// Yesterday's UTC epoch_day VLESS-Reality UUID at the SAME `credential_rev` for seamless rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_vless_uuid_hex: Option<String>,
+    /// Tomorrow's UTC epoch_day VLESS-Reality UUID at the SAME `credential_rev` for seamless rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_vless_uuid_hex: Option<String>,
     /// Deterministically derived Hysteria2 auth token string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hy2_auth_token: Option<String>,
+    /// Yesterday's UTC epoch_day Hysteria2 auth token at the SAME `credential_rev` for seamless rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hy2_auth_token: Option<String>,
+    /// Tomorrow's UTC epoch_day Hysteria2 auth token at the SAME `credential_rev` for seamless rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_hy2_auth_token: Option<String>,
     /// Deterministically derived 32-byte Shadowsocks-2022 user PSK (`uPSK`, 64-char
     /// lowercase hex), populated on BOTH Entry and Exit nodes so SIP022 multi-user
     /// EIH works identically on Exit-only, Entry-only, and Both nodes without ever
     /// exposing raw `relay_token_hex` to Exit-only nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss2022_user_psk_hex: Option<String>,
+    /// Yesterday's UTC epoch_day Shadowsocks-2022 `uPSK` (64-char lowercase hex) at the SAME `credential_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_ss2022_user_psk_hex: Option<String>,
+    /// Tomorrow's UTC epoch_day Shadowsocks-2022 `uPSK` (64-char lowercase hex) at the SAME `credential_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_ss2022_user_psk_hex: Option<String>,
     /// Overlay IP addresses of Entry/Both nodes granted to this account so Exit
     /// nodes can cryptographically distinguish authorized Entry-relayed `MHVF1`
     /// transit connections from direct client connections when `allow_direct_exit == false`.
