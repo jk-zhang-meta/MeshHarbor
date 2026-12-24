@@ -549,6 +549,80 @@
               />
             </div>
           </section>
+
+          <!-- Section 4: Permission Groups & Multi-Format Subscription -->
+          <section
+            v-if="vpnStore.adminGroups.length || activeSubscriptionRecord"
+            class="vpn-grant-section"
+            data-testid="vpn-admin-grant-subscription-section"
+          >
+            <div class="vpn-grant-sec-head">
+              <div class="d-flex align-center ga-2">
+                <span class="vpn-grant-sec-title">
+                  {{ trOr('mh.vpn.grants.subSection', 'Permission Groups & Subscription', '权限分组与多格式订阅') }}
+                </span>
+                <v-chip
+                  v-if="activeSubscriptionRecord?.sub_token_rev != null"
+                  size="x-small"
+                  variant="outlined"
+                  class="mh-mono"
+                >
+                  tok rev {{ activeSubscriptionRecord.sub_token_rev }}
+                </v-chip>
+              </div>
+              <v-btn
+                size="x-small"
+                variant="outlined"
+                color="warning"
+                prepend-icon="mdi-key-change"
+                :loading="vpnStore.rotatingSubscriptionUserId === activeMember.user_id"
+                data-testid="vpn-admin-grant-rotate-token-btn"
+                @click="rotateMemberSubToken(activeMember.user_id)"
+              >
+                {{ trOr('mh.vpn.matrix.rotateToken', 'Rotate Token', '轮换密钥') }}
+              </v-btn>
+            </div>
+
+            <div v-if="vpnStore.adminGroups.length" class="mb-3">
+              <div class="text-caption text-medium-emphasis mb-2">
+                {{ trOr('mh.vpn.grants.assignGroupsHint', 'Assigned matrix permission groups:', '已分配矩阵权限分组：') }}
+              </div>
+              <div class="vpn-chip-grid">
+                <button
+                  v-for="grp in vpnStore.adminGroups"
+                  :key="grp.id"
+                  type="button"
+                  role="switch"
+                  class="vpn-filter-chip"
+                  :class="{ 'vpn-filter-chip--active': activeDraft.group_ids.includes(grp.id) }"
+                  :aria-checked="activeDraft.group_ids.includes(grp.id)"
+                  :data-testid="`vpn-admin-grant-group-${grp.id}`"
+                  @click="toggleMemberGroup(activeMember, grp.id)"
+                >
+                  <span>{{ grp.name }}</span>
+                  <span class="vpn-filter-chip-count mh-tabular">{{ grp.ordered_cell_ids.length }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="activeSubscriptionRecord" class="d-flex align-center flex-wrap ga-1">
+              <span class="text-caption text-medium-emphasis mr-1">
+                {{ trOr('mh.vpn.matrix.subLinks', 'Subscription URLs:', '订阅链接：') }}
+              </span>
+              <v-btn
+                v-for="fmt in GRANT_SUB_FORMATS"
+                :key="fmt.key"
+                size="x-small"
+                :variant="copiedSubFmt === fmt.key ? 'tonal' : 'outlined'"
+                :color="copiedSubFmt === fmt.key ? 'success' : undefined"
+                :disabled="!activeSubscriptionRecord.sub_urls?.[fmt.key]"
+                :data-testid="`vpn-admin-grant-sub-copy-${fmt.key}`"
+                @click="copyMemberSubUrl(fmt.key)"
+              >
+                {{ copiedSubFmt === fmt.key ? trOr('mh.vpn.subs.copied', 'Copied', '已复制') : fmt.label }}
+              </v-btn>
+            </div>
+          </section>
         </div>
 
         <!-- Sticky Drawer Footer -->
@@ -592,7 +666,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BYTES_PER_GB,
@@ -600,14 +674,24 @@ import {
   type UpdateAdminVpnGrantRequest,
   type VpnAdminMemberGrantView,
   type VpnAdminNodeView,
+  type VpnSubscriptionFormat,
 } from '@/api/vpn'
 import { useVpnStore } from '@/stores/vpn'
 
 type GrantsFilterMode = 'all' | 'configured' | 'unconfigured'
 
+const GRANT_SUB_FORMATS: readonly { key: Exclude<VpnSubscriptionFormat, 'native'>; label: string }[] = [
+  { key: 'clash', label: 'Clash' },
+  { key: 'shadowrocket', label: 'Shadowrocket' },
+  { key: 'v2ray', label: 'V2Ray' },
+  { key: 'singbox', label: 'sing-box' },
+]
+
 interface GrantDraft {
   allowed_exit_node_ids: string[]
   allowed_entry_node_ids: string[]
+  group_ids: string[]
+  groups_edited: boolean
   allow_direct_exit: boolean
   speed_limit_mbps: number | null
   traffic_quota_gb: number | null
@@ -638,6 +722,8 @@ const searchQuery = ref('')
 const statusFilter = ref<GrantsFilterMode>('all')
 const activeUserId = ref<string | null>(null)
 const drawerOpen = ref(false)
+const copiedSubFmt = ref<string | null>(null)
+let copiedSubTimer: ReturnType<typeof setTimeout> | null = null
 
 function trOr(key: string, en: string, zh: string, params?: Record<string, unknown>): string {
   if (key && te(key)) return params ? t(key, params) : t(key)
@@ -723,9 +809,12 @@ function makeDraft(m: VpnAdminMemberGrantView): GrantDraft {
     m.max_concurrent_flows >= 0
       ? Math.floor(m.max_concurrent_flows)
       : null
+  const subRecord = vpnStore.adminSubscriptions.find((s) => s.user_id === m.user_id)
   return {
     allowed_exit_node_ids: [...(m.allowed_exit_node_ids || [])],
     allowed_entry_node_ids: [...(m.allowed_entry_node_ids || [])],
+    group_ids: [...(subRecord?.group_ids || [])],
+    groups_edited: false,
     allow_direct_exit: Boolean(m.allow_direct_exit),
     speed_limit_mbps: m.speed_limit_mbps ?? null,
     traffic_quota_gb:
@@ -834,6 +923,11 @@ const activeMember = computed(() => {
 })
 
 const activeDraft = computed(() => (activeMember.value ? draftFor(activeMember.value) : null))
+
+const activeSubscriptionRecord = computed(() => {
+  if (!activeMember.value) return null
+  return vpnStore.adminSubscriptions.find((s) => s.user_id === activeMember.value?.user_id) ?? null
+})
 
 const selectedExitCount = computed(() => {
   if (!activeDraft.value) return 0
@@ -987,6 +1081,39 @@ function selectAllEntries(member: VpnAdminMemberGrantView) {
   markDirty(member.user_id)
 }
 
+function toggleMemberGroup(member: VpnAdminMemberGrantView, groupId: string) {
+  const draft = draftFor(member)
+  if (draft.group_ids.includes(groupId)) {
+    draft.group_ids = draft.group_ids.filter((id) => id !== groupId)
+  } else {
+    draft.group_ids = [...draft.group_ids, groupId]
+  }
+  draft.groups_edited = true
+  markDirty(member.user_id)
+}
+
+async function rotateMemberSubToken(userId: string) {
+  await vpnStore.rotateSubscriptionToken(props.tenantId, userId)
+}
+
+async function copyMemberSubUrl(fmt: Exclude<VpnSubscriptionFormat, 'native'>) {
+  const url = activeSubscriptionRecord.value?.sub_urls?.[fmt]
+  if (!url) return
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url)
+      if (copiedSubTimer) clearTimeout(copiedSubTimer)
+      copiedSubFmt.value = fmt
+      copiedSubTimer = setTimeout(() => {
+        copiedSubFmt.value = null
+        copiedSubTimer = null
+      }, 1800)
+    }
+  } catch {
+    /* ignore clipboard failure */
+  }
+}
+
 function clearAllEntries(member: VpnAdminMemberGrantView) {
   draftFor(member).allowed_entry_node_ids = []
   markDirty(member.user_id)
@@ -1057,6 +1184,17 @@ async function saveGrant(member: VpnAdminMemberGrantView) {
     suspended: Boolean(draft.suspended),
   }
   const saved = await vpnStore.saveAdminGrant(props.tenantId, userId, payload)
+  if (draft.groups_edited) {
+    await vpnStore.saveAdminSubscription(props.tenantId, userId, {
+      group_ids: [...draft.group_ids],
+      suspended: Boolean(draft.suspended),
+      expires_at_ms: expiresAtMs,
+      traffic_quota_bytes: quotaBytes,
+      traffic_reset_day: resetDay,
+      speed_limit_mbps: positiveIntOrNull(draft.speed_limit_mbps),
+      device_limit: positiveIntOrNull(draft.device_limit),
+    })
+  }
   if ((draftRevById[userId] ?? 0) === startRev) {
     dirtyMap[userId] = false
     drafts[userId] = makeDraft(saved)
@@ -1095,6 +1233,13 @@ async function saveGrant(member: VpnAdminMemberGrantView) {
 async function resetTraffic(member: VpnAdminMemberGrantView) {
   await vpnStore.resetAdminGrantTraffic(props.tenantId, member.user_id)
 }
+
+onUnmounted(() => {
+  if (copiedSubTimer) {
+    clearTimeout(copiedSubTimer)
+    copiedSubTimer = null
+  }
+})
 </script>
 
 <style scoped>

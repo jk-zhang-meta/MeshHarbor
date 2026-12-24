@@ -76,6 +76,8 @@ pub mod tunnel;
 pub mod turn_usage;
 pub mod vpn;
 pub mod vpn_cores;
+pub mod vpn_matrix;
+pub mod vpn_subscribe;
 pub mod vpn_templates;
 pub mod routes {
     pub mod agent_ssh;
@@ -846,7 +848,8 @@ impl Module for NetworkState {
             .route(
                 "/gateway/{agent_id}/probe",
                 post(routes::vpn::probe_gateway),
-            );
+            )
+            .merge(vpn::matrix_tenant_routes());
 
         // The unified device listing is NOT here. It joins fleet's agents
         // with this module's tunnel clients and overlay nodes, and P7b put
@@ -905,6 +908,7 @@ impl Module for NetworkState {
                 "/vpn/core/artifacts/{filename}",
                 get(vpn_cores::get_artifact),
             )
+            .merge(vpn::matrix_top_level_routes())
             .route(
                 "/agent/self/services",
                 get(routes::service::list_self).post(routes::service::expose_self),

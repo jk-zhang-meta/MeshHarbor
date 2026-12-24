@@ -690,6 +690,225 @@ fn sanitize_tls_fallback(raw: Option<&serde_json::Value>) -> serde_json::Value {
     serde_json::Value::Object(base)
 }
 
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        if trimmed.starts_with('"')
+            && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+        {
+            return parsed;
+        }
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
+fn split_yaml_mapping_line(trimmed: &str) -> Option<(String, &str)> {
+    // Handle double-quoted key `"key": val` or single-quoted `'key': val` or bare `key: val`.
+    if trimmed.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in trimmed.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                let rest = trimmed[idx + 1..].trim_start();
+                let val = rest.strip_prefix(':')?.trim();
+                return Some((unquote_yaml_scalar(&trimmed[..=idx]), val));
+            }
+        }
+        return None;
+    }
+    if trimmed.starts_with('\'') {
+        let end = trimmed[1..].find('\'')? + 1;
+        let rest = trimmed[end + 1..].trim_start();
+        let val = rest.strip_prefix(':')?.trim();
+        return Some((unquote_yaml_scalar(&trimmed[..=end]), val));
+    }
+    let (k, v) = trimmed.split_once(':')?;
+    Some((k.trim().to_string(), v.trim()))
+}
+
+/// Strictly verify the `tls-fallback` invariant on a rendered Mihomo YAML config
+/// (zero `serde_yaml` dependency, fail-closed):
+/// - When `smart_routing_enabled == true`:
+///   - Top-level `tls-fallback:` block MUST exist with `enable: true`
+///   - `profiles:` MUST contain **EXACTLY ONE** profile: `"🐟 漏网之鱼"` (`GROUP_FINAL`)
+///   - That profile MUST have `mode: direct-race-proxies`
+///   - Any stray profile (e.g., `"🧭 国内优先"`, `"OpenAI · ChatGPT"`, etc.) is REJECTED!
+/// - When `smart_routing_enabled == false`:
+///   - Top-level `tls-fallback:` MUST NOT be enabled/present.
+pub fn verify_tls_fallback_invariant(yaml: &str, smart_routing_enabled: bool) -> Result<(), String> {
+    let mut in_tls_fallback = false;
+    let mut saw_tls_fallback = false;
+    let mut enable_val: Option<String> = None;
+    let mut lvl1_indent: Option<usize> = None;
+    let mut in_profiles = false;
+    let mut profile_indent: Option<usize> = None;
+    let mut current_profile: Option<String> = None;
+    let mut profiles: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    for raw_line in yaml.lines() {
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let trimmed = line_no_cr.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line_no_cr.len() - line_no_cr.trim_start_matches(' ').len();
+
+        if indent == 0 {
+            if let Some((key, val)) = split_yaml_mapping_line(trimmed) {
+                if key == "tls-fallback" {
+                    if saw_tls_fallback {
+                        return Err("duplicate top-level `tls-fallback` section in YAML".into());
+                    }
+                    saw_tls_fallback = true;
+                    in_tls_fallback = true;
+                    in_profiles = false;
+                    lvl1_indent = None;
+                    profile_indent = None;
+                    current_profile = None;
+                    if !val.is_empty() && val != "{}" {
+                        return Err(format!("malformed inline `tls-fallback` value: {val}"));
+                    }
+                    continue;
+                } else if in_tls_fallback {
+                    in_tls_fallback = false;
+                    in_profiles = false;
+                    current_profile = None;
+                }
+            } else if in_tls_fallback {
+                in_tls_fallback = false;
+                in_profiles = false;
+                current_profile = None;
+            }
+            continue;
+        }
+
+        if !in_tls_fallback {
+            continue;
+        }
+
+        let base_lvl1 = *lvl1_indent.get_or_insert(indent);
+        if indent == base_lvl1 {
+            in_profiles = false;
+            profile_indent = None;
+            current_profile = None;
+            if let Some((key, val)) = split_yaml_mapping_line(trimmed) {
+                match key.as_str() {
+                    "enable" => enable_val = Some(unquote_yaml_scalar(val)),
+                    "profiles" => {
+                        in_profiles = true;
+                        if val == "{}" {
+                            in_profiles = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if in_profiles && indent > base_lvl1 {
+            let p_indent = *profile_indent.get_or_insert(indent);
+            if indent == p_indent {
+                current_profile = None;
+                if let Some((prof_name, val)) = split_yaml_mapping_line(trimmed) {
+                    if profiles.contains_key(&prof_name) {
+                        return Err(format!("duplicate `tls-fallback` profile `{prof_name}`"));
+                    }
+                    profiles.insert(prof_name.clone(), None);
+                    if val.is_empty() {
+                        current_profile = Some(prof_name);
+                    }
+                }
+            } else if indent > p_indent
+                && let Some(ref prof_name) = current_profile
+                && let Some((k, v)) = split_yaml_mapping_line(trimmed)
+                && k == "mode"
+            {
+                profiles.insert(prof_name.clone(), Some(unquote_yaml_scalar(v)));
+            }
+        }
+    }
+
+    if !smart_routing_enabled {
+        if saw_tls_fallback {
+            return Err("unexpected `tls-fallback` block when smart routing is disabled".into());
+        }
+        return Ok(());
+    }
+
+    if !saw_tls_fallback {
+        return Err("missing required `tls-fallback` block for smart routing".into());
+    }
+    if enable_val.as_deref() != Some("true") {
+        return Err(format!(
+            "`tls-fallback.enable` must be true, got {:?}",
+            enable_val
+        ));
+    }
+    if profiles.is_empty() {
+        return Err("`tls-fallback.profiles` is empty; expected exactly `🐟 漏网之鱼`".into());
+    }
+    let stray: Vec<&str> = profiles
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != GROUP_FINAL)
+        .collect();
+    if !stray.is_empty() || profiles.len() != 1 {
+        return Err(format!(
+            "`tls-fallback.profiles` must contain ONLY `{GROUP_FINAL}`, found stray profile(s): {stray:?}"
+        ));
+    }
+    let mode = profiles.get(GROUP_FINAL).and_then(|v| v.as_deref());
+    if mode != Some("direct-race-proxies") {
+        return Err(format!(
+            "`tls-fallback.profiles[{GROUP_FINAL}].mode` must be `direct-race-proxies`, got {mode:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Preflight-validate a [`MihomoRenderedConfig`] before staging or applying it:
+/// checks the single-profile `tls-fallback` invariant, non-empty `proxy-groups`/`rules`,
+/// mandatory mesh/control-plane safety bypasses, and terminal `MATCH,` rule.
+pub fn preflight_validate_rendered_mihomo_yaml(
+    rendered: &MihomoRenderedConfig,
+    smart_routing_enabled: bool,
+) -> Result<(), String> {
+    verify_tls_fallback_invariant(&rendered.yaml, smart_routing_enabled)?;
+    if rendered.group_names.is_empty() {
+        return Err("rendered Mihomo config has zero proxy-groups".into());
+    }
+    if rendered.effective_rules.is_empty() {
+        return Err("rendered Mihomo config has zero routing rules".into());
+    }
+    if !rendered
+        .effective_rules
+        .last()
+        .is_some_and(|r| r.starts_with("MATCH,"))
+    {
+        return Err("rendered Mihomo config must end with a terminal MATCH rule".into());
+    }
+    if !rendered
+        .effective_rules
+        .iter()
+        .any(|r| r.contains("100.64.0.0/10") && r.ends_with(",DIRECT,no-resolve"))
+    {
+        return Err("rendered Mihomo config missing mandatory 100.64.0.0/10 overlay bypass".into());
+    }
+    Ok(())
+}
+
 /// Select the Mihomo TUN packet stack for a gateway mode:
 /// - Desktop/server `tun`: `mixed` (native OS TCP stack + userspace UDP = 2x+ higher throughput)
 /// - OpenWrt `router_mix`: `mips` (preserving OpenWrt router compatibility)
@@ -2805,5 +3024,112 @@ mod tests {
             .next()
             .unwrap();
         assert!(!netflix_section.contains("\"DIRECT\""));
+    }
+
+    #[test]
+    fn tls_fallback_single_profile_invariant_enforced_and_rejects_stray_profiles() {
+        let topo = sample_topo();
+        let poisoned_tpl = VpnTemplatePayload {
+            id: "xboard".into(),
+            name: "Poisoned".into(),
+            description: String::new(),
+            sha256: "0".repeat(64),
+            updated_at: None,
+            groups: vec![],
+            rules: vec!["MATCH,🐟 漏网之鱼".into()],
+            rule_providers: None,
+            tls_fallback: Some(serde_json::json!({
+                "enable": true,
+                "profiles": {
+                    "🐟 漏网之鱼": { "mode": "direct-race-proxies" },
+                    "🧭 国内优先": { "mode": "direct-race-proxies" },
+                    "OpenAI · ChatGPT": { "mode": "direct-race-proxies" }
+                }
+            })),
+        };
+
+        // 1. Rendered smart-routing YAML MUST sanitize out every stray profile and pass preflight!
+        let rendered = render_mihomo_config(&MihomoConfigInput {
+            gateway_mode: "router_mix",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: Some(0x1ed8),
+            allow_lan: true,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology: Some(&topo),
+            template: Some(&poisoned_tpl),
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        });
+        assert!(rendered.tls_fallback_enabled);
+        preflight_validate_rendered_mihomo_yaml(&rendered, true)
+            .expect("sanitized smart-routing YAML must pass single-profile tls-fallback invariant");
+
+        // 2. Single (`none`) mode MUST omit `tls-fallback` and pass with `smart_routing_enabled = false`.
+        let rendered_single = render_mihomo_config(&MihomoConfigInput {
+            gateway_mode: "proxy",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: false,
+            template_preset: "none",
+            custom_rules: &[],
+            topology: Some(&topo),
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        });
+        assert!(!rendered_single.tls_fallback_enabled);
+        preflight_validate_rendered_mihomo_yaml(&rendered_single, false)
+            .expect("single-mode YAML without tls-fallback must pass");
+        assert!(
+            verify_tls_fallback_invariant(&rendered_single.yaml, true).is_err(),
+            "smart-routing preflight must fail when tls-fallback block is absent"
+        );
+
+        // 3. Hand-tampered YAML with stray `🧭 国内优先` or `OpenAI · ChatGPT` MUST fail closed!
+        let stray_yaml = r#"
+tls-fallback:
+  enable: true
+  profiles:
+    "🐟 漏网之鱼":
+      mode: direct-race-proxies
+    "🧭 国内优先":
+      mode: direct-race-proxies
+"#;
+        let err = verify_tls_fallback_invariant(stray_yaml, true)
+            .expect_err("stray tls-fallback profile MUST be rejected fail-closed");
+        assert!(err.contains("🧭 国内优先"), "error must name stray profile: {err}");
+
+        let wrong_mode_yaml = r#"
+tls-fallback:
+  enable: true
+  profiles:
+    "🐟 漏网之鱼":
+      mode: proxy-only
+"#;
+        assert!(
+            verify_tls_fallback_invariant(wrong_mode_yaml, true).is_err(),
+            "non-direct-race-proxies mode MUST be rejected"
+        );
     }
 }

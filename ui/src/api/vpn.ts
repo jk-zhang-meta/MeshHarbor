@@ -643,6 +643,231 @@ export interface VpnGatewayStatusResponse {
   rule_providers?: Record<string, VpnRuleProviderEntry> | null
   allowed_exit_node_ids?: string[]
   grant_exit_node_ids?: string[]
+  lkg_rev?: number | null
+  can_rollback_lkg?: boolean
+}
+
+// ── 2D Ingress Line × Exit Node Matrix, Permission Groups & Multi-Format Subscriptions ──
+
+export type VpnMatrixTrafficClass = 'interactive' | 'bulk'
+export type VpnMatrixProtocol = 'ss2022' | 'vless_reality_vision' | string
+export type VpnSubscriptionFormat = 'clash' | 'shadowrocket' | 'v2ray' | 'singbox' | 'native'
+
+export const VPN_MATRIX_PROTOCOLS: readonly { id: VpnMatrixProtocol; label: string }[] = [
+  { id: 'ss2022', label: 'SS2022' },
+  { id: 'vless_reality_vision', label: 'VLESS-Reality-Vision' },
+]
+
+export const VPN_MULTIPLIER_PRESETS: readonly { ppm: number; label: string }[] = [
+  { ppm: 500_000, label: '0.5x' },
+  { ppm: 1_000_000, label: '1x' },
+  { ppm: 2_000_000, label: '2x' },
+]
+
+export const DEFAULT_VERIFIED_IP_STALE_MS = 15 * 60 * 1000
+
+export interface VpnLine {
+  id: string
+  name: string
+  node_id: string
+  public_host: string
+  region?: string | null
+  default_multiplier_ppm: number
+  enabled: boolean
+  online?: boolean
+  notes?: string | null
+}
+
+export interface VpnExit {
+  id: string
+  name: string
+  node_id: string
+  region?: string | null
+  city?: string | null
+  region_label?: string | null
+  verified_outbound_ip?: string | null
+  verified_ip_at_ms?: number | null
+  online?: boolean
+  enabled: boolean
+}
+
+export interface VpnCell {
+  id: string
+  line_id: string
+  exit_id: string
+  traffic_class: VpnMatrixTrafficClass
+  multiplier_ppm: number
+  protocols: string[]
+  public_port?: number | null
+  enabled: boolean
+}
+
+export interface VpnPermissionGroup {
+  id: string
+  name: string
+  description?: string | null
+  ordered_cell_ids: string[]
+  default_traffic_quota_bytes?: number | null
+  default_speed_limit_mbps?: number | null
+  default_device_limit?: number | null
+  default_traffic_reset_day?: number | null
+  updated_at_ms?: number | null
+}
+
+export interface VpnSubscriptionUrls {
+  clash?: string | null
+  shadowrocket?: string | null
+  v2ray?: string | null
+  singbox?: string | null
+  native?: string | null
+}
+
+export interface VpnSubscriptionRecord {
+  user_id: string
+  username?: string | null
+  display_name?: string | null
+  email?: string | null
+  group_ids: string[]
+  suspended: boolean
+  expires_at_ms?: number | null
+  traffic_quota_bytes?: number | null
+  traffic_used_bytes: number
+  traffic_reset_day: number
+  next_reset_at_ms?: number | null
+  speed_limit_mbps?: number | null
+  device_limit?: number | null
+  active_devices?: number | null
+  sub_token_rev?: number | null
+  sub_urls: VpnSubscriptionUrls
+  updated_at_ms?: number | null
+}
+
+export interface VpnCustomSubscriptionProfile {
+  id: string
+  name: string
+  url: string
+  updated_at_ms?: number | null
+  enabled: boolean
+  last_error?: string | null
+}
+
+export interface VpnUsageSummaryRow {
+  user_id: string
+  username?: string | null
+  display_name?: string | null
+  line_id: string
+  line_name?: string | null
+  raw_bytes: number
+  billed_bytes: number
+  multiplier_ppm?: number | null
+  period_start_ms?: number | null
+  updated_at_ms?: number | null
+}
+
+export interface VpnUserMatrixResponse {
+  lines: VpnLine[]
+  exits: VpnExit[]
+  cells: VpnCell[]
+  subscription?: VpnSubscriptionRecord | null
+  active_profile_id?: string | null
+  custom_profiles?: VpnCustomSubscriptionProfile[]
+  revision?: number
+  synced_at_ms?: number | null
+}
+
+export interface VpnAdminMatrixPayload {
+  lines: VpnLine[]
+  exits: VpnExit[]
+  cells: VpnCell[]
+  revision?: number
+}
+
+export interface VpnAdminGroupsResponse {
+  groups: VpnPermissionGroup[]
+}
+
+export interface VpnAdminSubscriptionsResponse {
+  subscriptions: VpnSubscriptionRecord[]
+}
+
+export interface SaveAdminSubscriptionRequest {
+  group_ids: string[]
+  suspended?: boolean
+  expires_at_ms?: number | null
+  traffic_quota_bytes?: number | null
+  traffic_reset_day?: number | null
+  speed_limit_mbps?: number | null
+  device_limit?: number | null
+}
+
+export interface VpnAdminUsageSummaryResponse {
+  rows: VpnUsageSummaryRow[]
+  period_start_ms?: number | null
+}
+
+export interface SaveCustomSubscriptionsRequest {
+  active_profile_id: string
+  profiles: VpnCustomSubscriptionProfile[]
+}
+
+export interface SaveCustomSubscriptionsResponse {
+  active_profile_id: string
+  profiles: VpnCustomSubscriptionProfile[]
+}
+
+export function formatMultiplierPpm(ppm: number | null | undefined): string {
+  if (typeof ppm !== 'number' || !Number.isFinite(ppm) || ppm <= 0) return '1x'
+  const factor = ppm / 1_000_000
+  if (Number.isInteger(factor)) return `${factor}x`
+  const rounded = Math.round(factor * 100) / 100
+  return `${rounded}x`
+}
+
+export function validateCustomSubscriptionUrl(raw: string | null | undefined): string | null {
+  const s = String(raw ?? '').trim()
+  if (!s || s.length > 2048) return null
+  if (/[\s\u0000-\u001f\u007f]/.test(s)) return null
+  if (!s.startsWith('https://') && !s.startsWith('http://')) return null
+  try {
+    const parsed = new URL(s)
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) {
+      return null
+    }
+    return s
+  } catch {
+    return null
+  }
+}
+
+export type VerifiedIpFreshness = 'fresh' | 'stale' | 'unverified'
+
+export function classifyVerifiedIpFreshness(
+  verifiedIp: string | null | undefined,
+  verifiedAtMs: number | null | undefined,
+  nowMs = Date.now(),
+  staleAfterMs = DEFAULT_VERIFIED_IP_STALE_MS,
+): VerifiedIpFreshness {
+  const ip = String(verifiedIp ?? '').trim()
+  if (!ip) return 'unverified'
+  if (typeof verifiedAtMs !== 'number' || !Number.isFinite(verifiedAtMs) || verifiedAtMs <= 0) {
+    return 'stale'
+  }
+  const age = nowMs - verifiedAtMs
+  return age >= 0 && age <= staleAfterMs ? 'fresh' : 'stale'
+}
+
+export function normalizeSubscriptionUrls(urls?: VpnSubscriptionUrls | null): VpnSubscriptionUrls {
+  const clean = (val?: string | null) => {
+    const s = String(val ?? '').trim()
+    return s || null
+  }
+  return {
+    clash: clean(urls?.clash),
+    shadowrocket: clean(urls?.shadowrocket),
+    v2ray: clean(urls?.v2ray),
+    singbox: clean(urls?.singbox),
+    native: clean(urls?.native),
+  }
 }
 
 export interface PutVpnGatewayConfigRequest {
@@ -2447,6 +2672,106 @@ export const vpnApi = {
       {},
     )
   },
+
+  rollbackGatewayLkg(
+    tenantId: string,
+    agentId: string,
+  ): Promise<VpnGatewayStatusResponse> {
+    return api.post<VpnGatewayStatusResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/gateway/${encodeURIComponent(agentId)}/rollback-lkg`,
+      {},
+    )
+  },
+
+  getUserMatrix(tenantId: string): Promise<VpnUserMatrixResponse> {
+    return api.get<VpnUserMatrixResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/matrix`,
+    )
+  },
+
+  getAdminMatrix(tenantId: string): Promise<VpnAdminMatrixPayload> {
+    return api.get<VpnAdminMatrixPayload>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/matrix`,
+    )
+  },
+
+  saveAdminMatrix(
+    tenantId: string,
+    body: VpnAdminMatrixPayload,
+  ): Promise<VpnAdminMatrixPayload> {
+    return api.put<VpnAdminMatrixPayload>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/matrix`,
+      body,
+    )
+  },
+
+  listAdminGroups(tenantId: string): Promise<VpnAdminGroupsResponse> {
+    return api.get<VpnAdminGroupsResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/groups`,
+    )
+  },
+
+  saveAdminGroup(
+    tenantId: string,
+    group: VpnPermissionGroup,
+  ): Promise<VpnPermissionGroup | VpnAdminGroupsResponse> {
+    return api.put<VpnPermissionGroup | VpnAdminGroupsResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/groups`,
+      group,
+    )
+  },
+
+  deleteAdminGroup(
+    tenantId: string,
+    groupId: string,
+  ): Promise<VpnAdminGroupsResponse | { ok?: boolean } | void> {
+    return api.delete<VpnAdminGroupsResponse | { ok?: boolean } | void>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/groups/${encodeURIComponent(groupId)}`,
+    )
+  },
+
+  listAdminSubscriptions(tenantId: string): Promise<VpnAdminSubscriptionsResponse> {
+    return api.get<VpnAdminSubscriptionsResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/subscriptions`,
+    )
+  },
+
+  saveAdminSubscription(
+    tenantId: string,
+    userId: string,
+    body: SaveAdminSubscriptionRequest,
+  ): Promise<VpnSubscriptionRecord> {
+    return api.put<VpnSubscriptionRecord>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/subscriptions/${encodeURIComponent(userId)}`,
+      body,
+    )
+  },
+
+  rotateSubscriptionToken(
+    tenantId: string,
+    userId: string,
+  ): Promise<VpnSubscriptionRecord> {
+    return api.post<VpnSubscriptionRecord>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/subscriptions/${encodeURIComponent(userId)}/rotate-token`,
+      {},
+    )
+  },
+
+  getAdminUsageSummary(tenantId: string): Promise<VpnAdminUsageSummaryResponse> {
+    return api.get<VpnAdminUsageSummaryResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/usage-summary`,
+    )
+  },
+
+  saveCustomSubscriptions(
+    tenantId: string,
+    body: SaveCustomSubscriptionsRequest,
+  ): Promise<SaveCustomSubscriptionsResponse> {
+    return api.put<SaveCustomSubscriptionsResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/profiles/subscriptions`,
+      body,
+    )
+  },
 }
 
 export function calibrateVpnNodeQuota(
@@ -2463,4 +2788,67 @@ export function putVpnDeviceExitScope(
   allowedExitNodeIds: string[],
 ): Promise<VpnGatewayStatusResponse> {
   return vpnApi.putDeviceExitScope(tenantId, agentId, allowedExitNodeIds)
+}
+
+export function fetchUserMatrix(tenantId: string): Promise<VpnUserMatrixResponse> {
+  return vpnApi.getUserMatrix(tenantId)
+}
+
+export function fetchAdminMatrix(tenantId: string): Promise<VpnAdminMatrixPayload> {
+  return vpnApi.getAdminMatrix(tenantId)
+}
+
+export function saveAdminMatrix(
+  tenantId: string,
+  body: VpnAdminMatrixPayload,
+): Promise<VpnAdminMatrixPayload> {
+  return vpnApi.saveAdminMatrix(tenantId, body)
+}
+
+export function fetchAdminGroups(tenantId: string): Promise<VpnAdminGroupsResponse> {
+  return vpnApi.listAdminGroups(tenantId)
+}
+
+export function saveAdminGroup(
+  tenantId: string,
+  group: VpnPermissionGroup,
+): Promise<VpnPermissionGroup | VpnAdminGroupsResponse> {
+  return vpnApi.saveAdminGroup(tenantId, group)
+}
+
+export function deleteAdminGroup(
+  tenantId: string,
+  groupId: string,
+): Promise<VpnAdminGroupsResponse | { ok?: boolean } | void> {
+  return vpnApi.deleteAdminGroup(tenantId, groupId)
+}
+
+export function fetchAdminSubscriptions(tenantId: string): Promise<VpnAdminSubscriptionsResponse> {
+  return vpnApi.listAdminSubscriptions(tenantId)
+}
+
+export function saveAdminSubscription(
+  tenantId: string,
+  userId: string,
+  body: SaveAdminSubscriptionRequest,
+): Promise<VpnSubscriptionRecord> {
+  return vpnApi.saveAdminSubscription(tenantId, userId, body)
+}
+
+export function rotateSubscriptionToken(
+  tenantId: string,
+  userId: string,
+): Promise<VpnSubscriptionRecord> {
+  return vpnApi.rotateSubscriptionToken(tenantId, userId)
+}
+
+export function fetchAdminUsageSummary(tenantId: string): Promise<VpnAdminUsageSummaryResponse> {
+  return vpnApi.getAdminUsageSummary(tenantId)
+}
+
+export function saveCustomSubscriptions(
+  tenantId: string,
+  body: SaveCustomSubscriptionsRequest,
+): Promise<SaveCustomSubscriptionsResponse> {
+  return vpnApi.saveCustomSubscriptions(tenantId, body)
 }

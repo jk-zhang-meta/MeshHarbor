@@ -36,6 +36,174 @@ pub const BYPASS_SO_MARK: u32 = 0x1ed8;
 pub const RECONCILE_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-reconcile.sh";
 pub const CLEANUP_SCRIPT_PATH: &str = "/tmp/meshharbor/gateway-cleanup.sh";
 pub const FIREWALL_LOCK_DIR: &str = "/tmp/meshharbor/gateway-fw.lock";
+pub const NFT_TABLE_NAME: &str = "mh_vpn_mix";
+pub const NFT_STAGED_PATH: &str = "/tmp/meshharbor/gateway-staged.nft";
+
+/// Result of running `nft -c -f <staged.nft>` preflight validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftPreflightOutcome {
+    /// `nft -c -f` accepted the staged nftables ruleset with exit code 0.
+    Validated,
+    /// `nft` binary is not installed on this host (legacy `fw3`/iptables router or dev box).
+    SkippedNoNftBinary,
+}
+
+/// Render an atomic `fw4`/`nftables` ruleset for OpenWrt `router_mix` preflight validation
+/// (`nft -c -f <staged.nft>`) and future fw4 native application.
+///
+/// Safety invariants:
+/// - Installs `SO_MARK 0x1ed8` loop-prevention, loopback/RFC1918/LAN/overlay (`100.64.0.0/10`),
+///   DHCP (UDP 67/68), and SSH (`tcp dport 22`) management exemptions FIRST.
+/// - Deliberately EXCLUDES Fake-IP `198.18.0.0/15` from bypass so Fake-IP flows intercept cleanly.
+pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
+    let mut s = String::with_capacity(4096);
+    let _ = writeln!(s, "# MeshHarbor Smart VPN Router Mix nftables ruleset (fw4 preflight)");
+    let _ = writeln!(s, "table ip {NFT_TABLE_NAME} {{");
+
+    if cfg.cn_bypass {
+        let mut cidrs = cn_ipv4_cidrs().peekable();
+        if cidrs.peek().is_some() {
+            let _ = writeln!(s, "    set mh_cn_ip {{");
+            let _ = writeln!(s, "        type ipv4_addr");
+            let _ = writeln!(s, "        flags interval");
+            let _ = writeln!(s, "        auto-merge");
+            let _ = write!(s, "        elements = {{ ");
+            let mut first = true;
+            for (net, prefix) in cidrs {
+                if !first {
+                    let _ = write!(s, ", ");
+                }
+                let _ = write!(s, "{net}/{prefix}");
+                first = false;
+            }
+            let _ = writeln!(s, " }}");
+            let _ = writeln!(s, "    }}");
+        }
+    }
+
+    // 1. NAT PREROUTING (DNS hijack + TCP REDIRECT)
+    let _ = writeln!(s, "    chain prerouting_nat {{");
+    let _ = writeln!(s, "        type nat hook prerouting priority dstnat; policy accept;");
+    let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+    let _ = writeln!(s, "        fib daddr type local return");
+    let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
+    let _ = writeln!(s, "        tcp dport 22 return");
+    let _ = writeln!(s, "        udp dport 53 redirect to :{}", cfg.dns_port);
+    let _ = writeln!(s, "        tcp dport 53 redirect to :{}", cfg.dns_port);
+    for cidr in HARD_BYPASS_CIDRS {
+        let _ = writeln!(s, "        ip daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V4(v4) = ip {
+            let _ = writeln!(s, "        ip daddr {v4}/32 return");
+        }
+    }
+    if cfg.cn_bypass && cn_ipv4_cidrs().next().is_some() {
+        let _ = writeln!(s, "        ip daddr @mh_cn_ip return");
+    }
+    let _ = writeln!(s, "        meta l4proto tcp redirect to :{}", cfg.tcp_redirect_port);
+    let _ = writeln!(s, "    }}");
+
+    // 2. MANGLE PREROUTING (UDP TPROXY)
+    let _ = writeln!(s, "    chain prerouting_mangle {{");
+    let _ = writeln!(s, "        type filter hook prerouting priority mangle; policy accept;");
+    let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+    let _ = writeln!(s, "        fib daddr type local return");
+    let _ = writeln!(s, "        udp dport 53 return");
+    let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
+    for cidr in HARD_BYPASS_CIDRS {
+        let _ = writeln!(s, "        ip daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V4(v4) = ip {
+            let _ = writeln!(s, "        ip daddr {v4}/32 return");
+        }
+    }
+    if cfg.cn_bypass && cn_ipv4_cidrs().next().is_some() {
+        let _ = writeln!(s, "        ip daddr @mh_cn_ip return");
+    }
+    let _ = writeln!(
+        s,
+        "        meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set 0x{TPROXY_FWMARK:x}",
+        cfg.udp_tproxy_port
+    );
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Stage `nft_script` atomically inside `stage_dir` and validate with `<nft_bin> -c -f <staged.nft>`.
+/// Always fails closed if `<nft_bin>` exits non-zero or cannot be executed.
+#[cfg(any(target_os = "linux", test))]
+pub fn preflight_validate_nftables_with_bin(
+    nft_bin: &Path,
+    nft_script: &str,
+    stage_dir: &Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(stage_dir)
+        .with_context(|| format!("create nft staging dir {}", stage_dir.display()))?;
+    let staged_tmp = stage_dir.join(format!("staged.{}.nft.tmp", std::process::id()));
+    let staged_path = stage_dir.join("staged.nft");
+    {
+        let mut f = std::fs::File::create(&staged_tmp)
+            .with_context(|| format!("create {}", staged_tmp.display()))?;
+        f.write_all(nft_script.as_bytes())
+            .with_context(|| format!("write {}", staged_tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("fsync {}", staged_tmp.display()))?;
+    }
+    std::fs::rename(&staged_tmp, &staged_path).with_context(|| {
+        let _ = std::fs::remove_file(&staged_tmp);
+        format!(
+            "atomic rename {} -> {}",
+            staged_tmp.display(),
+            staged_path.display()
+        )
+    })?;
+
+    let output = std::process::Command::new(nft_bin)
+        .arg("-c")
+        .arg("-f")
+        .arg(&staged_path)
+        .output()
+        .with_context(|| format!("execute {} -c -f {}", nft_bin.display(), staged_path.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = format!("{} {}", stderr.trim(), stdout.trim());
+        anyhow::bail!(
+            "nft -c -f rejected staged firewall rules (exit {:?}): {}",
+            output.status.code(),
+            detail.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Preflight-validate rendered `nftables` rules using the host's `nft` binary (`nft -c -f`).
+/// Returns `Ok(NftPreflightOutcome::SkippedNoNftBinary)` when `nft` is absent on the host,
+/// `Ok(NftPreflightOutcome::Validated)` when `nft -c -f` succeeds, or `Err(_)` fail-closed
+/// whenever `nft -c -f` rejects the ruleset.
+#[cfg(any(target_os = "linux", test))]
+pub fn preflight_validate_nftables_rules(
+    cfg: &OpenWrtMixConfig,
+    stage_dir: &Path,
+) -> anyhow::Result<NftPreflightOutcome> {
+    let nft_bin = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+    let Some(bin) = nft_bin else {
+        return Ok(NftPreflightOutcome::SkippedNoNftBinary);
+    };
+    let script = render_nftables_rules(cfg);
+    preflight_validate_nftables_with_bin(bin, &script, stage_dir)?;
+    Ok(NftPreflightOutcome::Validated)
+}
 
 /// Iterate China IPv4 CIDRs directly from `meshharbor_vpn_core::geoip_cn::CN_IPV4_RANGES`
 /// (single source of truth — zero duplicated CIDR tables).
@@ -482,8 +650,18 @@ pub fn purge_firewall_rules() {
 
 /// Execute firewall script apply synchronously (MUST be called from `spawn_blocking`,
 /// NEVER while holding an async state mutex!).
+///
+/// Preflight-validates rendered `nftables` rules (`nft -c -f`) whenever `nft` is installed
+/// on fw4-capable hosts BEFORE applying live firewall rules.
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
 pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
+    let stage_dir = Path::new(NFT_STAGED_PATH)
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp/meshharbor"));
+    if Path::new("/sbin/fw4").exists() {
+        preflight_validate_nftables_rules(cfg, stage_dir)?;
+    }
+
     let reconcile_path = Path::new(RECONCILE_SCRIPT_PATH);
     let cleanup_path = Path::new(CLEANUP_SCRIPT_PATH);
     let cleanup_script = render_cleanup_script();
@@ -961,6 +1139,59 @@ mod tests {
                 net.contains(&overseas)
             });
             assert!(!covered, "{overseas} must not be in cn_ipv4_cidrs");
+        }
+    }
+
+    #[test]
+    fn nftables_ruleset_contains_management_exemptions_and_preflight_validates_fail_closed() {
+        let cfg = OpenWrtMixConfig {
+            tcp_redirect_port: 7892,
+            udp_tproxy_port: 7893,
+            dns_port: 1053,
+            cn_bypass: false,
+            availability_first: true,
+            bypass_ips: vec!["203.0.113.55".parse().unwrap()],
+        };
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("table ip mh_vpn_mix"));
+        assert!(nft.contains("meta mark 0x1ed8 return"));
+        assert!(nft.contains("fib daddr type local return"));
+        assert!(nft.contains("tcp dport 22 return"));
+        assert!(nft.contains("ip daddr 100.64.0.0/10 return"));
+        assert!(nft.contains("ip daddr 203.0.113.55/32 return"));
+        assert!(nft.contains("redirect to :7892"));
+        assert!(nft.contains("tproxy ip to 127.0.0.1:7893 meta mark set 0x1ed4"));
+        // Fake-IP 198.18.0.0/15 MUST NOT be bypassed!
+        assert!(!nft.contains("198.18.0.0/15"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let stage_dir = tmp.path().join("stage");
+
+            let fake_nft_ok = tmp.path().join("fake-nft-ok.sh");
+            std::fs::write(
+                &fake_nft_ok,
+                "#!/bin/sh\n[ \"$1\" = \"-c\" ] && [ \"$2\" = \"-f\" ] && [ -f \"$3\" ] && exit 0\nexit 2\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_nft_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            preflight_validate_nftables_with_bin(&fake_nft_ok, &nft, &stage_dir)
+                .expect("valid staged nft script must pass nft -c -f");
+            assert!(stage_dir.join("staged.nft").is_file());
+
+            let fake_nft_bad = tmp.path().join("fake-nft-bad.sh");
+            std::fs::write(
+                &fake_nft_bad,
+                "#!/bin/sh\necho 'Error: syntax error, unexpected junk' >&2\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_nft_bad, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let err = preflight_validate_nftables_with_bin(&fake_nft_bad, "invalid nft", &stage_dir)
+                .expect_err("invalid nft script MUST fail closed");
+            assert!(err.to_string().contains("syntax error"));
         }
     }
 }

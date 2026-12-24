@@ -6,6 +6,7 @@ import {
   BUILTIN_NONE_TEMPLATE,
   DEFAULT_TEMPLATE_PRESET,
   NONE_TEMPLATE_PRESET,
+  normalizeSubscriptionUrls,
   normalizeTemplatePreset,
   vpnApi,
   type CalibrateVpnNodeQuotaRequest,
@@ -13,22 +14,32 @@ import {
   type PutAdminVpnTemplateRequest,
   type PutVpnGatewayConfigRequest,
   type PutVpnProfileRequest,
+  type SaveAdminSubscriptionRequest,
+  type SaveCustomSubscriptionsRequest,
+  type SaveCustomSubscriptionsResponse,
   type UpdateAdminVpnGrantRequest,
   type UpdateAdminVpnNodeRequest,
   type UpsertTransitPolicyRequest,
+  type VpnAdminMatrixPayload,
   type VpnAdminMemberGrantView,
   type VpnAdminNodeView,
   type VpnAdminTransitPolicyView,
+  type VpnCell,
+  type VpnCustomSubscriptionProfile,
   type VpnEntryLoadInfo,
   type VpnGatewayProbeAnswer,
   type VpnGatewayProbeItem,
   type VpnGatewayStatusResponse,
   type VpnLiveConnection,
+  type VpnPermissionGroup,
+  type VpnSubscriptionRecord,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
   type VpnTopologyPayload,
   type VpnTrafficClass,
   type VpnTransitPolicyWire,
+  type VpnUsageSummaryRow,
+  type VpnUserMatrixResponse,
   type VpnUserProfileWire,
 } from '@/api/vpn'
 
@@ -196,6 +207,16 @@ export const useVpnStore = defineStore('vpn', () => {
   const adminGrants = ref<VpnAdminMemberGrantView[]>([])
   const transitPolicies = ref<VpnAdminTransitPolicyView[]>([])
 
+  // 2D Matrix, Permission Groups, Subscriptions & Clash Verge External Profiles
+  const userMatrix = ref<VpnUserMatrixResponse | null>(null)
+  const activeSubscriptionProfileId = ref<string>('auto')
+  const customSubscriptions = ref<VpnCustomSubscriptionProfile[]>([])
+  const matrixApiSupported = ref(true)
+  const adminMatrix = ref<VpnAdminMatrixPayload>({ lines: [], exits: [], cells: [], revision: 0 })
+  const adminGroups = ref<VpnPermissionGroup[]>([])
+  const adminSubscriptions = ref<VpnSubscriptionRecord[]>([])
+  const adminUsageSummary = ref<VpnUsageSummaryRow[]>([])
+
   const gatewaysById = ref<Record<string, VpnGatewayStatusResponse>>({})
   const gatewayMutationGen = ref<Record<string, number>>({})
   const gatewayProbesById = ref<Record<string, VpnGatewayProbeAnswer>>({})
@@ -210,6 +231,17 @@ export const useVpnStore = defineStore('vpn', () => {
   const loadingTopology = ref(false)
   const savingProfile = ref(false)
   const loadingAdmin = ref(false)
+  const loadingUserMatrix = ref(false)
+  const savingCustomSubscriptions = ref(false)
+  const loadingAdminMatrix = ref(false)
+  const savingAdminMatrix = ref(false)
+  const loadingAdminGroups = ref(false)
+  const savingAdminGroupId = ref<string | null>(null)
+  const deletingAdminGroupId = ref<string | null>(null)
+  const loadingAdminSubscriptions = ref(false)
+  const savingAdminSubscriptionUserId = ref<string | null>(null)
+  const rotatingSubscriptionUserId = ref<string | null>(null)
+  const loadingAdminUsageSummary = ref(false)
   const savingAdminNodeId = ref<string | null>(null)
   const calibratingAdminNodeId = ref<string | null>(null)
   const savingAdminGrantUserId = ref<string | null>(null)
@@ -217,6 +249,7 @@ export const useVpnStore = defineStore('vpn', () => {
   const savingTransit = ref(false)
   const loadingGatewayId = ref<string | null>(null)
   const savingGatewayId = ref<string | null>(null)
+  const rollingBackGatewayId = ref<string | null>(null)
   const savingDeviceExitScopeId = ref<string | null>(null)
   const probingGatewayId = ref<string | null>(null)
   const error = ref<string | null>(null)
@@ -224,6 +257,11 @@ export const useVpnStore = defineStore('vpn', () => {
   let tenantEpoch = 0
   let topologySeq = 0
   let adminSeq = 0
+  let userMatrixSeq = 0
+  let adminMatrixSeq = 0
+  let adminGroupsSeq = 0
+  let adminSubscriptionsSeq = 0
+  let adminUsageSeq = 0
   let templateListSeq = 0
   let templateFetchSeq = 0
   let activeTemplateFetchCount = 0
@@ -530,12 +568,67 @@ export const useVpnStore = defineStore('vpn', () => {
     return out
   })
 
+  const userAssignedCells = computed<VpnCell[]>(() =>
+    (userMatrix.value?.cells ?? []).filter((c) => c && c.enabled !== false),
+  )
+
+  const userSubscription = computed<VpnSubscriptionRecord | null>(() => {
+    const direct = userMatrix.value?.subscription
+    if (direct && typeof direct === 'object' && direct.user_id) {
+      return {
+        ...direct,
+        sub_urls: normalizeSubscriptionUrls(direct.sub_urls),
+      }
+    }
+    const topo = topology.value
+    if (!topo) return null
+    const usage = topo.usage
+    return {
+      user_id: topo.user_id,
+      group_ids: [],
+      suspended: Boolean(usage?.suspended),
+      expires_at_ms: usage?.expires_at_ms ?? (topo.expires_at_ms || null),
+      traffic_quota_bytes: usage?.traffic_quota_bytes ?? null,
+      traffic_used_bytes: usage?.traffic_used_bytes ?? 0,
+      traffic_reset_day: usage?.traffic_reset_day ?? 1,
+      next_reset_at_ms: usage?.next_reset_at_ms ?? null,
+      speed_limit_mbps: usage?.speed_limit_mbps ?? null,
+      device_limit: usage?.device_limit ?? null,
+      active_devices: usage?.active_devices ?? 0,
+      sub_token_rev: topo.credential_rev ?? null,
+      sub_urls: normalizeSubscriptionUrls(null),
+      updated_at_ms: null,
+    }
+  })
+
+  function isUnsupportedEndpointError(err: unknown): boolean {
+    const status = (err as { status?: number } | null)?.status
+    return status === 404 || status === 405 || status === 501
+  }
+
   function clearAdminState() {
     adminSeq += 1
+    adminMatrixSeq += 1
+    adminGroupsSeq += 1
+    adminSubscriptionsSeq += 1
+    adminUsageSeq += 1
     adminNodes.value = []
     adminGrants.value = []
     transitPolicies.value = []
+    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0 }
+    adminGroups.value = []
+    adminSubscriptions.value = []
+    adminUsageSummary.value = []
     loadingAdmin.value = false
+    loadingAdminMatrix.value = false
+    savingAdminMatrix.value = false
+    loadingAdminGroups.value = false
+    savingAdminGroupId.value = null
+    deletingAdminGroupId.value = null
+    loadingAdminSubscriptions.value = false
+    savingAdminSubscriptionUserId.value = null
+    rotatingSubscriptionUserId.value = null
+    loadingAdminUsageSummary.value = false
     savingAdminNodeId.value = null
     calibratingAdminNodeId.value = null
     savingAdminGrantUserId.value = null
@@ -547,6 +640,11 @@ export const useVpnStore = defineStore('vpn', () => {
     tenantEpoch += 1
     topologySeq += 1
     adminSeq += 1
+    userMatrixSeq += 1
+    adminMatrixSeq += 1
+    adminGroupsSeq += 1
+    adminSubscriptionsSeq += 1
+    adminUsageSeq += 1
     templateListSeq += 1
     activeTemplateFetchCount = 0
     inFlightTemplateFetches.clear()
@@ -555,9 +653,17 @@ export const useVpnStore = defineStore('vpn', () => {
     activeTenantId.value = null
     topology.value = null
     profile.value = null
+    userMatrix.value = null
+    activeSubscriptionProfileId.value = 'auto'
+    customSubscriptions.value = []
+    matrixApiSupported.value = true
     adminNodes.value = []
     adminGrants.value = []
     transitPolicies.value = []
+    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0 }
+    adminGroups.value = []
+    adminSubscriptions.value = []
+    adminUsageSummary.value = []
     gatewaysById.value = {}
     gatewayMutationGen.value = {}
     gatewayProbesById.value = {}
@@ -568,6 +674,17 @@ export const useVpnStore = defineStore('vpn', () => {
     loadingTemplate.value = false
     savingTemplate.value = false
     savingProfile.value = false
+    loadingUserMatrix.value = false
+    savingCustomSubscriptions.value = false
+    loadingAdminMatrix.value = false
+    savingAdminMatrix.value = false
+    loadingAdminGroups.value = false
+    savingAdminGroupId.value = null
+    deletingAdminGroupId.value = null
+    loadingAdminSubscriptions.value = false
+    savingAdminSubscriptionUserId.value = null
+    rotatingSubscriptionUserId.value = null
+    loadingAdminUsageSummary.value = false
     savingAdminNodeId.value = null
     calibratingAdminNodeId.value = null
     savingAdminGrantUserId.value = null
@@ -575,6 +692,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingTransit.value = false
     loadingGatewayId.value = null
     savingGatewayId.value = null
+    rollingBackGatewayId.value = null
     savingDeviceExitScopeId.value = null
     probingGatewayId.value = null
     error.value = null
@@ -1235,10 +1353,481 @@ export const useVpnStore = defineStore('vpn', () => {
     }
   }
 
+  async function rollbackGatewayLkg(
+    tenantId: string,
+    agentId: string,
+  ): Promise<VpnGatewayStatusResponse> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      bumpGatewayMutationGen(agentId)
+      rollingBackGatewayId.value = agentId
+      error.value = null
+    }
+    try {
+      const gw = await vpnApi.rollbackGatewayLkg(tenantId, agentId)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        bumpGatewayMutationGen(agentId)
+        gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
+        syncGatewaySummary(gw)
+      }
+      return gw
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && rollingBackGatewayId.value === agentId) {
+        rollingBackGatewayId.value = null
+      }
+    }
+  }
+
+  async function fetchUserMatrix(
+    tenantId: string,
+    opts: { silentUnsupported?: boolean } = {},
+  ): Promise<VpnUserMatrixResponse | null> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const seq = ++userMatrixSeq
+    if (isActive) {
+      loadingUserMatrix.value = true
+      if (!opts.silentUnsupported) {
+        error.value = null
+      }
+    }
+    try {
+      const res = await vpnApi.getUserMatrix(tenantId)
+      if (!isActive || seq !== userMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
+      if (!res || typeof res !== 'object' || (!Array.isArray(res.cells) && !res.subscription)) {
+        return null
+      }
+      matrixApiSupported.value = true
+      const normalized: VpnUserMatrixResponse = {
+        lines: Array.isArray(res.lines) ? res.lines : [],
+        exits: Array.isArray(res.exits) ? res.exits : [],
+        cells: Array.isArray(res.cells) ? res.cells : [],
+        subscription: res.subscription
+          ? { ...res.subscription, sub_urls: normalizeSubscriptionUrls(res.subscription.sub_urls) }
+          : null,
+        active_profile_id: (res.active_profile_id || 'auto').trim() || 'auto',
+        custom_profiles: Array.isArray(res.custom_profiles) ? res.custom_profiles : [],
+        revision: res.revision ?? 0,
+        synced_at_ms: res.synced_at_ms ?? Date.now(),
+      }
+      userMatrix.value = normalized
+      activeSubscriptionProfileId.value = normalized.active_profile_id || 'auto'
+      customSubscriptions.value = [...(normalized.custom_profiles ?? [])]
+      return normalized
+    } catch (err) {
+      if (!isActive || seq !== userMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
+      if (isUnsupportedEndpointError(err)) {
+        matrixApiSupported.value = false
+        if (opts.silentUnsupported) return null
+      }
+      if (!opts.silentUnsupported) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && seq === userMatrixSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingUserMatrix.value = false
+      }
+    }
+  }
+
+  async function saveCustomSubscriptions(
+    tenantId: string,
+    req: SaveCustomSubscriptionsRequest,
+  ): Promise<SaveCustomSubscriptionsResponse> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingCustomSubscriptions.value = true
+      error.value = null
+    }
+    try {
+      const saved = await vpnApi.saveCustomSubscriptions(tenantId, req)
+      const nextActive = (saved?.active_profile_id || req.active_profile_id || 'auto').trim() || 'auto'
+      const nextProfiles = Array.isArray(saved?.profiles) ? saved.profiles : [...req.profiles]
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        activeSubscriptionProfileId.value = nextActive
+        customSubscriptions.value = [...nextProfiles]
+        if (userMatrix.value) {
+          userMatrix.value = {
+            ...userMatrix.value,
+            active_profile_id: nextActive,
+            custom_profiles: [...nextProfiles],
+          }
+        }
+      }
+      return { active_profile_id: nextActive, profiles: nextProfiles }
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        savingCustomSubscriptions.value = false
+      }
+    }
+  }
+
+  async function fetchAdminMatrix(
+    tenantId: string,
+    opts: { silentUnsupported?: boolean } = {},
+  ): Promise<VpnAdminMatrixPayload | null> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (!isActive || (topology.value !== null && !isAdmin.value)) return null
+    const seq = ++adminMatrixSeq
+    loadingAdminMatrix.value = true
+    if (!opts.silentUnsupported) error.value = null
+    try {
+      const res = await vpnApi.getAdminMatrix(tenantId)
+      if (seq !== adminMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
+      if (!res || typeof res !== 'object' || (!Array.isArray(res.lines) && !Array.isArray(res.cells))) {
+        return null
+      }
+      matrixApiSupported.value = true
+      const normalized: VpnAdminMatrixPayload = {
+        lines: Array.isArray(res.lines) ? res.lines : [],
+        exits: Array.isArray(res.exits) ? res.exits : [],
+        cells: Array.isArray(res.cells) ? res.cells : [],
+        revision: res.revision ?? 0,
+      }
+      adminMatrix.value = normalized
+      return normalized
+    } catch (err) {
+      if (seq !== adminMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
+      if (isUnsupportedEndpointError(err)) {
+        matrixApiSupported.value = false
+        if (opts.silentUnsupported) return null
+      }
+      if (!opts.silentUnsupported) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (seq === adminMatrixSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingAdminMatrix.value = false
+      }
+    }
+  }
+
+  async function saveAdminMatrix(
+    tenantId: string,
+    payload: VpnAdminMatrixPayload,
+  ): Promise<VpnAdminMatrixPayload> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingAdminMatrix.value = true
+      error.value = null
+    }
+    try {
+      const saved = await vpnApi.saveAdminMatrix(tenantId, payload)
+      const normalized: VpnAdminMatrixPayload = {
+        lines: Array.isArray(saved?.lines) ? saved.lines : [...payload.lines],
+        exits: Array.isArray(saved?.exits) ? saved.exits : [...payload.exits],
+        cells: Array.isArray(saved?.cells) ? saved.cells : [...payload.cells],
+        revision: saved?.revision ?? (payload.revision ?? 0) + 1,
+      }
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        adminMatrix.value = normalized
+      }
+      return normalized
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        savingAdminMatrix.value = false
+      }
+    }
+  }
+
+  async function fetchAdminGroups(
+    tenantId: string,
+    opts: { silentUnsupported?: boolean } = {},
+  ): Promise<VpnPermissionGroup[]> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    const seq = ++adminGroupsSeq
+    loadingAdminGroups.value = true
+    if (!opts.silentUnsupported) error.value = null
+    try {
+      const res = await vpnApi.listAdminGroups(tenantId)
+      if (seq !== adminGroupsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      const list = Array.isArray(res?.groups) ? res.groups : []
+      adminGroups.value = list
+      return list
+    } catch (err) {
+      if (seq !== adminGroupsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
+      if (!opts.silentUnsupported) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (seq === adminGroupsSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingAdminGroups.value = false
+      }
+    }
+  }
+
+  async function saveAdminGroup(
+    tenantId: string,
+    group: VpnPermissionGroup,
+  ): Promise<VpnPermissionGroup> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    const opKey = group.id || '__new__'
+    if (isActive) {
+      savingAdminGroupId.value = opKey
+      error.value = null
+    }
+    try {
+      const res = await vpnApi.saveAdminGroup(tenantId, group)
+      let savedGroup: VpnPermissionGroup = group
+      if (res && typeof res === 'object' && 'groups' in res && Array.isArray(res.groups)) {
+        if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+          adminGroups.value = res.groups
+        }
+        savedGroup =
+          res.groups.find((g) => g.id === group.id || g.name === group.name) ?? group
+      } else if (res && typeof res === 'object' && 'id' in res) {
+        savedGroup = res as VpnPermissionGroup
+        if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+          const idx = adminGroups.value.findIndex((g) => g.id === savedGroup.id)
+          if (idx >= 0) {
+            adminGroups.value.splice(idx, 1, savedGroup)
+          } else {
+            adminGroups.value.push(savedGroup)
+          }
+        }
+      }
+      return savedGroup
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && savingAdminGroupId.value === opKey) {
+        savingAdminGroupId.value = null
+      }
+    }
+  }
+
+  async function deleteAdminGroup(tenantId: string, groupId: string): Promise<void> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      deletingAdminGroupId.value = groupId
+      error.value = null
+    }
+    try {
+      const res = await vpnApi.deleteAdminGroup(tenantId, groupId)
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        if (res && typeof res === 'object' && 'groups' in res && Array.isArray(res.groups)) {
+          adminGroups.value = res.groups
+        } else {
+          adminGroups.value = adminGroups.value.filter((g) => g.id !== groupId)
+        }
+      }
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch) && deletingAdminGroupId.value === groupId) {
+        deletingAdminGroupId.value = null
+      }
+    }
+  }
+
+  async function fetchAdminSubscriptions(
+    tenantId: string,
+    opts: { silentUnsupported?: boolean } = {},
+  ): Promise<VpnSubscriptionRecord[]> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    const seq = ++adminSubscriptionsSeq
+    loadingAdminSubscriptions.value = true
+    if (!opts.silentUnsupported) error.value = null
+    try {
+      const res = await vpnApi.listAdminSubscriptions(tenantId)
+      if (seq !== adminSubscriptionsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      const list = Array.isArray(res?.subscriptions)
+        ? res.subscriptions.map((s) => ({ ...s, sub_urls: normalizeSubscriptionUrls(s.sub_urls) }))
+        : []
+      adminSubscriptions.value = list
+      return list
+    } catch (err) {
+      if (seq !== adminSubscriptionsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
+      if (!opts.silentUnsupported) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (seq === adminSubscriptionsSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingAdminSubscriptions.value = false
+      }
+    }
+  }
+
+  async function saveAdminSubscription(
+    tenantId: string,
+    userId: string,
+    req: SaveAdminSubscriptionRequest,
+  ): Promise<VpnSubscriptionRecord> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      savingAdminSubscriptionUserId.value = userId
+      error.value = null
+    }
+    try {
+      const raw = await vpnApi.saveAdminSubscription(tenantId, userId, req)
+      const saved: VpnSubscriptionRecord = {
+        ...raw,
+        sub_urls: normalizeSubscriptionUrls(raw.sub_urls),
+      }
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        const idx = adminSubscriptions.value.findIndex((s) => s.user_id === userId)
+        if (idx >= 0) {
+          adminSubscriptions.value.splice(idx, 1, saved)
+        } else {
+          adminSubscriptions.value.push(saved)
+        }
+      }
+      return saved
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (
+        isActive &&
+        isActiveTenantEpoch(tenantId, epoch) &&
+        savingAdminSubscriptionUserId.value === userId
+      ) {
+        savingAdminSubscriptionUserId.value = null
+      }
+    }
+  }
+
+  async function rotateSubscriptionToken(
+    tenantId: string,
+    userId: string,
+  ): Promise<VpnSubscriptionRecord> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (isActive) {
+      rotatingSubscriptionUserId.value = userId
+      error.value = null
+    }
+    try {
+      const raw = await vpnApi.rotateSubscriptionToken(tenantId, userId)
+      const rotated: VpnSubscriptionRecord = {
+        ...raw,
+        sub_urls: normalizeSubscriptionUrls(raw.sub_urls),
+      }
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        const idx = adminSubscriptions.value.findIndex((s) => s.user_id === userId)
+        if (idx >= 0) {
+          adminSubscriptions.value.splice(idx, 1, rotated)
+        } else {
+          adminSubscriptions.value.push(rotated)
+        }
+        if (userMatrix.value?.subscription?.user_id === userId) {
+          userMatrix.value = {
+            ...userMatrix.value,
+            subscription: rotated,
+          }
+        }
+      }
+      return rotated
+    } catch (err) {
+      if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (
+        isActive &&
+        isActiveTenantEpoch(tenantId, epoch) &&
+        rotatingSubscriptionUserId.value === userId
+      ) {
+        rotatingSubscriptionUserId.value = null
+      }
+    }
+  }
+
+  async function fetchAdminUsageSummary(
+    tenantId: string,
+    opts: { silentUnsupported?: boolean } = {},
+  ): Promise<VpnUsageSummaryRow[]> {
+    adoptTenantIfUnset(tenantId)
+    const epoch = tenantEpoch
+    const isActive = isActiveTenantEpoch(tenantId, epoch)
+    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    const seq = ++adminUsageSeq
+    loadingAdminUsageSummary.value = true
+    if (!opts.silentUnsupported) error.value = null
+    try {
+      const res = await vpnApi.getAdminUsageSummary(tenantId)
+      if (seq !== adminUsageSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      const rows = Array.isArray(res?.rows) ? res.rows : []
+      adminUsageSummary.value = rows
+      return rows
+    } catch (err) {
+      if (seq !== adminUsageSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
+      if (!opts.silentUnsupported) {
+        error.value = err instanceof Error ? err.message : String(err)
+      }
+      throw err
+    } finally {
+      if (seq === adminUsageSeq && isActiveTenantEpoch(tenantId, epoch)) {
+        loadingAdminUsageSummary.value = false
+      }
+    }
+  }
+
   return {
     activeTenantId,
     topology,
     profile,
+    userMatrix,
+    activeSubscriptionProfileId,
+    customSubscriptions,
+    matrixApiSupported,
+    adminMatrix,
+    adminGroups,
+    adminSubscriptions,
+    adminUsageSummary,
     adminNodes,
     adminGrants,
     transitPolicies,
@@ -1252,6 +1841,17 @@ export const useVpnStore = defineStore('vpn', () => {
     loadingTopology,
     savingProfile,
     loadingAdmin,
+    loadingUserMatrix,
+    savingCustomSubscriptions,
+    loadingAdminMatrix,
+    savingAdminMatrix,
+    loadingAdminGroups,
+    savingAdminGroupId,
+    deletingAdminGroupId,
+    loadingAdminSubscriptions,
+    savingAdminSubscriptionUserId,
+    rotatingSubscriptionUserId,
+    loadingAdminUsageSummary,
     savingAdminNodeId,
     calibratingAdminNodeId,
     savingAdminGrantUserId,
@@ -1259,6 +1859,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingTransit,
     loadingGatewayId,
     savingGatewayId,
+    rollingBackGatewayId,
     savingDeviceExitScopeId,
     probingGatewayId,
     error,
@@ -1273,6 +1874,8 @@ export const useVpnStore = defineStore('vpn', () => {
     entryLoads,
     coreInfo,
     liveConnections,
+    userAssignedCells,
+    userSubscription,
     clearAdminState,
     reset,
     fetchTopology,
@@ -1280,7 +1883,18 @@ export const useVpnStore = defineStore('vpn', () => {
     fetchTemplate,
     saveAdminTemplate,
     saveProfile,
+    fetchUserMatrix,
+    saveCustomSubscriptions,
     fetchAdminData,
+    fetchAdminMatrix,
+    saveAdminMatrix,
+    fetchAdminGroups,
+    saveAdminGroup,
+    deleteAdminGroup,
+    fetchAdminSubscriptions,
+    saveAdminSubscription,
+    rotateSubscriptionToken,
+    fetchAdminUsageSummary,
     saveAdminNode,
     calibrateNodeQuota,
     saveAdminGrant,
@@ -1288,6 +1902,7 @@ export const useVpnStore = defineStore('vpn', () => {
     upsertTransitPolicy,
     fetchGateway,
     saveGatewayConfig,
+    rollbackGatewayLkg,
     saveDeviceExitScope,
     probeGateway,
   }

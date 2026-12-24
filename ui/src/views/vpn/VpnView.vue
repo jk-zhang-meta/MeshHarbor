@@ -1117,6 +1117,9 @@
             </div>
           </section>
 
+          <!-- ROW 2.5: Subscriptions & Profiles (Auto-Synced Admin Subscription + Clash Verge External Profiles) -->
+          <vpn-subscriptions-card :tenant-id="tenantId" @synced="refreshAll" />
+
           <!-- ROW 3: Full-Width Website Reachability & Active Exit Region Overview (Pure User-Facing Clash Verge Module) -->
           <section
             class="vpn-surface vpn-bento-card"
@@ -2607,6 +2610,9 @@
               <v-btn value="grants" size="small" data-testid="vpn-admin-subtab-grants">
                 {{ t('mh.vpn.tabs.adminGrants') }}
               </v-btn>
+              <v-btn value="matrix" size="small" data-testid="vpn-admin-subtab-matrix">
+                {{ trOr('mh.vpn.tabs.adminMatrix', 'Matrix & Subscriptions', '矩阵与订阅') }}
+              </v-btn>
               <v-btn value="templates" size="small" data-testid="vpn-admin-subtab-templates">
                 {{ t('mh.vpn.tabs.adminTemplates') }}
               </v-btn>
@@ -2616,6 +2622,7 @@
           <vpn-admin-nodes-tab v-if="adminSubTab === 'nodes'" :tenant-id="tenantId" />
           <vpn-admin-transit-tab v-else-if="adminSubTab === 'transit'" :tenant-id="tenantId" />
           <vpn-admin-grants-tab v-else-if="adminSubTab === 'grants'" :tenant-id="tenantId" />
+          <vpn-admin-matrix-tab v-else-if="adminSubTab === 'matrix'" :tenant-id="tenantId" />
 
           <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates & YAML Editor -->
           <div v-else data-testid="vpn-admin-templates-panel">
@@ -2921,9 +2928,11 @@ import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
 import VpnAdminTransitTab from '@/views/vpn/VpnAdminTransitTab.vue'
 import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
+import VpnAdminMatrixTab from '@/views/vpn/VpnAdminMatrixTab.vue'
+import VpnSubscriptionsCard from '@/views/vpn/VpnSubscriptionsCard.vue'
 
 type VpnMainTab = 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
-type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'templates'
+type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'matrix' | 'templates'
 type VpnRulesSubTab = 'rules' | 'providers'
 
 const CUSTOM_RULE_TYPE_ITEMS = [
@@ -2941,7 +2950,14 @@ const CUSTOM_RULE_TYPE_ITEMS = [
 
 type CustomRuleTypeOption = (typeof CUSTOM_RULE_TYPE_ITEMS)[number]
 
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
+
+function trOr(key: string, en: string, zh: string, params?: Record<string, unknown>): string {
+  if (key && te(key)) return params ? t(key, params) : t(key)
+  const raw = String(locale.value || '').toLowerCase().startsWith('zh') ? zh : en
+  if (!params) return raw
+  return raw.replace(/\{(\w+)\}/g, (_, k: string) => (params[k] != null ? String(params[k]) : ''))
+}
 const route = useRoute()
 const router = useRouter()
 const tenantStore = useTenantStore()
@@ -5696,6 +5712,7 @@ async function loadAll(tid: string, gen = tenantGeneration) {
 
   await Promise.all([
     vpnStore.fetchTemplates(tid).catch(() => {}),
+    vpnStore.fetchUserMatrix(tid, { silentUnsupported: true }).catch(() => {}),
     ensureActiveTemplateLoaded(tid, profileDraft.template_preset, false, gen),
     validDeviceId ? loadSelectedDevice(tid, validDeviceId, gen) : Promise.resolve(),
   ])

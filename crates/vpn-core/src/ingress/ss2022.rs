@@ -32,8 +32,8 @@ use crate::outbounds::copy_vecdeque_to_readbuf;
 use crate::outbounds::shadowsocks::{
     AEAD_TAG_LEN, ExpandedSsAead, SIP022_HEADER_TYPE_CLIENT, SIP022_HEADER_TYPE_SERVER,
     SIP022_MAX_PAYLOAD, SIP022_MAX_TIME_SKEW_SECS, SsCipherKind, aead_decrypt, aead_encrypt,
-    aes_ecb_decrypt_block, aes_ecb_encrypt_block, decode_sip022_eih, derive_subkey,
-    increment_nonce_le, unix_timestamp_secs,
+    aes_ecb_decrypt_block, aes_ecb_encrypt_block, decode_sip023_tcp_eih, decode_sip023_udp_eih,
+    derive_subkey, increment_nonce_le, unix_timestamp_secs,
 };
 use crate::types::{AmortizedIdleState, CancelToken, SupervisedUdpFlowTable, TargetAddr};
 
@@ -219,8 +219,7 @@ async fn handle_ss2022_tcp(
     })
     .await
     .map_err(|_| anyhow!("SS2022 pre-auth salt/EIH handshake timeout"))??;
-    let salt16: [u8; 16] = req_salt[..16].try_into().unwrap();
-    let user_hash = decode_sip022_eih(&cfg.server_ipsk, &eih, &salt16)?;
+    let user_hash = decode_sip023_tcp_eih(&cfg.server_ipsk, &eih, &req_salt)?;
 
     let initial_exit = if router.is_exit_only() {
         cfg.default_exit_id.as_deref().or_else(|| router.node_id())
@@ -589,7 +588,7 @@ async fn run_ss2022_udp(
             continue;
         }
         let eih: [u8; 16] = buf[16..32].try_into().unwrap();
-        let Ok(user_hash) = decode_sip022_eih(&cfg.server_ipsk, &eih, &plain_sep) else {
+        let Ok(user_hash) = decode_sip023_udp_eih(&cfg.server_ipsk, &eih, &plain_sep) else {
             continue;
         };
         let initial_exit = if router.is_exit_only() {
@@ -972,6 +971,151 @@ mod tests {
         let mut b2 = [0u8; 16];
         let r2 = s2.read(&mut b2).await;
         assert!(matches!(r2, Ok(0) | Err(_)));
+
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_2022_tcp_server_rejects_udp_masked_eih_and_accepts_sip023_tcp_eih() {
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let server_ipsk = vec![0xC3u8; 32];
+        let token = [0x77u8; 32];
+        let user_psk = derive_ss2022_user_psk(&token);
+
+        let auth = NodeAuthTable::new();
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "sip023-user".into(),
+                credential_rev: 1,
+                allowed_exit_ids: HashSet::from(["exit-hk".to_string()]),
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+        );
+        let router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Exit {
+                node_id: "exit-hk".into(),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+        let srv = Shadowsocks2022Server::start(
+            Shadowsocks2022ServerConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                cipher: SsCipherKind::Blake3Aes256Gcm2022,
+                server_ipsk: server_ipsk.clone(),
+                default_exit_id: None,
+                enable_udp: false,
+            },
+            Arc::clone(&auth),
+            router,
+        )
+        .await
+        .unwrap();
+
+        // 1. Sending the legacy buggy UDP-style masked EIH on TCP MUST be rejected!
+        {
+            let mut raw = TcpStream::connect(srv.local_addr()).await.unwrap();
+            let req_salt = [0x21u8; 32];
+            let salt16: [u8; 16] = req_salt[..16].try_into().unwrap();
+            let bad_udp_style_eih =
+                crate::outbounds::shadowsocks::encode_sip023_udp_eih(&server_ipsk, &user_psk, &salt16)
+                    .unwrap();
+            raw.write_all(&req_salt).await.unwrap();
+            raw.write_all(&bad_udp_style_eih).await.unwrap();
+            raw.flush().await.unwrap();
+            let mut resp = [0u8; 16];
+            let res = raw.read(&mut resp).await;
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "TCP server MUST reject legacy UDP-masked EIH, got {res:?}"
+            );
+        }
+
+        // 2. Sending a raw SIP023-compliant TCP EIH (`identity subkey` KDF, NO salt XOR) MUST succeed!
+        {
+            let mut raw = TcpStream::connect(srv.local_addr()).await.unwrap();
+            let req_salt = [0x42u8; 32];
+            let mut ikm = Vec::with_capacity(64);
+            ikm.extend_from_slice(&server_ipsk);
+            ikm.extend_from_slice(&req_salt);
+            let id_subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &ikm);
+            let mut eih: [u8; 16] = blake3::hash(&user_psk).as_bytes()[..16].try_into().unwrap();
+            aes_ecb_encrypt_block(&id_subkey, &mut eih).unwrap();
+
+            let tx_subkey = derive_subkey(SsCipherKind::Blake3Aes256Gcm2022, &user_psk, &req_salt).unwrap();
+            let mut tx_nonce = [0u8; 12];
+            let mut var_hdr = Vec::new();
+            TargetAddr::Socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port))
+                .encode_socks5(&mut var_hdr)
+                .unwrap();
+            var_hdr.extend_from_slice(&0u16.to_be_bytes());
+            var_hdr.extend_from_slice(b"raw-sip023-ok");
+
+            let mut fixed_hdr = [0u8; 11];
+            fixed_hdr[0] = SIP022_HEADER_TYPE_CLIENT;
+            fixed_hdr[1..9].copy_from_slice(&unix_timestamp_secs().to_be_bytes());
+            fixed_hdr[9..11].copy_from_slice(&(var_hdr.len() as u16).to_be_bytes());
+            let enc_fixed =
+                aead_encrypt(SsCipherKind::Blake3Aes256Gcm2022, &tx_subkey, &tx_nonce, &fixed_hdr)
+                    .unwrap();
+            increment_nonce_le(&mut tx_nonce);
+            let enc_var =
+                aead_encrypt(SsCipherKind::Blake3Aes256Gcm2022, &tx_subkey, &tx_nonce, &var_hdr)
+                    .unwrap();
+
+            raw.write_all(&req_salt).await.unwrap();
+            raw.write_all(&eih).await.unwrap();
+            raw.write_all(&enc_fixed).await.unwrap();
+            raw.write_all(&enc_var).await.unwrap();
+            raw.flush().await.unwrap();
+
+            let mut resp_salt = [0u8; 32];
+            raw.read_exact(&mut resp_salt).await.unwrap();
+            let rx_subkey =
+                derive_subkey(SsCipherKind::Blake3Aes256Gcm2022, &user_psk, &resp_salt).unwrap();
+            let mut rx_nonce = [0u8; 12];
+            let mut enc_rf = [0u8; 1 + 8 + 32 + 2 + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_rf).await.unwrap();
+            let rf = aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_rf)
+                .unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            assert_eq!(rf[0], SIP022_HEADER_TYPE_SERVER);
+            assert_eq!(&rf[9..41], &req_salt);
+
+            let mut enc_len = [0u8; 2 + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_len).await.unwrap();
+            let plen =
+                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_len)
+                    .unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            let dlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
+            let mut enc_body = vec![0u8; dlen + AEAD_TAG_LEN];
+            raw.read_exact(&mut enc_body).await.unwrap();
+            let body =
+                aead_decrypt(SsCipherKind::Blake3Aes256Gcm2022, &rx_subkey, &rx_nonce, &enc_body)
+                    .unwrap();
+            assert_eq!(&body, b"raw-sip023-ok");
+        }
 
         srv.stop().await;
     }

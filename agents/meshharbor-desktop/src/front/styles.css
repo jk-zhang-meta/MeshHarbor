@@ -7708,6 +7708,163 @@ input.vpn-admin-grants-search {
   background: var(--primary-tint);
 }
 
+/* ── Desktop VPN Subscriptions & Profiles (Clash Verge Parity) ────── */
+.vpn-subs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  margin-top: 16px;
+}
+.vpn-subs-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.vpn-subs-auto-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  transition: border-color 140ms var(--mh-ease), background-color 140ms var(--mh-ease);
+}
+.vpn-subs-auto-box.is-active {
+  border-color: var(--primary-border);
+  background: var(--primary-tint);
+}
+.vpn-subs-auto-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.vpn-subs-auto-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.vpn-subs-auto-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.vpn-subs-quota-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.vpn-subs-meta-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.vpn-subs-copy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--separator);
+}
+.vpn-subs-copy-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vpn-subs-add-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px dashed var(--primary-border);
+  background: var(--primary-tint);
+}
+.vpn-subs-input-name {
+  flex: 1 1 150px;
+  min-width: 130px;
+}
+.vpn-subs-input-url {
+  flex: 2 1 240px;
+  min-width: 190px;
+}
+.vpn-subs-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.vpn-subs-custom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vpn-subs-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  transition: border-color 140ms var(--mh-ease), background-color 140ms var(--mh-ease);
+}
+.vpn-subs-custom-row.is-active {
+  border-color: var(--ok-border);
+  background: var(--ok-tint);
+}
+.vpn-subs-custom-row.is-disabled {
+  opacity: 0.65;
+}
+.vpn-subs-custom-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.vpn-subs-custom-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vpn-subs-custom-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.vpn-subs-custom-url {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vpn-subs-custom-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* ── Accessibility Media Queries ──────────────────────────────────── */
 
 /* Pause any active CSS animations while the window is hidden in the tray. */

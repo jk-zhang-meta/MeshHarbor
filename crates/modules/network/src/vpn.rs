@@ -233,6 +233,127 @@ pub fn active_device_count_for_user(
     ACTIVE_DEVICES.active_count(tenant_id, user_id, now_ms)
 }
 
+/// Record active client IPs reported by an exit/ingress worker into the shared
+/// 120 s sliding-window active device tracker.
+pub fn record_active_device_ips(
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    ips: &[String],
+    now_ms: i64,
+) {
+    ACTIVE_DEVICES.record_ips(tenant_id, user_id, ips, now_ms);
+}
+
+/// Tenant-scoped (`/api/tenant/{tenant_id}/vpn/*`) routes for the unified
+/// Ingress × Exit VPN Matrix, Permission Groups, Subscriptions, Usage Summary,
+/// Xboard Mirroring, and Clash Verge Custom Subscription Profiles.
+pub fn matrix_tenant_routes() -> axum::Router<NetworkState> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/matrix", get(crate::vpn_matrix::get_tenant_matrix))
+        .route(
+            "/admin/matrix",
+            get(crate::vpn_matrix::get_tenant_admin_matrix)
+                .put(crate::vpn_matrix::put_tenant_admin_matrix),
+        )
+        .route(
+            "/admin/groups",
+            get(crate::vpn_matrix::list_tenant_admin_groups),
+        )
+        .route(
+            "/admin/groups/{id}",
+            put(crate::vpn_matrix::upsert_tenant_admin_group)
+                .delete(crate::vpn_matrix::delete_tenant_admin_group),
+        )
+        .route(
+            "/admin/subscriptions",
+            get(crate::vpn_matrix::list_tenant_admin_subscriptions),
+        )
+        .route(
+            "/admin/subscriptions/{user_id}",
+            put(crate::vpn_matrix::upsert_tenant_admin_subscription),
+        )
+        .route(
+            "/admin/subscriptions/{user_id}/rotate",
+            post(crate::vpn_matrix::rotate_tenant_admin_subscription),
+        )
+        .route(
+            "/admin/mirror-xboard",
+            post(crate::vpn_matrix::mirror_tenant_xboard),
+        )
+        .route(
+            "/admin/usage-summary",
+            get(crate::vpn_matrix::get_tenant_admin_usage_summary),
+        )
+        .route(
+            "/profiles/subscriptions",
+            get(crate::vpn_matrix::get_tenant_profile_subscriptions)
+                .put(crate::vpn_matrix::put_tenant_profile_subscriptions),
+        )
+}
+
+/// Top-level (`/api/vpn/*` and `/api/agent/self/vpn/*`) routes for the unified
+/// Matrix API, Agent usage/observation ingestion, and Multi-Format Subscription Engine.
+pub fn matrix_top_level_routes() -> axum::Router<NetworkState> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/vpn/matrix", get(crate::vpn_matrix::get_matrix))
+        .route(
+            "/vpn/admin/matrix",
+            get(crate::vpn_matrix::get_admin_matrix).put(crate::vpn_matrix::put_admin_matrix),
+        )
+        .route(
+            "/vpn/admin/groups",
+            get(crate::vpn_matrix::list_admin_groups),
+        )
+        .route(
+            "/vpn/admin/groups/{id}",
+            put(crate::vpn_matrix::upsert_admin_group)
+                .delete(crate::vpn_matrix::delete_admin_group),
+        )
+        .route(
+            "/vpn/admin/subscriptions",
+            get(crate::vpn_matrix::list_admin_subscriptions),
+        )
+        .route(
+            "/vpn/admin/subscriptions/{user_id}",
+            put(crate::vpn_matrix::upsert_admin_subscription),
+        )
+        .route(
+            "/vpn/admin/subscriptions/{user_id}/rotate",
+            post(crate::vpn_matrix::rotate_admin_subscription),
+        )
+        .route(
+            "/vpn/admin/mirror-xboard",
+            post(crate::vpn_matrix::mirror_xboard),
+        )
+        .route(
+            "/vpn/admin/usage-summary",
+            get(crate::vpn_matrix::get_admin_usage_summary),
+        )
+        .route(
+            "/vpn/profiles/subscriptions",
+            get(crate::vpn_matrix::get_profile_subscriptions)
+                .put(crate::vpn_matrix::put_profile_subscriptions),
+        )
+        .route(
+            "/vpn/sub/{token}",
+            get(crate::vpn_subscribe::subscribe_by_path_token),
+        )
+        .route(
+            "/vpn/client/subscribe",
+            get(crate::vpn_subscribe::subscribe_by_query_token),
+        )
+        .route(
+            "/agent/self/vpn/usage-batches",
+            post(crate::vpn_matrix::post_agent_usage_batches),
+        )
+        .route(
+            "/agent/self/vpn/exit-observations",
+            post(crate::vpn_matrix::post_agent_exit_observations),
+        )
+}
+
 /// Grace window (120 s) during which a node recently demoted from `Exit`/`Both` to
 /// `Entry`/`None` can still settle its final buffered Exit usage flush against its
 /// originating Exit billing multiplier instead of discarding those bytes.

@@ -604,6 +604,9 @@ enum Command {
         #[command(subcommand)]
         action: crate::vpncmd::VpnAction,
     },
+    /// Interactive zero-dependency router & Smart VPN management menu (`mh router`, `mh menu`).
+    #[command(visible_alias = "menu")]
+    Router(crate::routermenu::RouterMenuArgs),
     /// Inspect overlay exit-node and Smart VPN exit-path status.
     Exit {
         #[command(subcommand)]
@@ -1603,6 +1606,7 @@ where
             DiagAction::Pair { a, b, fmt } => localclient::diag_bundle(&[a, b], fmt.json).await,
         },
         Command::Vpn { action } => crate::vpncmd::run_vpn(action).await,
+        Command::Router(args) => crate::routermenu::run(args).await,
         Command::Exit { action } => crate::vpncmd::run_exit(action).await,
     }
 }
@@ -2955,6 +2959,39 @@ mod tests {
         {
             Command::Socks5 { no_stream_v2, .. } => assert!(no_stream_v2),
             other => panic!("expected Socks5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_router_menu_aliases_and_vpn_menu() {
+        use crate::routermenu::RouterMenuAction;
+        match Cli::try_parse_from(["mh", "router"]).unwrap().command {
+            Command::Router(args) => {
+                assert_eq!(args.action, None);
+                assert!(!args.json);
+            }
+            other => panic!("expected Router, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "menu", "--action", "validate", "--json"])
+            .unwrap()
+            .command
+        {
+            Command::Router(args) => {
+                assert_eq!(args.action, Some(RouterMenuAction::Validate));
+                assert!(args.json);
+            }
+            other => panic!("expected Router via `menu` alias, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "vpn", "menu", "--action", "rollback"])
+            .unwrap()
+            .command
+        {
+            Command::Vpn {
+                action: crate::vpncmd::VpnAction::Menu(args),
+            } => {
+                assert_eq!(args.action, Some(RouterMenuAction::Rollback));
+            }
+            other => panic!("expected Vpn::Menu, got {other:?}"),
         }
     }
 }

@@ -61,6 +61,8 @@
   const PROXY_PREFS_STORAGE_KEY = 'mh_vpn_proxy_prefs';
   const CLIENT_PREFS_STORAGE_KEY = 'mh_vpn_client_prefs';
   const ADMIN_NODES_VIEW_STORAGE_KEY = 'mh_vpn_admin_nodes_view';
+  const SUB_PROFILES_STORAGE_KEY = 'mh_vpn_sub_profiles';
+  const SUB_FORMAT_KEYS = ['clash', 'shadowrocket', 'v2ray', 'singbox'];
   const DEFAULT_SITE_TEST_ITEMS = [
     { id: 'apple', name: 'Apple', url: 'https://www.apple.com', icon: 'apple', builtin: true },
     { id: 'github', name: 'GitHub', url: 'https://github.com', icon: 'github', builtin: true },
@@ -800,6 +802,130 @@
 
   function saveStoredAdminNodesView(view) {
     writeStorageJson(ADMIN_NODES_VIEW_STORAGE_KEY, view === 'list' ? 'list' : 'cards');
+  }
+
+  function validateSubscriptionProfileUrl(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s || utf8ByteLength(s) > 2048) return null;
+    if (/[\s\x00-\x1f\x7f]/.test(s)) return null;
+    if (!s.startsWith('https://') && !s.startsWith('http://')) return null;
+    try {
+      const u = new URL(s);
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.hostname) return null;
+      return s;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function normalizeStoredSubscriptionProfiles(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const out = [];
+    const seenIds = new Set();
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const validUrl = validateSubscriptionProfileUrl(item.url);
+      if (!validUrl) continue;
+      const id = String(item.id || '').trim() || ('sub-' + (out.length + 1));
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      let name = String(item.name || '').trim();
+      if (!name) {
+        try { name = new URL(validUrl).hostname; } catch (_) { name = 'External'; }
+      }
+      out.push({
+        id,
+        name: name.slice(0, 64),
+        url: validUrl,
+        updated_at_ms: typeof item.updated_at_ms === 'number' && Number.isFinite(item.updated_at_ms) ? item.updated_at_ms : null,
+        enabled: item.enabled !== false,
+      });
+      if (out.length >= 32) break;
+    }
+    return out;
+  }
+
+  function loadStoredSubscriptionState() {
+    const saved = readStorageJson(SUB_PROFILES_STORAGE_KEY);
+    const s = saved && typeof saved === 'object' ? saved : {};
+    const profiles = normalizeStoredSubscriptionProfiles(s.profiles);
+    const rawActive = String(s.active_profile_id || 'auto').trim() || 'auto';
+    const validActive = rawActive === 'auto' || profiles.some((p) => p.id === rawActive && p.enabled)
+      ? rawActive
+      : 'auto';
+    return {
+      activeProfileId: validActive,
+      profiles,
+    };
+  }
+
+  function saveStoredSubscriptionState(activeProfileId, profiles) {
+    const cleanProfiles = normalizeStoredSubscriptionProfiles(profiles);
+    const nextActive = activeProfileId === 'auto' || cleanProfiles.some((p) => p.id === activeProfileId && p.enabled)
+      ? activeProfileId
+      : 'auto';
+    writeStorageJson(SUB_PROFILES_STORAGE_KEY, {
+      active_profile_id: nextActive,
+      profiles: cleanProfiles,
+    });
+    return { activeProfileId: nextActive, profiles: cleanProfiles };
+  }
+
+  function extractSubscriptionSummary(topology, nowMs) {
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const topo = topology && typeof topology === 'object' ? topology : null;
+    const sub = topo && topo.subscription && typeof topo.subscription === 'object' ? topo.subscription : null;
+    const usage = topo && topo.usage && typeof topo.usage === 'object' ? topo.usage : null;
+    const rawUrls = (sub && sub.sub_urls) || (topo && topo.sub_urls) || {};
+    const cleanUrl = (v) => {
+      const s = String(v == null ? '' : v).trim();
+      return s || null;
+    };
+    const subUrls = {
+      clash: cleanUrl(rawUrls.clash),
+      shadowrocket: cleanUrl(rawUrls.shadowrocket),
+      v2ray: cleanUrl(rawUrls.v2ray),
+      singbox: cleanUrl(rawUrls.singbox),
+    };
+    const usedBytes = Math.max(0, Number(sub ? sub.traffic_used_bytes : (usage ? usage.traffic_used_bytes : 0)) || 0);
+    const rawQuota = sub ? sub.traffic_quota_bytes : (usage ? usage.traffic_quota_bytes : null);
+    const quotaBytes = typeof rawQuota === 'number' && Number.isFinite(rawQuota) && rawQuota > 0 ? rawQuota : null;
+    const quotaPct = quotaBytes !== null ? Math.max(0, Math.min(100, Math.round((usedBytes / quotaBytes) * 100))) : null;
+    const rawReset = sub ? sub.traffic_reset_day : (usage ? usage.traffic_reset_day : 1);
+    const resetDay = typeof rawReset === 'number' && Number.isFinite(rawReset) && rawReset >= 1 && rawReset <= 28
+      ? Math.floor(rawReset)
+      : 1;
+    const rawExp = sub && sub.expires_at_ms != null
+      ? sub.expires_at_ms
+      : (usage && usage.expires_at_ms != null ? usage.expires_at_ms : (topo ? topo.expires_at_ms : null));
+    const expiresAtMs = typeof rawExp === 'number' && Number.isFinite(rawExp) && rawExp > 0 ? rawExp : null;
+    const suspended = Boolean(sub ? sub.suspended : (usage && usage.suspended));
+    const expired = expiresAtMs !== null && expiresAtMs < now;
+    const quotaExceeded = Boolean(
+      (usage && usage.quota_exceeded) ||
+      (quotaBytes !== null && usedBytes >= quotaBytes),
+    );
+    const status = suspended
+      ? 'suspended'
+      : expired
+        ? 'expired'
+        : quotaExceeded
+          ? 'quota_exceeded'
+          : 'active';
+    const cellsArr = topo && Array.isArray(topo.cells) ? topo.cells.filter((c) => c && c.enabled !== false) : null;
+    const cellCount = cellsArr !== null
+      ? cellsArr.length
+      : (topo && Array.isArray(topo.exits) ? topo.exits.length : 0);
+    return {
+      status,
+      cellCount,
+      usedBytes,
+      quotaBytes,
+      quotaPct,
+      resetDay,
+      expiresAtMs,
+      subUrls,
+    };
   }
 
   function loadStoredCustomSites() {
@@ -2892,6 +3018,8 @@
       PRESET_PROXY_NAMES,
       DEFAULT_SITE_TEST_ITEMS,
       SITE_TEST_STORAGE_KEY,
+      SUB_PROFILES_STORAGE_KEY,
+      SUB_FORMAT_KEYS,
       VPN_PROTOCOLS,
       REGION_PRESETS,
       CARRIER_TRAFFIC_POLICIES,
@@ -2920,6 +3048,10 @@
       distributeMasonryColumns,
       compactProtocolLabel,
       validateSiteTestUrl,
+      validateSubscriptionProfileUrl,
+      extractSubscriptionSummary,
+      loadStoredSubscriptionState,
+      saveStoredSubscriptionState,
       countryCodeToFlagEmoji,
       maskIpAddress,
       compareProxyMemberNames,
@@ -3027,11 +3159,17 @@
   }
 
   const initialProxyPrefs = loadStoredProxyPrefs();
+  const initialSubState = loadStoredSubscriptionState();
 
   const st = {
     tab: 'home',
     adminSubTab: 'nodes',
     homeQuickGroup: GROUP_NODE_SELECT,
+    subActiveProfileId: initialSubState.activeProfileId,
+    subCustomProfiles: initialSubState.profiles,
+    subAddOpen: false,
+    subCopiedFmt: null,
+    subCopyTimer: null,
     groupSearch: '',
     groupSort: 'default',
     hideUnavailable: initialProxyPrefs.hideUnavailable,
@@ -3239,6 +3377,14 @@
       st.locateHighlightTimer = null;
     }
     st.locatedNode = null;
+  }
+
+  function clearSubCopyTimer() {
+    if (st.subCopyTimer !== null) {
+      clearTimeout(st.subCopyTimer);
+      st.subCopyTimer = null;
+    }
+    st.subCopiedFmt = null;
   }
 
   function createSvgEl(tag, attrs) {
@@ -4421,6 +4567,357 @@
     delete st.siteTestResults[siteId];
     saveStoredCustomSites(st.siteTests);
     renderSiteTestCard();
+  }
+
+  function subFormatLabel(fmt) {
+    if (fmt === 'shadowrocket') return t('vpn.subs.fmtShadowrocket', null, 'Shadowrocket');
+    if (fmt === 'v2ray') return t('vpn.subs.fmtV2ray', null, 'V2Ray');
+    if (fmt === 'singbox') return t('vpn.subs.fmtSingbox', null, 'sing-box');
+    return t('vpn.subs.fmtClash', null, 'Clash');
+  }
+
+  function renderSubscriptionsCard() {
+    const summary = extractSubscriptionSummary(st.topology);
+    const activeId = st.subActiveProfileId || 'auto';
+    const isAuto = activeId === 'auto';
+    const activeProfile = isAuto ? null : st.subCustomProfiles.find((p) => p.id === activeId) || null;
+    const effectiveIsAuto = isAuto || !activeProfile;
+
+    const activeChip = $('vpn-subs-active-chip');
+    if (activeChip) {
+      activeChip.textContent = effectiveIsAuto
+        ? t('vpn.subs.autoShort', null, 'Admin Assigned (Auto)')
+        : activeProfile.name;
+      activeChip.className = 'chip ' + (effectiveIsAuto ? 'chip-muted' : 'chip-ok');
+    }
+
+    const autoBox = $('vpn-subs-auto-box');
+    if (autoBox) autoBox.classList.toggle('is-active', effectiveIsAuto);
+
+    const statusChip = $('vpn-subs-status-chip');
+    if (statusChip) {
+      if (summary.status === 'suspended') {
+        statusChip.className = 'chip chip-err';
+        statusChip.textContent = t('vpn.subs.statusSuspended', null, 'Suspended');
+      } else if (summary.status === 'expired') {
+        statusChip.className = 'chip chip-warn';
+        statusChip.textContent = t('vpn.subs.statusExpired', null, 'Expired');
+      } else if (summary.status === 'quota_exceeded') {
+        statusChip.className = 'chip chip-err';
+        statusChip.textContent = t('vpn.subs.statusQuotaExceeded', null, 'Quota Exceeded');
+      } else {
+        statusChip.className = 'chip chip-ok';
+        statusChip.textContent = t('vpn.subs.statusActive', null, 'Active');
+      }
+    }
+
+    const cellsChip = $('vpn-subs-cells-chip');
+    if (cellsChip) {
+      cellsChip.textContent = t('vpn.subs.cellsCount', { count: summary.cellCount }, summary.cellCount + ' cells');
+    }
+
+    const useAutoBtn = $('vpn-btn-subs-use-auto');
+    if (useAutoBtn) {
+      useAutoBtn.disabled = effectiveIsAuto;
+      useAutoBtn.textContent = effectiveIsAuto
+        ? t('vpn.subs.activeProfile', null, 'Active')
+        : t('vpn.subs.useProfile', null, 'Use');
+    }
+
+    const quotaText = $('vpn-subs-quota-text');
+    if (quotaText) {
+      const usedStr = formatTrafficBytes(summary.usedBytes);
+      quotaText.textContent = summary.quotaBytes !== null
+        ? usedStr + ' / ' + formatTrafficBytes(summary.quotaBytes) + ' (' + summary.quotaPct + '%)'
+        : usedStr + ' / ' + t('vpn.home.quotaUnlimitedShort', null, 'Unlimited');
+    }
+
+    const resetDayEl = $('vpn-subs-reset-day');
+    if (resetDayEl) {
+      resetDayEl.textContent = t('vpn.subs.resetDay', { day: summary.resetDay }, 'Resets day ' + summary.resetDay);
+    }
+
+    const expiryEl = $('vpn-subs-expiry');
+    if (expiryEl) {
+      if (summary.expiresAtMs !== null) {
+        let iso = '';
+        try { iso = new Date(summary.expiresAtMs).toISOString().slice(0, 10); } catch (_) { iso = ''; }
+        expiryEl.textContent = iso
+          ? t('vpn.subs.expiresOn', { date: iso }, 'Expires ' + iso)
+          : t('vpn.subs.neverExpires', null, 'No expiry');
+      } else {
+        expiryEl.textContent = t('vpn.subs.neverExpires', null, 'No expiry');
+      }
+    }
+
+    const trackEl = $('vpn-subs-quota-track');
+    const fillEl = $('vpn-subs-quota-fill');
+    if (trackEl) {
+      trackEl.hidden = summary.quotaPct === null;
+      if (fillEl && summary.quotaPct !== null) {
+        fillEl.style.width = summary.quotaPct + '%';
+        fillEl.className = 'vpn-quota-fill' + (summary.quotaPct >= 95 ? ' is-full' : summary.quotaPct >= 80 ? ' is-warn' : '');
+      }
+    }
+
+    const copyBtnIds = {
+      clash: 'vpn-btn-sub-copy-clash',
+      shadowrocket: 'vpn-btn-sub-copy-shadowrocket',
+      v2ray: 'vpn-btn-sub-copy-v2ray',
+      singbox: 'vpn-btn-sub-copy-singbox',
+    };
+    for (const fmt of SUB_FORMAT_KEYS) {
+      const btn = $(copyBtnIds[fmt]);
+      if (!btn) continue;
+      const url = summary.subUrls[fmt];
+      btn.disabled = !url;
+      btn.title = url || t('vpn.subs.copyUnavailable', null, 'Subscription link not available yet.');
+      btn.textContent = st.subCopiedFmt === fmt
+        ? t('vpn.subs.copied', null, 'Copied')
+        : subFormatLabel(fmt);
+      btn.classList.toggle('is-copied', st.subCopiedFmt === fmt);
+    }
+
+    const addBar = $('vpn-subs-add-bar');
+    if (addBar) addBar.hidden = !st.subAddOpen;
+
+    const countEl = $('vpn-subs-custom-count');
+    if (countEl) countEl.textContent = String(st.subCustomProfiles.length);
+
+    const listEl = $('vpn-subs-custom-list');
+    const emptyEl = $('vpn-subs-custom-empty');
+    if (emptyEl) emptyEl.hidden = st.subCustomProfiles.length > 0;
+    if (!listEl) return;
+    listEl.replaceChildren();
+
+    for (const item of st.subCustomProfiles) {
+      const isItemActive = !effectiveIsAuto && activeId === item.id;
+      const row = document.createElement('div');
+      row.className = 'vpn-subs-custom-row' + (isItemActive ? ' is-active' : '') + (item.enabled ? '' : ' is-disabled');
+      row.dataset.vpnSubProfileId = item.id;
+
+      const info = document.createElement('div');
+      info.className = 'vpn-subs-custom-info';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'vpn-subs-custom-title-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'vpn-subs-custom-name';
+      nameEl.textContent = item.name;
+      titleRow.appendChild(nameEl);
+
+      if (isItemActive) {
+        const activeBadge = document.createElement('span');
+        activeBadge.className = 'chip chip-ok';
+        activeBadge.textContent = t('vpn.subs.activeProfile', null, 'Active');
+        titleRow.appendChild(activeBadge);
+      }
+
+      if (item.updated_at_ms) {
+        const updEl = document.createElement('span');
+        updEl.className = 'muted small mono';
+        try {
+          updEl.textContent = new Date(item.updated_at_ms).toISOString().slice(0, 16).replace('T', ' ');
+        } catch (_) {
+          updEl.textContent = '';
+        }
+        titleRow.appendChild(updEl);
+      }
+
+      const urlEl = document.createElement('span');
+      urlEl.className = 'vpn-subs-custom-url mono';
+      urlEl.textContent = item.url;
+      urlEl.title = item.url;
+
+      info.append(titleRow, urlEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'vpn-subs-custom-actions';
+
+      // Styled Apple Switch (role="switch", zero raw checkbox)
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'vpn-ios-switch' + (item.enabled ? ' is-checked' : '');
+      toggleBtn.setAttribute('role', 'switch');
+      toggleBtn.setAttribute('aria-checked', item.enabled ? 'true' : 'false');
+      toggleBtn.setAttribute('aria-label', t('vpn.subs.toggleEnabled', null, 'Toggle subscription enabled'));
+      toggleBtn.dataset.vpnSubToggle = item.id;
+      const thumb = document.createElement('span');
+      thumb.className = 'vpn-ios-switch-thumb';
+      thumb.setAttribute('aria-hidden', 'true');
+      toggleBtn.appendChild(thumb);
+      toggleBtn.addEventListener('click', () => toggleCustomSubscriptionProfile(item.id));
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = isItemActive ? 'secondary sm' : 'primary sm';
+      useBtn.disabled = !item.enabled || isItemActive;
+      useBtn.dataset.vpnSubUse = item.id;
+      useBtn.textContent = isItemActive
+        ? t('vpn.subs.activeProfile', null, 'Active')
+        : t('vpn.subs.useProfile', null, 'Use');
+      useBtn.addEventListener('click', () => selectSubscriptionProfile(item.id));
+
+      const refBtn = document.createElement('button');
+      refBtn.type = 'button';
+      refBtn.className = 'secondary sm';
+      refBtn.dataset.vpnSubRefresh = item.id;
+      refBtn.textContent = t('vpn.subs.refreshProfile', null, 'Refresh');
+      refBtn.addEventListener('click', () => void refreshSubscriptionProfile(item.id));
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'ghost sm';
+      delBtn.dataset.vpnSubRemove = item.id;
+      delBtn.textContent = t('vpn.subs.removeProfile', null, 'Remove');
+      delBtn.addEventListener('click', () => removeCustomSubscriptionProfile(item.id));
+
+      actions.append(toggleBtn, useBtn, refBtn, delBtn);
+      row.append(info, actions);
+      listEl.appendChild(row);
+    }
+  }
+
+  function selectSubscriptionProfile(profileId) {
+    const targetId = String(profileId || 'auto').trim() || 'auto';
+    if (targetId !== 'auto') {
+      const hit = st.subCustomProfiles.find((p) => p.id === targetId && p.enabled);
+      if (!hit) return false;
+      const saved = saveStoredSubscriptionState(targetId, st.subCustomProfiles);
+      st.subActiveProfileId = saved.activeProfileId;
+      st.subCustomProfiles = saved.profiles;
+      setNotice(t('vpn.subs.switchedNotice', { name: hit.name }, 'Switched active profile to "' + hit.name + '".'));
+    } else {
+      const saved = saveStoredSubscriptionState('auto', st.subCustomProfiles);
+      st.subActiveProfileId = saved.activeProfileId;
+      st.subCustomProfiles = saved.profiles;
+      setNotice(
+        t(
+          'vpn.subs.switchedNotice',
+          { name: t('vpn.subs.autoShort', null, 'Admin Assigned (Auto)') },
+          'Switched active profile to Admin Assigned (Auto).',
+        ),
+      );
+    }
+    if (st.tab === 'home') renderSubscriptionsCard();
+    return true;
+  }
+
+  function addCustomSubscriptionProfile(explicitName, explicitUrl) {
+    const nameEl = $('vpn-subs-add-name');
+    const urlEl = $('vpn-subs-add-url');
+    const rawUrl = explicitUrl !== undefined ? explicitUrl : (urlEl ? urlEl.value : '');
+    const validUrl = validateSubscriptionProfileUrl(rawUrl);
+    if (!validUrl) {
+      setActionError(t('vpn.subs.invalidUrl', null, 'Enter a valid HTTP or HTTPS subscription URL.'));
+      return false;
+    }
+    let name = String(explicitName !== undefined ? explicitName : (nameEl ? nameEl.value : '')).trim();
+    if (!name) {
+      try { name = new URL(validUrl).hostname; } catch (_) { name = 'External'; }
+    }
+    const id = 'sub-' + Date.now().toString(36) + '-' + (st.subCustomProfiles.length + 1);
+    const nextProfiles = st.subCustomProfiles.concat([
+      {
+        id,
+        name: name.slice(0, 64),
+        url: validUrl,
+        updated_at_ms: Date.now(),
+        enabled: true,
+      },
+    ]);
+    const saved = saveStoredSubscriptionState(st.subActiveProfileId, nextProfiles);
+    st.subActiveProfileId = saved.activeProfileId;
+    st.subCustomProfiles = saved.profiles;
+    if (nameEl) nameEl.value = '';
+    if (urlEl) urlEl.value = '';
+    st.subAddOpen = false;
+    setActionError(null);
+    setNotice(t('vpn.subs.importedNotice', { name }, 'Subscription profile "' + name + '" added.'));
+    if (st.tab === 'home') renderSubscriptionsCard();
+    return true;
+  }
+
+  function toggleCustomSubscriptionProfile(profileId) {
+    const nextProfiles = st.subCustomProfiles.map((p) =>
+      p.id === profileId ? Object.assign({}, p, { enabled: !p.enabled }) : p,
+    );
+    const target = nextProfiles.find((p) => p.id === profileId);
+    const nextActive = target && !target.enabled && st.subActiveProfileId === profileId
+      ? 'auto'
+      : st.subActiveProfileId;
+    const saved = saveStoredSubscriptionState(nextActive, nextProfiles);
+    st.subActiveProfileId = saved.activeProfileId;
+    st.subCustomProfiles = saved.profiles;
+    if (st.tab === 'home') renderSubscriptionsCard();
+    return true;
+  }
+
+  async function refreshSubscriptionProfile(profileId) {
+    if (!profileId || profileId === 'auto') {
+      await refreshLive(false);
+      if (st.tab === 'home') renderSubscriptionsCard();
+      return true;
+    }
+    const target = st.subCustomProfiles.find((p) => p.id === profileId);
+    if (!target) return false;
+    const nextProfiles = st.subCustomProfiles.map((p) =>
+      p.id === profileId ? Object.assign({}, p, { updated_at_ms: Date.now() }) : p,
+    );
+    const saved = saveStoredSubscriptionState(st.subActiveProfileId, nextProfiles);
+    st.subActiveProfileId = saved.activeProfileId;
+    st.subCustomProfiles = saved.profiles;
+    setNotice(t('vpn.subs.refreshedNotice', { name: target.name }, 'Subscription "' + target.name + '" refreshed.'));
+    if (st.tab === 'home') renderSubscriptionsCard();
+    return true;
+  }
+
+  function removeCustomSubscriptionProfile(profileId) {
+    const target = st.subCustomProfiles.find((p) => p.id === profileId);
+    if (!target) return false;
+    const nextProfiles = st.subCustomProfiles.filter((p) => p.id !== profileId);
+    const nextActive = st.subActiveProfileId === profileId ? 'auto' : st.subActiveProfileId;
+    const saved = saveStoredSubscriptionState(nextActive, nextProfiles);
+    st.subActiveProfileId = saved.activeProfileId;
+    st.subCustomProfiles = saved.profiles;
+    setNotice(t('vpn.subs.removedNotice', { name: target.name }, 'Removed subscription "' + target.name + '".'));
+    if (st.tab === 'home') renderSubscriptionsCard();
+    return true;
+  }
+
+  async function copySubscriptionUrl(fmt) {
+    const summary = extractSubscriptionSummary(st.topology);
+    const url = summary.subUrls[fmt];
+    if (!url) {
+      setActionError(t('vpn.subs.copyUnavailable', null, 'Subscription link not available yet.'));
+      return false;
+    }
+    let ok = false;
+    try {
+      if (R && typeof R.copyText === 'function') {
+        ok = Boolean(await R.copyText(url));
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok) {
+      setActionError(t('vpn.home.copyFailed', null, 'Copy failed'));
+      return false;
+    }
+    setActionError(null);
+    clearSubCopyTimer();
+    st.subCopiedFmt = fmt;
+    if (st.tab === 'home') renderSubscriptionsCard();
+    st.subCopyTimer = setTimeout(() => {
+      st.subCopyTimer = null;
+      st.subCopiedFmt = null;
+      if (st.tab === 'home') renderSubscriptionsCard();
+    }, COPY_FEEDBACK_MS);
+    return true;
   }
 
   function renderIpInfoCard() {
@@ -9705,6 +10202,7 @@
       renderQuotaBar();
       renderSiteTestCard();
       renderIpInfoCard();
+      renderSubscriptionsCard();
       maybeLazyFetchIpInfo();
     } else if (st.tab === 'proxies') {
       renderProbeResults();
@@ -11269,6 +11767,8 @@
     clearRuleEvalTimer();
     clearCopyFeedbackTimer();
     clearLocateHighlightTimer();
+    clearSubCopyTimer();
+    st.subAddOpen = false;
 
     st.topology = null;
     st.localStatus = null;
@@ -11376,6 +11876,7 @@
       'vpn-home-quick-group',
       'vpn-home-quick-node',
       'vpn-site-test-grid',
+      'vpn-subs-custom-list',
       'vpn-info-policy-pills',
       'vpn-rules-list',
       'vpn-rule-providers-list',
@@ -11407,6 +11908,8 @@
       'vpn-proxies-tpl-sha',
       'vpn-info-tls-fallback',
       'vpn-site-add-bar',
+      'vpn-subs-add-bar',
+      'vpn-subs-quota-track',
       'vpn-ip-asn',
       'vpn-conn-entries-card',
       'vpn-home-entry-loads',
@@ -11644,6 +12147,51 @@
           addCustomSiteTest();
         }
       });
+    }
+
+    const subsSyncBtn = $('vpn-btn-subs-sync');
+    if (subsSyncBtn) subsSyncBtn.addEventListener('click', () => void refreshSubscriptionProfile('auto'));
+
+    const subsUseAutoBtn = $('vpn-btn-subs-use-auto');
+    if (subsUseAutoBtn) subsUseAutoBtn.addEventListener('click', () => selectSubscriptionProfile('auto'));
+
+    const subsAddBtn = $('vpn-btn-subs-add');
+    if (subsAddBtn) {
+      subsAddBtn.addEventListener('click', () => {
+        st.subAddOpen = !st.subAddOpen;
+        renderSubscriptionsCard();
+      });
+    }
+
+    const subsAddConfirmBtn = $('vpn-subs-add-confirm');
+    if (subsAddConfirmBtn) subsAddConfirmBtn.addEventListener('click', () => addCustomSubscriptionProfile());
+
+    const subsAddCancelBtn = $('vpn-subs-add-cancel');
+    if (subsAddCancelBtn) {
+      subsAddCancelBtn.addEventListener('click', () => {
+        st.subAddOpen = false;
+        renderSubscriptionsCard();
+      });
+    }
+
+    const subsAddUrlEl = $('vpn-subs-add-url');
+    if (subsAddUrlEl) {
+      subsAddUrlEl.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Enter') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          addCustomSubscriptionProfile();
+        }
+      });
+    }
+
+    for (const [fmt, btnId] of [
+      ['clash', 'vpn-btn-sub-copy-clash'],
+      ['shadowrocket', 'vpn-btn-sub-copy-shadowrocket'],
+      ['v2ray', 'vpn-btn-sub-copy-v2ray'],
+      ['singbox', 'vpn-btn-sub-copy-singbox'],
+    ]) {
+      const btn = $(btnId);
+      if (btn) btn.addEventListener('click', () => void copySubscriptionUrl(fmt));
     }
 
     const ipRefreshBtn = $('vpn-btn-ip-refresh');
@@ -12209,6 +12757,7 @@
         clearRuleEvalTimer();
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
+        clearSubCopyTimer();
       }
     });
 
@@ -12229,6 +12778,7 @@
         clearRuleEvalTimer();
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
+        clearSubCopyTimer();
       } else if (currentView() === 'vpn' && syncAccessGate(false)) {
         renderActiveTab(false);
         void refreshLive(false);
@@ -12237,6 +12787,7 @@
 
     document.addEventListener('meshharbor:lang', () => {
       clearCopyFeedbackTimer();
+      clearSubCopyTimer();
       st._lastGroupsRenderKey = '';
       if (currentView() === 'vpn') renderActiveTab(true);
     });
@@ -12269,6 +12820,12 @@
       runAllSiteTests,
       addCustomSiteTest,
       removeCustomSiteTest,
+      selectSubscriptionProfile,
+      addCustomSubscriptionProfile,
+      toggleCustomSubscriptionProfile,
+      refreshSubscriptionProfile,
+      removeCustomSubscriptionProfile,
+      copySubscriptionUrl,
       fetchIpInfo,
       saveAdminNode,
       calibrateAdminNodeQuota,
@@ -12283,6 +12840,7 @@
         st.ruleEvalTimer !== null ||
         st.copyFeedbackTimer !== null ||
         st.locateHighlightTimer !== null ||
+        st.subCopyTimer !== null ||
         st.probeTimers.size > 0,
     };
   }

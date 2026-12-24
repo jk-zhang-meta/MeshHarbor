@@ -218,9 +218,36 @@ function checkStaticContracts() {
     'vpn-ip-org',
     'vpn-ip-loc',
     'vpn-ip-tz',
+    'vpn-subs-card',
+    'vpn-subs-active-chip',
+    'vpn-btn-subs-sync',
+    'vpn-btn-subs-add',
+    'vpn-subs-auto-box',
+    'vpn-subs-status-chip',
+    'vpn-subs-cells-chip',
+    'vpn-btn-subs-use-auto',
+    'vpn-subs-quota-text',
+    'vpn-subs-reset-day',
+    'vpn-subs-expiry',
+    'vpn-subs-quota-track',
+    'vpn-subs-quota-fill',
+    'vpn-btn-sub-copy-clash',
+    'vpn-btn-sub-copy-shadowrocket',
+    'vpn-btn-sub-copy-v2ray',
+    'vpn-btn-sub-copy-singbox',
+    'vpn-subs-add-bar',
+    'vpn-subs-add-name',
+    'vpn-subs-add-url',
+    'vpn-subs-add-confirm',
+    'vpn-subs-add-cancel',
+    'vpn-subs-custom-count',
+    'vpn-subs-custom-list',
+    'vpn-subs-custom-empty',
   ]) {
     assert.ok(homeHtml.includes(`id="${reqId}"`), `Home panel missing #${reqId}`);
   }
+  const subsCardHtml = homeHtml.slice(homeHtml.indexOf('id="vpn-subs-card"'));
+  assert.doesNotMatch(subsCardHtml, /type="checkbox"/i, 'Subscriptions card HTML must contain ZERO raw HTML checkboxes');
 
   // Connections panel: Clash Verge Live Connections table + Admin-only zone-grouped Multi-Entry + Active Exit Paths.
   const connHtml = slicePanelHtml(meta.sec, 'vpn-panel-connections', 'id="vpn-panel-rules"');
@@ -1227,7 +1254,9 @@ function createHarness(opts = {}) {
       id === 'vpn-grant-drawer-close' ||
       id === 'vpn-grant-drawer-reset-traffic' ||
       id === 'vpn-grant-drawer-cancel' ||
-      id === 'vpn-grant-drawer-save'
+      id === 'vpn-grant-drawer-save' ||
+      id === 'vpn-subs-add-confirm' ||
+      id === 'vpn-subs-add-cancel'
     ) {
       tag = 'button';
     } else if (
@@ -1261,6 +1290,8 @@ function createHarness(opts = {}) {
       id === 'vpn-tun-mtu' ||
       id === 'vpn-site-add-name' ||
       id === 'vpn-site-add-url' ||
+      id === 'vpn-subs-add-name' ||
+      id === 'vpn-subs-add-url' ||
       id === 'vpn-group-search' ||
       id === 'vpn-conn-search' ||
       id === 'vpn-rule-search' ||
@@ -1312,6 +1343,8 @@ function createHarness(opts = {}) {
       id === 'vpn-home-entry-loads' ||
       id === 'vpn-conn-entries-card' ||
       id === 'vpn-site-add-bar' ||
+      id === 'vpn-subs-add-bar' ||
+      id === 'vpn-subs-quota-track' ||
       id === 'vpn-ip-asn' ||
       id === 'vpn-rule-add-bar' ||
       id === 'vpn-rules-subpanel-providers' ||
@@ -6194,6 +6227,170 @@ async function checkV72DesktopCodexAuditFixes() {
   assert.equal(h.clock.activeCount(), 0);
 }
 
+async function checkDesktopSubscriptionsAndProfilesManager() {
+  // Pure URL validation & subscription summary extraction
+  assert.equal(
+    vpnMod.validateSubscriptionProfileUrl('https://sub.example.com/clash?token=xyz'),
+    'https://sub.example.com/clash?token=xyz',
+  );
+  assert.equal(vpnMod.validateSubscriptionProfileUrl('ftp://bad.example.com/sub'), null);
+  assert.equal(vpnMod.validateSubscriptionProfileUrl('https://bad.example.com/has space'), null);
+
+  const nowMs = 1_798_000_000_000;
+  const activeSum = vpnMod.extractSubscriptionSummary({
+    cells: [{ id: 'c1', enabled: true }, { id: 'c2', enabled: false }],
+    subscription: {
+      suspended: false,
+      traffic_used_bytes: 25 * vpnMod.BYTES_PER_GB,
+      traffic_quota_bytes: 100 * vpnMod.BYTES_PER_GB,
+      traffic_reset_day: 10,
+      expires_at_ms: nowMs + 86400_000,
+      sub_urls: {
+        clash: 'https://sub.mesh.test/u1?format=clash',
+        shadowrocket: 'https://sub.mesh.test/u1?format=shadowrocket',
+        v2ray: 'https://sub.mesh.test/u1?format=v2ray',
+        singbox: 'https://sub.mesh.test/u1?format=singbox',
+      },
+    },
+  }, nowMs);
+  assert.equal(activeSum.status, 'active');
+  assert.equal(activeSum.cellCount, 1);
+  assert.equal(activeSum.quotaPct, 25);
+  assert.equal(activeSum.resetDay, 10);
+  assert.equal(activeSum.subUrls.clash, 'https://sub.mesh.test/u1?format=clash');
+
+  assert.equal(
+    vpnMod.extractSubscriptionSummary({ subscription: { suspended: true, sub_urls: {} } }, nowMs).status,
+    'suspended',
+  );
+  assert.equal(
+    vpnMod.extractSubscriptionSummary({ subscription: { expires_at_ms: nowMs - 1000, sub_urls: {} } }, nowMs).status,
+    'expired',
+  );
+
+  // Runtime test with Clash Verge custom subscription switching & multi-format link copy
+  let topologyCalls = 0;
+  const h = createHarness({
+    startMs: nowMs,
+    invoke: async (cmd) => {
+      if (cmd === 'cmd_vpn_topology') {
+        topologyCalls += 1;
+        return defaultTopology({
+          cells: [
+            { id: 'cell-1', line_id: 'l1', exit_id: 'e1', enabled: true },
+            { id: 'cell-2', line_id: 'l1', exit_id: 'e2', enabled: true },
+          ],
+          subscription: {
+            user_id: 'u1',
+            suspended: false,
+            traffic_used_bytes: 40 * vpnMod.BYTES_PER_GB,
+            traffic_quota_bytes: 100 * vpnMod.BYTES_PER_GB,
+            traffic_reset_day: 12,
+            expires_at_ms: nowMs + 10 * 86400_000,
+            sub_urls: {
+              clash: 'https://sub.mesh.test/tok?format=clash',
+              shadowrocket: 'https://sub.mesh.test/tok?format=shadowrocket',
+              v2ray: 'https://sub.mesh.test/tok?format=v2ray',
+              singbox: 'https://sub.mesh.test/tok?format=singbox',
+            },
+          },
+        });
+      }
+      if (cmd === 'cmd_vpn_status') {
+        return { running: true, gateway_mode: 'proxy', route_mode: 'rule', listen_addr: '127.0.0.1:7890', active_paths: [] };
+      }
+      if (cmd === 'cmd_vpn_templates') return { templates: [] };
+      if (cmd === 'cmd_vpn_template_get') return sampleServerXboardTemplate();
+      return {};
+    },
+  });
+
+  h.setView('vpn');
+  await flushMicrotasks();
+
+  // Verify Auto-Synced Admin Subscription renders quota, reset day, cells, and copy buttons
+  assert.equal(h.byId.get('vpn-subs-status-chip').textContent, 'Active');
+  assert.equal(h.byId.get('vpn-subs-cells-chip').textContent, '2 cells');
+  assert.ok(h.byId.get('vpn-subs-quota-text').textContent.includes('40.0 GB / 100.0 GB'));
+  assert.equal(h.byId.get('vpn-subs-quota-track').hidden, false);
+  assert.equal(h.byId.get('vpn-subs-reset-day').textContent, 'Resets day 12');
+  assert.equal(h.byId.get('vpn-btn-sub-copy-clash').disabled, false);
+
+  // Copy Clash & sing-box subscription URLs
+  h.byId.get('vpn-btn-sub-copy-clash').click();
+  await flushMicrotasks();
+  assert.equal(h.copiedTexts[h.copiedTexts.length - 1], 'https://sub.mesh.test/tok?format=clash');
+  assert.equal(h.byId.get('vpn-btn-sub-copy-clash').textContent, 'Copied');
+  assert.equal(h.api.hasActiveTimer(), true);
+  h.clock.advance(2000);
+  assert.equal(h.byId.get('vpn-btn-sub-copy-clash').textContent, 'Clash');
+
+  h.byId.get('vpn-btn-sub-copy-singbox').click();
+  await flushMicrotasks();
+  assert.equal(h.copiedTexts[h.copiedTexts.length - 1], 'https://sub.mesh.test/tok?format=singbox');
+
+  // Sync Now triggers topology refresh
+  const callsBeforeSync = topologyCalls;
+  h.byId.get('vpn-btn-subs-sync').click();
+  await flushMicrotasks();
+  assert.ok(topologyCalls > callsBeforeSync, 'Sync Now must refresh topology/subscription');
+
+  // Add custom external subscription (reject invalid URL first, then accept valid HTTPS URL)
+  h.byId.get('vpn-btn-subs-add').click();
+  assert.equal(h.byId.get('vpn-subs-add-bar').hidden, false);
+  h.byId.get('vpn-subs-add-name').value = 'Airport Backup';
+  h.byId.get('vpn-subs-add-url').value = 'ftp://not-allowed';
+  h.byId.get('vpn-subs-add-confirm').click();
+  assert.equal(h.api.getState().subCustomProfiles.length, 0);
+
+  h.byId.get('vpn-subs-add-url').value = 'https://airport.example.com/sub?token=abc';
+  h.byId.get('vpn-subs-add-confirm').click();
+  assert.equal(h.api.getState().subCustomProfiles.length, 1);
+  assert.equal(h.byId.get('vpn-subs-add-bar').hidden, true);
+  assert.equal(h.byId.get('vpn-subs-custom-count').textContent, '1');
+  assert.equal(h.byId.get('vpn-subs-custom-empty').hidden, true);
+
+  // Verify custom profile row uses styled role="switch" (zero raw checkbox inputs)
+  const customList = h.byId.get('vpn-subs-custom-list');
+  const rawCheckboxes = findElements(customList, (el) => el.tagName === 'INPUT' && el.type === 'checkbox');
+  assert.equal(rawCheckboxes.length, 0, 'Custom subscription rows must render zero raw checkboxes');
+  const switchBtn = findElements(customList, (el) => el.getAttribute('role') === 'switch')[0];
+  assert.ok(switchBtn, 'Custom subscription row must include a role="switch" toggle');
+  assert.equal(switchBtn.getAttribute('aria-checked'), 'true');
+
+  // Switch active profile to custom external subscription
+  const useBtn = findElements(customList, (el) => Boolean(el.dataset.vpnSubUse))[0];
+  useBtn.click();
+  const addedId = h.api.getState().subCustomProfiles[0].id;
+  assert.equal(h.api.getState().subActiveProfileId, addedId);
+  assert.equal(h.byId.get('vpn-subs-active-chip').textContent, 'Airport Backup');
+  assert.equal(h.byId.get('vpn-btn-subs-use-auto').disabled, false);
+
+  // Refresh custom profile updates timestamp
+  const refBtn = findElements(h.byId.get('vpn-subs-custom-list'), (el) => Boolean(el.dataset.vpnSubRefresh))[0];
+  h.clock.advance(5000);
+  refBtn.click();
+  await flushMicrotasks();
+  assert.equal(h.api.getState().subCustomProfiles[0].updated_at_ms, h.clock.now());
+
+  // Disabling the currently active custom profile cleanly reverts active profile to 'auto'
+  const switchBtn2 = findElements(h.byId.get('vpn-subs-custom-list'), (el) => el.getAttribute('role') === 'switch')[0];
+  switchBtn2.click();
+  assert.equal(h.api.getState().subCustomProfiles[0].enabled, false);
+  assert.equal(h.api.getState().subActiveProfileId, 'auto');
+  assert.equal(h.byId.get('vpn-subs-active-chip').textContent, 'Admin Assigned (Auto)');
+
+  // Remove custom profile
+  const delBtn = findElements(h.byId.get('vpn-subs-custom-list'), (el) => Boolean(el.dataset.vpnSubRemove))[0];
+  delBtn.click();
+  assert.equal(h.api.getState().subCustomProfiles.length, 0);
+  assert.equal(h.byId.get('vpn-subs-custom-empty').hidden, false);
+
+  // Leaving view cleans up all timers cleanly
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -6217,6 +6414,7 @@ async function main() {
   await checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit();
   await checkAdminGrantsAndTransitAppleNativeRedesign();
   await checkV72DesktopCodexAuditFixes();
+  await checkDesktopSubscriptionsAndProfilesManager();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

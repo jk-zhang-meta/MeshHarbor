@@ -45,6 +45,8 @@ pub use crate::sshcmd::ssh_sessions;
 pub mod update;
 /// Unified Smart Mesh VPN & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
 pub mod vpncmd;
+/// Zero-dependency interactive router & Smart VPN terminal menu (`mh router`, `mh menu`, `mh vpn menu`).
+pub mod routermenu;
 
 pub use tunnel_core::forward as core_forward;
 pub use tunnel_core::{auth, mux, policy, signaling, socks5, transport, udp};

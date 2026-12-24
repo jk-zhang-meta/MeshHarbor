@@ -253,6 +253,8 @@ pub enum VpnAction {
         #[arg(long)]
         json: bool,
     },
+    /// Interactive zero-dependency router & Smart VPN management menu (`mh vpn menu`).
+    Menu(crate::routermenu::RouterMenuArgs),
     /// Emit raw `LocalVpnStatus` JSON (shorthand for `mh vpn status --json`).
     Json,
 }
@@ -524,6 +526,7 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
             let status = localclient::vpn_status_raw().await?;
             print_vpn_status(&status, json)
         }
+        VpnAction::Menu(args) => crate::routermenu::run(args).await,
         VpnAction::Json => {
             let status = localclient::vpn_status_raw().await?;
             print_vpn_status(&status, true)
@@ -825,7 +828,7 @@ pub fn normalize_close_connection_id(id: Option<&str>) -> Result<Option<String>>
     }
 }
 
-async fn vpn_sync_core_raw() -> Result<LocalVpnStatus> {
+pub(crate) async fn vpn_sync_core_raw() -> Result<LocalVpnStatus> {
     let mut client = tunnel_core::localapi::connect()
         .await
         .map_err(localclient::daemon_err)?;

@@ -39,6 +39,27 @@ pub const MIN_NODE_MONTHLY_QUOTA_BYTES: u64 = 1_048_576; // 1 MiB
 pub const DEFAULT_NODE_SOFT_LIMIT_PCT: u8 = 80;
 pub const DEFAULT_NODE_HARD_LIMIT_PCT: u8 = 95;
 
+// ── Unified Ingress × Exit Matrix & Multi-Format Subscription constants ───────
+pub const VPN_TRAFFIC_CLASS_INTERACTIVE: &str = "interactive";
+pub const VPN_TRAFFIC_CLASS_BULK: &str = "bulk";
+pub const VPN_TRAFFIC_CLASS_REALTIME_UDP: &str = "realtime_udp";
+pub const DEFAULT_MULTIPLIER_PPM: u32 = 1_000_000;
+pub const MAX_MULTIPLIER_PPM: u32 = 100_000_000;
+/// Maximum verified exit-IP observation TTL: strictly 5 minutes (never extended by heartbeats).
+pub const MAX_EXIT_OBSERVATION_TTL_SECS: i64 = 300;
+/// Maximum number of user-imported Clash Verge custom subscription profiles.
+pub const MAX_CUSTOM_SUBSCRIPTIONS: usize = 64;
+/// Sentinel profile ID selecting the Admin-Assigned Auto-Synced Subscription.
+pub const AUTO_SUBSCRIPTION_PROFILE_ID: &str = "auto";
+
+fn default_multiplier_ppm() -> u32 {
+    DEFAULT_MULTIPLIER_PPM
+}
+
+fn default_traffic_class() -> String {
+    VPN_TRAFFIC_CLASS_INTERACTIVE.to_string()
+}
+
 fn default_traffic_reset_day() -> u8 {
     DEFAULT_TRAFFIC_RESET_DAY
 }
@@ -436,6 +457,291 @@ impl VpnNodeCarrierUsageDoc {
     pub const COLLECTION: &'static str = "vpn_node_usage";
 }
 
+// ── Unified Ingress × Exit Matrix, Permission Groups & Subscriptions ────────
+
+/// Public ingress line entry (`vpn_lines`, unique `(tenant_id, name)`).
+///
+/// Represents one stable public ingress endpoint (NO intermediate hops!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnLine {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub ingress_node_id: ObjectId,
+    pub name: String,
+    pub public_host: String,
+    /// Fixed-point default billing multiplier in parts-per-million (`1_000_000` = `1.0x`).
+    #[serde(default = "default_multiplier_ppm")]
+    pub default_multiplier_ppm: u32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnLine {
+    pub const COLLECTION: &'static str = "vpn_lines";
+}
+
+/// Logical VPN exit endpoint (`vpn_exits`, unique `(tenant_id, node_id)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnExit {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub node_id: ObjectId,
+    pub display_name: String,
+    pub city: String,
+    pub country: String,
+    pub region: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnExit {
+    pub const COLLECTION: &'static str = "vpn_exits";
+}
+
+/// Explicit `(line_id, exit_id)` matrix cell (`vpn_cells`, unique `(tenant_id, line_id, exit_id)`
+/// and unique `(tenant_id, line_id, public_port)`).
+///
+/// Invariant: represents ONE explicit `(line_id, exit_id)` cell with ZERO intermediate hops.
+/// Every third-party protocol endpoint binds unambiguously to one cell via `(line.public_host, public_port)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnCell {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub line_id: ObjectId,
+    pub exit_id: ObjectId,
+    /// Traffic class intent passed down to HarborFabric: `"interactive" | "bulk" | "realtime_udp"`.
+    #[serde(default = "default_traffic_class")]
+    pub traffic_class: String,
+    /// Fixed-point billing multiplier in parts-per-million (`1_000_000` = `1.0x`).
+    #[serde(default = "default_multiplier_ppm")]
+    pub multiplier_ppm: u32,
+    /// Monotonic rate revision stamped onto usage events to preserve historical rates.
+    #[serde(default)]
+    pub rate_rev: u64,
+    /// Enabled client protocols on this cell (`"ss2022"`, `"vless-reality"`, `"vless-reality-vision"`).
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    /// Stable public TCP/UDP port on `line.public_host` exclusively owned by this cell.
+    pub public_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss2022_server_psk_b64: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnCell {
+    pub const COLLECTION: &'static str = "vpn_cells";
+}
+
+/// Explicit permission group granting an ordered set of matrix cells (`vpn_groups`,
+/// unique `(tenant_id, name)`).
+///
+/// Invariant: grants EXPLICIT `ordered_cell_ids` — NEVER a Cartesian product of lines × exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnPermissionGroup {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ordered_cell_ids: Vec<ObjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_traffic_quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed_limit_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_device_limit: Option<u32>,
+    #[serde(default = "default_traffic_reset_day")]
+    pub default_reset_day: u8,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnPermissionGroup {
+    pub const COLLECTION: &'static str = "vpn_groups";
+}
+
+/// Per-user VPN subscription with stable non-rotating protocol credentials (`vpn_subscriptions`,
+/// unique `(tenant_id, user_id)` and unique `token_digest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnSubscription {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub user_id: ObjectId,
+    #[serde(default)]
+    pub label: String,
+    /// Lowercase SHA-256 hex digest of the opaque subscription token.
+    pub token_digest: String,
+    /// Authenticated ciphertext (`enc:v1:...`, encrypted with tenant secret) or masked preview
+    /// so admins and the subscriber can display/copy the subscription URL without storing raw plaintext.
+    pub token_ciphertext_or_preview: String,
+    #[serde(default)]
+    pub group_ids: Vec<ObjectId>,
+    #[serde(default)]
+    pub extra_cell_ids: Vec<ObjectId>,
+    /// Stable non-rotating UUID for VLESS/Reality/Vision (independent of daily MeshHarbor tokens).
+    pub protocol_uuid: String,
+    /// Stable non-rotating 32-byte base64 user PSK for SS2022 (`2022-blake3-aes-256-gcm`).
+    pub ss2022_user_psk_b64: String,
+    /// Optional SHA-256 hex digest of a mirrored Xboard subscription token for zero-downtime URL continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_xboard_token_digest: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnSubscription {
+    pub const COLLECTION: &'static str = "vpn_subscriptions";
+}
+
+/// Idempotent exit-attributed usage accounting event (`vpn_usage_events`,
+/// unique `(exit_id, writer_epoch, seq)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnUsageEvent {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub exit_id: ObjectId,
+    pub writer_epoch: u64,
+    pub seq: u64,
+    pub user_id: ObjectId,
+    pub cell_id: ObjectId,
+    pub period_ym: String,
+    pub rate_rev: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub multiplier_ppm: u32,
+    pub billed_bytes: u64,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl VpnUsageEvent {
+    pub const COLLECTION: &'static str = "vpn_usage_events";
+}
+
+/// Verified outbound exit-IP observation (`vpn_exit_observations`,
+/// unique `(tenant_id, exit_id, address_family)`).
+///
+/// Invariant: `expires_at` is strictly `<= observed_at + 5 min` (`MAX_EXIT_OBSERVATION_TTL_SECS`)
+/// and is NEVER extended by heartbeats. Expired or missing observations keep exits ungrouped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnExitObservation {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub exit_id: ObjectId,
+    pub routing_rev: u64,
+    /// `"ipv4"` | `"ipv6"`.
+    pub address_family: String,
+    pub observed_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_proof: Option<String>,
+    pub observed_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl VpnExitObservation {
+    pub const COLLECTION: &'static str = "vpn_exit_observations";
+
+    /// Clamp an observation's expiry strictly to `<= observed_at + 5 min` (never negative or extended).
+    pub fn clamped_expires_at(
+        observed_at: DateTime<Utc>,
+        requested_expires_at: Option<DateTime<Utc>>,
+    ) -> DateTime<Utc> {
+        let max_expiry = observed_at + chrono::Duration::seconds(MAX_EXIT_OBSERVATION_TTL_SECS);
+        match requested_expires_at {
+            Some(req) if req < observed_at => observed_at,
+            Some(req) if req < max_expiry => req,
+            _ => max_expiry,
+        }
+    }
+
+    /// True strictly when `now` is within the verified non-extended 5-minute window.
+    pub fn is_fresh_at(&self, now: DateTime<Utc>) -> bool {
+        if self.observed_ip.trim().is_empty() {
+            return false;
+        }
+        let max_expiry =
+            self.observed_at + chrono::Duration::seconds(MAX_EXIT_OBSERVATION_TTL_SECS);
+        let effective_expiry = self.expires_at.min(max_expiry);
+        now <= effective_expiry
+            && effective_expiry >= self.observed_at
+            && now >= self.observed_at - chrono::Duration::seconds(30)
+    }
+}
+
+/// One user-imported custom external subscription profile (Clash Verge parity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnCustomSubscriptionProfile {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Persisted per-user Clash Verge subscription profile list & active selection
+/// (`vpn_user_subscription_prefs`, unique `(tenant_id, user_id)`).
+///
+/// Separated from `vpn_user_profiles` so custom subscription edits never race with
+/// routing-rule saves. `active_subscription_id == None` or `Some("auto")` selects the
+/// Admin-Assigned Auto-Synced Subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnUserSubscriptionPrefs {
+    #[serde(rename = "_id", alias = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+    pub tenant_id: ObjectId,
+    pub user_id: ObjectId,
+    #[serde(default)]
+    pub custom_subscriptions: Vec<VpnCustomSubscriptionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_subscription_id: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl VpnUserSubscriptionPrefs {
+    pub const COLLECTION: &'static str = "vpn_user_subscription_prefs";
+
+    pub fn default_for(tenant_id: ObjectId, user_id: ObjectId) -> Self {
+        Self {
+            id: None,
+            tenant_id,
+            user_id,
+            custom_subscriptions: Vec::new(),
+            active_subscription_id: Some(AUTO_SUBSCRIPTION_PROFILE_ID.to_string()),
+            revision: 0,
+            updated_at: meshharbor_id::now_ms_truncated(),
+        }
+    }
+}
+
 /// Validate built-in template preset (`"xboard"` | `"none"`), normalizing legacy aliases
 /// (`"full"` | `"essential"` → `"xboard"`, `"minimal"` → `"none"`).
 pub fn validate_template_preset(raw: &str) -> Result<String, String> {
@@ -598,6 +904,152 @@ pub fn validate_traffic_reset_day(day: u8) -> Result<u8, String> {
     Ok(day)
 }
 
+/// Validate matrix cell traffic class (`"interactive" | "bulk" | "realtime_udp"`).
+pub fn validate_vpn_traffic_class(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        VPN_TRAFFIC_CLASS_INTERACTIVE | VPN_TRAFFIC_CLASS_BULK | VPN_TRAFFIC_CLASS_REALTIME_UDP => {
+            Ok(trimmed)
+        }
+        "realtime-udp" | "realtimeudp" => Ok(VPN_TRAFFIC_CLASS_REALTIME_UDP.to_string()),
+        _ => Err(format!(
+            "unsupported traffic_class {raw:?}; expected interactive, bulk, or realtime_udp"
+        )),
+    }
+}
+
+/// Validate matrix cell subscription protocol (`"ss2022" | "vless-reality" | "vless-reality-vision"`).
+pub fn validate_matrix_protocol(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "ss2022" => Ok("ss2022".to_string()),
+        "vless-reality" | "vless_reality" => Ok("vless-reality".to_string()),
+        "vless-reality-vision" | "vless_reality_vision" | "vless-vision" => {
+            Ok("vless-reality-vision".to_string())
+        }
+        _ => Err(format!(
+            "unsupported matrix protocol {raw:?}; expected ss2022, vless-reality, or vless-reality-vision"
+        )),
+    }
+}
+
+/// Validate fixed-point parts-per-million billing multiplier (`0..=100_000_000`).
+pub fn validate_multiplier_ppm(ppm: u32) -> Result<u32, String> {
+    if ppm > MAX_MULTIPLIER_PPM {
+        return Err(format!(
+            "multiplier_ppm must be in 0..={MAX_MULTIPLIER_PPM} (0.0x..=100.0x)"
+        ));
+    }
+    Ok(ppm)
+}
+
+/// Compute exact integer fixed-point billed bytes from directional bytes and `multiplier_ppm`
+/// (`1_000_000` = `1.0x`), using round-half-up in `u128` with saturating `u64` output.
+pub fn compute_billed_bytes_ppm(up_bytes: u64, down_bytes: u64, multiplier_ppm: u32) -> u64 {
+    let raw = u128::from(up_bytes).saturating_add(u128::from(down_bytes));
+    if raw == 0 || multiplier_ppm == 0 {
+        return 0;
+    }
+    let ppm = u128::from(multiplier_ppm.min(MAX_MULTIPLIER_PPM));
+    let billed = raw
+        .saturating_mul(ppm)
+        .saturating_add(500_000)
+        / 1_000_000;
+    u64::try_from(billed).unwrap_or(u64::MAX)
+}
+
+/// Validate observation address family (`"ipv4" | "ipv6"`).
+pub fn validate_address_family(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "ipv4" | "v4" | "4" => Ok("ipv4".to_string()),
+        "ipv6" | "v6" | "6" => Ok("ipv6".to_string()),
+        _ => Err(format!(
+            "unsupported address_family {raw:?}; expected ipv4 or ipv6"
+        )),
+    }
+}
+
+/// Validate a custom subscription URL (`http://` or `https://`, bounded length, no whitespace/control chars).
+pub fn validate_custom_subscription_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("subscription url must be 1..=2048 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("subscription url cannot contain whitespace or control characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err("subscription url must start with https:// or http://".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a user's Clash Verge custom subscription list and active subscription ID.
+pub fn validate_custom_subscriptions(
+    profiles: &[VpnCustomSubscriptionProfile],
+    active_subscription_id: Option<&str>,
+) -> Result<(Vec<VpnCustomSubscriptionProfile>, Option<String>), String> {
+    if profiles.len() > MAX_CUSTOM_SUBSCRIPTIONS {
+        return Err(format!(
+            "custom_subscriptions exceeds maximum count of {MAX_CUSTOM_SUBSCRIPTIONS}"
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(profiles.len());
+    let mut out = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let id = p.id.trim();
+        if id.is_empty() || id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!("invalid custom subscription id {id:?}"));
+        }
+        if id.eq_ignore_ascii_case(AUTO_SUBSCRIPTION_PROFILE_ID) {
+            return Err(format!(
+                "custom subscription id {AUTO_SUBSCRIPTION_PROFILE_ID:?} is reserved for the admin-assigned auto-synced subscription"
+            ));
+        }
+        if !seen.insert(id.to_string()) {
+            return Err(format!("duplicate custom subscription id {id:?}"));
+        }
+        let name = p.name.trim();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err(format!("invalid custom subscription name for {id:?}"));
+        }
+        let url = validate_custom_subscription_url(&p.url)?;
+        out.push(VpnCustomSubscriptionProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            url,
+            updated_at_ms: p.updated_at_ms.max(0),
+            enabled: p.enabled,
+        });
+    }
+    let normalized_active = match active_subscription_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case(AUTO_SUBSCRIPTION_PROFILE_ID) => {
+            Some(AUTO_SUBSCRIPTION_PROFILE_ID.to_string())
+        }
+        Some(other) => {
+            let matched = out.iter().find(|p| p.id == other);
+            match matched {
+                Some(p) if p.enabled => Some(other.to_string()),
+                Some(_) => {
+                    return Err(format!(
+                        "active_subscription_id {other:?} references a disabled custom subscription"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "active_subscription_id {other:?} does not match 'auto' or any configured custom subscription"
+                    ));
+                }
+            }
+        }
+    };
+    Ok((out, normalized_active))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,5 +1115,104 @@ mod tests {
             Ok("disable")
         );
         assert!(validate_ipv6_policy("ipv9").is_err());
+    }
+
+    #[test]
+    fn matrix_validators_and_fixed_point_billing_are_exact() {
+        assert_eq!(
+            validate_vpn_traffic_class("INTERACTIVE").as_deref(),
+            Ok("interactive")
+        );
+        assert_eq!(validate_vpn_traffic_class("bulk").as_deref(), Ok("bulk"));
+        assert_eq!(
+            validate_vpn_traffic_class("realtime-udp").as_deref(),
+            Ok("realtime_udp")
+        );
+        assert!(validate_vpn_traffic_class("p2p").is_err());
+
+        assert_eq!(validate_matrix_protocol("ss2022").as_deref(), Ok("ss2022"));
+        assert_eq!(
+            validate_matrix_protocol("vless_reality").as_deref(),
+            Ok("vless-reality")
+        );
+        assert_eq!(
+            validate_matrix_protocol("vless-reality-vision").as_deref(),
+            Ok("vless-reality-vision")
+        );
+        assert!(validate_matrix_protocol("vmess").is_err());
+
+        assert_eq!(validate_multiplier_ppm(1_000_000), Ok(1_000_000));
+        assert!(validate_multiplier_ppm(MAX_MULTIPLIER_PPM + 1).is_err());
+
+        // 1.0x exact
+        assert_eq!(compute_billed_bytes_ppm(100, 250, 1_000_000), 350);
+        // 1.5x exact (1000 * 1.5 = 1500)
+        assert_eq!(compute_billed_bytes_ppm(400, 600, 1_500_000), 1500);
+        // 0.0x free line
+        assert_eq!(compute_billed_bytes_ppm(999_999, 888_888, 0), 0);
+        // 3.0x IPLC line
+        assert_eq!(compute_billed_bytes_ppm(1024, 2048, 3_000_000), 9216);
+    }
+
+    #[test]
+    fn exit_observation_enforces_strict_five_minute_ttl() {
+        let base = Utc::now();
+        let requested_too_long = base + chrono::Duration::hours(2);
+        let clamped = VpnExitObservation::clamped_expires_at(base, Some(requested_too_long));
+        assert_eq!(
+            clamped,
+            base + chrono::Duration::seconds(MAX_EXIT_OBSERVATION_TTL_SECS)
+        );
+
+        let obs = VpnExitObservation {
+            id: None,
+            tenant_id: ObjectId::new(),
+            exit_id: ObjectId::new(),
+            routing_rev: 1,
+            address_family: "ipv4".to_string(),
+            observed_ip: "203.0.113.10".to_string(),
+            observer_proof: Some("sig".to_string()),
+            observed_at: base,
+            // Even if tampered with a longer expires_at, is_fresh_at caps strictly at +5 min!
+            expires_at: base + chrono::Duration::hours(1),
+        };
+        assert!(obs.is_fresh_at(base + chrono::Duration::seconds(299)));
+        assert!(obs.is_fresh_at(base + chrono::Duration::seconds(300)));
+        assert!(!obs.is_fresh_at(base + chrono::Duration::seconds(301)));
+    }
+
+    #[test]
+    fn validate_custom_subscriptions_guards_auto_and_urls() {
+        let valid = vec![VpnCustomSubscriptionProfile {
+            id: "work-1".to_string(),
+            name: "Work Provider".to_string(),
+            url: "https://example.com/sub/abc".to_string(),
+            updated_at_ms: 1_700_000_000_000,
+            enabled: true,
+        }];
+        let (list, active) = validate_custom_subscriptions(&valid, Some("work-1")).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(active.as_deref(), Some("work-1"));
+
+        let (_, active_auto) = validate_custom_subscriptions(&valid, Some("auto")).unwrap();
+        assert_eq!(active_auto.as_deref(), Some("auto"));
+
+        let reserved = vec![VpnCustomSubscriptionProfile {
+            id: "auto".to_string(),
+            name: "Bad".to_string(),
+            url: "https://example.com/sub".to_string(),
+            updated_at_ms: 0,
+            enabled: true,
+        }];
+        assert!(validate_custom_subscriptions(&reserved, None).is_err());
+
+        let bad_url = vec![VpnCustomSubscriptionProfile {
+            id: "p1".to_string(),
+            name: "Bad URL".to_string(),
+            url: "file:///etc/passwd".to_string(),
+            updated_at_ms: 0,
+            enabled: true,
+        }];
+        assert!(validate_custom_subscriptions(&bad_url, None).is_err());
     }
 }

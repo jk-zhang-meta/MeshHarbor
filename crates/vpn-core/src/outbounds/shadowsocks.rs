@@ -43,6 +43,7 @@ pub(crate) const SIP022_HEADER_TYPE_CLIENT: u8 = 0x00;
 pub(crate) const SIP022_HEADER_TYPE_SERVER: u8 = 0x01;
 pub(crate) const SIP022_MAX_TIME_SKEW_SECS: i64 = 30;
 const SIP022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const SIP023_IDENTITY_SUBKEY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsCipherKind {
@@ -367,31 +368,95 @@ pub(crate) fn aes_ecb_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<
     }
 }
 
-/// Compute SIP022 16-byte Extensible Identity Header (EIH) for one `(iPSK, next_psk)` pair:
-/// `EIH = AES_ECB_encrypt(iPSK, BLAKE3(next_psk)[0..16] XOR mask16)`.
-pub fn encode_sip022_eih(ipsk: &[u8], next_psk: &[u8], mask16: &[u8; 16]) -> Result<[u8; 16]> {
+/// Derive the SIP023 TCP identity subkey from `(iPSK, salt)`:
+/// `identity_subkey = BLAKE3::derive_key("shadowsocks 2022 identity subkey", iPSK || salt)[..key_len]`.
+pub fn derive_sip023_identity_subkey(ipsk: &[u8], salt: &[u8]) -> Result<Vec<u8>> {
+    let key_len = ipsk.len();
+    if key_len != 16 && key_len != 32 {
+        bail!("invalid SIP023 iPSK length {key_len} (expected 16 or 32)");
+    }
+    if salt.len() != key_len {
+        bail!(
+            "SIP023 TCP salt length {} != iPSK length {key_len}",
+            salt.len()
+        );
+    }
+    let mut ikm = Vec::with_capacity(key_len * 2);
+    ikm.extend_from_slice(ipsk);
+    ikm.extend_from_slice(salt);
+    let derived = blake3::derive_key(SIP023_IDENTITY_SUBKEY_CONTEXT, &ikm);
+    Ok(derived[..key_len].to_vec())
+}
+
+/// Compute SIP023 **TCP** 16-byte Extensible Identity Header (EIH) for one `(iPSK, next_psk)` layer:
+/// 1. `identity_subkey = BLAKE3::derive_key("shadowsocks 2022 identity subkey", iPSK || salt)[..key_len]`
+/// 2. `EIH = AES_ECB_encrypt(identity_subkey, BLAKE3(next_psk)[0..16])` (NO XOR with salt!).
+pub fn encode_sip023_tcp_eih(ipsk: &[u8], next_psk: &[u8], req_salt: &[u8]) -> Result<[u8; 16]> {
+    let identity_subkey = derive_sip023_identity_subkey(ipsk, req_salt)?;
+    let hash = blake3::hash(next_psk);
+    let mut block = [0u8; 16];
+    block.copy_from_slice(&hash.as_bytes()[..16]);
+    aes_ecb_encrypt_block(&identity_subkey, &mut block)?;
+    Ok(block)
+}
+
+/// Decrypt a SIP023 **TCP** 16-byte EIH block with `server_ipsk` and full `req_salt`
+/// (`16` bytes for AES-128, `32` bytes for AES-256) to recover `BLAKE3(user_psk)[0..16]`.
+pub fn decode_sip023_tcp_eih(
+    server_ipsk: &[u8],
+    eih: &[u8; 16],
+    req_salt: &[u8],
+) -> Result<[u8; 16]> {
+    let identity_subkey = derive_sip023_identity_subkey(server_ipsk, req_salt)?;
+    let mut block = *eih;
+    aes_ecb_decrypt_block(&identity_subkey, &mut block)?;
+    Ok(block)
+}
+
+/// Compute SIP023 **UDP** 16-byte Extensible Identity Header (EIH) for one `(iPSK, next_psk)` layer:
+/// `EIH = AES_ECB_encrypt(iPSK, BLAKE3(next_psk)[0..16] XOR plain_packet_header)`
+/// where `plain_packet_header` is the 16-byte plaintext `session_id (8B) || packet_id (8B BE)`.
+pub fn encode_sip023_udp_eih(
+    ipsk: &[u8],
+    next_psk: &[u8],
+    plain_packet_header: &[u8; 16],
+) -> Result<[u8; 16]> {
     let hash = blake3::hash(next_psk);
     let mut block = [0u8; 16];
     for i in 0..16 {
-        block[i] = hash.as_bytes()[i] ^ mask16[i];
+        block[i] = hash.as_bytes()[i] ^ plain_packet_header[i];
     }
     aes_ecb_encrypt_block(ipsk, &mut block)?;
     Ok(block)
 }
 
-/// Decrypt a 16-byte SIP022 EIH block with `server_ipsk` and XOR with `mask16`
-/// to recover `BLAKE3(user_psk)[0..16]`.
+/// Decrypt a SIP023 **UDP** 16-byte EIH block with `server_ipsk` and XOR with the decrypted
+/// 16-byte `plain_packet_header` (`session_id || packet_id`) to recover `BLAKE3(user_psk)[0..16]`.
+pub fn decode_sip023_udp_eih(
+    server_ipsk: &[u8],
+    eih: &[u8; 16],
+    plain_packet_header: &[u8; 16],
+) -> Result<[u8; 16]> {
+    let mut block = *eih;
+    aes_ecb_decrypt_block(server_ipsk, &mut block)?;
+    for i in 0..16 {
+        block[i] ^= plain_packet_header[i];
+    }
+    Ok(block)
+}
+
+/// Legacy compatibility alias for [`encode_sip023_udp_eih`] (UDP ONLY — NEVER use for TCP!).
+pub fn encode_sip022_eih(ipsk: &[u8], next_psk: &[u8], mask16: &[u8; 16]) -> Result<[u8; 16]> {
+    encode_sip023_udp_eih(ipsk, next_psk, mask16)
+}
+
+/// Legacy compatibility alias for [`decode_sip023_udp_eih`] (UDP ONLY — NEVER use for TCP!).
 pub fn decode_sip022_eih(
     server_ipsk: &[u8],
     eih: &[u8; 16],
     mask16: &[u8; 16],
 ) -> Result<[u8; 16]> {
-    let mut block = *eih;
-    aes_ecb_decrypt_block(server_ipsk, &mut block)?;
-    for i in 0..16 {
-        block[i] ^= mask16[i];
-    }
-    Ok(block)
+    decode_sip023_udp_eih(server_ipsk, eih, mask16)
 }
 
 /// Shadowsocks Outbound supporting Classic AEAD and SIP022 (single-user & multi-user EIH).
@@ -442,6 +507,13 @@ impl ShadowsocksOutbound {
                 decoded_keys.push(raw);
             }
             let upsk = decoded_keys.pop().unwrap();
+            if !decoded_keys.is_empty()
+                && cipher == SsCipherKind::Blake3ChaCha20Poly13052022
+            {
+                bail!(
+                    "SIP023 multi-user EIH is only supported for AES-GCM 2022 ciphers, not '{cipher_name}'"
+                );
+            }
             (decoded_keys, upsk)
         } else {
             (Vec::new(), evp_bytes_to_key(password.as_bytes(), cipher.key_len()))
@@ -508,16 +580,16 @@ impl Outbound for ShadowsocksOutbound {
         init_wire.extend_from_slice(&req_salt);
 
         if self.cipher.is_2022() {
-            // Multi-user SIP022 Extensible Identity Headers (EIH) right after req_salt!
+            // Multi-user SIP023 TCP Extensible Identity Headers (EIH) right after req_salt:
+            // EIH_i = AES_ECB(BLAKE3_KDF("shadowsocks 2022 identity subkey", iPSK_i || req_salt)[..key_len], BLAKE3(next_psk)[0..16])
             if !self.identity_psks.is_empty() {
-                let salt16: [u8; 16] = req_salt[..16].try_into().unwrap();
                 for (idx, ipsk) in self.identity_psks.iter().enumerate() {
                     let next_psk = self
                         .identity_psks
                         .get(idx + 1)
                         .map(Vec::as_slice)
                         .unwrap_or(self.master_key.as_slice());
-                    let eih = encode_sip022_eih(ipsk, next_psk, &salt16)?;
+                    let eih = encode_sip023_tcp_eih(ipsk, next_psk, &req_salt)?;
                     init_wire.extend_from_slice(&eih);
                 }
             }
@@ -1048,7 +1120,7 @@ impl SsUdpSocket {
                         .get(idx + 1)
                         .map(Vec::as_slice)
                         .unwrap_or(self.master_key.as_slice());
-                    let eih = encode_sip022_eih(ipsk, next_psk, &plain_sep)?;
+                    let eih = encode_sip023_udp_eih(ipsk, next_psk, &plain_sep)?;
                     pkt.extend_from_slice(&eih);
                 }
                 pkt.extend_from_slice(&ct);
@@ -1350,6 +1422,221 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("replay"));
+    }
+
+    #[test]
+    fn sip023_tcp_and_udp_eih_aes128_and_aes256_reference_vectors() {
+        // Independent SIP023 reference verification for BOTH 2022-blake3-aes-128-gcm (16B)
+        // and 2022-blake3-aes-256-gcm (32B), proving TCP EIH != UDP EIH and exact compliance
+        // with Mihomo / sing-shadowsocks / shadowsocks-rust!
+        let ipsk_128: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let upsk_128: [u8; 16] = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        let salt_128: [u8; 16] = [
+            0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+            0xae, 0xaf,
+        ];
+
+        // Reference TCP EIH (AES-128):
+        // subkey = BLAKE3::derive_key("shadowsocks 2022 identity subkey", ipsk_128 || salt_128)[0..16]
+        // eih    = AES128_ECB(subkey, BLAKE3(upsk_128)[0..16])
+        let mut ikm_128 = Vec::with_capacity(32);
+        ikm_128.extend_from_slice(&ipsk_128);
+        ikm_128.extend_from_slice(&salt_128);
+        let expected_subkey_128 = blake3::derive_key("shadowsocks 2022 identity subkey", &ikm_128);
+        let upsk_hash_128 = blake3::hash(&upsk_128);
+        let mut expected_tcp_eih_128 = [0u8; 16];
+        expected_tcp_eih_128.copy_from_slice(&upsk_hash_128.as_bytes()[..16]);
+        Aes128::new_from_slice(&expected_subkey_128[..16])
+            .unwrap()
+            .encrypt_block(GenericArray::from_mut_slice(&mut expected_tcp_eih_128));
+
+        let tcp_eih_128 = encode_sip023_tcp_eih(&ipsk_128, &upsk_128, &salt_128).unwrap();
+        assert_eq!(tcp_eih_128, expected_tcp_eih_128);
+        let dec_tcp_128 = decode_sip023_tcp_eih(&ipsk_128, &tcp_eih_128, &salt_128).unwrap();
+        assert_eq!(dec_tcp_128, upsk_hash_128.as_bytes()[..16]);
+
+        // Reference UDP EIH (AES-128) using same 16 bytes as plain_packet_header:
+        // eih = AES128_ECB(ipsk_128, BLAKE3(upsk_128)[0..16] XOR plain_packet_header)
+        let udp_eih_128 = encode_sip023_udp_eih(&ipsk_128, &upsk_128, &salt_128).unwrap();
+        assert_ne!(
+            tcp_eih_128, udp_eih_128,
+            "SIP023 TCP EIH MUST differ from UDP EIH even for identical 16B salt/header"
+        );
+        let dec_udp_128 = decode_sip023_udp_eih(&ipsk_128, &udp_eih_128, &salt_128).unwrap();
+        assert_eq!(dec_udp_128, upsk_hash_128.as_bytes()[..16]);
+        // Must NOT decode TCP EIH with UDP decoder or vice-versa.
+        assert_ne!(
+            decode_sip023_udp_eih(&ipsk_128, &tcp_eih_128, &salt_128).unwrap(),
+            upsk_hash_128.as_bytes()[..16]
+        );
+        // Must NOT use the session subkey context for TCP EIH!
+        let wrong_session_subkey_128 =
+            blake3::derive_key("shadowsocks 2022 session subkey", &ikm_128);
+        let mut wrong_session_eih_128 = [0u8; 16];
+        wrong_session_eih_128.copy_from_slice(&upsk_hash_128.as_bytes()[..16]);
+        Aes128::new_from_slice(&wrong_session_subkey_128[..16])
+            .unwrap()
+            .encrypt_block(GenericArray::from_mut_slice(&mut wrong_session_eih_128));
+        assert_ne!(tcp_eih_128, wrong_session_eih_128);
+
+        // Reference TCP & UDP EIH (AES-256, 32B keys and 32B salt):
+        let ipsk_256 = [0xAAu8; 32];
+        let upsk_256 = [0x55u8; 32];
+        let salt_256: [u8; 32] = core::array::from_fn(|i| (0x30 + i) as u8);
+        let header_16: [u8; 16] = salt_256[..16].try_into().unwrap();
+
+        let mut ikm_256 = Vec::with_capacity(64);
+        ikm_256.extend_from_slice(&ipsk_256);
+        ikm_256.extend_from_slice(&salt_256);
+        let expected_subkey_256 = blake3::derive_key("shadowsocks 2022 identity subkey", &ikm_256);
+        let upsk_hash_256 = blake3::hash(&upsk_256);
+        let mut expected_tcp_eih_256 = [0u8; 16];
+        expected_tcp_eih_256.copy_from_slice(&upsk_hash_256.as_bytes()[..16]);
+        Aes256::new_from_slice(&expected_subkey_256)
+            .unwrap()
+            .encrypt_block(GenericArray::from_mut_slice(&mut expected_tcp_eih_256));
+
+        let tcp_eih_256 = encode_sip023_tcp_eih(&ipsk_256, &upsk_256, &salt_256).unwrap();
+        assert_eq!(tcp_eih_256, expected_tcp_eih_256);
+        let dec_tcp_256 = decode_sip023_tcp_eih(&ipsk_256, &tcp_eih_256, &salt_256).unwrap();
+        assert_eq!(dec_tcp_256, crate::flow_proto::compute_ss2022_eih_hash(&upsk_256));
+
+        let udp_eih_256 = encode_sip023_udp_eih(&ipsk_256, &upsk_256, &header_16).unwrap();
+        assert_ne!(
+            tcp_eih_256, udp_eih_256,
+            "SIP023 AES-256 TCP EIH MUST differ from UDP EIH"
+        );
+        let dec_udp_256 = decode_sip023_udp_eih(&ipsk_256, &udp_eih_256, &header_16).unwrap();
+        assert_eq!(dec_udp_256, crate::flow_proto::compute_ss2022_eih_hash(&upsk_256));
+
+        // Modifying byte 31 of the 32-byte salt MUST change AES-256 TCP EIH (proving full 32B salt is used!)
+        let mut salt_256_b = salt_256;
+        salt_256_b[31] ^= 0x01;
+        let tcp_eih_256_b = encode_sip023_tcp_eih(&ipsk_256, &upsk_256, &salt_256_b).unwrap();
+        assert_ne!(tcp_eih_256, tcp_eih_256_b);
+
+        // ChaCha20-2022 MUST reject multi-user EIH per SIP023.
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let chacha_multi = format!("{}:{}", b64.encode(ipsk_256), b64.encode(upsk_256));
+        assert!(
+            ShadowsocksOutbound::new(
+                "ss2022-chacha-multi".into(),
+                "127.0.0.1".into(),
+                8388,
+                "2022-blake3-chacha20-poly1305",
+                chacha_multi,
+                true,
+                Arc::new(NoopSocketBinder),
+                vec![],
+            )
+            .is_err()
+        );
+    }
+
+    async fn run_sip023_multi_user_tcp_reference_roundtrip(cipher_str: &str) {
+        let cipher = SsCipherKind::parse(cipher_str).unwrap();
+        let key_len = cipher.key_len();
+        let ipsk: Vec<u8> = (0..key_len).map(|i| 0x41u8.wrapping_add(i as u8)).collect();
+        let upsk: Vec<u8> = (0..key_len).map(|i| 0x91u8.wrapping_add(i as u8)).collect();
+        let expected_user_hash: [u8; 16] = blake3::hash(&upsk).as_bytes()[..16].try_into().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ipsk_srv = ipsk.clone();
+        let upsk_srv = upsk.clone();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req_salt = vec![0u8; cipher.salt_len()];
+            s.read_exact(&mut req_salt).await.unwrap();
+            let mut eih = [0u8; 16];
+            s.read_exact(&mut eih).await.unwrap();
+
+            // Independent SIP023 TCP EIH verification (matches sing-shadowsocks / Mihomo)
+            let mut ikm = Vec::with_capacity(ipsk_srv.len() + req_salt.len());
+            ikm.extend_from_slice(&ipsk_srv);
+            ikm.extend_from_slice(&req_salt);
+            let id_subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &ikm);
+            let mut plain_eih = eih;
+            aes_ecb_decrypt_block(&id_subkey[..key_len], &mut plain_eih).unwrap();
+            assert_eq!(plain_eih, expected_user_hash);
+
+            let rx_key = derive_subkey(cipher, &upsk_srv, &req_salt).unwrap();
+            let mut rx_nonce = [0u8; 12];
+            let mut enc_fixed = [0u8; 11 + AEAD_TAG_LEN];
+            s.read_exact(&mut enc_fixed).await.unwrap();
+            let fixed = aead_decrypt(cipher, &rx_key, &rx_nonce, &enc_fixed).unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+            let mut enc_var = vec![0u8; var_len + AEAD_TAG_LEN];
+            s.read_exact(&mut enc_var).await.unwrap();
+            let var = aead_decrypt(cipher, &rx_key, &rx_nonce, &enc_var).unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            let (dst, _) = TargetAddr::decode_socks5(&var).unwrap();
+            assert_eq!(dst, TargetAddr::Domain("sip023.interop.test".into(), 443));
+
+            let mut enc_len = [0u8; 2 + AEAD_TAG_LEN];
+            s.read_exact(&mut enc_len).await.unwrap();
+            let plen = aead_decrypt(cipher, &rx_key, &rx_nonce, &enc_len).unwrap();
+            increment_nonce_le(&mut rx_nonce);
+            let dlen = u16::from_be_bytes([plen[0], plen[1]]) as usize;
+            let mut enc_body = vec![0u8; dlen + AEAD_TAG_LEN];
+            s.read_exact(&mut enc_body).await.unwrap();
+            let body = aead_decrypt(cipher, &rx_key, &rx_nonce, &enc_body).unwrap();
+
+            let resp_salt = vec![0x7Cu8; cipher.salt_len()];
+            let tx_key = derive_subkey(cipher, &upsk_srv, &resp_salt).unwrap();
+            let mut tx_nonce = [0u8; 12];
+            let mut resp_fixed = Vec::new();
+            resp_fixed.push(SIP022_HEADER_TYPE_SERVER);
+            resp_fixed.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+            resp_fixed.extend_from_slice(&req_salt);
+            resp_fixed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            let enc_rf = aead_encrypt(cipher, &tx_key, &tx_nonce, &resp_fixed).unwrap();
+            increment_nonce_le(&mut tx_nonce);
+            let enc_init = aead_encrypt(cipher, &tx_key, &tx_nonce, &body).unwrap();
+            s.write_all(&resp_salt).await.unwrap();
+            s.write_all(&enc_rf).await.unwrap();
+            s.write_all(&enc_init).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let pw = format!("{}:{}", b64.encode(&ipsk), b64.encode(&upsk));
+        let ob = ShadowsocksOutbound::new(
+            format!("ss2022-{cipher_str}"),
+            "127.0.0.1".into(),
+            addr.port(),
+            cipher_str,
+            pw,
+            true,
+            Arc::new(NoopSocketBinder),
+            vec![],
+        )
+        .unwrap();
+
+        let mut stream = ob
+            .dial_tcp(&TargetAddr::Domain("sip023.interop.test".into(), 443))
+            .await
+            .unwrap();
+        stream.write_all(b"sip023-interop-ok").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = [0u8; 17];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"sip023-interop-ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_sip023_multi_user_aes128_and_aes256_tcp_interop() {
+        run_sip023_multi_user_tcp_reference_roundtrip("2022-blake3-aes-128-gcm").await;
+        run_sip023_multi_user_tcp_reference_roundtrip("2022-blake3-aes-256-gcm").await;
     }
 
     #[test]

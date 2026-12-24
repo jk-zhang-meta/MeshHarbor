@@ -50,9 +50,35 @@
               >
                 {{ convergenceLabel(activeGateway) }}
               </v-chip>
-              <span class="text-caption text-mono text-medium-emphasis">
-                rev {{ activeGateway.applied_rev }}/{{ activeGateway.desired_rev }}
+              <span
+                class="text-caption text-mono text-medium-emphasis mh-tabular"
+                data-testid="vpn-gateway-rev-label"
+              >
+                applied {{ activeGateway.applied_rev }} / desired {{ activeGateway.desired_rev }}
               </span>
+              <v-chip
+                v-if="activeGateway.lkg_rev != null && activeGateway.lkg_rev > 0"
+                size="x-small"
+                variant="outlined"
+                color="secondary"
+                class="mh-mono mh-tabular"
+                data-testid="vpn-gateway-lkg-chip"
+              >
+                LKG rev {{ activeGateway.lkg_rev }}
+              </v-chip>
+              <v-btn
+                v-if="canRollbackLkg"
+                size="small"
+                variant="tonal"
+                color="warning"
+                prepend-icon="mdi-backup-restore"
+                :loading="vpnStore.rollingBackGatewayId === selectedAgentId"
+                :disabled="!activeGateway.online"
+                data-testid="vpn-gateway-rollback-lkg-btn"
+                @click="rollbackToLkg"
+              >
+                {{ trOr('mh.vpn.gateway.rollbackLkg', 'LKG Rollback', '回滚至上次正常配置') }}
+              </v-btn>
               <v-btn
                 size="small"
                 variant="outlined"
@@ -386,8 +412,15 @@ const props = defineProps<{
   tenantId: string
 }>()
 
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
 const vpnStore = useVpnStore()
+
+function trOr(key: string, en: string, zh: string, params?: Record<string, unknown>): string {
+  if (key && te(key)) return params ? t(key, params) : t(key)
+  const raw = String(locale.value || '').toLowerCase().startsWith('zh') ? zh : en
+  if (!params) return raw
+  return raw.replace(/\{(\w+)\}/g, (_, k: string) => (params[k] != null ? String(params[k]) : ''))
+}
 
 const gateways = computed(() => vpnStore.manageableGateways)
 const selectedAgentId = ref<string>('')
@@ -401,6 +434,13 @@ let pollGeneration = 0
 const activeGateway = computed(() =>
   selectedAgentId.value ? vpnStore.gatewaysById[selectedAgentId.value] ?? null : null,
 )
+const canRollbackLkg = computed(() => {
+  const gw = activeGateway.value
+  if (!gw) return false
+  if (gw.can_rollback_lkg === true) return true
+  if (gw.apply_state === 'failed') return true
+  return typeof gw.lkg_rev === 'number' && gw.lkg_rev > 0 && gw.lkg_rev < gw.desired_rev
+})
 const activeProbe = computed(() =>
   selectedAgentId.value ? vpnStore.gatewayProbesById[selectedAgentId.value] ?? null : null,
 )
@@ -617,6 +657,26 @@ async function runProbe() {
   const aid = selectedAgentId.value
   if (!aid || !tid || isUnmounted) return
   await vpnStore.probeGateway(tid, aid, { timeout_ms: 5000 })
+}
+
+async function rollbackToLkg() {
+  const tid = props.tenantId
+  const aid = selectedAgentId.value
+  const gen = scopeGeneration
+  if (!aid || !tid || isUnmounted) return
+  saveNotice.value = null
+  const rolled = await vpnStore.rollbackGatewayLkg(tid, aid)
+  if (!isActiveScope(gen, tid)) return
+  hydrateDraft(rolled, true)
+  if (selectedAgentId.value === aid) {
+    saveNotice.value = trOr(
+      'mh.vpn.gateway.rolledBackLkgNotice',
+      'Rolled back to last-known-good revision (rev {rev}).',
+      '已回滚至上次正常生效配置（rev {rev}）。',
+      { rev: rolled.desired_rev },
+    )
+    scheduleConvergeCheckIfPending(rolled, tid, gen)
+  }
 }
 
 function convergenceColor(gw: VpnGatewayStatusResponse): string {

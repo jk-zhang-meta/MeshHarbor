@@ -1175,6 +1175,68 @@
                 </div>
               </div>
             </div>
+
+            <!-- Band 4: Subscriptions & Profiles (Auto-Synced Admin Subscription + Clash Verge External Profiles) -->
+            <div class="card vpn-home-card vpn-subs-card" id="vpn-subs-card">
+              <div class="card-title-row vpn-card-head">
+                <div class="vpn-subs-head-left">
+                  <h3 data-i18n="vpn.subs.title">Subscriptions &amp; Profiles</h3>
+                  <span id="vpn-subs-active-chip" class="chip chip-muted" data-i18n="vpn.subs.autoShort">Admin Assigned (Auto)</span>
+                </div>
+                <div class="vpn-card-head-actions">
+                  <button type="button" id="vpn-btn-subs-sync" class="secondary sm" data-i18n="vpn.subs.syncNow">Sync Now</button>
+                  <button type="button" id="vpn-btn-subs-add" class="ghost sm" data-i18n="vpn.subs.addExternal">+ Add</button>
+                </div>
+              </div>
+
+              <div id="vpn-subs-auto-box" class="vpn-subs-auto-box is-active">
+                <div class="vpn-subs-auto-top">
+                  <div class="vpn-subs-auto-title-group">
+                    <span class="vpn-subs-auto-name" data-i18n="vpn.subs.autoTitle">Admin Assigned (Auto)</span>
+                    <span id="vpn-subs-status-chip" class="chip chip-ok" data-i18n="vpn.subs.statusActive">Active</span>
+                    <span id="vpn-subs-cells-chip" class="chip chip-muted mono">0</span>
+                  </div>
+                  <button type="button" id="vpn-btn-subs-use-auto" class="secondary sm" data-i18n="vpn.subs.activeProfile">Active</button>
+                </div>
+
+                <div class="vpn-subs-quota-meta">
+                  <span id="vpn-subs-quota-text" class="small mono">—</span>
+                  <div class="vpn-subs-meta-right muted small">
+                    <span id="vpn-subs-reset-day">—</span>
+                    <span id="vpn-subs-expiry">—</span>
+                  </div>
+                </div>
+                <div class="vpn-quota-track" id="vpn-subs-quota-track" hidden>
+                  <div class="vpn-quota-fill" id="vpn-subs-quota-fill"></div>
+                </div>
+
+                <div class="vpn-subs-copy-row">
+                  <span class="muted small" data-i18n="vpn.subs.copyLabel">Copy Link:</span>
+                  <div class="vpn-subs-copy-pills" id="vpn-subs-copy-pills">
+                    <button type="button" id="vpn-btn-sub-copy-clash" class="secondary sm" data-vpn-sub-copy="clash" data-i18n="vpn.subs.fmtClash">Clash</button>
+                    <button type="button" id="vpn-btn-sub-copy-shadowrocket" class="secondary sm" data-vpn-sub-copy="shadowrocket" data-i18n="vpn.subs.fmtShadowrocket">Shadowrocket</button>
+                    <button type="button" id="vpn-btn-sub-copy-v2ray" class="secondary sm" data-vpn-sub-copy="v2ray" data-i18n="vpn.subs.fmtV2ray">V2Ray</button>
+                    <button type="button" id="vpn-btn-sub-copy-singbox" class="secondary sm" data-vpn-sub-copy="singbox" data-i18n="vpn.subs.fmtSingbox">sing-box</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="vpn-subs-add-bar" class="vpn-subs-add-bar" hidden>
+                <input type="text" id="vpn-subs-add-name" class="vpn-subs-input-name" data-i18n-placeholder="vpn.subs.namePlaceholder" placeholder="Profile name (e.g. Backup)" spellcheck="false" />
+                <input type="url" id="vpn-subs-add-url" class="mono vpn-subs-input-url" data-i18n-placeholder="vpn.subs.urlPlaceholder" placeholder="https://example.com/sub?token=..." spellcheck="false" />
+                <button type="button" id="vpn-subs-add-confirm" class="primary sm" data-i18n="vpn.subs.importBtn">Import</button>
+                <button type="button" id="vpn-subs-add-cancel" class="ghost sm" data-i18n="common.cancel">Cancel</button>
+              </div>
+
+              <div class="vpn-subs-custom-head">
+                <span class="muted small" data-i18n="vpn.subs.externalTitle">Custom External Subscriptions</span>
+                <span id="vpn-subs-custom-count" class="chip chip-muted mono">0</span>
+              </div>
+              <div id="vpn-subs-custom-list" class="vpn-subs-custom-list"></div>
+              <p id="vpn-subs-custom-empty" class="muted small vpn-empty-line" data-i18n="vpn.subs.externalEmpty">
+                No external subscriptions imported yet.
+              </p>
+            </div>
           </div>
 
           <!-- ══════════ TAB 2: 代理 (PROXIES — CLASH VERGE REV v2.6.0 PARITY) ══════════ -->

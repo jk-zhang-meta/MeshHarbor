@@ -832,6 +832,97 @@ pub struct DeleteResourceResponse {
 }
 
 // ============================================================================
+// Logical Ingress Endpoint Leases & Reachable Exits (`/v1/fabric/*`)
+// ============================================================================
+
+/// High-level, routing-opaque request to bind or update a stable logical ingress listener
+/// (`POST /v1/fabric/endpoints`).
+///
+/// Deliberately excludes `pin_hops`, `eligible_links`, `operator_override`, and
+/// `routing_mode` so application tenants cannot leak or override physical routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindIngressEndpointRequest {
+    pub endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub listen_addr: SocketAddr,
+    #[serde(default)]
+    pub protocol: L4Protocol,
+    pub egress_node_id: String,
+    pub service_tag: String,
+    #[serde(default)]
+    pub traffic_class: TrafficClass,
+}
+
+impl BindIngressEndpointRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_resource_id(&self.endpoint_id) {
+            return Err(format!("invalid endpoint_id `{}`", self.endpoint_id));
+        }
+        if !is_valid_resource_id(&self.egress_node_id) {
+            return Err(format!("invalid egress_node_id `{}`", self.egress_node_id));
+        }
+        if !is_valid_service_tag(&self.service_tag) {
+            return Err(format!("invalid service_tag `{}`", self.service_tag));
+        }
+        if let Some(ref tid) = self.tenant_id
+            && !tid.is_empty()
+            && !is_valid_resource_id(tid)
+        {
+            return Err(format!("invalid tenant_id `{tid}`"));
+        }
+        Ok(())
+    }
+}
+
+/// Live runtime status of a stable logical ingress endpoint (`POST/GET /v1/fabric/endpoints`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressEndpointStatus {
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub business_id: String,
+    pub listen_addr: SocketAddr,
+    #[serde(default)]
+    pub protocol: L4Protocol,
+    pub egress_node_id: String,
+    pub service_tag: String,
+    #[serde(default)]
+    pub traffic_class: TrafficClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_manifest_id: Option<String>,
+    #[serde(default)]
+    pub active_hop_count: usize,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub active_flows: u64,
+    #[serde(default)]
+    pub swaps_total: u64,
+}
+
+/// Logical exit reachability summary returned by `GET /v1/fabric/exits` WITHOUT exposing
+/// intermediate physical hops or carrier addresses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReachableExitSummary {
+    pub node_id: String,
+    #[serde(default)]
+    pub service_tags: Vec<String>,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_rtt_ms: Option<f64>,
+}
+
+/// Collection of reachable logical exit nodes (`GET /v1/fabric/exits`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ListReachableExitsResponse {
+    #[serde(default)]
+    pub exits: Vec<ReachableExitSummary>,
+}
+
+// ============================================================================
 // Phase 2: Kernel WireGuard Backbone v1 DTOs (`/v1/wg/interfaces`)
 // ============================================================================
 
@@ -4343,6 +4434,67 @@ mod unix_impl {
         inner.request_empty("DELETE", &path).await
     }
 
+    pub(super) async fn bind_ingress_endpoint_unix(
+        inner: &FabricClientInner,
+        req: BindIngressEndpointRequest,
+    ) -> Result<IngressEndpointStatus, FabricClientError> {
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        if let Err(msg) = req.validate() {
+            return Err(FabricClientError::InvalidRequest(msg));
+        }
+        let _op = inner.op_lock.lock().await;
+        if inner.shutting_down.load(Ordering::Acquire) {
+            return Err(FabricClientError::InvalidRequest(
+                "fabric client is shutting down".into(),
+            ));
+        }
+        inner.ensure_registered_locked().await?;
+        match inner
+            .request_json::<_, IngressEndpointStatus>("POST", "/v1/fabric/endpoints", &req)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err)
+                if err.needs_re_register() && !inner.shutting_down.load(Ordering::Acquire) =>
+            {
+                let _ = inner.register_business_locked(true).await?;
+                if inner.shutting_down.load(Ordering::Acquire) {
+                    return Err(FabricClientError::InvalidRequest(
+                        "fabric client is shutting down".into(),
+                    ));
+                }
+                inner
+                    .request_json::<_, IngressEndpointStatus>("POST", "/v1/fabric/endpoints", &req)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn delete_ingress_endpoint_unix(
+        inner: &FabricClientInner,
+        endpoint_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        if !is_valid_resource_id(endpoint_id) {
+            return Err(FabricClientError::InvalidRouteId(endpoint_id.to_owned()));
+        }
+        let _op = inner.op_lock.lock().await;
+        let path = format!("/v1/fabric/endpoints/{endpoint_id}");
+        inner.request_empty("DELETE", &path).await
+    }
+
+    pub(super) async fn list_reachable_exits_unix(
+        inner: &FabricClientInner,
+    ) -> Result<Vec<ReachableExitSummary>, FabricClientError> {
+        let resp: ListReachableExitsResponse =
+            inner.request_empty("GET", "/v1/fabric/exits").await?;
+        Ok(resp.exits)
+    }
+
     pub(super) async fn attach_uds_trunk_stream_unix(
         socket_path: &std::path::Path,
         attach_ticket: &str,
@@ -4930,6 +5082,46 @@ impl FabricClientHandle {
         unix_impl::delete_trunk_flow_unix(&self.inner, flow_id).await
     }
 
+    /// Bind or atomically update a stable, routing-opaque logical ingress endpoint
+    /// (`POST /v1/fabric/endpoints`). NEVER sends `pin_hops`, `eligible_links`, or
+    /// `operator_override`.
+    pub async fn bind_ingress_endpoint(
+        &self,
+        endpoint_id: impl Into<String>,
+        listen_addr: SocketAddr,
+        protocol: L4Protocol,
+        egress_node_id: impl Into<String>,
+        service_tag: impl Into<String>,
+        traffic_class: TrafficClass,
+    ) -> Result<IngressEndpointStatus, FabricClientError> {
+        let req = BindIngressEndpointRequest {
+            endpoint_id: endpoint_id.into(),
+            tenant_id: None,
+            listen_addr,
+            protocol,
+            egress_node_id: egress_node_id.into(),
+            service_tag: service_tag.into(),
+            traffic_class,
+        };
+        unix_impl::bind_ingress_endpoint_unix(&self.inner, req).await
+    }
+
+    /// Remove a previously bound logical ingress endpoint (`DELETE /v1/fabric/endpoints/{endpoint_id}`).
+    pub async fn delete_ingress_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        unix_impl::delete_ingress_endpoint_unix(&self.inner, endpoint_id).await
+    }
+
+    /// List reachable logical exit nodes (`GET /v1/fabric/exits`) without exposing
+    /// physical intermediate hops or carrier addresses.
+    pub async fn list_reachable_exits(
+        &self,
+    ) -> Result<Vec<ReachableExitSummary>, FabricClientError> {
+        unix_impl::list_reachable_exits_unix(&self.inner).await
+    }
+
     /// Attach a local Unix Domain Socket data stream on `trunk-data.sock` using the exact
     /// HarborFabric `HFT1-ATTACH <ticket>\n` -> `OK\n` handshake.
     pub async fn attach_uds_trunk_stream(
@@ -5252,6 +5444,31 @@ impl FabricClientHandle {
         &self,
         _flow_id: &str,
     ) -> Result<DeleteResourceResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn bind_ingress_endpoint(
+        &self,
+        _endpoint_id: impl Into<String>,
+        _listen_addr: SocketAddr,
+        _protocol: L4Protocol,
+        _egress_node_id: impl Into<String>,
+        _service_tag: impl Into<String>,
+        _traffic_class: TrafficClass,
+    ) -> Result<IngressEndpointStatus, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn delete_ingress_endpoint(
+        &self,
+        _endpoint_id: &str,
+    ) -> Result<DeleteResourceResponse, FabricClientError> {
+        match self._never {}
+    }
+
+    pub async fn list_reachable_exits(
+        &self,
+    ) -> Result<Vec<ReachableExitSummary>, FabricClientError> {
         match self._never {}
     }
 
@@ -9579,6 +9796,200 @@ mod tests {
             client.shutdown().await;
             ctrl_task.abort();
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn bind_delete_ingress_endpoint_and_list_exits_enforce_app_safe_wire_contract() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let ctrl_sock = tmp.path().join("fabricd.sock");
+            let ctrl_listener = UnixListener::bind(&ctrl_sock).expect("bind mock fabricd");
+
+            let captured_bind_body = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+            let captured_delete_path = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+            let body_c = Arc::clone(&captured_bind_body);
+            let del_c = Arc::clone(&captured_delete_path);
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = ctrl_listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = req
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.to_string())
+                        .unwrap_or_default();
+
+                    let (status, resp_body) = if first_line.starts_with("GET /v1/health ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&HealthResponse {
+                                status: "ok".into(),
+                                node_id: "po0-gz".into(),
+                                version: "0.2.0".into(),
+                                protocol: PROTOCOL_VERSION.into(),
+                                kernel_fastpath: true,
+                                dataplane_name: "splice".into(),
+                                capabilities: DataplaneCapabilityStatus::default(),
+                                active_businesses: 0,
+                                active_routes: 0,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("POST /v1/businesses/register ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&RegisterBusinessResponse {
+                                lease_id: "lease-ep-1".into(),
+                                ttl_secs: 60,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("POST /v1/fabric/endpoints ") {
+                        *body_c.lock().unwrap() = Some(body_part.clone());
+                        let parsed: BindIngressEndpointRequest =
+                            serde_json::from_str(&body_part).unwrap();
+                        (
+                            "200 OK",
+                            serde_json::to_string(&IngressEndpointStatus {
+                                endpoint_id: parsed.endpoint_id,
+                                tenant_id: "t-default".into(),
+                                business_id: "meshharbord".into(),
+                                listen_addr: parsed.listen_addr,
+                                protocol: parsed.protocol,
+                                egress_node_id: parsed.egress_node_id,
+                                service_tag: parsed.service_tag,
+                                traffic_class: parsed.traffic_class,
+                                active_manifest_id: Some("mf-gz-fra-01".into()),
+                                active_hop_count: 3,
+                                healthy: true,
+                                active_flows: 0,
+                                swaps_total: 0,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("DELETE /v1/fabric/endpoints/") {
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        *del_c.lock().unwrap() = Some(path.clone());
+                        let id = path.rsplit('/').next().unwrap_or("").to_string();
+                        (
+                            "200 OK",
+                            serde_json::to_string(&DeleteResourceResponse {
+                                resource_id: id,
+                                removed: true,
+                            })
+                            .unwrap(),
+                        )
+                    } else if first_line.starts_with("GET /v1/fabric/exits ") {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&ListReachableExitsResponse {
+                                exits: vec![
+                                    ReachableExitSummary {
+                                        node_id: "ruvds-fra".into(),
+                                        service_tags: vec!["mh.vpn.vless".into()],
+                                        healthy: true,
+                                        estimated_rtt_ms: Some(148.5),
+                                    },
+                                    ReachableExitSummary {
+                                        node_id: "hyonix-hk".into(),
+                                        service_tags: vec!["mh.vpn.ss2022".into()],
+                                        healthy: true,
+                                        estimated_rtt_ms: Some(12.2),
+                                    },
+                                ],
+                            })
+                            .unwrap(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"code":"not_found","error":"unknown"}"#.into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+
+            let client =
+                FabricClientHandle::detect_and_connect_with_config(FabricClientConfig::for_socket(
+                    &ctrl_sock,
+                ))
+                .await
+                .expect("connect to mock fabricd");
+
+            // Invalid endpoint_id or service_tag must be rejected client-side before any RPC!
+            assert!(
+                client
+                    .bind_ingress_endpoint(
+                        "../escape",
+                        "0.0.0.0:14443".parse().unwrap(),
+                        L4Protocol::Tcp,
+                        "ruvds-fra",
+                        "mh.vpn.vless",
+                        TrafficClass::Interactive,
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                client
+                    .bind_ingress_endpoint(
+                        "cell-gz-fra",
+                        "0.0.0.0:14443".parse().unwrap(),
+                        L4Protocol::Tcp,
+                        "ruvds-fra",
+                        "BAD TAG!",
+                        TrafficClass::Interactive,
+                    )
+                    .await
+                    .is_err()
+            );
+
+            // Valid logical endpoint bind succeeds and MUST NOT emit any physical override fields!
+            let ep = client
+                .bind_ingress_endpoint(
+                    "cell-gz-fra",
+                    "0.0.0.0:14443".parse().unwrap(),
+                    L4Protocol::Tcp,
+                    "ruvds-fra",
+                    "mh.vpn.vless",
+                    TrafficClass::Interactive,
+                )
+                .await
+                .expect("bind_ingress_endpoint must succeed");
+            assert_eq!(ep.endpoint_id, "cell-gz-fra");
+            assert_eq!(ep.egress_node_id, "ruvds-fra");
+            assert!(ep.healthy);
+
+            let raw_json = captured_bind_body.lock().unwrap().clone().unwrap();
+            assert!(!raw_json.contains("pin_hops"));
+            assert!(!raw_json.contains("eligible_links"));
+            assert!(!raw_json.contains("operator_override"));
+            assert!(!raw_json.contains("routing_mode"));
+
+            let exits = client
+                .list_reachable_exits()
+                .await
+                .expect("list_reachable_exits must succeed");
+            assert_eq!(exits.len(), 2);
+            assert_eq!(exits[0].node_id, "ruvds-fra");
+            assert_eq!(exits[1].node_id, "hyonix-hk");
+
+            let deleted = client
+                .delete_ingress_endpoint("cell-gz-fra")
+                .await
+                .expect("delete_ingress_endpoint must succeed");
+            assert!(deleted.removed);
+            assert_eq!(
+                captured_delete_path.lock().unwrap().as_deref(),
+                Some("/v1/fabric/endpoints/cell-gz-fra")
+            );
+
+            client.shutdown().await;
+            server.abort();
         }
     }
 }

@@ -16,6 +16,8 @@ pub mod mihomo_config;
 pub mod mihomo_core;
 pub mod openwrt_mix;
 pub mod sys_proxy;
+#[cfg(all(feature = "vpn-client", not(feature = "router")))]
+pub mod xray_sidecar;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -505,6 +507,370 @@ mod runtime {
         }
     }
 
+    /// Default bounded router rollback watchdog window (60s, disarmable via `confirm_apply`
+    /// or an automatic LAN/SSH/DNS health probe).
+    pub const DEFAULT_ROUTER_ROLLBACK_WINDOW: Duration = Duration::from_secs(60);
+
+    /// Default external HTTPS IP observers for [`probe_real_outbound_exit_ip`].
+    pub const DEFAULT_EXIT_IP_OBSERVERS: &[&str] = &[
+        "https://api.ipify.org",
+        "https://ifconfig.me/ip",
+        "https://icanhazip.com",
+    ];
+
+    /// Persisted Last-Known-Good (LKG) router/gateway snapshot written atomically
+    /// (`fsync` + `rename`) ONLY after reconciliation succeeds.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LastKnownGoodSnapshot {
+        pub applied_rev: u64,
+        pub saved_at_unix_ms: u64,
+        pub enabled: bool,
+        pub gateway_mode: String,
+        pub route_mode: String,
+        pub listen_port: u16,
+        pub allow_lan: bool,
+        pub system_proxy: bool,
+        pub dns_port: u16,
+        pub template_preset: String,
+        pub cn_bypass: bool,
+        pub adblock_enabled: bool,
+        pub ipv6_policy: String,
+        pub lan_fail_policy: String,
+        #[serde(default)]
+        pub group_selections: BTreeMap<String, String>,
+        #[serde(default)]
+        pub custom_rules: Vec<String>,
+    }
+
+    impl LastKnownGoodSnapshot {
+        fn from_gateway_cfg(applied_rev: u64, cfg: &GatewayRuntimeConfig) -> Self {
+            let saved_at_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            Self {
+                applied_rev,
+                saved_at_unix_ms,
+                enabled: cfg.enabled,
+                gateway_mode: cfg.gateway_mode.clone(),
+                route_mode: cfg.route_mode.clone(),
+                listen_port: cfg.listen_port,
+                allow_lan: cfg.allow_lan,
+                system_proxy: cfg.system_proxy,
+                dns_port: cfg.dns_port,
+                template_preset: cfg.template_preset.clone(),
+                cn_bypass: cfg.cn_bypass,
+                adblock_enabled: cfg.adblock_enabled,
+                ipv6_policy: cfg.ipv6_policy.clone(),
+                lan_fail_policy: cfg.lan_fail_policy.clone(),
+                group_selections: cfg.group_selections.clone(),
+                custom_rules: cfg.custom_rules.clone(),
+            }
+        }
+
+        fn to_gateway_cfg(&self) -> GatewayRuntimeConfig {
+            GatewayRuntimeConfig {
+                enabled: self.enabled,
+                gateway_mode: normalize_gateway_mode(&self.gateway_mode),
+                route_mode: normalize_route_mode(&self.route_mode),
+                listen_port: self.listen_port.max(1),
+                allow_lan: self.allow_lan,
+                system_proxy: self.system_proxy,
+                dns_port: self.dns_port.max(1),
+                template_preset: normalize_template_preset(&self.template_preset),
+                cn_bypass: self.cn_bypass,
+                adblock_enabled: self.adblock_enabled,
+                ipv6_policy: normalize_ipv6_policy(&self.ipv6_policy),
+                lan_fail_policy: normalize_lan_fail_policy(&self.lan_fail_policy),
+                group_selections: self.group_selections.clone(),
+                custom_rules: self.custom_rules.clone(),
+            }
+        }
+    }
+
+    /// Transactional router apply tracker separating `desired_rev`, `attempted_rev`,
+    /// `applied_rev`, and atomic `last_known_good.json` (`fsync` + `rename`).
+    ///
+    /// Security & Availability Invariant (Codex P0):
+    /// - Failed reconciliation NEVER advances `applied_rev` and NEVER overwrites
+    ///   `last_known_good.json`.
+    #[derive(Debug, Clone)]
+    pub struct RouterApplyTransaction {
+        pub desired_rev: u64,
+        pub attempted_rev: u64,
+        pub applied_rev: u64,
+        lkg_path: PathBuf,
+        last_known_good: Option<LastKnownGoodSnapshot>,
+    }
+
+    impl RouterApplyTransaction {
+        pub fn new(lkg_path: PathBuf) -> Self {
+            let last_known_good = Self::load_lkg(&lkg_path);
+            let applied_rev = last_known_good
+                .as_ref()
+                .map(|s| s.applied_rev)
+                .unwrap_or(0);
+            Self {
+                desired_rev: applied_rev,
+                attempted_rev: applied_rev,
+                applied_rev,
+                lkg_path,
+                last_known_good,
+            }
+        }
+
+        pub fn begin_attempt(&mut self, desired_rev: u64) {
+            self.desired_rev = self.desired_rev.max(desired_rev);
+            self.attempted_rev = desired_rev;
+        }
+
+        pub fn commit_success(
+            &mut self,
+            applied_rev: u64,
+            snapshot: LastKnownGoodSnapshot,
+        ) -> Result<()> {
+            let next_rev = self.applied_rev.max(applied_rev);
+            let mut snap = snapshot;
+            snap.applied_rev = next_rev;
+            Self::save_lkg_atomic(&self.lkg_path, &snap)?;
+            self.applied_rev = next_rev;
+            self.desired_rev = self.desired_rev.max(next_rev);
+            self.attempted_rev = self.attempted_rev.max(next_rev);
+            self.last_known_good = Some(snap);
+            Ok(())
+        }
+
+        /// Record a failed apply attempt WITHOUT advancing `applied_rev` or mutating LKG.
+        pub fn record_failure(&mut self, failed_rev: u64) {
+            self.attempted_rev = failed_rev;
+        }
+
+        pub fn last_known_good(&self) -> Option<&LastKnownGoodSnapshot> {
+            self.last_known_good.as_ref()
+        }
+
+        pub fn lkg_path(&self) -> &std::path::Path {
+            &self.lkg_path
+        }
+
+        pub fn load_lkg(path: &std::path::Path) -> Option<LastKnownGoodSnapshot> {
+            let raw = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str::<LastKnownGoodSnapshot>(&raw).ok()
+        }
+
+        pub fn save_lkg_atomic(
+            path: &std::path::Path,
+            snap: &LastKnownGoodSnapshot,
+        ) -> Result<()> {
+            use std::io::Write as _;
+            static LKG_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create LKG parent dir {}", parent.display()))?;
+            }
+            let bytes =
+                serde_json::to_vec_pretty(snap).context("serialize last_known_good.json")?;
+            let seq = LKG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(
+                ".last_known_good.json.tmp.{}.{seq}",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp)
+                    .with_context(|| format!("create LKG staging file {}", tmp.display()))?;
+                f.write_all(&bytes)
+                    .with_context(|| format!("write LKG staging file {}", tmp.display()))?;
+                f.sync_all()
+                    .with_context(|| format!("fsync LKG staging file {}", tmp.display()))?;
+            }
+            std::fs::rename(&tmp, path).with_context(|| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("atomic rename {} -> {}", tmp.display(), path.display())
+            })?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+    }
+
+    /// Result of preflight-validating the rendered Mihomo config, `tls-fallback`
+    /// single-profile invariant, and OpenWrt `nft -c -f` firewall rules.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RouterPreflightReport {
+        pub ok: bool,
+        pub tls_fallback_ok: bool,
+        pub mihomo_t_status: String,
+        pub nft_check_status: String,
+        pub warnings: Vec<String>,
+        pub errors: Vec<String>,
+    }
+
+    /// Verified real outbound exit IP observed via an external IP observer over the active outbound.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ExitIpProbeResult {
+        pub observed_ip: IpAddr,
+        pub observer_url: String,
+        pub via_proxy: Option<String>,
+        pub latency_ms: u64,
+    }
+
+    fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            IpAddr::V4(_) => ip,
+        }
+    }
+
+    /// Returns `true` ONLY when `ip` is a globally routable public IP address AND does NOT
+    /// collide with any known management / overlay / control-plane IP in `management_ips`.
+    pub fn is_valid_public_exit_ip(ip: IpAddr, management_ips: &[IpAddr]) -> bool {
+        let canon = canonicalize_ip_addr(ip);
+        if management_ips
+            .iter()
+            .any(|m| canonicalize_ip_addr(*m) == canon)
+        {
+            return false;
+        }
+        match canon {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+                let is_benchmark = o[0] == 198 && (o[1] & 0xFE) == 18;
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                    || is_cgnat
+                    || is_benchmark)
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                let is_ula = (s[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+                !(v6.is_loopback()
+                    || v6.is_multicast()
+                    || v6.is_unspecified()
+                    || is_ula
+                    || is_link_local)
+            }
+        }
+    }
+
+    fn parse_observed_ip_body(body: &str) -> Option<IpAddr> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Some(ip);
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(raw) = val
+                .get("ip")
+                .or_else(|| val.get("origin"))
+                .and_then(|v| v.as_str())
+            && let Ok(ip) = raw.trim().parse::<IpAddr>()
+        {
+            return Some(ip);
+        }
+        None
+    }
+
+    /// Probe the real outbound exit IP by querying external IP observer URL(s) over the
+    /// actual active outbound proxy (`active_proxy_addr`, e.g. `"127.0.0.1:7890"`).
+    ///
+    /// Fails closed if the observer returns any loopback, RFC1918, CGNAT (`100.64.0.0/10`),
+    /// Fake-IP (`198.18.0.0/15`), or management IP in `management_ips` — NEVER returns a
+    /// management IP as the exit IP!
+    pub async fn probe_real_outbound_exit_ip(
+        active_proxy_addr: Option<&str>,
+        observer_urls: &[&str],
+        management_ips: &[IpAddr],
+        timeout: Duration,
+    ) -> Result<ExitIpProbeResult> {
+        let urls: &[&str] = if observer_urls.is_empty() {
+            DEFAULT_EXIT_IP_OBSERVERS
+        } else {
+            observer_urls
+        };
+        let mut builder = meshharbor_node_core::http_client::builder().timeout(timeout);
+        let via_proxy = if let Some(raw_proxy) =
+            active_proxy_addr.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let proxy_url = if raw_proxy.contains("://") {
+                raw_proxy.to_string()
+            } else {
+                let normalized_host = raw_proxy
+                    .replace("0.0.0.0:", "127.0.0.1:")
+                    .replace("[::]:", "127.0.0.1:");
+                format!("http://{normalized_host}")
+            };
+            builder = builder
+                .proxy(reqwest::Proxy::all(&proxy_url).context("configure active outbound proxy")?);
+            Some(proxy_url)
+        } else {
+            builder = builder.no_proxy();
+            None
+        };
+
+        let client = builder
+            .build()
+            .context("build HTTP client for outbound exit-IP probe")?;
+
+        let mut last_err: Option<String> = None;
+        for &url in urls {
+            let started = std::time::Instant::now();
+            match client.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(body) => {
+                        let Some(ip) = parse_observed_ip_body(&body) else {
+                            last_err = Some(format!(
+                                "observer {url} returned unparseable IP payload: {:?}",
+                                body.trim().chars().take(64).collect::<String>()
+                            ));
+                            continue;
+                        };
+                        if !is_valid_public_exit_ip(ip, management_ips) {
+                            last_err = Some(format!(
+                                "observer {url} returned non-public or management IP {ip} (rejected fail-closed)"
+                            ));
+                            continue;
+                        }
+                        return Ok(ExitIpProbeResult {
+                            observed_ip: canonicalize_ip_addr(ip),
+                            observer_url: url.to_string(),
+                            via_proxy,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("observer {url} body read failed: {e}"));
+                    }
+                },
+                Ok(resp) => {
+                    last_err = Some(format!("observer {url} returned HTTP {}", resp.status()));
+                }
+                Err(e) => {
+                    last_err = Some(format!("observer {url} request failed: {e}"));
+                }
+            }
+        }
+
+        bail!(
+            "real outbound exit-IP probe failed across {} observer(s): {}",
+            urls.len(),
+            last_err.unwrap_or_else(|| "no observers configured".into())
+        )
+    }
+
     #[derive(Debug, Clone)]
     struct GatewayRuntimeConfig {
         enabled: bool,
@@ -551,6 +917,8 @@ mod runtime {
         applied_rev: u64,
         latest_desired_rev: u64,
         last_scope_rev: u64,
+        tx: RouterApplyTransaction,
+        rollback_watchdog: Option<(u64, tokio::sync::oneshot::Sender<()>)>,
         apply_state: String,
         apply_error: Option<String>,
         last_error: Option<String>,
@@ -919,6 +1287,11 @@ mod runtime {
         reconcile_lock: tokio::sync::Mutex<()>,
         /// Monotonic gateway lifecycle epoch bumped on every transition/teardown.
         lifecycle_epoch: std::sync::atomic::AtomicU64,
+        /// Monotonic ID generator for bounded router rollback watchdog transactions.
+        rollback_tx_seq: std::sync::atomic::AtomicU64,
+        /// MeshHarbor-supervised Xray-core compatibility sidecar (compiled out of lean OpenWrt `router` builds!).
+        #[cfg(not(feature = "router"))]
+        xray_sidecar: Arc<xray_sidecar::XraySidecarManager>,
         state: tokio::sync::Mutex<ManagerState>,
         throughput: std::sync::Mutex<ThroughputTracker>,
         config_persist: Option<(PathBuf, WriteLock)>,
@@ -1010,6 +1383,13 @@ mod runtime {
                 None => ("rust-builtin".to_string(), None, false),
             };
             let gw_cfg = GatewayRuntimeConfig::from_agent_config(cfg);
+            let lkg_path = vpn_data_dir.join("last_known_good.json");
+            let router_tx = RouterApplyTransaction::new(lkg_path);
+            let init_applied_rev = router_tx.applied_rev;
+            #[cfg(not(feature = "router"))]
+            let xray_sidecar = xray_sidecar::XraySidecarManager::new(
+                xray_sidecar::XraySidecarConfig::new(vpn_data_dir.join("xray")),
+            );
 
             Arc::new_cyclic(|weak| Self {
                 self_weak: weak.clone(),
@@ -1035,13 +1415,18 @@ mod runtime {
                 netstack_rx,
                 reconcile_lock: tokio::sync::Mutex::new(()),
                 lifecycle_epoch: std::sync::atomic::AtomicU64::new(1),
+                rollback_tx_seq: std::sync::atomic::AtomicU64::new(1),
+                #[cfg(not(feature = "router"))]
+                xray_sidecar,
                 state: tokio::sync::Mutex::new(ManagerState {
                     cfg: gw_cfg,
                     running: false,
                     listen_addr: None,
-                    applied_rev: 0,
-                    latest_desired_rev: 0,
+                    applied_rev: init_applied_rev,
+                    latest_desired_rev: init_applied_rev,
                     last_scope_rev: 0,
+                    tx: router_tx,
+                    rollback_watchdog: None,
                     apply_state: "idle".to_string(),
                     apply_error: None,
                     last_error: None,
@@ -1229,6 +1614,11 @@ mod runtime {
             }
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
+            if let Some((_, cancel_tx)) = self.state.lock().await.rollback_watchdog.take() {
+                let _ = cancel_tx.send(());
+            }
+            #[cfg(not(feature = "router"))]
+            self.xray_sidecar.stop().await;
             self.stop_mihomo_and_bridge().await;
             #[cfg(feature = "vpn-ingress")]
             {
@@ -3106,8 +3496,393 @@ mod runtime {
                 .unwrap_or_else(|e| e.into_inner()) = cfg;
         }
 
+        /// Apply MeshHarbor `VpnCellSpec` definitions to the supervised Xray-core compatibility
+        /// sidecar (`VLESS + xtls-rprx-vision + REALITY` and optional SS2022 EIH).
+        #[cfg(not(feature = "router"))]
+        pub async fn reconcile_xray_cells(
+            &self,
+            cells: Vec<xray_sidecar::VpnCellSpec>,
+        ) -> Result<xray_sidecar::XrayApplyResult> {
+            self.xray_sidecar.apply_cells(cells).await
+        }
+
+        /// Snapshot of the supervised Xray-core compatibility sidecar.
+        #[cfg(not(feature = "router"))]
+        pub fn xray_sidecar_status(&self) -> xray_sidecar::XraySidecarStatus {
+            self.xray_sidecar.snapshot()
+        }
+
+        /// Return `(desired_rev, attempted_rev, applied_rev, last_known_good)` for transactional
+        /// router diagnostics and rollback verification.
+        pub async fn router_transaction_snapshot(
+            &self,
+        ) -> (u64, u64, u64, Option<LastKnownGoodSnapshot>) {
+            let st = self.state.lock().await;
+            (
+                st.tx.desired_rev,
+                st.tx.attempted_rev,
+                st.applied_rev,
+                st.tx.last_known_good().cloned(),
+            )
+        }
+
+        /// Arm an independent bounded rollback watchdog (`window`, default 60s) that
+        /// automatically restores `last_known_good` if [`Self::confirm_apply`] is not called
+        /// before the deadline expires.
+        pub async fn arm_router_rollback_watchdog(
+            &self,
+            window: Duration,
+            reason: impl Into<String>,
+        ) -> u64 {
+            let tx_id = self
+                .rollback_tx_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            {
+                let mut st = self.state.lock().await;
+                if let Some((_, prev_cancel)) = st.rollback_watchdog.replace((tx_id, cancel_tx)) {
+                    let _ = prev_cancel.send(());
+                }
+            }
+            let weak = self.self_weak.clone();
+            let reason_str = reason.into();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx => {
+                        tracing::debug!(tx_id, "vpn: router rollback watchdog disarmed");
+                    }
+                    _ = tokio::time::sleep(window) => {
+                        let Some(mgr) = weak.upgrade() else {
+                            return;
+                        };
+                        if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        let still_mine = {
+                            let mut st = mgr.state.lock().await;
+                            if st.rollback_watchdog.as_ref().is_some_and(|(id, _)| *id == tx_id) {
+                                st.rollback_watchdog = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !still_mine {
+                            return;
+                        }
+                        tracing::warn!(
+                            tx_id,
+                            window_ms = window.as_millis() as u64,
+                            reason = %reason_str,
+                            "vpn: unconfirmed router change timed out; auto-restoring last_known_good"
+                        );
+                        if let Err(e) = mgr.rollback_to_last_known_good().await {
+                            tracing::error!(tx_id, %e, "vpn: automatic LKG rollback failed");
+                        }
+                    }
+                }
+            });
+            tx_id
+        }
+
+        /// Arm a bounded rollback watchdog backed by an automatic reachability probe
+        /// (e.g. verifying LAN/SSH/DNS health): disarms and commits LKG on `Ok(true)`, or
+        /// automatically restores `last_known_good` on `Ok(false)` / `Err(_)` / timeout!
+        pub async fn arm_router_rollback_watchdog_with_probe<F, Fut>(
+            &self,
+            window: Duration,
+            probe: F,
+        ) -> u64
+        where
+            F: FnOnce() -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = Result<bool>> + Send + 'static,
+        {
+            let tx_id = self
+                .arm_router_rollback_watchdog(window, "health-probe confirmation window")
+                .await;
+            let weak = self.self_weak.clone();
+            tokio::spawn(async move {
+                let probe_ok = matches!(tokio::time::timeout(window, probe()).await, Ok(Ok(true)));
+                let Some(mgr) = weak.upgrade() else {
+                    return;
+                };
+                if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if probe_ok {
+                    let _ = mgr.confirm_apply(Some(tx_id)).await;
+                } else {
+                    let still_mine = {
+                        let mut st = mgr.state.lock().await;
+                        if st.rollback_watchdog.as_ref().is_some_and(|(id, _)| *id == tx_id) {
+                            let (_, cancel_tx) = st.rollback_watchdog.take().unwrap();
+                            let _ = cancel_tx.send(());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if still_mine {
+                        tracing::warn!(
+                            tx_id,
+                            "vpn: post-apply health probe failed; rolling back to last_known_good"
+                        );
+                        let _ = mgr.rollback_to_last_known_good().await;
+                    }
+                }
+            });
+            tx_id
+        }
+
+        /// Confirm a pending transactional router change, disarming the rollback watchdog
+        /// and atomically committing the active configuration into `last_known_good.json`.
+        pub async fn confirm_apply(&self, tx_id: Option<u64>) -> Result<bool> {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let (disarmed, cfg_to_persist) = {
+                let mut st = self.state.lock().await;
+                let matches = match (tx_id, st.rollback_watchdog.as_ref()) {
+                    (Some(want), Some((cur, _))) => *cur == want,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                let disarmed = if matches {
+                    if let Some((_, cancel_tx)) = st.rollback_watchdog.take() {
+                        let _ = cancel_tx.send(());
+                    }
+                    true
+                } else {
+                    false
+                };
+                let rev = st.applied_rev;
+                let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
+                st.tx.commit_success(rev, snap)?;
+                (disarmed, st.cfg.clone())
+            };
+            self.persist_gateway_config(&cfg_to_persist).await;
+            Ok(disarmed)
+        }
+
+        /// Atomically restore the router/gateway configuration from `last_known_good.json`
+        /// (falling back to safe `gateway_mode = "off"` when no LKG snapshot exists yet).
+        pub async fn rollback_to_last_known_good(&self) -> Result<LocalVpnStatus> {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let restored_cfg = {
+                let mut st = self.state.lock().await;
+                if let Some((_, cancel_tx)) = st.rollback_watchdog.take() {
+                    let _ = cancel_tx.send(());
+                }
+                let lkg = RouterApplyTransaction::load_lkg(st.tx.lkg_path())
+                    .or_else(|| st.tx.last_known_good().cloned());
+                let next_cfg = match lkg {
+                    Some(snap) => {
+                        st.applied_rev = snap.applied_rev;
+                        snap.to_gateway_cfg()
+                    }
+                    None => {
+                        let mut safe_off = st.cfg.clone();
+                        safe_off.enabled = false;
+                        safe_off.gateway_mode = "off".to_string();
+                        safe_off
+                    }
+                };
+                st.cfg = next_cfg.clone();
+                next_cfg
+            };
+
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let res = self.reconcile_gateway_locked(epoch).await;
+            {
+                let mut st = self.state.lock().await;
+                match &res {
+                    Ok(()) => {
+                        st.apply_state = "rolled_back".to_string();
+                        st.apply_error = None;
+                        st.last_error = st.sys_proxy_error.clone();
+                    }
+                    Err(e) => {
+                        st.apply_state = "failed".to_string();
+                        st.apply_error = Some(format!("LKG rollback reconcile failed: {e}"));
+                        st.last_error = st.apply_error.clone();
+                    }
+                }
+            }
+            self.persist_gateway_config(&restored_cfg).await;
+            res?;
+            Ok(self.local_status().await)
+        }
+
+        /// Preflight-validate the rendered Mihomo YAML (`tls-fallback` single-profile invariant
+        /// + `mihomo -t` when core binary is installed) and OpenWrt `nftables` rules (`nft -c -f`).
+        pub async fn preflight_validate_gateway_config(&self) -> Result<RouterPreflightReport> {
+            let (cfg_snap, topo_opt, cached_tpl) = {
+                let st = self.state.lock().await;
+                let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl)
+            };
+
+            let preset_trim = cfg_snap.template_preset.trim();
+            let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
+                || preset_trim.eq_ignore_ascii_case("minimal")
+                || preset_trim.eq_ignore_ascii_case("single"));
+
+            #[cfg(target_os = "linux")]
+            let routing_mark =
+                (cfg_snap.gateway_mode == "router_mix").then_some(openwrt_mix::BYPASS_SO_MARK);
+            #[cfg(not(target_os = "linux"))]
+            let routing_mark: Option<u32> = None;
+
+            let rendered = mihomo_config::render_mihomo_config(&mihomo_config::MihomoConfigInput {
+                gateway_mode: &cfg_snap.gateway_mode,
+                route_mode: &cfg_snap.route_mode,
+                listen_port: cfg_snap.listen_port,
+                redir_port: openwrt_mix::REDIRECT_TCP_PORT,
+                tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
+                dns_port: cfg_snap.dns_port,
+                routing_mark,
+                allow_lan: cfg_snap.allow_lan,
+                ipv6_policy: &cfg_snap.ipv6_policy,
+                cn_bypass: cfg_snap.cn_bypass,
+                adblock_enabled: cfg_snap.adblock_enabled,
+                template_preset: &cfg_snap.template_preset,
+                custom_rules: &cfg_snap.custom_rules,
+                topology: topo_opt.as_ref(),
+                template: cached_tpl.as_ref(),
+                bridge_port: 1,
+                bridge_secret: "preflight-dummy",
+                ctrl_port: 1,
+                ctrl_secret: "preflight-dummy",
+                extra_exclude_ips: &[],
+            });
+
+            let mut warnings = Vec::new();
+            let mut errors = Vec::new();
+            let tls_fallback_ok = match mihomo_config::preflight_validate_rendered_mihomo_yaml(
+                &rendered,
+                smart_routing_enabled,
+            ) {
+                Ok(()) => true,
+                Err(e) => {
+                    errors.push(e);
+                    false
+                }
+            };
+
+            let mihomo_t_status = if let Some(installed) =
+                mihomo_core::inspect_cached_core(&self.vpn_data_dir)
+            {
+                let _ = std::fs::create_dir_all(&installed.home_dir);
+                let staged = installed.home_dir.join("config.preflight.yaml");
+                if let Err(e) = std::fs::write(&staged, &rendered.yaml) {
+                    let msg = format!("failed to write staged YAML: {e}");
+                    errors.push(msg.clone());
+                    format!("failed: {msg}")
+                } else {
+                    let res = mihomo_api::validate_mihomo_config(
+                        &installed.binary_path,
+                        &installed.home_dir,
+                        &staged,
+                    )
+                    .await;
+                    let _ = std::fs::remove_file(&staged);
+                    match res {
+                        Ok(()) => "passed".to_string(),
+                        Err(e) => {
+                            errors.push(e.to_string());
+                            format!("failed: {e}")
+                        }
+                    }
+                }
+            } else {
+                warnings.push("mihomo core binary not installed; skipped `mihomo -t`".into());
+                "skipped (mihomo not installed)".to_string()
+            };
+
+            let nft_check_status = {
+                #[cfg(target_os = "linux")]
+                {
+                    let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
+                    let stage_dir = self.vpn_data_dir.join("nft-preflight");
+                    match openwrt_mix::preflight_validate_nftables_rules(&mix_cfg, &stage_dir) {
+                        Ok(openwrt_mix::NftPreflightOutcome::Validated) => "passed".to_string(),
+                        Ok(openwrt_mix::NftPreflightOutcome::SkippedNoNftBinary) => {
+                            warnings.push("nft binary not found; skipped `nft -c -f`".into());
+                            "skipped (nft unavailable)".to_string()
+                        }
+                        Err(e) => {
+                            errors.push(e.to_string());
+                            format!("failed: {e}")
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "skipped (non-linux host)".to_string()
+                }
+            };
+
+            Ok(RouterPreflightReport {
+                ok: errors.is_empty(),
+                tls_fallback_ok,
+                mihomo_t_status,
+                nft_check_status,
+                warnings,
+                errors,
+            })
+        }
+
+        /// Probe the real external outbound exit IP routed over the active local VPN proxy,
+        /// explicitly rejecting any local management, overlay, or control-plane IP.
+        pub async fn probe_active_outbound_exit_ip(&self) -> Result<ExitIpProbeResult> {
+            let (listen_addr, mut mgmt_ips) = {
+                let st = self.state.lock().await;
+                let mut ips: Vec<IpAddr> = Vec::new();
+                if let Some(ov) = self
+                    .overlay_rx
+                    .borrow()
+                    .self_ip
+                    .as_deref()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                {
+                    ips.push(ov);
+                }
+                if let Some(ref topo) = st.topology {
+                    for raw in &topo.control_plane_hosts {
+                        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                (st.listen_addr.clone(), ips)
+            };
+            if let Some(srflx_ip) = self
+                .overlay_rx
+                .borrow()
+                .srflx
+                .as_ref()
+                .and_then(|s| s.candidates.first())
+                .and_then(|ep| ep.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
+            {
+                mgmt_ips.push(srflx_ip);
+            }
+            let Some(proxy_addr) = listen_addr else {
+                bail!("VPN gateway is not running; cannot probe active outbound exit IP");
+            };
+            probe_real_outbound_exit_ip(
+                Some(&proxy_addr),
+                DEFAULT_EXIT_IP_OBSERVERS,
+                &mgmt_ips,
+                Duration::from_secs(8),
+            )
+            .await
+        }
+
         /// Handle `ServerMsg::VpnGatewayConfig`: validate and apply remote declarative
-        /// router/gateway state, persist to `config.toml`, and return `ClientMsg::VpnGatewayStatus`.
+        /// router/gateway state transactionally, persisting `config.toml` and
+        /// `last_known_good.json` ONLY on success, and NEVER advancing `applied_rev` on failure.
         ///
         /// Serialized by `reconcile_lock` + monotonic `latest_desired_rev` so an older ON
         /// revision can NEVER overwrite a newer OFF revision (P1-1).
@@ -3116,7 +3891,7 @@ mod runtime {
             let desired_rev = payload.desired_rev;
             let incoming_scope_rev = payload.scope_rev.max(payload.topology.scope_rev);
 
-            {
+            let (prev_cfg, prev_scope_rev, prev_staged_digests) = {
                 let mut st = self.state.lock().await;
                 if desired_rev > 0 && desired_rev < st.latest_desired_rev {
                     tracing::info!(
@@ -3139,7 +3914,13 @@ mod runtime {
                     return self.build_server_gateway_status().await;
                 }
                 st.latest_desired_rev = st.latest_desired_rev.max(desired_rev);
-            }
+                st.tx.begin_attempt(desired_rev);
+                (
+                    st.cfg.clone(),
+                    st.last_scope_rev,
+                    st.staged_template_digests.clone(),
+                )
+            };
 
             let epoch = self
                 .lifecycle_epoch
@@ -3153,7 +3934,11 @@ mod runtime {
                 .await
             {
                 let mut st = self.state.lock().await;
-                st.applied_rev = st.applied_rev.max(desired_rev);
+                // P0 Transactional Apply: NEVER advance `applied_rev` or overwrite LKG on failure!
+                st.tx.record_failure(desired_rev);
+                st.cfg = prev_cfg;
+                st.last_scope_rev = prev_scope_rev;
+                st.staged_template_digests = prev_staged_digests;
                 st.apply_state = "failed".to_string();
                 st.apply_error = Some(format!("topology apply failed: {e}"));
                 st.last_error = st.apply_error.clone();
@@ -3192,26 +3977,54 @@ mod runtime {
 
             // 3. Reconcile data-plane proxy / DNS / OpenWrt firewall rules.
             let reconcile_res = self.reconcile_gateway_locked(epoch).await;
-            let cfg_to_persist = {
-                let mut st = self.state.lock().await;
-                st.applied_rev = st.applied_rev.max(desired_rev);
-                match reconcile_res {
-                    Ok(()) => {
+            match reconcile_res {
+                Ok(()) => {
+                    let cfg_to_persist = {
+                        let mut st = self.state.lock().await;
+                        st.applied_rev = st.applied_rev.max(desired_rev);
                         st.apply_state = "applied".to_string();
                         st.apply_error = None;
                         // P2-4: Preserve degraded OS system-proxy activation error instead of wiping it.
                         st.last_error = st.sys_proxy_error.clone();
-                    }
-                    Err(ref e) => {
+                        let rev = st.applied_rev;
+                        let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
+                        if let Err(lkg_err) = st.tx.commit_success(rev, snap) {
+                            tracing::warn!(%lkg_err, "vpn: failed to persist atomic last_known_good.json");
+                        }
+                        st.cfg.clone()
+                    };
+                    self.persist_gateway_config(&cfg_to_persist).await;
+                }
+                Err(e) => {
+                    // P0 Transactional Apply: NEVER advance `applied_rev`, NEVER overwrite
+                    // `config.toml` or `last_known_good.json`, and restore in-memory state to LKG!
+                    tracing::warn!(
+                        desired_rev,
+                        %e,
+                        "vpn: gateway config reconcile failed; preserving previous applied_rev and rolling back staged cfg"
+                    );
+                    {
+                        let mut st = self.state.lock().await;
+                        st.tx.record_failure(desired_rev);
+                        st.cfg = prev_cfg;
+                        st.last_scope_rev = prev_scope_rev;
+                        st.staged_template_digests = prev_staged_digests;
                         st.apply_state = "failed".to_string();
                         st.apply_error = Some(e.to_string());
                         st.last_error = Some(e.to_string());
                     }
+                    // Best-effort reconcile back to previous known-good runtime state so partial
+                    // mutations never leave the data plane broken.
+                    let rb_epoch = self
+                        .lifecycle_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    if let Err(rb_err) = self.reconcile_gateway_locked(rb_epoch).await {
+                        tracing::warn!(%rb_err, "vpn: best-effort rollback reconcile after failed gateway config returned error");
+                    }
                 }
-                st.cfg.clone()
-            };
+            }
 
-            self.persist_gateway_config(&cfg_to_persist).await;
             self.build_server_gateway_status().await
         }
 
@@ -3758,8 +4571,9 @@ mod runtime {
 
             let force_sync = req.force_template_sync.unwrap_or(false);
             let mut preset_changed = false;
-            let (prev_template_preset, target_is_off) = {
+            let (prev_cfg_snapshot, prev_template_preset, target_is_off) = {
                 let mut st = self.state.lock().await;
+                let prev_cfg = st.cfg.clone();
                 let prev_preset = st.cfg.template_preset.clone();
                 if let Some(enabled) = req.enabled {
                     st.cfg.enabled = enabled;
@@ -3819,7 +4633,7 @@ mod runtime {
                     st.cfg.ipv6_policy = v6;
                 }
                 let is_off = !st.cfg.enabled || st.cfg.gateway_mode == "off";
-                (prev_preset, is_off)
+                (prev_cfg, prev_preset, is_off)
             };
 
             // P1-1: When VPN is OFF (`enabled == false` or `gateway_mode == "off"`), ALWAYS
@@ -3917,24 +4731,31 @@ mod runtime {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .wrapping_add(1);
             let res = self.reconcile_gateway_locked(epoch).await;
-            let cfg_to_persist = {
-                let mut st = self.state.lock().await;
-                match &res {
-                    Ok(()) => {
+            match &res {
+                Ok(()) => {
+                    let cfg_to_persist = {
+                        let mut st = self.state.lock().await;
                         st.apply_state = "applied".to_string();
                         st.apply_error = None;
                         // P2-4: Preserve degraded OS system-proxy activation error instead of wiping it.
                         st.last_error = st.sys_proxy_error.clone();
-                    }
-                    Err(e) => {
-                        st.apply_state = "failed".to_string();
-                        st.apply_error = Some(e.to_string());
-                        st.last_error = Some(e.to_string());
-                    }
+                        let rev = st.applied_rev;
+                        let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
+                        if let Err(lkg_err) = st.tx.commit_success(rev, snap) {
+                            tracing::warn!(%lkg_err, "vpn: failed to persist LKG on local_apply");
+                        }
+                        st.cfg.clone()
+                    };
+                    self.persist_gateway_config(&cfg_to_persist).await;
                 }
-                st.cfg.clone()
-            };
-            self.persist_gateway_config(&cfg_to_persist).await;
+                Err(e) => {
+                    let mut st = self.state.lock().await;
+                    st.cfg = prev_cfg_snapshot;
+                    st.apply_state = "failed".to_string();
+                    st.apply_error = Some(e.to_string());
+                    st.last_error = Some(e.to_string());
+                }
+            }
             res?;
             Ok(self.local_status().await)
         }
@@ -4956,6 +5777,19 @@ mod runtime {
                 ctrl_secret: &ctrl_secret,
                 extra_exclude_ips: &[],
             });
+
+            let smart_routing_enabled = !(cfg_snap
+                .template_preset
+                .trim()
+                .eq_ignore_ascii_case(NONE_TEMPLATE_ID)
+                || cfg_snap.template_preset.trim().eq_ignore_ascii_case("minimal")
+                || cfg_snap.template_preset.trim().eq_ignore_ascii_case("single"));
+            if let Err(inv_err) = mihomo_config::preflight_validate_rendered_mihomo_yaml(
+                &rendered,
+                smart_routing_enabled,
+            ) {
+                bail!("rendered Mihomo config failed preflight invariant: {inv_err}");
+            }
 
             std::fs::create_dir_all(&installed.home_dir).with_context(|| {
                 format!(
@@ -10839,11 +11673,307 @@ mod runtime {
 
             mgr.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn transactional_router_apply_does_not_advance_applied_rev_or_overwrite_lkg_on_failure() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_route_mode = "rule".into();
+            cfg.vpn_template_preset = "none".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), write_lock)));
+
+            let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            // 1. Apply valid rev=10 (proxy mode) -> MUST advance applied_rev to 10 and write atomic LKG!
+            let _ = mgr
+                .local_apply(LocalVpnApplyReq {
+                    listen_port: Some(free_port),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let mut good_topo = sample_topology();
+            good_topo.scope_rev = 10;
+            let ok_reply = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 10,
+                    enabled: true,
+                    gateway_mode: VpnGatewayMode::Proxy,
+                    route_mode: VpnRouteMode::Rule,
+                    template_preset: "none".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: true,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: false,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 10,
+                    topology: good_topo,
+                })
+                .await;
+            assert!(matches!(
+                ok_reply,
+                ClientMsg::VpnGatewayStatus {
+                    applied_rev: 10,
+                    apply_state: VpnGatewayApplyState::Applied,
+                    ..
+                }
+            ));
+            let lkg_path = tmp.path().join("vpn").join("last_known_good.json");
+            let lkg_before = RouterApplyTransaction::load_lkg(&lkg_path)
+                .expect("successful apply must atomically persist last_known_good.json");
+            assert_eq!(lkg_before.applied_rev, 10);
+            assert_eq!(lkg_before.gateway_mode, "proxy");
+            assert_eq!(lkg_before.route_mode, "rule");
+
+            // 2. Apply failing rev=11 (references an uncached template digest offline so reconcile fails!)
+            //    P0 invariant: `applied_rev` MUST stay 10, `attempted_rev` == 11, LKG MUST NOT be overwritten,
+            //    and `config.toml` MUST retain the known-good `route_mode = "rule"`!
+            let mut failing_topo = sample_topology();
+            failing_topo.scope_rev = 11;
+            failing_topo.template_id = Some("offline-missing-template".into());
+            failing_topo.template_sha256 = Some("f".repeat(64));
+            let fail_reply = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 11,
+                    enabled: true,
+                    gateway_mode: VpnGatewayMode::Proxy,
+                    route_mode: VpnRouteMode::Global,
+                    template_preset: "offline-missing-template".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: false,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: true,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 11,
+                    topology: failing_topo,
+                })
+                .await;
+            match fail_reply {
+                ClientMsg::VpnGatewayStatus {
+                    applied_rev,
+                    apply_state,
+                    apply_error,
+                    ..
+                } => {
+                    assert_eq!(
+                        applied_rev, 10,
+                        "failed gateway config MUST NOT advance applied_rev!"
+                    );
+                    assert_eq!(apply_state, VpnGatewayApplyState::Failed);
+                    assert!(apply_error.is_some());
+                }
+                other => panic!("expected VpnGatewayStatus, got {other:?}"),
+            }
+
+            let (desired_rev, attempted_rev, applied_rev, lkg_after) =
+                mgr.router_transaction_snapshot().await;
+            assert_eq!(desired_rev, 11);
+            assert_eq!(attempted_rev, 11);
+            assert_eq!(applied_rev, 10);
+            assert_eq!(
+                lkg_after.as_ref().map(|s| s.applied_rev),
+                Some(10),
+                "LKG must remain at rev=10"
+            );
+            let lkg_disk = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert_eq!(lkg_disk.applied_rev, 10);
+            assert_eq!(lkg_disk.route_mode, "rule");
+            assert_eq!(lkg_disk.template_preset, "none");
+
+            let persisted_disk = crate::config::load(&cfg_path).unwrap();
+            assert_eq!(persisted_disk.vpn_route_mode, "rule");
+            assert_eq!(persisted_disk.vpn_template_preset, "none");
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn router_rollback_watchdog_auto_restores_lkg_when_unconfirmed_and_disarms_on_confirm() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_route_mode = "rule".into();
+            cfg.vpn_template_preset = "none".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), write_lock)));
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            // 1. Establish LKG: proxy mode, route_mode = "rule".
+            mgr.local_apply(LocalVpnApplyReq {
+                enabled: Some(true),
+                gateway_mode: Some("proxy".into()),
+                route_mode: Some("rule".into()),
+                listen_port: Some(free_port),
+                system_proxy: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            // 2. Stage a risky change (without committing LKG) and arm short 50ms rollback watchdog.
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.route_mode = "direct".into();
+            }
+            let _tx_unconfirmed = mgr
+                .arm_router_rollback_watchdog(Duration::from_millis(50), "unconfirmed change")
+                .await;
+
+            // Watchdog MUST fire automatically and restore LKG (`route_mode = "rule"`)!
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let st = mgr.local_status().await;
+                    if st.apply_state == "rolled_back" && st.route_mode == "rule" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("unconfirmed rollback watchdog must auto-restore LKG");
+
+            // 3. Stage a valid change (`route_mode = "global"`), arm watchdog, and CONFIRM before timeout!
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.route_mode = "global".into();
+            }
+            let tx_confirmed = mgr
+                .arm_router_rollback_watchdog(Duration::from_millis(120), "confirmed change")
+                .await;
+            let disarmed = mgr.confirm_apply(Some(tx_confirmed)).await.unwrap();
+            assert!(disarmed, "confirm_apply must disarm matching rollback watchdog");
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let st_after = mgr.local_status().await;
+            assert_eq!(
+                st_after.route_mode, "global",
+                "confirmed change must survive past watchdog window"
+            );
+
+            // 4. Preflight validation checks `tls-fallback` invariant cleanly.
+            let preflight = mgr.preflight_validate_gateway_config().await.unwrap();
+            assert!(preflight.tls_fallback_ok);
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn probe_real_outbound_exit_ip_uses_proxy_and_rejects_management_or_private_ips() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            // 1. Pure IP validation rejects loopback, RFC1918, CGNAT, Fake-IP, and management IP!
+            let mgmt: IpAddr = "203.0.113.10".parse().unwrap();
+            assert!(!is_valid_public_exit_ip("127.0.0.1".parse().unwrap(), &[mgmt]));
+            assert!(!is_valid_public_exit_ip("10.0.0.1".parse().unwrap(), &[mgmt]));
+            assert!(!is_valid_public_exit_ip("192.168.1.1".parse().unwrap(), &[mgmt]));
+            assert!(!is_valid_public_exit_ip("100.64.0.5".parse().unwrap(), &[mgmt]));
+            assert!(!is_valid_public_exit_ip("198.18.0.1".parse().unwrap(), &[mgmt]));
+            assert!(!is_valid_public_exit_ip(mgmt, &[mgmt]));
+            assert!(is_valid_public_exit_ip("198.51.100.77".parse().unwrap(), &[mgmt]));
+
+            // 2. Local mock HTTP proxy that inspects the outbound GET and replies with an observer IP.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("/mgmt") {
+                            "203.0.113.10"
+                        } else if req.contains("/private") {
+                            "100.64.0.12"
+                        } else {
+                            "{\"ip\":\"198.51.100.77\"}"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.flush().await;
+                    });
+                }
+            });
+
+            // Management IP and CGNAT IP MUST be skipped; third observer returns verified public exit IP!
+            let res = probe_real_outbound_exit_ip(
+                Some(&proxy_addr.to_string()),
+                &[
+                    "http://observer.invalid/mgmt",
+                    "http://observer.invalid/private",
+                    "http://observer.invalid/public",
+                ],
+                &[mgmt],
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("probe must skip management/private IPs and accept verified public exit IP");
+            assert_eq!(res.observed_ip, "198.51.100.77".parse::<IpAddr>().unwrap());
+            assert_eq!(res.observer_url, "http://observer.invalid/public");
+
+            // When ALL observers return management IP, probe MUST fail closed!
+            let err = probe_real_outbound_exit_ip(
+                Some(&proxy_addr.to_string()),
+                &["http://observer.invalid/mgmt"],
+                &[mgmt],
+                Duration::from_secs(3),
+            )
+            .await
+            .expect_err("probe MUST fail closed when observer returns management IP");
+            assert!(err.to_string().contains("management"));
+
+            srv.abort();
+        }
     }
 }
 
 #[cfg(feature = "vpn-client")]
-pub use runtime::VpnRuntimeManager;
+pub use runtime::{
+    DEFAULT_EXIT_IP_OBSERVERS, DEFAULT_ROUTER_ROLLBACK_WINDOW, ExitIpProbeResult,
+    LastKnownGoodSnapshot, RouterApplyTransaction, RouterPreflightReport, VpnRuntimeManager,
+    is_valid_public_exit_ip, probe_real_outbound_exit_ip,
+};
 
 #[cfg(not(feature = "vpn-client"))]
 mod stub {
@@ -10898,9 +12028,9 @@ mod stub {
             }
         }
 
-        pub async fn handle_gateway_config(&self, payload: VpnGatewayConfigPayload) -> ClientMsg {
+        pub async fn handle_gateway_config(&self, _payload: VpnGatewayConfigPayload) -> ClientMsg {
             ClientMsg::VpnGatewayStatus {
-                applied_rev: payload.desired_rev,
+                applied_rev: 0,
                 apply_state: VpnGatewayApplyState::Failed,
                 apply_error: Some("this build was compiled without vpn-client".into()),
                 active_paths: Vec::new(),

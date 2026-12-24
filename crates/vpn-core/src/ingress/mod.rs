@@ -54,6 +54,37 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Typed error indicating that HarborFabric (`fabricd`) authoritatively denied a
+/// managed transit dial due to policy, redline, revocation, or mandatory enforcement.
+/// Callers MUST fail closed and NEVER fall back to direct outbound internet TCP dial.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("fabric policy denied transit: {0}")]
+pub struct FabricPolicyDeniedError(pub String);
+
+fn is_authoritative_fabric_denial(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<FabricHardExhaustedError>().is_some()
+        || err.downcast_ref::<FabricPolicyDeniedError>().is_some()
+    {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    [
+        "redline",
+        "policy",
+        "denied",
+        "forbidden",
+        "unauthorized",
+        "quota",
+        "exhausted",
+        "revoked",
+        "no authorized",
+        "not allowed",
+        "prohibited",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
 /// Operating role of an ingress node.
 #[derive(Clone)]
 pub enum IngressNodeRole {
@@ -86,6 +117,10 @@ pub struct IngressRouter {
     /// Optional local HarborFabric (`fabricd`) L4 TCP transit dialer (used for kernel-routable
     /// Entry -> Exit and multi-hop chain transit via `fabricd` `splice(2)`).
     fabric_transit_dialer: RwLock<Option<Arc<dyn FabricTransitDialer>>>,
+    /// When `true`, managed forwarding routes MUST traverse HarborFabric (`fabricd`) and
+    /// fail closed on any missing route or fabric error — NEVER silently falling back to
+    /// direct outbound TCP dial.
+    enforce_fabric_policy: AtomicBool,
     /// Known authorized Entry node overlay IPs (used by `MeshFlowServer` on Exit nodes
     /// to distinguish Entry-relayed flows from direct client connections when per-user
     /// entry IP metadata is not configured on `NodeAuthTable`).
@@ -109,6 +144,7 @@ impl IngressRouter {
             allow_loopback_egress: false,
             overlay_dialer: RwLock::new(None),
             fabric_transit_dialer: RwLock::new(None),
+            enforce_fabric_policy: AtomicBool::new(false),
             authorized_entry_ips: RwLock::new(HashSet::new()),
             transit_routes: RwLock::new(Vec::new()),
             local_chain_mhvf: RwLock::new(None),
@@ -129,6 +165,7 @@ impl IngressRouter {
             allow_loopback_egress,
             overlay_dialer: RwLock::new(None),
             fabric_transit_dialer: RwLock::new(None),
+            enforce_fabric_policy: AtomicBool::new(false),
             authorized_entry_ips: RwLock::new(HashSet::new()),
             transit_routes: RwLock::new(Vec::new()),
             local_chain_mhvf: RwLock::new(None),
@@ -141,6 +178,18 @@ impl IngressRouter {
 
     pub fn set_fabric_transit_dialer(&self, dialer: Option<Arc<dyn FabricTransitDialer>>) {
         *self.fabric_transit_dialer.write() = dialer;
+    }
+
+    /// Enable or disable mandatory fail-closed HarborFabric enforcement for transit dials.
+    /// When enabled, `IngressRouter` NEVER falls back to direct outbound TCP dial if `fabricd`
+    /// is missing, returns no route, or fails/denies the dial.
+    pub fn set_enforce_fabric_policy(&self, enforce: bool) {
+        self.enforce_fabric_policy.store(enforce, Ordering::Release);
+    }
+
+    /// Returns `true` when managed transit dials fail closed on any HarborFabric refusal/absence.
+    pub fn is_fabric_policy_enforced(&self) -> bool {
+        self.enforce_fabric_policy.load(Ordering::Acquire)
     }
 
     pub fn set_transit_routes(&self, routes: Vec<VpnCompiledTransitRoute>) {
@@ -404,8 +453,14 @@ impl IngressRouter {
         &self,
         addr: SocketAddr,
     ) -> Result<Option<tokio::net::TcpStream>> {
+        let enforced = self.enforce_fabric_policy.load(Ordering::Acquire);
         let fabric_dialer = self.fabric_transit_dialer.read().clone();
         let Some(fd) = fabric_dialer else {
+            if enforced {
+                return Err(anyhow::Error::new(FabricPolicyDeniedError(format!(
+                    "fabric policy enforced for {addr} but no fabricd transit dialer is attached (direct fallback prohibited)"
+                ))));
+            }
             return Ok(None);
         };
         match fd.dial_fabric_tcp(addr, DEFAULT_DIAL_TIMEOUT).await {
@@ -413,13 +468,37 @@ impl IngressRouter {
                 let _ = tcp.set_nodelay(true);
                 Ok(Some(tcp))
             }
-            Ok(None) => Ok(None),
-            Err(e) if e.downcast_ref::<FabricHardExhaustedError>().is_some() => Err(e),
+            Ok(None) => {
+                if enforced {
+                    return Err(anyhow::Error::new(FabricPolicyDeniedError(format!(
+                        "fabric policy enforced: no authorized fabricd route for {addr} (direct fallback prohibited)"
+                    ))));
+                }
+                Ok(None)
+            }
+            Err(e) if is_authoritative_fabric_denial(&e) => {
+                tracing::warn!(
+                    target = %addr,
+                    error = %e,
+                    "vpn-ingress: fabricd authoritatively denied transit; failing closed (direct fallback prohibited)"
+                );
+                Err(e)
+            }
+            Err(e) if enforced => {
+                tracing::warn!(
+                    target = %addr,
+                    error = %e,
+                    "vpn-ingress: fabric-enforced transit dial failed; failing closed (direct fallback prohibited)"
+                );
+                Err(anyhow::Error::new(FabricPolicyDeniedError(format!(
+                    "fabric-enforced transit dial to {addr} failed: {e}"
+                ))))
+            }
             Err(e) => {
                 tracing::debug!(
                     target = %addr,
                     error = %e,
-                    "vpn-ingress: fabricd transit dial unavailable; falling back to direct protected TCP"
+                    "vpn-ingress: fabricd transit dial unavailable (non-enforced); falling back to direct protected TCP"
                 );
                 Ok(None)
             }
@@ -2237,5 +2316,138 @@ mod linux_splice_tests {
             Some(FINAL_CHUNK as u64),
             "remaining quota must be refunded cleanly on try_join! cancellation"
         );
+    }
+}
+
+#[cfg(test)]
+mod fabric_enforcement_tests {
+    use super::*;
+    use crate::types::NoopSocketBinder;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    enum MockFabricBehavior {
+        NoRoute,
+        PolicyDenied,
+        RedlineDenied,
+        HardQuotaExhausted,
+        TransientIoError,
+    }
+
+    struct MockFabricDialer {
+        behavior: MockFabricBehavior,
+    }
+
+    #[async_trait]
+    impl FabricTransitDialer for MockFabricDialer {
+        async fn dial_fabric_tcp(
+            &self,
+            target_addr: SocketAddr,
+            _timeout: Duration,
+        ) -> Result<Option<tokio::net::TcpStream>> {
+            match self.behavior {
+                MockFabricBehavior::NoRoute => Ok(None),
+                MockFabricBehavior::PolicyDenied => Err(anyhow::Error::new(
+                    FabricPolicyDeniedError(format!("route to {target_addr} denied by policy")),
+                )),
+                MockFabricBehavior::RedlineDenied => {
+                    Err(anyhow!("carrier redline violation: po0-gz -> sh-jp-iplc forbidden"))
+                }
+                MockFabricBehavior::HardQuotaExhausted => Err(anyhow::Error::new(
+                    FabricHardExhaustedError("95% carrier hard cutoff".into()),
+                )),
+                MockFabricBehavior::TransientIoError => {
+                    Err(anyhow!("loopback connect ECONNREFUSED"))
+                }
+            }
+        }
+    }
+
+    async fn spawn_direct_canary_listener() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                accepts_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (addr, accepts, task)
+    }
+
+    #[tokio::test]
+    async fn fabric_policy_and_redline_denials_never_fall_back_to_direct_tcp() {
+        let (canary_addr, direct_accepts, canary_task) = spawn_direct_canary_listener().await;
+        let router = IngressRouter::with_loopback_egress(
+            IngressNodeRole::Entry {
+                node_id: "entry-gz".into(),
+                exit_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            },
+            Arc::new(NoopSocketBinder),
+            vec![],
+            true,
+        );
+
+        // Even when global `enforce_fabric_policy` is false, authoritative denials
+        // (FabricPolicyDeniedError, redline rejection, hard quota exhaustion) MUST fail closed!
+        for behavior in [
+            MockFabricBehavior::PolicyDenied,
+            MockFabricBehavior::RedlineDenied,
+            MockFabricBehavior::HardQuotaExhausted,
+        ] {
+            router.set_fabric_transit_dialer(Some(Arc::new(MockFabricDialer { behavior })));
+            let res = router
+                .dial_overlay_or_protected_tcp_dispatched(canary_addr)
+                .await;
+            assert!(
+                res.is_err(),
+                "authoritative fabric denial must fail closed and never dial direct TCP"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            0,
+            "direct TCP listener must receive ZERO fallback connections on fabric denials"
+        );
+
+        // When `enforce_fabric_policy` is enabled, even NoRoute, TransientIoError, or missing dialer
+        // MUST fail closed and NEVER fall back to direct outbound TCP!
+        router.set_enforce_fabric_policy(true);
+        assert!(router.is_fabric_policy_enforced());
+
+        for behavior in [
+            MockFabricBehavior::NoRoute,
+            MockFabricBehavior::TransientIoError,
+        ] {
+            router.set_fabric_transit_dialer(Some(Arc::new(MockFabricDialer { behavior })));
+            let err = router
+                .dial_overlay_or_protected_tcp_dispatched(canary_addr)
+                .await
+                .err()
+                .expect("enforced fabric mode must fail closed on missing route or transient dial error");
+            assert!(
+                err.downcast_ref::<FabricPolicyDeniedError>().is_some(),
+                "expected FabricPolicyDeniedError, got {err:#}"
+            );
+        }
+
+        router.set_fabric_transit_dialer(None);
+        let err = router
+            .dial_overlay_or_protected_tcp_dispatched(canary_addr)
+            .await
+            .err()
+            .expect("enforced fabric mode must fail closed when no fabric dialer is attached");
+        assert!(err.downcast_ref::<FabricPolicyDeniedError>().is_some());
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            0,
+            "direct TCP listener must receive ZERO fallback connections under enforced fabric policy"
+        );
+
+        canary_task.abort();
     }
 }
