@@ -1612,6 +1612,11 @@ pub(crate) mod sshd {
         shared_stream: bool,
         shared_refresh: Option<super::access_revocation::SharedRefresh>,
         shared_cancel: Option<tokio_util::sync::CancellationToken>,
+        /// Cross-org share-lease revocation token ONLY (`Some` exclusively on
+        /// `Handler::new_shared`). Distinct from `shared_cancel`, which `Drop`
+        /// cancels on every TCP disconnect so normal persistent SSH sessions
+        /// survive client disconnects and honor their configured 7d/forever TTL.
+        shared_lease_cancel: Option<tokio_util::sync::CancellationToken>,
         stream_grant: Option<super::Grant>,
         /// Whether the session-deadline watchdog is running; armed on the
         /// first channel open so multiplexed channels share one timer.
@@ -1712,6 +1717,7 @@ pub(crate) mod sshd {
                 shared_stream: false,
                 shared_refresh: None,
                 shared_cancel: Some(generation.cancel.child_token()),
+                shared_lease_cancel: None,
                 tasks: generation.tasks.clone(),
                 cleanup_errors: generation.errors.clone(),
                 _session_task: generation.tasks.token(),
@@ -1755,6 +1761,7 @@ pub(crate) mod sshd {
             let mut handler = Self::new(ctx, peer);
             handler.shared_stream = true;
             handler.shared_refresh = refresh;
+            handler.shared_lease_cancel = Some(cancel.clone());
             let own = handler.shared_cancel.as_ref().unwrap().clone();
             handler.tasks.spawn(async move {
                 tokio::select! { _ = cancel.cancelled() => own.cancel(), _ = own.cancelled() => {} }
@@ -4026,7 +4033,7 @@ pub(crate) mod sshd {
                     classic_counted: self.classic_counted.clone(),
                     via_service: self.ctx.via_service,
                     protocol_v2: is_pty_v2,
-                    shared_lease_cancel: self.shared_cancel.clone(),
+                    shared_lease_cancel: self.shared_lease_cancel.clone(),
                     peer: self.peer,
                     open_auth,
                     resume_only: self.resume_only.clone(),

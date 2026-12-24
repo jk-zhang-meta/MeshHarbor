@@ -407,6 +407,32 @@ pub fn resolve_entitled_cells(
     out
 }
 
+/// Project a subscriber's entitled matrix cells into deduplicated `(allowed_exit_node_ids,
+/// allowed_entry_node_ids)` so `VpnUserGrant` and pushed `VpnNodeAuthTable` stay strictly
+/// synchronized with explicit matrix permission groups.
+pub fn project_subscription_node_ids(
+    subscription: &VpnSubscription,
+    groups: &[VpnPermissionGroup],
+    lines: &[VpnLine],
+    exits: &[VpnExit],
+    cells: &[VpnCell],
+) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    let resolved = resolve_entitled_cells(subscription, groups, lines, exits, cells);
+    let mut exit_seen = HashSet::new();
+    let mut entry_seen = HashSet::new();
+    let mut exit_ids = Vec::new();
+    let mut entry_ids = Vec::new();
+    for r in resolved {
+        if exit_seen.insert(r.exit.node_id) {
+            exit_ids.push(r.exit.node_id);
+        }
+        if entry_seen.insert(r.line.ingress_node_id) {
+            entry_ids.push(r.line.ingress_node_id);
+        }
+    }
+    (exit_ids, entry_ids)
+}
+
 /// Fail-closed reason why a subscriber cannot fetch or use VPN access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2828,21 +2854,34 @@ async fn handle_upsert_admin_subscription(
         updated_at: now,
     };
     let saved_sub = upsert_subscription_row(&state.db, &sub_doc).await?;
+    let (lines_all, exits_all, cells_all) = load_tenant_matrix(&state.db, tenant_id).await?;
+    let (proj_exits, proj_entries) =
+        project_subscription_node_ids(&saved_sub, &groups, &lines_all, &exits_all, &cells_all);
+    let allowed_exits = if !proj_exits.is_empty() {
+        proj_exits
+    } else {
+        existing_grant
+            .as_ref()
+            .map(|g| g.allowed_exit_node_ids.clone())
+            .unwrap_or_default()
+    };
+    let allowed_entries = if !proj_entries.is_empty() {
+        proj_entries
+    } else {
+        existing_grant
+            .as_ref()
+            .map(|g| g.allowed_entry_node_ids.clone())
+            .unwrap_or_default()
+    };
 
-    // Persist unified practical limits onto VpnUserGrant (preserving existing legacy RBAC node lists).
+    // Persist unified practical limits + projected matrix node entitlements onto VpnUserGrant.
     let saved_grant = state
         .vpn
         .upsert_grant_with_quotas(
             tenant_id,
             target_user_id,
-            existing_grant
-                .as_ref()
-                .map(|g| g.allowed_exit_node_ids.clone())
-                .unwrap_or_default(),
-            existing_grant
-                .as_ref()
-                .map(|g| g.allowed_entry_node_ids.clone())
-                .unwrap_or_default(),
+            allowed_exits,
+            allowed_entries,
             existing_grant
                 .as_ref()
                 .map(|g| g.allow_direct_exit)
@@ -3097,6 +3136,7 @@ async fn handle_mirror_xboard(
     }
 
     let all_groups = load_tenant_groups(&state.db, tenant_id).await?;
+    let (matrix_lines, matrix_exits, matrix_cells) = load_tenant_matrix(&state.db, tenant_id).await?;
     let group_id_by_name: HashMap<String, ObjectId> = all_groups
         .iter()
         .filter_map(|g| g.id.map(|id| (g.name.to_ascii_lowercase(), id)))
@@ -3214,7 +3254,14 @@ async fn handle_mirror_xboard(
             revoked_at: None,
             updated_at: now,
         };
-        let _ = upsert_subscription_row(&state.db, &sub).await?;
+        let saved_sub = upsert_subscription_row(&state.db, &sub).await?;
+        let (proj_exits, proj_entries) = project_subscription_node_ids(
+            &saved_sub,
+            &all_groups,
+            &matrix_lines,
+            &matrix_exits,
+            &matrix_cells,
+        );
 
         let existing_grant = state.vpn.find_grant(tenant_id, uid).await?;
         let reset_day = acc
@@ -3222,19 +3269,29 @@ async fn handle_mirror_xboard(
             .or_else(|| existing_grant.as_ref().map(|g| g.traffic_reset_day))
             .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY)
             .clamp(1, 28);
+        let allowed_exits = if !proj_exits.is_empty() {
+            proj_exits
+        } else {
+            existing_grant
+                .as_ref()
+                .map(|g| g.allowed_exit_node_ids.clone())
+                .unwrap_or_default()
+        };
+        let allowed_entries = if !proj_entries.is_empty() {
+            proj_entries
+        } else {
+            existing_grant
+                .as_ref()
+                .map(|g| g.allowed_entry_node_ids.clone())
+                .unwrap_or_default()
+        };
         let _ = state
             .vpn
             .upsert_grant_with_quotas(
                 tenant_id,
                 uid,
-                existing_grant
-                    .as_ref()
-                    .map(|g| g.allowed_exit_node_ids.clone())
-                    .unwrap_or_default(),
-                existing_grant
-                    .as_ref()
-                    .map(|g| g.allowed_entry_node_ids.clone())
-                    .unwrap_or_default(),
+                allowed_exits,
+                allowed_entries,
                 existing_grant
                     .as_ref()
                     .map(|g| g.allow_direct_exit)

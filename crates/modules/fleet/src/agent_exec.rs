@@ -1296,15 +1296,18 @@ pub async fn authorize_and_cancel_from_origin(
     )
     .await
     .map_err(|e| format!("{e:?}"))?;
-    grants::require(
+    if !grants::access(
         &state.core,
         target.tenant_id,
         origin.owner_user_id,
+        origin.id,
         target_id,
-        Capability::Exec,
     )
     .await
-    .map_err(|e| format!("{e:?}"))?;
+    .allows(Capability::Exec)
+    {
+        return Err(format!("{:?}", grants::denied()));
+    }
     cancel_for_origin(state, target.tenant_id, target_id, request_id)
         .await
         .map_err(|e| e.to_string())

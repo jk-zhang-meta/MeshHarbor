@@ -840,6 +840,29 @@ pub async fn run_cp_resume(
     };
 
     if records.is_empty() {
+        if target.eq_ignore_ascii_case("all")
+            && let Ok(store) = JobJournalStore::open_default()
+            && let Ok(jobs) = store.list()
+        {
+            let incomplete: Vec<_> = jobs.into_iter().filter(|j| !j.is_complete()).collect();
+            if !incomplete.is_empty() {
+                let mut exit_code = 0i32;
+                for job in incomplete {
+                    let args = CpCliArgs {
+                        resume: Some(job.job_id),
+                        wait_online,
+                        json,
+                        ..Default::default()
+                    };
+                    args.validate()?;
+                    let rc = super::sync::run_copy_or_sync(&args).await?;
+                    if rc != 0 {
+                        exit_code = rc;
+                    }
+                }
+                return Ok(exit_code);
+            }
+        }
         if json {
             println!("{{\"resumed\":0}}");
         } else {
@@ -878,7 +901,24 @@ pub async fn run_cp_resume(
 pub async fn run_cp_subcommand(sub: CpSubcommand) -> Result<i32> {
     let ledger = open_default_cp_ledger()?;
     match sub {
-        CpSubcommand::Ls { all, json } => run_cp_ls(&ledger, all, json),
+        CpSubcommand::Ls { all, json } => {
+            let ledger_recs = ledger.list_transfers(all).unwrap_or_default();
+            if !ledger_recs.is_empty() {
+                return run_cp_ls(&ledger, all, json);
+            }
+            if let Ok(store) = JobJournalStore::open_default()
+                && let Ok(jobs) = store.list()
+            {
+                let filtered: Vec<_> = jobs
+                    .into_iter()
+                    .filter(|j| all || !j.is_complete())
+                    .collect();
+                if !filtered.is_empty() {
+                    return super::journal::run_jobs_list(&store, json);
+                }
+            }
+            run_cp_ls(&ledger, all, json)
+        }
         CpSubcommand::Resume {
             target,
             wait_online,

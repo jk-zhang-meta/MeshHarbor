@@ -3040,6 +3040,102 @@ pub fn compile_transit_routes_for_node(
     routes
 }
 
+/// Collect the first enabled `ss2022` cell's `ss2022_server_psk_b64` per node
+/// (`ingress_node_id` or `exit.node_id`) so ingress servers automatically share
+/// the exact server iPSK published in live matrix subscriptions when no manual
+/// `node_secret_config.ss2022_server_psk` override is set.
+pub fn collect_cell_ss2022_psk_by_node(
+    lines: &[meshharbor_db::models::vpn::VpnLine],
+    exits: &[meshharbor_db::models::vpn::VpnExit],
+    cells: &[meshharbor_db::models::vpn::VpnCell],
+) -> HashMap<ObjectId, String> {
+    let line_node: HashMap<ObjectId, ObjectId> = lines
+        .iter()
+        .filter(|l| l.enabled)
+        .filter_map(|l| l.id.map(|id| (id, l.ingress_node_id)))
+        .collect();
+    let exit_node: HashMap<ObjectId, ObjectId> = exits
+        .iter()
+        .filter(|e| e.enabled)
+        .filter_map(|e| e.id.map(|id| (id, e.node_id)))
+        .collect();
+    let mut out = HashMap::new();
+    for c in cells {
+        if !c.enabled || !c.protocols.iter().any(|p| p == "ss2022") {
+            continue;
+        }
+        let Some(psk) = c
+            .ss2022_server_psk_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some(&lnid) = line_node.get(&c.line_id) {
+            out.entry(lnid).or_insert_with(|| psk.to_string());
+        }
+        if let Some(&enid) = exit_node.get(&c.exit_id) {
+            out.entry(enid).or_insert_with(|| psk.to_string());
+        }
+    }
+    out
+}
+
+/// Overlay each subscriber's stable, non-rotating `VpnSubscription` credentials
+/// (`protocol_uuid` and `ss2022_user_psk_b64`) onto the pushed `VpnNodeAuthTablePayload`
+/// while preserving the daily HMAC credentials in `prev_*` for backward compatibility.
+pub fn apply_subscription_credentials_to_auth_table(
+    table: &mut VpnNodeAuthTablePayload,
+    subs_by_user: &HashMap<ObjectId, meshharbor_db::models::vpn::VpnSubscription>,
+    cell_ss2022_server_psk_b64: Option<&str>,
+    now_ms: i64,
+) {
+    use base64::Engine as _;
+    if let Some(psk) = cell_ss2022_server_psk_b64.filter(|s| !s.is_empty())
+        && let Some(sec) = table.node_secret_config.as_mut()
+        && sec
+            .ss2022_server_psk
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        sec.ss2022_server_psk = Some(psk.to_string());
+    }
+    for entry in &mut table.entries {
+        let Ok(uid) = ObjectId::parse_str(&entry.user_id) else {
+            continue;
+        };
+        let Some(sub) = subs_by_user.get(&uid) else {
+            continue;
+        };
+        if sub.revoked_at.is_some()
+            || sub.suspended
+            || sub.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+        {
+            continue;
+        }
+        if let Ok(parsed_uuid) = uuid::Uuid::parse_str(sub.protocol_uuid.trim()) {
+            let stable_hex = hex::encode(parsed_uuid.as_bytes());
+            if entry.vless_uuid_hex.as_deref() != Some(stable_hex.as_str()) {
+                entry.prev_vless_uuid_hex = entry.vless_uuid_hex.take();
+                entry.vless_uuid_hex = Some(stable_hex);
+            }
+        }
+        if !sub.ss2022_user_psk_b64.trim().is_empty()
+            && let Ok(decoded) =
+                base64::engine::general_purpose::STANDARD.decode(sub.ss2022_user_psk_b64.trim())
+            && (decoded.len() == 16 || decoded.len() == 32)
+        {
+            let stable_psk_hex = hex::encode(&decoded);
+            if entry.ss2022_user_psk_hex.as_deref() != Some(stable_psk_hex.as_str()) {
+                entry.prev_ss2022_user_psk_hex = entry.ss2022_user_psk_hex.take();
+                entry.ss2022_user_psk_hex = Some(stable_psk_hex);
+            }
+        }
+    }
+}
+
 /// Pure, DB-free builder for [`VpnNodeAuthTablePayload`] delivered to an Entry
 /// or Exit node over its authenticated agent WS.
 ///
@@ -5109,6 +5205,20 @@ async fn push_node_auth_tables_local_inner(
     let now_ms = now_unix_ms();
 
     let mut all_sent = true;
+    let subs_by_user: HashMap<ObjectId, meshharbor_db::models::vpn::VpnSubscription> =
+        crate::vpn_matrix::load_tenant_subscriptions(&state.db, tenant_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.user_id, s))
+            .collect();
+    let cell_ss2022_psk_by_node: HashMap<ObjectId, String> =
+        match crate::vpn_matrix::load_tenant_matrix(&state.db, tenant_id).await {
+            Ok((lines, exits, cells)) => {
+                collect_cell_ss2022_psk_by_node(&lines, &exits, &cells)
+            }
+            Err(_) => HashMap::new(),
+        };
     for node in &live_nodes {
         if !node.vpn_role.is_active() || is_node_temporary(node, &temp_agents) {
             continue;
@@ -5120,7 +5230,7 @@ async fn push_node_auth_tables_local_inner(
             continue;
         }
         let carrier_usage = node.id.and_then(|nid| usage_by_node.get(&nid));
-        if let Some(table) = build_node_auth_table_pure_with_carrier(
+        if let Some(mut table) = build_node_auth_table_pure_with_carrier(
             tenant_id,
             node,
             revision,
@@ -5133,21 +5243,25 @@ async fn push_node_auth_tables_local_inner(
             &policies,
             carrier_usage,
             Some(&NODE_CARRIER_TELEMETRY),
-        ) && let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
-            agent_id,
-            tenant_id,
-            ServerMsg::VpnNodeAuthTable {
-                payload: Box::new(table),
-            },
-        ) && is_retryable_vpn_send_err(&e)
-        {
-            warn!(
-                tenant = %tenant_id,
-                agent = %agent_id,
-                error = %e,
-                "vpn: retryable failure enqueueing VpnNodeAuthTable"
-            );
-            all_sent = false;
+        ) {
+            let cell_psk = node.id.and_then(|nid| cell_ss2022_psk_by_node.get(&nid).map(String::as_str));
+            apply_subscription_credentials_to_auth_table(&mut table, &subs_by_user, cell_psk, now_ms as i64);
+            if let Err(e) = state.fleet.rc_hub.send_vpn_to_agent_in_tenant(
+                agent_id,
+                tenant_id,
+                ServerMsg::VpnNodeAuthTable {
+                    payload: Box::new(table),
+                },
+            ) && is_retryable_vpn_send_err(&e)
+            {
+                warn!(
+                    tenant = %tenant_id,
+                    agent = %agent_id,
+                    error = %e,
+                    "vpn: retryable failure enqueueing VpnNodeAuthTable"
+                );
+                all_sent = false;
+            }
         }
     }
     if all_sent {
@@ -5214,12 +5328,13 @@ pub async fn push_single_node_auth_table_local(
     let Ok(carrier_usage) = state.vpn.find_node_usage(tenant_id, node_id).await else {
         return false;
     };
-    if let Some(table) = build_node_auth_table_pure_with_carrier(
+    let now_ms = now_unix_ms();
+    if let Some(mut table) = build_node_auth_table_pure_with_carrier(
         tenant_id,
         target_node,
         revision,
         &secret,
-        now_unix_ms(),
+        now_ms,
         &members,
         &live_nodes,
         &temp_agents,
@@ -5228,6 +5343,22 @@ pub async fn push_single_node_auth_table_local(
         carrier_usage.as_ref(),
         Some(&NODE_CARRIER_TELEMETRY),
     ) {
+        let subs_by_user: HashMap<ObjectId, meshharbor_db::models::vpn::VpnSubscription> =
+            crate::vpn_matrix::load_tenant_subscriptions(&state.db, tenant_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.user_id, s))
+                .collect();
+        let cell_psk_map: HashMap<ObjectId, String> =
+            match crate::vpn_matrix::load_tenant_matrix(&state.db, tenant_id).await {
+                Ok((lines, exits, cells)) => {
+                    collect_cell_ss2022_psk_by_node(&lines, &exits, &cells)
+                }
+                Err(_) => HashMap::new(),
+            };
+        let cell_psk = cell_psk_map.get(&node_id).map(String::as_str);
+        apply_subscription_credentials_to_auth_table(&mut table, &subs_by_user, cell_psk, now_ms as i64);
         return state
             .fleet
             .rc_hub
