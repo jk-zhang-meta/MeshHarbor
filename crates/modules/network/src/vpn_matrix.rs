@@ -669,6 +669,51 @@ pub struct UsageBatchIngestResult {
     pub newly_quota_exceeded_users: Vec<String>,
 }
 
+/// Pure, deterministic quota-billing transition computed from an account's current
+/// grant state and an incoming billed event, shared between the atomic PostgreSQL
+/// transaction and the in-memory reference ledger [`UsageLedgerState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantBillingTransition {
+    pub cur_period_start_ms: i64,
+    pub period_was_reset: bool,
+    pub prev_used_bytes: u64,
+    pub next_used_bytes: u64,
+    pub newly_exceeded_quota: bool,
+}
+
+pub fn compute_grant_billing_transition(
+    existing_used_bytes: u64,
+    existing_period_start_ms: i64,
+    reset_day: u8,
+    quota_bytes: Option<u64>,
+    billed_bytes: u64,
+    event_ms: i64,
+) -> GrantBillingTransition {
+    let cur_period_start_ms = billing_period_start_ms(event_ms, reset_day.clamp(1, 28));
+    let period_was_reset =
+        existing_period_start_ms > 0 && existing_period_start_ms < cur_period_start_ms;
+    let prev_used_bytes = if period_was_reset {
+        0
+    } else {
+        existing_used_bytes
+    };
+    let next_used_bytes = prev_used_bytes.saturating_add(billed_bytes);
+    let was_exceeded = quota_bytes
+        .filter(|&q| q > 0)
+        .is_some_and(|q| prev_used_bytes >= q);
+    let now_exceeded = quota_bytes
+        .filter(|&q| q > 0)
+        .is_some_and(|q| next_used_bytes >= q);
+    let newly_exceeded_quota = !was_exceeded && now_exceeded && billed_bytes > 0;
+    GrantBillingTransition {
+        cur_period_start_ms,
+        period_was_reset,
+        prev_used_bytes,
+        next_used_bytes,
+        newly_exceeded_quota,
+    }
+}
+
 /// Deterministic in-memory reference ledger matching the exact idempotent SQL semantics
 /// of `POST /api/agent/self/vpn/usage-batches` (used for exhaustive unit verification).
 #[derive(Debug, Default)]
@@ -686,6 +731,25 @@ impl UsageLedgerState {
         inputs: &[UsageBatchEventInput],
         now_ms: i64,
     ) -> UsageBatchIngestResult {
+        self.try_apply_batch_atomic(tenant_id, cells, inputs, now_ms, |_, _, _| Ok(()))
+            .expect("infallible quota hook cannot fail")
+    }
+
+    /// Transactional reference implementation mirroring `post_agent_usage_batches`:
+    /// each event commits `(seen_keys + events + grants)` atomically — if `on_quota_update`
+    /// returns `Err(msg)`, that event's dedup insert AND grant update are rolled back
+    /// completely so retries can re-ingest and bill without permanent billing loss.
+    pub fn try_apply_batch_atomic<F>(
+        &mut self,
+        tenant_id: ObjectId,
+        cells: &[VpnCell],
+        inputs: &[UsageBatchEventInput],
+        now_ms: i64,
+        mut on_quota_update: F,
+    ) -> Result<UsageBatchIngestResult, String>
+    where
+        F: FnMut(ObjectId, u64, u64) -> Result<(), String>,
+    {
         let cell_map: HashMap<ObjectId, &VpnCell> = cells
             .iter()
             .filter_map(|c| c.id.map(|id| (id, c)))
@@ -715,7 +779,8 @@ impl UsageLedgerState {
                 rejected += 1;
                 continue;
             }
-            if !self.seen_keys.insert((exit_id, ev.writer_epoch, ev.seq)) {
+            let dedup_key = (exit_id, ev.writer_epoch, ev.seq);
+            if self.seen_keys.contains(&dedup_key) {
                 deduplicated += 1;
                 continue;
             }
@@ -727,58 +792,66 @@ impl UsageLedgerState {
                 .unwrap_or_else(now_ms_truncated);
             let billed = compute_billed_bytes_ppm(ev.up_bytes, ev.down_bytes, cell.multiplier_ppm);
 
-            let grant = self.grants.entry(user_id).or_insert_with(|| VpnUserGrant {
-                id: Some(ObjectId::new()),
-                tenant_id,
-                user_id,
-                allowed_exit_node_ids: Vec::new(),
-                allowed_entry_node_ids: Vec::new(),
-                allow_direct_exit: false,
-                credential_rev: 0,
-                speed_limit_mbps: None,
-                traffic_quota_bytes: None,
-                traffic_used_bytes: 0,
-                traffic_reset_day: DEFAULT_TRAFFIC_RESET_DAY,
-                traffic_period_start_ms: billing_period_start_ms(
-                    event_ms,
-                    DEFAULT_TRAFFIC_RESET_DAY,
-                ),
-                device_limit: None,
-                max_concurrent_flows: None,
-                expires_at_ms: None,
-                suspended: false,
-                updated_by: user_id,
-                updated_at: event_dt,
-            });
+            // Stage candidate grant mutation BEFORE committing `seen_keys` / `events` / `grants`.
+            let mut staged_grant = self
+                .grants
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_else(|| VpnUserGrant {
+                    id: Some(ObjectId::new()),
+                    tenant_id,
+                    user_id,
+                    allowed_exit_node_ids: Vec::new(),
+                    allowed_entry_node_ids: Vec::new(),
+                    allow_direct_exit: false,
+                    credential_rev: 0,
+                    speed_limit_mbps: None,
+                    traffic_quota_bytes: None,
+                    traffic_used_bytes: 0,
+                    traffic_reset_day: DEFAULT_TRAFFIC_RESET_DAY,
+                    traffic_period_start_ms: billing_period_start_ms(
+                        event_ms,
+                        DEFAULT_TRAFFIC_RESET_DAY,
+                    ),
+                    device_limit: None,
+                    max_concurrent_flows: None,
+                    expires_at_ms: None,
+                    suspended: false,
+                    updated_by: user_id,
+                    updated_at: event_dt,
+                });
 
-            let cur_period = billing_period_start_ms(event_ms, grant.traffic_reset_day);
-            if grant.traffic_period_start_ms == 0 {
-                grant.traffic_period_start_ms = cur_period;
-            } else if grant.traffic_period_start_ms < cur_period {
-                grant.traffic_used_bytes = 0;
-                grant.traffic_period_start_ms = cur_period;
+            let transition = compute_grant_billing_transition(
+                staged_grant.traffic_used_bytes,
+                staged_grant.traffic_period_start_ms,
+                staged_grant.traffic_reset_day,
+                staged_grant.traffic_quota_bytes,
+                billed,
+                event_ms,
+            );
+            if billed > 0 {
+                // If quota accounting fails, roll back cleanly before mutating `seen_keys`/`events`/`grants`.
+                on_quota_update(user_id, ev.seq, billed)?;
             }
 
-            let prev_used = grant.traffic_used_bytes;
-            grant.traffic_used_bytes = grant.traffic_used_bytes.saturating_add(billed);
-            grant.updated_at = event_dt;
-
-            let was_exceeded = grant
-                .traffic_quota_bytes
-                .filter(|&q| q > 0)
-                .is_some_and(|q| prev_used >= q);
-            let now_exceeded = grant
-                .traffic_quota_bytes
-                .filter(|&q| q > 0)
-                .is_some_and(|q| grant.traffic_used_bytes >= q);
-            if !was_exceeded && now_exceeded && billed > 0 {
-                grant.credential_rev = grant.credential_rev.saturating_add(1);
+            if staged_grant.traffic_period_start_ms == 0
+                || staged_grant.traffic_period_start_ms < transition.cur_period_start_ms
+            {
+                staged_grant.traffic_period_start_ms = transition.cur_period_start_ms;
+            }
+            staged_grant.traffic_used_bytes = transition.next_used_bytes;
+            staged_grant.updated_at = event_dt;
+            if transition.newly_exceeded_quota {
+                staged_grant.credential_rev = staged_grant.credential_rev.saturating_add(1);
                 if exceeded_seen.insert(user_id) {
                     newly_exceeded.push(user_id.to_hex());
                 }
             }
 
-            let period_ym = period_ym_for_ms(event_ms, grant.traffic_reset_day);
+            let period_ym = period_ym_for_ms(event_ms, staged_grant.traffic_reset_day);
+            // Atomic commit of dedup key, usage event row, and updated grant.
+            self.seen_keys.insert(dedup_key);
+            self.grants.insert(user_id, staged_grant);
             self.events.push(VpnUsageEvent {
                 id: Some(ObjectId::new()),
                 tenant_id,
@@ -804,13 +877,13 @@ impl UsageLedgerState {
             accepted += 1;
         }
 
-        UsageBatchIngestResult {
+        Ok(UsageBatchIngestResult {
             accepted,
             deduplicated,
             rejected,
             billed_bytes_total,
             newly_quota_exceeded_users: newly_exceeded,
-        }
+        })
     }
 }
 
@@ -3751,13 +3824,26 @@ pub async fn post_agent_usage_batches(
             record_active_device_ips(auth_agent.tenant_id, user_id, &ev.active_client_ips, now_ms);
         }
 
-        let grant_reset_day = state
-            .vpn
-            .find_grant(auth_agent.tenant_id, user_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|g| g.traffic_reset_day.clamp(1, 28))
+        // Wrap idempotent `vpn_usage_events` insert and atomic `vpn_user_grants` quota
+        // accounting inside the SAME PostgreSQL transaction so any failure in quota billing
+        // rolls back the usage event insert completely (eliminating permanent billing loss
+        // on retry).
+        let mut tx = state.db.pool().begin().await.map_err(map_pg_err)?;
+
+        let existing_grant: Option<(i16, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT traffic_reset_day, traffic_period_start_ms, traffic_used_bytes, traffic_quota_bytes
+             FROM vpn_user_grants
+             WHERE tenant_id = $1 AND user_id = $2
+             FOR UPDATE",
+        )
+        .bind(auth_agent.tenant_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        let grant_reset_day = existing_grant
+            .map(|(rday, _, _, _)| rday.clamp(1, 28) as u8)
             .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
         let period_ym = period_ym_for_ms(event_ms, grant_reset_day);
         let billed = compute_billed_bytes_ppm(ev.up_bytes, ev.down_bytes, cell.multiplier_ppm);
@@ -3790,45 +3876,148 @@ pub async fn post_agent_usage_batches(
         .bind(i64::from(cell.multiplier_ppm))
         .bind(i64::try_from(billed).unwrap_or(i64::MAX))
         .bind(event_dt)
-        .fetch_optional(state.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_pg_err)?;
 
         if inserted.is_none() {
+            tx.rollback().await.map_err(map_pg_err)?;
             deduplicated += 1;
             continue;
         }
 
+        let mut newly_exceeded_quota = false;
+        let mut period_was_reset = false;
+        let mut after_used_bytes = 0u64;
+        let mut after_quota_bytes: Option<u64> = None;
+
+        if billed > 0 {
+            let (existing_used, existing_period_start, existing_quota) = match existing_grant {
+                Some((_, p_start, used, quota)) => (
+                    used.max(0) as u64,
+                    p_start,
+                    quota.map(|q| q.max(0) as u64),
+                ),
+                None => (0u64, 0i64, None),
+            };
+            let transition = compute_grant_billing_transition(
+                existing_used,
+                existing_period_start,
+                grant_reset_day,
+                existing_quota,
+                billed,
+                event_ms,
+            );
+            let billed_i64 = i64::try_from(billed).unwrap_or(i64::MAX);
+            let now_ts = now_ms_truncated();
+
+            let quota_update_res: Result<(i64, Option<i64>), sqlx::Error> = sqlx::query_as(
+                "INSERT INTO vpn_user_grants (
+                     id, tenant_id, user_id,
+                     allowed_exit_node_ids, allowed_entry_node_ids, allow_direct_exit,
+                     credential_rev, traffic_used_bytes, traffic_reset_day,
+                     traffic_period_start_ms, suspended, updated_by, updated_at
+                 )
+                 VALUES ($1, $2, $3, '{}', '{}', FALSE, 0, $4, $5, $6, FALSE, $3, $7)
+                 ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+                     traffic_used_bytes = CASE
+                         WHEN vpn_user_grants.traffic_period_start_ms > 0
+                          AND vpn_user_grants.traffic_period_start_ms < EXCLUDED.traffic_period_start_ms
+                         THEN EXCLUDED.traffic_used_bytes
+                         ELSE vpn_user_grants.traffic_used_bytes + EXCLUDED.traffic_used_bytes
+                     END,
+                     traffic_period_start_ms = CASE
+                         WHEN vpn_user_grants.traffic_period_start_ms = 0
+                           OR vpn_user_grants.traffic_period_start_ms < EXCLUDED.traffic_period_start_ms
+                         THEN EXCLUDED.traffic_period_start_ms
+                         ELSE vpn_user_grants.traffic_period_start_ms
+                     END,
+                     updated_at = EXCLUDED.updated_at
+                 RETURNING traffic_used_bytes, traffic_quota_bytes",
+            )
+            .bind(ObjectId::new())
+            .bind(auth_agent.tenant_id)
+            .bind(user_id)
+            .bind(billed_i64)
+            .bind(i16::from(grant_reset_day))
+            .bind(transition.cur_period_start_ms)
+            .bind(now_ts)
+            .fetch_one(&mut *tx)
+            .await;
+
+            let (updated_used_i64, updated_quota_i64) = match quota_update_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    warn!(
+                        tenant = %auth_agent.tenant_id,
+                        user = %user_id,
+                        %e,
+                        "vpn_matrix: failed to apply billed usage to grant; rolled back usage event transaction"
+                    );
+                    return Err(map_pg_err(e).into());
+                }
+            };
+
+            after_used_bytes = updated_used_i64.max(0) as u64;
+            after_quota_bytes = updated_quota_i64.map(|q| q.max(0) as u64);
+            period_was_reset = transition.period_was_reset;
+            newly_exceeded_quota = if existing_grant.is_some() {
+                transition.newly_exceeded_quota
+            } else {
+                let prev_used = after_used_bytes.saturating_sub(billed);
+                let was_exceeded = after_quota_bytes
+                    .filter(|&q| q > 0)
+                    .is_some_and(|q| prev_used >= q);
+                let now_exceeded = after_quota_bytes
+                    .filter(|&q| q > 0)
+                    .is_some_and(|q| after_used_bytes >= q);
+                !was_exceeded && now_exceeded && billed > 0
+            };
+
+            if newly_exceeded_quota {
+                if let Err(e) = sqlx::query(
+                    "UPDATE vpn_user_grants
+                     SET credential_rev = credential_rev + 1, updated_at = $3
+                     WHERE tenant_id = $1 AND user_id = $2",
+                )
+                .bind(auth_agent.tenant_id)
+                .bind(user_id)
+                .bind(now_ms_truncated())
+                .execute(&mut *tx)
+                .await
+                {
+                    let _ = tx.rollback().await;
+                    warn!(
+                        tenant = %auth_agent.tenant_id,
+                        user = %user_id,
+                        %e,
+                        "vpn_matrix: failed to bump credential_rev on quota exhaustion; rolled back usage event transaction"
+                    );
+                    return Err(map_pg_err(e).into());
+                }
+            }
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
+
         accepted += 1;
         billed_bytes_total = billed_bytes_total.saturating_add(billed);
 
-        if billed > 0 {
-            match state
-                .vpn
-                .record_traffic_usage(auth_agent.tenant_id, user_id, billed, event_ms)
-                .await
-            {
-                Ok(outcome) => {
-                    if outcome.newly_exceeded_quota {
-                        info!(
-                            tenant = %auth_agent.tenant_id,
-                            user = %user_id,
-                            used = outcome.grant.traffic_used_bytes,
-                            quota = ?outcome.grant.traffic_quota_bytes,
-                            "vpn_matrix: account exhausted monthly quota — revoking & refanning"
-                        );
-                        sync_users.push(user_id);
-                        if exceeded_seen.insert(user_id) {
-                            newly_exceeded_users.push(user_id.to_hex());
-                        }
-                    } else if outcome.period_was_reset {
-                        sync_users.push(user_id);
-                    }
-                }
-                Err(e) => {
-                    warn!(tenant = %auth_agent.tenant_id, user = %user_id, %e, "vpn_matrix: failed to apply billed usage to grant");
-                }
+        if newly_exceeded_quota {
+            info!(
+                tenant = %auth_agent.tenant_id,
+                user = %user_id,
+                used = after_used_bytes,
+                quota = ?after_quota_bytes,
+                "vpn_matrix: account exhausted monthly quota — revoking & refanning"
+            );
+            sync_users.push(user_id);
+            if exceeded_seen.insert(user_id) {
+                newly_exceeded_users.push(user_id.to_hex());
             }
+        } else if period_was_reset {
+            sync_users.push(user_id);
         }
     }
 
@@ -4515,5 +4704,146 @@ mod tests {
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].rate_rev, 2);
         assert!(cells[0].ss2022_server_psk_b64.is_some());
+    }
+
+    #[test]
+    fn atomic_usage_billing_rolls_back_event_insert_on_quota_failure_so_retry_bills_once() {
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let line = mk_line(tid, "GZ-BGP", "gz.example.com");
+        let exit = mk_exit(tid, "Tokyo", "JP");
+        let cell = mk_cell(tid, &line, &exit, 31001, 2_000_000); // 2.0x
+
+        let jan12 = Utc
+            .with_ymd_and_hms(2026, 1, 12, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let feb03 = Utc
+            .with_ymd_and_hms(2026, 2, 3, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        // 1. Pure transition helper checks legacy period init, quota boundary, no double-bump, and rollover.
+        let t_legacy = compute_grant_billing_transition(500, 0, 1, Some(2_000), 1_500, jan12);
+        assert!(!t_legacy.period_was_reset);
+        assert_eq!(t_legacy.prev_used_bytes, 500);
+        assert_eq!(t_legacy.next_used_bytes, 2_000);
+        assert!(t_legacy.newly_exceeded_quota);
+
+        let t_already = compute_grant_billing_transition(
+            2_000,
+            t_legacy.cur_period_start_ms,
+            1,
+            Some(2_000),
+            500,
+            jan12 + 1_000,
+        );
+        assert!(!t_already.newly_exceeded_quota);
+        assert_eq!(t_already.next_used_bytes, 2_500);
+
+        let t_rollover = compute_grant_billing_transition(
+            2_500,
+            t_legacy.cur_period_start_ms,
+            1,
+            Some(2_000),
+            600,
+            feb03,
+        );
+        assert!(t_rollover.period_was_reset);
+        assert_eq!(t_rollover.prev_used_bytes, 0);
+        assert_eq!(t_rollover.next_used_bytes, 600);
+        assert!(!t_rollover.newly_exceeded_quota);
+
+        // 2. Transactional rollback: seq=1 commits, seq=2 fails during quota accounting ->
+        //    seq=2 MUST NOT remain in `seen_keys` or `events`!
+        let mut ledger = UsageLedgerState::default();
+        ledger.grants.insert(
+            uid,
+            VpnUserGrant {
+                id: Some(ObjectId::new()),
+                tenant_id: tid,
+                user_id: uid,
+                allowed_exit_node_ids: vec![],
+                allowed_entry_node_ids: vec![],
+                allow_direct_exit: false,
+                credential_rev: 1,
+                speed_limit_mbps: None,
+                traffic_quota_bytes: Some(3_000),
+                traffic_used_bytes: 0,
+                traffic_reset_day: 1,
+                traffic_period_start_ms: billing_period_start_ms(jan12, 1),
+                device_limit: None,
+                max_concurrent_flows: None,
+                expires_at_ms: None,
+                suspended: false,
+                updated_by: uid,
+                updated_at: Utc::now(),
+            },
+        );
+        let batch = vec![
+            UsageBatchEventInput {
+                exit_id: exit.id.unwrap().to_hex(),
+                writer_epoch: 9,
+                seq: 1,
+                user_id: uid.to_hex(),
+                cell_id: cell.id.unwrap().to_hex(),
+                rate_rev: 1,
+                up_bytes: 250,
+                down_bytes: 500, // 750 * 2.0 = 1500
+                active_client_ips: vec![],
+                recorded_at_ms: Some(jan12),
+            },
+            UsageBatchEventInput {
+                exit_id: exit.id.unwrap().to_hex(),
+                writer_epoch: 9,
+                seq: 2,
+                user_id: uid.to_hex(),
+                cell_id: cell.id.unwrap().to_hex(),
+                rate_rev: 1,
+                up_bytes: 250,
+                down_bytes: 500, // 750 * 2.0 = 1500 -> reaches 3000 quota
+                active_client_ips: vec![],
+                recorded_at_ms: Some(jan12 + 1_000),
+            },
+        ];
+
+        let err = ledger
+            .try_apply_batch_atomic(tid, &[cell.clone()], &batch, jan12, |_, seq, _| {
+                if seq == 2 {
+                    Err("simulated pg quota failure".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(err.contains("simulated pg quota failure"));
+        // seq=1 committed, seq=2 rolled back completely!
+        assert_eq!(ledger.events.len(), 1);
+        assert!(ledger.seen_keys.contains(&(exit.id.unwrap(), 9, 1)));
+        assert!(
+            !ledger.seen_keys.contains(&(exit.id.unwrap(), 9, 2)),
+            "failed quota update MUST roll back vpn_usage_events dedup key!"
+        );
+        assert_eq!(ledger.grants[&uid].traffic_used_bytes, 1_500);
+        assert_eq!(ledger.grants[&uid].credential_rev, 1);
+
+        // Retry the exact same batch: seq=1 deduplicates, seq=2 ingests AND charges quota once!
+        let retry_res = ledger
+            .try_apply_batch_atomic(tid, &[cell.clone()], &batch, jan12 + 2_000, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(retry_res.accepted, 1);
+        assert_eq!(retry_res.deduplicated, 1);
+        assert_eq!(retry_res.billed_bytes_total, 1_500);
+        assert_eq!(retry_res.newly_quota_exceeded_users, vec![uid.to_hex()]);
+        assert_eq!(ledger.events.len(), 2);
+        assert_eq!(ledger.grants[&uid].traffic_used_bytes, 3_000);
+        assert_eq!(ledger.grants[&uid].credential_rev, 2);
+
+        // Second replay after commit produces zero double-billing!
+        let replay = ledger.apply_batch(tid, &[cell], &batch, jan12 + 5_000);
+        assert_eq!(replay.accepted, 0);
+        assert_eq!(replay.deduplicated, 2);
+        assert_eq!(replay.billed_bytes_total, 0);
+        assert_eq!(ledger.grants[&uid].traffic_used_bytes, 3_000);
     }
 }

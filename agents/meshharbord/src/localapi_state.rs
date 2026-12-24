@@ -5880,6 +5880,7 @@ impl LocalApiState for DaemonState {
             let budget =
                 meshharbor_remote_control::models::exec_limits::clamp_timeout_ms(timeout_ms);
             let deadline = Duration::from_millis(budget) + Duration::from_secs(30);
+            let cancel_target = node.to_string();
             return crate::exec::shared_jobs()
                 .start_remote_job_with(
                     node,
@@ -5927,7 +5928,12 @@ impl LocalApiState for DaemonState {
                             },
                         }
                     },
-                    |_force| {},
+                    move |job_id: String, force: bool| {
+                        let target = cancel_target.clone();
+                        Box::pin(async move {
+                            crate::signaling::send_rpc_cancel(job_id, target, force).await
+                        }) as crate::exec::RemoteCancelFuture
+                    },
                 )
                 .await;
         }
@@ -5984,7 +5990,14 @@ impl LocalApiState for DaemonState {
                             },
                         }
                     },
-                    |_force| {},
+                    |_job_id: String, _force: bool| {
+                        Box::pin(async move {
+                            Err(
+                                "remote cancellation is unavailable for offline P2P exec (control signaling is offline)"
+                                    .to_string(),
+                            )
+                        }) as crate::exec::RemoteCancelFuture
+                    },
                 )
                 .await;
         }

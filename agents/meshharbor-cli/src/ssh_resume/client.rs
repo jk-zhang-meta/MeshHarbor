@@ -132,6 +132,32 @@ pub(crate) fn auth_reject_should_delete_local_record() -> bool {
     false
 }
 
+/// Only genuinely terminal refusals (`UnknownSession`, `BadProof`, `Expired`,
+/// `Revoked`, `Ended`) may delete local resume credentials or mark Client A's
+/// catalog entry ended. `RefuseReason::Busy` means the remote session IS alive
+/// with an active controller — credentials MUST be preserved!
+pub(crate) fn refuse_reason_should_delete_local_record(reason: &RefuseReason) -> bool {
+    matches!(
+        reason,
+        RefuseReason::UnknownSession
+            | RefuseReason::BadProof
+            | RefuseReason::Expired
+            | RefuseReason::Revoked { .. }
+            | RefuseReason::Ended { .. }
+    )
+}
+
+/// Resolve the stable make-before-break `candidate_id` for this client process:
+/// prefers the server-bound `candidate_id` returned in `OpenedV2` so the first
+/// make-before-break reconnect matches the active owner on `ssh-pty-host`.
+pub(crate) fn resolve_initial_candidate_id(bound_from_open: Option<[u8; 16]>) -> [u8; 16] {
+    bound_from_open.unwrap_or_else(|| {
+        let mut cid = [0u8; 16];
+        rand::rng().fill_bytes(&mut cid);
+        cid
+    })
+}
+
 /// Escape sequence emitted on exit/detach to reset mouse tracking, bracketed
 /// paste, alternate screen, cursor visibility, and SGR attributes so a TUI
 /// left active on disconnect never poisons the user's local shell.
@@ -430,6 +456,7 @@ enum AttachError {
     HostKeyMismatch(String),
     AuthRejected(String),
     Transient(String),
+    Busy(RefuseReason),
     TerminalRefused(RefuseReason),
 }
 
@@ -439,6 +466,7 @@ struct AttachSuccess {
     decoder: FrameDecoder,
     attached: AttachedFrame,
     replay_base_seq_v2: Option<u64>,
+    epoch_v2: Option<u64>,
     meta_v2: Option<SessionMetadataV2>,
     protocol_v2: bool,
     supports_resize_px: bool,
@@ -1205,6 +1233,7 @@ pub async fn run_open_with_forwards(
         opened_deadline_ms,
         opened_epoch,
         opened_meta_v2,
+        opened_candidate_id,
     ) = if negotiated_v2 {
         let mut client_nonce = [0u8; 32];
         rand::rng().fill_bytes(&mut client_nonce);
@@ -1262,6 +1291,7 @@ pub async fn run_open_with_forwards(
                     dl,
                     opened.epoch.max(1),
                     Some(opened.meta),
+                    opened.candidate_id,
                 )
             }
             Ok(Some((ty, body))) => {
@@ -1444,6 +1474,7 @@ pub async fn run_open_with_forwards(
             opened.deadline_ms,
             1u64,
             None,
+            None,
         )
     };
 
@@ -1558,6 +1589,7 @@ pub async fn run_open_with_forwards(
         server_supports_resize_px,
         forwards,
         Some(forward_control.clone()),
+        opened_candidate_id,
         Some((handle, channel, decoder)),
     )
     .await;
@@ -1614,6 +1646,7 @@ pub async fn run_resume_session_with_role(
         false,
         false,
         Vec::new(),
+        None,
         None,
         None,
     )
@@ -1881,9 +1914,19 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
             );
             Ok(0)
         }
+        Err(AttachError::Busy(reason)) => {
+            bail!(
+                "session {} on {} is busy ({}) — local record preserved",
+                stored.sid.short_hex(),
+                stored.device,
+                format_refuse(&reason, prefers_zh())
+            )
+        }
         Err(AttachError::TerminalRefused(reason)) => {
-            store::mark_catalog_ended(&stored.sid, None);
-            store::delete(&stored.sid);
+            if refuse_reason_should_delete_local_record(&reason) {
+                store::mark_catalog_ended(&stored.sid, None);
+                store::delete(&stored.sid);
+            }
             println!(
                 "session {} already ended ({})",
                 stored.sid.short_hex(),
@@ -2111,6 +2154,7 @@ async fn dial_and_attach_inner(
                     decoder,
                     attached,
                     replay_base_seq_v2: Some(a2.replay_base_seq),
+                    epoch_v2: Some(a2.epoch),
                     meta_v2: Some(a2.meta),
                     protocol_v2: true,
                     supports_resize_px,
@@ -2120,7 +2164,10 @@ async fn dial_and_attach_inner(
             }
             Some((ty, body)) => {
                 if let Ok(WireFrame::Refused(reason)) = WireFrame::decode_parts(ty, &body) {
-                    if reason.is_terminal() || matches!(reason, RefuseReason::Busy { .. }) {
+                    if matches!(reason, RefuseReason::Busy { .. }) {
+                        return Err(AttachError::Busy(reason));
+                    }
+                    if reason.is_terminal() {
                         return Err(AttachError::TerminalRefused(reason));
                     }
                     return Err(AttachError::Transient(format!("{reason:?}")));
@@ -2172,12 +2219,16 @@ async fn dial_and_attach_inner(
                     decoder,
                     attached: a,
                     replay_base_seq_v2: None,
+                    epoch_v2: None,
                     meta_v2: None,
                     protocol_v2: false,
                     supports_resize_px,
                     resolved_address: live_address,
                     resolved_socks_port: live_socks_port,
                 })
+            }
+            Some(WireFrame::Refused(reason)) if matches!(reason, RefuseReason::Busy { .. }) => {
+                Err(AttachError::Busy(reason))
             }
             Some(WireFrame::Refused(reason)) if reason.is_terminal() => {
                 Err(AttachError::TerminalRefused(reason))
@@ -2258,6 +2309,7 @@ enum ConnState {
         last_rx_at: Instant,
         last_ping_at: Instant,
         suspect_dial: Option<JoinHandle<AttachResult>>,
+        suspect_busy_until: Option<Instant>,
     },
     Reconnecting {
         reason: OverlayReason,
@@ -2573,6 +2625,7 @@ async fn apply_attached(
         decoder: new_dec,
         attached: attached_info,
         replay_base_seq_v2,
+        epoch_v2,
         meta_v2,
         protocol_v2,
         supports_resize_px,
@@ -2584,6 +2637,9 @@ async fn apply_attached(
     stored.address = resolved_address;
     stored.socks_port = resolved_socks_port;
     stored.protocol_v2 = stored.protocol_v2 || protocol_v2;
+    if let Some(ep) = epoch_v2 {
+        stored.attach_epoch = stored.attach_epoch.max(ep);
+    }
     if let Some(mut m) = meta_v2 {
         if !stored.device.is_empty() {
             m.host_name = stored.device.clone();
@@ -2654,6 +2710,7 @@ async fn apply_attached(
         last_rx_at: now,
         last_ping_at: now,
         suspect_dial: None,
+        suspect_busy_until: None,
     })
 }
 
@@ -2670,6 +2727,7 @@ async fn run_interactive_loop(
     initial_supports_resize_px: bool,
     forwards: Vec<ResumeForwardSpec>,
     forward_control: Option<Arc<ActiveForwardControl>>,
+    initial_candidate_id: Option<[u8; 16]>,
     initial: Option<(
         Arc<russh::client::Handle<PinnedHostKey>>,
         russh::Channel<russh::client::Msg>,
@@ -2690,8 +2748,7 @@ async fn run_interactive_loop(
     let mut raw_guard = RawModeGuard::enter(tracked_title.clone(), title_pushed.clone());
 
     // Stable per-process make-before-break candidate ID + monotonic attach epoch.
-    let mut candidate_id = [0u8; 16];
-    rand::rng().fill_bytes(&mut candidate_id);
+    let candidate_id = resolve_initial_candidate_id(initial_candidate_id);
     let mut attach_epoch: u64 = stored.attach_epoch.max(1);
     let mut srtt_keepalive = SrttKeepaliveState::new();
 
@@ -2727,6 +2784,7 @@ async fn run_interactive_loop(
             last_rx_at: now,
             last_ping_at: now,
             suspect_dial: None,
+            suspect_busy_until: None,
         },
         None => ConnState::Reconnecting {
             reason: OverlayReason::NetworkReconnecting,
@@ -2754,6 +2812,7 @@ async fn run_interactive_loop(
                 last_rx_at,
                 last_ping_at,
                 suspect_dial,
+                suspect_busy_until,
             } => {
                 // Drain any already-buffered frames in `decoder` first.
                 let mut drop_to_reconnect: Option<OverlayReason> = None;
@@ -2982,7 +3041,7 @@ async fn run_interactive_loop(
                             break;
                         }
                         WireFrame::Refused(reason) => {
-                            if !ephemeral && reason.is_terminal() {
+                            if !ephemeral && refuse_reason_should_delete_local_record(&reason) {
                                 let code = match &reason {
                                     RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
                                     _ => None,
@@ -3087,6 +3146,7 @@ async fn run_interactive_loop(
                                     zh,
                                 )
                                 .await?;
+                                attach_epoch = attach_epoch.max(stored.attach_epoch);
                             }
                             Err(AttachError::HostKeyMismatch(msg)) => {
                                 post_exit_msg = Some(format!("meshharbor: {msg}"));
@@ -3094,8 +3154,20 @@ async fn run_interactive_loop(
                                 let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "").await;
                                 break;
                             }
+                            Err(AttachError::Busy(ref_reason)) => {
+                                // Speculative make-before-break probe got Busy (e.g. talking
+                                // to a legacy host whose Open bound a different owner):
+                                // PRESERVE the incumbent controller and local credentials cleanly!
+                                tracing::debug!(
+                                    device = %stored.device,
+                                    sid = %stored.sid.short_hex(),
+                                    reason = ?ref_reason,
+                                    "ssh-resume: speculative make-before-break dial returned Busy; preserving incumbent controller and credentials"
+                                );
+                                *suspect_busy_until = Some(Instant::now() + Duration::from_secs(3));
+                            }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral && ref_reason.is_terminal() {
+                                if !ephemeral && refuse_reason_should_delete_local_record(&ref_reason) {
                                     let code = match &ref_reason {
                                         RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
                                         _ => None,
@@ -3404,7 +3476,10 @@ async fn run_interactive_loop(
 
                             // Non-blocking make-before-break candidate redial
                             // with matching `candidate_id` (prevents self-supersession!).
-                            if suspect_dial.is_none() {
+                            if suspect_dial.is_none()
+                                && suspect_busy_until.is_none_or(|until| now >= until)
+                            {
+                                *suspect_busy_until = None;
                                 attach_epoch = attach_epoch.saturating_add(1);
                                 stored.attach_epoch = attach_epoch;
                                 *suspect_dial = Some(spawn_dial_task(
@@ -3551,10 +3626,22 @@ async fn run_interactive_loop(
                                     zh,
                                 )
                                 .await?;
+                                attach_epoch = attach_epoch.max(stored.attach_epoch);
                             }
                             Err(AttachError::HostKeyMismatch(msg)) => {
                                 post_exit_msg = Some(format!("meshharbor: {msg}"));
                                 exit_code = 255;
+                                break;
+                            }
+                            Err(AttachError::Busy(ref_reason)) => {
+                                // Session is alive with another active controller: NEVER delete
+                                // local resume credentials or mark catalog ended!
+                                debug_assert!(!refuse_reason_should_delete_local_record(&ref_reason));
+                                exit_code = 255;
+                                post_exit_msg = Some(format!(
+                                    "meshharbor: {}",
+                                    format_refuse(&ref_reason, zh)
+                                ));
                                 break;
                             }
                             Err(AttachError::AuthRejected(msg)) => {
@@ -3575,7 +3662,7 @@ async fn run_interactive_loop(
                                 *next_try_at = Instant::now() + Duration::from_millis(base_ms + jitter);
                             }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral && ref_reason.is_terminal() {
+                                if !ephemeral && refuse_reason_should_delete_local_record(&ref_reason) {
                                     let code = match &ref_reason {
                                         RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
                                         _ => None,
@@ -4995,6 +5082,369 @@ mod tests {
             !attach_seen.load(Ordering::SeqCst),
             "v2 Kill RPC MUST NOT send Attach or steal active controller"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_open_candidate_id_enables_clean_first_mbb_reconnect_and_busy_preserves_creds() {
+        use meshharbor_node_core::pty_resume::{
+            ExitStatusInfo, PersistStatus,
+            frame::HelloFrame,
+            proof::compute_server_proof,
+            v2::types::{PROTO_VERSION_V2, PersistenceClass, SessionMetadataV2, SessionStateV2},
+        };
+        use meshharbor_remote_control::stream_v2::{
+            AttachmentEpoch, AttachmentFence, CandidateAction, StreamRole,
+        };
+
+        // 1. Policy invariants: Busy NEVER deletes local credentials; terminal refusals do.
+        assert!(!refuse_reason_should_delete_local_record(&RefuseReason::Busy {
+            detail: "active controller".into()
+        }));
+        assert!(!refuse_reason_should_delete_local_record(&RefuseReason::Internal {
+            detail: "transient".into()
+        }));
+        assert!(refuse_reason_should_delete_local_record(
+            &RefuseReason::UnknownSession
+        ));
+        assert!(refuse_reason_should_delete_local_record(
+            &RefuseReason::Ended {
+                status: ExitStatusInfo::from_code(0)
+            }
+        ));
+        assert!(refuse_reason_should_delete_local_record(&RefuseReason::Revoked {
+            detail: "admin".into()
+        }));
+
+        // 2. Real russh v2 Open -> OpenedV2(candidate_id) -> first MBB AttachRequestV2 while
+        //    incumbent Open channel is still active!
+        let sid = SessionId::generate();
+        let resume_secret = [0x44u8; 32];
+        let server_bound_cand = [0x7Au8; 16];
+        let server_nonce = [0x51u8; 32];
+        let fence = Arc::new(std::sync::Mutex::new(AttachmentFence::new()));
+        let busy_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let sample_meta = SessionMetadataV2 {
+            session_id: sid,
+            name: Some("mbb-test".into()),
+            tags: Vec::new(),
+            host_agent_id: "agent-1".into(),
+            host_name: "box-1".into(),
+            org_id: "org-1".into(),
+            principal: "alice".into(),
+            run_as_user: "alice".into(),
+            cwd: None,
+            fg_process: None,
+            fg_cmdline: None,
+            shell_or_cmd: None,
+            title: None,
+            state: SessionStateV2::Active,
+            persistence: PersistenceClass::SurvivesDaemonRestart,
+            carrier: Some(CarrierKind::StreamV2Ssh),
+            created_ms: 1,
+            last_attached_ms: 1,
+            last_detached_ms: None,
+            last_output_ms: 1,
+            ttl: SessionTtl::default(),
+            expires_at_ms: None,
+            attached_clients: 1,
+            watcher_clients: 0,
+            s2c_head: 0,
+            c2s_acked: 0,
+            ring_bytes: 1024 * 1024,
+            exit_status: None,
+            revision: 1,
+            host_key_fp: "fp".into(),
+            open_request_id: None,
+        };
+
+        struct MockMbbV2Server {
+            sid: SessionId,
+            resume_secret: [u8; 32],
+            server_bound_cand: [u8; 16],
+            server_nonce: [u8; 32],
+            meta: SessionMetadataV2,
+            fence: Arc<std::sync::Mutex<AttachmentFence>>,
+            busy_count: Arc<std::sync::atomic::AtomicUsize>,
+            decoders: std::collections::HashMap<russh::ChannelId, FrameDecoder>,
+        }
+
+        impl russh::server::Handler for MockMbbV2Server {
+            type Error = russh::Error;
+
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn subsystem_request(
+                &mut self,
+                channel: russh::ChannelId,
+                name: &str,
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                if name != SUBSYSTEM_NAME_V2 {
+                    session.channel_failure(channel)?;
+                    return Ok(());
+                }
+                session.channel_success(channel)?;
+                self.decoders.insert(channel, FrameDecoder::new());
+                let hello = WireFrame::Hello(HelloFrame {
+                    proto_max: PROTO_VERSION_V2,
+                    server_nonce: self.server_nonce,
+                    caps: vec!["v2".into()],
+                })
+                .encode()
+                .unwrap();
+                session.data(channel, hello)?;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                let dec = self.decoders.entry(channel).or_default();
+                dec.push(data);
+                while let Ok(Some((ty, body))) = dec.next_raw() {
+                    if ty == WIRE_V2_OPEN {
+                        let _req: OpenRequestV2 = serde_json::from_slice(&body).unwrap();
+                        let mut f = self.fence.lock().unwrap();
+                        let act = f
+                            .stage_candidate(
+                                self.server_bound_cand,
+                                AttachmentEpoch::new(1),
+                                StreamRole::Active,
+                            )
+                            .unwrap();
+                        assert!(matches!(act, CandidateAction::FreshStaged { .. }));
+                        let ep = f.promote_candidate(self.server_bound_cand).unwrap();
+                        let opened = OpenedV2 {
+                            session_id: self.sid,
+                            resume_secret: self.resume_secret,
+                            persist: PersistStatus::survives(),
+                            meta: self.meta.clone(),
+                            epoch: ep.value(),
+                            ring_bytes: 1024 * 1024,
+                            detached_count_on_host: 0,
+                            warnings: Vec::new(),
+                            candidate_id: Some(self.server_bound_cand),
+                        };
+                        let raw =
+                            encode_raw(WIRE_V2_OPENED, &serde_json::to_vec(&opened).unwrap())
+                                .unwrap();
+                        session.data(channel, raw)?;
+                    } else if ty == WIRE_V2_ATTACH {
+                        let req: AttachRequestV2 = serde_json::from_slice(&body).unwrap();
+                        let mut f = self.fence.lock().unwrap();
+                        match f.stage_candidate(
+                            req.candidate_id,
+                            AttachmentEpoch::new(req.epoch),
+                            StreamRole::Active,
+                        ) {
+                            Ok(CandidateAction::SameOwnerStaged { .. }) => {
+                                let ep = f.promote_candidate(req.candidate_id).unwrap();
+                                let proof = compute_server_proof(
+                                    &self.resume_secret,
+                                    &self.sid,
+                                    &req.client_nonce,
+                                    &self.server_nonce,
+                                );
+                                let attached = AttachedV2 {
+                                    server_proof: proof,
+                                    replay: ReplayKind::Bytes,
+                                    replay_base_seq: 0,
+                                    gap_bytes: 0,
+                                    c2s_acked: 0,
+                                    epoch: ep.value(),
+                                    meta: self.meta.clone(),
+                                    warnings: Vec::new(),
+                                };
+                                let raw = encode_raw(
+                                    WIRE_V2_ATTACHED,
+                                    &serde_json::to_vec(&attached).unwrap(),
+                                )
+                                .unwrap();
+                                session.data(channel, raw)?;
+                            }
+                            Err(_) => {
+                                self.busy_count.fetch_add(1, Ordering::SeqCst);
+                                let raw = WireFrame::Refused(RefuseReason::Busy {
+                                    detail: "active controller".into(),
+                                })
+                                .encode()
+                                .unwrap();
+                                session.data(channel, raw)?;
+                            }
+                            Ok(other) => panic!("unexpected fence action: {other:?}"),
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let host_key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[29u8; 32]));
+        let expected_pub = host_key.public_key().clone();
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(russh::server::run_stream(
+            server_cfg,
+            s_io,
+            MockMbbV2Server {
+                sid,
+                resume_secret,
+                server_bound_cand,
+                server_nonce,
+                meta: sample_meta,
+                fence: fence.clone(),
+                busy_count: busy_count.clone(),
+                decoders: std::collections::HashMap::new(),
+            },
+        ));
+        let mut handle = russh::client::connect_stream(
+            Arc::new(ssh_client_config()),
+            c_io,
+            PinnedHostKey {
+                expected: expected_pub,
+                mismatch: Arc::new(AtomicBool::new(false)),
+                allow_agent_forward: false,
+                remote_forwards: Arc::new(std::sync::RwLock::new(Vec::new())),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(handle.authenticate_none("alice").await.unwrap().success());
+
+        // Channel 1: fresh v2 Open.
+        let mut ch1 = handle.channel_open_session().await.unwrap();
+        ch1.request_subsystem(true, SUBSYSTEM_NAME_V2).await.unwrap();
+        assert!(wait_subsystem_accepted(&mut ch1).await);
+        let mut dec1 = FrameDecoder::new();
+        assert!(matches!(
+            read_wire_from_channel(&mut ch1, &mut dec1, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            Some(WireFrame::Hello(_))
+        ));
+        let open_req = OpenRequestV2 {
+            session_id: None,
+            open_request_id: Some(SessionId::generate()),
+            mode: SessionMode::Pty,
+            term: "xterm-256color".into(),
+            cols: 80,
+            rows: 24,
+            xpixel: 0,
+            ypixel: 0,
+            command: None,
+            env: Vec::new(),
+            name: Some("mbb-test".into()),
+            tags: Vec::new(),
+            ttl: None,
+            desired_carrier: None,
+            client_nonce: [0x12u8; 32],
+        };
+        send_raw_json_to_channel(&ch1, WIRE_V2_OPEN, &open_req)
+            .await
+            .unwrap();
+        let (ty, body) = read_raw_from_channel(&mut ch1, &mut dec1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ty, WIRE_V2_OPENED);
+        let opened: OpenedV2 = serde_json::from_slice(&body).unwrap();
+        let stable_cand = resolve_initial_candidate_id(opened.candidate_id);
+        assert_eq!(stable_cand, server_bound_cand);
+
+        // Channel 2 (while Channel 1 is STILL open!): first MBB reconnect with `stable_cand`.
+        let mut ch2 = handle.channel_open_session().await.unwrap();
+        ch2.request_subsystem(true, SUBSYSTEM_NAME_V2).await.unwrap();
+        assert!(wait_subsystem_accepted(&mut ch2).await);
+        let mut dec2 = FrameDecoder::new();
+        assert!(matches!(
+            read_wire_from_channel(&mut ch2, &mut dec2, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            Some(WireFrame::Hello(_))
+        ));
+        let attach_req = AttachRequestV2 {
+            session_id: opened.session_id,
+            client_nonce: [0x23u8; 32],
+            proof: [0u8; 32],
+            role: AttachRole::Controller,
+            epoch: opened.epoch + 1,
+            candidate_id: stable_cand,
+            last_rx: 0,
+            last_rx_stderr: 0,
+            c2s_next: 0,
+            cols: 80,
+            rows: 24,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        send_raw_json_to_channel(&ch2, WIRE_V2_ATTACH, &attach_req)
+            .await
+            .unwrap();
+        let (ty2, body2) = read_raw_from_channel(&mut ch2, &mut dec2, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ty2, WIRE_V2_ATTACHED,
+            "first make-before-break reconnect must succeed cleanly without Busy"
+        );
+        let a2: AttachedV2 = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(a2.epoch, 2);
+        assert_eq!(busy_count.load(Ordering::SeqCst), 0);
+
+        // Channel 3: a foreign candidate_id DOES receive Refused(Busy), which must NOT delete creds!
+        let mut ch3 = handle.channel_open_session().await.unwrap();
+        ch3.request_subsystem(true, SUBSYSTEM_NAME_V2).await.unwrap();
+        assert!(wait_subsystem_accepted(&mut ch3).await);
+        let mut dec3 = FrameDecoder::new();
+        let _ = read_wire_from_channel(&mut ch3, &mut dec3, Duration::from_secs(2)).await;
+        let foreign_req = AttachRequestV2 {
+            candidate_id: [0xFEu8; 16],
+            epoch: 3,
+            ..attach_req
+        };
+        send_raw_json_to_channel(&ch3, WIRE_V2_ATTACH, &foreign_req)
+            .await
+            .unwrap();
+        let (ty3, body3) = read_raw_from_channel(&mut ch3, &mut dec3, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = WireFrame::decode_parts(ty3, &body3).unwrap();
+        match refused {
+            WireFrame::Refused(reason @ RefuseReason::Busy { .. }) => {
+                assert!(!refuse_reason_should_delete_local_record(&reason));
+            }
+            other => panic!("expected Refused(Busy), got {other:?}"),
+        }
+        assert_eq!(busy_count.load(Ordering::SeqCst), 1);
+
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
         srv.abort();
     }
 }

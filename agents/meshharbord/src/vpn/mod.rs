@@ -294,7 +294,7 @@ mod runtime {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     struct BridgeDynamicState {
         exits: HashMap<String, (ExitNodeCandidate, u16)>,
         auth: Option<MeshFlowClientAuth>,
@@ -319,6 +319,18 @@ mod runtime {
                 netstack_dialer,
                 dynamic: std::sync::RwLock::new(BridgeDynamicState::default()),
             })
+        }
+
+        fn snapshot_dynamic_state(&self) -> BridgeDynamicState {
+            self.dynamic
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn restore_dynamic_state(&self, snap: BridgeDynamicState) {
+            let mut g = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+            *g = snap;
         }
 
         fn update_from_topology(&self, snapshot: &VpnTopologySnapshot) {
@@ -699,6 +711,50 @@ mod runtime {
         }
     }
 
+    /// Daemon-side bounded rollback watchdog handle for risky router gateway changes
+    /// (`tun` / `router_mix`). Automatically disarms its pending timer task on drop.
+    pub struct RouterRollbackWatchdog {
+        tx_id: u64,
+        deadline: std::time::Instant,
+        window: Duration,
+        reason: String,
+        cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl RouterRollbackWatchdog {
+        pub fn tx_id(&self) -> u64 {
+            self.tx_id
+        }
+
+        pub fn window(&self) -> Duration {
+            self.window
+        }
+
+        pub fn reason(&self) -> &str {
+            &self.reason
+        }
+
+        pub fn remaining(&self) -> Duration {
+            self.deadline
+                .saturating_duration_since(std::time::Instant::now())
+        }
+
+        pub fn disarm(&mut self) -> bool {
+            if let Some(tx) = self.cancel_tx.take() {
+                let _ = tx.send(());
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl Drop for RouterRollbackWatchdog {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
     /// Result of preflight-validating the rendered Mihomo config, `tls-fallback`
     /// single-profile invariant, and OpenWrt `nft -c -f` firewall rules.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -918,7 +974,9 @@ mod runtime {
         latest_desired_rev: u64,
         last_scope_rev: u64,
         tx: RouterApplyTransaction,
-        rollback_watchdog: Option<(u64, tokio::sync::oneshot::Sender<()>)>,
+        rollback_watchdog: Option<RouterRollbackWatchdog>,
+        lkg_topology: Option<VpnTopologySnapshot>,
+        lkg_bridge_state: Option<BridgeDynamicState>,
         apply_state: String,
         apply_error: Option<String>,
         last_error: Option<String>,
@@ -1427,6 +1485,8 @@ mod runtime {
                     last_scope_rev: 0,
                     tx: router_tx,
                     rollback_watchdog: None,
+                    lkg_topology: None,
+                    lkg_bridge_state: None,
                     apply_state: "idle".to_string(),
                     apply_error: None,
                     last_error: None,
@@ -1614,8 +1674,8 @@ mod runtime {
             }
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
-            if let Some((_, cancel_tx)) = self.state.lock().await.rollback_watchdog.take() {
-                let _ = cancel_tx.send(());
+            if let Some(mut wd) = self.state.lock().await.rollback_watchdog.take() {
+                wd.disarm();
             }
             #[cfg(not(feature = "router"))]
             self.xray_sidecar.stop().await;
@@ -3526,6 +3586,21 @@ mod runtime {
             )
         }
 
+        /// Return `true` if a daemon-side router rollback watchdog is currently armed.
+        pub async fn has_pending_rollback_watchdog(&self) -> bool {
+            self.state.lock().await.rollback_watchdog.is_some()
+        }
+
+        /// Return `(tx_id, remaining)` if a daemon-side router rollback watchdog is armed.
+        pub async fn pending_rollback_info(&self) -> Option<(u64, Duration)> {
+            self.state
+                .lock()
+                .await
+                .rollback_watchdog
+                .as_ref()
+                .map(|wd| (wd.tx_id(), wd.remaining()))
+        }
+
         /// Arm an independent bounded rollback watchdog (`window`, default 60s) that
         /// automatically restores `last_known_good` if [`Self::confirm_apply`] is not called
         /// before the deadline expires.
@@ -3538,14 +3613,21 @@ mod runtime {
                 .rollback_tx_seq
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let reason_str = reason.into();
+            let watchdog = RouterRollbackWatchdog {
+                tx_id,
+                deadline: std::time::Instant::now() + window,
+                window,
+                reason: reason_str.clone(),
+                cancel_tx: Some(cancel_tx),
+            };
             {
                 let mut st = self.state.lock().await;
-                if let Some((_, prev_cancel)) = st.rollback_watchdog.replace((tx_id, cancel_tx)) {
-                    let _ = prev_cancel.send(());
+                if let Some(mut prev_wd) = st.rollback_watchdog.replace(watchdog) {
+                    prev_wd.disarm();
                 }
             }
             let weak = self.self_weak.clone();
-            let reason_str = reason.into();
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
@@ -3561,7 +3643,11 @@ mod runtime {
                         }
                         let still_mine = {
                             let mut st = mgr.state.lock().await;
-                            if st.rollback_watchdog.as_ref().is_some_and(|(id, _)| *id == tx_id) {
+                            if st
+                                .rollback_watchdog
+                                .as_ref()
+                                .is_some_and(|wd| wd.tx_id() == tx_id)
+                            {
                                 st.rollback_watchdog = None;
                                 true
                             } else {
@@ -3615,9 +3701,14 @@ mod runtime {
                 } else {
                     let still_mine = {
                         let mut st = mgr.state.lock().await;
-                        if st.rollback_watchdog.as_ref().is_some_and(|(id, _)| *id == tx_id) {
-                            let (_, cancel_tx) = st.rollback_watchdog.take().unwrap();
-                            let _ = cancel_tx.send(());
+                        if st
+                            .rollback_watchdog
+                            .as_ref()
+                            .is_some_and(|wd| wd.tx_id() == tx_id)
+                        {
+                            if let Some(mut wd) = st.rollback_watchdog.take() {
+                                wd.disarm();
+                            }
                             true
                         } else {
                             false
@@ -3636,19 +3727,21 @@ mod runtime {
         }
 
         /// Confirm a pending transactional router change, disarming the rollback watchdog
-        /// and atomically committing the active configuration into `last_known_good.json`.
+        /// and atomically committing the active configuration + topology + bridge state into
+        /// `last_known_good.json`.
         pub async fn confirm_apply(&self, tx_id: Option<u64>) -> Result<bool> {
             let _reconcile_guard = self.reconcile_lock.lock().await;
+            let live_bridge = self.bridge.snapshot_dynamic_state();
             let (disarmed, cfg_to_persist) = {
                 let mut st = self.state.lock().await;
                 let matches = match (tx_id, st.rollback_watchdog.as_ref()) {
-                    (Some(want), Some((cur, _))) => *cur == want,
+                    (Some(want), Some(wd)) => wd.tx_id() == want,
                     (None, Some(_)) => true,
                     _ => false,
                 };
                 let disarmed = if matches {
-                    if let Some((_, cancel_tx)) = st.rollback_watchdog.take() {
-                        let _ = cancel_tx.send(());
+                    if let Some(mut wd) = st.rollback_watchdog.take() {
+                        wd.disarm();
                     }
                     true
                 } else {
@@ -3657,20 +3750,27 @@ mod runtime {
                 let rev = st.applied_rev;
                 let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
                 st.tx.commit_success(rev, snap)?;
+                st.lkg_topology = st.topology.clone();
+                st.lkg_bridge_state = Some(live_bridge);
+                st.apply_state = "applied".to_string();
+                st.apply_error = None;
+                st.last_error = st.sys_proxy_error.clone();
                 (disarmed, st.cfg.clone())
             };
             self.persist_gateway_config(&cfg_to_persist).await;
             Ok(disarmed)
         }
 
-        /// Atomically restore the router/gateway configuration from `last_known_good.json`
-        /// (falling back to safe `gateway_mode = "off"` when no LKG snapshot exists yet).
+        /// Atomically restore the router/gateway configuration, topology, bridge mappings,
+        /// and `applied_rev` from `last_known_good.json` (falling back to safe
+        /// `gateway_mode = "off"` when no LKG snapshot exists yet) BEFORE running rollback
+        /// reconciliation.
         pub async fn rollback_to_last_known_good(&self) -> Result<LocalVpnStatus> {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let restored_cfg = {
                 let mut st = self.state.lock().await;
-                if let Some((_, cancel_tx)) = st.rollback_watchdog.take() {
-                    let _ = cancel_tx.send(());
+                if let Some(mut wd) = st.rollback_watchdog.take() {
+                    wd.disarm();
                 }
                 let lkg = RouterApplyTransaction::load_lkg(st.tx.lkg_path())
                     .or_else(|| st.tx.last_known_good().cloned());
@@ -3687,6 +3787,14 @@ mod runtime {
                     }
                 };
                 st.cfg = next_cfg.clone();
+                if let Some(topo) = st.lkg_topology.clone() {
+                    st.topology = Some(topo);
+                }
+                if let Some(bridge_snap) = st.lkg_bridge_state.clone() {
+                    self.bridge.restore_dynamic_state(bridge_snap);
+                } else if let Some(ref topo) = st.topology {
+                    self.bridge.update_from_topology(topo);
+                }
                 next_cfg
             };
 
@@ -3891,7 +3999,15 @@ mod runtime {
             let desired_rev = payload.desired_rev;
             let incoming_scope_rev = payload.scope_rev.max(payload.topology.scope_rev);
 
-            let (prev_cfg, prev_scope_rev, prev_staged_digests) = {
+            let prev_bridge_state = self.bridge.snapshot_dynamic_state();
+            let (
+                prev_cfg,
+                prev_topology,
+                prev_applied_rev,
+                prev_scope_rev,
+                prev_staged_digests,
+                prev_active_template_sha256,
+            ) = {
                 let mut st = self.state.lock().await;
                 if desired_rev > 0 && desired_rev < st.latest_desired_rev {
                     tracing::info!(
@@ -3917,8 +4033,11 @@ mod runtime {
                 st.tx.begin_attempt(desired_rev);
                 (
                     st.cfg.clone(),
+                    st.topology.clone(),
+                    st.applied_rev,
                     st.last_scope_rev,
                     st.staged_template_digests.clone(),
+                    st.active_template_sha256.clone(),
                 )
             };
 
@@ -3933,12 +4052,17 @@ mod runtime {
                 .handle_topology_inner_locked(payload.topology.clone(), false)
                 .await
             {
+                self.bridge.restore_dynamic_state(prev_bridge_state);
                 let mut st = self.state.lock().await;
-                // P0 Transactional Apply: NEVER advance `applied_rev` or overwrite LKG on failure!
+                // P0 Transactional Apply: NEVER advance `applied_rev` or overwrite LKG on failure,
+                // and restore config + topology + bridge mappings + applied_rev together!
                 st.tx.record_failure(desired_rev);
                 st.cfg = prev_cfg;
+                st.topology = prev_topology;
+                st.applied_rev = prev_applied_rev;
                 st.last_scope_rev = prev_scope_rev;
                 st.staged_template_digests = prev_staged_digests;
+                st.active_template_sha256 = prev_active_template_sha256;
                 st.apply_state = "failed".to_string();
                 st.apply_error = Some(format!("topology apply failed: {e}"));
                 st.last_error = st.apply_error.clone();
@@ -3979,8 +4103,12 @@ mod runtime {
             let reconcile_res = self.reconcile_gateway_locked(epoch).await;
             match reconcile_res {
                 Ok(()) => {
+                    let live_bridge = self.bridge.snapshot_dynamic_state();
                     let cfg_to_persist = {
                         let mut st = self.state.lock().await;
+                        if let Some(mut wd) = st.rollback_watchdog.take() {
+                            wd.disarm();
+                        }
                         st.applied_rev = st.applied_rev.max(desired_rev);
                         st.apply_state = "applied".to_string();
                         st.apply_error = None;
@@ -3991,30 +4119,37 @@ mod runtime {
                         if let Err(lkg_err) = st.tx.commit_success(rev, snap) {
                             tracing::warn!(%lkg_err, "vpn: failed to persist atomic last_known_good.json");
                         }
+                        st.lkg_topology = st.topology.clone();
+                        st.lkg_bridge_state = Some(live_bridge);
                         st.cfg.clone()
                     };
                     self.persist_gateway_config(&cfg_to_persist).await;
                 }
                 Err(e) => {
-                    // P0 Transactional Apply: NEVER advance `applied_rev`, NEVER overwrite
-                    // `config.toml` or `last_known_good.json`, and restore in-memory state to LKG!
+                    // P0/P1 Transactional Apply: NEVER advance `applied_rev`, NEVER overwrite
+                    // `config.toml` or `last_known_good.json`, and restore config + topology +
+                    // bridge mappings + `applied_rev` BEFORE running rollback reconciliation!
                     tracing::warn!(
                         desired_rev,
                         %e,
-                        "vpn: gateway config reconcile failed; preserving previous applied_rev and rolling back staged cfg"
+                        "vpn: gateway config reconcile failed; restoring prior config, topology, bridge state, and applied_rev before rollback reconcile"
                     );
+                    self.bridge.restore_dynamic_state(prev_bridge_state);
                     {
                         let mut st = self.state.lock().await;
                         st.tx.record_failure(desired_rev);
                         st.cfg = prev_cfg;
+                        st.topology = prev_topology;
+                        st.applied_rev = prev_applied_rev;
                         st.last_scope_rev = prev_scope_rev;
                         st.staged_template_digests = prev_staged_digests;
+                        st.active_template_sha256 = prev_active_template_sha256;
                         st.apply_state = "failed".to_string();
                         st.apply_error = Some(e.to_string());
                         st.last_error = Some(e.to_string());
                     }
-                    // Best-effort reconcile back to previous known-good runtime state so partial
-                    // mutations never leave the data plane broken.
+                    // Reconcile back to the fully restored previous known-good runtime state
+                    // (config + topology + bridge mappings) so rejected state never stays active!
                     let rb_epoch = self
                         .lifecycle_epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -4498,7 +4633,47 @@ mod runtime {
             }
         }
 
-        pub async fn local_apply(&self, req: LocalVpnApplyReq) -> Result<LocalVpnStatus> {
+        /// Apply a local VPN gateway patch with an explicit daemon-side rollback deadline
+        /// (`RouterRollbackWatchdog`): when applying a risky mode (`tun` / `router_mix`),
+        /// the pre-change known-good state is preserved as LKG and the daemon automatically
+        /// reverts to LKG after `deadline` unless [`Self::confirm_apply`] is invoked.
+        pub async fn apply_with_rollback_deadline(
+            &self,
+            req: LocalVpnApplyReq,
+            deadline: Duration,
+        ) -> Result<(LocalVpnStatus, Option<u64>)> {
+            if deadline.is_zero() {
+                bail!("rollback deadline must be > 0");
+            }
+            self.local_apply_inner(req, Some(deadline)).await
+        }
+
+        pub async fn local_apply(&self, mut req: LocalVpnApplyReq) -> Result<LocalVpnStatus> {
+            // An empty LocalAPI apply while a daemon-side rollback watchdog is armed
+            // explicitly confirms and commits the pending risky change into LKG.
+            if req == LocalVpnApplyReq::default() && self.has_pending_rollback_watchdog().await {
+                let _ = self.confirm_apply(None).await?;
+                return Ok(self.local_status().await);
+            }
+
+            // Support optional `;rollback=<secs>` directive on `gateway_mode` over existing
+            // LocalAPI `VpnApply` without breaking older daemons or Desktop/CLI immediate mode.
+            let mut rollback_deadline: Option<Duration> = None;
+            if let Some(raw_mode) = req.gateway_mode.as_deref() {
+                let (clean_mode, deadline_opt) = parse_gateway_mode_with_rollback(raw_mode)?;
+                req.gateway_mode = Some(clean_mode);
+                rollback_deadline = deadline_opt;
+            }
+
+            let (status, _) = self.local_apply_inner(req, rollback_deadline).await?;
+            Ok(status)
+        }
+
+        async fn local_apply_inner(
+            &self,
+            req: LocalVpnApplyReq,
+            rollback_deadline: Option<Duration>,
+        ) -> Result<(LocalVpnStatus, Option<u64>)> {
             // Validate explicit custom rules and template/IPv6 fields BEFORE mutating state.
             let validated_custom_rules = match req.custom_rules.as_ref() {
                 Some(rules) => {
@@ -4540,6 +4715,32 @@ mod runtime {
 
             let _reconcile_guard = self.reconcile_lock.lock().await;
 
+            // Snapshot complete pre-apply runtime state (config + topology + bridge mappings +
+            // applied_rev) BEFORE mutating any template/topology/config field!
+            let prev_bridge_state = self.bridge.snapshot_dynamic_state();
+            let (
+                prev_cfg_snapshot,
+                prev_topology_snapshot,
+                prev_applied_rev,
+                prev_scope_rev,
+                prev_staged_digests,
+                prev_active_template_sha256,
+                prev_template_preset,
+                had_pending_watchdog,
+            ) = {
+                let st = self.state.lock().await;
+                (
+                    st.cfg.clone(),
+                    st.topology.clone(),
+                    st.applied_rev,
+                    st.last_scope_rev,
+                    st.staged_template_digests.clone(),
+                    st.active_template_sha256.clone(),
+                    st.cfg.template_preset.clone(),
+                    st.rollback_watchdog.is_some(),
+                )
+            };
+
             // Optional inline template payload injection (e.g., from Desktop companion HTTP fetch).
             if let Some(ref tpl_val) = req.template_payload_json {
                 let parsed: VpnTemplatePayload = serde_json::from_value(tpl_val.clone())
@@ -4562,19 +4763,31 @@ mod runtime {
                 || validated_gateway_mode.as_deref() == Some("off");
 
             // Optional inline topology injection (e.g., from Desktop companion HTTP fetch).
+            let mut inline_topology_applied = false;
             if let Some(ref topo_val) = req.topology_json {
                 let parsed: VpnTopologyPayload = serde_json::from_value(topo_val.clone())
                     .context("invalid topology_json in VpnApply")?;
-                self.handle_topology_inner_locked(parsed, !request_turns_off)
-                    .await?;
+                if let Err(e) = self
+                    .handle_topology_inner_locked(parsed, !request_turns_off)
+                    .await
+                {
+                    self.bridge.restore_dynamic_state(prev_bridge_state);
+                    let mut st = self.state.lock().await;
+                    st.cfg = prev_cfg_snapshot;
+                    st.topology = prev_topology_snapshot;
+                    st.applied_rev = prev_applied_rev;
+                    st.last_scope_rev = prev_scope_rev;
+                    st.staged_template_digests = prev_staged_digests;
+                    st.active_template_sha256 = prev_active_template_sha256;
+                    return Err(e);
+                }
+                inline_topology_applied = true;
             }
 
             let force_sync = req.force_template_sync.unwrap_or(false);
             let mut preset_changed = false;
-            let (prev_cfg_snapshot, prev_template_preset, target_is_off) = {
+            let (target_is_off, target_mode) = {
                 let mut st = self.state.lock().await;
-                let prev_cfg = st.cfg.clone();
-                let prev_preset = st.cfg.template_preset.clone();
                 if let Some(enabled) = req.enabled {
                     st.cfg.enabled = enabled;
                     if enabled && st.cfg.gateway_mode == "off" && validated_gateway_mode.is_none() {
@@ -4633,7 +4846,7 @@ mod runtime {
                     st.cfg.ipv6_policy = v6;
                 }
                 let is_off = !st.cfg.enabled || st.cfg.gateway_mode == "off";
-                (prev_cfg, prev_preset, is_off)
+                (is_off, st.cfg.gateway_mode.clone())
             };
 
             // P1-1: When VPN is OFF (`enabled == false` or `gateway_mode == "off"`), ALWAYS
@@ -4642,6 +4855,9 @@ mod runtime {
             // download/sync! Even if template sync fails offline, runtime is guaranteed stopped
             // and persisted OFF.
             if target_is_off {
+                if let Some(mut wd) = self.state.lock().await.rollback_watchdog.take() {
+                    wd.disarm();
+                }
                 let epoch = self
                     .lifecycle_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -4703,7 +4919,7 @@ mod runtime {
                         }
                     }
                 }
-                return Ok(self.local_status().await);
+                return Ok((self.local_status().await, None));
             }
 
             if force_sync || preset_changed {
@@ -4714,16 +4930,37 @@ mod runtime {
                             tpl.as_ref().map(|t| t.sha256.clone());
                     }
                     Err(e) => {
+                        self.bridge.restore_dynamic_state(prev_bridge_state);
                         let mut st = self.state.lock().await;
-                        if preset_changed {
-                            st.cfg.template_preset = prev_template_preset;
-                        }
+                        st.cfg = prev_cfg_snapshot;
+                        st.topology = prev_topology_snapshot;
+                        st.applied_rev = prev_applied_rev;
+                        st.last_scope_rev = prev_scope_rev;
+                        st.staged_template_digests = prev_staged_digests;
+                        st.active_template_sha256 = prev_active_template_sha256;
                         st.apply_state = "failed".to_string();
                         st.apply_error = Some(e.to_string());
                         st.last_error = Some(e.to_string());
                         return Err(e);
                     }
                 }
+            }
+
+            let arm_watchdog_window = rollback_deadline
+                .filter(|d| !d.is_zero() && is_risky_gateway_mode(&target_mode));
+
+            // If we are about to apply an unconfirmed risky change (`tun`/`router_mix`) under a
+            // daemon-side rollback deadline and no prior watchdog is pending, persist the
+            // pre-change known-good state into LKG first so auto-rollback restores it cleanly!
+            if arm_watchdog_window.is_some() && !had_pending_watchdog {
+                let mut st = self.state.lock().await;
+                let pre_snap =
+                    LastKnownGoodSnapshot::from_gateway_cfg(prev_applied_rev, &prev_cfg_snapshot);
+                if let Err(lkg_err) = st.tx.commit_success(prev_applied_rev, pre_snap) {
+                    tracing::warn!(%lkg_err, "vpn: failed to snapshot pre-change LKG before risky apply");
+                }
+                st.lkg_topology = prev_topology_snapshot.clone();
+                st.lkg_bridge_state = Some(prev_bridge_state.clone());
             }
 
             let epoch = self
@@ -4733,8 +4970,28 @@ mod runtime {
             let res = self.reconcile_gateway_locked(epoch).await;
             match &res {
                 Ok(()) => {
+                    if let Some(window) = arm_watchdog_window {
+                        {
+                            let mut st = self.state.lock().await;
+                            st.apply_state = "pending_confirm".to_string();
+                            st.apply_error = None;
+                            st.last_error = st.sys_proxy_error.clone();
+                        }
+                        let tx_id = self
+                            .arm_router_rollback_watchdog(
+                                window,
+                                format!("unconfirmed risky gateway mode `{target_mode}`"),
+                            )
+                            .await;
+                        return Ok((self.local_status().await, Some(tx_id)));
+                    }
+
+                    let live_bridge = self.bridge.snapshot_dynamic_state();
                     let cfg_to_persist = {
                         let mut st = self.state.lock().await;
+                        if let Some(mut wd) = st.rollback_watchdog.take() {
+                            wd.disarm();
+                        }
                         st.apply_state = "applied".to_string();
                         st.apply_error = None;
                         // P2-4: Preserve degraded OS system-proxy activation error instead of wiping it.
@@ -4744,20 +5001,37 @@ mod runtime {
                         if let Err(lkg_err) = st.tx.commit_success(rev, snap) {
                             tracing::warn!(%lkg_err, "vpn: failed to persist LKG on local_apply");
                         }
+                        st.lkg_topology = st.topology.clone();
+                        st.lkg_bridge_state = Some(live_bridge);
                         st.cfg.clone()
                     };
                     self.persist_gateway_config(&cfg_to_persist).await;
                 }
                 Err(e) => {
-                    let mut st = self.state.lock().await;
-                    st.cfg = prev_cfg_snapshot;
-                    st.apply_state = "failed".to_string();
-                    st.apply_error = Some(e.to_string());
-                    st.last_error = Some(e.to_string());
+                    self.bridge.restore_dynamic_state(prev_bridge_state);
+                    {
+                        let mut st = self.state.lock().await;
+                        st.cfg = prev_cfg_snapshot;
+                        st.topology = prev_topology_snapshot;
+                        st.applied_rev = prev_applied_rev;
+                        st.last_scope_rev = prev_scope_rev;
+                        st.staged_template_digests = prev_staged_digests;
+                        st.active_template_sha256 = prev_active_template_sha256;
+                        st.apply_state = "failed".to_string();
+                        st.apply_error = Some(e.to_string());
+                        st.last_error = Some(e.to_string());
+                    }
+                    if inline_topology_applied {
+                        let rb_epoch = self
+                            .lifecycle_epoch
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            .wrapping_add(1);
+                        let _ = self.reconcile_gateway_locked(rb_epoch).await;
+                    }
                 }
             }
             res?;
-            Ok(self.local_status().await)
+            Ok((self.local_status().await, None))
         }
 
         pub async fn local_select_group(
@@ -7070,6 +7344,30 @@ mod runtime {
 
     fn normalize_gateway_mode(s: &str) -> String {
         normalize_gateway_mode_strict(s).unwrap_or_else(|_| "off".to_string())
+    }
+
+    fn is_risky_gateway_mode(mode: &str) -> bool {
+        matches!(mode, "tun" | "router_mix")
+    }
+
+    fn parse_gateway_mode_with_rollback(raw: &str) -> Result<(String, Option<Duration>)> {
+        let trimmed = raw.trim();
+        if let Some((mode_part, directive)) = trimmed.split_once(';') {
+            let clean_mode = normalize_gateway_mode_strict(mode_part)?;
+            let dir_lower = directive.trim().to_ascii_lowercase();
+            let Some(secs_str) = dir_lower.strip_prefix("rollback=") else {
+                bail!("invalid gateway_mode directive {directive:?} (expected rollback=<1..=600>)");
+            };
+            let secs: u64 = secs_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid rollback seconds {secs_str:?}"))?;
+            if secs == 0 || secs > 600 {
+                bail!("rollback deadline must be within 1..=600 seconds (got {secs})");
+            }
+            return Ok((clean_mode, Some(Duration::from_secs(secs))));
+        }
+        Ok((normalize_gateway_mode_strict(trimmed)?, None))
     }
 
     fn normalize_gateway_mode_strict(s: &str) -> Result<String> {
@@ -11965,14 +12263,280 @@ mod runtime {
 
             srv.abort();
         }
+
+        #[tokio::test]
+        async fn failed_gateway_reconcile_restores_prior_topology_and_bridge_mappings_before_rollback() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_route_mode = "rule".into();
+            cfg.vpn_template_preset = "none".into();
+            let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            cfg.vpn_listen_port = free_port;
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), write_lock)));
+
+            // 1. Apply valid rev=10 with `topo_v1` (exit-v1, 100.64.0.10:51820, cred_rev=1, token=0x11).
+            let mut topo_v1 = sample_topology();
+            topo_v1.scope_rev = 10;
+            topo_v1.credential_rev = 1;
+            topo_v1.user_vpn_token = hex::encode([0x11u8; 32]);
+            topo_v1.exits[0].node_id = "exit-v1".into();
+            topo_v1.exits[0].name = "Tokyo-V1".into();
+            topo_v1.exits[0].overlay_ip = "100.64.0.10".into();
+            topo_v1.exits[0].flow_port = Some(51820);
+
+            let ok_reply = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 10,
+                    enabled: true,
+                    gateway_mode: VpnGatewayMode::Proxy,
+                    route_mode: VpnRouteMode::Rule,
+                    template_preset: "none".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: true,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: false,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 10,
+                    topology: topo_v1,
+                })
+                .await;
+            assert!(matches!(
+                ok_reply,
+                ClientMsg::VpnGatewayStatus {
+                    applied_rev: 10,
+                    apply_state: VpnGatewayApplyState::Applied,
+                    ..
+                }
+            ));
+            let exits_before = mgr.bridge.list_approved_exit_nodes();
+            assert_eq!(exits_before.len(), 1);
+            assert_eq!(exits_before[0].node_id, "exit-v1");
+            assert_eq!(
+                mgr.bridge.mesh_flow_auth().map(|a| (a.cred_rev, a.user_token)),
+                Some((1, [0x11u8; 32]))
+            );
+
+            // 2. Apply failing rev=11 carrying a DIFFERENT topology (`exit-v2-rejected`,
+            //    `100.64.0.99:59999`, cred_rev=99, token=0x99) plus an uncached missing template
+            //    so `reconcile_gateway_locked` fails after `handle_topology_inner_locked` mutated
+            //    topology & bridge!
+            let mut topo_v2_rejected = sample_topology();
+            topo_v2_rejected.scope_rev = 11;
+            topo_v2_rejected.credential_rev = 99;
+            topo_v2_rejected.user_vpn_token = hex::encode([0x99u8; 32]);
+            topo_v2_rejected.exits[0].node_id = "exit-v2-rejected".into();
+            topo_v2_rejected.exits[0].name = "Rejected-Exit".into();
+            topo_v2_rejected.exits[0].overlay_ip = "100.64.0.99".into();
+            topo_v2_rejected.exits[0].flow_port = Some(59999);
+            topo_v2_rejected.template_id = Some("offline-missing-template".into());
+            topo_v2_rejected.template_sha256 = Some("e".repeat(64));
+
+            let fail_reply = mgr
+                .handle_gateway_config(VpnGatewayConfigPayload {
+                    tenant_id: "tid1".into(),
+                    agent_id: "aid1".into(),
+                    desired_rev: 11,
+                    enabled: true,
+                    gateway_mode: VpnGatewayMode::Proxy,
+                    route_mode: VpnRouteMode::Global,
+                    template_preset: "offline-missing-template".into(),
+                    group_selections: BTreeMap::new(),
+                    custom_rules: vec![],
+                    lan_fail_policy: VpnLanFailPolicy::AvailabilityFirst,
+                    cn_bypass: false,
+                    ipv6_redir: false,
+                    adblock_enabled: false,
+                    dns_port: 1053,
+                    allow_lan_proxy: true,
+                    entitlement_user_id: "uid1".into(),
+                    scope_rev: 11,
+                    topology: topo_v2_rejected,
+                })
+                .await;
+            assert!(matches!(
+                fail_reply,
+                ClientMsg::VpnGatewayStatus {
+                    applied_rev: 10,
+                    apply_state: VpnGatewayApplyState::Failed,
+                    ..
+                }
+            ));
+
+            // CRITICAL INVARIANT: BOTH `state.topology` AND `bridge` exit/auth mappings MUST be
+            // restored identically to `topo_v1` BEFORE rollback reconciliation ran!
+            let exits_after = mgr.bridge.list_approved_exit_nodes();
+            assert_eq!(exits_after.len(), 1);
+            assert_eq!(
+                exits_after[0].node_id, "exit-v1",
+                "rejected topology exit must NOT remain active in bridge mappings after rollback"
+            );
+            assert_eq!(exits_after[0].overlay_ip, "100.64.0.10");
+            assert_eq!(
+                mgr.bridge.mesh_flow_auth().map(|a| (a.cred_rev, a.user_token)),
+                Some((1, [0x11u8; 32])),
+                "rejected topology auth/cred_rev must NOT remain active in bridge after rollback"
+            );
+            {
+                let st = mgr.state.lock().await;
+                let topo = st.topology.as_ref().expect("prior topology restored");
+                assert_eq!(topo.visible_exits.len(), 1);
+                assert_eq!(topo.visible_exits[0].node_id, "exit-v1");
+                assert_eq!(topo.visible_exits[0].flow_port, 51820);
+                assert_eq!(topo.credential_rev, 1);
+                assert_eq!(st.applied_rev, 10);
+                assert_eq!(st.cfg.route_mode, "rule");
+            }
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn apply_with_rollback_deadline_arms_daemon_watchdog_and_auto_reverts_tun_without_cli_confirm() {
+            // 1. Validate directive parser used over LocalAPI `VpnApply`.
+            assert_eq!(
+                parse_gateway_mode_with_rollback("router_mix;rollback=60").unwrap(),
+                ("router_mix".to_string(), Some(Duration::from_secs(60)))
+            );
+            assert_eq!(
+                parse_gateway_mode_with_rollback("tun;rollback=45").unwrap(),
+                ("tun".to_string(), Some(Duration::from_secs(45)))
+            );
+            assert!(parse_gateway_mode_with_rollback("tun;rollback=0").is_err());
+            assert!(parse_gateway_mode_with_rollback("tun;rollback=601").is_err());
+            assert!(parse_gateway_mode_with_rollback("tun;rollback=abc").is_err());
+
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_route_mode = "rule".into();
+            cfg.vpn_template_preset = "none".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), write_lock)));
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            // 2. Establish known-good baseline in `proxy` mode.
+            let base = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    route_mode: Some("rule".into()),
+                    listen_port: Some(free_port),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(base.gateway_mode, "proxy");
+            assert_eq!(base.apply_state, "applied");
+
+            // 3. Apply risky `tun` mode with a short daemon-side rollback deadline (80ms) and
+            //    DO NOT confirm (simulating dropped SSH / killed CLI process)!
+            let (pending, tx_id) = mgr
+                .apply_with_rollback_deadline(
+                    LocalVpnApplyReq {
+                        enabled: Some(true),
+                        gateway_mode: Some("tun".into()),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(80),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pending.gateway_mode, "tun");
+            assert_eq!(pending.apply_state, "pending_confirm");
+            assert!(tx_id.is_some());
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // On-disk LKG MUST still hold `proxy` while confirmation is pending!
+            let lkg_path = tmp.path().join("vpn").join("last_known_good.json");
+            let lkg_pending = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert_eq!(lkg_pending.gateway_mode, "proxy");
+
+            // Daemon-side watchdog MUST automatically revert back to `proxy` with zero CLI input!
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let st = mgr.local_status().await;
+                    if st.apply_state == "rolled_back" && st.gateway_mode == "proxy" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("daemon-side RouterRollbackWatchdog must auto-revert unconfirmed tun to LKG");
+            assert!(!mgr.has_pending_rollback_watchdog().await);
+
+            // 4. Re-apply `tun` with deadline and explicitly confirm via LocalAPI empty confirm patch!
+            let (pending2, tx_id2) = mgr
+                .apply_with_rollback_deadline(
+                    LocalVpnApplyReq {
+                        enabled: Some(true),
+                        gateway_mode: Some("tun".into()),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(120),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pending2.apply_state, "pending_confirm");
+            assert!(tx_id2.is_some());
+
+            let confirmed = mgr.local_apply(LocalVpnApplyReq::default()).await.unwrap();
+            assert_eq!(confirmed.gateway_mode, "tun");
+            assert_eq!(confirmed.apply_state, "applied");
+            assert!(!mgr.has_pending_rollback_watchdog().await);
+
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let after_window = mgr.local_status().await;
+            assert_eq!(
+                after_window.gateway_mode, "tun",
+                "confirmed tun mode must remain active past watchdog deadline"
+            );
+            let lkg_committed = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert_eq!(lkg_committed.gateway_mode, "tun");
+
+            mgr.shutdown().await;
+        }
     }
 }
 
 #[cfg(feature = "vpn-client")]
 pub use runtime::{
     DEFAULT_EXIT_IP_OBSERVERS, DEFAULT_ROUTER_ROLLBACK_WINDOW, ExitIpProbeResult,
-    LastKnownGoodSnapshot, RouterApplyTransaction, RouterPreflightReport, VpnRuntimeManager,
-    is_valid_public_exit_ip, probe_real_outbound_exit_ip,
+    LastKnownGoodSnapshot, RouterApplyTransaction, RouterPreflightReport, RouterRollbackWatchdog,
+    VpnRuntimeManager, is_valid_public_exit_ip, probe_real_outbound_exit_ip,
 };
 
 #[cfg(not(feature = "vpn-client"))]

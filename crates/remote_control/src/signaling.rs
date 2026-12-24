@@ -1150,6 +1150,23 @@ pub enum ClientMsg {
         two_factor_code: Option<crate::models::Confidential>,
     },
 
+    /// Device-originated cancellation of an in-flight Fleet RPC (`mh exec cancel`).
+    ///
+    /// Authorized against the origin device's `owner_user_id` (`EXEC_DEVICE` +
+    /// `can_originate` + target `Capability::Exec`) before dispatching
+    /// [`ServerMsg::RpcCancel`] to the target agent.
+    #[serde(rename = "rc:rpc.cancel")]
+    RpcCancel {
+        /// Correlation id of the in-flight `rc:rpc.request` / `rc:rpc.exec`.
+        request_id: String,
+        /// Target device: an agent id (hex) or its device name.
+        #[serde(default)]
+        target: String,
+        /// Whether the caller requested forceful termination (`SIGKILL`).
+        #[serde(default)]
+        force: bool,
+    },
+
     /// Device-originated meshharbor-SSH against ANOTHER device — the
     /// `mh ssh` CLI leg, the twin of [`Self::RpcExecRequest`].
     ///
@@ -2739,6 +2756,7 @@ impl ClientMsg {
             ClientMsg::DerpTicketRequest { .. } => "rc:relay.derp_ticket_request",
             ClientMsg::RpcResult { .. } => "rc:rpc.result",
             ClientMsg::RpcExecRequest { .. } => "rc:rpc.request",
+            ClientMsg::RpcCancel { .. } => "rc:rpc.cancel",
             ClientMsg::SshRequest { .. } => "rc:ssh.request",
             ClientMsg::SshActivity { .. } => "rc:ssh.activity",
             ClientMsg::ReturnWork { .. } => "rc:ssh.return_work",
@@ -2831,6 +2849,7 @@ impl ClientMsg {
             | ClientMsg::AgentHeartbeat { .. }
             | ClientMsg::RpcResult { .. }
             | ClientMsg::RpcExecRequest { .. }
+            | ClientMsg::RpcCancel { .. }
             | ClientMsg::ConfigStatus { .. }
             | ClientMsg::DeviceNameAck { .. }
             | ClientMsg::Consent { .. }
@@ -2953,6 +2972,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:relay.derp_ticket_request", Owner::Network),
     ("rc:rpc.result", Owner::Fleet),
     ("rc:rpc.request", Owner::Fleet),
+    ("rc:rpc.cancel", Owner::Fleet),
     ("rc:ssh.request", Owner::Network),
     ("rc:ssh.activity", Owner::Network),
     ("rc:ssh.return_work", Owner::Network),

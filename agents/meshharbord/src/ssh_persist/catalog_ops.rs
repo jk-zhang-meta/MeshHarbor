@@ -783,20 +783,296 @@ pub async fn detach_session_v2(
     Ok(())
 }
 
-/// Non-attaching verified kill: terminates `ssh-pty-host` and its child process
-/// group/Job Object directly and verifies actual OS/reap termination BEFORE
-/// reporting killed!
-pub async fn kill_session_v2(
+/// Probe and verify termination of a nonterminal catalog entry whose host is not
+/// currently adopted in `reg().sessions`.
+///
+/// Never synthesizes fake `SIGKILL` success! Succeeds ONLY when:
+/// - `reg().confirmed_dead` already recorded positive reap for `sid`, OR
+/// - a live unadopted `ssh-pty-host` answers on `endpoint`, passes seal
+///   verification, and confirms reap via `0x00 Terminate` + OS handle check, OR
+/// - the OS confirms no listener is bound AND a `.reaped` / `.nochild` marker
+///   exists for `sid`.
+///
+/// Otherwise fails closed with `host_adoption_pending_or_unverified`.
+async fn verify_or_terminate_unadopted_session_in_dir(
+    base_dir: &Path,
+    sid: &SessionId,
+    force: bool,
+) -> Result<(), String> {
+    {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if g.confirmed_dead.contains(sid) {
+            return Ok(());
+        }
+    }
+
+    let endpoint = super::endpoint_for(base_dir, sid);
+    let reaped_marker = super::reaped_marker_path(&endpoint, sid);
+    let nochild_marker = super::nochild_marker_path(&endpoint, sid);
+    let grace_ms = if force { 0 } else { 1500 };
+
+    match super::connect_host_once_io(&endpoint, Duration::from_millis(750)).await {
+        Ok(mut stream) => {
+            let hello = read_host_hello(&mut stream, Duration::from_millis(750))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "host_adoption_pending_or_unverified: unadopted host for session {} failed HostHello ({e})",
+                        sid.to_hex()
+                    )
+                })?;
+            let master = super::master_key().map_err(|e| {
+                format!(
+                    "host_adoption_pending_or_unverified: cannot verify seal for session {} ({e})",
+                    sid.to_hex()
+                )
+            })?;
+            if !meshharbor_node_core::pty_resume::proof::verify_descriptor_seal(
+                &master,
+                &hello.descriptor_json,
+                &hello.seal,
+            ) {
+                return Err(format!(
+                    "host_adoption_pending_or_unverified: unadopted host for session {} failed descriptor seal verification",
+                    sid.to_hex()
+                ));
+            }
+
+            let mut host_confirmed_gone = false;
+            if super::send_terminate(&mut stream, TerminateReason::UserCancelled, grace_ms)
+                .await
+                .is_ok()
+            {
+                host_confirmed_gone =
+                    super::wait_terminate_confirmed(&mut stream, Duration::from_secs(12)).await;
+            }
+            let os_confirmed =
+                super::stop_os_handle(hello.scope_unit.clone(), hello.job_name.clone()).await;
+            if hello.scope_unit.is_some() {
+                host_confirmed_gone = os_confirmed;
+            } else if os_confirmed || reaped_marker.is_file() || nochild_marker.is_file() {
+                host_confirmed_gone = true;
+            }
+            if !host_confirmed_gone {
+                return Err(format!(
+                    "host_adoption_pending_or_unverified: unadopted host for session {} did not confirm OS termination",
+                    sid.to_hex()
+                ));
+            }
+        }
+        Err(kind)
+            if matches!(
+                kind,
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            if !reaped_marker.is_file() && !nochild_marker.is_file() {
+                return Err(format!(
+                    "host_adoption_pending_or_unverified: session {} is not adopted and has no live host socket or OS reap confirmation (wait for adoption or use `forget`)",
+                    sid.to_hex()
+                ));
+            }
+        }
+        Err(kind) => {
+            return Err(format!(
+                "host_adoption_pending_or_unverified: probing unadopted host for session {} returned {kind:?}",
+                sid.to_hex()
+            ));
+        }
+    }
+
+    let _ = std::fs::remove_file(&reaped_marker);
+    let _ = std::fs::remove_file(&nochild_marker);
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&endpoint);
+    }
+    #[cfg(windows)]
+    {
+        let marker = super::sessions_dir_for(base_dir).join(format!("{}.pipe", sid.to_hex()));
+        let _ = std::fs::remove_file(marker);
+    }
+    {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.confirmed_dead.insert(*sid);
+    }
+    Ok(())
+}
+
+fn open_host_catalog_in_dir(base_dir: &Path) -> Result<SessionCatalog, String> {
+    let dir = host_catalog_dir(base_dir);
+    SessionCatalog::open(&dir).map_err(|e| format!("open host ssh catalog {}: {e}", dir.display()))
+}
+
+fn persist_meta_in_dir(base_dir: &Path, meta: &SessionMetadataV2) {
+    if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
+        let _ = cat.upsert(meta.clone(), now_unix_ms());
+    }
+}
+
+fn collect_all_metadata_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    include_exited: bool,
+) -> Vec<SessionMetadataV2> {
+    let mut by_id: std::collections::BTreeMap<SessionId, SessionMetadataV2> =
+        std::collections::BTreeMap::new();
+
+    if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
+        let filter = CatalogFilter {
+            host: None,
+            tag: None,
+            principal: principal.map(str::to_string),
+            include_exited,
+            only_detached: false,
+        };
+        if let Ok(entries) = cat.list_filtered(&filter) {
+            for ent in entries {
+                if org_id.is_none_or(|o| ent.meta.org_id == o) {
+                    by_id.insert(ent.meta.session_id, ent.meta);
+                }
+            }
+        }
+    }
+
+    {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        for entry in g.sessions.values() {
+            if entry.revoking {
+                continue;
+            }
+            if org_id.is_some_and(|o| entry.descriptor.org_id != o) {
+                continue;
+            }
+            if principal.is_some_and(|p| entry.descriptor.principal != p) {
+                continue;
+            }
+            by_id.insert(entry.sid, entry.meta.clone());
+        }
+    }
+
+    let mut out: Vec<SessionMetadataV2> = by_id
+        .into_values()
+        .filter(|m| include_exited || !m.state.is_terminal())
+        .collect();
+    out.sort_by(|a, b| {
+        b.last_attached_ms
+            .cmp(&a.last_attached_ms)
+            .then_with(|| b.created_ms.cmp(&a.created_ms))
+    });
+    out
+}
+
+fn resolve_scoped_session_in_dir(
+    base_dir: &Path,
     org_id: Option<&str>,
     principal: Option<&str>,
     bound_sid_only: Option<SessionId>,
     session_ref: &str,
-    _force: bool,
+    include_exited: bool,
+) -> Result<(SessionMetadataV2, Option<SessionEntry>), String> {
+    let q = session_ref.trim();
+    if q.is_empty() {
+        return Err("session reference cannot be empty".into());
+    }
+    let all = collect_all_metadata_in_dir(base_dir, org_id, principal, include_exited);
+    let scoped: Vec<SessionMetadataV2> = all
+        .into_iter()
+        .filter(|m| bound_sid_only.is_none_or(|b| m.session_id == b))
+        .collect();
+
+    let ref_part = q
+        .split_once('/')
+        .or_else(|| q.split_once('#'))
+        .map(|(_, r)| r.trim())
+        .unwrap_or(q);
+
+    if let Ok(sid) = SessionId::from_hex(ref_part) {
+        if let Some(m) = scoped.into_iter().find(|m| m.session_id == sid) {
+            let live = reg()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(&sid)
+                .cloned();
+            return Ok((m, live));
+        }
+        return Err(format!("session `{session_ref}` not found"));
+    }
+
+    let by_name: Vec<SessionMetadataV2> = scoped
+        .iter()
+        .filter(|m| m.name.as_deref() == Some(ref_part))
+        .cloned()
+        .collect();
+    if by_name.len() == 1 {
+        let m = by_name.into_iter().next().unwrap();
+        let live = reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(&m.session_id)
+            .cloned();
+        return Ok((m, live));
+    }
+    if by_name.len() > 1 {
+        return Err(format!(
+            "session name `{session_ref}` is ambiguous ({} matches)",
+            by_name.len()
+        ));
+    }
+
+    let lower = ref_part.to_ascii_lowercase();
+    if lower.len() >= 4 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let by_prefix: Vec<SessionMetadataV2> = scoped
+            .into_iter()
+            .filter(|m| m.session_id.to_hex().starts_with(&lower))
+            .collect();
+        if by_prefix.len() == 1 {
+            let m = by_prefix.into_iter().next().unwrap();
+            let live = reg()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(&m.session_id)
+                .cloned();
+            return Ok((m, live));
+        }
+        if by_prefix.len() > 1 {
+            return Err(format!(
+                "session prefix `{session_ref}` is ambiguous ({} matches)",
+                by_prefix.len()
+            ));
+        }
+    }
+
+    Err(format!("session `{session_ref}` not found"))
+}
+
+async fn kill_session_v2_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+    force: bool,
 ) -> Result<SessionMetadataV2, String> {
-    let (mut meta, live_opt) =
-        resolve_scoped_session(org_id, principal, bound_sid_only, session_ref, true)?;
+    let (mut meta, live_opt) = resolve_scoped_session_in_dir(
+        base_dir,
+        org_id,
+        principal,
+        bound_sid_only,
+        session_ref,
+        true,
+    )?;
     if let Some(entry) = live_opt {
         terminate_entry(&entry, TerminateReason::UserCancelled).await?;
+    } else if !meta.state.is_terminal() {
+        verify_or_terminate_unadopted_session_in_dir(base_dir, &meta.session_id, force).await?;
+    } else {
+        // Already terminal (`Exited` / `Terminated`): preserve authentic exit status.
+        return Ok(meta);
     }
     meta.state = SessionStateV2::Terminated;
     meta.attached_clients = 0;
@@ -808,8 +1084,70 @@ pub async fn kill_session_v2(
         });
     }
     meta.revision = meta.revision.saturating_add(1);
-    persist_meta(&meta);
+    persist_meta_in_dir(base_dir, &meta);
     Ok(meta)
+}
+
+async fn delete_session_v2_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+) -> Result<SessionId, String> {
+    let (meta, live_opt) = resolve_scoped_session_in_dir(
+        base_dir,
+        org_id,
+        principal,
+        bound_sid_only,
+        session_ref,
+        true,
+    )?;
+    if let Some(entry) = live_opt {
+        terminate_entry(&entry, TerminateReason::UserCancelled).await?;
+    } else if !meta.state.is_terminal() {
+        verify_or_terminate_unadopted_session_in_dir(base_dir, &meta.session_id, false).await?;
+    }
+    if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
+        let _ = cat.remove(&meta.session_id);
+    }
+    Ok(meta.session_id)
+}
+
+/// Remove a catalog entry explicitly (`forget`) without claiming OS termination.
+pub async fn forget_session_v2_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+) -> Result<SessionId, String> {
+    let (meta, _) = resolve_scoped_session_in_dir(
+        base_dir,
+        org_id,
+        principal,
+        bound_sid_only,
+        session_ref,
+        true,
+    )?;
+    if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
+        let _ = cat.remove(&meta.session_id);
+    }
+    Ok(meta.session_id)
+}
+
+/// Non-attaching verified kill: terminates `ssh-pty-host` and its child process
+/// group/Job Object directly and verifies actual OS/reap termination BEFORE
+/// reporting killed!
+pub async fn kill_session_v2(
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+    force: bool,
+) -> Result<SessionMetadataV2, String> {
+    kill_session_v2_in_dir(&state_dir(), org_id, principal, bound_sid_only, session_ref, force)
+        .await
 }
 
 /// Kill if live (verified!) and permanently delete the session record from Target B's catalog.
@@ -819,15 +1157,17 @@ pub async fn delete_session_v2(
     bound_sid_only: Option<SessionId>,
     session_ref: &str,
 ) -> Result<SessionId, String> {
-    let (meta, live_opt) =
-        resolve_scoped_session(org_id, principal, bound_sid_only, session_ref, true)?;
-    if let Some(entry) = live_opt {
-        terminate_entry(&entry, TerminateReason::UserCancelled).await?;
-    }
-    if let Ok(cat) = open_host_catalog() {
-        let _ = cat.remove(&meta.session_id);
-    }
-    Ok(meta.session_id)
+    delete_session_v2_in_dir(&state_dir(), org_id, principal, bound_sid_only, session_ref).await
+}
+
+/// Drop a catalog record explicitly without killing or fabricating termination.
+pub async fn forget_session_v2(
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+) -> Result<SessionId, String> {
+    forget_session_v2_in_dir(&state_dir(), org_id, principal, bound_sid_only, session_ref).await
 }
 
 pub async fn peek_session_v2(
@@ -938,21 +1278,32 @@ pub fn doctor_host_v2(org_id: Option<&str>, principal: Option<&str>) -> HostDoct
         }
     };
 
+    let total_ring_bytes: u64 = sessions
+        .iter()
+        .filter(|s| s.state.is_live())
+        .map(|s| u64::from(s.ring_bytes))
+        .sum();
+    let active_sessions = live_sessions.saturating_sub(detached_sessions);
+
     HostDoctorInfo {
         os: std::env::consts::OS.to_string(),
         host_tier: policy.thresholds.tier,
         effective_ram_bytes: snapshot.effective_ram_bytes,
+        available_ram_bytes: snapshot.available_ram_bytes.unwrap_or(0),
         persistence_class,
         systemd_kill_mode_ok,
         launchd_abandon_pg_ok,
         windows_breakaway_supported,
         catalog_ok,
         live_sessions,
+        active_sessions,
         detached_sessions,
         ring_bytes: policy.thresholds.ring_bytes,
+        total_ring_bytes,
         mem_budget_bytes: policy.thresholds.mem_budget_bytes,
         hard_caps_enabled: policy.thresholds.optional_user_hard_cap.is_some()
             || policy.thresholds.optional_host_hard_cap.is_some(),
+        v2_supported: true,
         warnings,
     }
 }
@@ -1346,8 +1697,22 @@ pub async fn localapi_ssh_session_mutate(
                 },
             }
         }
-        SshSessionAction::Delete | SshSessionAction::Forget => {
+        SshSessionAction::Delete => {
             match delete_session_v2(None, None, None, session_ref).await {
+                Ok(sid) => LocalApiResponse::SshSessionMutate {
+                    ok: true,
+                    session_id: Some(sid.to_hex()),
+                    error: None,
+                },
+                Err(e) => LocalApiResponse::SshSessionMutate {
+                    ok: false,
+                    session_id: None,
+                    error: Some(e),
+                },
+            }
+        }
+        SshSessionAction::Forget => {
+            match forget_session_v2(None, None, None, session_ref).await {
                 Ok(sid) => LocalApiResponse::SshSessionMutate {
                     ok: true,
                     session_id: Some(sid.to_hex()),
@@ -1397,5 +1762,188 @@ pub async fn localapi_ssh_session_mutate(
                 error: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_catalog_meta(sid: SessionId, state: SessionStateV2) -> SessionMetadataV2 {
+        SessionMetadataV2 {
+            session_id: sid,
+            name: Some(format!("sess-{}", sid.short_hex())),
+            tags: Vec::new(),
+            host_agent_id: "agent-test".into(),
+            host_name: "host-test".into(),
+            org_id: "org-test".into(),
+            principal: "alice".into(),
+            run_as_user: "alice".into(),
+            cwd: Some("/tmp".into()),
+            fg_process: Some("bash".into()),
+            fg_cmdline: None,
+            shell_or_cmd: Some("bash".into()),
+            title: None,
+            state,
+            persistence: PersistenceClass::SurvivesDaemonRestart,
+            carrier: Some(CarrierKind::StreamV2Ssh),
+            created_ms: 1_000,
+            last_attached_ms: 2_000,
+            last_detached_ms: Some(2_000),
+            last_output_ms: 2_000,
+            ttl: SessionTtl::default(),
+            expires_at_ms: Some(1_000 + 7 * 86_400 * 1000),
+            attached_clients: u32::from(state == SessionStateV2::Active),
+            watcher_clients: 0,
+            s2c_head: 128,
+            c2s_acked: 16,
+            ring_bytes: 1024 * 1024,
+            exit_status: if state == SessionStateV2::Exited {
+                Some(ExitStatusInfo {
+                    code: Some(0),
+                    signal: None,
+                })
+            } else {
+                None
+            },
+            revision: 1,
+            host_key_fp: "SHA256:host".into(),
+            open_request_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn unadopted_nonterminal_catalog_session_fails_kill_and_delete_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+        std::fs::create_dir_all(super::super::sessions_dir_for(base_dir)).unwrap();
+        let cat = open_host_catalog_in_dir(base_dir).unwrap();
+
+        for state in [
+            SessionStateV2::Active,
+            SessionStateV2::Detached,
+            SessionStateV2::Orphaned,
+        ] {
+            let sid = SessionId::generate();
+            let sid_hex = sid.to_hex();
+            cat.upsert(sample_catalog_meta(sid, state), 5_000).unwrap();
+
+            // `kill` (both force=false and force=true) MUST NOT synthesize fake SIGKILL success!
+            let err_soft = kill_session_v2_in_dir(
+                base_dir,
+                Some("org-test"),
+                Some("alice"),
+                None,
+                &sid_hex,
+                false,
+            )
+            .await
+            .expect_err("unverified unadopted nonterminal kill must fail");
+            assert!(
+                err_soft.contains("host_adoption_pending_or_unverified"),
+                "unexpected error: {err_soft}"
+            );
+
+            let err_force = kill_session_v2_in_dir(
+                base_dir,
+                Some("org-test"),
+                Some("alice"),
+                None,
+                &sid_hex,
+                true,
+            )
+            .await
+            .expect_err("unverified unadopted nonterminal force kill must not fabricate SIGKILL");
+            assert!(
+                err_force.contains("host_adoption_pending_or_unverified"),
+                "unexpected error: {err_force}"
+            );
+
+            // Catalog entry MUST retain its original nonterminal state (no fake SIGKILL!).
+            let kept = cat.get_by_id(&sid).unwrap().expect("catalog entry preserved");
+            assert_eq!(kept.meta.state, state);
+            assert!(kept.meta.exit_status.is_none());
+
+            // `delete` MUST NOT silently drop the unadopted nonterminal catalog entry!
+            let del_err = delete_session_v2_in_dir(
+                base_dir,
+                Some("org-test"),
+                Some("alice"),
+                None,
+                &sid_hex,
+            )
+            .await
+            .expect_err("unverified unadopted nonterminal delete must fail");
+            assert!(
+                del_err.contains("host_adoption_pending_or_unverified"),
+                "unexpected delete error: {del_err}"
+            );
+            assert!(
+                cat.get_by_id(&sid).unwrap().is_some(),
+                "catalog entry must remain until OS-verified or explicitly forgotten"
+            );
+
+            // Explicit `forget` removes the catalog record without claiming kill verification.
+            let forgotten = forget_session_v2_in_dir(
+                base_dir,
+                Some("org-test"),
+                Some("alice"),
+                None,
+                &sid_hex,
+            )
+            .await
+            .expect("explicit forget removes catalog entry");
+            assert_eq!(forgotten, sid);
+            assert!(cat.get_by_id(&sid).unwrap().is_none());
+        }
+
+        // Terminal (`Exited`) catalog-only entry can still be deleted cleanly without error.
+        let exited_sid = SessionId::generate();
+        cat.upsert(sample_catalog_meta(exited_sid, SessionStateV2::Exited), 6_000)
+            .unwrap();
+        let kept_exit = kill_session_v2_in_dir(
+            base_dir,
+            Some("org-test"),
+            Some("alice"),
+            None,
+            &exited_sid.to_hex(),
+            false,
+        )
+        .await
+        .expect("already-exited session kill succeeds preserving authentic exit status");
+        assert_eq!(kept_exit.state, SessionStateV2::Exited);
+        assert_eq!(kept_exit.exit_status.as_ref().and_then(|s| s.code), Some(0));
+
+        let deleted_sid = delete_session_v2_in_dir(
+            base_dir,
+            Some("org-test"),
+            Some("alice"),
+            None,
+            &exited_sid.to_hex(),
+        )
+        .await
+        .expect("terminal catalog entry deletes cleanly");
+        assert_eq!(deleted_sid, exited_sid);
+        assert!(cat.get_by_id(&exited_sid).unwrap().is_none());
+
+        // Unadopted nonterminal entry WITH OS `.reaped` confirmation marker succeeds verification.
+        let reaped_sid = SessionId::generate();
+        cat.upsert(sample_catalog_meta(reaped_sid, SessionStateV2::Detached), 7_000)
+            .unwrap();
+        let ep = super::super::endpoint_for(base_dir, &reaped_sid);
+        let reaped_marker = super::super::reaped_marker_path(&ep, &reaped_sid);
+        std::fs::write(&reaped_marker, reaped_sid.to_hex().as_bytes()).unwrap();
+        let verified = kill_session_v2_in_dir(
+            base_dir,
+            Some("org-test"),
+            Some("alice"),
+            None,
+            &reaped_sid.to_hex(),
+            false,
+        )
+        .await
+        .expect("OS reap marker verifies termination");
+        assert_eq!(verified.state, SessionStateV2::Terminated);
+        assert!(!reaped_marker.exists(), "reap marker cleaned up");
     }
 }

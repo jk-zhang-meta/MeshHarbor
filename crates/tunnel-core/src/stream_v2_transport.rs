@@ -791,6 +791,9 @@ struct SharedPumpState {
     unacked_rx_bytes: usize,
     pending_window_credit: usize,
     local_eof_sent: bool,
+    /// `true` ONLY after our `StreamFrame::HalfClose` has actually been written
+    /// and flushed onto the live carrier (or peer explicitly confirmed via `Close`).
+    local_half_close_written: bool,
     peer_eof_received: bool,
 }
 
@@ -802,8 +805,22 @@ impl SharedPumpState {
             unacked_rx_bytes: 0,
             pending_window_credit: 0,
             local_eof_sent: false,
+            local_half_close_written: false,
             peer_eof_received: false,
         }
+    }
+
+    /// Strict clean-close predicate: requires empty replay queue, ALL outbound
+    /// bytes acknowledged by peer (`acked_offset >= head_offset`), local
+    /// `HalfClose` actually written/flushed on the carrier, and peer EOF received.
+    fn is_cleanly_complete(&self, pending_replay: &VecDeque<StreamFrame>) -> bool {
+        let all_tx_acked =
+            self.direction.tx_ring().acked_offset() >= self.direction.tx_ring().head_offset();
+        pending_replay.is_empty()
+            && self.local_eof_sent
+            && self.local_half_close_written
+            && self.peer_eof_received
+            && all_tx_acked
     }
 }
 
@@ -850,14 +867,79 @@ fn enqueue_unacked_tx_replay(
     if state.local_eof_sent
         && let Some(final_seq) = state.direction.tx_half_closed_at()
     {
+        state.local_half_close_written = false;
         pending_replay.push_back(StreamFrame::HalfClose { epoch, final_seq });
     }
 
     Ok(())
 }
 
+/// Command passed into the single serialized carrier writer task so every frame
+/// (replay or live) is written atomically via `write_all` + `flush` with zero
+/// mid-frame cancellation or cross-frame prefix interleaving.
+struct OutboundFrameCmd {
+    encoded: Vec<u8>,
+    is_half_close: bool,
+    replay_data_len: usize,
+    done: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+enum CarrierWriterEvent {
+    ReplayDataWritten(usize),
+    HalfCloseWritten,
+    Failed(String),
+}
+
+const CARRIER_WRITER_QUEUE_CAP: usize = 64;
+const CARRIER_WRITER_CONTROL_RESERVE: usize = 8;
+
+async fn enqueue_outbound_frame(
+    writer_tx: &mpsc::Sender<OutboundFrameCmd>,
+    frame: &StreamFrame,
+    is_half_close: bool,
+) -> Result<(), String> {
+    let encoded = frame.encode().map_err(|e| e.to_string())?;
+    writer_tx
+        .send(OutboundFrameCmd {
+            encoded,
+            is_half_close,
+            replay_data_len: 0,
+            done: None,
+        })
+        .await
+        .map_err(|_| "carrier writer task stopped".to_string())
+}
+
+async fn flush_terminal_outbound_frame(
+    writer_tx: &mpsc::Sender<OutboundFrameCmd>,
+    frame: &StreamFrame,
+    timeout: Duration,
+) -> Result<(), String> {
+    let encoded = frame.encode().map_err(|e| e.to_string())?;
+    let (done_tx, done_rx) = oneshot::channel();
+    writer_tx
+        .send(OutboundFrameCmd {
+            encoded,
+            is_half_close: false,
+            replay_data_len: 0,
+            done: Some(done_tx),
+        })
+        .await
+        .map_err(|_| "carrier writer task stopped".to_string())?;
+    match tokio::time::timeout(timeout, done_rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("carrier writer dropped before flushing terminal frame".into()),
+        Err(_) => Err("timed out flushing terminal frame on carrier".into()),
+    }
+}
+
 /// Run one attached carrier epoch pumping bidirectionally between `(local_rx, local_tx)`
 /// and `carrier`, stopping cleanly on mutual EOF, carrier drop, or `swap_signal`.
+///
+/// Uses a persistent [`StreamFrameDecoder`] + cancel-safe `AsyncReadExt::read`
+/// for inbound framing (competing `select!` branches NEVER discard partial frame
+/// bytes) and a dedicated serialized writer task for atomic per-frame `write_all`
+/// (replay and live frames NEVER interleave or leave partial prefixes).
 #[allow(clippy::too_many_arguments)]
 async fn pump_attached_carrier<LR, LW, C>(
     local_rx: &mut LR,
@@ -875,49 +957,367 @@ async fn pump_attached_carrier<LR, LW, C>(
 where
     LR: AsyncRead + Unpin,
     LW: AsyncWrite + Unpin,
-    C: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut carrier_rx, mut carrier_tx) = tokio::io::split(carrier);
     let chunk_sz = cfg.effective_chunk_size();
-    let mut read_buf = vec![0u8; chunk_sz];
+    let mut local_read_buf = vec![0u8; chunk_sz];
+    let mut carrier_read_buf = vec![0u8; chunk_sz.max(16 * 1024)];
+    let mut frame_decoder = StreamFrameDecoder::new();
+
+    let (writer_tx, mut writer_rx) = mpsc::channel::<OutboundFrameCmd>(CARRIER_WRITER_QUEUE_CAP);
+    let (writer_ev_tx, mut writer_ev_rx) = mpsc::unbounded_channel::<CarrierWriterEvent>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(cmd) = writer_rx.recv().await {
+            let write_res = async {
+                carrier_tx.write_all(&cmd.encoded).await?;
+                carrier_tx.flush().await
+            }
+            .await;
+            match write_res {
+                Ok(()) => {
+                    if cmd.replay_data_len > 0 {
+                        let _ =
+                            writer_ev_tx.send(CarrierWriterEvent::ReplayDataWritten(cmd.replay_data_len));
+                    }
+                    if cmd.is_half_close {
+                        let _ = writer_ev_tx.send(CarrierWriterEvent::HalfCloseWritten);
+                    }
+                    if let Some(done) = cmd.done {
+                        let _ = done.send(Ok(()));
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Some(done) = cmd.done {
+                        let _ = done.send(Err(msg.clone()));
+                    }
+                    let _ = writer_ev_tx.send(CarrierWriterEvent::Failed(msg));
+                    break;
+                }
+            }
+        }
+    });
 
     let started = Instant::now();
     let mut last_rx_activity = Instant::now();
     let mut pending_ping_sent: Option<(u64, Instant)> = None;
-
     let mut ack_deadline: Option<tokio::time::Instant> = None;
     let mut keepalive_timer = tokio::time::interval(cfg.keepalive_interval);
     keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_timer.tick().await;
 
-    loop {
-        let all_tx_acked = state.direction.tx_ring().acked_offset()
-            >= state.direction.tx_ring().head_offset();
-        if pending_replay.is_empty()
-            && state.local_eof_sent
-            && state.peer_eof_received
-            && all_tx_acked
-        {
+    let exit = 'pump: loop {
+        // Drain any completed writer events (HalfClose written, replay accounting, or failure).
+        while let Ok(ev) = writer_ev_rx.try_recv() {
+            match ev {
+                CarrierWriterEvent::ReplayDataWritten(n) => {
+                    stats.bytes_replayed.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                CarrierWriterEvent::HalfCloseWritten => {
+                    state.local_half_close_written = true;
+                }
+                CarrierWriterEvent::Failed(msg) => {
+                    if state.is_cleanly_complete(pending_replay) {
+                        break 'pump CarrierLoopExit::CleanClose;
+                    }
+                    break 'pump CarrierLoopExit::CarrierLost(msg);
+                }
+            }
+        }
+
+        if state.is_cleanly_complete(pending_replay) {
             let close_frame = StreamFrame::Close {
                 epoch,
                 reason: "eof".into(),
             };
-            let _ = close_frame.write_to(&mut carrier_tx).await;
-            return CarrierLoopExit::CleanClose;
+            let _ = flush_terminal_outbound_frame(
+                &writer_tx,
+                &close_frame,
+                Duration::from_millis(500),
+            )
+            .await;
+            break 'pump CarrierLoopExit::CleanClose;
         }
         if swap_requested.load(Ordering::Acquire) {
             state.direction.begin_quiesce();
             let _ = state.direction.commit_quiesce();
-            return CarrierLoopExit::QuiescedForSwap;
+            break 'pump CarrierLoopExit::QuiescedForSwap;
+        }
+
+        // Process at most one already-decoded inbound frame per iteration so
+        // CleanClose and swap_requested are re-evaluated promptly between frames.
+        match frame_decoder.next_frame() {
+            Ok(Some(frame)) => {
+                last_rx_activity = Instant::now();
+                match frame {
+                    StreamFrame::Data {
+                        epoch: fe,
+                        seq,
+                        bytes,
+                    } => {
+                        if fe != epoch {
+                            debug!(?fe, ?epoch, "stream_v2 ignoring stale-epoch Data frame");
+                            continue;
+                        }
+                        let fresh = match state.direction.fresh_rx_slice(seq, &bytes) {
+                            Ok(slice) => slice.to_vec(),
+                            Err(_) => continue,
+                        };
+                        if fresh.is_empty() {
+                            // Duplicate / already-committed range: nudge peer with cumulative ACK.
+                            let upto = state.direction.rx_committed();
+                            let _ = enqueue_outbound_frame(
+                                &writer_tx,
+                                &StreamFrame::Ack { epoch, upto },
+                                false,
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        // Quiesce-before-snapshot aware write to local sink:
+                        // if a carrier swap triggers mid-write, record the exact
+                        // partial byte count so resume starts at the exact byte!
+                        let quiesce_wait = async {
+                            loop {
+                                if swap_requested.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                swap_notify.notified().await;
+                            }
+                        };
+                        let outcome =
+                            write_all_quiesceable(local_tx, &fresh, quiesce_wait).await;
+
+                        if outcome.quiesced {
+                            state.direction.begin_quiesce();
+                            if outcome.written > 0 {
+                                let _ = state.direction.record_partial_write(outcome.written);
+                                stats
+                                    .bytes_rx
+                                    .fetch_add(outcome.written as u64, Ordering::Relaxed);
+                                stats
+                                    .partial_writes_accounted
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = state.direction.commit_quiesce();
+                            break 'pump CarrierLoopExit::QuiescedForSwap;
+                        }
+
+                        if let Some(err) = outcome.error {
+                            if outcome.written > 0 {
+                                state.direction.begin_quiesce();
+                                let _ = state.direction.record_partial_write(outcome.written);
+                                let _ = state.direction.commit_quiesce();
+                                stats
+                                    .bytes_rx
+                                    .fetch_add(outcome.written as u64, Ordering::Relaxed);
+                                stats
+                                    .partial_writes_accounted
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let reset = StreamFrame::Reset {
+                                epoch,
+                                code: 2,
+                                reason: format!("local write failed: {err}"),
+                            };
+                            let _ = flush_terminal_outbound_frame(
+                                &writer_tx,
+                                &reset,
+                                Duration::from_millis(200),
+                            )
+                            .await;
+                            break 'pump CarrierLoopExit::Fatal(StreamV2Error::Io(err));
+                        }
+
+                        let _ = state.direction.advance_rx(outcome.written);
+                        stats
+                            .bytes_rx
+                            .fetch_add(outcome.written as u64, Ordering::Relaxed);
+                        state.unacked_rx_bytes =
+                            state.unacked_rx_bytes.saturating_add(outcome.written);
+                        state.pending_window_credit =
+                            state.pending_window_credit.saturating_add(outcome.written);
+
+                        if state.unacked_rx_bytes >= cfg.ack_coalesce_bytes {
+                            let upto = state.direction.rx_committed();
+                            if let Err(e) = enqueue_outbound_frame(
+                                &writer_tx,
+                                &StreamFrame::Ack { epoch, upto },
+                                false,
+                            )
+                            .await
+                            {
+                                break 'pump CarrierLoopExit::CarrierLost(e);
+                            }
+                            state.unacked_rx_bytes = 0;
+                            ack_deadline = None;
+                        } else if ack_deadline.is_none() {
+                            ack_deadline =
+                                Some(tokio::time::Instant::now() + cfg.ack_coalesce_delay);
+                        }
+
+                        if state.pending_window_credit >= cfg.window_refill_threshold {
+                            let credit_bytes =
+                                state.pending_window_credit.min(u32::MAX as usize) as u32;
+                            if let Err(e) = enqueue_outbound_frame(
+                                &writer_tx,
+                                &StreamFrame::WindowUpdate {
+                                    epoch,
+                                    credit_bytes,
+                                },
+                                false,
+                            )
+                            .await
+                            {
+                                break 'pump CarrierLoopExit::CarrierLost(e);
+                            }
+                            state.pending_window_credit = 0;
+                        }
+                    }
+                    StreamFrame::Ack { epoch: fe, upto } => {
+                        if fe != epoch {
+                            continue;
+                        }
+                        state.direction.tx_ring_mut().ack(upto);
+                    }
+                    StreamFrame::WindowUpdate {
+                        epoch: fe,
+                        credit_bytes,
+                    } => {
+                        if fe != epoch {
+                            continue;
+                        }
+                        state.direction.add_send_credit(credit_bytes);
+                    }
+                    StreamFrame::HalfClose {
+                        epoch: fe,
+                        final_seq,
+                    } => {
+                        if fe != epoch {
+                            continue;
+                        }
+                        state.direction.mark_rx_half_close(final_seq);
+                        if state.direction.rx_committed() >= final_seq && !state.peer_eof_received {
+                            state.peer_eof_received = true;
+                            let _ = local_tx.shutdown().await;
+                            // Immediately ACK up to final_seq so the peer knows all
+                            // tail bytes landed and can finish CleanClose safely.
+                            let _ = enqueue_outbound_frame(
+                                &writer_tx,
+                                &StreamFrame::Ack {
+                                    epoch,
+                                    upto: state.direction.rx_committed(),
+                                },
+                                false,
+                            )
+                            .await;
+                            state.unacked_rx_bytes = 0;
+                            ack_deadline = None;
+                        }
+                    }
+                    StreamFrame::Ping { t_ms } => {
+                        if let Err(e) = enqueue_outbound_frame(
+                            &writer_tx,
+                            &StreamFrame::Pong { t_ms },
+                            false,
+                        )
+                        .await
+                        {
+                            break 'pump CarrierLoopExit::CarrierLost(e);
+                        }
+                    }
+                    StreamFrame::Pong { t_ms } => {
+                        if let Some((sent_t, sent_at)) = pending_ping_sent
+                            && sent_t == t_ms
+                        {
+                            state.srtt.record_rtt(sent_at.elapsed());
+                            pending_ping_sent = None;
+                        }
+                    }
+                    StreamFrame::Suspend { reason, .. } => {
+                        break 'pump CarrierLoopExit::CarrierLost(format!(
+                            "peer suspended carrier: {reason}"
+                        ));
+                    }
+                    StreamFrame::Close { epoch: fe, .. } => {
+                        if fe != epoch {
+                            continue;
+                        }
+                        if !state.peer_eof_received {
+                            state.peer_eof_received = true;
+                            let _ = local_tx.shutdown().await;
+                        }
+                        // Peer only emits Close after receiving our HalfClose & all bytes.
+                        if state.local_eof_sent {
+                            let head = state.direction.tx_ring().head_offset();
+                            state.direction.tx_ring_mut().ack(head);
+                            pending_replay.clear();
+                            state.local_half_close_written = true;
+                            break 'pump CarrierLoopExit::CleanClose;
+                        }
+                    }
+                    StreamFrame::Reset {
+                        epoch: fe,
+                        code,
+                        reason,
+                    } => {
+                        if fe != epoch {
+                            continue;
+                        }
+                        break 'pump CarrierLoopExit::Fatal(StreamV2Error::Reset { code, reason });
+                    }
+                    StreamFrame::Refused { code, detail } => {
+                        break 'pump CarrierLoopExit::Fatal(StreamV2Error::Refused { code, detail });
+                    }
+                    StreamFrame::Open { .. }
+                    | StreamFrame::Opened { .. }
+                    | StreamFrame::Resume { .. }
+                    | StreamFrame::Resumed { .. } => {
+                        debug!("stream_v2 ignoring unexpected handshake frame on live carrier");
+                    }
+                }
+
+                // If peer previously sent HalfClose and we just caught up to final_seq.
+                if !state.peer_eof_received
+                    && let Some(final_seq) = state.direction.rx_half_closed_at()
+                    && state.direction.rx_committed() >= final_seq
+                {
+                    state.peer_eof_received = true;
+                    let _ = local_tx.shutdown().await;
+                    let _ = enqueue_outbound_frame(
+                        &writer_tx,
+                        &StreamFrame::Ack {
+                            epoch,
+                            upto: state.direction.rx_committed(),
+                        },
+                        false,
+                    )
+                    .await;
+                    state.unacked_rx_bytes = 0;
+                    ack_deadline = None;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if state.is_cleanly_complete(pending_replay) {
+                    break 'pump CarrierLoopExit::CleanClose;
+                }
+                break 'pump CarrierLoopExit::CarrierLost(e.to_string());
+            }
         }
 
         // Only read fresh local bytes once queued replay frames have drained,
-        // and only when we have send credit + replay ring headroom.
+        // when we have send credit + replay ring headroom, and when the writer
+        // queue retains headroom reserved for control frames (Ack/Pong/HalfClose).
         let has_replay = !pending_replay.is_empty();
         let can_read_local = !has_replay
             && !state.local_eof_sent
             && state.direction.send_credit() > 0
-            && state.direction.tx_ring().buffered_len() < state.direction.tx_ring().max_bytes();
+            && state.direction.tx_ring().buffered_len() < state.direction.tx_ring().max_bytes()
+            && writer_tx.capacity() > CARRIER_WRITER_CONTROL_RESERVE;
 
         let max_read = if can_read_local {
             let credit_cap = state.direction.send_credit().min(chunk_sz as u64) as usize;
@@ -926,7 +1326,7 @@ where
                 .tx_ring()
                 .max_bytes()
                 .saturating_sub(state.direction.tx_ring().buffered_len());
-            credit_cap.min(ring_room).min(read_buf.len()).max(1)
+            credit_cap.min(ring_room).min(local_read_buf.len()).max(1)
         } else {
             0
         };
@@ -938,12 +1338,6 @@ where
             }
         };
 
-        let next_replay_encoded = if has_replay {
-            pending_replay.front().and_then(|f| f.encode().ok())
-        } else {
-            None
-        };
-
         tokio::select! {
             biased;
 
@@ -951,299 +1345,107 @@ where
                 if swap_requested.load(Ordering::Acquire) {
                     state.direction.begin_quiesce();
                     let _ = state.direction.commit_quiesce();
-                    return CarrierLoopExit::QuiescedForSwap;
+                    break 'pump CarrierLoopExit::QuiescedForSwap;
                 }
             }
 
-            write_res = async {
-                let bytes = next_replay_encoded.as_deref().unwrap_or(&[]);
-                carrier_tx.write_all(bytes).await?;
-                carrier_tx.flush().await
-            }, if next_replay_encoded.is_some() => {
-                match write_res {
-                    Ok(()) => {
-                        if let Some(sent) = pending_replay.pop_front()
-                            && let StreamFrame::Data { bytes, .. } = sent
-                        {
-                            stats
-                                .bytes_replayed
-                                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                        }
+            ev = writer_ev_rx.recv() => {
+                match ev {
+                    Some(CarrierWriterEvent::ReplayDataWritten(n)) => {
+                        stats.bytes_replayed.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    Err(e) => {
-                        if state.local_eof_sent && state.peer_eof_received {
-                            return CarrierLoopExit::CleanClose;
+                    Some(CarrierWriterEvent::HalfCloseWritten) => {
+                        state.local_half_close_written = true;
+                    }
+                    Some(CarrierWriterEvent::Failed(msg)) => {
+                        if state.is_cleanly_complete(pending_replay) {
+                            break 'pump CarrierLoopExit::CleanClose;
                         }
-                        return CarrierLoopExit::CarrierLost(e.to_string());
+                        break 'pump CarrierLoopExit::CarrierLost(msg);
+                    }
+                    None => {
+                        if state.is_cleanly_complete(pending_replay) {
+                            break 'pump CarrierLoopExit::CleanClose;
+                        }
+                        break 'pump CarrierLoopExit::CarrierLost("carrier writer stopped".into());
                     }
                 }
             }
 
-            frame_res = StreamFrame::read_from(&mut carrier_rx) => {
-                match frame_res {
-                    Ok(Some(frame)) => {
-                        last_rx_activity = Instant::now();
-                        match frame {
-                            StreamFrame::Data { epoch: fe, seq, bytes } => {
-                                if fe != epoch {
-                                    debug!(?fe, ?epoch, "stream_v2 ignoring stale-epoch Data frame");
-                                    continue;
-                                }
-                                let fresh = match state.direction.fresh_rx_slice(seq, &bytes) {
-                                    Ok(slice) => slice.to_vec(),
-                                    Err(_) => continue,
-                                };
-                                if fresh.is_empty() {
-                                    // Duplicate / already-committed range: nudge peer with cumulative ACK.
-                                    let upto = state.direction.rx_committed();
-                                    let _ = StreamFrame::Ack { epoch, upto }
-                                        .write_to(&mut carrier_tx)
-                                        .await;
-                                    continue;
-                                }
-
-                                // Quiesce-before-snapshot aware write to local sink:
-                                // if a carrier swap triggers mid-write, record the exact
-                                // partial byte count so resume starts at the exact byte!
-                                let quiesce_wait = async {
-                                    loop {
-                                        if swap_requested.load(Ordering::Acquire) {
-                                            return;
-                                        }
-                                        swap_notify.notified().await;
-                                    }
-                                };
-                                let outcome =
-                                    write_all_quiesceable(local_tx, &fresh, quiesce_wait).await;
-
-                                if outcome.quiesced {
-                                    state.direction.begin_quiesce();
-                                    if outcome.written > 0 {
-                                        let _ = state.direction.record_partial_write(outcome.written);
-                                        stats.bytes_rx.fetch_add(
-                                            outcome.written as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                        stats
-                                            .partial_writes_accounted
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    let _ = state.direction.commit_quiesce();
-                                    return CarrierLoopExit::QuiescedForSwap;
-                                }
-
-                                if let Some(err) = outcome.error {
-                                    if outcome.written > 0 {
-                                        state.direction.begin_quiesce();
-                                        let _ = state.direction.record_partial_write(outcome.written);
-                                        let _ = state.direction.commit_quiesce();
-                                        stats.bytes_rx.fetch_add(
-                                            outcome.written as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                        stats
-                                            .partial_writes_accounted
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    let _ = StreamFrame::Reset {
-                                        epoch,
-                                        code: 2,
-                                        reason: format!("local write failed: {err}"),
-                                    }
-                                    .write_to(&mut carrier_tx)
-                                    .await;
-                                    return CarrierLoopExit::Fatal(StreamV2Error::Io(err));
-                                }
-
-                                let _ = state.direction.advance_rx(outcome.written);
-                                stats
-                                    .bytes_rx
-                                    .fetch_add(outcome.written as u64, Ordering::Relaxed);
-                                state.unacked_rx_bytes =
-                                    state.unacked_rx_bytes.saturating_add(outcome.written);
-                                state.pending_window_credit =
-                                    state.pending_window_credit.saturating_add(outcome.written);
-
-                                if state.unacked_rx_bytes >= cfg.ack_coalesce_bytes {
-                                    let upto = state.direction.rx_committed();
-                                    let ack_frame = StreamFrame::Ack { epoch, upto };
-                                    if let Err(e) = ack_frame.write_to(&mut carrier_tx).await {
-                                        return CarrierLoopExit::CarrierLost(e.to_string());
-                                    }
-                                    state.unacked_rx_bytes = 0;
-                                    ack_deadline = None;
-                                } else if ack_deadline.is_none() {
-                                    ack_deadline =
-                                        Some(tokio::time::Instant::now() + cfg.ack_coalesce_delay);
-                                }
-
-                                if state.pending_window_credit >= cfg.window_refill_threshold {
-                                    let credit_bytes =
-                                        state.pending_window_credit.min(u32::MAX as usize) as u32;
-                                    let win_frame = StreamFrame::WindowUpdate {
-                                        epoch,
-                                        credit_bytes,
-                                    };
-                                    if let Err(e) = win_frame.write_to(&mut carrier_tx).await {
-                                        return CarrierLoopExit::CarrierLost(e.to_string());
-                                    }
-                                    state.pending_window_credit = 0;
-                                }
-                            }
-                            StreamFrame::Ack { epoch: fe, upto } => {
-                                if fe != epoch {
-                                    continue;
-                                }
-                                state.direction.tx_ring_mut().ack(upto);
-                            }
-                            StreamFrame::WindowUpdate {
-                                epoch: fe,
-                                credit_bytes,
-                            } => {
-                                if fe != epoch {
-                                    continue;
-                                }
-                                state.direction.add_send_credit(credit_bytes);
-                            }
-                            StreamFrame::HalfClose {
-                                epoch: fe,
-                                final_seq,
-                            } => {
-                                if fe != epoch {
-                                    continue;
-                                }
-                                state.direction.mark_rx_half_close(final_seq);
-                                if state.direction.rx_committed() >= final_seq
-                                    && !state.peer_eof_received
-                                {
-                                    state.peer_eof_received = true;
-                                    let _ = local_tx.shutdown().await;
-                                    // Immediately ACK up to final_seq so the peer knows all
-                                    // tail bytes landed and can finish CleanClose safely.
-                                    let ack_frame = StreamFrame::Ack {
-                                        epoch,
-                                        upto: state.direction.rx_committed(),
-                                    };
-                                    let _ = ack_frame.write_to(&mut carrier_tx).await;
-                                    state.unacked_rx_bytes = 0;
-                                    ack_deadline = None;
-                                }
-                            }
-                            StreamFrame::Ping { t_ms } => {
-                                let pong = StreamFrame::Pong { t_ms };
-                                if let Err(e) = pong.write_to(&mut carrier_tx).await {
-                                    return CarrierLoopExit::CarrierLost(e.to_string());
-                                }
-                            }
-                            StreamFrame::Pong { t_ms } => {
-                                if let Some((sent_t, sent_at)) = pending_ping_sent
-                                    && sent_t == t_ms
-                                {
-                                    state.srtt.record_rtt(sent_at.elapsed());
-                                    pending_ping_sent = None;
-                                }
-                            }
-                            StreamFrame::Suspend { reason, .. } => {
-                                return CarrierLoopExit::CarrierLost(format!(
-                                    "peer suspended carrier: {reason}"
-                                ));
-                            }
-                            StreamFrame::Close { epoch: fe, .. } => {
-                                if fe != epoch {
-                                    continue;
-                                }
-                                if !state.peer_eof_received {
-                                    state.peer_eof_received = true;
-                                    let _ = local_tx.shutdown().await;
-                                }
-                                // Peer confirmed clean completion of both directions.
-                                let head = state.direction.tx_ring().head_offset();
-                                state.direction.tx_ring_mut().ack(head);
-                                return CarrierLoopExit::CleanClose;
-                            }
-                            StreamFrame::Reset {
-                                epoch: fe,
-                                code,
-                                reason,
-                            } => {
-                                if fe != epoch {
-                                    continue;
-                                }
-                                return CarrierLoopExit::Fatal(StreamV2Error::Reset {
-                                    code,
-                                    reason,
-                                });
-                            }
-                            StreamFrame::Refused { code, detail } => {
-                                return CarrierLoopExit::Fatal(StreamV2Error::Refused {
-                                    code,
-                                    detail,
-                                });
-                            }
-                            StreamFrame::Open { .. }
-                            | StreamFrame::Opened { .. }
-                            | StreamFrame::Resume { .. }
-                            | StreamFrame::Resumed { .. } => {
-                                debug!("stream_v2 ignoring unexpected handshake frame on live carrier");
-                            }
-                        }
-
-                        // If peer previously sent HalfClose and we just caught up to final_seq.
-                        if !state.peer_eof_received
-                            && let Some(final_seq) = state.direction.rx_half_closed_at()
-                            && state.direction.rx_committed() >= final_seq
-                        {
-                            state.peer_eof_received = true;
-                            let _ = local_tx.shutdown().await;
-                            let ack_frame = StreamFrame::Ack {
-                                epoch,
-                                upto: state.direction.rx_committed(),
+            // Cancel-safe reservation into the serialized writer queue for replay frames.
+            permit_res = writer_tx.reserve(), if has_replay => {
+                match permit_res {
+                    Ok(permit) => {
+                        if let Some(frame) = pending_replay.pop_front() {
+                            let is_half_close = matches!(frame, StreamFrame::HalfClose { .. });
+                            let replay_data_len = match &frame {
+                                StreamFrame::Data { bytes, .. } => bytes.len(),
+                                _ => 0,
                             };
-                            let _ = ack_frame.write_to(&mut carrier_tx).await;
-                            state.unacked_rx_bytes = 0;
-                            ack_deadline = None;
+                            match frame.encode() {
+                                Ok(encoded) => {
+                                    permit.send(OutboundFrameCmd {
+                                        encoded,
+                                        is_half_close,
+                                        replay_data_len,
+                                        done: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    break 'pump CarrierLoopExit::Fatal(StreamV2Error::Frame(e));
+                                }
+                            }
                         }
                     }
-                    Ok(None) => {
-                        let all_tx_acked = state.direction.tx_ring().acked_offset()
-                            >= state.direction.tx_ring().head_offset();
-                        if pending_replay.is_empty()
-                            && state.local_eof_sent
-                            && state.peer_eof_received
-                            && all_tx_acked
-                        {
-                            return CarrierLoopExit::CleanClose;
+                    Err(_) => {
+                        if state.is_cleanly_complete(pending_replay) {
+                            break 'pump CarrierLoopExit::CleanClose;
                         }
-                        return CarrierLoopExit::CarrierLost("carrier EOF".into());
-                    }
-                    Err(e) => {
-                        let all_tx_acked = state.direction.tx_ring().acked_offset()
-                            >= state.direction.tx_ring().head_offset();
-                        if pending_replay.is_empty()
-                            && state.local_eof_sent
-                            && state.peer_eof_received
-                            && all_tx_acked
-                        {
-                            return CarrierLoopExit::CleanClose;
-                        }
-                        return CarrierLoopExit::CarrierLost(e.to_string());
+                        break 'pump CarrierLoopExit::CarrierLost("carrier writer closed during replay".into());
                     }
                 }
             }
 
-            read_res = local_rx.read(&mut read_buf[..max_read]), if can_read_local => {
+            // Cancel-safe raw byte read into persistent StreamFrameDecoder: competing
+            // select! branches NEVER discard partially received frame prefixes!
+            carrier_res = carrier_rx.read(&mut carrier_read_buf) => {
+                match carrier_res {
+                    Ok(0) => {
+                        if frame_decoder.buffered_len() == 0
+                            && state.is_cleanly_complete(pending_replay)
+                        {
+                            break 'pump CarrierLoopExit::CleanClose;
+                        }
+                        break 'pump CarrierLoopExit::CarrierLost("carrier EOF".into());
+                    }
+                    Ok(n) => {
+                        frame_decoder.push(&carrier_read_buf[..n]);
+                    }
+                    Err(e) => {
+                        if frame_decoder.buffered_len() == 0
+                            && state.is_cleanly_complete(pending_replay)
+                        {
+                            break 'pump CarrierLoopExit::CleanClose;
+                        }
+                        break 'pump CarrierLoopExit::CarrierLost(e.to_string());
+                    }
+                }
+            }
+
+            read_res = local_rx.read(&mut local_read_buf[..max_read]), if can_read_local => {
                 match read_res {
                     Ok(0) => {
                         let final_seq = state.direction.tx_ring().head_offset();
                         state.direction.mark_tx_half_close(final_seq);
                         state.local_eof_sent = true;
+                        state.local_half_close_written = false;
                         let hc = StreamFrame::HalfClose { epoch, final_seq };
-                        if let Err(e) = hc.write_to(&mut carrier_tx).await {
-                            return CarrierLoopExit::CarrierLost(e.to_string());
+                        if let Err(e) = enqueue_outbound_frame(&writer_tx, &hc, true).await {
+                            break 'pump CarrierLoopExit::CarrierLost(e);
                         }
                     }
                     Ok(n) => {
-                        let chunk = &read_buf[..n];
+                        let chunk = &local_read_buf[..n];
                         let seq = state.direction.tx_ring_mut().push(chunk);
                         let _ = state.direction.consume_send_credit(n);
                         stats.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
@@ -1252,19 +1454,23 @@ where
                             seq,
                             bytes: chunk.to_vec(),
                         };
-                        if let Err(e) = data_frame.write_to(&mut carrier_tx).await {
-                            return CarrierLoopExit::CarrierLost(e.to_string());
+                        if let Err(e) = enqueue_outbound_frame(&writer_tx, &data_frame, false).await {
+                            break 'pump CarrierLoopExit::CarrierLost(e);
                         }
                     }
                     Err(e) => {
-                        let _ = StreamFrame::Reset {
+                        let reset = StreamFrame::Reset {
                             epoch,
                             code: 3,
                             reason: format!("local read error: {e}"),
-                        }
-                        .write_to(&mut carrier_tx)
+                        };
+                        let _ = flush_terminal_outbound_frame(
+                            &writer_tx,
+                            &reset,
+                            Duration::from_millis(200),
+                        )
                         .await;
-                        return CarrierLoopExit::Fatal(StreamV2Error::Io(e));
+                        break 'pump CarrierLoopExit::Fatal(StreamV2Error::Io(e));
                     }
                 }
             }
@@ -1273,20 +1479,30 @@ where
                 ack_deadline = None;
                 if state.unacked_rx_bytes > 0 {
                     let upto = state.direction.rx_committed();
-                    let ack_frame = StreamFrame::Ack { epoch, upto };
-                    if let Err(e) = ack_frame.write_to(&mut carrier_tx).await {
-                        return CarrierLoopExit::CarrierLost(e.to_string());
+                    if let Err(e) = enqueue_outbound_frame(
+                        &writer_tx,
+                        &StreamFrame::Ack { epoch, upto },
+                        false,
+                    )
+                    .await
+                    {
+                        break 'pump CarrierLoopExit::CarrierLost(e);
                     }
                     state.unacked_rx_bytes = 0;
                 }
                 if state.pending_window_credit > 0 {
                     let credit_bytes = state.pending_window_credit.min(u32::MAX as usize) as u32;
-                    let win_frame = StreamFrame::WindowUpdate {
-                        epoch,
-                        credit_bytes,
-                    };
-                    if let Err(e) = win_frame.write_to(&mut carrier_tx).await {
-                        return CarrierLoopExit::CarrierLost(e.to_string());
+                    if let Err(e) = enqueue_outbound_frame(
+                        &writer_tx,
+                        &StreamFrame::WindowUpdate {
+                            epoch,
+                            credit_bytes,
+                        },
+                        false,
+                    )
+                    .await
+                    {
+                        break 'pump CarrierLoopExit::CarrierLost(e);
                     }
                     state.pending_window_credit = 0;
                 }
@@ -1298,22 +1514,38 @@ where
                     .failure_deadline()
                     .max(cfg.keepalive_interval.saturating_mul(3));
                 if last_rx_activity.elapsed() > failure_dl {
-                    return CarrierLoopExit::CarrierLost(format!(
+                    break 'pump CarrierLoopExit::CarrierLost(format!(
                         "keepalive silence exceeded {}ms",
                         failure_dl.as_millis()
                     ));
                 }
                 if is_client && pending_ping_sent.is_none() {
                     let t_ms = started.elapsed().as_millis() as u64;
-                    let ping_frame = StreamFrame::Ping { t_ms };
-                    if let Err(e) = ping_frame.write_to(&mut carrier_tx).await {
-                        return CarrierLoopExit::CarrierLost(e.to_string());
+                    if let Err(e) = enqueue_outbound_frame(
+                        &writer_tx,
+                        &StreamFrame::Ping { t_ms },
+                        false,
+                    )
+                    .await
+                    {
+                        break 'pump CarrierLoopExit::CarrierLost(e);
                     }
                     pending_ping_sent = Some((t_ms, Instant::now()));
                 }
             }
         }
+    };
+
+    drop(writer_tx);
+    match exit {
+        CarrierLoopExit::CleanClose => {
+            let _ = tokio::time::timeout(Duration::from_millis(250), writer_task).await;
+        }
+        _ => {
+            writer_task.abort();
+        }
     }
+    exit
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1537,7 +1769,7 @@ where
                 CarrierLoopExit::Fatal(err) => return Err(err),
                 CarrierLoopExit::QuiescedForSwap => {
                     self.swap_requested.store(false, Ordering::Release);
-                    if state.local_eof_sent && state.peer_eof_received {
+                    if state.is_cleanly_complete(&pending_replay) {
                         return Ok(self.stats.snapshot());
                     }
                     let Some(mut cand) = self.candidate_rx.recv().await else {
@@ -1561,7 +1793,7 @@ where
                     active_carrier = cand;
                 }
                 CarrierLoopExit::CarrierLost(why) => {
-                    if state.local_eof_sent && state.peer_eof_received {
+                    if state.is_cleanly_complete(&pending_replay) {
                         return Ok(self.stats.snapshot());
                     }
                     debug!(
@@ -2255,6 +2487,7 @@ async fn run_server_session_loop<BR, BW>(
                             let final_seq = state.direction.tx_ring().head_offset();
                             state.direction.mark_tx_half_close(final_seq);
                             state.local_eof_sent = true;
+                            state.local_half_close_written = false;
                         }
                         Ok(n) => {
                             let _ = state.direction.tx_ring_mut().push(&backend_buf[..n]);
@@ -3794,6 +4027,447 @@ mod tests {
                 InteractiveCarrierPreference::FabricInteractive,
                 InteractiveCarrierPreference::StreamV2Tcp,
             ]
+        );
+    }
+
+    /// Carrier wrapper that caps every `poll_read` to `max_read_chunk` bytes
+    /// (splitting 4-byte length prefixes and payloads across many `select!`
+    /// iterations) and records every raw outbound byte written to `wire_log`.
+    struct TrickleAndCaptureCarrier {
+        inner: tokio::io::DuplexStream,
+        max_read_chunk: usize,
+        wire_log: Arc<StdMutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for TrickleAndCaptureCarrier {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let cap = buf.remaining().min(self.max_read_chunk);
+            let mut tmp = vec![0u8; cap];
+            let mut sub = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                Poll::Ready(Ok(())) => {
+                    buf.put_slice(sub.filled());
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl AsyncWrite for TrickleAndCaptureCarrier {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            // Also force small partial writes (<= 7 bytes) to stress atomic per-frame `write_all`.
+            let slice = &buf[..buf.len().min(7)];
+            match Pin::new(&mut self.inner).poll_write(cx, slice) {
+                Poll::Ready(Ok(n)) => {
+                    self.wire_log.lock().unwrap().extend_from_slice(&slice[..n]);
+                    Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_reader_preserves_partial_frames_and_serialized_writer_avoids_interleaving() {
+        let cfg = StreamV2BridgeConfig {
+            ring_bytes: 128 * 1024,
+            initial_send_credit: 64 * 1024,
+            window_refill_threshold: 4096,
+            ack_coalesce_bytes: 2048,
+            ack_coalesce_delay: Duration::from_millis(2),
+            max_data_chunk: 512,
+            keepalive_interval: Duration::from_millis(10),
+            reconnect_backoff_min: Duration::from_millis(10),
+            reconnect_backoff_max: Duration::from_millis(50),
+            resume_grace_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+            max_reconnect_attempts: 0,
+            use_magic_preamble: false,
+            ..Default::default()
+        };
+
+        let (cli_duplex, srv_duplex) = tokio::io::duplex(64 * 1024);
+        let wire_log = Arc::new(StdMutex::new(Vec::new()));
+        let cli_carrier = TrickleAndCaptureCarrier {
+            inner: cli_duplex,
+            max_read_chunk: 2, // Splits every 4-byte length prefix & payload across competing select! polls!
+            wire_log: Arc::clone(&wire_log),
+        };
+
+        let hub = Arc::new(StreamV2SessionHub::new(4, cfg.clone()));
+        let (backend_cli, mut backend_srv) = tokio::io::duplex(64 * 1024);
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                match backend_srv.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if backend_srv.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = backend_srv.shutdown().await;
+        });
+
+        let mut srv_io = srv_duplex;
+        let hub_srv = Arc::clone(&hub);
+        tokio::spawn(async move {
+            let first = StreamFrame::read_from(&mut srv_io).await.unwrap().unwrap();
+            hub_srv
+                .handle_initial_frame(first, Box::new(srv_io), |_t, _k| async move {
+                    Ok(tokio::io::split(backend_cli))
+                })
+                .await
+                .unwrap();
+        });
+
+        let client: StreamV2Client<TrickleAndCaptureCarrier> =
+            StreamV2Client::new(StreamKind::TcpForward, "trickle:1", cfg.clone());
+        let (app_io, bridge_io) = tokio::io::duplex(64 * 1024);
+        let (mut app_rx, mut app_tx) = tokio::io::split(app_io);
+        let (bridge_rx, bridge_tx) = tokio::io::split(bridge_io);
+
+        let carrier_slot = Arc::new(Mutex::new(Some(cli_carrier)));
+        let cli_task = tokio::spawn(async move {
+            client
+                .run(bridge_rx, bridge_tx, move |attempt| {
+                    let slot = Arc::clone(&carrier_slot);
+                    async move {
+                        if attempt == 0 {
+                            slot.lock()
+                                .await
+                                .take()
+                                .ok_or_else(|| io::Error::other("carrier consumed"))
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "no reconnect allowed: partial reads must never corrupt frame stream",
+                            ))
+                        }
+                    }
+                })
+                .await
+        });
+
+        // Stream 12 KiB in small bursts so local_rx reads, ack timers, keepalive pings,
+        // and 2-byte split carrier reads compete heavily inside `tokio::select!`.
+        let payload: Vec<u8> = (0..12_288u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let write_fut = async {
+            for chunk in payload.chunks(257) {
+                app_tx.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            app_tx.shutdown().await.unwrap();
+        };
+        let mut echoed = Vec::new();
+        let ((), read_res) = tokio::join!(write_fut, app_rx.read_to_end(&mut echoed));
+        read_res.unwrap();
+        assert_eq!(echoed, payload);
+
+        let stats = cli_task
+            .await
+            .unwrap()
+            .expect("must finish cleanly on carrier #0 without framing corruption");
+        echo_task.await.unwrap();
+        assert_eq!(
+            stats.reconnects, 0,
+            "cancel-safe reader must never corrupt frames or trigger reconnect"
+        );
+
+        // Verify EVERY frame emitted onto the outbound wire decodes cleanly with zero interleaving!
+        let captured = wire_log.lock().unwrap().clone();
+        let mut dec = StreamFrameDecoder::new();
+        dec.push(&captured);
+        let mut decoded_count = 0usize;
+        while let Some(_f) = dec
+            .next_frame()
+            .expect("every serialized outbound frame must decode cleanly without interleaving")
+        {
+            decoded_count += 1;
+        }
+        assert_eq!(
+            dec.buffered_len(),
+            0,
+            "zero trailing partial frame bytes allowed on clean close"
+        );
+        assert!(decoded_count >= 5);
+    }
+
+    /// Carrier wrapper that cuts outbound writes (`BrokenPipe`) once `cut_writes` is armed.
+    struct CuttableWriteCarrier {
+        inner: tokio::io::DuplexStream,
+        cut_writes: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for CuttableWriteCarrier {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CuttableWriteCarrier {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.cut_writes.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected carrier drop right before local HalfClose",
+                )));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.cut_writes.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected carrier flush drop right before local HalfClose",
+                )));
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_before_local_half_close_with_trailing_unacked_bytes_resumes_and_delivers_all() {
+        let cfg = StreamV2BridgeConfig {
+            ring_bytes: 128 * 1024,
+            initial_send_credit: 64 * 1024,
+            ack_coalesce_delay: Duration::from_millis(5),
+            max_data_chunk: 4096,
+            reconnect_backoff_min: Duration::from_millis(10),
+            reconnect_backoff_max: Duration::from_millis(30),
+            resume_grace_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+            keepalive_interval: Duration::from_secs(5),
+            ..Default::default()
+        };
+
+        let hub = Arc::new(StreamV2SessionHub::new(8, cfg.clone()));
+
+        // Server backend sends a greeting and IMMEDIATELY half-closes its TX
+        // (so client sees peer_eof_received == true!), then reads all client
+        // trailing bytes to EOF and sends them back over a verification channel!
+        let (backend_cli, mut backend_srv) = tokio::io::duplex(64 * 1024);
+        let (received_tx, received_rx) = oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            backend_srv.write_all(b"SERVER-EOF-FIRST").await.unwrap();
+            backend_srv.shutdown().await.unwrap();
+            let mut from_client = Vec::new();
+            backend_srv.read_to_end(&mut from_client).await.unwrap();
+            let _ = received_tx.send(from_client);
+        });
+
+        let backend_slot = Arc::new(Mutex::new(Some(backend_cli)));
+        let cut_carrier0_writes = Arc::new(AtomicBool::new(false));
+        let dial_attempts = Arc::new(AtomicUsize::new(0));
+
+        let hub_for_dial = Arc::clone(&hub);
+        let backend_for_dial = Arc::clone(&backend_slot);
+        let cut_flag_for_dial = Arc::clone(&cut_carrier0_writes);
+        let attempts_for_dial = Arc::clone(&dial_attempts);
+
+        let client: StreamV2Client<CuttableWriteCarrier> =
+            StreamV2Client::new(StreamKind::TcpForward, "halfclose-test:1", cfg.clone());
+        let (app_io, bridge_io) = tokio::io::duplex(64 * 1024);
+        let (mut app_rx, mut app_tx) = tokio::io::split(app_io);
+        let (bridge_rx, bridge_tx) = tokio::io::split(bridge_io);
+
+        let cli_task = tokio::spawn(async move {
+            client
+                .run(bridge_rx, bridge_tx, move |attempt| {
+                    let hub = Arc::clone(&hub_for_dial);
+                    let backend_slot = Arc::clone(&backend_for_dial);
+                    let cut0 = Arc::clone(&cut_flag_for_dial);
+                    let dial_ctr = Arc::clone(&attempts_for_dial);
+                    async move {
+                        dial_ctr.fetch_add(1, Ordering::SeqCst);
+                        let (cli_io, srv_io) = tokio::io::duplex(32 * 1024);
+                        tokio::spawn(async move {
+                            match detect_stream_v2_server(srv_io, Duration::from_secs(2)).await {
+                                Ok(DetectedStream::StreamV2 { first_frame, io }) => {
+                                    let _ = hub
+                                        .handle_initial_frame(
+                                            first_frame,
+                                            Box::new(io),
+                                            |_t, _k| async {
+                                                let b = backend_slot
+                                                    .lock()
+                                                    .await
+                                                    .take()
+                                                    .ok_or_else(|| io::Error::other("used"))?;
+                                                Ok(tokio::io::split(b))
+                                            },
+                                        )
+                                        .await;
+                                }
+                                _ => panic!("expected StreamV2 frame"),
+                            }
+                        });
+                        // Only carrier #0 has the injected write-cut trigger; resumed carrier #1 is healthy!
+                        let cut_flag = if attempt == 0 {
+                            cut0
+                        } else {
+                            Arc::new(AtomicBool::new(false))
+                        };
+                        Ok::<_, io::Error>(CuttableWriteCarrier {
+                            inner: cli_io,
+                            cut_writes: cut_flag,
+                        })
+                    }
+                })
+                .await
+        });
+
+        // 1. Read server's greeting + peer EOF (`peer_eof_received` is now `true` on client!).
+        let mut from_server = Vec::new();
+        app_rx.read_to_end(&mut from_server).await.unwrap();
+        assert_eq!(from_server, b"SERVER-EOF-FIRST");
+
+        // 2. Arm the drop on carrier #0 RIGHT BEFORE sending trailing client bytes + local EOF!
+        cut_carrier0_writes.store(true, Ordering::Release);
+        let trailing = b"TRAILING-UNACKED-BYTES-MUST-NOT-BE-SILENTLY-DROPPED-0123456789".to_vec();
+        app_tx.write_all(&trailing).await.unwrap();
+        app_tx.shutdown().await.unwrap();
+
+        // 3. Client MUST NOT prematurely return Ok(()) — it must reconnect and deliver 100%!
+        let stats = cli_task
+            .await
+            .unwrap()
+            .expect("client must resume and deliver all trailing bytes cleanly");
+        assert!(
+            stats.reconnects >= 1,
+            "must reconnect when carrier drops with trailing unacked bytes before local HalfClose"
+        );
+        assert!(dial_attempts.load(Ordering::SeqCst) >= 2);
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), received_rx)
+            .await
+            .expect("server must receive replayed trailing bytes + HalfClose")
+            .unwrap();
+        assert_eq!(
+            delivered, trailing,
+            "100% of trailing bytes must land intact after resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_before_local_half_close_with_exhausted_budget_returns_error_not_ok() {
+        let cfg = StreamV2BridgeConfig {
+            ring_bytes: 64 * 1024,
+            max_reconnect_attempts: 1,
+            reconnect_backoff_min: Duration::from_millis(5),
+            reconnect_backoff_max: Duration::from_millis(10),
+            resume_grace_timeout: Duration::from_secs(2),
+            handshake_timeout: Duration::from_secs(2),
+            keepalive_interval: Duration::from_secs(5),
+            ..Default::default()
+        };
+
+        let hub = Arc::new(StreamV2SessionHub::new(4, cfg.clone()));
+        let (backend_cli, mut backend_srv) = tokio::io::duplex(32 * 1024);
+        tokio::spawn(async move {
+            backend_srv.write_all(b"PEER-EOF").await.unwrap();
+            backend_srv.shutdown().await.unwrap();
+            let mut sink = Vec::new();
+            let _ = backend_srv.read_to_end(&mut sink).await;
+        });
+
+        let backend_slot = Arc::new(Mutex::new(Some(backend_cli)));
+        let cut0 = Arc::new(AtomicBool::new(false));
+        let cut0_for_dial = Arc::clone(&cut0);
+
+        let client: StreamV2Client<CuttableWriteCarrier> =
+            StreamV2Client::new(StreamKind::TcpForward, "halfclose-fail:1", cfg.clone());
+        let (app_io, bridge_io) = tokio::io::duplex(32 * 1024);
+        let (mut app_rx, mut app_tx) = tokio::io::split(app_io);
+        let (bridge_rx, bridge_tx) = tokio::io::split(bridge_io);
+
+        let cli_task = tokio::spawn(async move {
+            client
+                .run(bridge_rx, bridge_tx, move |attempt| {
+                    let hub = Arc::clone(&hub);
+                    let backend_slot = Arc::clone(&backend_slot);
+                    let cut_flag = Arc::clone(&cut0_for_dial);
+                    async move {
+                        if attempt > 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "reconnect permanently unavailable",
+                            ));
+                        }
+                        let (cli_io, srv_io) = tokio::io::duplex(16 * 1024);
+                        tokio::spawn(async move {
+                            if let Ok(DetectedStream::StreamV2 { first_frame, io }) =
+                                detect_stream_v2_server(srv_io, Duration::from_secs(2)).await
+                            {
+                                let _ = hub
+                                    .handle_initial_frame(first_frame, Box::new(io), |_t, _k| async {
+                                        let b = backend_slot
+                                            .lock()
+                                            .await
+                                            .take()
+                                            .ok_or_else(|| io::Error::other("used"))?;
+                                        Ok(tokio::io::split(b))
+                                    })
+                                    .await;
+                            }
+                        });
+                        Ok(CuttableWriteCarrier {
+                            inner: cli_io,
+                            cut_writes: cut_flag,
+                        })
+                    }
+                })
+                .await
+        });
+
+        let mut from_server = Vec::new();
+        app_rx.read_to_end(&mut from_server).await.unwrap();
+        assert_eq!(from_server, b"PEER-EOF");
+
+        cut0.store(true, Ordering::Release);
+        app_tx.write_all(b"UNACKED-TAIL-MUST-ERR").await.unwrap();
+        app_tx.shutdown().await.unwrap();
+
+        let err = cli_task
+            .await
+            .unwrap()
+            .expect_err("must return error when unacked trailing bytes cannot be resumed");
+        assert!(
+            matches!(err, StreamV2Error::ReconnectExhausted { .. }),
+            "expected ReconnectExhausted, got {err:?}"
         );
     }
 }

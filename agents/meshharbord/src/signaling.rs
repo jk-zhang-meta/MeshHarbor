@@ -3162,6 +3162,11 @@ async fn connect_once(
     // `worker_exit` on the first healthy connection of the org each belonged to.
     crate::privacy::drain_leftovers(&org_key, &outbound_tx);
     let _sink_guard = tunnel_hub.publish_sink(outbound_tx.clone());
+    // Durable `mh exec` cancellation — bind this primary WS connection's
+    // explicit `rc:rpc.cancel` dispatch channel and auto-clear on disconnect.
+    let (rpc_cancel_tx, mut rpc_cancel_rx) = mpsc::channel::<RpcCancelDispatch>(32);
+    let _rpc_cancel_guard =
+        (ctx.is_primary && !ctx.unenrolled).then(|| register_rpc_cancel_sink(rpc_cancel_tx));
     // Unified Smart Mesh VPN — bind this primary WS connection's outbound channel
     // so active Entry/Exit ingress servers can emit periodic `rc:vpn.usage_report`
     // accounting deltas, and auto-clear on disconnect.
@@ -4080,6 +4085,31 @@ async fn connect_once(
                     }
                 }
                 watchdog::tick(ctx.pump);
+            }
+            Some(cancel_req) = rpc_cancel_rx.recv(), if _rpc_cancel_guard.is_some() => {
+                let _stage = watchdog::enter(ctx.pump, "rpc_cancel");
+                let json = encode_rpc_cancel_frame(
+                    &cancel_req.request_id,
+                    &cancel_req.target,
+                    cancel_req.force,
+                );
+                match send_frame(&mut ws, Message::text(json)).await {
+                    Ok(()) => {
+                        info!(
+                            request_id = %cancel_req.request_id,
+                            target = %cancel_req.target,
+                            force = cancel_req.force,
+                            "rc:rpc.cancel sent over signaling"
+                        );
+                        let _ = cancel_req.ack_tx.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = cancel_req.ack_tx.send(Err(format!(
+                            "failed to send rc:rpc.cancel over signaling: {e}"
+                        )));
+                        Err(e).context("sending rc:rpc.cancel")?;
+                    }
+                }
             }
             Some(mut outbound_msg) = outbound_rx.recv() => {
                 let _stage = watchdog::enter(ctx.pump, "outbound");
@@ -9601,6 +9631,89 @@ async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {
     send_frame(ws, Message::text(json)).await
 }
 
+/// Request queued onto the live primary signaling WebSocket to cancel an
+/// in-flight remote `mh exec` job (`rc:rpc.cancel`) using its exact `request_id`.
+pub struct RpcCancelDispatch {
+    pub request_id: String,
+    pub target: String,
+    pub force: bool,
+    pub ack_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+static RPC_CANCEL_SINK: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, mpsc::Sender<RpcCancelDispatch>)>>,
+> = std::sync::OnceLock::new();
+static RPC_CANCEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct RpcCancelSinkGuard {
+    sink_gen: u64,
+}
+
+impl Drop for RpcCancelSinkGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = RPC_CANCEL_SINK.get() {
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(g, _)| *g == self.sink_gen) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn register_rpc_cancel_sink(tx: mpsc::Sender<RpcCancelDispatch>) -> RpcCancelSinkGuard {
+    let sink_gen = RPC_CANCEL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let lock = RPC_CANCEL_SINK.get_or_init(|| std::sync::Mutex::new(None));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((sink_gen, tx));
+    RpcCancelSinkGuard { sink_gen }
+}
+
+/// Encode an explicit `rc:rpc.cancel` control frame carrying the exact remote
+/// `request_id` (`job_id`), `target`, and `force` flag.
+pub fn encode_rpc_cancel_frame(request_id: &str, target: &str, force: bool) -> String {
+    serde_json::json!({
+        "t": "rc:rpc.cancel",
+        "request_id": request_id,
+        "target": target,
+        "force": force,
+    })
+    .to_string()
+}
+
+/// Dispatch an explicit `rc:rpc.cancel` control frame over the live primary
+/// signaling WebSocket for `request_id` (`job_id`).
+///
+/// Returns `Ok(())` ONLY after the control frame is actually written onto the
+/// live WebSocket; returns `Err(...)` immediately if signaling is offline or
+/// the socket fails before write completes.
+pub async fn send_rpc_cancel(
+    request_id: String,
+    target: String,
+    force: bool,
+) -> Result<(), String> {
+    let tx = RPC_CANCEL_SINK
+        .get()
+        .and_then(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, s)| s.clone()))
+        .ok_or_else(|| {
+            "signaling control connection is offline; cannot send rc:rpc.cancel".to_string()
+        })?;
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    tx.send(RpcCancelDispatch {
+        request_id,
+        target,
+        force,
+        ack_tx,
+    })
+    .await
+    .map_err(|_| "signaling control connection closed before dispatching rc:rpc.cancel".to_string())?;
+    match tokio::time::timeout(Duration::from_secs(5), ack_rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(
+            "signaling websocket closed before confirming rc:rpc.cancel dispatch".to_string(),
+        ),
+        Err(_) => Err("timed out dispatching rc:rpc.cancel over signaling".to_string()),
+    }
+}
+
 /// Keepalive ping payload: `ws_epoch`-relative send time in millis, 8 bytes
 /// BE. RFC 6455 §5.5.3 makes the peer echo it verbatim in the pong, turning
 /// every keepalive into an application-level RTT probe for free.
@@ -12516,5 +12629,37 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_cancel_dispatch_encodes_exact_job_id_and_fails_when_offline() {
+        let encoded = encode_rpc_cancel_frame("job-abc-123", "gpu-box", true);
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["t"], "rc:rpc.cancel");
+        assert_eq!(parsed["request_id"], "job-abc-123");
+        assert_eq!(parsed["target"], "gpu-box");
+        assert_eq!(parsed["force"], true);
+
+        // When no signaling sink is registered, send_rpc_cancel fails cleanly.
+        let (tx, mut rx) = mpsc::channel::<RpcCancelDispatch>(4);
+        {
+            let _guard = register_rpc_cancel_sink(tx);
+            let recv_task = tokio::spawn(async move {
+                let req = rx.recv().await.expect("cancel request received");
+                assert_eq!(req.request_id, "job-abc-123");
+                assert_eq!(req.target, "gpu-box");
+                assert!(req.force);
+                let _ = req.ack_tx.send(Ok(()));
+            });
+            send_rpc_cancel("job-abc-123".into(), "gpu-box".into(), true)
+                .await
+                .expect("dispatch succeeds when primary signaling sink is live");
+            recv_task.await.unwrap();
+        }
+        // Guard drop clears sink cleanly so subsequent cancel returns explicit offline error.
+        let offline_err = send_rpc_cancel("job-abc-123".into(), "gpu-box".into(), false)
+            .await
+            .expect_err("offline signaling must return error");
+        assert!(offline_err.contains("offline"), "got: {offline_err}");
     }
 }

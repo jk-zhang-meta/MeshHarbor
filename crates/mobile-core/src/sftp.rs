@@ -449,6 +449,148 @@ fn hash_local_file_prefix(file: &mut File, len: u64) -> Result<(String, Sha256)>
     Ok((hex_digest, hasher))
 }
 
+fn compare_local_prefix_bytes(
+    local_file: &mut File,
+    local_buf: &mut [u8],
+    hasher: &mut Sha256,
+    remote_slice: &[u8],
+) -> Result<bool> {
+    let mut pos = 0usize;
+    while pos < remote_slice.len() {
+        let step = (remote_slice.len() - pos).min(local_buf.len());
+        match local_file.read_exact(&mut local_buf[..step]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if local_buf[..step] != remote_slice[pos..pos + step] {
+            return Ok(false);
+        }
+        hasher.update(&remote_slice[pos..pos + step]);
+        pos += step;
+    }
+    Ok(true)
+}
+
+/// Stream-verify `[0, length)` of an already-open remote SFTP handle against the local
+/// staging file using bounded pipelined reads (`pipeline_depth`), returning the running
+/// SHA-256 state over `[0, length)` on exact match or `Ok(None)` on any mismatch/short read.
+async fn verify_live_remote_prefix_against_local(
+    raw: &RawSftpSession,
+    remote_handle: &str,
+    local_file: &mut File,
+    length: u64,
+    pipeline_depth: usize,
+) -> Result<Option<Sha256>> {
+    local_file.seek(SeekFrom::Start(0))?;
+    if length == 0 {
+        return Ok(Some(Sha256::new()));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut verified: u64 = 0;
+    let mut next_req_offset: u64 = 0;
+    let mut inflight = FuturesOrdered::new();
+    let mut local_buf = vec![0u8; SFTP_CHUNK_SIZE];
+
+    while next_req_offset < length || !inflight.is_empty() {
+        while next_req_offset < length && inflight.len() < pipeline_depth {
+            let want = (length - next_req_offset).min(SFTP_CHUNK_SIZE as u64) as u32;
+            let req_off = next_req_offset;
+            next_req_offset = next_req_offset.saturating_add(u64::from(want));
+            inflight.push_back(async move {
+                match raw.read(remote_handle, req_off, want).await {
+                    Ok(chunk) => Ok((req_off, chunk.data)),
+                    Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
+                        Ok((req_off, Vec::new()))
+                    }
+                    Err(e) => Err(MobileError::Sftp(format!(
+                        "verifying remote prefix at {req_off}: {e}"
+                    ))),
+                }
+            });
+        }
+
+        if let Some(chunk_res) = inflight.next().await {
+            let (req_off, data) = chunk_res?;
+            if data.is_empty() {
+                return Ok(None);
+            }
+            // Handle servers that cap single read replies below `SFTP_CHUNK_SIZE`:
+            // synchronously read and compare any gap `[verified, req_off)` before `data`.
+            while verified < req_off {
+                let gap_want = (req_off - verified).min(SFTP_CHUNK_SIZE as u64) as u32;
+                let gap_data = match raw.read(remote_handle, verified, gap_want).await {
+                    Ok(chunk) => chunk.data,
+                    Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        return Err(MobileError::Sftp(format!(
+                            "verifying remote prefix gap at {verified}: {e}"
+                        )));
+                    }
+                };
+                if gap_data.is_empty() {
+                    return Ok(None);
+                }
+                let usable = gap_data.len().min((req_off - verified) as usize);
+                if !compare_local_prefix_bytes(
+                    local_file,
+                    &mut local_buf,
+                    &mut hasher,
+                    &gap_data[..usable],
+                )? {
+                    return Ok(None);
+                }
+                verified = verified.saturating_add(usable as u64);
+            }
+            if req_off != verified {
+                return Ok(None);
+            }
+            let usable = data.len().min((length - verified) as usize);
+            if !compare_local_prefix_bytes(
+                local_file,
+                &mut local_buf,
+                &mut hasher,
+                &data[..usable],
+            )? {
+                return Ok(None);
+            }
+            verified = verified.saturating_add(usable as u64);
+        }
+    }
+
+    // If the trailing pipelined reply was shorter than requested, finish `[verified, length)`.
+    while verified < length {
+        let want = (length - verified).min(SFTP_CHUNK_SIZE as u64) as u32;
+        let data = match raw.read(remote_handle, verified, want).await {
+            Ok(chunk) => chunk.data,
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => return Ok(None),
+            Err(e) => {
+                return Err(MobileError::Sftp(format!(
+                    "verifying remote prefix tail at {verified}: {e}"
+                )));
+            }
+        };
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let usable = data.len().min((length - verified) as usize);
+        if !compare_local_prefix_bytes(
+            local_file,
+            &mut local_buf,
+            &mut hasher,
+            &data[..usable],
+        )? {
+            return Ok(None);
+        }
+        verified = verified.saturating_add(usable as u64);
+    }
+
+    Ok(Some(hasher))
+}
+
 /// Compute remote SHA-256 of `[0, length)` using 1-RTT `hash-file@meshharbor.net` when
 /// supported, or bounded pipelined SFTP reads as a fallback on standard SFTP servers.
 async fn hash_remote_prefix_pipelined(
@@ -1245,35 +1387,52 @@ async fn download_via_raw_session_opts(
             });
 
         if can_try_resume && (meta_matches || !stage_meta.exists()) {
-            let (local_sha, prefix_hasher) = hash_local_file_prefix(&mut f, part_len)?;
-            let remote_sha_ok = if caps.has_hash_file {
-                verify_remote_hash_file(raw, remote_path, part_len)
+            let verified_hasher = if caps.has_hash_file {
+                let (local_sha, prefix_hasher) = hash_local_file_prefix(&mut f, part_len)?;
+                match verify_remote_hash_file(raw, remote_path, part_len).await {
+                    Ok(Some(h)) if h.eq_ignore_ascii_case(&local_sha) => Some(prefix_hasher),
+                    Ok(Some(_)) => None,
+                    Ok(None) => verify_live_remote_prefix_against_local(
+                        raw,
+                        &remote_handle,
+                        &mut f,
+                        part_len,
+                        pipeline_depth,
+                    )
                     .await
                     .ok()
-                    .flatten()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&local_sha))
+                    .flatten(),
+                    Err(_) => None,
+                }
             } else {
-                // Without remote hash-file extension, trust persisted `.meta.json` digest match
-                // against live local bytes + matching `(remote_size, remote_mtime)`.
-                fs::read(&stage_meta)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<MobileDownloadStageMeta>(&b).ok())
-                    .is_some_and(|m| {
-                        m.verified_offset == part_len
-                            && m.prefix_sha256.eq_ignore_ascii_case(&local_sha)
-                    })
+                // Without `hash-file@meshharbor.net`, NEVER trust local `.meta.json` alone
+                // (a replaced remote file with identical size + mtime would silently corrupt
+                // the resumed output). Stream-verify the live remote prefix over the
+                // already-open `remote_handle` against the local `.stage` prefix bytes.
+                verify_live_remote_prefix_against_local(
+                    raw,
+                    &remote_handle,
+                    &mut f,
+                    part_len,
+                    pipeline_depth,
+                )
+                .await
+                .ok()
+                .flatten()
             };
-            if remote_sha_ok {
+            if let Some(prefix_hasher) = verified_hasher {
                 resume_offset = part_len;
                 hasher = prefix_hasher;
                 f.seek(SeekFrom::Start(resume_offset))?;
                 f
             } else {
+                let _ = fs::remove_file(&stage_meta);
                 f.set_len(0)?;
                 f.seek(SeekFrom::Start(0))?;
                 f
             }
         } else {
+            let _ = fs::remove_file(&stage_meta);
             f.set_len(0)?;
             f.seek(SeekFrom::Start(0))?;
             f
@@ -1544,6 +1703,8 @@ mod tests {
         advertise_hash_file: bool,
         fail_writes_after: Option<usize>,
         fail_reads_after: Option<usize>,
+        fixed_mtime: Option<u32>,
+        max_read_len: Option<usize>,
     }
 
     struct MockSftpServer {
@@ -1593,11 +1754,12 @@ mod tests {
             }
         }
 
-        fn attrs_from_meta(meta: &std::fs::Metadata) -> FileAttributes {
+        fn attrs_from_meta(&self, meta: &std::fs::Metadata) -> FileAttributes {
             let mut attrs = FileAttributes::empty();
             attrs.size = Some(meta.len());
             let mode = if meta.is_dir() { 0o040755 } else { 0o100644 };
             attrs.permissions = Some(mode);
+            attrs.mtime = self.opts.fixed_mtime;
             attrs
         }
     }
@@ -1671,7 +1833,11 @@ mod tests {
             f.seek(SeekFrom::Start(offset))
                 .await
                 .map_err(Self::map_err)?;
-            let mut buf = vec![0u8; len as usize];
+            let capped_len = match self.opts.max_read_len {
+                Some(cap) => (len as usize).min(cap),
+                None => len as usize,
+            };
+            let mut buf = vec![0u8; capped_len];
             let mut filled = 0usize;
             while filled < buf.len() {
                 let n = f.read(&mut buf[filled..]).await.map_err(Self::map_err)?;
@@ -1713,7 +1879,7 @@ mod tests {
                 .map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
-                attrs: Self::attrs_from_meta(&meta),
+                attrs: self.attrs_from_meta(&meta),
             })
         }
 
@@ -1723,7 +1889,7 @@ mod tests {
                 .map_err(Self::map_err)?;
             Ok(Attrs {
                 id,
-                attrs: Self::attrs_from_meta(&meta),
+                attrs: self.attrs_from_meta(&meta),
             })
         }
 
@@ -2174,6 +2340,7 @@ mod tests {
                     advertise_hash_file: true,
                     fail_writes_after: Some(3),
                     fail_reads_after: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -2216,6 +2383,7 @@ mod tests {
                 advertise_hash_file: true,
                 fail_writes_after: None,
                 fail_reads_after: None,
+                ..Default::default()
             },
         )
         .await;
@@ -2261,6 +2429,7 @@ mod tests {
                     advertise_hash_file: true,
                     fail_writes_after: None,
                     fail_reads_after: Some(4),
+                    ..Default::default()
                 },
             )
             .await;
@@ -2294,6 +2463,7 @@ mod tests {
                     advertise_hash_file: true,
                     fail_writes_after: None,
                     fail_reads_after: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -2323,6 +2493,7 @@ mod tests {
                 advertise_hash_file: true,
                 fail_writes_after: None,
                 fail_reads_after: None,
+                ..Default::default()
             },
         )
         .await;
@@ -2345,5 +2516,204 @@ mod tests {
         assert_eq!(fs::read(&local_dst).unwrap(), payload);
         assert!(!stage_part.exists(), "committed download removes stage part");
         assert!(!stage_meta.exists(), "committed download removes stage meta");
+    }
+
+    #[tokio::test]
+    async fn download_without_hash_file_detects_replaced_remote_with_identical_size_and_mtime() {
+        let remote_dir = TempDir::new().unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let total_len = 8 * SFTP_CHUNK_SIZE + 777;
+        let payload_v1: Vec<u8> = (0..total_len).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+        let mut payload_v2: Vec<u8> = (0..total_len).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+        // Flip a single byte inside the already-downloaded prefix (chunk 2) AND alter the tail,
+        // while keeping exact same file size and exact same remote mtime!
+        payload_v2[2 * SFTP_CHUNK_SIZE + 123] ^= 0xFF;
+        payload_v2[total_len - 1] ^= 0x55;
+        assert_eq!(payload_v1.len(), payload_v2.len());
+
+        let remote_file = remote_dir.path().join("report.bin");
+        fs::write(&remote_file, &payload_v1).unwrap();
+        let local_dst = local_dir.path().join("report.bin");
+        let shared_mtime = Some(1_735_000_000u32);
+
+        // Attempt 1 (standard SFTP without hash-file): fail after 4 chunks, leaving valid local
+        // `.part` and `.meta.json` whose `(remote_size, remote_mtime, prefix_sha256)` all match.
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_posix_rename: false,
+                    advertise_hash_file: false,
+                    fail_reads_after: Some(4),
+                    fixed_mtime: shared_mtime,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(!caps.has_hash_file);
+            let err = download_via_raw_session_opts(
+                &raw,
+                caps,
+                STD_SFTP_SUBSYSTEM.to_string(),
+                "/report.bin",
+                &local_dst,
+                true,
+                4,
+                None,
+            )
+            .await
+            .expect_err("attempt 1 should fail after 4 chunks");
+            assert!(err.to_string().contains("reading remote"), "{err}");
+        }
+
+        let (stage_part, stage_meta) =
+            deterministic_local_download_stage_paths(&local_dst, "/report.bin");
+        assert_eq!(
+            fs::metadata(&stage_part).unwrap().len(),
+            (4 * SFTP_CHUNK_SIZE) as u64
+        );
+        assert!(stage_meta.exists());
+
+        // Replace the remote file with `payload_v2` having IDENTICAL size and IDENTICAL mtime!
+        fs::write(&remote_file, &payload_v2).unwrap();
+
+        // Attempt 2: MUST stream-verify live remote prefix, detect the mismatch, restart cleanly
+        // from offset 0 (`resumed_from == 0`), and produce byte-exact `payload_v2`!
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_posix_rename: false,
+                    advertise_hash_file: false,
+                    fixed_mtime: shared_mtime,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let res = download_via_raw_session_opts(
+                &raw,
+                caps,
+                STD_SFTP_SUBSYSTEM.to_string(),
+                "/report.bin",
+                &local_dst,
+                true,
+                4,
+                None,
+            )
+            .await
+            .expect("replaced remote file must cleanly restart from offset 0");
+
+            assert_eq!(
+                res.resumed_from, 0,
+                "replaced remote file with identical size + mtime MUST restart from offset 0"
+            );
+            assert_eq!(res.bytes_read, payload_v2.len() as u64);
+            assert_eq!(res.sha256, hex::encode(Sha256::digest(&payload_v2)));
+            assert_eq!(fs::read(&local_dst).unwrap(), payload_v2);
+            assert!(!stage_part.exists());
+            assert!(!stage_meta.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn download_without_hash_file_resumes_when_live_prefix_matches_and_handles_short_reads() {
+        let remote_dir = TempDir::new().unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let total_len = 6 * SFTP_CHUNK_SIZE + 512;
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 29 + 7) % 241) as u8).collect();
+        fs::write(remote_dir.path().join("blob.bin"), &payload).unwrap();
+        let local_dst = local_dir.path().join("blob.bin");
+        let shared_mtime = Some(1_735_000_123u32);
+
+        // Attempt 1 fails after 3 chunks without hash-file extension.
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_hash_file: false,
+                    fail_reads_after: Some(3),
+                    fixed_mtime: shared_mtime,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let _ = download_via_raw_session_opts(
+                &raw,
+                caps,
+                STD_SFTP_SUBSYSTEM.to_string(),
+                "/blob.bin",
+                &local_dst,
+                true,
+                3,
+                None,
+            )
+            .await
+            .expect_err("attempt 1 fails after 3 chunks");
+        }
+
+        // Verify live prefix helper handles servers capping read responses below 64 KiB (24 KiB).
+        {
+            let (raw, _) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_hash_file: false,
+                    max_read_len: Some(24 * 1024),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let (stage_part, _) =
+                deterministic_local_download_stage_paths(&local_dst, "/blob.bin");
+            let mut local_f = File::open(&stage_part).unwrap();
+            let handle = raw
+                .open("/blob.bin", OpenFlags::READ, FileAttributes::empty())
+                .await
+                .unwrap()
+                .handle;
+            let verified = verify_live_remote_prefix_against_local(
+                &raw,
+                &handle,
+                &mut local_f,
+                (3 * SFTP_CHUNK_SIZE) as u64,
+                4,
+            )
+            .await
+            .unwrap()
+            .expect("short-read SFTP server must still verify identical prefix");
+            assert_eq!(
+                hex::encode(verified.finalize()),
+                hex::encode(Sha256::digest(&payload[..3 * SFTP_CHUNK_SIZE]))
+            );
+            let _ = raw.close(&handle).await;
+        }
+
+        // Attempt 2 resumes cleanly from 3 chunks when live remote bytes match.
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_hash_file: false,
+                    fixed_mtime: shared_mtime,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let res = download_via_raw_session_opts(
+                &raw,
+                caps,
+                STD_SFTP_SUBSYSTEM.to_string(),
+                "/blob.bin",
+                &local_dst,
+                true,
+                4,
+                None,
+            )
+            .await
+            .expect("matching live prefix must resume cleanly");
+            assert_eq!(res.resumed_from, (3 * SFTP_CHUNK_SIZE) as u64);
+            assert_eq!(res.bytes_read, payload.len() as u64);
+            assert_eq!(res.sha256, hex::encode(Sha256::digest(&payload)));
+            assert_eq!(fs::read(&local_dst).unwrap(), payload);
+        }
     }
 }

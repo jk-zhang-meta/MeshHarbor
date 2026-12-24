@@ -2970,12 +2970,13 @@ where
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Lifecycle state of a durable `mh exec` v2 job (`Starting -> Running ->
-/// Exited | Cancelled | Unknown`).
+/// [Cancelling ->] Exited | Cancelled | Unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecJobState {
     Starting,
     Running,
+    Cancelling,
     Exited,
     Cancelled,
     Unknown,
@@ -2986,6 +2987,7 @@ impl ExecJobState {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::Cancelling => "cancelling",
             Self::Exited => "exited",
             Self::Cancelled => "cancelled",
             Self::Unknown => "unknown",
@@ -3210,9 +3212,16 @@ struct PersistedJobMeta {
     error: Option<String>,
 }
 
-/// Callback invoked when a remote job is cancelled (e.g., forwarding `RpcCancel`).
-/// The `bool` parameter indicates `force`.
-pub type RemoteCancelHook = Arc<dyn Fn(bool) + Send + Sync + 'static>;
+/// Boxed future returned by [`RemoteCancelHook`].
+pub type RemoteCancelFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// Async callback invoked when a remote job is cancelled (forwarding
+/// `rc:rpc.cancel` with the exact `job_id`). Returns `Ok(())` ONLY once the
+/// cancellation control message was actually dispatched over the live control
+/// transport; returns `Err(reason)` when offline or delivery fails.
+pub type RemoteCancelHook =
+    Arc<dyn Fn(String, bool) -> RemoteCancelFuture + Send + Sync + 'static>;
 
 struct ManagedJob {
     job_id: String,
@@ -3220,6 +3229,7 @@ struct ManagedJob {
     command: String,
     state: ExecJobState,
     detached: bool,
+    is_remote: bool,
     exit_code: Option<i32>,
     started_at_ms: u64,
     finished_at_ms: Option<u64>,
@@ -3451,8 +3461,11 @@ struct ExecJobManagerInner {
     jobs: Mutex<HashMap<String, ManagedJob>>,
     store_dir: Option<std::path::PathBuf>,
     log_cap_bytes: usize,
+    cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64,
     outbox: ExecOutbox,
 }
+
+const DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS: u64 = 3_000;
 
 impl Clone for ExecJobManager {
     fn clone(&self) -> Self {
@@ -3479,6 +3492,9 @@ impl ExecJobManager {
                 jobs: Mutex::new(HashMap::new()),
                 store_dir: None,
                 log_cap_bytes: log_cap_bytes.max(1024),
+                cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64::new(
+                    DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS,
+                ),
                 outbox: ExecOutbox::new(),
             }),
         }
@@ -3527,6 +3543,7 @@ impl ExecJobManager {
                     row.truncated,
                 );
                 let (state_tx, _) = tokio::sync::watch::channel(row.state);
+                let is_remote = row.node != "local";
                 loaded.insert(
                     row.job_id.clone(),
                     ManagedJob {
@@ -3535,6 +3552,7 @@ impl ExecJobManager {
                         command: row.command,
                         state: row.state,
                         detached: row.detached,
+                        is_remote,
                         exit_code: row.exit_code,
                         started_at_ms: row.started_at_ms,
                         finished_at_ms: row.finished_at_ms,
@@ -3557,10 +3575,22 @@ impl ExecJobManager {
                 jobs: Mutex::new(loaded),
                 store_dir: Some(store_dir),
                 log_cap_bytes: cap,
+                cancel_confirm_timeout_ms: std::sync::atomic::AtomicU64::new(
+                    DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS,
+                ),
                 outbox: ExecOutbox::new(),
             }),
         };
         Ok(mgr)
+    }
+
+    /// Override how long [`Self::cancel_job`] waits for remote/local termination
+    /// confirmation before returning an explicit unconfirmed status/error.
+    pub fn set_cancel_confirm_timeout(&self, timeout: std::time::Duration) {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.inner
+            .cancel_confirm_timeout_ms
+            .store(ms, Ordering::SeqCst);
     }
 
     pub fn outbox(&self) -> &ExecOutbox {
@@ -3654,6 +3684,7 @@ impl ExecJobManager {
             command,
             state: ExecJobState::Starting,
             detached,
+            is_remote: true,
             exit_code: None,
             started_at_ms: now_unix_ms(),
             finished_at_ms: None,
@@ -3747,8 +3778,10 @@ impl ExecJobManager {
             if outcome.truncated {
                 job.logs.truncated = true;
             }
-            let was_cancelled = job.state == ExecJobState::Cancelled
-                || job.cancel_token.is_cancelled()
+            let was_cancelled = matches!(
+                job.state,
+                ExecJobState::Cancelled | ExecJobState::Cancelling
+            ) || job.cancel_token.is_cancelled()
                 || outcome
                     .error
                     .as_deref()
@@ -3834,6 +3867,7 @@ impl ExecJobManager {
                 command: req.command.clone(),
                 state: ExecJobState::Starting,
                 detached,
+                is_remote: false,
                 exit_code: None,
                 started_at_ms: now_unix_ms(),
                 finished_at_ms: None,
@@ -3933,7 +3967,7 @@ impl ExecJobManager {
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ExecOutcome> + Send + 'static,
-        C: Fn(bool) + Send + Sync + 'static,
+        C: Fn(String, bool) -> RemoteCancelFuture + Send + Sync + 'static,
     {
         if command.trim().is_empty() {
             return tunnel_core::localapi::Response::ExecJobStatus {
@@ -4083,52 +4117,167 @@ impl ExecJobManager {
         }
     }
 
-    /// LocalAPI `ExecJobCancel`: cancel a running local or remote job (sending
-    /// `RpcCancel` via its registered cancel hook when remote).
+    /// LocalAPI `ExecJobCancel`: cancel a running local or remote job.
+    ///
+    /// Transitions the job honestly to [`ExecJobState::Cancelling`], dispatches
+    /// the real cancellation trigger (local process-tree `CancellationToken` or
+    /// async remote `rc:rpc.cancel` control hook), and awaits termination
+    /// confirmation. NEVER silently marks a remote job `Cancelled` when the
+    /// cancel hook fails, is absent, or remote termination is unconfirmed!
     pub async fn cancel_job(
         &self,
         job_id: &str,
         force: bool,
     ) -> (tunnel_core::localapi::ExecJobView, Option<String>) {
-        let (view, cancel_token, remote_hook) = {
+        enum CancelPlan {
+            AlreadyTerminal(tunnel_core::localapi::ExecJobView),
+            Local {
+                resolved_id: String,
+                cancel_token: tokio_util::sync::CancellationToken,
+            },
+            RemoteNoHook(tunnel_core::localapi::ExecJobView),
+            Remote {
+                resolved_id: String,
+                prev_state: ExecJobState,
+                hook: RemoteCancelHook,
+            },
+        }
+
+        let plan = {
             let mut jobs = self.inner.jobs.lock().await;
             let resolved_id = match Self::resolve_job_locked(&jobs, job_id) {
                 Ok(job) => job.job_id.clone(),
                 Err(err) => return (tunnel_core::localapi::ExecJobView::default(), Some(err)),
             };
-            let (changed, view, token, hook) = {
+            let (changed, plan) = {
                 let job = jobs.get_mut(&resolved_id).expect("just resolved");
-                if force {
-                    job.force_cancel.store(true, Ordering::SeqCst);
-                }
-                let was_terminal = job.state.is_terminal();
-                if !was_terminal {
-                    job.state = ExecJobState::Cancelled;
-                    job.finished_at_ms = Some(now_unix_ms());
-                    job.error = Some(if force {
-                        "force-cancelled by the caller".to_string()
-                    } else {
-                        "cancelled by the caller".to_string()
-                    });
-                    let _ = job.state_tx.send(ExecJobState::Cancelled);
-                }
-                let hook = if !was_terminal {
-                    job.remote_cancel.clone()
+                if job.state.is_terminal() {
+                    (false, CancelPlan::AlreadyTerminal(job.view()))
                 } else {
-                    None
-                };
-                (!was_terminal, job.view(), job.cancel_token.clone(), hook)
+                    if force {
+                        job.force_cancel.store(true, Ordering::SeqCst);
+                    }
+                    if job.is_remote {
+                        match job.remote_cancel.clone() {
+                            Some(hook) => {
+                                let prev_state = job.state;
+                                job.state = ExecJobState::Cancelling;
+                                let _ = job.state_tx.send(ExecJobState::Cancelling);
+                                (
+                                    true,
+                                    CancelPlan::Remote {
+                                        resolved_id: resolved_id.clone(),
+                                        prev_state,
+                                        hook,
+                                    },
+                                )
+                            }
+                            None => (false, CancelPlan::RemoteNoHook(job.view())),
+                        }
+                    } else {
+                        job.state = ExecJobState::Cancelling;
+                        let _ = job.state_tx.send(ExecJobState::Cancelling);
+                        (
+                            true,
+                            CancelPlan::Local {
+                                resolved_id: resolved_id.clone(),
+                                cancel_token: job.cancel_token.clone(),
+                            },
+                        )
+                    }
+                }
             };
             if changed {
                 self.persist_catalog_locked(&jobs);
             }
-            (view, token, hook)
+            plan
         };
-        cancel_token.cancel();
-        if let Some(hook) = remote_hook {
-            hook(force);
+
+        let confirm_timeout = std::time::Duration::from_millis(
+            self.inner
+                .cancel_confirm_timeout_ms
+                .load(Ordering::SeqCst)
+                .max(1),
+        );
+
+        match plan {
+            CancelPlan::AlreadyTerminal(view) => (view, None),
+            CancelPlan::RemoteNoHook(view) => (
+                view,
+                Some(
+                    "remote job has no active cancellation channel; cannot cancel remote execution"
+                        .into(),
+                ),
+            ),
+            CancelPlan::Local {
+                resolved_id,
+                cancel_token,
+            } => {
+                cancel_token.cancel();
+                let final_view = self
+                    .wait_for_job(&resolved_id, Some(confirm_timeout))
+                    .await
+                    .unwrap_or_default();
+                if matches!(
+                    final_view.state.as_str(),
+                    "cancelled" | "exited" | "unknown"
+                ) {
+                    (final_view, None)
+                } else {
+                    (
+                        final_view,
+                        Some(
+                            "local cancellation requested; process termination not yet confirmed"
+                                .into(),
+                        ),
+                    )
+                }
+            }
+            CancelPlan::Remote {
+                resolved_id,
+                prev_state,
+                hook,
+            } => {
+                if let Err(send_err) = hook(resolved_id.clone(), force).await {
+                    let reverted_view = {
+                        let mut jobs = self.inner.jobs.lock().await;
+                        let view = if let Some(job) = jobs.get_mut(&resolved_id) {
+                            if job.state == ExecJobState::Cancelling {
+                                job.state = prev_state;
+                                let _ = job.state_tx.send(prev_state);
+                            }
+                            job.view()
+                        } else {
+                            tunnel_core::localapi::ExecJobView::default()
+                        };
+                        self.persist_catalog_locked(&jobs);
+                        view
+                    };
+                    return (reverted_view, Some(send_err));
+                }
+
+                // Wait for real remote termination confirmation (e.g. RpcExecResponse).
+                // NEVER fabricate `Cancelled` if the remote peer did not confirm!
+                let final_view = self
+                    .wait_for_job(&resolved_id, Some(confirm_timeout))
+                    .await
+                    .unwrap_or_default();
+                if matches!(
+                    final_view.state.as_str(),
+                    "cancelled" | "exited" | "unknown"
+                ) {
+                    (final_view, None)
+                } else {
+                    (
+                        final_view,
+                        Some(
+                            "remote cancellation dispatched, but remote termination is not yet confirmed"
+                                .into(),
+                        ),
+                    )
+                }
+            }
         }
-        (view, None)
     }
 
     fn resolve_job_locked<'a>(
@@ -5966,9 +6115,11 @@ mod tests {
                 .contains("force-cancelled")
         );
 
-        // 2. Remote job triggers RpcCancel hook on cancel_job (Ctrl-C -> RpcCancel path).
-        let cancel_fired = Arc::new(AtomicBool::new(false));
-        let cancel_flag = Arc::clone(&cancel_fired);
+        // 2. Remote job triggers real RpcCancel hook with exact job_id and awaits remote confirmation.
+        let cancel_seen_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let cancel_seen_clone = Arc::clone(&cancel_seen_id);
+        let remote_cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let remote_wait = Arc::clone(&remote_cancel_notify);
         let resp = mgr
             .start_remote_job_with(
                 "gpu-box",
@@ -5976,12 +6127,21 @@ mod tests {
                 true,
                 false,
                 Some(60),
-                |_jid| async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    ExecOutcome::default()
+                move |_jid| async move {
+                    remote_wait.notified().await;
+                    ExecOutcome {
+                        error: Some("cancelled by remote RpcCancel".into()),
+                        ..Default::default()
+                    }
                 },
-                move |_force| {
-                    cancel_flag.store(true, Ordering::SeqCst);
+                move |jid, _force| {
+                    let seen = Arc::clone(&cancel_seen_clone);
+                    let notify = Arc::clone(&remote_cancel_notify);
+                    Box::pin(async move {
+                        *seen.lock().unwrap() = Some(jid);
+                        notify.notify_one();
+                        Ok(())
+                    })
                 },
             )
             .await;
@@ -5995,9 +6155,10 @@ mod tests {
         let (st_c, err_c) = mgr.cancel_job(&remote_id, false).await;
         assert_eq!(err_c, None);
         assert_eq!(st_c.state, "cancelled");
-        assert!(
-            cancel_fired.load(Ordering::SeqCst),
-            "remote cancel hook must be triggered for RpcCancel"
+        assert_eq!(
+            cancel_seen_id.lock().unwrap().as_deref(),
+            Some(remote_id.as_str()),
+            "remote cancel hook must receive the exact job_id for RpcCancel"
         );
 
         // 3. Simulated daemon crash while a job is in-flight transitions to Unknown on reopen.
@@ -6018,6 +6179,114 @@ mod tests {
                 .unwrap_or_default()
                 .contains("daemon restarted")
         );
+    }
+
+    #[tokio::test]
+    async fn remote_cancel_noop_or_failed_hook_never_marks_job_cancelled() {
+        let mgr = ExecJobManager::new_in_memory();
+        mgr.set_cancel_confirm_timeout(std::time::Duration::from_millis(40));
+
+        // Case A: Failed cancel hook (e.g. remote agent / signaling offline) MUST NOT mark Cancelled!
+        let hold_a = Arc::new(tokio::sync::Notify::new());
+        let hold_a_wait = Arc::clone(&hold_a);
+        let resp_a = mgr
+            .start_remote_job_with(
+                "offline-node",
+                "sleep 60",
+                true,
+                false,
+                Some(60),
+                move |_jid| async move {
+                    hold_a_wait.notified().await;
+                    ExecOutcome::default()
+                },
+                |_jid, _force| {
+                    Box::pin(async move {
+                        Err("signaling control connection is offline; cannot cancel remote job".into())
+                    })
+                },
+            )
+            .await;
+        let id_a = match resp_a {
+            tunnel_core::localapi::Response::ExecJobStatus { job, error } => {
+                assert_eq!(error, None);
+                job.job_id
+            }
+            other => panic!("unexpected response: {other:?}"),
+        };
+        // Wait briefly for background task to reach `running`.
+        for _ in 0..20 {
+            let (st, _) = mgr.job_status(&id_a).await;
+            if st.state == "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (st_a, err_a) = mgr.cancel_job(&id_a, false).await;
+        assert!(
+            err_a.as_deref().unwrap_or_default().contains("offline"),
+            "failed cancel hook must return explicit error, got {err_a:?}"
+        );
+        assert_ne!(
+            st_a.state, "cancelled",
+            "failed cancel hook MUST NEVER mark remote job Cancelled"
+        );
+        assert_eq!(st_a.state, "running");
+        hold_a.notify_one();
+
+        // Case B: No-op cancel hook (returns Ok(()) without terminating remote job) MUST stay
+        // `cancelling` with explicit unconfirmed error and MUST NOT silently mark `cancelled`!
+        let hold_b = Arc::new(tokio::sync::Notify::new());
+        let hold_b_wait = Arc::clone(&hold_b);
+        let resp_b = mgr
+            .start_remote_job_with(
+                "noop-node",
+                "sleep 60",
+                true,
+                false,
+                Some(60),
+                move |_jid| async move {
+                    hold_b_wait.notified().await;
+                    ExecOutcome {
+                        error: Some("cancelled after late confirmation".into()),
+                        ..Default::default()
+                    }
+                },
+                |_jid, _force| Box::pin(async move { Ok(()) }),
+            )
+            .await;
+        let id_b = match resp_b {
+            tunnel_core::localapi::Response::ExecJobStatus { job, error } => {
+                assert_eq!(error, None);
+                job.job_id
+            }
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let (st_b, err_b) = mgr.cancel_job(&id_b, true).await;
+        assert!(
+            err_b.as_deref().unwrap_or_default().contains("not yet confirmed"),
+            "unconfirmed/no-op cancel hook must return explicit unconfirmed error, got {err_b:?}"
+        );
+        assert_eq!(
+            st_b.state, "cancelling",
+            "no-op cancel hook MUST NOT mark remote job Cancelled before confirmation"
+        );
+        // Once remote peer actually completes later, state transitions honestly to `cancelled`.
+        hold_b.notify_one();
+        let settled_b = mgr
+            .wait_for_job(&id_b, Some(std::time::Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert_eq!(settled_b.state, "cancelled");
+
+        // Case C: Remote job registered without any cancel hook returns explicit error and stays running.
+        let _ = mgr
+            .register_remote_job("job-no-hook".into(), "node-c".into(), "work".into(), true)
+            .await;
+        mgr.mark_running("job-no-hook").await;
+        let (st_c, err_c) = mgr.cancel_job("job-no-hook", false).await;
+        assert!(err_c.is_some());
+        assert_eq!(st_c.state, "running");
     }
 
     #[tokio::test]

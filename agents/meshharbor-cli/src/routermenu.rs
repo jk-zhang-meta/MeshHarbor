@@ -30,6 +30,107 @@ const ENV_ROUTER_LKG_PATH: &str = "MESHHARBOR_ROUTER_LKG_PATH";
 const ENV_MIHOMO_CONFIG_PATH: &str = "MESHHARBOR_MIHOMO_CONFIG";
 const ENV_MIHOMO_BIN_PATH: &str = "MESHHARBOR_MIHOMO_BIN";
 
+/// Default bounded confirmation window (60s) for risky router gateway modes (`tun` / `router_mix`).
+pub const RISKY_MODE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Outcome of reading a single interactive prompt line with a bounded deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineReadResult {
+    Line(String),
+    Eof,
+    TimedOut,
+}
+
+/// Non-blocking line reader backed by a dedicated OS reader thread + async channel so
+/// interactive prompts can enforce a real bounded deadline (`tokio::time::timeout`)
+/// without blocking forever on silent/dropped SSH stdin or starving the Tokio runtime.
+pub struct AsyncTimedLineReader {
+    rx: tokio::sync::mpsc::UnboundedReceiver<io::Result<Option<String>>>,
+}
+
+impl AsyncTimedLineReader {
+    pub fn from_stdin() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("mh-router-stdin".to_string())
+            .spawn(move || {
+                let stdin = io::stdin();
+                loop {
+                    let mut line = String::new();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(Some(line.trim().to_string()))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn router menu stdin reader thread");
+        Self { rx }
+    }
+
+    pub fn from_buf_read<R: BufRead + Send + 'static>(mut reader: R) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("mh-router-input".to_string())
+            .spawn(move || loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line.trim().to_string()))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            })
+            .expect("spawn router menu input reader thread");
+        Self { rx }
+    }
+
+    pub async fn read_line(&mut self) -> io::Result<Option<String>> {
+        match self.rx.recv().await {
+            Some(res) => res,
+            None => Ok(None),
+        }
+    }
+
+    pub async fn read_line_with_timeout(&mut self, timeout: Duration) -> io::Result<LineReadResult> {
+        if timeout.is_zero() {
+            return match self.rx.try_recv() {
+                Ok(Ok(Some(line))) => Ok(LineReadResult::Line(line)),
+                Ok(Ok(None)) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    Ok(LineReadResult::Eof)
+                }
+                Ok(Err(e)) => Err(e),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(LineReadResult::TimedOut),
+            };
+        }
+        match tokio::time::timeout(timeout, self.rx.recv()).await {
+            Ok(Some(Ok(Some(line)))) => Ok(LineReadResult::Line(line)),
+            Ok(Some(Ok(None))) | Ok(None) => Ok(LineReadResult::Eof),
+            Ok(Some(Err(e))) => Err(e),
+            Err(_) => Ok(LineReadResult::TimedOut),
+        }
+    }
+}
+
 /// Non-interactive scripted action supported by `mh router --action <...>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lowercase")]
@@ -165,6 +266,21 @@ pub trait RouterMenuBackend: Send + Sync {
     async fn node_status(&self) -> Result<Option<NodeStatus>>;
     async fn vpn_status(&self) -> Result<LocalVpnStatus>;
     async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Result<LocalVpnStatus>;
+    /// Apply a risky gateway mode (`tun` / `router_mix`) while arming a daemon-side
+    /// rollback watchdog (`deadline`, default 60s) so dropped SSH sessions auto-revert to LKG.
+    async fn vpn_apply_with_rollback_deadline(
+        &self,
+        req: LocalVpnApplyReq,
+        deadline: Duration,
+    ) -> Result<LocalVpnStatus> {
+        let _ = deadline;
+        self.vpn_apply(req).await
+    }
+    /// Explicitly confirm a pending risky gateway change, disarming the daemon-side
+    /// rollback watchdog and committing the active state into daemon LKG.
+    async fn vpn_confirm_apply(&self) -> Result<LocalVpnStatus> {
+        self.vpn_status().await
+    }
     async fn vpn_select_group(&self, group: String, target: String) -> Result<LocalVpnStatus>;
     async fn vpn_probe(&self, group: String) -> Result<Vec<LocalVpnProbeItem>>;
     async fn vpn_sync_core(&self) -> Result<LocalVpnStatus>;
@@ -613,6 +729,33 @@ impl RouterMenuBackend for LocalApiRouterBackend {
         localclient::vpn_apply_raw(req).await
     }
 
+    async fn vpn_apply_with_rollback_deadline(
+        &self,
+        mut req: LocalVpnApplyReq,
+        deadline: Duration,
+    ) -> Result<LocalVpnStatus> {
+        let secs = deadline.as_secs().clamp(1, 600);
+        let raw_mode = req.gateway_mode.clone();
+        if let Some(ref mode) = raw_mode
+            && matches!(mode.as_str(), "tun" | "router_mix" | "router-mix")
+        {
+            req.gateway_mode = Some(format!("{mode};rollback={secs}"));
+        }
+        match localclient::vpn_apply_raw(req.clone()).await {
+            Ok(status) => Ok(status),
+            Err(e) if raw_mode.is_some() && e.to_string().contains("invalid gateway_mode") => {
+                // Graceful fallback for older daemons that do not yet recognize `;rollback=<secs>`.
+                req.gateway_mode = raw_mode;
+                localclient::vpn_apply_raw(req).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn vpn_confirm_apply(&self) -> Result<LocalVpnStatus> {
+        localclient::vpn_apply_raw(LocalVpnApplyReq::default()).await
+    }
+
     async fn vpn_select_group(&self, group: String, target: String) -> Result<LocalVpnStatus> {
         localclient::vpn_select_group_raw(group, target).await
     }
@@ -698,9 +841,9 @@ pub async fn run(args: RouterMenuArgs) -> Result<()> {
         .await;
     }
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    run_interactive_with_io(&backend, &mut reader, &mut out, use_color).await
+    let mut input = AsyncTimedLineReader::from_stdin();
+    run_interactive_timed(&backend, &mut input, &mut out, use_color, RISKY_MODE_CONFIRM_TIMEOUT)
+        .await
 }
 
 /// Non-interactive scripted executor (`--action status|validate|rollback|toggle`).
@@ -812,19 +955,50 @@ pub async fn run_action_with_io<W: Write>(
     }
 }
 
-fn read_prompt_line<R: BufRead, W: Write>(
-    reader: &mut R,
-    w: &mut W,
-    prompt: &str,
-) -> Result<Option<String>> {
-    write!(w, "{prompt}")?;
-    w.flush()?;
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
+enum MenuLineInput<'a, R: BufRead> {
+    Buffered(&'a mut R),
+    Timed(&'a mut AsyncTimedLineReader),
+}
+
+impl<R: BufRead> MenuLineInput<'_, R> {
+    async fn read_prompt<W: Write>(&mut self, w: &mut W, prompt: &str) -> Result<Option<String>> {
+        write!(w, "{prompt}")?;
+        w.flush()?;
+        match self {
+            Self::Buffered(reader) => {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(line.trim().to_string()))
+                }
+            }
+            Self::Timed(timed) => Ok(timed.read_line().await?),
+        }
     }
-    Ok(Some(line.trim().to_string()))
+
+    async fn read_prompt_with_timeout<W: Write>(
+        &mut self,
+        w: &mut W,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<LineReadResult> {
+        write!(w, "{prompt}")?;
+        w.flush()?;
+        match self {
+            Self::Buffered(reader) => {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    Ok(LineReadResult::Eof)
+                } else {
+                    Ok(LineReadResult::Line(line.trim().to_string()))
+                }
+            }
+            Self::Timed(timed) => Ok(timed.read_line_with_timeout(timeout).await?),
+        }
+    }
 }
 
 fn extract_group_list(status: &LocalVpnStatus) -> Vec<(String, String, Vec<String>)> {
@@ -981,6 +1155,30 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
     w: &mut W,
     use_color: bool,
 ) -> Result<()> {
+    let mut input = MenuLineInput::Buffered(reader);
+    run_interactive_loop(backend, &mut input, w, use_color, RISKY_MODE_CONFIRM_TIMEOUT).await
+}
+
+/// Interactive numbered loop using [`AsyncTimedLineReader`] with a real bounded confirmation
+/// timeout (`confirm_timeout`, production default 60s) and daemon-side rollback watchdog.
+pub async fn run_interactive_timed<W: Write>(
+    backend: &dyn RouterMenuBackend,
+    input: &mut AsyncTimedLineReader,
+    w: &mut W,
+    use_color: bool,
+    confirm_timeout: Duration,
+) -> Result<()> {
+    let mut wrapped: MenuLineInput<'_, io::Empty> = MenuLineInput::Timed(input);
+    run_interactive_loop(backend, &mut wrapped, w, use_color, confirm_timeout).await
+}
+
+async fn run_interactive_loop<R: BufRead, W: Write>(
+    backend: &dyn RouterMenuBackend,
+    input: &mut MenuLineInput<'_, R>,
+    w: &mut W,
+    use_color: bool,
+    confirm_timeout: Duration,
+) -> Result<()> {
     let (bold, reset, cyan, green, yellow) = if use_color {
         ("\x1b[1m", "\x1b[0m", "\x1b[36m", "\x1b[32m", "\x1b[33m")
     } else {
@@ -1028,7 +1226,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
         writeln!(w, "9  Restore Last-Known-Good (LKG) State")?;
         writeln!(w, "0  Exit")?;
 
-        let Some(choice) = read_prompt_line(reader, w, "\nSelect [0-9]: ")? else {
+        let Some(choice) = input.read_prompt(w, "\nSelect [0-9]: ").await? else {
             return Ok(());
         };
         match choice.as_str() {
@@ -1052,7 +1250,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                     continue;
                 }
                 writeln!(w, "Select gateway mode: [0] off  [1] proxy  [2] tun  [3] router-mix")?;
-                let Some(sel) = read_prompt_line(reader, w, "Mode [0-3]: ")? else {
+                let Some(sel) = input.read_prompt(w, "Mode [0-3]: ").await? else {
                     return Ok(());
                 };
                 let target_mode = match sel.as_str() {
@@ -1065,14 +1263,20 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                         continue;
                     }
                 };
+                let is_risky = matches!(target_mode, "tun" | "router_mix");
                 backend.save_lkg(&cur).await?;
-                let apply_res = backend
-                    .vpn_apply(LocalVpnApplyReq {
-                        enabled: Some(target_mode != "off"),
-                        gateway_mode: Some(target_mode.to_string()),
-                        ..Default::default()
-                    })
-                    .await;
+                let req = LocalVpnApplyReq {
+                    enabled: Some(target_mode != "off"),
+                    gateway_mode: Some(target_mode.to_string()),
+                    ..Default::default()
+                };
+                let apply_res = if is_risky {
+                    backend
+                        .vpn_apply_with_rollback_deadline(req, confirm_timeout)
+                        .await
+                } else {
+                    backend.vpn_apply(req).await
+                };
                 match apply_res {
                     Ok(next) => {
                         writeln!(
@@ -1080,25 +1284,50 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                             "Applied gateway_mode={} (running={}).",
                             next.gateway_mode, next.running
                         )?;
-                        if matches!(target_mode, "tun" | "router_mix") {
-                            let confirm = read_prompt_line(
-                                reader,
-                                w,
-                                "Confirm change within 60s? [y/N] (empty/n rolls back to LKG): ",
-                            )?;
-                            let confirmed = confirm
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"));
-                            if confirmed {
-                                backend.save_lkg(&next).await?;
-                                writeln!(w, "Change confirmed and committed to LKG.")?;
-                            } else {
-                                let rb = backend.rollback_lkg().await?;
-                                writeln!(
-                                    w,
-                                    "Unconfirmed — automatically rolled back to LKG (mode={}).",
-                                    rb.gateway_mode
-                                )?;
+                        if is_risky {
+                            let secs = confirm_timeout.as_secs().max(1);
+                            let prompt = format!(
+                                "Confirm change within {secs}s? [y/N] (empty/n/timeout rolls back to LKG): "
+                            );
+                            match input
+                                .read_prompt_with_timeout(w, &prompt, confirm_timeout)
+                                .await?
+                            {
+                                LineReadResult::Line(ref ans)
+                                    if ans.eq_ignore_ascii_case("y")
+                                        || ans.eq_ignore_ascii_case("yes") =>
+                                {
+                                    let confirmed = backend.vpn_confirm_apply().await?;
+                                    backend.save_lkg(&confirmed).await?;
+                                    writeln!(w, "Change confirmed and committed to LKG.")?;
+                                }
+                                LineReadResult::TimedOut => {
+                                    writeln!(w)?;
+                                    let rb = backend.rollback_lkg().await?;
+                                    writeln!(
+                                        w,
+                                        "Confirmation timed out after {secs}s — automatically rolled back to LKG (mode={}).",
+                                        rb.gateway_mode
+                                    )?;
+                                }
+                                LineReadResult::Eof => {
+                                    writeln!(w)?;
+                                    let rb = backend.rollback_lkg().await?;
+                                    writeln!(
+                                        w,
+                                        "Input closed before confirmation — automatically rolled back to LKG (mode={}).",
+                                        rb.gateway_mode
+                                    )?;
+                                    return Ok(());
+                                }
+                                LineReadResult::Line(_) => {
+                                    let rb = backend.rollback_lkg().await?;
+                                    writeln!(
+                                        w,
+                                        "Unconfirmed — automatically rolled back to LKG (mode={}).",
+                                        rb.gateway_mode
+                                    )?;
+                                }
                             }
                         } else {
                             backend.save_lkg(&next).await?;
@@ -1112,7 +1341,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
             }
             "3" => {
                 writeln!(w, "Select routing mode: [1] rule  [2] global  [3] direct")?;
-                let Some(sel) = read_prompt_line(reader, w, "Route mode [1-3]: ")? else {
+                let Some(sel) = input.read_prompt(w, "Route mode [1-3]: ").await? else {
                     return Ok(());
                 };
                 let mode = match sel.as_str() {
@@ -1137,7 +1366,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                     w,
                     "Line/Exit & Profile: [1] Auto-Synced Smart (xboard)  [2] Single/Minimal (none)  [3] Custom profile slug  [4] Select exit in {DEFAULT_MAIN_GROUP}"
                 )?;
-                let Some(sel) = read_prompt_line(reader, w, "Choice [1-4]: ")? else {
+                let Some(sel) = input.read_prompt(w, "Choice [1-4]: ").await? else {
                     return Ok(());
                 };
                 match sel.as_str() {
@@ -1162,7 +1391,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                         writeln!(w, "Switched to Single/Minimal profile: {}", st.template_preset)?;
                     }
                     "3" => {
-                        let Some(slug) = read_prompt_line(reader, w, "Custom profile slug: ")? else {
+                        let Some(slug) = input.read_prompt(w, "Custom profile slug: ").await? else {
                             return Ok(());
                         };
                         match vpncmd::normalize_template_preset(&slug) {
@@ -1193,7 +1422,9 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                         for (idx, m) in members.iter().enumerate() {
                             writeln!(w, "  [{}] {m}", idx + 1)?;
                         }
-                        let Some(pick) = read_prompt_line(reader, w, "Pick member number or name: ")? else {
+                        let Some(pick) =
+                            input.read_prompt(w, "Pick member number or name: ").await?
+                        else {
                             return Ok(());
                         };
                         let chosen = pick
@@ -1226,7 +1457,9 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                         members.len()
                     )?;
                 }
-                let Some(pick) = read_prompt_line(reader, w, "Group number to probe (Enter to cancel): ")? else {
+                let Some(pick) =
+                    input.read_prompt(w, "Group number to probe (Enter to cancel): ").await?
+                else {
                     return Ok(());
                 };
                 if pick.is_empty() {
@@ -1252,7 +1485,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                     w,
                     "[1] Toggle allow_lan  [2] Toggle cn_bypass  [3] Toggle adblock  [4] Set IPv6 policy"
                 )?;
-                let Some(sel) = read_prompt_line(reader, w, "Setting [1-4]: ")? else {
+                let Some(sel) = input.read_prompt(w, "Setting [1-4]: ").await? else {
                     return Ok(());
                 };
                 let req = match sel.as_str() {
@@ -1270,7 +1503,7 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                     },
                     "4" => {
                         writeln!(w, "IPv6 policy: prefer_ipv4 | dual_stack | disable")?;
-                        let Some(pol) = read_prompt_line(reader, w, "Policy: ")? else {
+                        let Some(pol) = input.read_prompt(w, "Policy: ").await? else {
                             return Ok(());
                         };
                         match vpncmd::normalize_ipv6_policy(&pol) {
@@ -1318,7 +1551,8 @@ pub async fn run_interactive_with_io<R: BufRead, W: Write>(
                     next.template_preset,
                     next.active_rules.len()
                 )?;
-                let sync_core = read_prompt_line(reader, w, "Also check/sync Mihomo core binary? [y/N]: ")?;
+                let sync_core =
+                    input.read_prompt(w, "Also check/sync Mihomo core binary? [y/N]: ").await?;
                 if sync_core
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"))
@@ -1361,6 +1595,8 @@ mod tests {
         lkg: Mutex<Option<RouterLkgSnapshot>>,
         preflight_ok: Mutex<bool>,
         applied_reqs: Mutex<Vec<LocalVpnApplyReq>>,
+        rollback_deadlines: Mutex<Vec<Duration>>,
+        confirm_calls: AtomicU64,
         rollbacks: AtomicU64,
     }
 
@@ -1371,6 +1607,8 @@ mod tests {
                 lkg: Mutex::new(None),
                 preflight_ok: Mutex::new(true),
                 applied_reqs: Mutex::new(Vec::new()),
+                rollback_deadlines: Mutex::new(Vec::new()),
+                confirm_calls: AtomicU64::new(0),
                 rollbacks: AtomicU64::new(0),
             }
         }
@@ -1413,6 +1651,25 @@ mod tests {
             if let Some(tpl) = req.template_preset {
                 st.template_preset = tpl;
             }
+            Ok(st.clone())
+        }
+
+        async fn vpn_apply_with_rollback_deadline(
+            &self,
+            req: LocalVpnApplyReq,
+            deadline: Duration,
+        ) -> Result<LocalVpnStatus> {
+            self.rollback_deadlines.lock().unwrap().push(deadline);
+            let mut next = self.vpn_apply(req).await?;
+            next.apply_state = "pending_confirm".into();
+            self.status.lock().unwrap().apply_state = "pending_confirm".into();
+            Ok(next)
+        }
+
+        async fn vpn_confirm_apply(&self) -> Result<LocalVpnStatus> {
+            self.confirm_calls.fetch_add(1, Ordering::SeqCst);
+            let mut st = self.status.lock().unwrap();
+            st.apply_state = "applied".into();
             Ok(st.clone())
         }
 
@@ -1636,5 +1893,137 @@ tls-fallback:
         save_lkg_atomic(&lkg_path, &snap).unwrap();
         let loaded = load_lkg_file(&lkg_path).unwrap();
         assert_eq!(loaded, snap);
+    }
+
+    struct ChannelBufReader {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelBufReader {
+        fn new() -> (std::sync::mpsc::Sender<Vec<u8>>, Self) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (
+                tx,
+                Self {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+            )
+        }
+    }
+
+    impl io::Read for ChannelBufReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            if avail.is_empty() {
+                return Ok(0);
+            }
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for ChannelBufReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+                match self.rx.recv() {
+                    Ok(chunk) => self.buf = chunk,
+                    Err(_) => return Ok(&[]),
+                }
+            }
+            Ok(&self.buf[self.pos..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.buf.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn risky_mode_confirm_times_out_within_bounded_deadline_and_rolls_back() {
+        let backend = MockRouterBackend::new(sample_vpn_status());
+        let (tx, ch_reader) = ChannelBufReader::new();
+        let mut input = AsyncTimedLineReader::from_buf_read(ch_reader);
+        let mut out = Vec::new();
+
+        // Select option 2 -> router_mix (3), then DO NOT send any confirmation bytes
+        // (simulating a silent/frozen SSH terminal)! After the bounded 80ms timeout expires
+        // and rolls back, send "0\n" to exit cleanly.
+        tx.send(b"2\n3\n".to_vec()).unwrap();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(b"0\n".to_vec());
+        });
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_interactive_timed(&backend, &mut input, &mut out, false, Duration::from_millis(80)),
+        )
+        .await
+        .expect("bounded confirmation timeout must never block indefinitely")
+        .unwrap();
+        feeder.await.unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed menu must finish promptly after bounded timeout"
+        );
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Confirmation timed out"), "{rendered}");
+        assert!(rendered.contains("automatically rolled back to LKG"), "{rendered}");
+        assert_eq!(
+            *backend.rollback_deadlines.lock().unwrap(),
+            vec![Duration::from_millis(80)]
+        );
+        assert_eq!(
+            backend.confirm_calls.load(Ordering::SeqCst),
+            0,
+            "timed-out prompt MUST NOT call explicit confirm"
+        );
+        assert_eq!(backend.rollbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.status.lock().unwrap().gateway_mode, "proxy");
+    }
+
+    #[tokio::test]
+    async fn risky_mode_confirm_within_deadline_calls_explicit_confirm_and_commits_lkg() {
+        let backend = MockRouterBackend::new(sample_vpn_status());
+        let (tx, ch_reader) = ChannelBufReader::new();
+        let mut input = AsyncTimedLineReader::from_buf_read(ch_reader);
+        let mut out = Vec::new();
+
+        // Select option 2 -> tun (2), then confirm with "y" before the 300ms deadline, then exit.
+        tx.send(b"2\n2\n".to_vec()).unwrap();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx.send(b"y\n0\n".to_vec());
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_interactive_timed(&backend, &mut input, &mut out, false, Duration::from_millis(300)),
+        )
+        .await
+        .expect("confirmed interactive flow must complete promptly")
+        .unwrap();
+        feeder.await.unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Change confirmed and committed to LKG."), "{rendered}");
+        assert_eq!(
+            *backend.rollback_deadlines.lock().unwrap(),
+            vec![Duration::from_millis(300)]
+        );
+        assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rollbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.status.lock().unwrap().gateway_mode, "tun");
+        assert_eq!(backend.status.lock().unwrap().apply_state, "applied");
     }
 }

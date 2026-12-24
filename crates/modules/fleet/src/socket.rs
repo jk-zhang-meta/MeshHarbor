@@ -1626,6 +1626,20 @@ async fn handle_agent_socket_with_agent(
                                         });
                                         continue;
                                     }
+                                    ClientMsg::RpcCancel {
+                                        request_id,
+                                        target,
+                                        force,
+                                    } => {
+                                        let state = state.clone();
+                                        tokio::spawn(async move {
+                                            handle_agent_exec_cancel(
+                                                &state, tenant_id, agent_id, request_id, target, force,
+                                            )
+                                            .await;
+                                        });
+                                        continue;
+                                    }
                                     // Remote config — the device's own account of
                                     // what it did with a pushed desired-config
                                     // (`docs/remote-config.md`). Recorded on the
@@ -2392,6 +2406,51 @@ async fn handle_agent_exec_request(
     };
     if reply_tx.try_send(reply(res.outcome, offline_cap)).is_err() {
         warn!(%origin_agent_id, %request_id, "rc:rpc.response undeliverable — origin WS gone");
+    }
+}
+
+async fn handle_agent_exec_cancel(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    origin_agent_id: ObjectId,
+    request_id: String,
+    target: String,
+    force: bool,
+) {
+    let origin = match state
+        .agents
+        .find_live_in_tenant(tenant_id, origin_agent_id)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            warn!(%origin_agent_id, %request_id, %e, "rc:rpc.cancel rejected: origin device unknown");
+            return;
+        }
+    };
+    let agent = match resolve_operator_target(state, &origin, &target).await {
+        Some(a) => a,
+        None => {
+            warn!(%origin_agent_id, %request_id, %target, "rc:rpc.cancel rejected: unknown target");
+            return;
+        }
+    };
+    if let Err(err) = crate::agent_exec::authorize_and_cancel_from_origin(
+        state,
+        &origin,
+        &agent,
+        &request_id,
+    )
+    .await
+    {
+        warn!(
+            %origin_agent_id,
+            %request_id,
+            %target,
+            force,
+            %err,
+            "rc:rpc.cancel rejected or undeliverable"
+        );
     }
 }
 

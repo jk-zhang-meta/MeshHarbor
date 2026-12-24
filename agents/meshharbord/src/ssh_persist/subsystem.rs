@@ -8,7 +8,10 @@ use std::time::Duration;
 use meshharbor_node_core::pty_resume::{
     DEFAULT_RING_BYTES, ExitStatusInfo, PROTO_VERSION, RefuseReason, RunAsDescriptor,
     SessionDescriptor, SessionId, SessionMode,
-    frame::{AttachFrame, FrameDecoder, HelloFrame, OpenedFrame, WireFrame, encode_raw, read_raw_frame},
+    frame::{
+        AttachFrame, FrameDecoder, HelloFrame, OpenedFrame, WireFrame, encode_raw, read_raw_frame,
+        write_raw_frame,
+    },
     ipc::{AttachStartFrame, IpcFrame, SpawnSpec},
     now_unix_ms,
     proof::compute_server_proof,
@@ -32,7 +35,10 @@ use super::{
     },
     verify_and_attach_v2, verify_and_attach_with_pixels,
 };
-use crate::ssh_pty_host::{HostStateRespV2, IPC_V2_META_PUSH};
+use crate::ssh_pty_host::{
+    AttachStartV2, AttachedV2Host, HostStateRespV2, IPC_V2_ATTACH_START, IPC_V2_ATTACHED,
+    IPC_V2_META_PUSH,
+};
 
 /// Everything the `meshharbor-pty@v1` / `meshharbor-pty@v2` subsystem task needs from `ssh::Handler`.
 pub struct SubsystemContext {
@@ -1016,15 +1022,51 @@ async fn handle_open_v2(
                 return;
             }
             let attach_gen = spawned.attach_gen;
+            let server_proof = compute_server_proof(
+                &spawned.resume_secret,
+                &spawned.entry.sid,
+                &open.client_nonce,
+                &server_nonce,
+            );
+            let mut stream = spawned.stream;
+            let (bound_epoch, bound_candidate_id) = match attach_fresh_v2_on_host(
+                &mut stream,
+                spawned.entry.host_supports_v2,
+                spawned.entry.sid,
+                server_nonce,
+                open.client_nonce,
+                open.cols,
+                open.rows,
+                open.xpixel,
+                open.ypixel,
+                snapshot_enabled_globally(),
+                server_proof,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    mark_detached(&spawned.entry.sid, attach_gen);
+                    let _ = send_wire(
+                        &ctx.handle,
+                        ctx.channel,
+                        &WireFrame::Refused(RefuseReason::Internal { detail }),
+                    )
+                    .await;
+                    let _ = ctx.handle.close(ctx.channel).await;
+                    return;
+                }
+            };
             let opened_v2 = OpenedV2 {
                 session_id: spawned.entry.sid,
                 resume_secret: *spawned.resume_secret,
                 persist: spawned.entry.persist.clone(),
                 meta: spawned.entry.meta.clone(),
-                epoch: 1,
+                epoch: bound_epoch,
                 ring_bytes: tier_ring,
                 detached_count_on_host: spawned.detached_count_on_host,
                 warnings: spawned.warnings.clone(),
+                candidate_id: bound_candidate_id,
             };
             if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_OPENED, &opened_v2)
                 .await
@@ -1058,63 +1100,6 @@ async fn handle_open_v2(
                     None,
                     true,
                 );
-            }
-
-            let server_proof = compute_server_proof(
-                &spawned.resume_secret,
-                &spawned.entry.sid,
-                &open.client_nonce,
-                &server_nonce,
-            );
-            let mut stream = spawned.stream;
-            let ipc_ok = IpcFrame::Wire(WireFrame::Hello(HelloFrame {
-                proto_max: PROTO_VERSION,
-                server_nonce,
-                caps: Vec::new(),
-            }))
-            .write_to(&mut stream)
-            .await
-            .is_ok()
-                && IpcFrame::Wire(WireFrame::Attach(AttachFrame {
-                    session_id: spawned.entry.sid,
-                    client_nonce: open.client_nonce,
-                    proof: [0u8; 32],
-                    last_rx: 0,
-                    last_rx_stderr: 0,
-                    c2s_next: 0,
-                    cols: open.cols,
-                    rows: open.rows,
-                    xpixel: open.xpixel,
-                    ypixel: open.ypixel,
-                }))
-                .write_to(&mut stream)
-                .await
-                .is_ok()
-                && IpcFrame::AttachStart(AttachStartFrame {
-                    last_rx: 0,
-                    c2s_next_client: 0,
-                    cols: open.cols,
-                    rows: open.rows,
-                    snapshot_allowed: snapshot_enabled_globally(),
-                    server_proof,
-                })
-                .write_to(&mut stream)
-                .await
-                .is_ok();
-            if !ipc_ok {
-                mark_detached(&spawned.entry.sid, attach_gen);
-                let _ = ctx.handle.close(ctx.channel).await;
-                return;
-            }
-            match tokio::time::timeout(Duration::from_secs(2), IpcFrame::read_from(&mut stream))
-                .await
-            {
-                Ok(Ok(Some(IpcFrame::Wire(WireFrame::Attached(_))))) => {}
-                _ => {
-                    mark_detached(&spawned.entry.sid, attach_gen);
-                    let _ = ctx.handle.close(ctx.channel).await;
-                    return;
-                }
             }
             relay_loop_ex(
                 spawned.entry.sid,
@@ -1167,6 +1152,7 @@ async fn handle_open_v2(
                 ring_bytes: attached.entry.meta.ring_bytes,
                 detached_count_on_host: 0,
                 warnings,
+                candidate_id: None,
             };
             if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_OPENED, &opened_v2)
                 .await
@@ -1189,6 +1175,110 @@ async fn handle_open_v2(
                 ctx,
             )
             .await;
+        }
+    }
+}
+
+/// Attach a freshly spawned v2 session to `ssh-pty-host` using `IPC_V2_ATTACH_START`
+/// with a real stable `candidate_id` (avoiding the legacy synthetic `[0xAA..conn_id]`
+/// owner that caused the first make-before-break reconnect to hit `Busy`).
+///
+/// Falls back cleanly to legacy `IpcFrame::AttachStart` only when talking to a
+/// pre-v2 `ssh-pty-host`.
+#[allow(clippy::too_many_arguments)]
+async fn attach_fresh_v2_on_host<S>(
+    stream: &mut S,
+    host_supports_v2: bool,
+    sid: SessionId,
+    server_nonce: [u8; 32],
+    client_nonce: [u8; 32],
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+    snapshot_allowed: bool,
+    server_proof: [u8; 32],
+) -> Result<(u64, Option<[u8; 16]>), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    IpcFrame::Wire(WireFrame::Hello(HelloFrame {
+        proto_max: PROTO_VERSION,
+        server_nonce,
+        caps: Vec::new(),
+    }))
+    .write_to(stream)
+    .await
+    .map_err(|e| format!("send host hello nonces: {e}"))?;
+
+    IpcFrame::Wire(WireFrame::Attach(AttachFrame {
+        session_id: sid,
+        client_nonce,
+        proof: [0u8; 32],
+        last_rx: 0,
+        last_rx_stderr: 0,
+        c2s_next: 0,
+        cols,
+        rows,
+        xpixel,
+        ypixel,
+    }))
+    .write_to(stream)
+    .await
+    .map_err(|e| format!("send host attach context: {e}"))?;
+
+    if host_supports_v2 {
+        let mut open_candidate_id = [0u8; 16];
+        rand::rng().fill_bytes(&mut open_candidate_id);
+        let req_v2 = AttachStartV2 {
+            role: AttachRole::Controller,
+            epoch: 1,
+            candidate_id: open_candidate_id,
+            last_rx: 0,
+            c2s_next_client: 0,
+            cols,
+            rows,
+            xpixel,
+            ypixel,
+            snapshot_allowed,
+            server_proof,
+        };
+        let body = serde_json::to_vec(&req_v2)
+            .map_err(|e| format!("encode AttachStartV2: {e}"))?;
+        write_raw_frame(stream, IPC_V2_ATTACH_START, &body)
+            .await
+            .map_err(|e| format!("send AttachStartV2: {e}"))?;
+
+        match tokio::time::timeout(Duration::from_secs(2), read_raw_frame(stream)).await {
+            Ok(Ok(Some((IPC_V2_ATTACHED, resp_body)))) => {
+                let attached: AttachedV2Host = serde_json::from_slice(&resp_body)
+                    .map_err(|e| format!("decode AttachedV2Host: {e}"))?;
+                Ok((attached.epoch.max(1), Some(open_candidate_id)))
+            }
+            Ok(Ok(Some((ty, resp_body)))) => match IpcFrame::decode_parts(ty, &resp_body) {
+                Ok(IpcFrame::Wire(WireFrame::Refused(r))) => {
+                    Err(format!("host refused fresh v2 attach: {r:?}"))
+                }
+                other => Err(format!("unexpected host reply to v2 open attach: {other:?}")),
+            },
+            _ => Err("timed out waiting for host AttachedV2 on open".into()),
+        }
+    } else {
+        IpcFrame::AttachStart(AttachStartFrame {
+            last_rx: 0,
+            c2s_next_client: 0,
+            cols,
+            rows,
+            snapshot_allowed,
+            server_proof,
+        })
+        .write_to(stream)
+        .await
+        .map_err(|e| format!("send legacy AttachStart: {e}"))?;
+
+        match tokio::time::timeout(Duration::from_secs(2), IpcFrame::read_from(stream)).await {
+            Ok(Ok(Some(IpcFrame::Wire(WireFrame::Attached(_))))) => Ok((1, None)),
+            _ => Err("timed out waiting for legacy host Attached on open".into()),
         }
     }
 }
@@ -1713,5 +1803,105 @@ mod tests {
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_v2_open_binds_stable_candidate_id_for_first_make_before_break_reconnect() {
+        use meshharbor_node_core::pty_resume::ReplayKind;
+        use meshharbor_remote_control::stream_v2::{
+            AttachmentEpoch, AttachmentFence, CandidateAction, StreamRole,
+        };
+
+        let sid = SessionId::generate();
+        let server_nonce = [0x11u8; 32];
+        let client_nonce = [0x22u8; 32];
+        let server_proof = [0x33u8; 32];
+
+        let (mut daemon_io, mut host_io) = tokio::io::duplex(16 * 1024);
+
+        // Simulated v2 ssh-pty-host using real AttachmentFence.
+        let host_task = tokio::spawn(async move {
+            let mut fence = AttachmentFence::new();
+            // 1. Expect Hello + Attach + IPC_V2_ATTACH_START (NOT legacy AttachStart!).
+            let f1 = IpcFrame::read_from(&mut host_io).await.unwrap().unwrap();
+            assert!(matches!(f1, IpcFrame::Wire(WireFrame::Hello(_))));
+            let f2 = IpcFrame::read_from(&mut host_io).await.unwrap().unwrap();
+            assert!(matches!(f2, IpcFrame::Wire(WireFrame::Attach(_))));
+            let (ty, body) = read_raw_frame(&mut host_io).await.unwrap().unwrap();
+            assert_eq!(
+                ty, IPC_V2_ATTACH_START,
+                "fresh v2 Open MUST use IPC_V2_ATTACH_START, never legacy synthetic candidate"
+            );
+            let req: AttachStartV2 = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req.role, AttachRole::Controller);
+            assert_eq!(req.epoch, 1);
+
+            let act = fence
+                .stage_candidate(
+                    req.candidate_id,
+                    AttachmentEpoch::new(req.epoch),
+                    StreamRole::Active,
+                )
+                .expect("fresh v2 Open stages cleanly");
+            assert!(matches!(act, CandidateAction::FreshStaged { .. }));
+            let promoted = fence.promote_candidate(req.candidate_id).unwrap();
+            assert_eq!(promoted.value(), 1);
+
+            let attached = AttachedV2Host {
+                server_proof,
+                replay: ReplayKind::Bytes,
+                replay_base_seq: 0,
+                s2c_head: 0,
+                gap_bytes: 0,
+                c2s_acked: 0,
+                epoch: promoted.value(),
+                role: AttachRole::Controller,
+            };
+            write_raw_frame(
+                &mut host_io,
+                IPC_V2_ATTACHED,
+                &serde_json::to_vec(&attached).unwrap(),
+            )
+            .await
+            .unwrap();
+            (fence, req.candidate_id)
+        });
+
+        let (bound_epoch, bound_candidate) = attach_fresh_v2_on_host(
+            &mut daemon_io,
+            true,
+            sid,
+            server_nonce,
+            client_nonce,
+            100,
+            30,
+            1000,
+            600,
+            true,
+            server_proof,
+        )
+        .await
+        .expect("fresh v2 attach succeeds");
+
+        let (mut fence, host_cand) = host_task.await.unwrap();
+        assert_eq!(bound_epoch, 1);
+        let client_cand = bound_candidate.expect("OpenedV2 must carry bound candidate_id");
+        assert_eq!(client_cand, host_cand);
+
+        // Now simulate the client's FIRST make-before-break suspect reconnect while
+        // the initial Open controller is still active on the host!
+        let mbb_act = fence
+            .stage_candidate(
+                client_cand,
+                AttachmentEpoch::new(bound_epoch + 1),
+                StreamRole::Active,
+            )
+            .expect("first make-before-break reconnect with Returned OpenedV2 candidate_id MUST NOT fail Busy");
+        assert!(
+            matches!(mbb_act, CandidateAction::SameOwnerStaged { .. }),
+            "expected SameOwnerStaged without self-supersession, got {mbb_act:?}"
+        );
+        let new_epoch = fence.promote_candidate(client_cand).unwrap();
+        assert_eq!(new_epoch.value(), 2);
     }
 }

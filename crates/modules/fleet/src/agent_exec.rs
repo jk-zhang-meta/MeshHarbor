@@ -1272,6 +1272,44 @@ pub async fn cancel_for_origin(
     Ok(true)
 }
 
+/// Authorize a device-originated `rc:rpc.cancel` against the origin device's
+/// `owner_user_id`, `can_originate` policy, `EXEC_DEVICE` permission, and
+/// target `Capability::Exec` grant before dispatching cancellation.
+pub async fn authorize_and_cancel_from_origin(
+    state: &FleetState,
+    origin: &meshharbor_remote_control::models::Agent,
+    target: &meshharbor_remote_control::models::Agent,
+    request_id: &str,
+) -> Result<bool, String> {
+    if !origin.exec_policy.can_originate {
+        return Err("origin device is not authorized to originate Fleet RPCs".to_string());
+    }
+    let Some(target_id) = target.id else {
+        return Err("target agent missing id".to_string());
+    };
+    require_permission(
+        state,
+        target.tenant_id,
+        origin.owner_user_id,
+        permissions::EXEC_DEVICE,
+        "EXEC_DEVICE",
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    grants::require(
+        &state.core,
+        target.tenant_id,
+        origin.owner_user_id,
+        target_id,
+        Capability::Exec,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    cancel_for_origin(state, target.tenant_id, target_id, request_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// `POST /api/tenant/{tenant_id}/agent/{agent_id}/exec/{request_id}/cancel`
 pub async fn cancel(
     State(state): State<FleetState>,

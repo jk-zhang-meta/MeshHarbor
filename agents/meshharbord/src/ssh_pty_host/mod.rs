@@ -534,10 +534,22 @@ enum TerminationPhase {
 enum StdinOp {
     Data {
         conn_id: u64,
+        c2s_gen: u64,
         upto: u64,
         bytes: Vec<u8>,
     },
+    /// FIFO barrier signalling that all preceding `StdinOp::Data` writes have
+    /// finished writing to the PTY and emitted their `StdinAck` events.
+    DrainBarrier,
     Eof,
+}
+
+#[cfg(feature = "ssh-server")]
+struct PendingControllerAttach {
+    conn_id: u64,
+    req: AttachStartV2,
+    v2_reply: bool,
+    deadline: tokio::time::Instant,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -563,8 +575,9 @@ struct ConnHandle {
 enum InternalEvent {
     PtyOutput(Vec<u8>),
     PtyExited(ExitStatusInfo),
-    StdinAck { conn_id: u64, upto: u64 },
-    StdinWriteFailed { conn_id: u64 },
+    StdinAck { conn_id: u64, c2s_gen: u64, upto: u64 },
+    StdinWriteFailed { conn_id: u64, c2s_gen: u64 },
+    StdinDrainComplete,
     StdinWriterClosed,
     ConnDropped(u64),
     ClientFrame { conn_id: u64, frame: IpcFrame },
@@ -594,6 +607,13 @@ struct HostCore {
     vt: VtV2TerminalEngine,
     flood_coalescer: OutputFloodCoalescer,
     c2s: C2sWriteTracker,
+    /// Monotonic generation bumped whenever unconfirmed in-flight c2s writes are
+    /// rolled back on controller takeover/switch so stale late `StdinAck`s from
+    /// an abandoned generation can never corrupt the new controller's offset.
+    c2s_gen: u64,
+    /// Controller attach parked briefly while draining in-flight PTY stdin writes
+    /// before publishing `c2s_acked` to the incoming controller.
+    pending_controller_attach: Option<PendingControllerAttach>,
     /// Highest contiguous c2s byte offset accepted into host tracker / spillover.
     received_offset: u64,
     /// Highest c2s byte offset handed to the PTY writer task.
@@ -720,6 +740,8 @@ impl HostCore {
             vt: VtV2TerminalEngine::new(80, 24, 1000),
             flood_coalescer: OutputFloodCoalescer::default_30hz(),
             c2s: C2sWriteTracker::new(),
+            c2s_gen: 0,
+            pending_controller_attach: None,
             received_offset: 0,
             queued_offset: 0,
             written_offset: 0,
@@ -1117,16 +1139,28 @@ impl HostCore {
         tokio::spawn(async move {
             while let Some(op) = stdin_rx.recv().await {
                 match op {
-                    StdinOp::Data { conn_id: cid, upto, bytes } => {
+                    StdinOp::Data {
+                        conn_id: cid,
+                        c2s_gen,
+                        upto,
+                        bytes,
+                    } => {
                         if !bytes.is_empty() && write_handle.write_all(&bytes).await.is_err() {
                             let _ = ack_tx
-                                .send(InternalEvent::StdinWriteFailed { conn_id: cid })
+                                .send(InternalEvent::StdinWriteFailed { conn_id: cid, c2s_gen })
                                 .await;
                             break;
                         }
                         let _ = ack_tx
-                            .send(InternalEvent::StdinAck { conn_id: cid, upto })
+                            .send(InternalEvent::StdinAck {
+                                conn_id: cid,
+                                c2s_gen,
+                                upto,
+                            })
                             .await;
+                    }
+                    StdinOp::DrainBarrier => {
+                        let _ = ack_tx.send(InternalEvent::StdinDrainComplete).await;
                     }
                     StdinOp::Eof => {
                         break;
@@ -1292,32 +1326,142 @@ impl HostCore {
         self.send_to_conn(conn_id, IpcFrame::Spawned(SpawnedFrame { child_pid: pid }));
     }
 
-    fn handle_attach(&mut self, conn_id: u64, req: AttachStartFrame) {
+    fn make_legacy_attach_v2(&self, conn_id: u64, req: AttachStartFrame) -> AttachStartV2 {
         let mut legacy_cand = [0xAAu8; 16];
         legacy_cand[8..16].copy_from_slice(&conn_id.to_be_bytes());
         let next_epoch = self.fence.current_epoch().next().value();
         let auth_px = self.conn_auth.get(&conn_id).copied().unwrap_or_default();
-        self.handle_attach_inner(
-            conn_id,
-            AttachStartV2 {
-                role: AttachRole::Takeover,
-                epoch: next_epoch,
-                candidate_id: legacy_cand,
-                last_rx: req.last_rx,
-                c2s_next_client: req.c2s_next_client,
-                cols: req.cols,
-                rows: req.rows,
-                xpixel: auth_px.xpixel,
-                ypixel: auth_px.ypixel,
-                snapshot_allowed: req.snapshot_allowed,
-                server_proof: req.server_proof,
-            },
-            false,
-        );
+        AttachStartV2 {
+            role: AttachRole::Takeover,
+            epoch: next_epoch,
+            candidate_id: legacy_cand,
+            last_rx: req.last_rx,
+            c2s_next_client: req.c2s_next_client,
+            cols: req.cols,
+            rows: req.rows,
+            xpixel: auth_px.xpixel,
+            ypixel: auth_px.ypixel,
+            snapshot_allowed: req.snapshot_allowed,
+            server_proof: req.server_proof,
+        }
+    }
+
+    fn handle_attach(&mut self, conn_id: u64, req: AttachStartFrame) {
+        let req_v2 = self.make_legacy_attach_v2(conn_id, req);
+        self.handle_attach_inner(conn_id, req_v2, false);
     }
 
     fn handle_attach_v2(&mut self, conn_id: u64, req: AttachStartV2) {
         self.handle_attach_inner(conn_id, req, true);
+    }
+
+    fn has_unconfirmed_stdin(&self) -> bool {
+        self.c2s.in_flight_end() > self.c2s.written_offset()
+    }
+
+    fn verify_conn_proof_peek(&self, conn_id: u64, server_proof: &[u8; 32]) -> bool {
+        let Some(auth) = self.conn_auth.get(&conn_id) else {
+            return false;
+        };
+        match (
+            self.resume_secret.as_deref(),
+            auth.server_nonce,
+            auth.client_nonce,
+        ) {
+            (Some(secret), Some(server_nonce), Some(client_nonce)) => verify_server_proof(
+                secret,
+                &self.descriptor.sid,
+                &client_nonce,
+                &server_nonce,
+                server_proof,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Park an authenticated non-watcher controller attach briefly if in-flight
+    /// PTY stdin writes are draining, so `c2s_acked` reflects the exact drained
+    /// `written_offset` before publishing `Attached` / `AttachedV2` to the new
+    /// controller!
+    fn schedule_or_handle_attach(&mut self, conn_id: u64, req: AttachStartV2, v2_reply: bool) {
+        if req.role != AttachRole::Watch
+            && self.stdin_tx.is_some()
+            && self.has_unconfirmed_stdin()
+            && self.verify_conn_proof_peek(conn_id, &req.server_proof)
+        {
+            self.pending_stdin.clear();
+            if self.pending_controller_attach.is_some() {
+                self.complete_pending_controller_attach();
+            }
+            if self.has_unconfirmed_stdin() {
+                if let Some(tx) = &self.stdin_tx {
+                    let _ = tx.try_send(StdinOp::DrainBarrier);
+                }
+                self.pending_controller_attach = Some(PendingControllerAttach {
+                    conn_id,
+                    req,
+                    v2_reply,
+                    deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+                });
+                return;
+            }
+        }
+        self.handle_attach_inner(conn_id, req, v2_reply);
+    }
+
+    fn complete_pending_controller_attach(&mut self) {
+        if let Some(pending) = self.pending_controller_attach.take() {
+            if self.conns.contains_key(&pending.conn_id) {
+                self.handle_attach_inner(pending.conn_id, pending.req, pending.v2_reply);
+            }
+        }
+    }
+
+    fn apply_stdin_ack(&mut self, conn_id: u64, c2s_gen: u64, upto: u64) {
+        if c2s_gen != self.c2s_gen {
+            return;
+        }
+        let confirmed = self.c2s.confirm_written(upto);
+        self.written_offset = confirmed;
+        self.send_to_active(IpcFrame::Wire(WireFrame::Ack {
+            stream: STREAM_STDIN,
+            upto: self.written_offset,
+        }));
+        if !self.is_active_conn(conn_id) {
+            self.send_to_conn(
+                conn_id,
+                IpcFrame::Wire(WireFrame::Ack {
+                    stream: STREAM_STDIN,
+                    upto: self.written_offset,
+                }),
+            );
+        }
+        if self.pending_controller_attach.is_some() {
+            if !self.has_unconfirmed_stdin() {
+                self.complete_pending_controller_attach();
+            }
+        } else {
+            self.drain_pending_stdin();
+        }
+    }
+
+    fn apply_stdin_write_failed(&mut self, conn_id: u64, c2s_gen: u64) {
+        if c2s_gen != self.c2s_gen {
+            return;
+        }
+        self.c2s.rollback_unwritten();
+        self.queued_offset = self.c2s.written_offset();
+        self.received_offset = self.c2s.written_offset();
+        self.send_to_conn(
+            conn_id,
+            IpcFrame::Wire(WireFrame::Ack {
+                stream: STREAM_STDIN,
+                upto: self.c2s.written_offset(),
+            }),
+        );
+        if self.pending_controller_attach.is_some() {
+            self.complete_pending_controller_attach();
+        }
     }
 
     fn handle_attach_inner(&mut self, conn_id: u64, req: AttachStartV2, v2_reply: bool) {
@@ -1452,6 +1596,19 @@ impl HostCore {
         } else {
             req.last_rx.max(self.ring.base_offset())
         };
+        // On controller switch / takeover, clear unsubmitted spillover from the
+        // previous controller and align dedup `in_flight_end` strictly to the
+        // exact committed `written_offset` BEFORE publishing `c2s_acked` so the
+        // new controller's first command (e.g. `echo\n`) can NEVER be sliced!
+        if !is_watcher {
+            self.pending_stdin.clear();
+            if self.c2s.in_flight_end() > self.c2s.written_offset() {
+                self.c2s.rollback_unwritten();
+                self.queued_offset = self.c2s.written_offset();
+                self.received_offset = self.c2s.written_offset();
+                self.c2s_gen = self.c2s_gen.wrapping_add(1);
+            }
+        }
         let c2s_acked = self.c2s.written_offset();
 
         let attached_send_ok = if v2_reply {
@@ -1605,7 +1762,7 @@ impl HostCore {
                 st.ypixel = a.ypixel;
             }
             WireFrame::Data { stream, seq, bytes } if stream == STREAM_STDIN && is_active => {
-                if self.stdin_eof {
+                if self.stdin_eof || self.pending_controller_attach.is_some() {
                     self.send_to_conn(
                         conn_id,
                         IpcFrame::Wire(WireFrame::Ack {
@@ -1635,6 +1792,7 @@ impl HostCore {
                         } else {
                             permit.send(StdinOp::Data {
                                 conn_id,
+                                c2s_gen: self.c2s_gen,
                                 upto,
                                 bytes: fresh,
                             });
@@ -1763,6 +1921,7 @@ impl HostCore {
             } else {
                 permit.send(StdinOp::Data {
                     conn_id: cid,
+                    c2s_gen: self.c2s_gen,
                     upto,
                     bytes: fresh,
                 });
@@ -1995,7 +2154,16 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
 
     loop {
         let is_flooding = core.flood_coalescer.is_flooding();
+        let pending_attach_deadline = core.pending_controller_attach.as_ref().map(|p| p.deadline);
         tokio::select! {
+            _ = async {
+                match pending_attach_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pending_attach_deadline.is_some() => {
+                core.complete_pending_controller_attach();
+            }
             Some((conn_id, out_tx, reader_cancel)) = new_conn_rx.recv() => {
                 core.orphan_since = None;
                 let hello = core.make_hello();
@@ -2038,48 +2206,42 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                             break;
                         }
                     }
-                    InternalEvent::StdinAck { conn_id, upto } => {
+                    InternalEvent::StdinAck {
+                        conn_id,
+                        c2s_gen,
+                        upto,
+                    } => {
                         // Advance `c2s_acked` STRICTLY AFTER PTY write_all succeeds!
-                        let confirmed = core.c2s.confirm_written(upto);
-                        core.written_offset = confirmed;
-                        core.send_to_active(IpcFrame::Wire(WireFrame::Ack {
-                            stream: STREAM_STDIN,
-                            upto: core.written_offset,
-                        }));
-                        if !core.is_active_conn(conn_id) {
-                            core.send_to_conn(
-                                conn_id,
-                                IpcFrame::Wire(WireFrame::Ack {
-                                    stream: STREAM_STDIN,
-                                    upto: core.written_offset,
-                                }),
-                            );
-                        }
-                        core.drain_pending_stdin();
+                        core.apply_stdin_ack(conn_id, c2s_gen, upto);
                     }
-                    InternalEvent::StdinWriteFailed { conn_id } => {
+                    InternalEvent::StdinWriteFailed { conn_id, c2s_gen } => {
                         // Roll back unconfirmed in-flight bytes so client retransmits
                         // starting at `written_offset` are never lost!
-                        core.c2s.rollback_unwritten();
-                        core.queued_offset = core.c2s.written_offset();
-                        core.send_to_conn(
-                            conn_id,
-                            IpcFrame::Wire(WireFrame::Ack {
-                                stream: STREAM_STDIN,
-                                upto: core.c2s.written_offset(),
-                            }),
-                        );
+                        core.apply_stdin_write_failed(conn_id, c2s_gen);
+                    }
+                    InternalEvent::StdinDrainComplete => {
+                        core.complete_pending_controller_attach();
                     }
                     InternalEvent::StdinWriterClosed => {
                         core.c2s.rollback_unwritten();
                         core.queued_offset = core.c2s.written_offset();
+                        core.received_offset = core.c2s.written_offset();
+                        core.c2s_gen = core.c2s_gen.wrapping_add(1);
                         core.stdin_tx = None;
                         core.pending_stdin.clear();
+                        core.complete_pending_controller_attach();
                     }
                     InternalEvent::ConnDropped(conn_id) => {
                         core.conn_auth.remove(&conn_id);
                         core.watchers.remove(&conn_id);
                         core.conns.remove(&conn_id);
+                        if core
+                            .pending_controller_attach
+                            .as_ref()
+                            .is_some_and(|p| p.conn_id == conn_id)
+                        {
+                            core.pending_controller_attach = None;
+                        }
                         if core
                             .active_attach
                             .as_ref()
@@ -2123,7 +2285,8 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 }
                             }
                             IpcFrame::AttachStart(req) => {
-                                core.handle_attach(conn_id, req);
+                                let req_v2 = core.make_legacy_attach_v2(conn_id, req);
+                                core.schedule_or_handle_attach(conn_id, req_v2, false);
                             }
                             IpcFrame::Wire(wf) => {
                                 let should_exit = core.handle_wire(conn_id, wf);
@@ -2142,7 +2305,7 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         match frame_type {
                             IPC_V2_ATTACH_START => {
                                 if let Ok(req) = serde_json::from_slice::<AttachStartV2>(&body) {
-                                    core.handle_attach_v2(conn_id, req);
+                                    core.schedule_or_handle_attach(conn_id, req, true);
                                 }
                             }
                             IPC_V2_QUERY_STATE => {
@@ -3188,5 +3351,261 @@ mod tests {
                 reason: "windows_job_breakaway_failed".into()
             }
         );
+    }
+
+    #[test]
+    fn takeover_with_unconfirmed_stdin_bytes_never_slices_new_controller_echo() {
+        let secret = [0x71u8; 32];
+        let mut core = make_test_core(secret);
+        let cand_a = [0x1Au8; 16];
+        let cand_b = [0x2Bu8; 16];
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(16);
+        core.stdin_tx = Some(stdin_tx);
+
+        let prep_attach = |core: &mut HostCore,
+                           conn_id: u64,
+                           role: AttachRole,
+                           epoch: u64,
+                           cand: [u8; 16]| {
+            let s_nonce = [conn_id as u8; 32];
+            let c_nonce = [(conn_id as u8).wrapping_add(77); 32];
+            core.handle_wire(
+                conn_id,
+                WireFrame::Hello(HelloFrame {
+                    proto_max: PROTO_VERSION,
+                    server_nonce: s_nonce,
+                    caps: vec![],
+                }),
+            );
+            core.handle_wire(
+                conn_id,
+                WireFrame::Attach(AttachFrame {
+                    session_id: core.descriptor.sid,
+                    client_nonce: c_nonce,
+                    proof: [0u8; 32],
+                    last_rx: 0,
+                    last_rx_stderr: 0,
+                    c2s_next: 0,
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                }),
+            );
+            let proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+            AttachStartV2 {
+                role,
+                epoch,
+                candidate_id: cand,
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+                snapshot_allowed: false,
+                server_proof: proof,
+            }
+        };
+
+        // 1. Controller 1 attaches on conn 1 at epoch 1.
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        let req1 = prep_attach(&mut core, 1, AttachRole::Controller, 1, cand_a);
+        core.handle_attach_v2(1, req1);
+        while rx1.try_recv().is_ok() {}
+
+        // 2. Controller 1 writes 3 unconfirmed bytes ("abc") — NOT yet confirmed by StdinAck!
+        assert!(!core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 0,
+                bytes: b"abc".to_vec(),
+            },
+        ));
+        assert_eq!(core.c2s.in_flight_end(), 3);
+        assert_eq!(core.c2s.written_offset(), 0);
+        let stale_gen = match stdin_rx.try_recv().unwrap() {
+            StdinOp::Data {
+                c2s_gen,
+                upto,
+                bytes,
+                ..
+            } => {
+                assert_eq!(upto, 3);
+                assert_eq!(bytes, b"abc");
+                c2s_gen
+            }
+            _ => panic!("expected StdinOp::Data"),
+        };
+
+        // 3. Controller 2 takes over while those 3 bytes remain unconfirmed!
+        let (mut rx2, _c2) = insert_conn(&mut core, 2);
+        let req2 = prep_attach(&mut core, 2, AttachRole::Takeover, 2, cand_b);
+        core.handle_attach_v2(2, req2);
+        let attached_v2: AttachedV2Host = match rx2.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_V2_ATTACHED, body) => serde_json::from_slice(&body).unwrap(),
+            other => panic!("expected AttachedV2Host, got {:?}", std::mem::discriminant(&other)),
+        };
+        assert_eq!(attached_v2.c2s_acked, 0);
+        assert_eq!(
+            core.c2s.in_flight_end(),
+            attached_v2.c2s_acked,
+            "dedup offset must equal published c2s_acked after takeover"
+        );
+
+        // Late stale StdinAck from gen 0 MUST be ignored and not corrupt controller 2's offsets!
+        core.apply_stdin_ack(1, stale_gen, 3);
+        assert_eq!(core.c2s.written_offset(), 0);
+        assert_eq!(core.c2s.in_flight_end(), 0);
+
+        // 4. Controller 2 rebases to c2s_acked (0) and writes `echo\n` -> MUST land 100% intact (NOT `o\n`)!
+        assert!(!core.handle_wire(
+            2,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: attached_v2.c2s_acked,
+                bytes: b"echo\n".to_vec(),
+            },
+        ));
+        match stdin_rx.try_recv().unwrap() {
+            StdinOp::Data {
+                conn_id,
+                c2s_gen,
+                upto,
+                bytes,
+            } => {
+                assert_eq!(conn_id, 2);
+                assert_ne!(c2s_gen, stale_gen);
+                assert_eq!(upto, 5);
+                assert_eq!(
+                    bytes, b"echo\n",
+                    "full `echo\\n` must land intact, never sliced to `o\\n`"
+                );
+            }
+            _ => panic!("expected StdinOp::Data for controller 2"),
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_drains_in_flight_stdin_before_publishing_new_controller_offset() {
+        let secret = [0x72u8; 32];
+        let mut core = make_test_core(secret);
+        let cand_a = [0x3Au8; 16];
+        let cand_b = [0x4Bu8; 16];
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel(16);
+        core.stdin_tx = Some(stdin_tx);
+
+        let prep_attach = |core: &mut HostCore,
+                           conn_id: u64,
+                           role: AttachRole,
+                           epoch: u64,
+                           cand: [u8; 16]| {
+            let s_nonce = [conn_id as u8; 32];
+            let c_nonce = [(conn_id as u8).wrapping_add(88); 32];
+            core.handle_wire(
+                conn_id,
+                WireFrame::Hello(HelloFrame {
+                    proto_max: PROTO_VERSION,
+                    server_nonce: s_nonce,
+                    caps: vec![],
+                }),
+            );
+            core.handle_wire(
+                conn_id,
+                WireFrame::Attach(AttachFrame {
+                    session_id: core.descriptor.sid,
+                    client_nonce: c_nonce,
+                    proof: [0u8; 32],
+                    last_rx: 0,
+                    last_rx_stderr: 0,
+                    c2s_next: 0,
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                }),
+            );
+            let proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+            AttachStartV2 {
+                role,
+                epoch,
+                candidate_id: cand,
+                last_rx: 0,
+                c2s_next_client: 0,
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+                snapshot_allowed: false,
+                server_proof: proof,
+            }
+        };
+
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        let req1 = prep_attach(&mut core, 1, AttachRole::Controller, 1, cand_a);
+        core.schedule_or_handle_attach(1, req1, true);
+        while rx1.try_recv().is_ok() {}
+
+        // Controller 1 writes 3 bytes now in flight.
+        assert!(!core.handle_wire(
+            1,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: 0,
+                bytes: b"xyz".to_vec(),
+            },
+        ));
+        let (gen1, upto1) = match stdin_rx.try_recv().unwrap() {
+            StdinOp::Data {
+                c2s_gen,
+                upto,
+                bytes,
+                ..
+            } => {
+                assert_eq!(bytes, b"xyz");
+                (c2s_gen, upto)
+            }
+            _ => panic!("expected StdinOp::Data"),
+        };
+
+        // Controller 2 requests Takeover while those 3 bytes are draining -> parks and queues DrainBarrier!
+        let (mut rx2, _c2) = insert_conn(&mut core, 2);
+        let req2 = prep_attach(&mut core, 2, AttachRole::Takeover, 2, cand_b);
+        core.schedule_or_handle_attach(2, req2, true);
+        assert!(core.pending_controller_attach.is_some());
+        assert!(
+            rx2.try_recv().is_err(),
+            "AttachedV2 must NOT be published until in-flight writes finish draining"
+        );
+        assert!(matches!(stdin_rx.try_recv().unwrap(), StdinOp::DrainBarrier));
+
+        // Once writer finishes those 3 bytes and emits StdinAck, Takeover completes with c2s_acked == 3!
+        core.apply_stdin_ack(1, gen1, upto1);
+        assert!(core.pending_controller_attach.is_none());
+        let attached_v2: AttachedV2Host = match rx2.try_recv().unwrap() {
+            OutboundIpc::Raw(IPC_V2_ATTACHED, body) => serde_json::from_slice(&body).unwrap(),
+            other => panic!("expected AttachedV2Host, got {:?}", std::mem::discriminant(&other)),
+        };
+        assert_eq!(attached_v2.c2s_acked, 3);
+
+        // Controller 2 rebases to 3 and writes `echo\n` -> full 5 bytes arrive intact!
+        assert!(!core.handle_wire(
+            2,
+            WireFrame::Data {
+                stream: STREAM_STDIN,
+                seq: attached_v2.c2s_acked,
+                bytes: b"echo\n".to_vec(),
+            },
+        ));
+        match stdin_rx.try_recv().unwrap() {
+            StdinOp::Data { bytes, upto, .. } => {
+                assert_eq!(bytes, b"echo\n");
+                assert_eq!(upto, 8);
+            }
+            _ => panic!("expected StdinOp::Data"),
+        }
     }
 }
