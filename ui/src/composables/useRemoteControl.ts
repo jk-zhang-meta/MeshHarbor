@@ -2,6 +2,12 @@
 // Copyright (C) 2026 G ROX EOOD
 import { appRoutePath } from '@/utils/deployment'
 import { defaultStunServers } from '@/utils/stun'
+import {
+  AdaptiveStripePacer,
+  computeSafeChunkSlice,
+  createTransferCheckpointStore,
+  tryOpenOpfsStreamingSink,
+} from '@/utils/rcFileTransferResilience'
 import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef } from 'vue'
 import { useWsStore } from '@/stores/ws'
 import { api } from '@/api/client'
@@ -11956,7 +11962,7 @@ export function useRemoteControl(
       if (entry.channel && entry.channel !== closedCh) continue
       entry.channel = undefined
       const rowId = entry.transferRowId || id
-      if (entry.kind === 'upload' && !entry.copyDestination && supportsResume.value) {
+      if (entry.kind === 'upload' && supportsResume.value) {
         entry.status = 'pending-resume'
         patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
         entry.onDcClosed?.()
@@ -11970,7 +11976,7 @@ export function useRemoteControl(
         entry.onDcClosed?.()
         continue
       }
-      if (entry.kind === 'download' && entry.copySize === undefined && supportsResume.value && entry.onDcClosed) {
+      if (entry.kind === 'download' && supportsResume.value && entry.onDcClosed) {
         entry.status = 'pending-resume'
         patchTransfer(rowId, { status: 'reconnecting', error: 'waiting for reconnect' })
         entry.onDcClosed()
@@ -16831,19 +16837,20 @@ export function useRemoteControl(
         }
 
         let attemptSent = 0
+        const rcCheckpoints = createTransferCheckpointStore()
         try {
           return await new Promise<ChildUploadHandle>((resolveStripe, rejectStripe) => {
-            const UPLOAD_STRIPE_PACE_BYTES_PER_SEC = 2 * 1024 * 1024
-            const UPLOAD_STRIPE_BURST_BYTES = 32 * 1024
-            const UPLOAD_STRIPE_BUFFERED_HIGH_BYTES = 64 * 1024
+            // Adaptive credit/RTT-driven stripe pacing (8 MiB/s initial, scales up to 64 MiB/s
+            // on healthy links, backs off to 1 MiB/s on receiver window halving or SCTP pressure).
+            const UPLOAD_STRIPE_BUFFERED_HIGH_BYTES = 256 * 1024
+            const pacer = new AdaptiveStripePacer(performance.now())
             let settled = false
             let stripeSent = 0
             let allowedBytes = 0
             let chunkBytes = 16 * 1024
             let eofSent = false
             let pumping = false
-            let paceTokens = UPLOAD_STRIPE_BURST_BYTES
-            let lastPaceRefillMs = performance.now()
+            let lastCheckpointBytes = 0
 
             let offerSent = false
             const pendingLocalIce: RTCIceCandidateInit[] = []
@@ -16936,25 +16943,16 @@ export function useRemoteControl(
                   const remainingInStripe = length - stripeSent
                   const step = Math.min(chunkBytes, remainingInCredit, remainingInStripe)
                   if (step <= 0) break
-                  const nowMs = performance.now()
-                  const elapsedMs = Math.max(0, nowMs - lastPaceRefillMs)
-                  lastPaceRefillMs = nowMs
-                  paceTokens = Math.min(
-                    UPLOAD_STRIPE_BURST_BYTES,
-                    paceTokens + (elapsedMs * UPLOAD_STRIPE_PACE_BYTES_PER_SEC) / 1000,
-                  )
-                  if (paceTokens < step) {
-                    const waitMs = Math.max(
-                      2,
-                      Math.ceil(((step - paceTokens) * 1000) / UPLOAD_STRIPE_PACE_BYTES_PER_SEC),
-                    )
+                  const waitMs = pacer.tryConsume(step, performance.now())
+                  if (waitMs > 0) {
                     await new Promise<void>((r) => setTimeout(r, waitMs))
                     if (settled || eofSent) break
                     continue
                   }
-                  paceTokens -= step
-                  const sliceStart = offset + stripeSent
-                  const chunkBuf = await file.slice(sliceStart, sliceStart + step).arrayBuffer()
+                  const sliceBounds = computeSafeChunkSlice(totalSize, offset + stripeSent, step)
+                  const chunkBuf = await file
+                    .slice(sliceBounds.start, sliceBounds.end)
+                    .arrayBuffer()
                   if (settled) return
                   filesDc.send(chunkBuf)
                   stripeSent += chunkBuf.byteLength
@@ -16965,6 +16963,21 @@ export function useRemoteControl(
                     regEntry.bytesAcked = Math.min(totalSize, totalSent)
                   }
                   patchTransfer(id, { status: 'running', bytes: Math.min(totalSize, totalSent) })
+                  if (stripeSent - lastCheckpointBytes >= 1024 * 1024 || stripeSent === length) {
+                    lastCheckpointBytes = stripeSent
+                    void rcCheckpoints.save({
+                      transferId: id,
+                      direction: 'upload',
+                      agentId,
+                      path: destPath ?? '',
+                      name: file.name,
+                      totalSize,
+                      sha256,
+                      bytesCompleted: Math.min(totalSize, totalSent),
+                      stripeOffsets: { [idx]: stripeSent },
+                      updatedAtMs: Date.now(),
+                    })
+                  }
                 }
                 if (!settled && !eofSent && stripeSent === length) {
                   eofSent = true
@@ -17021,6 +17034,7 @@ export function useRemoteControl(
                 acked_bytes?: number
                 credit_bytes?: number
                 chunk_bytes?: number
+                window_halvings?: number
                 bytes?: number
                 path?: string
                 sha256?: string
@@ -17057,9 +17071,25 @@ export function useRemoteControl(
                 }
                 const acked = typeof msg.acked_bytes === 'number' ? msg.acked_bytes : 0
                 const credit = typeof msg.credit_bytes === 'number' ? msg.credit_bytes : 0
+                const halvings =
+                  typeof msg.window_halvings === 'number' ? msg.window_halvings : 0
                 if (typeof msg.chunk_bytes === 'number' && msg.chunk_bytes > 0) {
                   chunkBytes = msg.chunk_bytes
                 }
+                // Honor receiver-verified resumed stripe offset across X14 WebRTC reconnects
+                // so already-written bytes are never re-sent!
+                if (acked > stripeSent && acked <= length) {
+                  const skipped = acked - stripeSent
+                  stripeSent = acked
+                  attemptSent = Math.max(attemptSent, stripeSent)
+                  totalSent += skipped
+                  patchTransfer(id, { status: 'running', bytes: Math.min(totalSize, totalSent) })
+                }
+                pacer.onCreditReplenish(
+                  halvings,
+                  filesDc.bufferedAmount ?? 0,
+                  UPLOAD_STRIPE_BUFFERED_HIGH_BYTES,
+                )
                 const nextAllowed = Math.min(length, acked + credit)
                 if (nextAllowed > allowedBytes) {
                   allowedBytes = nextAllowed
@@ -18390,7 +18420,15 @@ export function useRemoteControl(
         throw e instanceof Error ? e : new Error(String(e))
       }
     } else {
-      saveMode = 'blob'
+      // Fall back to disk-backed OPFS streaming sink when available (Firefox / Safari 17+)
+      // so >2 GiB downloads stream safely with O(1) RAM before falling back to Blob!
+      const opfsWritable = await tryOpenOpfsStreamingSink(id, fallbackName)
+      if (opfsWritable) {
+        writable = opfsWritable
+        saveMode = 'stream'
+      } else {
+        saveMode = 'blob'
+      }
     }
 
     const postPickerAgentId = lastConnectArgs?.agentId ?? agent?.value?.id ?? null

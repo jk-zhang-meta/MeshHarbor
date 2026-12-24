@@ -16,22 +16,310 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use meshharbor_id::ObjectId;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, error, info, warn};
 
 use crate::config::TunnelConfig;
 use crate::forward::{self, TransportPref};
 use crate::socks5;
 
-/// Per-agent loopback proxy registry: agent-id → the `127.0.0.1` port its
-/// Phase-1 SOCKS proxy listens on. Lazily populated on first CONNECT to an agent
-/// and reused thereafter.
-type ProxyPorts = Arc<Mutex<HashMap<ObjectId, u16>>>;
+/// Live per-agent loopback proxy entry managed atomically by [`ProxyPortRegistry`].
+struct LiveProxyEntry {
+    port: u16,
+    generation: u64,
+    alive: Arc<AtomicBool>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl LiveProxyEntry {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn abort(&self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(handle) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.abort();
+        }
+    }
+}
+
+/// RAII lease guard owned by each per-agent proxy task: guarantees that on
+/// exit, error, panic, or abort the agent's port entry is atomically removed
+/// from [`ProxyPortRegistry`] (generation-fenced so a stale task can never
+/// evict a newer replacement).
+pub(crate) struct PortLeaseGuard {
+    registry: Arc<ProxyPortRegistry>,
+    agent_id: ObjectId,
+    generation: u64,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for PortLeaseGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.registry
+            .remove_if_generation(self.agent_id, self.generation);
+    }
+}
+
+/// RAII rollback guard active only while a per-agent proxy is starting and
+/// awaiting bind-liveness verification. If setup fails or the caller is
+/// dropped/cancelled mid-init, the spawned task is aborted and the failed slot
+/// is removed atomically — leaving zero zombie listeners or half-open entries.
+struct SpawnSetupGuard {
+    registry: Arc<ProxyPortRegistry>,
+    agent_id: ObjectId,
+    cell: Arc<OnceCell<Arc<LiveProxyEntry>>>,
+    alive: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    armed: bool,
+}
+
+impl SpawnSetupGuard {
+    fn disarm(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.armed = false;
+        self.task.take()
+    }
+}
+
+impl Drop for SpawnSetupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.alive.store(false, Ordering::Release);
+            if let Some(handle) = self.task.take() {
+                handle.abort();
+            }
+            self.registry.remove_if_cell(self.agent_id, &self.cell);
+        }
+    }
+}
+
+/// RAII guard for the mesh daemon loop: aborts all spawned per-agent proxies
+/// and clears every port allocation atomically on exit, error, or Ctrl-C.
+struct MeshCleanupGuard {
+    registry: Arc<ProxyPortRegistry>,
+}
+
+impl MeshCleanupGuard {
+    fn new(registry: Arc<ProxyPortRegistry>) -> Self {
+        Self { registry }
+    }
+}
+
+impl Drop for MeshCleanupGuard {
+    fn drop(&mut self) {
+        self.registry.shutdown_all();
+    }
+}
+
+/// Atomic singleflight registry mapping each `agent_id` to its live loopback
+/// Phase-1 SOCKS proxy port.
+///
+/// Uses per-agent [`OnceCell`] initialization to eliminate the double-spawn
+/// race, verifies bind liveness before publishing, and binds every entry to an
+/// RAII [`PortLeaseGuard`] so exited/failed proxies never leave zombie ports.
+struct ProxyPortRegistry {
+    slots: std::sync::Mutex<HashMap<ObjectId, Arc<OnceCell<Arc<LiveProxyEntry>>>>>,
+    next_gen: AtomicU64,
+}
+
+impl ProxyPortRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: std::sync::Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+        })
+    }
+
+    fn remove_if_cell(&self, agent_id: ObjectId, cell: &Arc<OnceCell<Arc<LiveProxyEntry>>>) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots
+            .get(&agent_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, cell))
+        {
+            slots.remove(&agent_id);
+        }
+    }
+
+    fn remove_if_generation(&self, agent_id: ObjectId, generation: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = slots
+            .get(&agent_id)
+            .and_then(|c| c.get())
+            .is_some_and(|e| e.generation == generation);
+        if matches {
+            slots.remove(&agent_id);
+        }
+    }
+
+    /// Remove and abort `agent_id`'s entry if it still matches `generation`.
+    fn invalidate_generation(&self, agent_id: ObjectId, generation: u64) {
+        let removed = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = slots
+                .get(&agent_id)
+                .and_then(|c| c.get())
+                .is_some_and(|e| e.generation == generation);
+            if matches {
+                slots.remove(&agent_id)
+            } else {
+                None
+            }
+        };
+        if let Some(cell) = removed
+            && let Some(entry) = cell.get()
+        {
+            entry.abort();
+        }
+    }
+
+    /// Abort every tracked per-agent proxy task and clear all port allocations.
+    fn shutdown_all(&self) {
+        let drained: Vec<Arc<OnceCell<Arc<LiveProxyEntry>>>> = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.drain().map(|(_, c)| c).collect()
+        };
+        for cell in drained {
+            if let Some(entry) = cell.get() {
+                entry.abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_port(&self, agent_id: ObjectId) -> Option<u16> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .get(&agent_id)
+            .and_then(|c| c.get())
+            .filter(|e| e.is_alive())
+            .map(|e| e.port)
+    }
+
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Get the live `(port, generation)` for `agent_id`, atomically spawning
+    /// and verifying bind liveness at most once across concurrent callers.
+    async fn get_or_spawn_with<F, Fut>(
+        self: &Arc<Self>,
+        agent_id: ObjectId,
+        ready_timeout: std::time::Duration,
+        spawn_fn: F,
+    ) -> Result<(u16, u64)>
+    where
+        F: Fn(u16, PortLeaseGuard) -> Fut + Clone + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        for _attempt in 0..2 {
+            let cell = {
+                let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(slots.entry(agent_id).or_insert_with(|| Arc::new(OnceCell::new())))
+            };
+
+            let registry = Arc::clone(self);
+            let cell_for_init = Arc::clone(&cell);
+            let spawner = spawn_fn.clone();
+            let entry = cell
+                .get_or_try_init(|| async move {
+                    let probe = TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .context("probe free loopback port")?;
+                    let port = probe.local_addr()?.port();
+                    drop(probe);
+
+                    let generation = registry.next_gen.fetch_add(1, Ordering::Relaxed);
+                    let alive = Arc::new(AtomicBool::new(true));
+                    let lease = PortLeaseGuard {
+                        registry: Arc::clone(&registry),
+                        agent_id,
+                        generation,
+                        alive: Arc::clone(&alive),
+                    };
+                    let task = tokio::spawn(spawner(port, lease));
+                    let mut setup_guard = SpawnSetupGuard {
+                        registry: Arc::clone(&registry),
+                        agent_id,
+                        cell: Arc::clone(&cell_for_init),
+                        alive: Arc::clone(&alive),
+                        task: Some(task),
+                        armed: true,
+                    };
+
+                    // Verify listener bind liveness cleanly before publishing;
+                    // if the proxy died during setup, fail immediately and let
+                    // `setup_guard` roll back the slot atomically.
+                    verify_port_live(port, &alive, ready_timeout).await?;
+
+                    let handle = setup_guard.disarm();
+                    Ok::<Arc<LiveProxyEntry>, anyhow::Error>(Arc::new(LiveProxyEntry {
+                        port,
+                        generation,
+                        alive,
+                        task: std::sync::Mutex::new(handle),
+                    }))
+                })
+                .await;
+
+            match entry {
+                Ok(live) if live.is_alive() => return Ok((live.port, live.generation)),
+                Ok(stale) => {
+                    self.invalidate_generation(agent_id, stale.generation);
+                }
+                Err(e) => {
+                    self.remove_if_cell(agent_id, &cell);
+                    return Err(e);
+                }
+            }
+        }
+        bail!("per-agent proxy for {agent_id} exited immediately after spawn")
+    }
+}
+
+/// Per-agent loopback proxy registry: agent-id → live atomic proxy slot.
+type ProxyPorts = Arc<ProxyPortRegistry>;
+
+/// Verify that `127.0.0.1:port` is accepting TCP connections while `alive`
+/// stays true, failing fast the moment the spawned task exits instead of
+/// waiting out the entire timeout.
+async fn verify_port_live(
+    port: u16,
+    alive: &AtomicBool,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !alive.load(Ordering::Acquire) {
+            bail!("per-agent proxy exited before binding 127.0.0.1:{port}");
+        }
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => {
+                drop(stream);
+                if !alive.load(Ordering::Acquire) {
+                    bail!("per-agent proxy exited right after binding 127.0.0.1:{port}");
+                }
+                return Ok(());
+            }
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("per-agent proxy failed bind liveness on 127.0.0.1:{port}")
+                });
+            }
+        }
+    }
+}
 
 /// The tenant's routing table, fetched from the server: friendly-name →
 /// agent-id (so a CONNECT can name an agent by label instead of its raw
@@ -96,7 +384,8 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
         ?transport,
         "meshharbor SOCKS5 mesh listening (address an agent by its name or 24-hex id as the SOCKS hostname)"
     );
-    let ports: ProxyPorts = Arc::new(Mutex::new(HashMap::new()));
+    let ports: ProxyPorts = ProxyPortRegistry::new();
+    let _cleanup_guard = MeshCleanupGuard::new(Arc::clone(&ports));
 
     // Agent roster (friendly-name → agent-id). Best-effort at startup — if it
     // fails (older server, transient), addressing by raw 24-hex agent-id still
@@ -115,11 +404,17 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
     }
 
     loop {
-        let (mut tcp, peer_addr) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                error!(%e, "accept failed");
-                continue;
+        let (mut tcp, peer_addr) = tokio::select! {
+            res = listener.accept() => match res {
+                Ok(x) => x,
+                Err(e) => {
+                    error!(%e, "accept failed");
+                    continue;
+                }
+            },
+            _ = tokio::signal::ctrl_c() => {
+                info!("mesh: Ctrl-C received; tearing down per-agent proxies");
+                break;
             }
         };
         tunnel_core::tcp_perf::tune_tcp_stream(&tcp, false);
@@ -154,20 +449,26 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
                 return;
             };
             let agent_id = target.agent_id;
-            let proxy_port = match get_or_spawn_proxy(agent_id, &cfg, transport, &ports).await {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(%peer_addr, %agent_id, %e, "mesh: agent proxy unavailable");
-                    socks5::reply(&mut tcp, socks5::REP_GENERAL_FAILURE).await;
-                    return;
-                }
-            };
+            let (proxy_port, proxy_gen) =
+                match get_or_spawn_proxy(agent_id, &cfg, transport, &ports).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(%peer_addr, %agent_id, %e, "mesh: agent proxy unavailable");
+                        socks5::reply(&mut tcp, socks5::REP_GENERAL_FAILURE).await;
+                        return;
+                    }
+                };
             // Chain into the agent's loopback proxy. `dial_host` is `127.0.0.1`
             // for a name/id target (the agent's own host) or the real LAN IP
             // for a subnet target (the agent dials it over its LAN).
             let mut inner = match connect_proxy(proxy_port, &target.dial_host, port).await {
                 Ok(s) => s,
                 Err(e) => {
+                    // If the loopback listener itself died, evict the stale
+                    // port atomically so the next CONNECT spawns cleanly.
+                    if TcpStream::connect(("127.0.0.1", proxy_port)).await.is_err() {
+                        ports.invalidate_generation(agent_id, proxy_gen);
+                    }
                     warn!(%peer_addr, %agent_id, %e, "mesh: chaining to agent proxy failed");
                     socks5::reply(&mut tcp, socks5::REP_GENERAL_FAILURE).await;
                     return;
@@ -181,6 +482,7 @@ pub async fn run_mesh(cfg: TunnelConfig, local: u16, transport: TransportPref) -
             }
         });
     }
+    Ok(())
 }
 
 /// Handle a SOCKS5 UDP ASSOCIATE on the mesh listener. Binds a local
@@ -307,8 +609,14 @@ async fn open_udp_chain(
     name: &str,
     chains: &Arc<Mutex<HashMap<String, ChainEntry>>>,
 ) -> Result<ChainEntry> {
-    let proxy_port = get_or_spawn_proxy(agent_id, cfg, transport, ports).await?;
-    let mut control = connect_tcp(proxy_port).await?;
+    let (proxy_port, proxy_gen) = get_or_spawn_proxy(agent_id, cfg, transport, ports).await?;
+    let mut control = match connect_tcp(proxy_port).await {
+        Ok(s) => s,
+        Err(e) => {
+            ports.invalidate_generation(agent_id, proxy_gen);
+            return Err(e);
+        }
+    };
     let proxy_relay = socks5::client_udp_associate(&mut control).await?;
     let sock = Arc::new(
         UdpSocket::bind(("127.0.0.1", 0))
@@ -362,37 +670,31 @@ async fn drain_control(tcp: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
-/// Get the loopback port of `agent_id`'s Phase-1 SOCKS proxy, spawning it (a
-/// persistent `run_socks5` task on a free loopback port) on first use.
+/// Get the loopback `(port, generation)` of `agent_id`'s Phase-1 SOCKS proxy,
+/// spawning it atomically (singleflight `OnceCell` + bind liveness + RAII lease
+/// cleanup) on first use.
 async fn get_or_spawn_proxy(
     agent_id: ObjectId,
     cfg: &TunnelConfig,
     transport: TransportPref,
     ports: &ProxyPorts,
-) -> Result<u16> {
-    if let Some(p) = ports.lock().await.get(&agent_id).copied() {
-        return Ok(p);
-    }
-    // Reserve a free loopback port, then hand it to a persistent per-agent proxy.
-    // (Tiny bind→spawn race on loopback is acceptable; the connect below retries.)
-    let probe = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("probe free loopback port")?;
-    let port = probe.local_addr()?.port();
-    drop(probe);
-
+) -> Result<(u16, u64)> {
     let cfg = cfg.clone();
     let agent_hex = agent_id.to_hex();
-    tokio::spawn(async move {
-        // `run_socks5` reconnects internally (v1.1); it only returns on a fatal
-        // setup error (e.g. a bad config), in which case this agent's proxy is
-        // gone until re-requested.
-        if let Err(e) = forward::run_socks5(cfg, &agent_hex, port, transport).await {
-            warn!(%agent_hex, %e, "per-agent proxy exited");
-        }
-    });
-    ports.lock().await.insert(agent_id, port);
-    Ok(port)
+    ports
+        .get_or_spawn_with(agent_id, PROXY_READY_TIMEOUT, move |port, lease| {
+            let cfg = cfg.clone();
+            let agent_hex = agent_hex.clone();
+            async move {
+                // Holding `_lease` guarantees the registry slot is removed
+                // atomically if `run_socks5` exits, errors, panics, or is aborted.
+                let _lease = lease;
+                if let Err(e) = forward::run_socks5(cfg, &agent_hex, port, transport).await {
+                    warn!(%agent_hex, %e, "per-agent proxy exited");
+                }
+            }
+        })
+        .await
 }
 
 /// TCP-connect to a per-agent loopback proxy, retrying briefly while the
@@ -582,5 +884,134 @@ mod tests {
         };
         assert_eq!(r1.match_route(ip("192.168.0.5")), Some(a));
         assert_eq!(r2.match_route(ip("192.168.0.5")), Some(a));
+    }
+
+    #[tokio::test]
+    async fn proxy_port_registry_singleflight_and_raii_cleanup_eliminate_zombie_ports() {
+        use std::sync::atomic::AtomicUsize;
+
+        let registry = ProxyPortRegistry::new();
+        let agent = ObjectId::new();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // 1. Concurrent callers share the exact same singleflight OnceCell (zero double-spawn!).
+        let spawn_fn = {
+            let spawns = Arc::clone(&spawns);
+            let stop_rx = stop_rx.clone();
+            move |port: u16, lease: PortLeaseGuard| {
+                let spawns = Arc::clone(&spawns);
+                let mut rx = stop_rx.clone();
+                async move {
+                    let _lease = lease;
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = listener.accept() => {}
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let reg = Arc::clone(&registry);
+            let sp = spawn_fn.clone();
+            futs.push(tokio::spawn(async move {
+                reg.get_or_spawn_with(agent, std::time::Duration::from_secs(2), sp)
+                    .await
+            }));
+        }
+        let mut results = Vec::new();
+        for f in futs {
+            results.push(f.await.unwrap().expect("singleflight spawn must succeed"));
+        }
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "8 concurrent callers must spawn exactly 1 per-agent listener"
+        );
+        let first = results[0];
+        assert!(results.iter().all(|&r| r == first));
+        assert_eq!(registry.active_port(agent), Some(first.0));
+
+        // 2. When the listener exits, RAII PortLeaseGuard removes the stale port atomically!
+        let _ = stop_tx.send(true);
+        for _ in 0..40 {
+            if registry.slot_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            registry.slot_count(),
+            0,
+            "exited proxy must leave zero zombie port entries"
+        );
+        assert_eq!(registry.active_port(agent), None);
+
+        // 3. Setup failure (proxy exits before binding) rolls back atomically with zero zombie slot.
+        let fail_err = registry
+            .get_or_spawn_with(
+                agent,
+                std::time::Duration::from_secs(2),
+                |_port, lease| async move {
+                    let _lease = lease;
+                    // Exits immediately without binding.
+                },
+            )
+            .await
+            .expect_err("failed bind must error promptly");
+        assert!(fail_err.to_string().contains("exited before binding"));
+        assert_eq!(
+            registry.slot_count(),
+            0,
+            "setup failure must leave zero half-open/zombie port entries"
+        );
+
+        // 4. MeshCleanupGuard aborts all live proxy tasks and empties registry on Drop.
+        let (_keep_tx, keep_rx) = tokio::sync::watch::channel(false);
+        let guard = MeshCleanupGuard::new(Arc::clone(&registry));
+        let (live_port, _) = registry
+            .get_or_spawn_with(agent, std::time::Duration::from_secs(2), move |port, lease| {
+                let mut rx = keep_rx.clone();
+                async move {
+                    let _lease = lease;
+                    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = listener.accept() => {}
+                            _ = rx.changed() => break,
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(registry.active_port(agent), Some(live_port));
+
+        drop(guard);
+        assert_eq!(
+            registry.slot_count(),
+            0,
+            "MeshCleanupGuard drop must clear all port allocations atomically"
+        );
+        // Yield briefly so aborted task drops its TcpListener cleanly.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            TcpStream::connect(("127.0.0.1", live_port)).await.is_err(),
+            "aborted listener port must no longer accept connections"
+        );
     }
 }

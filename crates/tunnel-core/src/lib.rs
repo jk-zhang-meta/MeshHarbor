@@ -74,6 +74,9 @@ pub mod signaling;
 pub mod signaling_link;
 /// SOCKS5 server + client wire codec — the userspace-mode proxy + mesh chaining.
 pub mod socks5;
+/// Shared `meshharbor-stream@v2` resumable byte-stream transport engine,
+/// native QUIC v2 virtual-UDP helpers, and interactive carrier selector.
+pub mod stream_v2_transport;
 /// High-throughput TCP socket tuning (`TCP_NODELAY`, per-socket Linux BBR,
 /// socket buffers) and adaptive / Linux `splice(2)` bidirectional forwarding.
 pub mod tcp_perf;

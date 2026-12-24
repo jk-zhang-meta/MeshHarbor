@@ -19,10 +19,18 @@ use crossterm::terminal;
 use meshharbor_node_core::pty_resume::{
     MAX_C2S_QUEUE_BYTES, MAX_DATA_CHUNK, NoticeKind, RefuseReason, ReplayKind, STREAM_STDIN,
     STREAM_STDOUT, SUBSYSTEM_NAME, SessionId, SessionMode,
-    frame::{AttachFrame, AttachedFrame, FrameDecoder, OpenFrame, WireFrame},
+    frame::{AttachFrame, AttachedFrame, FrameDecoder, OpenFrame, WireFrame, encode_raw},
     now_unix_ms,
     proof::{compute_client_proof, verify_server_proof},
     seq::{C2sClientQueue, VtScreenTracker},
+    v2::{
+        SUBSYSTEM_NAME_V2,
+        terminal::suppress_osc52_in_replay,
+        types::{
+            AttachRequestV2, AttachRole, CarrierKind, OpenRequestV2, PersistenceClass,
+            SessionMetadataV2, SessionStateV2, SessionTtl,
+        },
+    },
 };
 use rand::RngCore;
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
@@ -37,20 +45,92 @@ use super::overlay::{
     restore_title_ansi_preserving,
 };
 use super::store::{self, StoredSession};
+use crate::sshcmd::ssh_sessions::{
+    proto::{
+        AttachedV2, MgmtRequestV2, MgmtResponseV2, OpenedV2, WIRE_V2_ATTACH, WIRE_V2_ATTACHED,
+        WIRE_V2_META_UPDATE, WIRE_V2_MGMT_REQ, WIRE_V2_MGMT_RESP, WIRE_V2_OPEN, WIRE_V2_OPENED,
+    },
+    render::render_warnings_banner,
+};
 
 const SSH_USER: &str = "meshharbor";
-const PING_EVERY: Duration = Duration::from_secs(2);
-const SUSPECT_AFTER: Duration = Duration::from_secs(6);
-const HARD_DROP_AFTER: Duration = Duration::from_secs(20);
 const CLASSIC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const CLASSIC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERLAY_SHOW_DELAY: Duration = Duration::from_secs(1);
 const DIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONSECUTIVE_AUTH_REJECTS: u32 = 3;
 const FAST_CADENCE_MAX_ATTEMPTS: usize = 30;
 const BACKOFF_MS: &[u64] = &[0, 250, 500, 1000, 2000, 4000, 5000];
 const STDOUT_ACK_BATCH_BYTES: u64 = 256 * 1024;
 const STDOUT_ACK_BATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// RFC 6298 SRTT-scaled keepalive estimator so high-latency WAN / DERP links
+/// (500–1500 ms RTT) NEVER experience spurious suspect/hard-drop disconnects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SrttKeepaliveState {
+    srtt_ms: Option<f64>,
+    rttvar_ms: f64,
+}
+
+impl Default for SrttKeepaliveState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SrttKeepaliveState {
+    pub(crate) fn new() -> Self {
+        Self {
+            srtt_ms: None,
+            rttvar_ms: 125.0,
+        }
+    }
+
+    pub(crate) fn record_rtt_ms(&mut self, rtt_ms: u64) {
+        let sample = (rtt_ms.clamp(1, 30_000)) as f64;
+        match self.srtt_ms {
+            None => {
+                self.srtt_ms = Some(sample);
+                self.rttvar_ms = sample / 2.0;
+            }
+            Some(srtt) => {
+                let err = (srtt - sample).abs();
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
+                self.srtt_ms = Some(0.875 * srtt + 0.125 * sample);
+            }
+        }
+    }
+
+    /// Base RTT-adjusted deadline unit `D = max(250ms, SRTT + max(4*RTTVAR, 250ms))`.
+    pub(crate) fn d_ms(&self) -> u64 {
+        let srtt = self.srtt_ms.unwrap_or(200.0);
+        let spread = (4.0 * self.rttvar_ms).max(250.0);
+        (srtt + spread).max(250.0).round() as u64
+    }
+
+    pub(crate) fn ping_interval(&self) -> Duration {
+        let ms = self.d_ms().saturating_mul(2).clamp(2_000, 10_000);
+        Duration::from_millis(ms)
+    }
+
+    pub(crate) fn suspect_after(&self) -> Duration {
+        let ms = self.d_ms().saturating_mul(4).clamp(6_000, 30_000);
+        Duration::from_millis(ms)
+    }
+
+    pub(crate) fn hard_drop_after(&self) -> Duration {
+        let ms = self.d_ms().saturating_mul(10).clamp(20_000, 90_000);
+        Duration::from_millis(ms)
+    }
+}
+
+/// Policy invariant: transient auth rejections (e.g., race during target restart
+/// or temporary policy reload) NEVER destructively delete Client A's local
+/// session credentials or catalog history. Only explicit terminal `RefuseReason`
+/// deletes secrets.
+#[inline]
+pub(crate) fn auth_reject_should_delete_local_record() -> bool {
+    false
+}
 
 /// Escape sequence emitted on exit/detach to reset mouse tracking, bracketed
 /// paste, alternate screen, cursor visibility, and SGR attributes so a TUI
@@ -314,9 +394,10 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Parameters for opening a new resumable SSH session.
+/// Parameters for opening a new durable SSH session.
 pub struct OpenParams {
     pub device: String,
+    pub requested_user: Option<String>,
     pub address: String,
     pub port: u16,
     pub socks_port: Option<u16>,
@@ -325,6 +406,10 @@ pub struct OpenParams {
     pub command: Option<String>,
     pub ephemeral: bool,
     pub resume_allowed: bool,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    pub ttl: Option<SessionTtl>,
+    pub carrier: Option<CarrierKind>,
 }
 
 enum ConnectError {
@@ -348,14 +433,42 @@ enum AttachError {
     TerminalRefused(RefuseReason),
 }
 
-type AttachSuccess = (
-    Arc<russh::client::Handle<PinnedHostKey>>,
-    russh::Channel<russh::client::Msg>,
-    FrameDecoder,
-    AttachedFrame,
-    bool,
-);
+struct AttachSuccess {
+    handle: Arc<russh::client::Handle<PinnedHostKey>>,
+    channel: russh::Channel<russh::client::Msg>,
+    decoder: FrameDecoder,
+    attached: AttachedFrame,
+    replay_base_seq_v2: Option<u64>,
+    meta_v2: Option<SessionMetadataV2>,
+    protocol_v2: bool,
+    supports_resize_px: bool,
+    resolved_address: String,
+    resolved_socks_port: Option<u16>,
+}
+
 type AttachResult = std::result::Result<AttachSuccess, AttachError>;
+
+/// Re-resolve BOTH the peer's live overlay IP and the local daemon's current
+/// SOCKS5 front port on every reconnect/RPC attempt so neither overlay IP
+/// rotation nor a local daemon restart breaks durable sessions.
+pub(crate) async fn resolve_live_dial_endpoint(
+    device: &str,
+    fallback_addr: &str,
+    fallback_socks: Option<u16>,
+) -> (String, Option<u16>) {
+    let live_addr = crate::localclient::resolve_overlay_ip(device)
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_addr.to_string());
+    let live_socks = crate::localclient::overlay_socks_port()
+        .await
+        .ok()
+        .flatten()
+        .or(fallback_socks);
+    (live_addr, live_socks)
+}
 
 /// Dial the target over OS-TUN or the local daemon's SOCKS5 netstack front.
 async fn dial_target(
@@ -500,6 +613,7 @@ async fn connect_and_auth(
     address: &str,
     port: u16,
     socks_port: Option<u16>,
+    ssh_user: &str,
     expected_host_key: &PublicKey,
     session_key: &PrivateKey,
     allow_agent_forward: bool,
@@ -554,7 +668,7 @@ async fn connect_and_auth(
     let auth = tokio::time::timeout(
         rem(),
         handle.authenticate_publickey(
-            SSH_USER,
+            ssh_user,
             russh::keys::PrivateKeyWithHashAlg::new(Arc::new(session_key.clone()), hash),
         ),
     )
@@ -898,11 +1012,13 @@ pub async fn run_open_with_forwards(
     let allow_agent_forward = forwards
         .iter()
         .any(|f| matches!(f, ResumeForwardSpec::AgentForward));
+    let ssh_user = params.requested_user.as_deref().unwrap_or(SSH_USER);
     let handle = Arc::new(
         connect_and_auth(
             &params.address,
             params.port,
             params.socks_port,
+            ssh_user,
             &expected_host_key,
             &params.session_key,
             allow_agent_forward,
@@ -961,10 +1077,27 @@ pub async fn run_open_with_forwards(
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
     let env_vars = collect_local_env();
 
-    // If the grant itself does not permit resumable SSH (older target, SYSTEM
-    // service port, offline P2P grant, or policy disabled), skip subsystem
-    // negotiation and open a classic interactive shell directly on this handle.
-    if !params.resume_allowed {
+    // Explicit ephemeral mode (`--ephemeral`) or explicit target policy refusal:
+    // NEVER silently downgrade — always print an explicit persistence banner!
+    if params.ephemeral || !params.resume_allowed {
+        let zh = prefers_zh();
+        let why = if params.ephemeral {
+            if zh {
+                "用户指定了 --ephemeral"
+            } else {
+                "--ephemeral requested"
+            }
+        } else if zh {
+            "目标授权策略未启用断线恢复"
+        } else {
+            "target grant policy disallows durable resume"
+        };
+        let banner = if zh {
+            format!("\x1b[2mmeshharbor: persistence = ephemeral ({why}) — 断线后会话将结束。\x1b[0m\r\n")
+        } else {
+            format!("\x1b[2mmeshharbor: persistence = ephemeral ({why}) — session will end on disconnect.\x1b[0m\r\n")
+        };
+        let _ = std::io::stderr().write_all(banner.as_bytes());
         let rc = run_classic_fallback(
             handle,
             &params.device,
@@ -995,22 +1128,43 @@ pub async fn run_open_with_forwards(
         let _ = channel.agent_forward(false).await;
     }
 
-    // Attempt FR-141 `meshharbor-pty@v1` subsystem first.
-    let subsystem_ok = match channel.request_subsystem(true, SUBSYSTEM_NAME).await {
+    // Negotiate `meshharbor-pty@v2` first, falling back cleanly to legacy
+    // `meshharbor-pty@v1` on older targets (never silently downgrading to
+    // ephemeral classic SSH unless BOTH v2 and v1 are unavailable!).
+    let mut negotiated_v2 = match channel.request_subsystem(true, SUBSYSTEM_NAME_V2).await {
         Ok(()) => wait_subsystem_accepted(&mut channel).await,
         Err(_) => false,
     };
 
+    let subsystem_ok = if negotiated_v2 {
+        true
+    } else {
+        let _ = channel.close().await;
+        channel = handle
+            .channel_open_session()
+            .await
+            .context("opening SSH session channel for v1 fallback")?;
+        if forwards
+            .iter()
+            .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
+        {
+            let _ = channel.agent_forward(false).await;
+        }
+        match channel.request_subsystem(true, SUBSYSTEM_NAME).await {
+            Ok(()) => wait_subsystem_accepted(&mut channel).await,
+            Err(_) => false,
+        }
+    };
+
     if !subsystem_ok {
-        // Classic fallback on the EXACT SAME authenticated connection — NEVER
-        // mint a second grant (single-use key, avoids re-prompting consent/2FA!).
+        // Explicit visible warning banner when target lacks BOTH v2 and v1!
         let zh = prefers_zh();
         let notice = if zh {
-            "meshharbor: 目标设备当前未启用断线恢复，已回退为经典交互会话。\r\n"
+            "meshharbor: persistence = ephemeral — 目标设备不支持 meshharbor-pty@v2/v1，已回退为经典交互会话。\r\n"
         } else {
-            "meshharbor: target did not accept resumable SSH; falling back to classic interactive shell.\r\n"
+            "meshharbor: persistence = ephemeral — target lacks meshharbor-pty@v2/v1; falling back to classic interactive shell.\r\n"
         };
-        let _ = std::io::stderr().write_all(format!("\x1b[2m{notice}\x1b[0m").as_bytes());
+        let _ = std::io::stderr().write_all(format!("\x1b[33m{notice}\x1b[0m").as_bytes());
         let rc = run_classic_fallback(
             handle,
             &params.device,
@@ -1038,113 +1192,264 @@ pub async fn run_open_with_forwards(
             other => bail!("unexpected initial frame from target: {other:?}"),
         };
     let server_supports_resize_px = hello.caps.iter().any(|c| c == "resize_px");
+    if negotiated_v2 && hello.proto_max < 2 {
+        negotiated_v2 = false;
+    }
 
-    // Send idempotent `Open` with fresh `open_request_id` so retries or drops
-    // never execute `<cmd>` twice.
+    // Send idempotent `Open` (`WIRE_V2_OPEN` on v2, `WireFrame::Open` on v1).
     let open_request_id = SessionId::generate();
-    if let Err(e) = send_wire_to_channel(
-        &channel,
-        &WireFrame::Open(OpenFrame {
+    let (
+        opened_sid,
+        opened_secret,
+        opened_persist,
+        opened_deadline_ms,
+        opened_epoch,
+        opened_meta_v2,
+    ) = if negotiated_v2 {
+        let mut client_nonce = [0u8; 32];
+        rand::rng().fill_bytes(&mut client_nonce);
+        let open_v2 = OpenRequestV2 {
+            session_id: None,
+            open_request_id: Some(open_request_id),
             mode: SessionMode::Pty,
             term: term.clone(),
             cols,
             rows,
-            command: params.command.clone(),
-            env: env_vars,
-            open_request_id: Some(open_request_id),
             xpixel,
             ypixel,
-        }),
-    )
-    .await
-    {
-        forward_control.pause().await;
-        for t in forward_tasks {
-            t.abort();
+            command: params.command.clone(),
+            env: env_vars,
+            name: params.name.clone(),
+            tags: params.tags.clone(),
+            ttl: params.ttl,
+            desired_carrier: params.carrier,
+            client_nonce,
+        };
+        if let Err(e) = send_raw_json_to_channel(&channel, WIRE_V2_OPEN, &open_v2).await {
+            forward_control.pause().await;
+            for t in forward_tasks {
+                t.abort();
+            }
+            bail!(
+                "failed sending OpenRequestV2 (open outcome unknown — refusing duplicate classic fallback): {e}"
+            );
         }
-        bail!("failed sending Open request (open outcome unknown — refusing duplicate classic fallback): {e}");
-    }
-
-    // Wait for `Opened` (allows up to 35 s if target prompts operator consent).
-    let opened = match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(35))
-        .await
-    {
-        Ok(Some(WireFrame::Opened(o))) => o,
-        Ok(Some(WireFrame::Refused(reason))) => {
-            let outcome = classify_open_refusal(&reason);
-            if open_outcome_allows_classic_fallback(&outcome) {
-                let zh = prefers_zh();
-                let why = format_refuse(&reason, zh);
-                let msg = if zh {
-                    format!(
-                        "\x1b[2mmeshharbor: 无法启动断线恢复会话（{why}），已回退为经典交互会话。\x1b[0m\r\n"
-                    )
-                } else {
-                    format!(
-                        "\x1b[2mmeshharbor: resumable session unavailable ({why}); falling back to classic shell.\x1b[0m\r\n"
-                    )
-                };
-                let _ = std::io::stderr().write_all(msg.as_bytes());
-                let _ = channel.close().await;
-                let rc = run_classic_fallback(
-                    handle,
-                    &params.device,
-                    &term,
-                    cols,
-                    rows,
-                    xpixel,
-                    ypixel,
-                    params.command,
-                    &forwards,
+        match read_raw_from_channel(&mut channel, &mut decoder, Duration::from_secs(35)).await {
+            Ok(Some((WIRE_V2_OPENED, body))) => {
+                let opened: OpenedV2 =
+                    serde_json::from_slice(&body).context("decoding OpenedV2")?;
+                if opened.detached_count_on_host > 0 {
+                    let hint = format!(
+                        "\x1b[2mStarted {}#{} · {} detached on {} · mh ssh resume --host {}\x1b[0m\r\n",
+                        params.device,
+                        opened.session_id.short_hex(),
+                        opened.detached_count_on_host,
+                        params.device,
+                        params.device,
+                    );
+                    let _ = std::io::stderr().write_all(hint.as_bytes());
+                }
+                if !opened.warnings.is_empty() {
+                    let wb = render_warnings_banner(&opened.warnings);
+                    let _ = std::io::stderr()
+                        .write_all(format!("\x1b[33m{wb}\x1b[0m").as_bytes());
+                }
+                let dl = opened.meta.expires_at_ms.unwrap_or(u64::MAX);
+                (
+                    opened.session_id,
+                    opened.resume_secret,
+                    opened.persist,
+                    dl,
+                    opened.epoch.max(1),
+                    Some(opened.meta),
                 )
-                .await;
+            }
+            Ok(Some((ty, body))) => {
+                if let Ok(WireFrame::Refused(reason)) = WireFrame::decode_parts(ty, &body) {
+                    let outcome = classify_open_refusal(&reason);
+                    if open_outcome_allows_classic_fallback(&outcome) {
+                        let zh = prefers_zh();
+                        let why = format_refuse(&reason, zh);
+                        let msg = if zh {
+                            format!(
+                                "\x1b[33mmeshharbor: persistence = ephemeral（{why}），已回退为经典交互会话。\x1b[0m\r\n"
+                            )
+                        } else {
+                            format!(
+                                "\x1b[33mmeshharbor: persistence = ephemeral ({why}); falling back to classic shell.\x1b[0m\r\n"
+                            )
+                        };
+                        let _ = std::io::stderr().write_all(msg.as_bytes());
+                        let _ = channel.close().await;
+                        let rc = run_classic_fallback(
+                            handle,
+                            &params.device,
+                            &term,
+                            cols,
+                            rows,
+                            xpixel,
+                            ypixel,
+                            params.command,
+                            &forwards,
+                        )
+                        .await;
+                        forward_control.pause().await;
+                        for t in forward_tasks {
+                            t.abort();
+                        }
+                        return rc;
+                    }
+                    forward_control.pause().await;
+                    for t in forward_tasks {
+                        t.abort();
+                    }
+                    bail!(
+                        "target refused durable SSH v2 session: {}",
+                        format_refuse(&reason, prefers_zh())
+                    );
+                }
                 forward_control.pause().await;
                 for t in forward_tasks {
                     t.abort();
                 }
-                return rc;
+                bail!(
+                    "unexpected v2 Open reply frame type 0x{ty:02x}; outcome unknown — refusing duplicate classic fallback"
+                );
             }
-            forward_control.pause().await;
-            for t in forward_tasks {
-                t.abort();
+            Ok(None) => {
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
+                }
+                bail!(
+                    "connection closed after OpenRequestV2; outcome unknown — refusing duplicate classic fallback"
+                );
             }
-            match outcome {
-                OpenOutcome::OutcomeUnknown(detail) => {
-                    bail!(
-                        "target returned non-deterministic Open failure ({detail}); refusing classic SSH fallback to prevent duplicate command execution"
-                    );
+            Err(e) => {
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
                 }
-                _ => {
-                    bail!(
-                        "target refused resumable session: {}",
-                        format_refuse(&reason, prefers_zh())
-                    );
-                }
+                bail!(
+                    "OpenRequestV2 outcome unknown after transport drop ({e}); refusing duplicate classic fallback"
+                );
             }
         }
-        Ok(other) => {
+    } else {
+        if let Err(e) = send_wire_to_channel(
+            &channel,
+            &WireFrame::Open(OpenFrame {
+                mode: SessionMode::Pty,
+                term: term.clone(),
+                cols,
+                rows,
+                command: params.command.clone(),
+                env: env_vars,
+                open_request_id: Some(open_request_id),
+                xpixel,
+                ypixel,
+            }),
+        )
+        .await
+        {
             forward_control.pause().await;
             for t in forward_tasks {
                 t.abort();
             }
             bail!(
-                "connection closed or unexpected reply after Open ({other:?}); outcome unknown — refusing classic SSH fallback to prevent duplicate command execution"
+                "failed sending Open request (open outcome unknown — refusing duplicate classic fallback): {e}"
             );
         }
-        Err(e) => {
-            forward_control.pause().await;
-            for t in forward_tasks {
-                t.abort();
+
+        // Wait for `Opened` (allows up to 35 s if target prompts operator consent).
+        let opened = match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(35))
+            .await
+        {
+            Ok(Some(WireFrame::Opened(o))) => o,
+            Ok(Some(WireFrame::Refused(reason))) => {
+                let outcome = classify_open_refusal(&reason);
+                if open_outcome_allows_classic_fallback(&outcome) {
+                    let zh = prefers_zh();
+                    let why = format_refuse(&reason, zh);
+                    let msg = if zh {
+                        format!(
+                            "\x1b[33mmeshharbor: persistence = ephemeral（{why}），已回退为经典交互会话。\x1b[0m\r\n"
+                        )
+                    } else {
+                        format!(
+                            "\x1b[33mmeshharbor: persistence = ephemeral ({why}); falling back to classic shell.\x1b[0m\r\n"
+                        )
+                    };
+                    let _ = std::io::stderr().write_all(msg.as_bytes());
+                    let _ = channel.close().await;
+                    let rc = run_classic_fallback(
+                        handle,
+                        &params.device,
+                        &term,
+                        cols,
+                        rows,
+                        xpixel,
+                        ypixel,
+                        params.command,
+                        &forwards,
+                    )
+                    .await;
+                    forward_control.pause().await;
+                    for t in forward_tasks {
+                        t.abort();
+                    }
+                    return rc;
+                }
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
+                }
+                match outcome {
+                    OpenOutcome::OutcomeUnknown(detail) => {
+                        bail!(
+                            "target returned non-deterministic Open failure ({detail}); refusing classic SSH fallback to prevent duplicate command execution"
+                        );
+                    }
+                    _ => {
+                        bail!(
+                            "target refused resumable session: {}",
+                            format_refuse(&reason, prefers_zh())
+                        );
+                    }
+                }
             }
-            bail!(
-                "Open outcome unknown after transport drop ({e}); refusing classic SSH fallback to prevent duplicate command execution"
-            );
-        }
+            Ok(other) => {
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
+                }
+                bail!(
+                    "connection closed or unexpected reply after Open ({other:?}); outcome unknown — refusing classic SSH fallback to prevent duplicate command execution"
+                );
+            }
+            Err(e) => {
+                forward_control.pause().await;
+                for t in forward_tasks {
+                    t.abort();
+                }
+                bail!(
+                    "Open outcome unknown after transport drop ({e}); refusing classic SSH fallback to prevent duplicate command execution"
+                );
+            }
+        };
+        (
+            opened.session_id,
+            opened.resume_secret,
+            opened.persist,
+            opened.deadline_ms,
+            1u64,
+            None,
+        )
     };
 
-    if !opened.persist.survives_restart {
+    if !opened_persist.survives_restart {
         let zh = prefers_zh();
-        let why = opened.persist.reason.as_deref().unwrap_or("unknown");
+        let why = opened_persist.reason.as_deref().unwrap_or("unknown");
         let msg = if zh {
             format!(
                 "\x1b[2mmeshharbor: 当前会话支持断网恢复，但受环境限制({why})无法跨目标服务重启保留。\x1b[0m\r\n"
@@ -1163,34 +1468,92 @@ pub async fn run_open_with_forwards(
         .context("encoding session key")?
         .to_string();
 
+    let now_ms = now_unix_ms();
     let stored = StoredSession {
-        sid: opened.session_id,
+        sid: opened_sid,
         device: params.device.clone(),
         address: params.address,
         port: params.port,
         socks_port: params.socks_port,
         host_pubkey: params.host_pubkey,
         session_privkey_openssh: privkey_openssh,
-        resume_secret_hex: hex::encode(opened.resume_secret),
-        created_ms: now_unix_ms(),
-        deadline_ms: opened.deadline_ms,
+        resume_secret_hex: hex::encode(opened_secret),
+        created_ms: now_ms,
+        deadline_ms: opened_deadline_ms,
         last_rx: 0,
         c2s_next: 0,
-        tenant_id,
-        user_id,
-        agent_id,
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        agent_id: agent_id.clone(),
+        requested_user: params.requested_user.clone(),
+        name: params.name.clone(),
+        tags: params.tags.clone(),
+        ttl: params.ttl.or(Some(SessionTtl::default())),
+        protocol_v2: negotiated_v2,
+        attach_epoch: opened_epoch,
     };
     if !params.ephemeral {
         let _ = store::save(&stored);
+        let mut catalog_meta = opened_meta_v2.unwrap_or_else(|| SessionMetadataV2 {
+            session_id: opened_sid,
+            name: params.name.clone(),
+            tags: params.tags.clone(),
+            host_agent_id: agent_id.clone().unwrap_or_else(|| params.device.clone()),
+            host_name: params.device.clone(),
+            org_id: tenant_id.clone().unwrap_or_default(),
+            principal: user_id.clone().unwrap_or_default(),
+            run_as_user: params
+                .requested_user
+                .clone()
+                .unwrap_or_else(|| SSH_USER.to_string()),
+            cwd: None,
+            fg_process: None,
+            fg_cmdline: None,
+            shell_or_cmd: params.command.clone(),
+            title: None,
+            state: SessionStateV2::Active,
+            persistence: if opened_persist.survives_restart {
+                PersistenceClass::SurvivesDaemonRestart
+            } else {
+                PersistenceClass::SurvivesNetworkOnly {
+                    reason: opened_persist
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "host_restart_unsupported".into()),
+                }
+            },
+            carrier: params.carrier,
+            created_ms: now_ms,
+            last_attached_ms: now_ms,
+            last_detached_ms: None,
+            last_output_ms: now_ms,
+            ttl: params.ttl.unwrap_or_default(),
+            expires_at_ms: (opened_deadline_ms != u64::MAX).then_some(opened_deadline_ms),
+            attached_clients: 1,
+            watcher_clients: 0,
+            s2c_head: 0,
+            c2s_acked: 0,
+            ring_bytes: meshharbor_node_core::pty_resume::DEFAULT_RING_BYTES as u32,
+            exit_status: None,
+            revision: 1,
+            host_key_fp: host_key_fp.clone(),
+            open_request_id: Some(open_request_id),
+        });
+        // Preserve the human-readable host selector Client A dialed (`params.device`).
+        if !params.device.is_empty() {
+            catalog_meta.host_name = params.device.clone();
+        }
+        store::upsert_catalog_meta(catalog_meta);
     }
 
     let rc = run_interactive_loop(
         stored,
+        AttachRole::Controller,
         expected_host_key,
         host_key_fp,
         client_key_fp,
         params.session_key,
-        opened.resume_secret,
+        opened_secret,
         params.ephemeral,
         server_supports_resize_px,
         forwards,
@@ -1208,6 +1571,14 @@ pub async fn run_open_with_forwards(
 /// Resume a previously detached / crashed-client session from the local store.
 pub async fn run_resume(device: &str, prefix: Option<&str>) -> Result<i32> {
     let stored = store::find_by_prefix(device, prefix)?;
+    run_resume_session_with_role(stored, AttachRole::Controller).await
+}
+
+/// Resume, attach, watch (read-only), or take over a specific `StoredSession`.
+pub async fn run_resume_session_with_role(
+    stored: StoredSession,
+    role: AttachRole,
+) -> Result<i32> {
     let expected_host_key = PublicKey::from_openssh(stored.host_pubkey.trim())
         .context("parsing stored host public key")?;
     let session_key = PrivateKey::from_openssh(&stored.session_privkey_openssh)
@@ -1221,8 +1592,20 @@ pub async fn run_resume(device: &str, prefix: Option<&str>) -> Result<i32> {
         .fingerprint(ssh_key::HashAlg::Sha256)
         .to_string();
 
+    if role == AttachRole::Watch {
+        let _ = std::io::stderr().write_all(
+            format!(
+                "\x1b[2m[meshharbor: watching {}#{} (read-only) · ~d to exit watch]\x1b[0m\r\n",
+                stored.device,
+                stored.sid.short_hex()
+            )
+            .as_bytes(),
+        );
+    }
+
     run_interactive_loop(
         stored,
+        role,
         expected_host_key,
         host_key_fp,
         client_key_fp,
@@ -1237,12 +1620,173 @@ pub async fn run_resume(device: &str, prefix: Option<&str>) -> Result<i32> {
     .await
 }
 
+/// Non-attaching SSH v2 management RPC using an existing `StoredSession` resume key.
+pub(crate) async fn send_v2_mgmt_on_stored(
+    stored: &StoredSession,
+    req: &MgmtRequestV2,
+) -> Result<MgmtResponseV2> {
+    let expected_host_key = PublicKey::from_openssh(stored.host_pubkey.trim())
+        .context("parsing stored host public key")?;
+    let session_key = PrivateKey::from_openssh(&stored.session_privkey_openssh)
+        .context("parsing stored session private key")?;
+    let (live_addr, live_socks) =
+        resolve_live_dial_endpoint(&stored.device, &stored.address, stored.socks_port).await;
+    let handle = connect_and_auth(
+        &live_addr,
+        stored.port,
+        live_socks,
+        stored.ssh_username(),
+        &expected_host_key,
+        &session_key,
+        false,
+        Arc::new(std::sync::RwLock::new(Vec::new())),
+        Duration::from_secs(6),
+    )
+    .await
+    .map_err(ConnectError::into_anyhow)?;
+    send_v2_mgmt_on_handle(handle, req).await
+}
+
+/// Non-attaching SSH v2 management RPC against `host` using a fresh short SSH grant.
+pub(crate) async fn send_v2_mgmt_on_host(
+    host: &str,
+    req: &MgmtRequestV2,
+) -> Result<MgmtResponseV2> {
+    let parsed = crate::sshcmd::parse_ssh_target(host)?;
+    let target = crate::localclient::ssh_target(parsed.device).await?;
+    let key = crate::sshcmd::mint_session_key().context("minting mgmt session key")?;
+    let public_openssh = key
+        .public_key()
+        .to_openssh()
+        .context("encoding mgmt public key")?;
+    let grant = crate::localclient::ssh_session(&target.node, &public_openssh, 60).await?;
+    if let Some(err) = grant.error {
+        bail!("{err}");
+    }
+    let Some(host_pubkey) = grant.host_pubkey else {
+        bail!("{} has not published an SSH host key", parsed.device);
+    };
+    let (address, port) = match (grant.address, grant.port) {
+        (Some(a), Some(p)) => (a, p),
+        _ => bail!("target `{}` did not supply a dial address", parsed.device),
+    };
+    let socks_port = target.require_overlay_socks()?;
+    let expected_host_key =
+        PublicKey::from_openssh(host_pubkey.trim()).context("parsing target host public key")?;
+    let handle = connect_and_auth(
+        &address,
+        port,
+        socks_port,
+        parsed.requested_user.unwrap_or(SSH_USER),
+        &expected_host_key,
+        &key,
+        false,
+        Arc::new(std::sync::RwLock::new(Vec::new())),
+        Duration::from_secs(6),
+    )
+    .await
+    .map_err(ConnectError::into_anyhow)?;
+    send_v2_mgmt_on_handle(handle, req).await
+}
+
+async fn send_v2_mgmt_on_handle(
+    handle: russh::client::Handle<PinnedHostKey>,
+    req: &MgmtRequestV2,
+) -> Result<MgmtResponseV2> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .context("opening SSH channel for v2 mgmt RPC")?;
+    channel
+        .request_subsystem(true, SUBSYSTEM_NAME_V2)
+        .await
+        .context("requesting meshharbor-pty@v2 subsystem")?;
+    if !wait_subsystem_accepted(&mut channel).await {
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        bail!("target does not support `meshharbor-pty@v2` management RPC");
+    }
+    let mut dec = FrameDecoder::new();
+    match read_wire_from_channel(&mut channel, &mut dec, Duration::from_secs(5)).await? {
+        Some(WireFrame::Hello(_)) => {}
+        other => bail!("expected Hello on v2 mgmt channel, got {other:?}"),
+    }
+    send_raw_json_to_channel(&channel, WIRE_V2_MGMT_REQ, req).await?;
+    let resp = match read_raw_from_channel(&mut channel, &mut dec, Duration::from_secs(8)).await? {
+        Some((WIRE_V2_MGMT_RESP, body)) => {
+            serde_json::from_slice::<MgmtResponseV2>(&body).context("decoding MgmtResponseV2")?
+        }
+        other => bail!("unexpected v2 mgmt reply: {other:?}"),
+    };
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
+    Ok(resp)
+}
+
 /// Terminate a stored remote persistent session (`mh ssh <dev> --kill <id>`).
-/// Waits for host exit confirmation (`WireFrame::Exited`) or a terminal refusal
-/// before deleting the local store record so a dropped `Terminate` never hides
-/// a still-running remote session.
+///
+/// Uses the non-attaching `meshharbor-pty@v2` management `Kill` RPC first so
+/// killing a session NEVER attaches to or steals an active controller, and
+/// verifies actual process termination before clearing local credentials.
+/// Falls back to legacy v1 `Attach`+`Terminate` ONLY if the target explicitly
+/// lacks `meshharbor-pty@v2`.
 pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
     let stored = store::find_by_prefix(device, Some(prefix))?;
+
+    // 1. Preferred SSH v2 non-attaching Kill RPC with verified reap.
+    match send_v2_mgmt_on_stored(
+        &stored,
+        &MgmtRequestV2::Kill {
+            session_id: stored.sid,
+            force: true,
+        },
+    )
+    .await
+    {
+        Ok(resp) if resp.ok && resp.killed_verified == Some(true) => {
+            if let Some(updated) = resp.session {
+                store::upsert_catalog_meta(updated);
+            } else {
+                store::mark_catalog_ended(&stored.sid, None);
+            }
+            store::delete(&stored.sid);
+            println!(
+                "terminated remote SSH session {} on {} (verified)",
+                stored.sid.short_hex(),
+                stored.device
+            );
+            return Ok(0);
+        }
+        Ok(resp) if !resp.ok => {
+            bail!(
+                "target {} refused kill for {}: {}",
+                stored.device,
+                stored.sid.short_hex(),
+                resp.error.unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        Ok(_) => {
+            bail!(
+                "sent Kill to {} ({}), but target could not verify process termination — local record kept",
+                stored.device,
+                stored.sid.short_hex()
+            );
+        }
+        Err(e) if e.to_string().contains("does not support `meshharbor-pty@v2`") => {
+            // Fall through cleanly to legacy v1 path below.
+        }
+        Err(e) => {
+            bail!(
+                "could not reach {} to terminate session {}: {e}",
+                stored.device,
+                stored.sid.short_hex()
+            );
+        }
+    }
+
+    // 2. Legacy `meshharbor-pty@v1` fallback (pre-v2 targets only).
     let expected_host_key = PublicKey::from_openssh(stored.host_pubkey.trim())?;
     let session_key = PrivateKey::from_openssh(&stored.session_privkey_openssh)?;
     let resume_secret = stored.resume_secret()?;
@@ -1253,9 +1797,14 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
         .public_key()
         .fingerprint(ssh_key::HashAlg::Sha256)
         .to_string();
+    let mut candidate_id = [0u8; 16];
+    rand::rng().fill_bytes(&mut candidate_id);
 
     match dial_and_attach(
         &stored,
+        AttachRole::Takeover,
+        stored.attach_epoch.saturating_add(1),
+        candidate_id,
         &expected_host_key,
         &session_key,
         &resume_secret,
@@ -1270,17 +1819,16 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
     )
     .await
     {
-        Ok((handle, mut channel, mut dec, _attached, _resize_px)) => {
-            send_wire_to_channel(&channel, &WireFrame::Terminate)
+        Ok(mut ok) => {
+            send_wire_to_channel(&ok.channel, &WireFrame::Terminate)
                 .await
                 .context("sending Terminate to remote session")?;
 
-            // Wait up to 4 s for confirmed `Exited` (skipping any queued replay data).
             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
             let mut confirmed = false;
             while tokio::time::Instant::now() < deadline {
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                match read_wire_from_channel(&mut channel, &mut dec, rem).await {
+                match read_wire_from_channel(&mut ok.channel, &mut ok.decoder, rem).await {
                     Ok(Some(WireFrame::Exited(_))) => {
                         confirmed = true;
                         break;
@@ -1293,19 +1841,20 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
                     Ok(None) | Err(_) => break,
                 }
             }
-            let _ = handle
+            let _ = ok
+                .handle
                 .disconnect(russh::Disconnect::ByApplication, "", "")
                 .await;
             if !confirmed {
                 bail!(
                     "sent Terminate to {} ({}), but connection closed before exit confirmation — \
-                     local record kept so you can retry `mh ssh {} --kill {}`",
+                     local record kept so you can retry `mh ssh kill {}`",
                     stored.device,
                     stored.sid.short_hex(),
-                    stored.device,
                     stored.sid.short_hex()
                 );
             }
+            store::mark_catalog_ended(&stored.sid, None);
             store::delete(&stored.sid);
             println!(
                 "terminated remote SSH session {} on {}",
@@ -1323,6 +1872,7 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
             )
         }
         Err(AttachError::TerminalRefused(RefuseReason::Ended { status })) => {
+            store::mark_catalog_ended(&stored.sid, Some(status.ssh_exit_code()));
             store::delete(&stored.sid);
             println!(
                 "session {} already exited (code {})",
@@ -1332,6 +1882,7 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
             Ok(0)
         }
         Err(AttachError::TerminalRefused(reason)) => {
+            store::mark_catalog_ended(&stored.sid, None);
             store::delete(&stored.sid);
             println!(
                 "session {} already ended ({})",
@@ -1353,6 +1904,9 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
 #[allow(clippy::too_many_arguments)]
 async fn dial_and_attach(
     stored: &StoredSession,
+    role: AttachRole,
+    attach_epoch: u64,
+    candidate_id: [u8; 16],
     expected_host_key: &PublicKey,
     session_key: &PrivateKey,
     resume_secret: &[u8; 32],
@@ -1369,6 +1923,9 @@ async fn dial_and_attach(
         DIAL_ATTACH_TIMEOUT,
         dial_and_attach_inner(
             stored,
+            role,
+            attach_epoch,
+            candidate_id,
             expected_host_key,
             session_key,
             resume_secret,
@@ -1392,6 +1949,9 @@ async fn dial_and_attach(
 #[allow(clippy::too_many_arguments)]
 async fn dial_and_attach_inner(
     stored: &StoredSession,
+    role: AttachRole,
+    attach_epoch: u64,
+    candidate_id: [u8; 16],
     expected_host_key: &PublicKey,
     session_key: &PrivateKey,
     resume_secret: &[u8; 32],
@@ -1404,18 +1964,17 @@ async fn dial_and_attach_inner(
     ypixel: u16,
     last_rx_override: Option<u64>,
 ) -> AttachResult {
-    // Re-discover the local daemon's current SOCKS5 port on each reconnect so
-    // a local daemon restart (new ephemeral port) never breaks resume retries.
-    let live_socks_port = crate::localclient::overlay_socks_port()
-        .await
-        .ok()
-        .flatten()
-        .or(stored.socks_port);
+    // Re-resolve BOTH live peer overlay IP and local daemon SOCKS5 port on
+    // EVERY reconnect attempt so neither IP changes nor local daemon restarts
+    // leave durable sessions stranded on stale addresses!
+    let (live_address, live_socks_port) =
+        resolve_live_dial_endpoint(&stored.device, &stored.address, stored.socks_port).await;
     let handle = Arc::new(
         connect_and_auth(
-            &stored.address,
+            &live_address,
             stored.port,
             live_socks_port,
+            stored.ssh_username(),
             expected_host_key,
             session_key,
             false,
@@ -1436,14 +1995,41 @@ async fn dial_and_attach_inner(
         .map_err(|e| AttachError::Transient(e.to_string()))?;
     let _ = forwards;
 
-    channel
-        .request_subsystem(true, SUBSYSTEM_NAME)
-        .await
-        .map_err(|e| AttachError::Transient(e.to_string()))?;
-    if !wait_subsystem_accepted(&mut channel).await {
-        return Err(AttachError::Transient(
-            "subsystem meshharbor-pty@v1 refused during reconnect".into(),
-        ));
+    // Prefer `meshharbor-pty@v2` (make-before-break candidate_id, monotonic
+    // epoch, AttachRole, exact absolute replay_base_seq); fall back to legacy
+    // `meshharbor-pty@v1` on older targets when `role != Watch`.
+    let try_v2 = stored.protocol_v2 || role != AttachRole::Controller;
+    let mut use_v2 = if try_v2 {
+        match channel.request_subsystem(true, SUBSYSTEM_NAME_V2).await {
+            Ok(()) => wait_subsystem_accepted(&mut channel).await,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    if !use_v2 {
+        if role == AttachRole::Watch {
+            return Err(AttachError::TerminalRefused(RefuseReason::Policy {
+                detail: "target does not support `meshharbor-pty@v2` required for read-only `--watch`".into(),
+            }));
+        }
+        if try_v2 {
+            let _ = channel.close().await;
+            channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| AttachError::Transient(e.to_string()))?;
+        }
+        channel
+            .request_subsystem(true, SUBSYSTEM_NAME)
+            .await
+            .map_err(|e| AttachError::Transient(e.to_string()))?;
+        if !wait_subsystem_accepted(&mut channel).await {
+            return Err(AttachError::Transient(
+                "subsystem meshharbor-pty@v1 refused during reconnect".into(),
+            ));
+        }
     }
 
     let mut decoder = FrameDecoder::new();
@@ -1459,6 +2045,9 @@ async fn dial_and_attach_inner(
         }
     };
     let supports_resize_px = hello.caps.iter().any(|c| c == "resize_px");
+    if use_v2 && hello.proto_max < 2 {
+        use_v2 = false;
+    }
 
     let mut client_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut client_nonce);
@@ -1470,14 +2059,16 @@ async fn dial_and_attach_inner(
         host_key_fp,
         client_key_fp,
     );
-
     let req_last_rx = last_rx_override.unwrap_or(stored.last_rx);
-    send_wire_to_channel(
-        &channel,
-        &WireFrame::Attach(AttachFrame {
+
+    if use_v2 {
+        let req_v2 = AttachRequestV2 {
             session_id: stored.sid,
             client_nonce,
             proof,
+            role,
+            epoch: attach_epoch,
+            candidate_id,
             last_rx: req_last_rx,
             last_rx_stderr: 0,
             c2s_next: stored.c2s_next,
@@ -1485,42 +2076,126 @@ async fn dial_and_attach_inner(
             rows,
             xpixel,
             ypixel,
-        }),
-    )
-    .await
-    .map_err(|e| AttachError::Transient(e.to_string()))?;
+        };
+        send_raw_json_to_channel(&channel, WIRE_V2_ATTACH, &req_v2)
+            .await
+            .map_err(|e| AttachError::Transient(e.to_string()))?;
 
-    match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(5))
-        .await
-        .map_err(|e| AttachError::Transient(e.to_string()))?
-    {
-        Some(WireFrame::Attached(a)) => {
-            if !verify_server_proof(
-                resume_secret,
-                &stored.sid,
-                &client_nonce,
-                &hello.server_nonce,
-                &a.server_proof,
-            ) {
-                return Err(AttachError::Transient(
-                    "target failed mutual resume proof verification".into(),
-                ));
+        match read_raw_from_channel(&mut channel, &mut decoder, Duration::from_secs(5))
+            .await
+            .map_err(|e| AttachError::Transient(e.to_string()))?
+        {
+            Some((WIRE_V2_ATTACHED, body)) => {
+                let a2: AttachedV2 = serde_json::from_slice(&body)
+                    .map_err(|e| AttachError::Transient(format!("bad AttachedV2: {e}")))?;
+                if !verify_server_proof(
+                    resume_secret,
+                    &stored.sid,
+                    &client_nonce,
+                    &hello.server_nonce,
+                    &a2.server_proof,
+                ) {
+                    return Err(AttachError::Transient(
+                        "target failed mutual resume proof verification".into(),
+                    ));
+                }
+                let attached = AttachedFrame {
+                    server_proof: a2.server_proof,
+                    replay: a2.replay,
+                    gap_bytes: a2.gap_bytes,
+                    c2s_acked: a2.c2s_acked,
+                };
+                Ok(AttachSuccess {
+                    handle,
+                    channel,
+                    decoder,
+                    attached,
+                    replay_base_seq_v2: Some(a2.replay_base_seq),
+                    meta_v2: Some(a2.meta),
+                    protocol_v2: true,
+                    supports_resize_px,
+                    resolved_address: live_address,
+                    resolved_socks_port: live_socks_port,
+                })
             }
-            Ok((handle, channel, decoder, a, supports_resize_px))
+            Some((ty, body)) => {
+                if let Ok(WireFrame::Refused(reason)) = WireFrame::decode_parts(ty, &body) {
+                    if reason.is_terminal() || matches!(reason, RefuseReason::Busy { .. }) {
+                        return Err(AttachError::TerminalRefused(reason));
+                    }
+                    return Err(AttachError::Transient(format!("{reason:?}")));
+                }
+                Err(AttachError::Transient(format!(
+                    "unexpected v2 attach reply tag 0x{ty:02x}"
+                )))
+            }
+            None => Err(AttachError::Transient("EOF waiting for AttachedV2".into())),
         }
-        Some(WireFrame::Refused(reason)) if reason.is_terminal() => {
-            Err(AttachError::TerminalRefused(reason))
+    } else {
+        send_wire_to_channel(
+            &channel,
+            &WireFrame::Attach(AttachFrame {
+                session_id: stored.sid,
+                client_nonce,
+                proof,
+                last_rx: req_last_rx,
+                last_rx_stderr: 0,
+                c2s_next: stored.c2s_next,
+                cols,
+                rows,
+                xpixel,
+                ypixel,
+            }),
+        )
+        .await
+        .map_err(|e| AttachError::Transient(e.to_string()))?;
+
+        match read_wire_from_channel(&mut channel, &mut decoder, Duration::from_secs(5))
+            .await
+            .map_err(|e| AttachError::Transient(e.to_string()))?
+        {
+            Some(WireFrame::Attached(a)) => {
+                if !verify_server_proof(
+                    resume_secret,
+                    &stored.sid,
+                    &client_nonce,
+                    &hello.server_nonce,
+                    &a.server_proof,
+                ) {
+                    return Err(AttachError::Transient(
+                        "target failed mutual resume proof verification".into(),
+                    ));
+                }
+                Ok(AttachSuccess {
+                    handle,
+                    channel,
+                    decoder,
+                    attached: a,
+                    replay_base_seq_v2: None,
+                    meta_v2: None,
+                    protocol_v2: false,
+                    supports_resize_px,
+                    resolved_address: live_address,
+                    resolved_socks_port: live_socks_port,
+                })
+            }
+            Some(WireFrame::Refused(reason)) if reason.is_terminal() => {
+                Err(AttachError::TerminalRefused(reason))
+            }
+            Some(WireFrame::Refused(reason)) => Err(AttachError::Transient(format!("{reason:?}"))),
+            other => Err(AttachError::Transient(format!(
+                "unexpected attach reply: {other:?}"
+            ))),
         }
-        Some(WireFrame::Refused(reason)) => Err(AttachError::Transient(format!("{reason:?}"))),
-        other => Err(AttachError::Transient(format!(
-            "unexpected attach reply: {other:?}"
-        ))),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_dial_task(
     stored: &StoredSession,
+    role: AttachRole,
+    attach_epoch: u64,
+    candidate_id: [u8; 16],
     expected_host_key: &PublicKey,
     session_key: &PrivateKey,
     resume_secret: [u8; 32],
@@ -1542,6 +2217,9 @@ fn spawn_dial_task(
     tokio::spawn(async move {
         dial_and_attach(
             &stored,
+            role,
+            attach_epoch,
+            candidate_id,
             &expected_host_key,
             &session_key,
             &resume_secret,
@@ -1645,9 +2323,8 @@ fn show_overlay_banner(
     Ok(())
 }
 
-/// Apply `(AttachedFrame)` reconciliation onto `stored` and `c2s_queue`
-/// identically for BOTH `suspect_dial` and `Reconnecting`, returning any
-/// optional offline ring-wrap notice to emit.
+/// Legacy test wrapper delegating to [`reconcile_attached_offsets_v2`].
+#[cfg(test)]
 fn reconcile_attached_offsets(
     stored: &mut StoredSession,
     c2s_queue: &mut C2sClientQueue,
@@ -1656,10 +2333,32 @@ fn reconcile_attached_offsets(
     attached_info: &AttachedFrame,
     zh: bool,
 ) -> Option<String> {
+    reconcile_attached_offsets_v2(
+        stored,
+        c2s_queue,
+        cold_resume,
+        last_acked_rx,
+        attached_info,
+        None,
+        zh,
+    )
+}
+
+fn reconcile_attached_offsets_v2(
+    stored: &mut StoredSession,
+    c2s_queue: &mut C2sClientQueue,
+    cold_resume: &mut bool,
+    last_acked_rx: &mut u64,
+    attached_info: &AttachedFrame,
+    replay_base_seq_v2: Option<u64>,
+    zh: bool,
+) -> Option<String> {
     let mut wrap_notice = None;
     if *cold_resume {
         *cold_resume = false;
-        stored.last_rx = if attached_info.replay == ReplayKind::Bytes {
+        stored.last_rx = if let Some(abs_seq) = replay_base_seq_v2 {
+            abs_seq
+        } else if attached_info.replay == ReplayKind::Bytes {
             attached_info.gap_bytes
         } else {
             0
@@ -1668,7 +2367,22 @@ fn reconcile_attached_offsets(
         c2s_queue.rebase(attached_info.c2s_acked);
     } else {
         c2s_queue.ack(attached_info.c2s_acked);
-        if attached_info.replay == ReplayKind::Bytes && attached_info.gap_bytes > 0 {
+        if let Some(abs_seq) = replay_base_seq_v2 {
+            let skipped = abs_seq.saturating_sub(stored.last_rx);
+            stored.last_rx = abs_seq;
+            *last_acked_rx = abs_seq;
+            if attached_info.replay == ReplayKind::Bytes && skipped > 0 {
+                wrap_notice = Some(if zh {
+                    format!(
+                        "\r\n\x1b[2m[meshharbor: 断线期间输出缓冲已回绕，跳过 {skipped} 字节历史输出]\x1b[0m\r\n"
+                    )
+                } else {
+                    format!(
+                        "\r\n\x1b[2m[meshharbor: output ring wrapped while offline, skipped {skipped} bytes]\x1b[0m\r\n"
+                    )
+                });
+            }
+        } else if attached_info.replay == ReplayKind::Bytes && attached_info.gap_bytes > 0 {
             stored.last_rx = stored.last_rx.saturating_add(attached_info.gap_bytes);
             *last_acked_rx = stored.last_rx;
             wrap_notice = Some(if zh {
@@ -1828,17 +2542,13 @@ async fn pause_forwards_on_resume_only(
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_attached(
-    new_h: Arc<russh::client::Handle<PinnedHostKey>>,
-    new_ch: russh::Channel<russh::client::Msg>,
-    new_dec: FrameDecoder,
-    attached_info: AttachedFrame,
-    supports_resize_px: bool,
+    attach_ok: AttachSuccess,
+    role: AttachRole,
     old_handle_to_disconnect: Option<Arc<russh::client::Handle<PinnedHostKey>>>,
     stored: &mut StoredSession,
     c2s_queue: &mut C2sClientQueue,
     pending_stdin_tail: &mut Vec<u8>,
     cold_resume: &mut bool,
-    consecutive_auth_rejects: &mut u32,
     last_acked_rx: &mut u64,
     last_stdout_ack_at: &mut Instant,
     server_supports_resize_px: &mut bool,
@@ -1857,35 +2567,58 @@ async fn apply_attached(
     ypixel: u16,
     zh: bool,
 ) -> Result<ConnState> {
-    *consecutive_auth_rejects = 0;
+    let AttachSuccess {
+        handle: new_h,
+        channel: new_ch,
+        decoder: new_dec,
+        attached: attached_info,
+        replay_base_seq_v2,
+        meta_v2,
+        protocol_v2,
+        supports_resize_px,
+        resolved_address,
+        resolved_socks_port,
+    } = attach_ok;
+
     *server_supports_resize_px = supports_resize_px;
+    stored.address = resolved_address;
+    stored.socks_port = resolved_socks_port;
+    stored.protocol_v2 = stored.protocol_v2 || protocol_v2;
+    if let Some(mut m) = meta_v2 {
+        if !stored.device.is_empty() {
+            m.host_name = stored.device.clone();
+        }
+        store::upsert_catalog_meta(m);
+    }
     filter.clear_ctrl_c_arm();
 
-    if let Some(notice) = reconcile_attached_offsets(
+    if let Some(notice) = reconcile_attached_offsets_v2(
         stored,
         c2s_queue,
         cold_resume,
         last_acked_rx,
         &attached_info,
+        replay_base_seq_v2,
         zh,
     ) {
         write_stdout_all(notice.as_bytes())?;
     }
 
-    flush_pending_tail_to_queue(pending_stdin_tail, c2s_queue, stored, None).await;
-    for (seq, chunk) in c2s_queue.unacked_chunks(MAX_DATA_CHUNK) {
-        let _ = send_wire_to_channel(
-            &new_ch,
-            &WireFrame::Data {
-                stream: STREAM_STDIN,
-                seq,
-                bytes: chunk,
-            },
-        )
-        .await;
+    if role != AttachRole::Watch {
+        flush_pending_tail_to_queue(pending_stdin_tail, c2s_queue, stored, None).await;
+        for (seq, chunk) in c2s_queue.unacked_chunks(MAX_DATA_CHUNK) {
+            let _ = send_wire_to_channel(
+                &new_ch,
+                &WireFrame::Data {
+                    stream: STREAM_STDIN,
+                    seq,
+                    bytes: chunk,
+                },
+            )
+            .await;
+        }
+        send_resize_wire(&new_ch, *server_supports_resize_px, cols, rows, xpixel, ypixel).await;
     }
-
-    send_resize_wire(&new_ch, *server_supports_resize_px, cols, rows, xpixel, ypixel).await;
 
     clear_overlay_if_visible(overlay_visible, shadow_vt, tracked_title, title_pushed)?;
     *input_full_banner_shown = false;
@@ -1927,6 +2660,7 @@ async fn apply_attached(
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_loop(
     mut stored: StoredSession,
+    role: AttachRole,
     expected_host_key: PublicKey,
     host_key_fp: String,
     client_key_fp: String,
@@ -1943,6 +2677,7 @@ async fn run_interactive_loop(
     )>,
 ) -> Result<i32> {
     let zh = prefers_zh();
+    let is_watch = role == AttachRole::Watch;
     let (mut cols, mut rows, mut xpixel, mut ypixel) = current_tty_size_with_pixels();
     let mut shadow_vt = VtScreenTracker::new(cols, rows, 0);
     let mut title_tracker = OscTitleTracker::new();
@@ -1954,13 +2689,18 @@ async fn run_interactive_loop(
     let mut filter = InputFilter::new();
     let mut raw_guard = RawModeGuard::enter(tracked_title.clone(), title_pushed.clone());
 
+    // Stable per-process make-before-break candidate ID + monotonic attach epoch.
+    let mut candidate_id = [0u8; 16];
+    rand::rng().fill_bytes(&mut candidate_id);
+    let mut attach_epoch: u64 = stored.attach_epoch.max(1);
+    let mut srtt_keepalive = SrttKeepaliveState::new();
+
     // Cold `--resume` starts in a fresh CLI process whose terminal screen is
     // blank and whose local `c2s_queue` starts at seq 0: on the very first
     // attach we request `last_rx = 0` (full screen replay/snapshot) and rebase
     // `c2s_queue` to the host's reported `c2s_acked` so zero keystrokes are
     // ever dropped by host deduplication!
     let mut cold_resume = initial.is_none();
-    let mut consecutive_auth_rejects: u32 = 0;
     let mut server_supports_resize_px = initial_supports_resize_px;
 
     // Bounded channel size 4 ensures pausing `stdin_rx.recv()` quickly triggers
@@ -2020,8 +2760,20 @@ async fn run_interactive_loop(
                 let mut exit_now: Option<i32> = None;
                 let mut stdout_io_err: Option<anyhow::Error> = None;
 
-                while let Ok(Some(frame)) = decoder.next_wire() {
+                while let Ok(Some((ty, body))) = decoder.next_raw() {
                     *last_rx_at = Instant::now();
+                    if ty == WIRE_V2_META_UPDATE {
+                        if let Ok(mut meta) = serde_json::from_slice::<SessionMetadataV2>(&body) {
+                            if !stored.device.is_empty() {
+                                meta.host_name = stored.device.clone();
+                            }
+                            store::upsert_catalog_meta(meta);
+                        }
+                        continue;
+                    }
+                    let Ok(frame) = WireFrame::decode_parts(ty, &body) else {
+                        continue;
+                    };
                     match frame {
                         WireFrame::Data { stream, seq, bytes } if stream == STREAM_STDOUT => {
                             if seq > stored.last_rx {
@@ -2085,14 +2837,17 @@ async fn run_interactive_loop(
                                 stdout_io_err = Some(e);
                                 break;
                             }
-                            shadow_vt.process(&bytes);
-                            title_tracker.process(&bytes);
+                            // Strip OSC 52 clipboard writes from replay snapshots so
+                            // reconnecting never clobbers the user's local clipboard.
+                            let safe_bytes = suppress_osc52_in_replay(&bytes);
+                            shadow_vt.process(&safe_bytes);
+                            title_tracker.process(&safe_bytes);
                             if let Some(t) = title_tracker.latest_title()
                                 && let Ok(mut g) = tracked_title.lock()
                             {
                                 *g = Some(t.to_string());
                             }
-                            if let Err(e) = write_stdout_all(&bytes) {
+                            if let Err(e) = write_stdout_all(&safe_bytes) {
                                 stdout_io_err = Some(e);
                                 break;
                             }
@@ -2134,7 +2889,11 @@ async fn run_interactive_loop(
                         WireFrame::Ping { t_ms } => {
                             let _ = send_wire_to_channel(channel, &WireFrame::Pong { t_ms }).await;
                         }
-                        WireFrame::Pong { .. } => {
+                        WireFrame::Pong { t_ms } => {
+                            let rtt = now_unix_ms().saturating_sub(t_ms);
+                            if rtt > 0 && rtt < 30_000 {
+                                srtt_keepalive.record_rtt_ms(rtt);
+                            }
                             if deadline_soon_until.is_none()
                                 && forwarding_paused_until.is_none()
                                 && !input_full_banner_shown
@@ -2213,13 +2972,22 @@ async fn run_interactive_loop(
                             }
                             let _ = send_wire_to_channel(channel, &WireFrame::ExitAck).await;
                             if !ephemeral {
+                                store::mark_catalog_ended(
+                                    &stored.sid,
+                                    Some(status.ssh_exit_code()),
+                                );
                                 store::delete(&stored.sid);
                             }
                             exit_now = Some(status.ssh_exit_code());
                             break;
                         }
                         WireFrame::Refused(reason) => {
-                            if !ephemeral {
+                            if !ephemeral && reason.is_terminal() {
+                                let code = match &reason {
+                                    RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                    _ => None,
+                                };
+                                store::mark_catalog_ended(&stored.sid, code);
                                 store::delete(&stored.sid);
                             }
                             post_exit_msg =
@@ -2290,20 +3058,16 @@ async fn run_interactive_loop(
                 tokio::select! {
                     res = poll_opt_join(suspect_dial), if has_suspect_dial => {
                         match res {
-                            Ok((new_h, new_ch, new_dec, attached_info, resize_px)) => {
+                            Ok(attach_ok) => {
                                 let old_h = handle.clone();
                                 state = apply_attached(
-                                    new_h,
-                                    new_ch,
-                                    new_dec,
-                                    attached_info,
-                                    resize_px,
+                                    attach_ok,
+                                    role,
                                     Some(old_h),
                                     &mut stored,
                                     &mut c2s_queue,
                                     &mut pending_stdin_tail,
                                     &mut cold_resume,
-                                    &mut consecutive_auth_rejects,
                                     &mut last_acked_rx,
                                     &mut last_stdout_ack_at,
                                     &mut server_supports_resize_px,
@@ -2331,7 +3095,12 @@ async fn run_interactive_loop(
                                 break;
                             }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral {
+                                if !ephemeral && ref_reason.is_terminal() {
+                                    let code = match &ref_reason {
+                                        RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                        _ => None,
+                                    };
+                                    store::mark_catalog_ended(&stored.sid, code);
                                     store::delete(&stored.sid);
                                 }
                                 exit_code = match &ref_reason {
@@ -2379,6 +3148,10 @@ async fn run_interactive_loop(
                         for act in actions {
                             match act {
                                 FilterAction::Forward(bytes) => {
+                                    if is_watch {
+                                        // Watchers are strictly read-only — never transmit stdin to PTY.
+                                        continue;
+                                    }
                                     let (chunk_opt, tail) = c2s_queue.push_preserving_tail(&bytes);
                                     if !tail.is_empty() {
                                         pending_stdin_tail.extend_from_slice(tail);
@@ -2416,6 +3189,16 @@ async fn run_interactive_loop(
                                     }
                                 }
                                 FilterAction::Detach => {
+                                    if is_watch {
+                                        post_exit_msg = Some(format!(
+                                            "meshharbor: stopped watching {}#{} (session untouched).",
+                                            stored.device,
+                                            stored.sid.short_hex()
+                                        ));
+                                        exit_code = 0;
+                                        should_break = true;
+                                        break;
+                                    }
                                     if stored.last_rx > last_acked_rx {
                                         last_acked_rx = stored.last_rx;
                                         let _ = send_wire_to_channel(
@@ -2452,6 +3235,16 @@ async fn run_interactive_loop(
                                     break;
                                 }
                                 FilterAction::Terminate => {
+                                    if is_watch {
+                                        post_exit_msg = Some(format!(
+                                            "meshharbor: stopped watching {}#{} (read-only watcher cannot terminate session).",
+                                            stored.device,
+                                            stored.sid.short_hex()
+                                        ));
+                                        exit_code = 0;
+                                        should_break = true;
+                                        break;
+                                    }
                                     let _ = send_wire_to_channel(channel, &WireFrame::Terminate).await;
                                     let mut confirmed = false;
                                     let dl = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2468,6 +3261,7 @@ async fn run_interactive_loop(
                                         }
                                     }
                                     if confirmed && !ephemeral {
+                                        store::mark_catalog_ended(&stored.sid, None);
                                         store::delete(&stored.sid);
                                     }
                                     post_exit_msg = Some(if confirmed {
@@ -2478,14 +3272,12 @@ async fn run_interactive_loop(
                                         }
                                     } else if zh {
                                         format!(
-                                            "meshharbor: 已发送结束指令但未收到退出确认，可运行 `mh ssh {} --kill {}` 确认。",
-                                            stored.device,
+                                            "meshharbor: 已发送结束指令但未收到退出确认，可运行 `mh ssh kill {}` 确认。",
                                             stored.sid.short_hex()
                                         )
                                     } else {
                                         format!(
-                                            "meshharbor: terminate sent without exit confirmation; run `mh ssh {} --kill {}` to verify.",
-                                            stored.device,
+                                            "meshharbor: terminate sent without exit confirmation; run `mh ssh kill {}` to verify.",
                                             stored.sid.short_hex()
                                         )
                                     });
@@ -2520,15 +3312,17 @@ async fn run_interactive_loop(
                         xpixel = new_xp;
                         ypixel = new_yp;
                         shadow_vt.resize(cols, rows);
-                        send_resize_wire(
-                            channel,
-                            server_supports_resize_px,
-                            cols,
-                            rows,
-                            xpixel,
-                            ypixel,
-                        )
-                        .await;
+                        if !is_watch {
+                            send_resize_wire(
+                                channel,
+                                server_supports_resize_px,
+                                cols,
+                                rows,
+                                xpixel,
+                                ypixel,
+                            )
+                            .await;
+                        }
                     }
                     _ = tick.tick() => {
                         let now = Instant::now();
@@ -2573,7 +3367,7 @@ async fn run_interactive_loop(
                             }
                         }
                         let silent = now.saturating_duration_since(*last_rx_at);
-                        if silent >= HARD_DROP_AFTER {
+                        if silent >= srtt_keepalive.hard_drop_after() {
                             if let Some(jh) = suspect_dial.take() {
                                 jh.abort();
                             }
@@ -2593,7 +3387,7 @@ async fn run_interactive_loop(
                             };
                             continue;
                         }
-                        if silent >= SUSPECT_AFTER {
+                        if silent >= srtt_keepalive.suspect_after() {
                             let _ = show_overlay_banner(
                                 &mut overlay_visible,
                                 &shadow_vt,
@@ -2608,10 +3402,16 @@ async fn run_interactive_loop(
                                 zh,
                             );
 
-                            // Non-blocking make-before-break redial task!
+                            // Non-blocking make-before-break candidate redial
+                            // with matching `candidate_id` (prevents self-supersession!).
                             if suspect_dial.is_none() {
+                                attach_epoch = attach_epoch.saturating_add(1);
+                                stored.attach_epoch = attach_epoch;
                                 *suspect_dial = Some(spawn_dial_task(
                                     &stored,
+                                    role,
+                                    attach_epoch,
+                                    candidate_id,
                                     &expected_host_key,
                                     &session_key,
                                     resume_secret,
@@ -2625,7 +3425,9 @@ async fn run_interactive_loop(
                                     None,
                                 ));
                             }
-                        } else if now.saturating_duration_since(*last_ping_at) >= PING_EVERY {
+                        } else if now.saturating_duration_since(*last_ping_at)
+                            >= srtt_keepalive.ping_interval()
+                        {
                             *last_ping_at = now;
                             let _ = send_wire_to_channel(
                                 channel,
@@ -2645,11 +3447,15 @@ async fn run_interactive_loop(
                 fast_cadence,
                 in_flight,
             } => {
-                if now_unix_ms() >= stored.deadline_ms {
+                if !matches!(stored.ttl, Some(SessionTtl::Forever))
+                    && stored.deadline_ms != u64::MAX
+                    && now_unix_ms() >= stored.deadline_ms
+                {
                     if let Some(jh) = in_flight.take() {
                         jh.abort();
                     }
                     if !ephemeral {
+                        store::mark_catalog_ended(&stored.sid, None);
                         store::delete(&stored.sid);
                     }
                     post_exit_msg = Some(if zh {
@@ -2695,8 +3501,13 @@ async fn run_interactive_loop(
                 tokio::select! {
                     _ = tokio::time::sleep_until(wait_until), if !dialing => {
                         let rx_override = if cold_resume { Some(0) } else { None };
+                        attach_epoch = attach_epoch.saturating_add(1);
+                        stored.attach_epoch = attach_epoch;
                         *in_flight = Some(spawn_dial_task(
                             &stored,
+                            role,
+                            attach_epoch,
+                            candidate_id,
                             &expected_host_key,
                             &session_key,
                             resume_secret,
@@ -2712,19 +3523,15 @@ async fn run_interactive_loop(
                     }
                     res = poll_opt_join(in_flight), if dialing => {
                         match res {
-                            Ok((new_h, new_ch, new_dec, attached_info, resize_px)) => {
+                            Ok(attach_ok) => {
                                 state = apply_attached(
-                                    new_h,
-                                    new_ch,
-                                    new_dec,
-                                    attached_info,
-                                    resize_px,
+                                    attach_ok,
+                                    role,
                                     None,
                                     &mut stored,
                                     &mut c2s_queue,
                                     &mut pending_stdin_tail,
                                     &mut cold_resume,
-                                    &mut consecutive_auth_rejects,
                                     &mut last_acked_rx,
                                     &mut last_stdout_ack_at,
                                     &mut server_supports_resize_px,
@@ -2751,26 +3558,29 @@ async fn run_interactive_loop(
                                 break;
                             }
                             Err(AttachError::AuthRejected(msg)) => {
-                                consecutive_auth_rejects = consecutive_auth_rejects.saturating_add(1);
-                                if consecutive_auth_rejects >= MAX_CONSECUTIVE_AUTH_REJECTS {
-                                    if !ephemeral {
-                                        store::delete(&stored.sid);
-                                    }
-                                    post_exit_msg = Some(if zh {
-                                        format!("meshharbor: 目标设备连续拒绝会话凭证（{msg}），会话已失效或已被撤销。")
-                                    } else {
-                                        format!("meshharbor: target rejected session key {consecutive_auth_rejects} times ({msg}); session expired or revoked.")
-                                    });
-                                    exit_code = 255;
-                                    break;
-                                }
+                                // NEVER destructively delete local credentials or Client A's
+                                // catalog entry on transient auth rejections! Keep retrying
+                                // with bounded backoff so target restarts/policy reloads
+                                // cannot wipe a surviving session.
+                                debug_assert!(!auth_reject_should_delete_local_record());
+                                tracing::debug!(
+                                    device = %stored.device,
+                                    sid = %stored.sid.short_hex(),
+                                    error = %msg,
+                                    "ssh-resume: auth rejected on reconnect — preserving local catalog and retrying"
+                                );
                                 *attempt = attempt.saturating_add(1);
                                 let base_ms = BACKOFF_MS[(*attempt).min(BACKOFF_MS.len() - 1)];
                                 let jitter = now_unix_ms() % 150;
                                 *next_try_at = Instant::now() + Duration::from_millis(base_ms + jitter);
                             }
                             Err(AttachError::TerminalRefused(ref_reason)) => {
-                                if !ephemeral {
+                                if !ephemeral && ref_reason.is_terminal() {
+                                    let code = match &ref_reason {
+                                        RefuseReason::Ended { status } => Some(status.ssh_exit_code()),
+                                        _ => None,
+                                    };
+                                    store::mark_catalog_ended(&stored.sid, code);
                                     store::delete(&stored.sid);
                                 }
                                 exit_code = match &ref_reason {
@@ -3077,6 +3887,42 @@ async fn wait_subsystem_accepted(channel: &mut russh::Channel<russh::client::Msg
         }
     }
     false
+}
+
+async fn send_raw_json_to_channel<T: serde::Serialize>(
+    channel: &russh::Channel<russh::client::Msg>,
+    frame_type: u8,
+    val: &T,
+) -> Result<()> {
+    let body = serde_json::to_vec(val).context("encoding v2 JSON wire payload")?;
+    let raw = encode_raw(frame_type, &body).context("encoding raw wire frame")?;
+    tokio::time::timeout(Duration::from_secs(3), channel.data(&raw[..]))
+        .await
+        .map_err(|_| anyhow!("sending v2 wire frame over SSH channel timed out"))?
+        .map_err(|e| anyhow!("sending v2 wire frame over SSH channel: {e}"))
+}
+
+async fn read_raw_from_channel(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    decoder: &mut FrameDecoder,
+    timeout: Duration,
+) -> Result<Option<(u8, Vec<u8>)>> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(raw) = decoder.next_raw()? {
+                return Ok(Some(raw));
+            }
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => decoder.push(&data),
+                Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for raw wire frame")?
 }
 
 async fn send_wire_to_channel(
@@ -3583,6 +4429,12 @@ mod tests {
             tenant_id: None,
             user_id: None,
             agent_id: None,
+            requested_user: None,
+            name: None,
+            tags: Vec::new(),
+            ttl: None,
+            protocol_v2: false,
+            attach_epoch: 0,
         };
         let mut c2s = C2sClientQueue::new(65536);
         assert!(c2s.push(b"abc").is_some());
@@ -3608,6 +4460,87 @@ mod tests {
         assert_eq!(stored.last_rx, 1500);
         assert_eq!(last_acked_rx, 1500);
         assert_eq!(c2s.buffered_len(), 0);
+    }
+
+    #[test]
+    fn v2_srtt_keepalive_scales_cleanly_for_high_rtt_links_without_false_drops() {
+        let mut low = SrttKeepaliveState::new();
+        for _ in 0..8 {
+            low.record_rtt_ms(20);
+        }
+        assert_eq!(low.ping_interval(), Duration::from_secs(2));
+        assert_eq!(low.suspect_after(), Duration::from_secs(6));
+        assert_eq!(low.hard_drop_after(), Duration::from_secs(20));
+
+        // 600ms RTT link (e.g. transoceanic DERP): suspect & hard-drop scale cleanly above RTT!
+        let mut med = SrttKeepaliveState::new();
+        for _ in 0..8 {
+            med.record_rtt_ms(600);
+        }
+        assert!(med.suspect_after() >= Duration::from_secs(6));
+        assert!(med.hard_drop_after() >= Duration::from_secs(20));
+
+        // 1500ms RTT link with jitter: never falsely drops!
+        let mut high = SrttKeepaliveState::new();
+        for rtt in [1200, 1500, 1400, 1600, 1500, 1550] {
+            high.record_rtt_ms(rtt);
+        }
+        assert!(high.suspect_after() >= Duration::from_secs(8));
+        assert!(high.hard_drop_after() >= Duration::from_secs(20));
+        assert!(high.hard_drop_after() > high.suspect_after());
+        assert!(!auth_reject_should_delete_local_record());
+    }
+
+    #[test]
+    fn v2_reconcile_attached_uses_exact_absolute_replay_base_seq() {
+        let mut stored = StoredSession {
+            sid: SessionId::generate(),
+            device: "dev-v2".into(),
+            address: "100.64.0.9".into(),
+            port: 2222,
+            socks_port: None,
+            host_pubkey: "k".into(),
+            session_privkey_openssh: "s".into(),
+            resume_secret_hex: "11".repeat(32),
+            created_ms: 1,
+            deadline_ms: u64::MAX,
+            last_rx: 2_000,
+            c2s_next: 10,
+            tenant_id: None,
+            user_id: None,
+            agent_id: None,
+            requested_user: Some("alice".into()),
+            name: Some("gpu-train".into()),
+            tags: vec!["ml".into()],
+            ttl: Some(SessionTtl::Forever),
+            protocol_v2: true,
+            attach_epoch: 2,
+        };
+        assert!(!stored.is_expired());
+        assert_eq!(stored.ssh_username(), "alice");
+
+        let mut c2s = C2sClientQueue::new(65536);
+        let mut cold_resume = false;
+        let mut last_acked_rx = 2_000u64;
+        let attached = AttachedFrame {
+            server_proof: [0u8; 32],
+            replay: ReplayKind::Bytes,
+            gap_bytes: 999_999, // ignored when absolute replay_base_seq_v2 is present!
+            c2s_acked: 0,
+        };
+        let notice = reconcile_attached_offsets_v2(
+            &mut stored,
+            &mut c2s,
+            &mut cold_resume,
+            &mut last_acked_rx,
+            &attached,
+            Some(2_750),
+            false,
+        );
+        assert!(notice.is_some());
+        assert!(notice.unwrap().contains("750"));
+        assert_eq!(stored.last_rx, 2_750);
+        assert_eq!(last_acked_rx, 2_750);
     }
 
     #[tokio::test]
@@ -3914,6 +4847,154 @@ mod tests {
         );
 
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "").await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_non_attaching_mgmt_kill_rpc_verifies_termination_without_attaching() {
+        use meshharbor_node_core::pty_resume::frame::HelloFrame;
+        use meshharbor_node_core::pty_resume::v2::types::PROTO_VERSION_V2;
+        use std::sync::atomic::AtomicBool;
+
+        struct MockV2MgmtServer {
+            attach_seen: Arc<AtomicBool>,
+            kill_seen: Arc<AtomicBool>,
+            expected_sid: SessionId,
+            decoders: std::collections::HashMap<russh::ChannelId, FrameDecoder>,
+        }
+
+        impl russh::server::Handler for MockV2MgmtServer {
+            type Error = russh::Error;
+
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn subsystem_request(
+                &mut self,
+                channel: russh::ChannelId,
+                name: &str,
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                if name != SUBSYSTEM_NAME_V2 {
+                    session.channel_failure(channel)?;
+                    return Ok(());
+                }
+                session.channel_success(channel)?;
+                self.decoders.insert(channel, FrameDecoder::new());
+                let hello = WireFrame::Hello(HelloFrame {
+                    proto_max: PROTO_VERSION_V2,
+                    server_nonce: [0x55; 32],
+                    caps: vec!["v2".into(), "mgmt".into()],
+                })
+                .encode()
+                .unwrap();
+                session.data(channel, hello)?;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                let dec = self.decoders.entry(channel).or_default();
+                dec.push(data);
+                while let Ok(Some((ty, body))) = dec.next_raw() {
+                    if ty == WIRE_V2_ATTACH {
+                        self.attach_seen.store(true, Ordering::SeqCst);
+                    }
+                    if ty == WIRE_V2_MGMT_REQ {
+                        let req: MgmtRequestV2 = serde_json::from_slice(&body).unwrap();
+                        if let MgmtRequestV2::Kill { session_id, force } = req {
+                            assert_eq!(session_id, self.expected_sid);
+                            assert!(force);
+                            self.kill_seen.store(true, Ordering::SeqCst);
+                            let resp = MgmtResponseV2 {
+                                ok: true,
+                                error: None,
+                                sessions: Vec::new(),
+                                session: None,
+                                output: None,
+                                killed_verified: Some(true),
+                                warnings: Vec::new(),
+                                doctor: None,
+                            };
+                            let raw =
+                                encode_raw(WIRE_V2_MGMT_RESP, &serde_json::to_vec(&resp).unwrap())
+                                    .unwrap();
+                            session.data(channel, raw)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let sid = SessionId::generate();
+        let attach_seen = Arc::new(AtomicBool::new(false));
+        let kill_seen = Arc::new(AtomicBool::new(false));
+        let host_key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[21u8; 32]));
+        let expected_pub = host_key.public_key().clone();
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(russh::server::run_stream(
+            server_cfg,
+            s_io,
+            MockV2MgmtServer {
+                attach_seen: attach_seen.clone(),
+                kill_seen: kill_seen.clone(),
+                expected_sid: sid,
+                decoders: std::collections::HashMap::new(),
+            },
+        ));
+        let mut handle = russh::client::connect_stream(
+            Arc::new(ssh_client_config()),
+            c_io,
+            PinnedHostKey {
+                expected: expected_pub,
+                mismatch: Arc::new(AtomicBool::new(false)),
+                allow_agent_forward: false,
+                remote_forwards: Arc::new(std::sync::RwLock::new(Vec::new())),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(handle.authenticate_none("alice").await.unwrap().success());
+
+        let resp = send_v2_mgmt_on_handle(
+            handle,
+            &MgmtRequestV2::Kill {
+                session_id: sid,
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.killed_verified, Some(true));
+        assert!(kill_seen.load(Ordering::SeqCst));
+        assert!(
+            !attach_seen.load(Ordering::SeqCst),
+            "v2 Kill RPC MUST NOT send Attach or steal active controller"
+        );
         srv.abort();
     }
 }

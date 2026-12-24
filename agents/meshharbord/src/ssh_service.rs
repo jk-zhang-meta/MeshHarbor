@@ -662,8 +662,20 @@ fn endpoint_body(
     })
 }
 
-/// The SYSTEM process owns the key and shell. Only a fresh, authenticated
-/// no-content reply keeps this one grant alive. The worker cannot renew it.
+/// Classify a SYSTEM-service lease check HTTP response status.
+///
+/// Only explicit revocation / expiry / deletion statuses (`401`, `403`, `404`,
+/// `410`) revoke the active SSH session. Transient network/timeout errors
+/// (`None`) or server `5xx` / `429` / `408` glitches MUST NOT fire spurious
+/// revocations during control-plane blips.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn service_lease_status_revokes(status: Option<u16>) -> bool {
+    matches!(status, Some(401 | 403 | 404 | 410))
+}
+
+/// The SYSTEM process owns the key and shell. Only an explicit revocation /
+/// expiry or hard deadline terminates the grant; transient HTTP/network errors
+/// retry rather than killing live sessions.
 #[cfg(all(windows, feature = "ssh-server"))]
 async fn watch_lease(
     client: reqwest::Client,
@@ -683,16 +695,34 @@ async fn watch_lease(
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let now = Instant::now();
-        if now >= until
-            || (now >= redeem_by && !crate::ssh::service_session_open(&grant_id))
-            || !client
-                .post(&url)
-                .bearer_auth(&anchor.service_token)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-                .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+        if now >= until || (now >= redeem_by && !crate::ssh::service_session_open(&grant_id)) {
+            crate::ssh::revoke_classic_sessions(
+                "service",
+                "session",
+                None,
+                Some(&grant_id),
+                Some("ssh_lease_ended"),
+            );
+            return;
+        }
+        let status = match client
+            .post(&url)
+            .bearer_auth(&anchor.service_token)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
         {
+            Ok(resp) => Some(resp.status().as_u16()),
+            Err(err) => {
+                tracing::debug!(
+                    %grant_id,
+                    error = %err,
+                    "ssh-service: transient lease check error — keeping session alive"
+                );
+                None
+            }
+        };
+        if service_lease_status_revokes(status) {
             // Also tombstones a key between consumption and registration.
             crate::ssh::revoke_classic_sessions(
                 "service",
@@ -759,7 +789,10 @@ pub(crate) async fn claim_grant(
                 "ssh-service: claimed a grant for the SYSTEM service's SSH"
             );
             crate::exec_service::accept_claim_epoch(epoch)?;
-            // No named account: the service never serves one.
+            // No named account: the service never serves one. Permit resumable
+            // interactive sessions whenever not restricted to one-command and
+            // enabled globally on this device (no silent downgrade).
+            let resume_allowed = !one_command && crate::ssh_persist::resume_enabled_globally();
             crate::ssh::record_grant_ex(
                 grant_id.clone(),
                 public_key,
@@ -772,7 +805,7 @@ pub(crate) async fn claim_grant(
                 one_command,
                 Some("service".into()),
                 None,
-                Some(false),
+                Some(resume_allowed),
             )
             .map_err(|e| e.to_string())?;
             if lease {
@@ -1324,6 +1357,21 @@ mod tests {
         assert_eq!(rpc, ["ssh", "ssh-consent", "ssh-system"]);
         apply_word(&mut rpc, false);
         assert_eq!(rpc, ["ssh", "ssh-consent"], "`ssh` stays");
+    }
+
+    #[test]
+    fn service_lease_transient_errors_do_not_revoke_explicit_4xx_does() {
+        assert!(!service_lease_status_revokes(Some(204)));
+        assert!(!service_lease_status_revokes(None));
+        assert!(!service_lease_status_revokes(Some(408)));
+        assert!(!service_lease_status_revokes(Some(429)));
+        assert!(!service_lease_status_revokes(Some(500)));
+        assert!(!service_lease_status_revokes(Some(502)));
+        assert!(!service_lease_status_revokes(Some(503)));
+        assert!(service_lease_status_revokes(Some(401)));
+        assert!(service_lease_status_revokes(Some(403)));
+        assert!(service_lease_status_revokes(Some(404)));
+        assert!(service_lease_status_revokes(Some(410)));
     }
 
     /// FR-90 P3-8-2a — the SYSTEM service says it holds one command, on its

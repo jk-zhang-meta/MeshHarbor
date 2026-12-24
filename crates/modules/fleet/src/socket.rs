@@ -2372,7 +2372,16 @@ async fn handle_agent_exec_request(
     };
     // Attribute the request, target-side checks and audit to the target
     // organization. A cross-organization session is online-only.
-    let res = crate::agent_exec::dispatch(state, agent.tenant_id, &agent, &caller, &body).await;
+    // Preserve the CLI's `request_id` end-to-end for idempotency & `RpcCancel`.
+    let res = crate::agent_exec::dispatch_with_request_id(
+        state,
+        agent.tenant_id,
+        &agent,
+        &caller,
+        &body,
+        Some(request_id.clone()),
+    )
+    .await;
     let offline_cap = if agent.tenant_id == tenant_id && res.outcome.error.is_none()
         && !meshharbor_core::grants::configured(&state.core, tenant_id).await
     {

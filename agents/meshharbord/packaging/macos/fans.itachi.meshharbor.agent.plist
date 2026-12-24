@@ -31,6 +31,10 @@
         <false/>
     </dict>
 
+    <!-- SSH v2 PTY survival: do not kill detached `ssh-pty-host` children on agent restart/upgrade. -->
+    <key>AbandonProcessGroup</key>
+    <true/>
+
     <key>ProcessType</key>
     <string>Interactive</string>
 

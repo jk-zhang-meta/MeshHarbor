@@ -397,6 +397,18 @@ pub struct AgentPeer {
     host_candidate_count: Arc<std::sync::atomic::AtomicU32>,
     host_gather_done: Arc<std::sync::atomic::AtomicBool>,
     host_candidate_notify: Arc<tokio::sync::Notify>,
+    /// Serialises SDP offer/answer/ICE-restart mutations so concurrent
+    /// browser-initiated and agent-initiated ICE restarts cannot interleave.
+    negotiation_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Monotonic ICE restart generation counter (`0` = initial negotiation,
+    /// incremented on each completed ICE restart offer or answer).
+    ice_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Last observed remote `a=ice-ufrag:` value; a different ufrag in a
+    /// subsequent offer identifies an incoming browser-initiated ICE restart.
+    last_remote_ice_ufrag: Arc<std::sync::Mutex<Option<String>>>,
+    /// Consecutive ICE restart attempts during the current disconnect episode
+    /// (reset to `0` whenever the peer reaches `Connected`).
+    ice_restart_attempts: Arc<std::sync::atomic::AtomicU32>,
     /// Keeps an on-demand Linux virtual desktop alive while this remote-control
     /// session is active; dropping `AgentPeer` releases the lease into the
     /// warm-idle grace window.
@@ -780,6 +792,16 @@ impl AgentPeer {
         setting.set_sctp_max_receive_buffer_size(crate::files::sctp_rwnd_for_transport(
             sctp_constrained,
         ));
+        // Weak-network ICE timeouts: default 5s/25s/2s triggers spurious
+        // Disconnected flaps after 2 lost keepalives on 500–1500 ms high-RTT or
+        // 20%-loss links. 10s disconnected / 35s failed / 3s keepalive absorbs
+        // transient cellular/Wi-Fi jitter while still surfacing genuine drops
+        // promptly for ICE restart.
+        setting.set_ice_timeouts(
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(35)),
+            Some(Duration::from_secs(3)),
+        );
         // FR-16 L0 — the loopback harness routes this session's ICE through a
         // webrtc-util vnet (a set delay, jitter and loss). Only the test-only
         // `synthetic-frame-source` build carries the hook. Applied last, so
@@ -1305,6 +1327,12 @@ impl AgentPeer {
         // FR-102 P9c — the carrier slot, filled once after `Connected`.
         let carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>> =
             Arc::new(std::sync::OnceLock::new());
+        let negotiation_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let ice_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_remote_ice_ufrag: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let ice_restart_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let connected_once_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
@@ -1313,6 +1341,10 @@ impl AgentPeer {
             let kf_on_connect = keyframe_requested.clone();
             let connected_kf = connected_keyframe_pending.clone();
             let wake_on_connect = keyframe_wake.clone();
+            let connected_once_cb = connected_once_flag.clone();
+            let neg_lock_cb = negotiation_lock.clone();
+            let ice_gen_cb = ice_generation.clone();
+            let ice_attempts_cb = ice_restart_attempts.clone();
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(
                     session = %session_id,
@@ -1321,6 +1353,8 @@ impl AgentPeer {
                     "PC state change"
                 );
                 if matches!(s, RTCPeerConnectionState::Connected) {
+                    connected_once_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ice_attempts_cb.store(0, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(feature = "rc-latency-bench")]
                     crate::latency_bench::note_stage(
                         session_id,
@@ -1334,6 +1368,11 @@ impl AgentPeer {
                     wake_on_connect.notify_waiters();
                 }
                 let tx = tx.clone();
+                let pc_weak_cb = pc_for_carrier.clone();
+                let connected_once_async = connected_once_cb.clone();
+                let neg_lock_async = neg_lock_cb.clone();
+                let ice_gen_async = ice_gen_cb.clone();
+                let ice_attempts_async = ice_attempts_cb.clone();
                 // FR-102 P9c — record what the session rides, once. A weak
                 // handle: the observation must not keep a closed peer alive,
                 // and a peer gone before the settle records nothing.
@@ -1376,6 +1415,40 @@ impl AgentPeer {
                         }
                     }
                     if matches!(s, RTCPeerConnectionState::Failed) {
+                        // On an already-established session, attempt a bounded
+                        // ICE restart before tearing down the entire RC session
+                        // (handles NAT rebinding, Wi-Fi -> 5G roaming, and
+                        // post-sleep route changes).
+                        if connected_once_async.load(std::sync::atomic::Ordering::Relaxed)
+                            && let Some(pc_strong) = pc_weak_cb.upgrade()
+                        {
+                            let attempt = ice_attempts_async
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if attempt <= MAX_ICE_RESTART_ATTEMPTS {
+                                match perform_agent_ice_restart(
+                                    &pc_strong,
+                                    session_id,
+                                    &tx,
+                                    &neg_lock_async,
+                                    &ice_gen_async,
+                                    attempt,
+                                    "ice_failed",
+                                )
+                                .await
+                                {
+                                    Ok(_) => return,
+                                    Err(e) => {
+                                        warn!(
+                                            session = %session_id,
+                                            attempt,
+                                            %e,
+                                            "ICE restart on Failed did not succeed — terminating session"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let _ = tx
                             .send(ClientMsg::Terminate {
                                 session_id,
@@ -1466,9 +1539,16 @@ impl AgentPeer {
         {
             let pc_watch = std::sync::Arc::downgrade(&pc);
             let tx_watch = outbound.clone();
+            let neg_lock_watch = negotiation_lock.clone();
+            let ice_gen_watch = ice_generation.clone();
+            let ice_attempts_watch = ice_restart_attempts.clone();
+            let connected_once_watch = connected_once_flag.clone();
             tokio::spawn(async move {
                 const CONNECT_DEADLINE: Duration = Duration::from_secs(45);
-                const DISCONNECTED_GRACE: Duration = Duration::from_secs(20);
+                // Raised from 20s -> 40s so a mid-session ICE restart triggered
+                // at 10s of Disconnected has a full 30s to negotiate + converge
+                // over high-RTT / roaming links before the watchdog kills it.
+                const DISCONNECTED_GRACE: Duration = Duration::from_secs(40);
                 if matches!(
                     tunnel_core::env::node_env("SESSION_WATCHDOG").as_deref(),
                     Some("0") | Some("false")
@@ -1478,23 +1558,119 @@ impl AgentPeer {
                 let started = std::time::Instant::now();
                 let mut connected_once = false;
                 let mut disconnected_since: Option<std::time::Instant> = None;
+                let mut last_ice_restart_at: Option<std::time::Instant> = None;
+                let mut wake_rx = crate::sleep_notice::subscribe_wake();
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
-                    tick.tick().await;
+                    let woke = tokio::select! {
+                        _ = tick.tick() => false,
+                        res = wake_rx.changed() => res.is_ok(),
+                    };
                     // Session torn down normally → the Arc dropped; exit.
                     let Some(pc) = pc_watch.upgrade() else { return };
                     let state = pc.connection_state();
                     if matches!(state, RTCPeerConnectionState::Connected) {
                         connected_once = true;
+                        connected_once_watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                        ice_attempts_watch.store(0, std::sync::atomic::Ordering::Relaxed);
+                        last_ice_restart_at = None;
                     }
-                    if matches!(state, RTCPeerConnectionState::Disconnected) {
+                    if woke {
+                        // System resumed from suspend/sleep: proactively initiate
+                        // ICE restart on an established session so stale NAT
+                        // bindings re-probe immediately without waiting for
+                        // transport timeout.
+                        if connected_once
+                            && !matches!(state, RTCPeerConnectionState::Closed)
+                            && last_ice_restart_at
+                                .is_none_or(|t| t.elapsed() >= ICE_RESTART_AFTER_DISCONNECTED)
+                        {
+                            let attempt = ice_attempts_watch
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if attempt <= MAX_ICE_RESTART_ATTEMPTS {
+                                last_ice_restart_at = Some(std::time::Instant::now());
+                                disconnected_since.get_or_insert_with(std::time::Instant::now);
+                                if let Err(e) = perform_agent_ice_restart(
+                                    &pc,
+                                    session_id,
+                                    &tx_watch,
+                                    &neg_lock_watch,
+                                    &ice_gen_watch,
+                                    attempt,
+                                    "os_wake",
+                                )
+                                .await
+                                {
+                                    warn!(
+                                        session = %session_id,
+                                        attempt,
+                                        %e,
+                                        "session watchdog: OS-wake ICE restart failed"
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // If `on_peer_connection_state_change` caught `Failed` and
+                    // kicked off an ICE restart, keep watching under
+                    // `DISCONNECTED_GRACE` instead of disarming prematurely so
+                    // an unanswered post-Failed restart still gets reaped.
+                    let in_post_failed_restart = matches!(state, RTCPeerConnectionState::Failed)
+                        && connected_once
+                        && {
+                            let n = ice_attempts_watch.load(std::sync::atomic::Ordering::Relaxed);
+                            n > 0 && n <= MAX_ICE_RESTART_ATTEMPTS
+                        };
+                    let effective_state = if in_post_failed_restart {
+                        RTCPeerConnectionState::Disconnected
+                    } else {
+                        state
+                    };
+                    if matches!(effective_state, RTCPeerConnectionState::Disconnected) {
                         disconnected_since.get_or_insert_with(std::time::Instant::now);
                     } else {
                         disconnected_since = None;
                     }
+                    // Attempt a bounded ICE restart after prolonged Disconnected
+                    // (10s) before giving up at DISCONNECTED_GRACE (40s).
+                    if connected_once
+                        && matches!(state, RTCPeerConnectionState::Disconnected)
+                        && let Some(since) = disconnected_since
+                        && since.elapsed() >= ICE_RESTART_AFTER_DISCONNECTED
+                        && last_ice_restart_at
+                            .is_none_or(|t| t.elapsed() >= ICE_RESTART_AFTER_DISCONNECTED)
+                    {
+                        let cur = ice_attempts_watch.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur < MAX_ICE_RESTART_ATTEMPTS {
+                            let attempt = ice_attempts_watch
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            last_ice_restart_at = Some(std::time::Instant::now());
+                            if let Err(e) = perform_agent_ice_restart(
+                                &pc,
+                                session_id,
+                                &tx_watch,
+                                &neg_lock_watch,
+                                &ice_gen_watch,
+                                attempt,
+                                "disconnected_timeout",
+                            )
+                            .await
+                            {
+                                warn!(
+                                    session = %session_id,
+                                    attempt,
+                                    %e,
+                                    "session watchdog: Disconnected ICE restart failed"
+                                );
+                            }
+                        }
+                    }
                     match session_watchdog_verdict(
-                        state,
+                        effective_state,
                         connected_once,
                         started.elapsed(),
                         disconnected_since.map(|t| t.elapsed()),
@@ -1509,6 +1685,7 @@ impl AgentPeer {
                                 state = ?state,
                                 connected_once,
                                 elapsed_s = started.elapsed().as_secs(),
+                                ice_restarts = ice_attempts_watch.load(std::sync::atomic::Ordering::Relaxed),
                                 "session watchdog: peer never became (or stopped being) usable — terminating stuck session"
                             );
                             // Task #8 — the send fails when the control WS
@@ -2189,6 +2366,10 @@ impl AgentPeer {
             host_candidate_count,
             host_gather_done,
             host_candidate_notify,
+            negotiation_lock,
+            ice_generation,
+            last_remote_ice_ufrag,
+            ice_restart_attempts,
             #[cfg(target_os = "linux")]
             _vd_lease: vd_lease,
         })
@@ -2304,9 +2485,92 @@ impl AgentPeer {
         self.session_id
     }
 
+    /// Current monotonic ICE restart generation (`0` before any ICE restart).
+    #[allow(dead_code)]
+    pub fn ice_generation(&self) -> u64 {
+        self.ice_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Trigger an agent-initiated ICE restart (`RTCOfferOptions { ice_restart: true }`)
+    /// and send the resulting `rc:sdp.offer` over this session's signaling channel.
+    /// Returns the incremented ICE generation on success.
+    #[allow(dead_code)]
+    pub async fn trigger_ice_restart(&self, reason: &str) -> Result<u64> {
+        let attempt = self
+            .ice_restart_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        perform_agent_ice_restart(
+            &self.pc,
+            self.session_id,
+            &self.outbound,
+            &self.negotiation_lock,
+            &self.ice_generation,
+            attempt,
+            reason,
+        )
+        .await
+    }
+
+    /// Handle a mid-session browser-initiated ICE restart offer on this
+    /// existing `AgentPeer` (re-uses `handle_offer`, which serialises via
+    /// `negotiation_lock` and bumps `ice_generation` when `a=ice-ufrag:` changes).
+    #[allow(dead_code)]
+    pub async fn handle_ice_restart_offer(&self, offer_sdp: String) -> Result<String> {
+        self.handle_offer(offer_sdp).await
+    }
+
+    /// Apply the controller's `rc:sdp.answer` completing an agent-initiated
+    /// ICE restart offer.
+    #[allow(dead_code)]
+    pub async fn handle_answer(&self, answer_sdp: String) -> Result<()> {
+        let _neg = self.negotiation_lock.lock().await;
+        let munged_answer = answer_sdp.replace("H265/90000", "HEVC/90000");
+        let munged_answer = self.rc_overlay.strip_sdp(&munged_answer);
+        let answer = RTCSessionDescription::answer(munged_answer).context("parse answer")?;
+        self.pc
+            .set_remote_description(answer)
+            .await
+            .context("set_remote_description (answer)")?;
+        if let Some(ufrag) = extract_ice_ufrag(&answer_sdp)
+            && let Ok(mut guard) = self.last_remote_ice_ufrag.lock()
+        {
+            *guard = Some(ufrag.to_string());
+        }
+        info!(
+            session = %self.session_id,
+            ice_generation = self.ice_generation(),
+            "rc:sdp.answer applied (ICE restart)"
+        );
+        Ok(())
+    }
+
     pub async fn handle_offer(&self, offer_sdp: String) -> Result<String> {
+        let _neg = self.negotiation_lock.lock().await;
         #[cfg(feature = "rc-latency-bench")]
         crate::latency_bench::note_stage(self.session_id, "offer_received", serde_json::json!({}));
+        let is_ice_restart = {
+            let prev = self
+                .last_remote_ice_ufrag
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            is_ice_restart_offer(prev.as_deref(), &offer_sdp)
+        };
+        if is_ice_restart {
+            let ice_gen = self
+                .ice_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.ice_restart_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            info!(
+                session = %self.session_id,
+                ice_generation = ice_gen,
+                "rc: handling remote ICE restart offer"
+            );
+        }
         // SDP codec-name normalisation for H.265:
         // RFC 7798 specifies the SDP rtpmap subtype as `H265` ("H265/90000"),
         // and every browser (Chrome, Edge, Safari) emits exactly that in its
@@ -2333,6 +2597,11 @@ impl AgentPeer {
             .set_remote_description(offer)
             .await
             .context("set_remote_description")?;
+        if let Some(ufrag) = extract_ice_ufrag(&offer_sdp)
+            && let Ok(mut guard) = self.last_remote_ice_ufrag.lock()
+        {
+            *guard = Some(ufrag.to_string());
+        }
 
         let answer = self.pc.create_answer(None).await.context("create_answer")?;
         self.pc
@@ -2619,6 +2888,11 @@ impl AgentPeer {
         }
         let transport = crate::rc_transport::Policy::from_env();
         transport.apply(&mut setting);
+        setting.set_ice_timeouts(
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(35)),
+            Some(Duration::from_secs(3)),
+        );
         let child_constrained =
             crate::virtual_desktop::prefer_ice_relay_tcp() || self.rc_overlay.relay_only();
         let mut download_pacing_cfg: Option<ChildDownloadPacingConfig> = None;
@@ -3157,9 +3431,9 @@ async fn detect_transport_profile(
     }
     warn!(
         %session_id,
-        "ICE candidate pair not nominated within 3s — treating as direct (unconstrained)"
+        "ICE candidate pair not nominated within 3s — falling back conservatively to PublicRelay"
     );
-    TransportProfile::Direct
+    TransportProfile::PublicRelay
 }
 
 /// FR-35 P2 — the nominated pair's REMOTE address (the viewer host), the key
@@ -5229,16 +5503,26 @@ async fn send_video_bytes_dc_frame(
     frame_seq: u32,
     chunk_framing: bool,
     dc_fec: bool,
+    loss_ratio: f32,
     task_session: meshharbor_id::ObjectId,
     pump_label: &str,
     send_errors: &std::sync::atomic::AtomicU64,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    const SCTP_CHUNK_SIZE: usize = 16 * 1024;
-    const FEC_MAX_CHUNK_DATA: usize = SCTP_CHUNK_SIZE - 16;
+    // Reliable ordered DCs can aggregate up to 16 KiB per SCTP message for
+    // throughput, whereas unordered partial-reliability DCs must stay within
+    // a single PMTU (~1100 B) to avoid multi-fragment UDP loss amplification
+    // under 10–20% packet loss.
+    const ORDERED_SCTP_CHUNK_SIZE: usize = 16 * 1024;
+    let unordered = !dc.ordered();
 
-    if chunk_framing && dc_fec && !dc.ordered() {
-        let chunks = crate::dc_fec::encode_fec_chunks(frame_seq, wire, FEC_MAX_CHUNK_DATA);
+    if chunk_framing && dc_fec && unordered {
+        let chunks = crate::dc_fec::encode_fec_chunks_v1_adaptive(
+            frame_seq,
+            wire,
+            crate::dc_fec::FEC_PMTU_MAX_CHUNK_DATA,
+            loss_ratio,
+        );
         let total_chunks = chunks.len();
         for (idx, chunk) in chunks.into_iter().enumerate() {
             if let Some(delay) = crate::dc_fec::pace_chunk_delay(idx, total_chunks) {
@@ -5259,8 +5543,13 @@ async fn send_video_bytes_dc_frame(
         return true;
     }
 
+    let chunk_size = if unordered {
+        crate::dc_fec::UNORDERED_PMTU_CHUNK_BYTES
+    } else {
+        ORDERED_SCTP_CHUNK_SIZE
+    };
     let total = wire.len();
-    let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+    let chunk_count = total.div_ceil(chunk_size).max(1) as u16;
     let total_chunks = chunk_count as usize;
     let mut off = 0usize;
     let mut chunk_idx: u16 = 0;
@@ -5271,7 +5560,7 @@ async fn send_video_bytes_dc_frame(
         if let Some(delay) = crate::dc_fec::pace_chunk_delay(chunk_idx as usize, total_chunks) {
             tokio::time::sleep(delay).await;
         }
-        let end = (off + SCTP_CHUNK_SIZE).min(total);
+        let end = (off + chunk_size).min(total);
         let res = if chunk_framing {
             let framed = chunk_framed(frame_seq, chunk_idx, chunk_count, &wire.slice(off..end));
             dc.send(&bytes::Bytes::from(framed)).await
@@ -6004,6 +6293,7 @@ async fn media_pump_vp9_444_dc(
         let dc_fec = wire_ctx.wire_caps.dc_fec;
         let qos_budget = wire_ctx.qos_budget.clone();
         let tile_ack_tx = tile_ack_tx.clone();
+        let viewer_report_for_send = viewer_report.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
             let mut frame_seq: u32 = 0;
@@ -6031,12 +6321,14 @@ async fn media_pump_vp9_444_dc(
                         } else {
                             wire
                         };
+                        let loss_ratio = viewer_report_for_send.peek_loss_ratio().unwrap_or(0.0);
                         let ok = send_video_bytes_dc_frame(
                             &dc,
                             &wire,
                             frame_seq,
                             chunk_framing,
                             dc_fec,
+                            loss_ratio,
                             task_session,
                             "VP9-444",
                             &send_errors,
@@ -9002,6 +9294,7 @@ async fn media_pump_ffmpeg_dc(
         let dc_fec = wire_ctx.wire_caps.dc_fec;
         let qos_budget = wire_ctx.qos_budget.clone();
         let tile_ack_tx = tile_ack_tx.clone();
+        let viewer_report_for_send = viewer_report.clone();
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
             // FR-17 — monotonic per-frame sequence for the framing prefix.
@@ -9055,12 +9348,14 @@ async fn media_pump_ffmpeg_dc(
                         } else {
                             wire
                         };
+                        let loss_ratio = viewer_report_for_send.peek_loss_ratio().unwrap_or(0.0);
                         let ok = send_video_bytes_dc_frame(
                             &dc,
                             &wire,
                             frame_seq,
                             chunk_framing,
                             dc_fec,
+                            loss_ratio,
                             task_session,
                             "FFmpeg",
                             &send_errors,
@@ -12731,12 +13026,14 @@ fn attach_control_handler(
     // itself, and a session's control channel (with everything its handlers
     // hold) was never freed.
     let dc_for_reply = Arc::downgrade(&dc);
-    // rc.130 — min-gap clamp for browser-requested keyframes (rc:keyframe).
-    // The atomic itself coalesces (the pump forces at most one IDR per encode
-    // regardless of how often it's set) and the browser debounces, but this
-    // bounds a misbehaving/old controller to one forced IDR per gap so a
-    // resync storm can't pile the LARGEST frames onto a congested link.
-    let last_kf_request = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    // rc.130 — RTT- and loss-aware min-gap clamp for browser-requested
+    // keyframes (`rc:keyframe`) via `KeyframePacer`, preventing IDR storms
+    // on high-RTT (500–1500 ms) or lossy weak links before the previous IDR
+    // can even arrive.
+    let keyframe_pacer = Arc::new(std::sync::Mutex::new(
+        crate::encode::stall::KeyframePacer::new(),
+    ));
+    let last_probe_rtt_ms = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let annotate_limiter = Arc::new(std::sync::Mutex::new(AnnotationRateLimiter::new()));
     // rc.191 — display-match cleanup: restore the host's original display
     // mode when the session's control channel closes (normal disconnect,
@@ -12779,7 +13076,8 @@ fn attach_control_handler(
         let keyframe_requested = keyframe_requested.clone();
         let viewer_report = viewer_report.clone();
         let priority = priority.clone();
-        let last_kf_request = last_kf_request.clone();
+        let keyframe_pacer = keyframe_pacer.clone();
+        let last_probe_rtt_ms = last_probe_rtt_ms.clone();
         let annotate_limiter = annotate_limiter.clone();
         let dc_for_reply = dc_for_reply.clone();
         Box::pin(async move {
@@ -13119,6 +13417,15 @@ fn attach_control_handler(
                         .get("probe_rtt_ms")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    if rtt > 0 {
+                        last_probe_rtt_ms.store(
+                            rtt.min(u32::MAX as u64) as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    if let Some(loss_ratio) = extract_decodestat_loss_ratio(&val) {
+                        viewer_report.store_loss(loss_ratio);
+                    }
                     // FR-70 M0 — the window's age at ARRIVAL (last chunk in
                     // the viewer's worker), same clock mapping as `age_ms`.
                     // Absent (pre-M0 viewer) ⇒ 0 ⇒ the slot reads as absent
@@ -13237,27 +13544,26 @@ fn attach_control_handler(
                 }
                 "rc:keyframe" => {
                     // Browser's decode queue backed up → it dropped deltas and
-                    // needs a fresh IDR to resync. Force one (min-gap clamped).
-                    // rc.217 — 200 ms → 500 ms: with the #166 worker retrying
-                    // at ~4 req/s while gated AND runtime forces now actually
-                    // producing IDRs (qsv forced_idr), the old gap allowed up
-                    // to 5 big IDRs/s onto a struggling viewer — feeding the
-                    // very backlog the resync was meant to clear. 2 IDRs/s is
-                    // plenty for resync and halves the burst load.
-                    const MIN_KF_GAP: Duration = Duration::from_millis(500);
+                    // needs a fresh IDR to resync. Pace via RTT- and loss-aware
+                    // `KeyframePacer` so high-RTT / lossy weak links never
+                    // thrash back-to-back IDRs faster than one round-trip.
                     let now = std::time::Instant::now();
-                    let mut guard = last_kf_request.lock().unwrap();
-                    let allow = guard
-                        .map(|t| now.duration_since(t) >= MIN_KF_GAP)
-                        .unwrap_or(true);
+                    let rtt_raw = last_probe_rtt_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    let rtt_opt = (rtt_raw > 0).then_some(rtt_raw);
+                    let loss_ratio = viewer_report.peek_loss_ratio().unwrap_or(0.0);
+                    let allow = {
+                        let mut pacer = keyframe_pacer.lock().unwrap();
+                        pacer.allow(now, rtt_opt, loss_ratio)
+                    };
                     if allow {
-                        *guard = Some(now);
-                        drop(guard);
                         keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
                         crate::session_telemetry::counters(session_id).note_keyframe();
-                        debug!(%session_id, "control: rc:keyframe — forcing IDR (browser decode-backlog resync)");
-                    } else {
-                        drop(guard);
+                        debug!(
+                            %session_id,
+                            rtt_ms = ?rtt_opt,
+                            loss_ratio,
+                            "control: rc:keyframe — forcing IDR (browser decode-backlog resync)"
+                        );
                     }
                     #[cfg(feature = "rc-latency-bench")]
                     crate::latency_bench::note_rc_keyframe(session_id, allow);
@@ -13883,6 +14189,121 @@ pub(crate) fn effective_target_resolution(
         }
     }
     effective
+}
+
+/// Time in `Disconnected` before the session watchdog triggers an automatic
+/// mid-session ICE restart (`RTCOfferOptions { ice_restart: true }`).
+const ICE_RESTART_AFTER_DISCONNECTED: Duration = Duration::from_secs(10);
+/// Maximum consecutive agent-initiated ICE restarts per disconnect episode
+/// before falling through to session teardown.
+const MAX_ICE_RESTART_ATTEMPTS: u32 = 2;
+
+/// Extract the first `a=ice-ufrag:<val>` attribute from an SDP string.
+pub fn extract_ice_ufrag(sdp: &str) -> Option<&str> {
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("a=ice-ufrag:") {
+            let ufrag = val.trim();
+            if !ufrag.is_empty() {
+                return Some(ufrag);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `offer_sdp` carries a different `a=ice-ufrag:` than the
+/// previously applied remote description, indicating an RFC 8445 ICE restart.
+pub fn is_ice_restart_offer(prev_ufrag: Option<&str>, offer_sdp: &str) -> bool {
+    match (prev_ufrag, extract_ice_ufrag(offer_sdp)) {
+        (Some(prev), Some(next)) => prev != next,
+        _ => false,
+    }
+}
+
+/// Returns `true` when repeated ICE restart attempts (`>= 2`) should prefer
+/// TURNS/TCP relay escalation on hostile UDP networks.
+pub fn ice_restart_prefers_turns_tcp(consecutive_restarts: u32) -> bool {
+    consecutive_restarts >= MAX_ICE_RESTART_ATTEMPTS
+}
+
+/// Parse optional viewer-reported unordered DataChannel packet loss from a
+/// `rc:decodestat` JSON payload. Supports:
+/// - `loss_ratio`: float in `0.0..=1.0`
+/// - `loss_pct`: float in `0.0..=100.0`
+/// - `packets_lost` + `packets_recv`: integer counters (`lost / (lost + recv)`)
+fn extract_decodestat_loss_ratio(val: &serde_json::Value) -> Option<f32> {
+    if let Some(r) = val.get("loss_ratio").and_then(|v| v.as_f64())
+        && r.is_finite()
+    {
+        return Some(r.clamp(0.0, 1.0) as f32);
+    }
+    if let Some(pct) = val.get("loss_pct").and_then(|v| v.as_f64())
+        && pct.is_finite()
+    {
+        return Some((pct / 100.0).clamp(0.0, 1.0) as f32);
+    }
+    if let (Some(lost), Some(recv)) = (
+        val.get("packets_lost").and_then(|v| v.as_u64()),
+        val.get("packets_recv").and_then(|v| v.as_u64()),
+    ) {
+        let total = lost.saturating_add(recv);
+        if total > 0 {
+            return Some((lost as f64 / total as f64).clamp(0.0, 1.0) as f32);
+        }
+    }
+    None
+}
+
+/// Execute a serialised agent-initiated ICE restart and emit `ClientMsg::SdpOffer`
+/// over the session's signaling channel.
+async fn perform_agent_ice_restart(
+    pc: &Arc<RTCPeerConnection>,
+    session_id: meshharbor_id::ObjectId,
+    outbound: &mpsc::Sender<ClientMsg>,
+    negotiation_lock: &Arc<tokio::sync::Mutex<()>>,
+    ice_generation: &Arc<std::sync::atomic::AtomicU64>,
+    attempt: u32,
+    reason: &str,
+) -> Result<u64> {
+    let _neg = negotiation_lock.lock().await;
+    if matches!(pc.connection_state(), RTCPeerConnectionState::Closed) {
+        return Err(anyhow!("peer connection already closed"));
+    }
+    let offer = pc
+        .create_offer(Some(
+            webrtc::peer_connection::offer_answer_options::RTCOfferOptions {
+                voice_activity_detection: false,
+                ice_restart: true,
+            },
+        ))
+        .await
+        .context("create_offer(ice_restart=true)")?;
+    pc.set_local_description(offer.clone())
+        .await
+        .context("set_local_description(ice_restart)")?;
+    let sdp = offer.sdp.replace("HEVC/90000", "H265/90000");
+    let generation = ice_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let prefer_turns_tcp = ice_restart_prefers_turns_tcp(attempt);
+    info!(
+        session = %session_id,
+        reason,
+        attempt,
+        ice_generation = generation,
+        prefer_turns_tcp,
+        "rc: initiated ICE restart offer"
+    );
+    outbound
+        .send(ClientMsg::SdpOffer {
+            session_id,
+            sdp,
+            extauth_mac: None,
+            peer_auth: None,
+            local_relay: None,
+        })
+        .await
+        .context("send ICE restart SdpOffer")?;
+    Ok(generation)
 }
 
 /// rc.190 (B3) — what the stuck-session watchdog should do this tick.
@@ -22731,5 +23152,37 @@ mod stopped_at_screen_tests {
             lim.allow(t0 + Duration::from_millis(1001)),
             "message after 1s window slides must be allowed again"
         );
+    }
+
+    #[test]
+    fn ice_ufrag_extraction_and_restart_detection() {
+        let sdp_v1 = "v=0\r\na=ice-ufrag:ufragA\r\na=ice-pwd:secret1\r\n";
+        let sdp_v1_same = "v=0\na=ice-ufrag:ufragA\na=ice-pwd:secret1\n";
+        let sdp_v2 = "v=0\r\na=ice-ufrag:ufragB\r\na=ice-pwd:secret2\r\n";
+
+        assert_eq!(super::extract_ice_ufrag(sdp_v1), Some("ufragA"));
+        assert!(!super::is_ice_restart_offer(None, sdp_v1));
+        assert!(!super::is_ice_restart_offer(Some("ufragA"), sdp_v1_same));
+        assert!(super::is_ice_restart_offer(Some("ufragA"), sdp_v2));
+        assert!(!super::ice_restart_prefers_turns_tcp(1));
+        assert!(super::ice_restart_prefers_turns_tcp(2));
+    }
+
+    #[test]
+    fn decodestat_loss_ratio_parses_ratio_pct_and_packet_counts() {
+        let by_ratio = serde_json::json!({ "loss_ratio": 0.15 });
+        let r = super::extract_decodestat_loss_ratio(&by_ratio).unwrap();
+        assert!((r - 0.15).abs() < 1e-4);
+
+        let by_pct = serde_json::json!({ "loss_pct": 20.0 });
+        let p = super::extract_decodestat_loss_ratio(&by_pct).unwrap();
+        assert!((p - 0.20).abs() < 1e-4);
+
+        let by_counts = serde_json::json!({ "packets_lost": 25, "packets_recv": 75 });
+        let c = super::extract_decodestat_loss_ratio(&by_counts).unwrap();
+        assert!((c - 0.25).abs() < 1e-4);
+
+        let none = serde_json::json!({ "fps": 30 });
+        assert!(super::extract_decodestat_loss_ratio(&none).is_none());
     }
 }

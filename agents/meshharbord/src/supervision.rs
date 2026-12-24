@@ -81,6 +81,9 @@ pub enum Supervision {
     /// The FR-43 macOS root daemon's GUI-worker supervisor
     /// (`macos_supervisor.rs`).
     MacosSupervisor,
+    /// OpenWrt `procd` service supervisor (identified via `--supervisor procd`
+    /// or `MESHHARBORD_PROCD=1` exported by `/etc/init.d/meshharbord`).
+    Procd,
     /// Nothing proved a supervisor. A restart request is refused.
     None,
 }
@@ -107,6 +110,8 @@ pub const SYSTEMD_UNITS: [&str; 2] = ["meshharbord.service", "meshharbor.service
 pub const SYSTEMD_INVOCATION_ENV: &str = "INVOCATION_ID";
 /// Environment variable launchd sets on a job it started.
 pub const LAUNCHD_LABEL_ENV: &str = "XPC_SERVICE_NAME";
+/// Environment variable exported by our OpenWrt `procd` init script.
+pub const PROCD_ENV: &str = "MESHHARBORD_PROCD";
 
 /// The least time between two accepted restarts of one daemon, across process
 /// lifetimes (the record is persisted — see [`restart_record_path`]).
@@ -140,6 +145,7 @@ impl Supervision {
             Supervision::Systemd(_) => "systemd",
             Supervision::Launchd => "launchd",
             Supervision::MacosSupervisor => "macos-supervisor",
+            Supervision::Procd => "procd",
             Supervision::None => "none",
         }
     }
@@ -199,6 +205,7 @@ pub fn detect(
     match flag {
         Some("scm") => return Supervision::WindowsScm,
         Some("task") => return Supervision::WindowsTask,
+        Some("procd") => return Supervision::Procd,
         Some(_) => return Supervision::None,
         None => {}
     }
@@ -207,6 +214,9 @@ pub fn detect(
     }
     if env(LAUNCHD_LABEL_ENV).is_some_and(|label| label.starts_with(LAUNCHD_LABEL_PREFIX)) {
         return Supervision::Launchd;
+    }
+    if env(PROCD_ENV).is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+        return Supervision::Procd;
     }
     let invoked_by_systemd = env(SYSTEMD_INVOCATION_ENV).is_some_and(|id| !id.trim().is_empty());
     if invoked_by_systemd && let Some(unit) = cgroup.and_then(systemd_unit_in_cgroup) {
@@ -242,7 +252,11 @@ pub fn systemd_unit_in_cgroup(content: &str) -> Option<SystemdUnit> {
 /// platform whose spawner passes it), the real environment, and
 /// `/proc/self/cgroup` where it exists.
 pub fn detect_here(flag: Option<&str>, macos_supervised: bool) -> Supervision {
-    let flag = if cfg!(windows) { flag } else { None };
+    let flag = if cfg!(windows) || (cfg!(target_os = "linux") && flag == Some("procd")) {
+        flag
+    } else {
+        None
+    };
     let macos_supervised = cfg!(target_os = "macos") && macos_supervised;
     let env = |name: &str| std::env::var(name).ok();
     #[cfg(target_os = "linux")]
@@ -1304,6 +1318,45 @@ mod tests {
         assert_eq!(
             sanitize_reason(&"x".repeat(500)).chars().count(),
             REASON_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn procd_supervision_is_detected_and_permits_supervised_restart() {
+        let none = env_of(&[]);
+        assert_eq!(
+            detect(Some("procd"), false, &none, None),
+            Supervision::Procd
+        );
+        assert_eq!(
+            detect(None, false, &env_of(&[(PROCD_ENV, "1")]), None),
+            Supervision::Procd
+        );
+        assert_eq!(
+            detect(None, false, &env_of(&[(PROCD_ENV, "0")]), None),
+            Supervision::None
+        );
+        assert_eq!(Supervision::Procd.wire(), "procd");
+        assert!(Supervision::Procd.is_supervised());
+        assert_eq!(Supervision::Procd.restart_by(), "supervisor");
+        assert_eq!(
+            Supervision::Procd.restart_exit_code(),
+            crate::watchdog::RESTART_REQUESTED_EXIT_CODE
+        );
+        let plan = decide_restart(&RestartInputs {
+            supervision: Supervision::Procd,
+            enabled: true,
+            last_request_ms: None,
+            now_ms: 100_000,
+            uptime: Duration::from_secs(120),
+            recording: false,
+            already_accepted: false,
+        })
+        .expect("procd must permit supervised restart");
+        assert_eq!(plan.supervisor, "procd");
+        assert_eq!(
+            plan.exit_code,
+            crate::watchdog::RESTART_REQUESTED_EXIT_CODE
         );
     }
 }

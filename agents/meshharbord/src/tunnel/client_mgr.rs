@@ -1628,10 +1628,11 @@ fn end_session(hub: &TunnelClientHub, live: &FlowLive) {
 }
 
 /// R4 — the client-side gate for the derp tunnel flavor
-/// (`tunnel_derp_fallback` config key via the env bridge; default OFF while
-/// the leg is field-proven).
+/// (`tunnel_derp_fallback` config key via the env bridge; default ON so
+/// UDP-blocked / hostile networks fall back through `/derp` cleanly before
+/// WebRTC-DC).
 fn derp_fallback_enabled() -> bool {
-    tunnel_core::env::flag("TUNNEL_DERP_FALLBACK", false)
+    tunnel_core::env::flag("TUNNEL_DERP_FALLBACK", true)
 }
 
 /// Deterministic 0–2 s spread for Major-triggered re-dials: hash of

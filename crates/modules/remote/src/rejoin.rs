@@ -396,7 +396,7 @@ async fn run_gate(
 async fn foreign_owner(state: &RemoteState, agent_id: ObjectId) -> Option<String> {
     let redis = state.redis_pubsub.as_ref()?;
     let owner = tokio::time::timeout(
-        Duration::from_millis(250),
+        crate::resume::PRESENCE_READ_BUDGET,
         redis.agent_presence_foreign(&agent_id.to_hex()),
     )
     .await
@@ -572,5 +572,26 @@ mod tests {
         ] {
             assert_eq!(rejoin_end_reason(Some(reason)), reason, "{reason:?}");
         }
+    }
+
+    #[test]
+    fn roaming_grace_window_keeps_session_detached_across_extended_rejoin() {
+        let sid = ObjectId::new();
+        // A 300 s roaming grace window keeps a roaming viewer retrying via
+        // `SessionDetached` right up to the deadline and ends cleanly after.
+        let started = at(1_000_000);
+        let deadline = after(started, 300);
+        assert_eq!(deadline, at(1_300_000));
+        assert!(matches!(
+            until(sid, deadline, at(1_299_000)),
+            ServerMsg::SessionDetached { resume_by: 1_300_000, .. }
+        ));
+        assert!(matches!(
+            until(sid, deadline, at(1_300_000)),
+            ServerMsg::Terminate {
+                reason: EndReason::AgentDisconnect,
+                ..
+            }
+        ));
     }
 }

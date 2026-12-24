@@ -14,7 +14,7 @@
 //!    `TcpForwardAccept`, spawns `tunnel_core::forward::run_flow`,
 //!    and on close cleans the flow + emits `TcpClosed` for audit.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use meshharbor_id::ObjectId;
@@ -28,6 +28,16 @@ use super::dialer::{DialError, dial_dst, dial_udp};
 use super::peer::AgentTunnelPeer;
 use super::quic_peer::AgentQuicPeer;
 use tunnel_core::policy::ProtocolKind;
+use tunnel_core::stream_v2_transport::{StreamV2BridgeConfig, StreamV2SessionHub};
+
+/// Process-wide resumable `meshharbor-stream@v2` session hub for exit-agent
+/// tunnel flows (`mh forward`, `mh socks5`, `[[tunnel_routes]]`). Allows a
+/// reconnecting tunnel client to reattach to the exact same live destination
+/// TCP connection across WebRTC-DC or QUIC carrier drops.
+pub fn tunnel_stream_v2_hub() -> &'static Arc<StreamV2SessionHub> {
+    static HUB: OnceLock<Arc<StreamV2SessionHub>> = OnceLock::new();
+    HUB.get_or_init(|| Arc::new(StreamV2SessionHub::new(1024, StreamV2BridgeConfig::default())))
+}
 
 /// Cap on how long we'll wait for the DC pool to finish opening
 /// before bailing on a forward request. The pool usually opens
@@ -218,9 +228,17 @@ pub(crate) async fn handle_preopened_forward(
     // ORIGINATOR's close (booking both would double every flow), but an
     // end that CAN count must not put a false zero on the wire.
     let stats_for_audit = Arc::clone(&stats);
-    let close_reason =
-        tunnel_core::forward::run_flow(stream, dc, flow_id, from_dc, half_close, stats, cancel)
-            .await;
+    let close_reason = tunnel_core::forward::run_flow_dc_with_stream_v2(
+        stream,
+        dc,
+        flow_id,
+        from_dc,
+        half_close,
+        stats,
+        cancel,
+        tunnel_stream_v2_hub(),
+    )
+    .await;
     demux.unregister(flow_id).await;
     info!(%session_id, %flow_id, ?close_reason, "agent flow ended");
     let (tcp_read, _dc_send, _dc_recv, tcp_write, _depth) = stats_for_audit.snapshot();
@@ -308,8 +326,15 @@ pub async fn handle_forward_request_quic(
 
     let stats = Arc::new(tunnel_core::forward::FlowStats::default());
     let stats_for_audit = Arc::clone(&stats);
-    let close_reason =
-        tunnel_core::forward::run_flow_quic(stream, send, recv, flow_id, stats).await;
+    let close_reason = tunnel_core::forward::run_flow_quic_with_stream_v2(
+        stream,
+        send,
+        recv,
+        flow_id,
+        stats,
+        tunnel_stream_v2_hub(),
+    )
+    .await;
     info!(%session_id, %flow_id, ?close_reason, "agent QUIC flow ended");
     let (tcp_read, _dc_send, _dc_recv, tcp_write, _depth) = stats_for_audit.snapshot();
     let _ = outbound

@@ -27,6 +27,9 @@ ExecStart=/usr/bin/meshharbord run
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=7 8
+# SSH v2 PTY survival: only signal the main daemon process on stop/restart/upgrade
+# so detached `meshharbord ssh-pty-host` children survive daemon restarts cleanly.
+KillMode=process
 # RETIRED-NAME-ANCHOR: `meshharbor_agent` is the pre-FR-21 tracing target. Kept
 # alongside the new one so this unit reads correctly on a daemon from either
 # side of the rename; agent-core::logging mirrors it for units already on disk.

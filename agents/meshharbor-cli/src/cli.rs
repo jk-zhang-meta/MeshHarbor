@@ -166,6 +166,10 @@ enum Command {
         /// behave as `auto`. Omit for normal operation.
         #[arg(long, value_enum)]
         start_transport: Option<CliTransport>,
+        /// Diagnostic switch: disable `meshharbor-stream@v2` resumable TCP
+        /// framing on this forward and use raw carrier passthrough.
+        #[arg(long)]
+        no_stream_v2: bool,
     },
     /// Run a local SOCKS5 proxy ("userspace mode"): apps point at
     /// `127.0.0.1:<local>` and each connection's SOCKS5 CONNECT target is dialed
@@ -191,6 +195,10 @@ enum Command {
         /// slice); returns immediately, manage with `flows` / `kill`.
         #[arg(long)]
         daemon: bool,
+        /// Diagnostic switch: disable `meshharbor-stream@v2` resumable TCP
+        /// framing on this SOCKS5 proxy and use raw carrier passthrough.
+        #[arg(long)]
+        no_stream_v2: bool,
     },
     /// Stop a daemon-run forward / SOCKS5 listener by its flow id (from
     /// `flows`). Talks to the LOCAL daemon over the LocalAPI — no config/token.
@@ -463,75 +471,52 @@ enum Command {
         #[command(flatten)]
         fmt: OutputFmt,
     },
-    /// Run a command on another device in this organization (Fleet RPC).
+    /// Run a command on another device in this organization (Fleet RPC), or
+    /// inspect/attach/cancel durable remote exec jobs (`ls`, `status`, `logs`,
+    /// `attach`, `cancel`).
     ///
-    /// The local daemon relays it over its own server connection, so no
-    /// separate login is needed — but the SERVER decides, not this CLI:
-    /// the org kill-switch, your EXEC_DEVICE permission, the target's
-    /// policy, and the target's own `exec_enabled` key must all allow it,
-    /// and this device must be marked as permitted to originate.
-    ///
-    /// Commands run privileged — root under systemd; on Windows SYSTEM, through
-    /// the device's service, once an administrator anchored it
-    /// (`meshharbord anchor create`), and otherwise the console-session worker
-    /// (the signed-in user on an attended install, SYSTEM in SystemContext
-    /// mode). Every attempt is audited, with the identity that ran it.
-    ///
-    /// `mh exec build-box -- uptime` — or, by dashboard display name,
-    /// `mh exec "Office PC" -- hostname`.
-    Exec {
-        /// Target device — a device name (e.g. `build-box`), a dashboard
-        /// display name, or a hex agent id. A display name is resolved from
-        /// the org's device list only when no device NAME matches it, and
-        /// refused when two devices share it — the server then resolves and
-        /// gates whatever is sent, exactly as before.
-        device: String,
-        /// `pwsh` | `powershell` | `cmd` | `bash` | `sh`. Default: the
-        /// target host's own default shell.
-        #[arg(long, default_value = "")]
-        shell: String,
-        /// Command timeout in seconds on the target (max 300).
-        #[arg(long, default_value_t = 30)]
-        timeout: u64,
-        #[command(flatten)]
-        fmt: OutputFmt,
-        /// The command. Put it after `--` so its own flags aren't parsed
-        /// by meshharbor: `mh exec winhost-a -- Get-NetRoute -AddressFamily IPv4`
-        #[arg(trailing_var_arg = true, required = true)]
-        command: Vec<String>,
-    },
-    /// Open an SSH session to a device in this org (over the overlay) or a
-    /// cross-account device shared with you (over an isolated single-device
-    /// bridge).
-    ///
-    /// No `sshd` and no open port on the target: the meshharbor daemon there
-    /// intercepts the connection below the OS. The session itself runs through
-    /// your system `ssh` — meshharbor supplies a single-use identity, the address,
-    /// and the target's host key, then gets out of the way.
-    ///
-    /// The host key is VERIFIED, never trusted on first use. If the server has
-    /// no key for the device, this refuses to connect.
+    /// `mh exec build-box -- uptime`
+    /// `mh exec build-box --stream -- python3 train.py`
+    /// `mh exec build-box --detach -- ./long-job.sh`
+    /// `mh exec ls` / `mh exec logs <job-id> -f` / `mh exec cancel <job-id>`
+    Exec(crate::execcmd::ExecArgs),
+    /// Open a durable SSH v2 session to a device in this org (over the overlay)
+    /// or a cross-account device shared with you, or manage saved sessions
+    /// (`ls`, `resume`, `attach`, `watch`, `peek`, `tail`, `inspect`, `detach`,
+    /// `rename`, `tag`, `untag`, `set-ttl`, `signal`, `kill`, `delete`,
+    /// `forget`, `prune`, `doctor`).
     ///
     ///   mh ssh winhost-a
+    ///   mh ssh alice@winhost-a --name train --tag gpu --ttl forever
     ///   mh ssh winhost-a -- uptime
-    ///   mh devices --shared
-    ///   mh ssh alice/gpu-box
-    ///   mh ssh <share-id>
-    ///   mh proxy --grant <share-id>
-    ///
-    /// A dashboard display name works too: `mh ssh "Office PC"`. Requires a
-    /// local enrolled `meshharbord` daemon; `mh cp` remains restricted to
-    /// same-organization devices.
+    ///   mh ssh ls
+    ///   mh ssh resume
+    #[command(args_conflicts_with_subcommands = true)]
     Ssh {
+        /// SSH v2 session management subcommand.
+        #[command(subcommand)]
+        subcommand: Option<SshSubcommand>,
         /// Target device (`<device>`, `<user>@<device>`, `<owner>/<device>`,
         /// or `<share-id>`) — a device name (e.g. `build-box`), a dashboard
         /// display name, an overlay IP, a hex agent id, or a received share id.
         /// Same-org devices take precedence over shared devices; ambiguous
         /// names are refused rather than guessed.
-        device: String,
+        device: Option<String>,
         /// Session lifetime in seconds. 0 = the server's ceiling.
         #[arg(long, default_value_t = 0)]
         session_secs: u64,
+        /// Friendly name for this new durable SSH v2 session.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Repeatable tag attached to this new durable SSH v2 session.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Detached session retention TTL (`7d`, `24h`, `30m`, `forever`).
+        #[arg(long, value_name = "TTL")]
+        ttl: Option<String>,
+        /// Preferred interactive carrier (`auto`, `quic`, `tcp`, `kwg`).
+        #[arg(long, value_name = "CARRIER")]
+        carrier: Option<String>,
         /// FR-141 — bypass built-in resumable SSH and exec system OpenSSH directly.
         #[arg(long)]
         no_resume: bool,
@@ -591,6 +576,10 @@ enum Command {
         /// host key before connecting.
         #[arg(long)]
         grant: bool,
+        /// Diagnostic switch: disable `meshharbor-stream@v2` probing and pipe
+        /// raw TCP stdio directly.
+        #[arg(long)]
+        no_stream_v2: bool,
         /// Device name (bare, `<name>.mh`, `<name>.meshharbor`, or MagicDNS) or
         /// overlay address (OpenSSH passes `%h`).
         host: String,
@@ -620,6 +609,260 @@ enum Command {
         #[command(subcommand)]
         action: crate::vpncmd::ExitAction,
     },
+}
+
+/// `mh ssh <subcommand>` — SSH v2 durable session management surface.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+enum SshSubcommand {
+    /// List durable SSH v2 sessions across known hosts.
+    Ls {
+        /// Filter by target host name or agent id.
+        #[arg(long)]
+        host: Option<String>,
+        /// Filter by session tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Include exited/terminated historical sessions.
+        #[arg(long)]
+        all: bool,
+        /// Read only the local catalog without querying remote hosts.
+        #[arg(long = "local", alias = "local-only")]
+        local_only: bool,
+        /// Reconcile live metadata from remote hosts before rendering.
+        #[arg(long)]
+        refresh: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explicitly resume a detached SSH v2 session (or open the interactive picker).
+    Resume {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: Option<String>,
+        /// Resume the most recently active session without opening the picker.
+        #[arg(long)]
+        last: bool,
+        /// Narrow session selection to one host.
+        #[arg(long)]
+        host: Option<String>,
+        /// Attach in read-only watch mode.
+        #[arg(long)]
+        watch: bool,
+        /// Force control takeover from an already attached client.
+        #[arg(long)]
+        takeover: bool,
+    },
+    /// Attach to a specific durable SSH v2 session by reference.
+    Attach {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Attach in read-only watch mode.
+        #[arg(long)]
+        watch: bool,
+        /// Force control takeover from an already attached client.
+        #[arg(long)]
+        takeover: bool,
+    },
+    /// Attach as a read-only live observer to an SSH v2 session.
+    Watch {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+    },
+    /// Print a non-attaching scrollback snapshot from a session.
+    Peek {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Number of trailing lines to show (default 40).
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// Tail recent output from a session without attaching (optional `-f` follow).
+    Tail {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Number of trailing lines to show (default 40).
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+        /// Continuously follow new output until interrupted.
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Inspect full metadata, persistence status, and ring stats for one session.
+    Inspect {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detach any active controller from a session without killing its PTY.
+    Detach {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+    },
+    /// Rename an SSH v2 session.
+    Rename {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// New friendly session name.
+        new_name: String,
+    },
+    /// Add one or more tags to an SSH v2 session.
+    Tag {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// One or more tags to add.
+        #[arg(required = true, num_args = 1..)]
+        tags: Vec<String>,
+    },
+    /// Remove one or more tags from an SSH v2 session.
+    Untag {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// One or more tags to remove.
+        #[arg(required = true, num_args = 1..)]
+        tags: Vec<String>,
+    },
+    /// Update a session's detached retention TTL (`7d`, `24h`, `30m`, `forever`).
+    #[command(name = "set-ttl")]
+    SetTtl {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// New TTL (`7d`, `24h`, `30m`, `forever`).
+        ttl: String,
+    },
+    /// Send a POSIX signal (`INT`, `TERM`, `HUP`, `KILL`, …) to a session.
+    Signal {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Signal name (`INT`, `TERM`, `HUP`, `KILL`, …).
+        signal: String,
+    },
+    /// Terminate a remote SSH v2 session without attaching (verifies process exit).
+    Kill {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+        /// Force-kill immediately (`SIGKILL`).
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Kill if live (verified) and remove a session from both target and local catalog.
+    Delete {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+    },
+    /// Remove a session only from the local client catalog (does not kill target).
+    Forget {
+        /// Session ID prefix, name, or `<host>/<name>`.
+        reference: String,
+    },
+    /// Clean up exited and/or stale finite-TTL detached sessions (never auto-prunes `forever`).
+    Prune {
+        /// Prune exited/terminated sessions.
+        #[arg(long)]
+        exited: bool,
+        /// Prune detached finite-TTL sessions inactive for at least `<DUR>` (e.g. `7d`, `24h`).
+        #[arg(long, value_name = "DUR")]
+        stale: Option<String>,
+        /// Show candidate sessions without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Diagnose SSH v2 persistence, memory, systemd KillMode, and session health.
+    Doctor {
+        /// Optional target host to diagnose (defaults to local/known hosts).
+        host: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl From<SshSubcommand> for crate::sshcmd::ssh_sessions::SshManageCommand {
+    fn from(sub: SshSubcommand) -> Self {
+        use crate::sshcmd::ssh_sessions::SshManageCommand as M;
+        match sub {
+            SshSubcommand::Ls {
+                host,
+                tag,
+                all,
+                local_only,
+                refresh,
+                json,
+            } => M::Ls {
+                host,
+                tag,
+                all,
+                local_only,
+                refresh,
+                json,
+            },
+            SshSubcommand::Resume {
+                reference,
+                last,
+                host,
+                watch,
+                takeover,
+            } => M::Resume {
+                reference,
+                last,
+                host,
+                watch,
+                takeover,
+            },
+            SshSubcommand::Attach {
+                reference,
+                watch,
+                takeover,
+            } => M::Attach {
+                reference,
+                watch,
+                takeover,
+            },
+            SshSubcommand::Watch { reference } => M::Watch { reference },
+            SshSubcommand::Peek { reference, lines } => M::Peek { reference, lines },
+            SshSubcommand::Tail {
+                reference,
+                lines,
+                follow,
+            } => M::Tail {
+                reference,
+                lines,
+                follow,
+            },
+            SshSubcommand::Inspect { reference, json } => M::Inspect { reference, json },
+            SshSubcommand::Detach { reference } => M::Detach { reference },
+            SshSubcommand::Rename {
+                reference,
+                new_name,
+            } => M::Rename {
+                reference,
+                new_name,
+            },
+            SshSubcommand::Tag { reference, tags } => M::Tag { reference, tags },
+            SshSubcommand::Untag { reference, tags } => M::Untag { reference, tags },
+            SshSubcommand::SetTtl { reference, ttl } => M::SetTtl { reference, ttl },
+            SshSubcommand::Signal { reference, signal } => M::Signal { reference, signal },
+            SshSubcommand::Kill { reference, force } => M::Kill { reference, force },
+            SshSubcommand::Delete { reference } => M::Delete { reference },
+            SshSubcommand::Forget { reference } => M::Forget { reference },
+            SshSubcommand::Prune {
+                exited,
+                stale,
+                dry_run,
+                yes,
+            } => M::Prune {
+                exited,
+                stale,
+                dry_run,
+                yes,
+            },
+            SshSubcommand::Doctor { host, json } => M::Doctor { host, json },
+        }
+    }
 }
 
 /// `mh diag …` — remote evidence bundles over Fleet RPC.
@@ -1007,6 +1250,7 @@ where
             transport,
             daemon,
             start_transport,
+            no_stream_v2,
         } => {
             if daemon {
                 // Thin-client path: hand it to the local daemon over the
@@ -1029,7 +1273,15 @@ where
                 let mut cfg = config::load(cli.config.clone()).context("loading tunnel config")?;
                 // FR-103 — renew a token that is due before dialling with it.
                 crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
-                forward::run(cfg, &agent, local, &remote, transport.into()).await
+                forward::run_with_options(
+                    cfg,
+                    &agent,
+                    local,
+                    &remote,
+                    transport.into(),
+                    no_stream_v2,
+                )
+                .await
             }
         }
         Command::Socks5 {
@@ -1037,6 +1289,7 @@ where
             local,
             transport,
             daemon,
+            no_stream_v2,
         } => {
             if daemon {
                 let node = agent.context(
@@ -1049,7 +1302,16 @@ where
                 crate::credential::renew_if_due(&mut cfg, cli.config.as_deref()).await;
                 let transport = transport.into();
                 match agent {
-                    Some(agent) => forward::run_socks5(cfg, &agent, local, transport).await,
+                    Some(agent) => {
+                        forward::run_socks5_with_options(
+                            cfg,
+                            &agent,
+                            local,
+                            transport,
+                            no_stream_v2,
+                        )
+                        .await
+                    }
                     None => mesh::run_mesh(cfg, local, transport).await,
                 }
             }
@@ -1267,25 +1529,15 @@ where
             prefer_v6,
             fmt,
         } => localclient::ping(&target, timeout_ms, prefer_v6, fmt.json).await,
-        Command::Exec {
-            device,
-            shell,
-            timeout,
-            fmt,
-            command,
-        } => {
-            localclient::exec(
-                &device,
-                &shell,
-                &command.join(" "),
-                timeout.saturating_mul(1000),
-                fmt.json,
-            )
-            .await
-        }
+        Command::Exec(args) => crate::execcmd::run(args).await,
         Command::Ssh {
+            subcommand,
             device,
             session_secs,
+            name,
+            tags,
+            ttl,
+            carrier,
             no_resume,
             ephemeral,
             sessions,
@@ -1293,17 +1545,37 @@ where
             kill,
             args,
         } => {
-            let parsed = crate::sshcmd::parse_ssh_target(&device)?;
-            let code = if sessions {
-                crate::ssh_resume::print_sessions(parsed.device)?
-            } else if let Some(prefix) = kill {
-                crate::ssh_resume::client::run_kill(parsed.device, &prefix).await?
-            } else if let Some(prefix) = resume {
-                let id_opt = (!prefix.trim().is_empty()).then_some(prefix.as_str());
-                crate::ssh_resume::client::run_resume(parsed.device, id_opt).await?
+            let code = if let Some(sub) = subcommand {
+                crate::sshcmd::ssh_sessions::run_command(sub.into()).await?
             } else {
-                crate::sshcmd::run_with_options(&device, session_secs, &args, no_resume, ephemeral)
-                    .await?
+                let Some(device) = device else {
+                    bail!(
+                        "usage: `mh ssh [user@]<device> [--name NAME] [--tag TAG] [--ttl TTL] \
+                         [--carrier auto|quic|tcp|kwg] [--ephemeral] [-- args...]` or \
+                         `mh ssh <ls|resume|attach|watch|peek|tail|inspect|detach|rename|tag|untag|\
+                         set-ttl|signal|kill|delete|forget|prune|doctor>`"
+                    );
+                };
+                let parsed = crate::sshcmd::parse_ssh_target(&device)?;
+                if sessions {
+                    crate::ssh_resume::print_sessions(parsed.device)?
+                } else if let Some(prefix) = kill {
+                    crate::ssh_resume::client::run_kill(parsed.device, &prefix).await?
+                } else if let Some(prefix) = resume {
+                    let id_opt = (!prefix.trim().is_empty()).then_some(prefix.as_str());
+                    crate::ssh_resume::client::run_resume(parsed.device, id_opt).await?
+                } else {
+                    let create_opts =
+                        crate::sshcmd::ssh_sessions::SshCreateOptions::from_raw_flags(
+                            name,
+                            tags,
+                            ttl.as_deref(),
+                            ephemeral,
+                            carrier.as_deref(),
+                        )?;
+                    crate::sshcmd::run_v2(&device, session_secs, &args, no_resume, create_opts)
+                        .await?
+                }
             };
             match code {
                 0 => Ok(()),
@@ -1320,9 +1592,12 @@ where
             SshConfigAction::Sync => crate::ssh_config::sync().await,
             SshConfigAction::Status => crate::ssh_config::status(),
         },
-        Command::Proxy { grant, host, port } => {
-            crate::sshcmd::proxy_with_grant(&host, port, grant).await
-        }
+        Command::Proxy {
+            grant,
+            no_stream_v2,
+            host,
+            port,
+        } => crate::sshcmd::proxy_with_options(&host, port, grant, no_stream_v2).await,
         Command::Diag { action } => match action {
             DiagAction::Host { device, fmt } => localclient::diag_bundle(&[device], fmt.json).await,
             DiagAction::Pair { a, b, fmt } => localclient::diag_bundle(&[a, b], fmt.json).await,
@@ -1445,6 +1720,7 @@ mod tests {
                 transport,
                 daemon,
                 start_transport,
+                no_stream_v2,
             } => {
                 assert_eq!(agent, "507f1f77bcf86cd799439011");
                 assert_eq!(local, 5432);
@@ -1456,6 +1732,7 @@ mod tests {
                 assert!(!daemon);
                 // No --start-transport → no FR-86 P2 first-session override.
                 assert_eq!(start_transport, None);
+                assert!(!no_stream_v2);
             }
             other => panic!("expected Forward, got {other:?}"),
         }
@@ -1524,11 +1801,13 @@ mod tests {
                 local,
                 transport,
                 daemon,
+                no_stream_v2,
             } => {
                 assert_eq!(agent.as_deref(), Some("507f1f77bcf86cd799439011"));
                 assert_eq!(local, 1080);
                 assert_eq!(transport, CliTransport::Auto);
                 assert!(!daemon);
+                assert!(!no_stream_v2);
             }
             other => panic!("expected Socks5, got {other:?}"),
         }
@@ -1948,8 +2227,14 @@ mod tests {
     fn ssh_cp_ssh_config_and_proxy_parse_and_retired_commands_fail() {
         let cli = Cli::try_parse_from(["mh", "ssh", "alice@devbox", "--", "-v", "uptime"]).unwrap();
         match cli.command {
-            Command::Ssh { device, args, .. } => {
-                assert_eq!(device, "alice@devbox");
+            Command::Ssh {
+                subcommand,
+                device,
+                args,
+                ..
+            } => {
+                assert_eq!(subcommand, None);
+                assert_eq!(device.as_deref(), Some("alice@devbox"));
                 assert_eq!(args, ["-v", "uptime"]);
             }
             other => panic!("expected Command::Ssh, got {other:?}"),
@@ -1990,17 +2275,37 @@ mod tests {
 
         let cli = Cli::try_parse_from(["mh", "proxy", "devbox.mh"]).unwrap();
         match cli.command {
-            Command::Proxy { grant, host, port } => {
+            Command::Proxy {
+                grant,
+                no_stream_v2,
+                host,
+                port,
+            } => {
                 assert!(!grant);
+                assert!(!no_stream_v2);
                 assert_eq!(host, "devbox.mh");
                 assert_eq!(port, 2222);
             }
             other => panic!("expected Command::Proxy, got {other:?}"),
         }
-        let cli = Cli::try_parse_from(["mh", "proxy", "--grant", "devbox.mh", "22"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "mh",
+            "proxy",
+            "--grant",
+            "--no-stream-v2",
+            "devbox.mh",
+            "22",
+        ])
+        .unwrap();
         match cli.command {
-            Command::Proxy { grant, host, port } => {
+            Command::Proxy {
+                grant,
+                no_stream_v2,
+                host,
+                port,
+            } => {
                 assert!(grant);
+                assert!(no_stream_v2);
                 assert_eq!(host, "devbox.mh");
                 assert_eq!(port, 22);
             }
@@ -2032,8 +2337,11 @@ mod tests {
         let tokens: Vec<&str> = rendered.split_whitespace().collect();
         let parsed = Cli::try_parse_from(tokens).expect("rendered UI command must parse");
         match parsed.command {
-            Command::Ssh { device, .. } => {
-                assert_eq!(device, "65f000000000000000000001");
+            Command::Ssh {
+                subcommand, device, ..
+            } => {
+                assert_eq!(subcommand, None);
+                assert_eq!(device.as_deref(), Some("65f000000000000000000001"));
             }
             other => panic!("expected Command::Ssh, got {other:?}"),
         }
@@ -2407,5 +2715,246 @@ mod tests {
         assert!(Cli::try_parse_from(["mh", "devices", "--guest", "--access", "guest"]).is_err());
         assert!(Cli::try_parse_from(["mh", "devices", "--shared", "--access", "shared"]).is_err());
         assert!(Cli::try_parse_from(["mh", "devices", "--shared", "--guest"]).is_err());
+    }
+
+    #[test]
+    fn ssh_v2_creation_flags_and_all_management_subcommands_parse() {
+        // Creation flags before or after target (both bare device and user@device).
+        match Cli::try_parse_from([
+            "mh",
+            "ssh",
+            "--name",
+            "train",
+            "--tag",
+            "gpu",
+            "--tag",
+            "prod",
+            "--ttl",
+            "forever",
+            "--ephemeral",
+            "--carrier",
+            "quic",
+            "alice@gpu-box",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Ssh {
+                subcommand,
+                device,
+                name,
+                tags,
+                ttl,
+                ephemeral,
+                carrier,
+                ..
+            } => {
+                assert_eq!(subcommand, None);
+                assert_eq!(device.as_deref(), Some("alice@gpu-box"));
+                assert_eq!(name.as_deref(), Some("train"));
+                assert_eq!(tags, vec!["gpu", "prod"]);
+                assert_eq!(ttl.as_deref(), Some("forever"));
+                assert!(ephemeral);
+                assert_eq!(carrier.as_deref(), Some("quic"));
+            }
+            other => panic!("expected Command::Ssh, got {other:?}"),
+        }
+
+        match Cli::try_parse_from([
+            "mh",
+            "ssh",
+            "gpu-box",
+            "--name",
+            "eval",
+            "--tag",
+            "ml",
+            "--ttl",
+            "24h",
+            "--carrier",
+            "tcp",
+            "--",
+            "-t",
+            "htop",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Ssh {
+                subcommand,
+                device,
+                name,
+                tags,
+                ttl,
+                carrier,
+                args,
+                ..
+            } => {
+                assert_eq!(subcommand, None);
+                assert_eq!(device.as_deref(), Some("gpu-box"));
+                assert_eq!(name.as_deref(), Some("eval"));
+                assert_eq!(tags, vec!["ml"]);
+                assert_eq!(ttl.as_deref(), Some("24h"));
+                assert_eq!(carrier.as_deref(), Some("tcp"));
+                assert_eq!(args, vec!["-t", "htop"]);
+            }
+            other => panic!("expected Command::Ssh, got {other:?}"),
+        }
+
+        // All 18 SSH v2 management subcommands parse cleanly.
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["mh", "ssh", "ls", "--host", "box", "--tag", "gpu", "--all", "--local", "--refresh", "--json"],
+            vec!["mh", "ssh", "resume", "--last", "--host", "box", "--takeover"],
+            vec!["mh", "ssh", "attach", "train", "--watch"],
+            vec!["mh", "ssh", "watch", "train"],
+            vec!["mh", "ssh", "peek", "train", "--lines", "80"],
+            vec!["mh", "ssh", "tail", "train", "-n", "25", "-f"],
+            vec!["mh", "ssh", "inspect", "train", "--json"],
+            vec!["mh", "ssh", "detach", "train"],
+            vec!["mh", "ssh", "rename", "train", "train-v2"],
+            vec!["mh", "ssh", "tag", "train", "gpu", "a100"],
+            vec!["mh", "ssh", "untag", "train", "gpu"],
+            vec!["mh", "ssh", "set-ttl", "train", "7d"],
+            vec!["mh", "ssh", "signal", "train", "TERM"],
+            vec!["mh", "ssh", "kill", "train", "--force"],
+            vec!["mh", "ssh", "delete", "train"],
+            vec!["mh", "ssh", "forget", "train"],
+            vec!["mh", "ssh", "prune", "--exited", "--stale", "7d", "--dry-run", "-y"],
+            vec!["mh", "ssh", "doctor", "box", "--json"],
+        ];
+        for argv in cases {
+            match Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}")).command {
+                Command::Ssh {
+                    subcommand: Some(_),
+                    device: None,
+                    ..
+                } => {}
+                other => panic!("expected Ssh subcommand for {argv:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cp_v2_subcommands_and_durable_exec_and_stream_v2_flags_parse() {
+        use crate::cpcmd::cp::CpSubcommand;
+        use crate::execcmd::ExecSubcommand;
+
+        // `mh cp` subcommands (`ls`, `resume`, `cancel`, `clean`) + positional copy preserved.
+        match Cli::try_parse_from(["mh", "cp", "ls", "--all", "--json"])
+            .unwrap()
+            .command
+        {
+            Command::Cp(args) => assert_eq!(
+                args.subcommand,
+                Some(CpSubcommand::Ls {
+                    all: true,
+                    json: true
+                })
+            ),
+            other => panic!("expected Cp::Ls, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "cp", "resume", "abc123", "--wait-online"])
+            .unwrap()
+            .command
+        {
+            Command::Cp(args) => assert_eq!(
+                args.subcommand,
+                Some(CpSubcommand::Resume {
+                    target: "abc123".into(),
+                    wait_online: true,
+                    json: false,
+                })
+            ),
+            other => panic!("expected Cp::Resume, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "cp", "cancel", "abc123", "--json"])
+            .unwrap()
+            .command
+        {
+            Command::Cp(args) => assert_eq!(
+                args.subcommand,
+                Some(CpSubcommand::Cancel {
+                    id: "abc123".into(),
+                    json: true,
+                })
+            ),
+            other => panic!("expected Cp::Cancel, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "cp", "clean", "--all", "--max-age-secs", "3600"])
+            .unwrap()
+            .command
+        {
+            Command::Cp(args) => assert_eq!(
+                args.subcommand,
+                Some(CpSubcommand::Clean {
+                    all: true,
+                    max_age_secs: 3600,
+                    json: false,
+                })
+            ),
+            other => panic!("expected Cp::Clean, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "cp", "model.bin", "gpu-box:/data/"])
+            .unwrap()
+            .command
+        {
+            Command::Cp(args) => {
+                assert_eq!(args.subcommand, None);
+                assert_eq!(args.paths, vec!["model.bin", "gpu-box:/data/"]);
+            }
+            other => panic!("expected positional Cp, got {other:?}"),
+        }
+
+        // `mh exec` backward-compatible one-shot + durable subcommands.
+        match Cli::try_parse_from(["mh", "exec", "build-box", "--", "uptime"])
+            .unwrap()
+            .command
+        {
+            Command::Exec(args) => {
+                assert_eq!(args.subcommand, None);
+                assert_eq!(args.node.as_deref(), Some("build-box"));
+                assert_eq!(args.command, vec!["uptime"]);
+            }
+            other => panic!("expected positional Exec, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "exec", "logs", "job123", "-f"])
+            .unwrap()
+            .command
+        {
+            Command::Exec(args) => assert!(matches!(
+                args.subcommand,
+                Some(ExecSubcommand::Logs {
+                    ref job_id,
+                    follow: true,
+                    ..
+                }) if job_id == "job123"
+            )),
+            other => panic!("expected Exec::Logs, got {other:?}"),
+        }
+
+        // `--no-stream-v2` diagnostic flag on `forward` and `socks5`.
+        match Cli::try_parse_from([
+            "mh",
+            "forward",
+            "--agent",
+            "507f1f77bcf86cd799439011",
+            "--local",
+            "5432",
+            "--remote",
+            "10.0.0.5:5432",
+            "--no-stream-v2",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Forward { no_stream_v2, .. } => assert!(no_stream_v2),
+            other => panic!("expected Forward, got {other:?}"),
+        }
+        match Cli::try_parse_from(["mh", "socks5", "--local", "1080", "--no-stream-v2"])
+            .unwrap()
+            .command
+        {
+            Command::Socks5 { no_stream_v2, .. } => assert!(no_stream_v2),
+            other => panic!("expected Socks5, got {other:?}"),
+        }
     }
 }

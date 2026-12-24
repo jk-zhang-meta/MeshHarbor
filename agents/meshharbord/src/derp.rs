@@ -17,16 +17,193 @@
 //! `Arc<DerpMux>` + all `DerpConn`s drop) the outbound channel closes and this
 //! task exits — no leak across the agent's WS reconnects.
 
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-use futures::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use futures::{Sink, SinkExt, StreamExt};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::relay_probe::DerpTicketSlot;
 use tunnel_core::transport::derp::DerpMux;
+
+/// Bounded per-connection data-frame queue depth for the dedicated `/derp`
+/// writer task. When full, the oldest queued frame is evicted so slow peers
+/// never block the main `select!` loop or starve keepalive/control frames.
+const DERP_WRITE_QUEUE_CAP: usize = 256;
+/// Bounded priority queue depth for WS control frames (`Ping` / `Pong`).
+const DERP_CTRL_QUEUE_CAP: usize = 16;
+/// Maximum time the dedicated writer task allows one WS frame write to stall
+/// before declaring the `/derp` TCP stream wedged and cycling the connection.
+const DERP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Non-blocking, priority-aware outbound queue decoupling `/derp` WS writes
+/// from the main `select!` loop.
+///
+/// * `enqueue_ctrl` queues `Ping`/`Pong` frames in a priority lane always
+///   drained ahead of data frames (drop-oldest if saturated).
+/// * `enqueue_data` queues `(queued_at, frame)` with drop-oldest eviction when
+///   capacity is reached and accounts backpressure drops.
+/// * Neither method ever awaits or blocks on TCP backpressure.
+#[derive(Debug)]
+pub(crate) struct DerpWriteQueue {
+    state: Mutex<DerpWriteQueueInner>,
+    notify: Notify,
+    dropped_backpressure: AtomicU64,
+    dropped_stale: AtomicU64,
+}
+
+#[derive(Debug)]
+struct DerpWriteQueueInner {
+    ctrl: VecDeque<Message>,
+    data: VecDeque<(Instant, Vec<u8>)>,
+    data_cap: usize,
+    closed: bool,
+}
+
+impl DerpWriteQueue {
+    pub(crate) fn new(data_cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(DerpWriteQueueInner {
+                ctrl: VecDeque::with_capacity(DERP_CTRL_QUEUE_CAP),
+                data: VecDeque::with_capacity(data_cap.min(DERP_WRITE_QUEUE_CAP)),
+                data_cap: data_cap.max(1),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            dropped_backpressure: AtomicU64::new(0),
+            dropped_stale: AtomicU64::new(0),
+        })
+    }
+
+    /// Non-blocking enqueue of a priority control frame (`Ping` / `Pong`).
+    /// Returns `false` if the writer has closed.
+    pub(crate) fn enqueue_ctrl(&self, msg: Message) -> bool {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return false;
+        }
+        if inner.ctrl.len() >= DERP_CTRL_QUEUE_CAP {
+            inner.ctrl.pop_front();
+        }
+        inner.ctrl.push_back(msg);
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Non-blocking enqueue of a binary carrier data frame with drop-oldest
+    /// backpressure eviction. Returns `false` if the writer has closed.
+    pub(crate) fn enqueue_data(&self, queued_at: Instant, frame: Vec<u8>) -> bool {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return false;
+        }
+        if inner.data.len() >= inner.data_cap {
+            inner.data.pop_front();
+            self.dropped_backpressure.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.data.push_back((queued_at, frame));
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Close the queue and wake any waiting writer task.
+    pub(crate) fn close(&self) {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn dropped_backpressure(&self) -> u64 {
+        self.dropped_backpressure.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped_stale(&self) -> u64 {
+        self.dropped_stale.load(Ordering::Relaxed)
+    }
+
+    /// Pop the next frame to write (control frames strictly before data
+    /// frames), shedding stale data frames older than `max_queue_age`.
+    fn pop_next(&self, max_queue_age: Option<Duration>, mux: &Weak<DerpMux>) -> Option<PopItem> {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = inner.ctrl.pop_front() {
+            return Some(PopItem::Msg(ctrl));
+        }
+        while let Some((queued_at, frame)) = inner.data.pop_front() {
+            if let Some(max_age) = max_queue_age
+                && queued_at.elapsed() > max_age
+            {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = mux.upgrade() {
+                    m.note_stale_drop();
+                }
+                continue;
+            }
+            return Some(PopItem::Msg(Message::Binary(frame.into())));
+        }
+        if inner.closed {
+            Some(PopItem::Closed)
+        } else {
+            None
+        }
+    }
+
+    async fn next_msg(&self, max_queue_age: Option<Duration>, mux: &Weak<DerpMux>) -> Option<Message> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.pop_next(max_queue_age, mux) {
+                Some(PopItem::Msg(m)) => return Some(m),
+                Some(PopItem::Closed) => return None,
+                None => notified.await,
+            }
+        }
+    }
+}
+
+enum PopItem {
+    Msg(Message),
+    Closed,
+}
+
+/// Dedicated `/derp` writer loop owning the WebSocket sink so slow/stalled
+/// TCP writes never stall the main `select!` loop (inbound reads, keepalive
+/// checks, and drop-oldest queue eviction remain non-blocking).
+async fn run_writer_loop<S, E>(
+    mut tx: S,
+    queue: Arc<DerpWriteQueue>,
+    max_queue_age: Option<Duration>,
+    mux: Weak<DerpMux>,
+    write_timeout: Duration,
+    done_tx: oneshot::Sender<&'static str>,
+) where
+    S: Sink<Message, Error = E> + Unpin,
+{
+    let mut exit_reason = "writer closed";
+    while let Some(msg) = queue.next_msg(max_queue_age, &mux).await {
+        match tokio::time::timeout(write_timeout, tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                exit_reason = "ws send failed";
+                break;
+            }
+            Err(_) => {
+                exit_reason = "ws send timed out";
+                break;
+            }
+        }
+    }
+    queue.close();
+    let _ = done_tx.send(exit_reason);
+}
 
 /// Hard upper bound on a single `/derp` connect attempt (mirrors the control
 /// WS's `WS_CONNECT_TIMEOUT`): a hung TLS handshake must not stall the backoff.
@@ -81,9 +258,7 @@ fn cap_send_buffer(
             return;
         }
     };
-    if let Err(e) = tcp.set_nodelay(true) {
-        debug!(%relay, %e, "overlay derp: set_nodelay(true) failed");
-    }
+    tunnel_core::tcp_perf::tune_tcp_stream(tcp, false);
     if let Err(e) = SockRef::from(tcp).set_send_buffer_size(DERP_SNDBUF_BYTES) {
         debug!(%relay, %e, "overlay derp: set_send_buffer_size failed — OS default retained");
     }
@@ -240,6 +415,7 @@ async fn run(
     // rather than a line every 25 s on a carrier that shed nothing.
     let mut last_reported_stale: u64 = 0;
     let mut backoff = Duration::from_secs(1);
+    let mut wake_rx = crate::sleep_notice::subscribe_wake();
     let mut registered_fabric_upstream: Option<String> = None;
     let mut _fabric_upstream_guard: Option<crate::relay_server::DerpFabricUpstreamGuard> = None;
     loop {
@@ -258,8 +434,12 @@ async fn run(
                 "overlay derp: no usable credential (no admission ticket yet, or the server \
                  refuses this enrollment's token); delaying connect"
             );
-            tokio::time::sleep(jitter_backoff(backoff)).await;
-            backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+            if crate::ws_connect::sleep_backoff_or_wake(jitter_backoff(backoff), &mut wake_rx).await
+            {
+                backoff = Duration::from_secs(1);
+            } else {
+                backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+            }
             continue;
         };
         // Register our active `/derp` upstream `host:port` so Linux forwarding
@@ -325,17 +505,28 @@ async fn run(
                 // after registration succeeds so a server that upgrades WS and
                 // immediately closes/rejects registration cannot trigger a
                 // flat 1 s reconnect spin.
-                if tx
-                    .send(Message::Binary(reg_frame.clone().into()))
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(
+                        DERP_WRITE_TIMEOUT,
+                        tx.send(Message::Binary(reg_frame.clone().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     warn!(%relay, "overlay derp: registration send failed; reconnecting");
                     if let Some(m) = mux.upgrade() {
                         m.mark_down();
                     }
-                    tokio::time::sleep(jitter_backoff(backoff)).await;
-                    backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+                    if crate::ws_connect::sleep_backoff_or_wake(
+                        jitter_backoff(backoff),
+                        &mut wake_rx,
+                    )
+                    .await
+                    {
+                        backoff = Duration::from_secs(1);
+                    } else {
+                        backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+                    }
                     continue;
                 }
                 backoff = Duration::from_secs(1);
@@ -345,6 +536,20 @@ async fn run(
                     return;
                 }
                 info!(%relay, "overlay derp: /derp WS connected + registered");
+
+                // Dedicated non-blocking writer task so slow peers/TCP
+                // backpressure never stall the select! loop or block Ping/Pong.
+                let write_queue = DerpWriteQueue::new(DERP_WRITE_QUEUE_CAP);
+                let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<&'static str>();
+                let writer_task = tokio::spawn(run_writer_loop(
+                    tx,
+                    write_queue.clone(),
+                    max_queue_age,
+                    mux.clone(),
+                    DERP_WRITE_TIMEOUT,
+                    writer_done_tx,
+                ));
+                let mut last_reported_backpressure: u64 = 0;
 
                 let mut keepalive = tokio::time::interval(DERP_KEEPALIVE);
                 keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -357,8 +562,23 @@ async fn run(
                 let mut skew_mono = std::time::Instant::now();
 
                 // Pump until either half dies (or the mux is torn down).
+                let mut exit_owner = false;
                 loop {
                     tokio::select! {
+                        woke = wake_rx.changed() => {
+                            if woke.is_ok() {
+                                warn!(
+                                    %relay,
+                                    "overlay derp: OS wake event received — cycling /derp WS immediately"
+                                );
+                                break;
+                            }
+                        }
+                        reason = &mut writer_done_rx => {
+                            let why = reason.unwrap_or("writer exited");
+                            warn!(%relay, why, "overlay derp: /derp WS writer ended; reconnecting");
+                            break;
+                        }
                         _ = keepalive.tick() => {
                             let wall_gap = skew_wall.elapsed().unwrap_or_default();
                             let mono_gap = skew_mono.elapsed();
@@ -390,13 +610,6 @@ async fn run(
                                 );
                                 break;
                             }
-                            // FR-18 — report the shed count on the keepalive
-                            // tick, change-gated so a healthy carrier stays
-                            // silent. Without a reader the counter proves
-                            // nothing in the field, and "the carrier shed
-                            // stale load" has to be distinguishable from "the
-                            // carrier stalled" — they look identical from the
-                            // pump's side and want opposite responses.
                             if let Some(m) = mux.upgrade() {
                                 let shed = m.stale_drops();
                                 if shed != last_reported_stale {
@@ -409,29 +622,24 @@ async fn run(
                                     last_reported_stale = shed;
                                 }
                             }
-                            if tx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                                warn!(%relay, "overlay derp: keepalive ping failed; reconnecting");
+                            let bp_drops = write_queue.dropped_backpressure();
+                            if bp_drops != last_reported_backpressure {
+                                info!(
+                                    %relay,
+                                    dropped_backpressure = bp_drops,
+                                    since_last = bp_drops - last_reported_backpressure,
+                                    "overlay derp: dropped oldest queued data frames under backpressure"
+                                );
+                                last_reported_backpressure = bp_drops;
+                            }
+                            if !write_queue.enqueue_ctrl(Message::Ping(Vec::new().into())) {
+                                warn!(%relay, "overlay derp: keepalive ping enqueue failed; reconnecting");
                                 break;
                             }
                         }
                         out = outbound_rx.recv() => match out {
                             // A carrier frame to relay: [peer_pubkey||payload].
                             Some((queued_at, frame)) => {
-                                // FR-18 — shed stale load. A frame that has
-                                // already waited longer than its useful life is
-                                // worse than nothing: it occupies the wire the
-                                // CURRENT frame needs, and by the time it lands
-                                // the receiver has moved on. Dropping here is
-                                // also what turns the bounded-but-deep queue
-                                // into drop-OLDEST semantics — under overload
-                                // the writer discards the stale head quickly and
-                                // reaches fresh frames, instead of faithfully
-                                // delivering 1.8 s of history.
-                                //
-                                // WG is loss-tolerant by construction, so this
-                                // costs a retransmit at worst; the alternative
-                                // costs seconds of latency (measured: a single
-                                // frame blocked 10.2 s inside the DC send).
                                 if let Some(max_age) = max_queue_age
                                     && queued_at.elapsed() > max_age
                                 {
@@ -440,15 +648,8 @@ async fn run(
                                     }
                                     continue;
                                 }
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        Duration::from_secs(15),
-                                        tx.send(Message::Binary(frame.into())),
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
-                                    warn!(%relay, "overlay derp: /derp WS binary send failed or timed out; reconnecting");
+                                if !write_queue.enqueue_data(queued_at, frame) {
+                                    warn!(%relay, "overlay derp: writer closed while enqueuing frame; reconnecting");
                                     break;
                                 }
                             }
@@ -456,7 +657,8 @@ async fn run(
                             // (runtime torn down): we're done for good.
                             None => {
                                 debug!(%relay, "overlay derp: outbound closed; /derp WS owner exiting");
-                                return;
+                                exit_owner = true;
+                                break;
                             }
                         },
                         inb = rx.next() => match inb {
@@ -464,21 +666,17 @@ async fn run(
                                 last_rx = std::time::Instant::now();
                                 match mux.upgrade() {
                                     Some(m) => m.deliver(&data[..]),
-                                    None => return,
+                                    None => {
+                                        exit_owner = true;
+                                        break;
+                                    }
                                 }
                             }
                             // Keep the corp middlebox happy; ignore text.
                             Some(Ok(Message::Ping(p))) => {
                                 last_rx = std::time::Instant::now();
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        Duration::from_secs(15),
-                                        tx.send(Message::Pong(p)),
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
-                                    warn!(%relay, "overlay derp: /derp WS pong send failed or timed out; reconnecting");
+                                if !write_queue.enqueue_ctrl(Message::Pong(p)) {
+                                    warn!(%relay, "overlay derp: /derp WS pong enqueue failed; reconnecting");
                                     break;
                                 }
                             }
@@ -491,6 +689,11 @@ async fn run(
                         },
                     }
                 }
+                write_queue.close();
+                writer_task.abort();
+                if exit_owner {
+                    return;
+                }
                 if let Some(m) = mux.upgrade() {
                     m.mark_down();
                 }
@@ -499,8 +702,11 @@ async fn run(
             Ok(Err(e)) => warn!(%relay, %e, "overlay derp: /derp connect failed"),
             Err(_) => warn!(%relay, "overlay derp: /derp connect timed out"),
         }
-        tokio::time::sleep(jitter_backoff(backoff)).await;
-        backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+        if crate::ws_connect::sleep_backoff_or_wake(jitter_backoff(backoff), &mut wake_rx).await {
+            backoff = Duration::from_secs(1);
+        } else {
+            backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+        }
     }
 }
 
@@ -659,5 +865,88 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn derp_write_queue_never_blocks_under_slow_consumer_and_prioritizes_control() {
+        let queue = DerpWriteQueue::new(4);
+        let now = Instant::now();
+        // Enqueue 10 data frames into a 4-slot queue without any consumer:
+        // returns immediately with drop-oldest eviction (retains 6..=9).
+        for i in 0u8..10 {
+            assert!(queue.enqueue_data(now, vec![i]));
+        }
+        assert_eq!(queue.dropped_backpressure(), 6);
+
+        // Enqueue control Ping/Pong: must dequeue STRICTLY before any data frame!
+        assert!(queue.enqueue_ctrl(Message::Ping(vec![0xAA].into())));
+        assert!(queue.enqueue_ctrl(Message::Pong(vec![0xBB].into())));
+
+        let weak: Weak<DerpMux> = Weak::new();
+        assert_eq!(
+            queue.next_msg(None, &weak).await,
+            Some(Message::Ping(vec![0xAA].into()))
+        );
+        assert_eq!(
+            queue.next_msg(None, &weak).await,
+            Some(Message::Pong(vec![0xBB].into()))
+        );
+        for expected in 6u8..10 {
+            assert_eq!(
+                queue.next_msg(None, &weak).await,
+                Some(Message::Binary(vec![expected].into()))
+            );
+        }
+        assert_eq!(queue.dropped_stale(), 0);
+
+        // Writer loop against a stalled sink times out cleanly without ever
+        // blocking the producer.
+        struct StalledSink;
+        impl Sink<Message> for StalledSink {
+            type Error = ();
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Pending
+            }
+            fn start_send(
+                self: std::pin::Pin<&mut Self>,
+                _item: Message,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Pending
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let stalled_q = DerpWriteQueue::new(4);
+        let (done_tx, done_rx) = oneshot::channel();
+        let writer = tokio::spawn(run_writer_loop(
+            StalledSink,
+            stalled_q.clone(),
+            None,
+            Weak::new(),
+            Duration::from_millis(40),
+            done_tx,
+        ));
+        for i in 0u8..20 {
+            let _ = stalled_q.enqueue_data(Instant::now(), vec![i]);
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("stalled writer must time out promptly")
+            .expect("done channel");
+        assert_eq!(reason, "ws send timed out");
+        let _ = writer.await;
     }
 }

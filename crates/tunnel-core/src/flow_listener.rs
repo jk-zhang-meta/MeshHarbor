@@ -27,11 +27,13 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -48,6 +50,22 @@ pub trait Carry: Send + Sync + 'static {
     /// on the current carrier before [`install`](FlowListener::install) can
     /// swap it away — see `Slot::offer`.
     fn carry(&self, tcp: TcpStream, peer_addr: SocketAddr);
+
+    /// Resumable `meshharbor-stream@v2` variant invoked when
+    /// [`FlowListener::set_resumable_stream_v2`] is enabled. Receives a live
+    /// watch channel publishing replacement carriers across reconnects so
+    /// active TCP streams can reattach losslessly via bounded replay rings.
+    /// Defaults to [`Self::carry`] for legacy / test carriers.
+    fn carry_resumable(
+        &self,
+        tcp: TcpStream,
+        peer_addr: SocketAddr,
+        _carrier_watch: watch::Receiver<Option<Arc<Self>>>,
+    ) where
+        Self: Sized,
+    {
+        self.carry(tcp, peer_addr);
+    }
 }
 
 /// Default for [`HoldPolicy::max_held`]: the largest burst a reconnecting
@@ -101,6 +119,8 @@ pub struct FlowListener<C: Carry> {
 struct Slot<C> {
     policy: HoldPolicy,
     state: Mutex<SlotState<C>>,
+    carrier_watch_tx: watch::Sender<Option<Arc<C>>>,
+    resumable_stream_v2: AtomicBool,
 }
 
 struct SlotState<C> {
@@ -139,12 +159,15 @@ impl<C: Carry> FlowListener<C> {
             .await
             .with_context(|| format!("binding 127.0.0.1:{local}"))?;
         let local_addr = listener.local_addr()?;
+        let (carrier_watch_tx, _carrier_watch_rx) = watch::channel(None);
         let slot = Arc::new(Slot {
             policy,
             state: Mutex::new(SlotState {
                 carrier: None,
                 held: VecDeque::new(),
             }),
+            carrier_watch_tx,
+            resumable_stream_v2: AtomicBool::new(crate::driver::tunnel_stream_v2_enabled()),
         });
         let acceptor = AbortOnDrop::new(tokio::spawn(accept_loop(
             listener,
@@ -164,6 +187,19 @@ impl<C: Carry> FlowListener<C> {
         self.local_addr
     }
 
+    /// Enable or disable `meshharbor-stream@v2` resumable TCP forwarding on
+    /// newly accepted connections.
+    pub fn set_resumable_stream_v2(&self, enabled: bool) {
+        self.slot
+            .resumable_stream_v2
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Subscribe to live carrier installations/clears on this listener.
+    pub fn subscribe_carrier(&self) -> watch::Receiver<Option<Arc<C>>> {
+        self.slot.carrier_watch_tx.subscribe()
+    }
+
     /// Make `carrier` current and hand it every held connection that is still
     /// within its wait bound (the others are closed). Returns how many were
     /// handed over. A carrier already current is replaced; its `Arc` is
@@ -173,10 +209,12 @@ impl<C: Carry> FlowListener<C> {
         let held: Vec<Held> = {
             let mut st = self.slot.state.lock().unwrap();
             st.carrier = Some(Arc::clone(&carrier));
+            let _ = self.slot.carrier_watch_tx.send_replace(Some(Arc::clone(&carrier)));
             st.held.drain(..).collect()
         };
         let now = Instant::now();
         let mut handed = 0usize;
+        let resumable = self.slot.resumable_stream_v2.load(Ordering::Acquire);
         for h in held {
             if now.duration_since(h.since) > self.slot.policy.max_wait {
                 warn!(
@@ -186,7 +224,11 @@ impl<C: Carry> FlowListener<C> {
                 );
                 continue;
             }
-            carrier.carry(h.tcp, h.peer_addr);
+            if resumable {
+                carrier.carry_resumable(h.tcp, h.peer_addr, self.slot.carrier_watch_tx.subscribe());
+            } else {
+                carrier.carry(h.tcp, h.peer_addr);
+            }
             handed += 1;
         }
         if handed > 0 {
@@ -198,7 +240,10 @@ impl<C: Carry> FlowListener<C> {
     /// No carrier from now on: connections are held again. Returns the one
     /// that was current, if any, so the caller can end it.
     pub fn clear(&self) -> Option<Arc<C>> {
-        self.slot.state.lock().unwrap().carrier.take()
+        let mut st = self.slot.state.lock().unwrap();
+        let prev = st.carrier.take();
+        let _ = self.slot.carrier_watch_tx.send_replace(None);
+        prev
     }
 
     /// Connections waiting for a carrier right now.
@@ -230,7 +275,11 @@ impl<C: Carry> Slot<C> {
             // this call's returning `Arc` then dropped for good — cutting the
             // connection it had just spawned, the one cut P2 promises never
             // happens.
-            carrier.carry(tcp, peer_addr);
+            if self.resumable_stream_v2.load(Ordering::Acquire) {
+                carrier.carry_resumable(tcp, peer_addr, self.carrier_watch_tx.subscribe());
+            } else {
+                carrier.carry(tcp, peer_addr);
+            }
             return;
         }
         if st.held.len() >= self.policy.max_held {

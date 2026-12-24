@@ -67,6 +67,171 @@
 
 use std::time::Duration;
 
+/// Default lower bound (250 ms) for SRTT-scaled weak-network deadlines.
+pub const DEFAULT_ADAPTIVE_FLOOR_MS: u64 = 250;
+
+/// Compute an SRTT-scaled deadline in milliseconds using RFC 6298 variance
+/// scaling: `(srtt_ms + max(4 * rttvar_ms, tick_ms)).clamp(floor_ms, cap_ms)`.
+///
+/// Prevents high-RTT (500–1500 ms) weak links from shattering against fixed
+/// 400 ms / 700 ms / 800 ms / 900 ms / 1 s / 2 s ceilings while preserving
+/// fast detection on low-RTT LAN/WAN links.
+#[inline]
+pub fn adaptive_deadline_ms(
+    srtt_ms: u64,
+    rttvar_ms: u64,
+    tick_ms: u64,
+    floor_ms: u64,
+    cap_ms: u64,
+) -> u64 {
+    let (lo, hi) = if floor_ms <= cap_ms {
+        (floor_ms, cap_ms)
+    } else {
+        (cap_ms, floor_ms)
+    };
+    let margin = rttvar_ms.saturating_mul(4).max(tick_ms);
+    srtt_ms.saturating_add(margin).clamp(lo, hi)
+}
+
+/// Compute an SRTT-scaled deadline as a [`Duration`]:
+/// `(srtt + max(4 * rttvar, tick)).clamp(floor, cap)`.
+#[inline]
+pub fn adaptive_deadline(
+    srtt_ms: u64,
+    rttvar_ms: u64,
+    tick_ms: u64,
+    floor_ms: u64,
+    cap_ms: u64,
+) -> Duration {
+    Duration::from_millis(adaptive_deadline_ms(
+        srtt_ms, rttvar_ms, tick_ms, floor_ms, cap_ms,
+    ))
+}
+
+/// Compute an SRTT-scaled deadline using [`DEFAULT_ADAPTIVE_FLOOR_MS`] (250 ms)
+/// as the lower clamp.
+#[inline]
+#[allow(dead_code)]
+pub fn adaptive_deadline_default_floor(
+    srtt_ms: u64,
+    rttvar_ms: u64,
+    tick_ms: u64,
+    cap_ms: u64,
+) -> Duration {
+    adaptive_deadline(
+        srtt_ms,
+        rttvar_ms,
+        tick_ms,
+        DEFAULT_ADAPTIVE_FLOOR_MS,
+        cap_ms,
+    )
+}
+
+/// RFC 6298 §2.2 default RTT variance estimate (`srtt / 2`) when only a point
+/// RTT sample is available.
+#[inline]
+pub(crate) fn default_rttvar_ms(srtt_ms: u64) -> u64 {
+    srtt_ms / 2
+}
+
+/// SRTT-scaled conviction window for a netstate Major poke (floor
+/// [`MAJOR_POKE_DEADLINE`], cap 8 s).
+#[inline]
+pub(crate) fn adaptive_major_poke_deadline(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            adaptive_deadline(
+                srtt,
+                default_rttvar_ms(srtt),
+                500,
+                MAJOR_POKE_DEADLINE.as_millis() as u64,
+                8_000,
+            )
+        }
+        None => MAJOR_POKE_DEADLINE,
+    }
+}
+
+/// SRTT-scaled conviction window for a direct business poke (floor `base`,
+/// cap 12 s) sized for two initiation attempts across high-RTT weak links.
+#[inline]
+pub(crate) fn adaptive_business_poke_deadline(base: Duration, srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            adaptive_deadline(
+                srtt.saturating_mul(2),
+                default_rttvar_ms(srtt),
+                1_000,
+                base.as_millis() as u64,
+                12_000,
+            )
+        }
+        None => base,
+    }
+}
+
+/// SRTT-scaled retap delay for a business poke (floor
+/// [`BUSINESS_POKE_RETAP_AFTER`], cap 3.5 s).
+#[inline]
+pub(crate) fn adaptive_business_retap_after(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            adaptive_deadline(
+                srtt,
+                srtt / 4,
+                250,
+                BUSINESS_POKE_RETAP_AFTER.as_millis() as u64,
+                3_500,
+            )
+        }
+        None => BUSINESS_POKE_RETAP_AFTER,
+    }
+}
+
+/// SRTT-scaled conviction window for an established RELAY carrier whose
+/// business traffic went unanswered (floor [`RELAY_BUSINESS_POKE_DEADLINE`] =
+/// 6 s, cap 15 s) — detects silent relay blackholes promptly instead of
+/// waiting out `RELAY_HANDSHAKE_DEADLINE` (45 s) or `RELAY_RX_STALE_DEADLINE`
+/// (90 s).
+#[inline]
+pub(crate) fn adaptive_relay_business_poke_deadline(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            adaptive_deadline(
+                srtt.saturating_mul(3),
+                default_rttvar_ms(srtt),
+                1_000,
+                RELAY_BUSINESS_POKE_DEADLINE.as_millis() as u64,
+                15_000,
+            )
+        }
+        None => RELAY_BUSINESS_POKE_DEADLINE,
+    }
+}
+
+/// SRTT-scaled responder-confirmation window (floor
+/// [`RESPONDER_CONFIRM_DEADLINE`], cap 10 s).
+#[inline]
+pub(crate) fn adaptive_responder_confirm_deadline(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            adaptive_deadline(
+                srtt,
+                default_rttvar_ms(srtt),
+                500,
+                RESPONDER_CONFIRM_DEADLINE.as_millis() as u64,
+                10_000,
+            )
+        }
+        None => RESPONDER_CONFIRM_DEADLINE,
+    }
+}
+
 /// Which carrier tier an installed peer is on. Direct tiers differ in cooldown
 /// bookkeeping (CC1 — a failure on one tier must never poison another) and
 /// each tier carries a WG-handshake completion deadline (a carrier that never
@@ -269,6 +434,10 @@ pub(crate) const BUSINESS_POKE_DEADLINE: Duration = Duration::from_secs(2);
 /// The pre-F1 window, restored by `OVERLAY_BUSINESS_POKE_FAST=0` (the scout
 /// then skips the re-send too).
 pub(crate) const BUSINESS_POKE_LEGACY_DEADLINE: Duration = Duration::from_secs(6);
+/// Conviction window for a business-traffic blackhole poke armed on an
+/// established RELAY carrier. Long enough to absorb two initiation attempts
+/// across a relay hop while breaking the 45–90 s silent-relay-blackhole stall.
+pub(crate) const RELAY_BUSINESS_POKE_DEADLINE: Duration = Duration::from_secs(6);
 /// F1 — how long a business poke may stay unanswered before the scout sends
 /// its single extra initiation. Below the 1 s scout tick, so tick jitter
 /// cannot push the re-send past the window.
@@ -417,9 +586,16 @@ pub(crate) struct PokeState {
 pub(crate) struct HealthInputs {
     pub(crate) tier: DirectTier,
     /// §6.3 F1 — the business-poke window the runtime chose
-    /// ([`BUSINESS_POKE_DEADLINE`], or the legacy one under its kill switch).
-    /// An input, so this module stays env-free.
+    /// ([`BUSINESS_POKE_DEADLINE`], SRTT-scaled, or the legacy one under its
+    /// kill switch). An input, so this module stays env-free.
     pub(crate) business_poke_window: Duration,
+    /// SRTT-scaled netstate Major poke window (defaults to
+    /// [`MAJOR_POKE_DEADLINE`]).
+    pub(crate) major_poke_window: Duration,
+    /// SRTT-scaled business-poke window for an established relay carrier
+    /// (defaults to [`RELAY_BUSINESS_POKE_DEADLINE`]) so silent relay
+    /// blackholes convict promptly instead of waiting 45–90 s.
+    pub(crate) relay_business_poke_window: Duration,
     /// `Installed.is_direct` (drives the strike-clear + relay holdoff rules).
     pub(crate) is_direct: bool,
     /// `WgDevice::peer_carrier_dead` — the rc.181 send-error latch.
@@ -508,9 +684,13 @@ pub(crate) fn carrier_tick(i: &HealthInputs) -> HealthVerdict {
                     // (multiple boringtun retries) before convicting.
                     i.tier.handshake_deadline()
                 } else if p.from_major {
-                    MAJOR_POKE_DEADLINE
-                } else if p.from_business && i.is_direct {
-                    i.business_poke_window
+                    i.major_poke_window
+                } else if p.from_business {
+                    if i.is_direct {
+                        i.business_poke_window
+                    } else {
+                        i.relay_business_poke_window
+                    }
                 } else {
                     i.tier.handshake_deadline()
                 };
@@ -762,6 +942,8 @@ mod tests {
     fn established() -> HealthInputs {
         HealthInputs {
             business_poke_window: BUSINESS_POKE_DEADLINE,
+            major_poke_window: MAJOR_POKE_DEADLINE,
+            relay_business_poke_window: RELAY_BUSINESS_POKE_DEADLINE,
             tier: DirectTier::Lan,
             is_direct: true,
             hard_dead: false,
@@ -1674,5 +1856,87 @@ mod tests {
         assert_eq!(v.bad_sweeps, 0);
         assert!(v.clear_tier_strikes);
         assert!(v.death.is_none());
+    }
+
+    #[test]
+    fn adaptive_deadline_scales_cleanly_for_high_rtt_weak_links() {
+        // Low-RTT link clamps to floor (default 250 ms).
+        assert_eq!(
+            adaptive_deadline_default_floor(15, 5, 100, 6_000),
+            Duration::from_millis(DEFAULT_ADAPTIVE_FLOOR_MS)
+        );
+        // 500 ms RTT + 125 ms RTTVAR -> 500 + 500 = 1000 ms (clears 400/700/800/900 ms).
+        assert_eq!(
+            adaptive_deadline(500, 125, 250, DEFAULT_ADAPTIVE_FLOOR_MS, 10_000),
+            Duration::from_millis(1_000)
+        );
+        // 1500 ms RTT + 375 ms RTTVAR -> 1500 + 1500 = 3000 ms (clears 1 s / 2 s).
+        assert_eq!(
+            adaptive_deadline(1_500, 375, 250, DEFAULT_ADAPTIVE_FLOOR_MS, 10_000),
+            Duration::from_millis(3_000)
+        );
+        // Extreme RTT respects upper cap.
+        assert_eq!(
+            adaptive_deadline(5_000, 2_000, 250, DEFAULT_ADAPTIVE_FLOOR_MS, 8_000),
+            Duration::from_millis(8_000)
+        );
+        // Helper windows scale up on 1500 ms RTT links and preserve defaults when unknown.
+        assert_eq!(adaptive_major_poke_deadline(None), MAJOR_POKE_DEADLINE);
+        assert!(adaptive_major_poke_deadline(Some(1_500)) >= Duration::from_millis(4_500));
+        assert!(
+            adaptive_business_poke_deadline(BUSINESS_POKE_DEADLINE, Some(1_500))
+                >= Duration::from_secs(6)
+        );
+        assert!(adaptive_business_retap_after(Some(1_500)) >= Duration::from_millis(2_500));
+        assert!(adaptive_relay_business_poke_deadline(Some(1_500)) >= Duration::from_secs(6));
+        assert!(adaptive_responder_confirm_deadline(Some(1_500)) >= Duration::from_millis(4_500));
+    }
+
+    #[test]
+    fn relay_business_blackhole_convicts_promptly_instead_of_waiting_45s() {
+        let relay_input = |age: Duration, answered: bool| HealthInputs {
+            tier: DirectTier::Relay,
+            is_direct: false,
+            poke: Some(PokeState {
+                since_poke: age,
+                answered,
+                from_major: false,
+                from_business: true,
+                data_pending: false,
+            }),
+            ..established()
+        };
+        // Still inside relay business window: survives.
+        assert!(
+            carrier_tick(&relay_input(RELAY_BUSINESS_POKE_DEADLINE, false))
+                .death
+                .is_none()
+        );
+        // Past relay business window (~6 s, far below 45 s handshake / 90 s rx-stale): convicts.
+        assert_eq!(
+            carrier_tick(&relay_input(
+                RELAY_BUSINESS_POKE_DEADLINE + Duration::from_millis(1),
+                false
+            ))
+            .death,
+            Some(DeathReason::RekeyUnanswered)
+        );
+        // Answered relay poke stays alive.
+        assert!(
+            carrier_tick(&relay_input(Duration::from_secs(20), true))
+                .death
+                .is_none()
+        );
+        // High-RTT relay (1500 ms) scales its window so it doesn't false-convict at 6 s.
+        let high_rtt_window = adaptive_relay_business_poke_deadline(Some(1_500));
+        assert!(high_rtt_window > RELAY_BUSINESS_POKE_DEADLINE);
+        assert!(
+            carrier_tick(&HealthInputs {
+                relay_business_poke_window: high_rtt_window,
+                ..relay_input(RELAY_BUSINESS_POKE_DEADLINE + Duration::from_millis(100), false)
+            })
+            .death
+            .is_none()
+        );
     }
 }

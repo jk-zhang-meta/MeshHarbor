@@ -16,7 +16,9 @@ pub(super) use observation::{
     publish_view as publish_observation_view,
 };
 const ROUND_GAP: Duration = Duration::from_millis(500);
+const ROUND_GAP_CAP: Duration = Duration::from_millis(2_000);
 const ROUND_TIMEOUT: Duration = Duration::from_millis(900);
+const ROUND_TIMEOUT_CAP: Duration = Duration::from_millis(6_000);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 const SAMPLE_FRESH: Duration = Duration::from_secs(10);
 const MAX_TRIALS: usize = 4;
@@ -182,11 +184,67 @@ struct Measurements {
     fresh_good: Option<Instant>,
     last_round: Option<Instant>,
     seq: u64,
+    /// RFC 6298 EWMA RTT estimate (ms) across direct/relay echoes so high-RTT
+    /// weak links (500–1500 ms) scale round timeout/gap instead of shattering
+    /// at hardcoded 500 ms / 900 ms ceilings.
+    srtt_ms: Option<f64>,
+    rttvar_ms: f64,
     return_window: ReturnWindow,
     healthy_return_windows: u8,
     last_return_window_at: Option<Instant>,
 }
 impl Measurements {
+    fn seed_rtt_ms(&mut self, rtt_ms: Option<u32>) {
+        if let Some(rtt) = rtt_ms {
+            let r = f64::from(rtt);
+            self.srtt_ms = Some(r);
+            self.rttvar_ms = r * 0.25;
+        }
+    }
+
+    fn record_rtt_ms(&mut self, rtt_ms: f64) {
+        if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+            return;
+        }
+        match self.srtt_ms {
+            None => {
+                self.srtt_ms = Some(rtt_ms);
+                self.rttvar_ms = rtt_ms * 0.25;
+            }
+            Some(srtt) => {
+                let err = (rtt_ms - srtt).abs();
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
+                self.srtt_ms = Some(0.875 * srtt + 0.125 * rtt_ms);
+            }
+        }
+    }
+
+    fn round_timeout(&self) -> Duration {
+        match self.srtt_ms {
+            Some(srtt) => crate::overlay::lifecycle::adaptive_deadline(
+                srtt.round() as u64,
+                self.rttvar_ms.round() as u64,
+                ROUND_GAP.as_millis() as u64,
+                ROUND_TIMEOUT.as_millis() as u64,
+                ROUND_TIMEOUT_CAP.as_millis() as u64,
+            ),
+            None => ROUND_TIMEOUT,
+        }
+    }
+
+    fn round_gap(&self) -> Duration {
+        match self.srtt_ms {
+            Some(srtt) => crate::overlay::lifecycle::adaptive_deadline(
+                (srtt * 0.5).round() as u64,
+                (self.rttvar_ms * 0.5).round() as u64,
+                250,
+                ROUND_GAP.as_millis() as u64,
+                ROUND_GAP_CAP.as_millis() as u64,
+            ),
+            None => ROUND_GAP,
+        }
+    }
+
     fn reset_for_post_commit(&mut self) {
         self.in_flight.clear();
         self.next_round_id = 0;
@@ -242,7 +300,8 @@ impl Measurements {
         path: ProbePath,
         expected: &[u8; 32],
         p: &disco::DiscoInbound,
-    ) -> bool {
+        timeout: Duration,
+    ) -> Option<f64> {
         let a = match path {
             ProbePath::Direct => &mut round.direct,
             ProbePath::Relay => &mut round.relay,
@@ -251,20 +310,21 @@ impl Measurements {
             && p.sender == *expected
             && p.nonce == a.nonce
             && Some(p.src) == a.dst
-            && p.at.saturating_duration_since(a.at) <= ROUND_TIMEOUT
+            && p.at.saturating_duration_since(a.at) <= timeout
         {
-            a.result = Some(Some(
-                p.at.saturating_duration_since(a.at).as_secs_f64() * 1000.0,
-            ));
-            true
+            let rtt_ms = p.at.saturating_duration_since(a.at).as_secs_f64() * 1000.0;
+            a.result = Some(Some(rtt_ms));
+            Some(rtt_ms)
         } else {
-            false
+            None
         }
     }
 
     fn pong(&mut self, path: ProbePath, expected: &[u8; 32], p: &disco::DiscoInbound) {
+        let timeout = self.round_timeout();
         for round in &mut self.in_flight {
-            if Self::match_pong(round, path, expected, p) {
+            if let Some(rtt_ms) = Self::match_pong(round, path, expected, p, timeout) {
+                self.record_rtt_ms(rtt_ms);
                 return;
             }
         }
@@ -274,14 +334,16 @@ impl Measurements {
         self.in_flight.len()
     }
 
+    #[cfg(test)]
     fn finish(&mut self, now: Instant) {
         self.finish_with_return(now, false);
     }
 
     fn finish_with_return(&mut self, now: Instant, collect_return_window: bool) {
+        let timeout = self.round_timeout();
         for r in &mut self.in_flight {
             for a in [&mut r.direct, &mut r.relay] {
-                if a.result.is_none() && now.saturating_duration_since(a.at) >= ROUND_TIMEOUT {
+                if a.result.is_none() && now.saturating_duration_since(a.at) >= timeout {
                     a.result = Some(None);
                 }
             }
@@ -436,9 +498,8 @@ impl Measurements {
         let Some(r_eff) = effective_rtt_ms(&r_rtts) else {
             return false;
         };
-        if r_eff > d_eff * LOSS_PROMOTE_MAX_EFF_RTT_RATIO
-            || r_eff > d_eff + LOSS_PROMOTE_MAX_EFF_RTT_DELTA_MS
-        {
+        let max_eff_delta = LOSS_PROMOTE_MAX_EFF_RTT_DELTA_MS.max(d_eff * 0.35);
+        if r_eff > d_eff * LOSS_PROMOTE_MAX_EFF_RTT_RATIO || r_eff > d_eff + max_eff_delta {
             return false;
         }
         let n_u64 = n_probes as u64;
@@ -548,6 +609,7 @@ impl Measurements {
                 .is_some_and(|at| now.saturating_duration_since(at) <= RETURN_WINDOW_FRESH)
             && self.return_ready(now)
     }
+    #[cfg(test)]
     fn ready(&self, now: Instant) -> bool {
         self.rtt_ready(now) || self.loss_ready(now, None, now)
     }
@@ -1156,6 +1218,11 @@ impl Engine {
                         self.retired(old_id);
                     }
                 }
+                let mut measurements = Measurements {
+                    seq: rand::random::<u64>() / 2,
+                    ..Default::default()
+                };
+                measurements.seed_rtt_ms(original.last_rtt_ms);
                 self.trials.insert(
                     trial_id,
                     Trial {
@@ -1165,10 +1232,7 @@ impl Engine {
                         started: now,
                         phase: Phase::Binding,
                         conn: None,
-                        measurements: Measurements {
-                            seq: rand::random::<u64>() / 2,
-                            ..Default::default()
-                        },
+                        measurements,
                         committed_since: None,
                         promoted_at: None,
                         promotion_reason: None,
@@ -1917,6 +1981,7 @@ impl Engine {
                 // Dispatch at most ONE due probe pair per trial per tick with
                 // zero inline catch-up sleeps so the overlay runtime select loop
                 // never stalls even after a delayed tick.
+                let round_gap = t.measurements.round_gap();
                 let probe_due = if fast_loss {
                     t.measurements.in_flight_count() < MAX_IN_FLIGHT
                         && t.measurements
@@ -1926,7 +1991,7 @@ impl Engine {
                     t.measurements.in_flight.is_empty()
                         && t.measurements
                             .last_round
-                            .is_none_or(|at| now.saturating_duration_since(at) >= ROUND_GAP)
+                            .is_none_or(|at| now.saturating_duration_since(at) >= round_gap)
                 };
                 if probe_due {
                     due_trial_ids.push(id);
@@ -2111,6 +2176,39 @@ mod tests {
             feed(&mut m, now, None, Some(10.0), now);
         }
         assert!(!m.ready(now));
+    }
+
+    #[test]
+    fn high_rtt_path_trial_scales_round_timeout_and_allows_clean_relay_promotion() {
+        let now = Instant::now();
+        let mut m = Measurements::default();
+        // Seed 1200 ms RTT: round_timeout scales well past hardcoded 900 ms.
+        m.seed_rtt_ms(Some(1_200));
+        assert!(
+            m.round_timeout() >= Duration::from_millis(2_400),
+            "1200 ms RTT round_timeout={:?} must clear 900 ms",
+            m.round_timeout()
+        );
+        assert!(
+            m.round_gap() >= Duration::from_millis(600),
+            "1200 ms RTT round_gap={:?}",
+            m.round_gap()
+        );
+
+        // 64 paired probes on a 1000 ms direct link with 20% packet loss vs a
+        // clean 1150 ms relay (+150 ms > old 50 ms flat cap, well inside 35%):
+        // loss_ready MUST promote the clean relay!
+        for i in 0..MIN_LOSS_PROBES {
+            let at = now + Duration::from_millis((i as u64) * 50);
+            let direct = (i % 5 != 0).then_some(1_000.0);
+            let relay = Some(1_150.0);
+            feed(&mut m, at, direct, relay, at);
+        }
+        let end = now + Duration::from_millis((MIN_LOSS_PROBES as u64) * 50);
+        assert!(
+            m.loss_ready(end, None, now),
+            "clean 1150 ms relay must beat 20%-loss 1000 ms direct link"
+        );
     }
 }
 

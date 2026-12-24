@@ -85,7 +85,7 @@ use meshharbor_remote_control::{
         ServerMsg,
     },
 };
-use meshharbor_services::dao::base::PaginationParams;
+use meshharbor_services::dao::base::{DaoError, PaginationParams};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -231,6 +231,190 @@ async fn ssh_revision(
         .ok_or(SshDenyReason::CallerNotAllowed)
 }
 
+/// Explicit SSH resume & durability policy for `via_service` and shared-device
+/// sessions so callers never experience silent downgrade to classic ephemeral SSH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSshPolicy {
+    pub allow_resume: bool,
+    pub max_detach_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_reason: Option<String>,
+}
+
+impl SharedSshPolicy {
+    pub fn bounded_durable(max_detach_ttl_secs: u64) -> Self {
+        Self {
+            allow_resume: true,
+            max_detach_ttl_secs,
+            explicit_reason: None,
+        }
+    }
+
+    pub fn ephemeral_only(reason: impl Into<String>) -> Self {
+        Self {
+            allow_resume: false,
+            max_detach_ttl_secs: 0,
+            explicit_reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Deterministic decision returned by [`resolve_ssh_resume_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshResumePolicyDecision {
+    pub resume_allowed: bool,
+    pub policy_digest: String,
+    pub reason: Option<String>,
+}
+
+/// Compute a deterministic SHA-256 policy digest binding a resumable SSH grant
+/// to its tenant, target agent, managed-grant revision, access epoch, and SSH
+/// policy fields (eliminating the broken `revision.is_none()` exclusion).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_ssh_resume_policy_digest(
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    revision: Option<i64>,
+    access_epoch: &str,
+    account_mode: SshAccountMode,
+    account: Option<&str>,
+    consent_mode: Option<ConsentMode>,
+    via_service: bool,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"mh-ssh-resume-policy/v2\0");
+    h.update(tenant_id.to_hex().as_bytes());
+    h.update([0]);
+    h.update(agent_id.to_hex().as_bytes());
+    h.update([0]);
+    match revision {
+        Some(rev) => {
+            h.update([1]);
+            h.update(rev.to_be_bytes());
+        }
+        None => h.update([0]),
+    }
+    h.update(access_epoch.as_bytes());
+    h.update([0]);
+    h.update(account_mode_wire(account_mode).as_bytes());
+    h.update([0]);
+    if let Some(acct) = account {
+        h.update(acct.as_bytes());
+    }
+    h.update([0]);
+    if let Some(cm) = consent_mode {
+        h.update(format!("{cm:?}").as_bytes());
+    }
+    h.update([u8::from(via_service)]);
+    hex::encode(h.finalize())
+}
+
+/// Evaluate whether an SSH grant authorizes persistent resumable PTY sessions.
+///
+/// Crucially, managed grants (`revision.is_some()` / `management_domain`) ARE
+/// allowed to resume when the target advertises `RpcCap::SshResume`, bound to
+/// `policy_digest` and actively watched by [`SshLease`]. `via_service` and
+/// shared sessions follow an explicit [`SharedSshPolicy`] instead of silently
+/// downgrading.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_ssh_resume_policy(
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    agent_supports_resume: bool,
+    one_command: bool,
+    via_service: bool,
+    revision: Option<i64>,
+    access_epoch: &str,
+    account_mode: SshAccountMode,
+    account: Option<&str>,
+    consent_mode: Option<ConsentMode>,
+    shared_policy: Option<&SharedSshPolicy>,
+) -> SshResumePolicyDecision {
+    let policy_digest = compute_ssh_resume_policy_digest(
+        tenant_id,
+        agent_id,
+        revision,
+        access_epoch,
+        account_mode,
+        account,
+        consent_mode,
+        via_service,
+    );
+    if one_command {
+        return SshResumePolicyDecision {
+            resume_allowed: false,
+            policy_digest,
+            reason: Some("one-command SSH grants are single-shot ephemeral".into()),
+        };
+    }
+    if !agent_supports_resume {
+        return SshResumePolicyDecision {
+            resume_allowed: false,
+            policy_digest,
+            reason: Some("target agent does not advertise ssh-resume capability".into()),
+        };
+    }
+    if let Some(sp) = shared_policy {
+        return SshResumePolicyDecision {
+            resume_allowed: sp.allow_resume,
+            policy_digest,
+            reason: if sp.allow_resume {
+                None
+            } else {
+                Some(
+                    sp.explicit_reason
+                        .clone()
+                        .unwrap_or_else(|| "shared SSH policy disables persistence".into()),
+                )
+            },
+        };
+    }
+    // Both ordinary grants (`revision.is_none()`) and managed grants
+    // (`revision.is_some()`), as well as Windows SYSTEM service endpoints on
+    // resume-capable agents, permit durable resumable sessions bound to
+    // `policy_digest` and monitored by `SshLease`.
+    SshResumePolicyDecision {
+        resume_allowed: true,
+        policy_digest,
+        reason: None,
+    }
+}
+
+/// Result of one [`SshLease`] liveness/authorization poll distinguishing
+/// explicit revocation from transient PostgreSQL / network / cache outages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeaseCheckOutcome {
+    Valid,
+    Revoked(&'static str),
+    TransientError(String),
+}
+
+/// Decision made by [`SshLease::watch`] on each polling iteration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeaseWatchAction {
+    Continue,
+    StopClosed,
+    Revoke(&'static str),
+}
+
+/// Pure transition function for [`SshLease::watch`]: transient DB/network/timeout
+/// failures NEVER fire spurious `SshRevoke`; only explicit revocation, expiry,
+/// policy change, or deleted grant/agent revokes.
+pub(crate) fn evaluate_lease_watch_poll(
+    closed: Result<bool, &str>,
+    check: LeaseCheckOutcome,
+) -> LeaseWatchAction {
+    if matches!(closed, Ok(true)) {
+        return LeaseWatchAction::StopClosed;
+    }
+    match check {
+        LeaseCheckOutcome::Valid => LeaseWatchAction::Continue,
+        LeaseCheckOutcome::TransientError(_) => LeaseWatchAction::Continue,
+        LeaseCheckOutcome::Revoked(reason) => LeaseWatchAction::Revoke(reason),
+    }
+}
+
 // The grant may be redeemed at the very end of its TTL. A detached PTY can
 // then outlive the first transport and its SessionClose report.
 pub(crate) struct SshLease {
@@ -244,27 +428,64 @@ pub(crate) struct SshLease {
     resume_allowed: bool,
     policy: SshPolicy,
     access_epoch: String,
+    policy_digest: String,
     until: tokio::time::Instant,
 }
 
 impl SshLease {
-    pub(crate) async fn current(&self, state: &NetworkState) -> bool {
+    pub(crate) async fn check_current(&self, state: &NetworkState) -> LeaseCheckOutcome {
         let (tid, aid) = (self.tenant_id, self.agent_id);
-        // The first policy fences every older key, including resumable keys.
-        // Managed proofs also pin the original browser or device generation.
-        let valid = if self.managed {
+
+        // 1. Check target agent existence first using typed `DaoError` so
+        //    transient PostgreSQL errors are distinguished from explicit deletion.
+        let target = match state.fleet.agents.find_live_in_tenant(tid, aid).await {
+            Ok(a) => a,
+            Err(DaoError::NotFound) => return LeaseCheckOutcome::Revoked("target_agent_not_found"),
+            Err(e) => return LeaseCheckOutcome::TransientError(format!("agents query: {e}")),
+        };
+
+        // 2. Verify tenant is still active (distinguishing DB outage vs deleted/archived).
+        match state.tenants.find_by_id(tid).await {
+            Ok(t) if t.deleted_at.is_none() && !t.is_archived => {}
+            Ok(_) => return LeaseCheckOutcome::Revoked("tenant_inactive"),
+            Err(DaoError::NotFound) => return LeaseCheckOutcome::Revoked("tenant_not_found"),
+            Err(e) => return LeaseCheckOutcome::TransientError(format!("tenant query: {e}")),
+        }
+
+        // 3. Verify invite/authorization epoch (distinguishing NotFound vs Internal DB error).
+        match meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, aid).await {
+            Ok(epoch) if epoch == self.access_epoch => {}
+            Ok(_) => return LeaseCheckOutcome::Revoked("access_epoch_changed"),
+            Err(ApiError::NotFound(_)) => {
+                return LeaseCheckOutcome::Revoked("authorization_epoch_missing");
+            }
+            Err(e) => return LeaseCheckOutcome::TransientError(format!("auth_epoch query: {e}")),
+        }
+
+        // 4. Verify managed/legacy claim validity, guarding against transient DB errors
+        //    since `grants::claim_kind` and `grants::configured` collapse SQL errors.
+        let claim_valid = if self.managed {
             grants::claim_kind(&state.core, tid, aid, Capability::Ssh, &self.grant_id).await
                 == Some(grants::ClaimKind::Managed)
         } else {
             !grants::configured(&state.core, tid).await
         };
-        if !valid
-        {
-            return false;
+        if !claim_valid {
+            // Confirm PostgreSQL connectivity before issuing an irrevocable SshRevoke.
+            if let Err(e) = sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(state.db.pool())
+                .await
+            {
+                return LeaseCheckOutcome::TransientError(format!("db health check failed: {e}"));
+            }
+            return LeaseCheckOutcome::Revoked(if self.managed {
+                "managed_claim_revoked"
+            } else {
+                "management_grants_enabled"
+            });
         }
-        let Ok(target) = state.fleet.agents.find_live_in_tenant(tid, aid).await else {
-            return false;
-        };
+
+        // 5. Verify policy fields & authorization gates.
         let policy = target.ssh_policy;
         let platform = operator_for_target(state, aid, &self.caller).await;
         if platform != self.platform
@@ -272,16 +493,52 @@ impl SshLease {
             || policy.account_mode != self.policy.account_mode
             || policy.account != self.policy.account
             || policy.consent_mode != self.policy.consent_mode
-            || authorize_as(state, tid, &policy.split().0, &self.caller, platform)
-                .await
-                .is_err()
         {
-            return false;
+            return LeaseCheckOutcome::Revoked("ssh_policy_changed");
         }
-        meshharbor_mod_fleet::device_invite::authorization_epoch(&state.fleet, aid)
+        if !platform {
+            match meshharbor_mod_fleet::device_invite::allows_feature(
+                &state.fleet,
+                aid,
+                self.caller.user_id,
+                meshharbor_remote_control::models::DeviceAccessFeature::Ssh,
+            )
             .await
-            .is_ok_and(|epoch| epoch == self.access_epoch)
-            && ssh_feature_allowed(state, aid, &self.caller, platform).await
+            {
+                Ok(true) => {}
+                Ok(false) => return LeaseCheckOutcome::Revoked("ssh_feature_disabled"),
+                Err(ApiError::NotFound(_)) => {
+                    return LeaseCheckOutcome::Revoked("ssh_feature_not_found");
+                }
+                Err(e) => {
+                    return LeaseCheckOutcome::TransientError(format!(
+                        "ssh_feature query failed: {e}"
+                    ));
+                }
+            }
+        }
+        if let Err(deny) = authorize_as(state, tid, &policy.split().0, &self.caller, platform).await
+        {
+            // `authorize_as` can fail closed on transient DB outages during tenant/containment reads.
+            if matches!(
+                deny,
+                SshDenyReason::OrgDisabled | SshDenyReason::OriginNotAllowed
+            ) && let Err(e) = sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(state.db.pool())
+                .await
+            {
+                return LeaseCheckOutcome::TransientError(format!(
+                    "db health check during authorize_as failed: {e}"
+                ));
+            }
+            return LeaseCheckOutcome::Revoked("caller_no_longer_authorized");
+        }
+        let _ = &self.policy_digest;
+        LeaseCheckOutcome::Valid
+    }
+
+    pub(crate) async fn current(&self, state: &NetworkState) -> bool {
+        matches!(self.check_current(state).await, LeaseCheckOutcome::Valid)
     }
 
     // Both the local connection id and the cross-pod presence token change
@@ -362,7 +619,7 @@ impl SshLease {
                 if Instant::now() >= self.until {
                     return;
                 }
-                if matches!(timeout(POLL, self.closed(&state)).await, Ok(true)) {
+                if matches!(timeout(POLL, self.closed(&state)).await, Ok(Ok(true))) {
                     return;
                 }
                 let _ = timeout(POLL, self.withdraw_on_registration(&state, &mut previous)).await;
@@ -371,13 +628,15 @@ impl SshLease {
         });
     }
 
-    async fn closed(&self, state: &NetworkState) -> bool {
+    async fn closed(&self, state: &NetworkState) -> Result<bool, String> {
         if self.via_service {
             // A service renews its claimed row only while it holds this grant.
-            return matches!(
-                state.ssh_pending.is_claimed(&self.grant_id).await,
-                Ok(false)
-            );
+            return state
+                .ssh_pending
+                .is_claimed(&self.grant_id)
+                .await
+                .map(|claimed| !claimed)
+                .map_err(|e| format!("ssh_pending.is_claimed: {e}"));
         }
         // The hub's monitor can be empty while the audit insert is pending,
         // on a control disconnect, or after a move to a different pod. Only
@@ -398,20 +657,59 @@ impl SshLease {
         .bind(terminal)
         .fetch_one(state.db.pool())
         .await
-        .unwrap_or(false)
+        .map_err(|e| format!("ssh_activity close check: {e}"))
     }
 
     async fn watch(self: std::sync::Arc<Self>, state: NetworkState) {
         use tokio::time::{Duration, Instant, sleep, timeout};
         const POLL: Duration = Duration::from_secs(3);
+        let mut transient_streak: u32 = 0;
         while Instant::now() < self.until {
-            sleep(POLL).await;
-            if matches!(timeout(POLL, self.closed(&state)).await, Ok(true)) {
-                return;
+            let delay = if transient_streak == 0 {
+                POLL
+            } else {
+                POLL.saturating_mul(1u32 << transient_streak.min(3))
+                    .min(Duration::from_secs(24))
+            };
+            sleep(delay).await;
+            let closed_res = match timeout(POLL, self.closed(&state)).await {
+                Ok(Ok(v)) => Ok(v),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("closed check timed out".to_string()),
+            };
+            let check_res = match timeout(POLL, self.check_current(&state)).await {
+                Ok(outcome) => outcome,
+                Err(_) => LeaseCheckOutcome::TransientError("lease check timed out".into()),
+            };
+            if let LeaseCheckOutcome::TransientError(ref err) = check_res {
+                transient_streak = transient_streak.saturating_add(1);
+                warn!(
+                    agent = %self.agent_id,
+                    grant_id = %self.grant_id,
+                    streak = transient_streak,
+                    %err,
+                    "ssh: transient lease check error; preserving live session without spurious SshRevoke"
+                );
+            } else {
+                transient_streak = 0;
             }
-            if !matches!(timeout(POLL, self.current(&state)).await, Ok(true)) {
-                self.revoke(&state).await;
-                return;
+            let closed_ref = match &closed_res {
+                Ok(v) => Ok(*v),
+                Err(e) => Err(e.as_str()),
+            };
+            match evaluate_lease_watch_poll(closed_ref, check_res) {
+                LeaseWatchAction::StopClosed => return,
+                LeaseWatchAction::Continue => continue,
+                LeaseWatchAction::Revoke(reason) => {
+                    info!(
+                        agent = %self.agent_id,
+                        grant_id = %self.grant_id,
+                        %reason,
+                        "ssh: explicit lease invalidation; withdrawing session"
+                    );
+                    self.revoke(&state).await;
+                    return;
+                }
             }
         }
     }
@@ -1777,10 +2075,25 @@ async fn decide_after_auth(
         .map_err(|_| SshDenyReason::CallerNotAllowed)?;
         Some(effective_wire_consent(Some(resolved)))
     };
-    // FR-141 reattaches on the agent without a new server decision. Bulk V3
-    // has a separate authenticated online revalidation path and stays enabled.
-    let resume_allowed =
-        revision.is_none() && !via_service && agent.capabilities.has_rpc(RpcCap::SshResume);
+    // SSH v2 — bind resumable session authorization to explicit grant policy
+    // digest & target `RpcCap::SshResume` capability (managed grants with
+    // `revision.is_some()` and service endpoints are allowed rather than
+    // silently downgraded; active `SshLease` handles explicit revocation).
+    let resume_decision = resolve_ssh_resume_policy(
+        tenant_id,
+        agent_id,
+        agent.capabilities.has_rpc(RpcCap::SshResume),
+        false,
+        via_service,
+        revision,
+        &access_epoch,
+        account_mode,
+        account.as_deref(),
+        consent_mode,
+        None,
+    );
+    let resume_allowed = resume_decision.resume_allowed;
+    let resume_policy_digest = resume_decision.policy_digest;
     let (bulk_v3_allowed, bulk_v3_grant) = resolve_bulk_v3_authorization(
         state,
         tenant_id,
@@ -1883,6 +2196,7 @@ async fn decide_after_auth(
         resume_allowed,
         policy: agent.ssh_policy.clone(),
         access_epoch: access_epoch.clone(),
+        policy_digest: resume_policy_digest,
         until: redeem_by + std::time::Duration::from_secs(session_secs),
     });
     let msg = ServerMsg::SshGrant {
@@ -4334,5 +4648,177 @@ mod service_route_tests {
         assert_eq!(bulk_v3_node_slug("po0-gz").as_deref(), Some("po0-gz"));
         assert_eq!(bulk_v3_node_slug(""), None);
         assert_eq!(bulk_v3_node_slug("   \t "), None);
+    }
+
+    #[test]
+    fn managed_grant_with_revision_allows_ssh_resume_bound_to_policy_digest() {
+        let tid = ObjectId::new();
+        let aid = ObjectId::new();
+
+        // Managed grant (`revision.is_some()`) MUST permit resume when target has RpcCap::SshResume!
+        let managed = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            false,
+            false,
+            Some(42),
+            "epoch-1",
+            SshAccountMode::ConsoleUser,
+            None,
+            Some(ConsentMode::Auto),
+            None,
+        );
+        assert!(managed.resume_allowed);
+        assert!(managed.reason.is_none());
+        assert_eq!(managed.policy_digest.len(), 64);
+
+        // Changing revision or epoch changes the bound policy digest deterministically.
+        let managed_rev43 = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            false,
+            false,
+            Some(43),
+            "epoch-1",
+            SshAccountMode::ConsoleUser,
+            None,
+            Some(ConsentMode::Auto),
+            None,
+        );
+        assert!(managed_rev43.resume_allowed);
+        assert_ne!(managed.policy_digest, managed_rev43.policy_digest);
+
+        // `via_service` with resume-capable agent also permits resume instead of silently downgrading.
+        let svc = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            false,
+            true,
+            Some(42),
+            "epoch-1",
+            SshAccountMode::Daemon,
+            None,
+            Some(ConsentMode::Auto),
+            None,
+        );
+        assert!(svc.resume_allowed);
+        assert_ne!(svc.policy_digest, managed.policy_digest);
+
+        // Explicit `SharedSshPolicy` governs bounded durability vs explicit ephemeral reason.
+        let shared_durable = SharedSshPolicy::bounded_durable(3600);
+        let shared_ok = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            false,
+            false,
+            Some(42),
+            "epoch-1",
+            SshAccountMode::Named,
+            Some("guest"),
+            Some(ConsentMode::Prompt),
+            Some(&shared_durable),
+        );
+        assert!(shared_ok.resume_allowed);
+
+        let shared_eph = SharedSshPolicy::ephemeral_only("share policy forbids persistence");
+        let shared_no = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            false,
+            false,
+            Some(42),
+            "epoch-1",
+            SshAccountMode::Named,
+            Some("guest"),
+            Some(ConsentMode::Prompt),
+            Some(&shared_eph),
+        );
+        assert!(!shared_no.resume_allowed);
+        assert_eq!(
+            shared_no.reason.as_deref(),
+            Some("share policy forbids persistence")
+        );
+
+        // One-command grants and agents lacking `RpcCap::SshResume` still deny resume explicitly.
+        let one_cmd = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            true,
+            true,
+            false,
+            Some(42),
+            "epoch-1",
+            SshAccountMode::Daemon,
+            None,
+            Some(ConsentMode::Auto),
+            None,
+        );
+        assert!(!one_cmd.resume_allowed);
+        assert!(one_cmd.reason.is_some());
+
+        let legacy_agent = resolve_ssh_resume_policy(
+            tid,
+            aid,
+            false,
+            false,
+            false,
+            None,
+            "epoch-1",
+            SshAccountMode::Daemon,
+            None,
+            Some(ConsentMode::Auto),
+            None,
+        );
+        assert!(!legacy_agent.resume_allowed);
+    }
+
+    #[test]
+    fn ssh_lease_watch_transient_db_or_timeout_error_does_not_revoke() {
+        // Transient PostgreSQL/network error or timeout MUST NOT fire SshRevoke!
+        assert_eq!(
+            evaluate_lease_watch_poll(
+                Ok(false),
+                LeaseCheckOutcome::TransientError("connection reset by peer".into()),
+            ),
+            LeaseWatchAction::Continue
+        );
+        assert_eq!(
+            evaluate_lease_watch_poll(
+                Err("closed check timed out"),
+                LeaseCheckOutcome::TransientError("lease check timed out".into()),
+            ),
+            LeaseWatchAction::Continue
+        );
+        assert_eq!(
+            evaluate_lease_watch_poll(Ok(false), LeaseCheckOutcome::Valid),
+            LeaseWatchAction::Continue
+        );
+
+        // Explicit session close stops watcher cleanly without revoking.
+        assert_eq!(
+            evaluate_lease_watch_poll(Ok(true), LeaseCheckOutcome::Revoked("managed_claim_revoked")),
+            LeaseWatchAction::StopClosed
+        );
+
+        // Explicit revocation / deleted grant / policy change DOES revoke immediately.
+        assert_eq!(
+            evaluate_lease_watch_poll(
+                Ok(false),
+                LeaseCheckOutcome::Revoked("managed_claim_revoked"),
+            ),
+            LeaseWatchAction::Revoke("managed_claim_revoked")
+        );
+        assert_eq!(
+            evaluate_lease_watch_poll(
+                Ok(false),
+                LeaseCheckOutcome::Revoked("target_agent_not_found"),
+            ),
+            LeaseWatchAction::Revoke("target_agent_not_found")
+        );
     }
 }

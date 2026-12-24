@@ -119,8 +119,11 @@ const SVC_CHUNK: usize = 16 * 1024;
 const SVC_ACCEPT_QUEUE: usize = 256;
 const SVC_UDP_QUEUE: usize = 512;
 const SVC_MAX_UDP_SESSIONS: usize = 512;
-const SVC_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const SVC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Strictly greater than `RELAY_RX_STALE_DEADLINE` (90 s) so UDP NAT bindings
+/// survive relay carrier failover / re-coordination instead of dropping at 60 s.
+const SVC_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Tolerate high-RTT weak links and mid-connect carrier failover (30 s vs 10 s).
+const SVC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const SVC_CLOSE_LINGER: Duration = Duration::from_secs(5);
 const SVC_DROP_LOG_THROTTLE_MS: u64 = 10_000;
 
@@ -510,6 +513,23 @@ impl SplitTun {
                 }
             }
         })
+    }
+
+    /// Notify any embedded userspace netstack(s) that an underlying overlay
+    /// carrier just healed or failed over so sockets wake immediately.
+    pub fn notify_carrier_healed(&self) {
+        if let Some(ns) = &self.ns {
+            ns.handle.notify_carrier_healed();
+        }
+        if let Some(svc_ns) = self
+            .svc
+            .service_ns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            svc_ns.wake.notify_one();
+        }
     }
 
     fn spawn_pump_c(
@@ -2022,7 +2042,9 @@ impl ServicePollLoop {
         );
         super::netstack::TcpSocketPolicy::from_env().apply(&mut sock);
         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
-        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+        // Strictly above RELAY_RX_STALE_DEADLINE (90 s) so service TCP streams
+        // ride out relay failover without prematurely aborting at 60 s.
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
         sock
     }
 

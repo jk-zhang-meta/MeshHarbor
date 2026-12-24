@@ -70,6 +70,9 @@ Environment=RUST_LOG=meshharbord=info,warn
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=7 8
+# SSH v2 PTY survival: only signal the main daemon process on stop/restart/upgrade
+# so detached `meshharbord ssh-pty-host` children survive daemon restarts cleanly.
+KillMode=process
 
 # No ProtectSystem / ProtectHome / NoNewPrivileges here: this unit's whole
 # purpose is doing the privileged things the user unit cannot — writing the

@@ -27,6 +27,18 @@ pub const BULK_COPY_BUF: usize = 256 * 1024;
 /// Buffer size per direction on constrained-memory / router-class hosts.
 pub const CONSTRAINED_COPY_BUF: usize = 16 * 1024;
 
+/// Default TCP keepalive idle time applied by [`tune_tcp_stream`].
+pub const TCP_KEEPALIVE_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// Default TCP keepalive probe interval applied by [`tune_tcp_stream`].
+pub const TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Default TCP keepalive probe retry count on Unix targets.
+#[cfg(not(windows))]
+pub const TCP_KEEPALIVE_RETRIES: u32 = 3;
+/// Linux `TCP_USER_TIMEOUT` (ms) so silently blackholed half-open TCP flows
+/// abort cleanly in 60 s instead of stalling for ~15 min.
+#[cfg(target_os = "linux")]
+pub const LINUX_TCP_USER_TIMEOUT_MS: u32 = 60_000;
+
 /// Whether this process runs on a constrained-memory / router-class host
 /// (OpenWrt musl, <= 512 MiB RAM, or `OVERLAY_NETSTACK_LOW_MEM=1`).
 #[inline]
@@ -102,24 +114,46 @@ pub fn tune_pipe_fd(fd: std::os::fd::RawFd) {
 /// Tune a [`TcpStream`] for low-latency / high-throughput forwarding.
 ///
 /// * Always sets `TCP_NODELAY = true` (best-effort).
-/// * On non-constrained Linux hosts, best-effort requests per-socket BBR
-///   congestion control (`TCP_CONGESTION = "bbr"`), cleanly ignoring
-///   `ENOENT`/`EPERM` if `tcp_bbr` is unavailable (e.g. WSL2 or unprivileged
-///   containers).
-/// * On non-constrained macOS/Windows hosts with `bulk == true`, requests 4 MiB
-///   `SO_RCVBUF`/`SO_SNDBUF` with step-down fallback. On Linux, socket buffer
-///   sizes are intentionally left untouched so kernel dynamic TCP autotuning
-///   stays enabled.
+/// * Always enables OS TCP keepalive (`30 s` idle / `10 s` interval / `3`
+///   retries on Unix) so half-open silent-drop flows do not linger forever.
+/// * On Linux, sets `TCP_USER_TIMEOUT = 60 s` and (on non-constrained hosts)
+///   best-effort requests per-socket BBR congestion control
+///   (`TCP_CONGESTION = "bbr"`), cleanly ignoring `ENOENT`/`EPERM` if
+///   `tcp_bbr` is unavailable.
+/// * On non-constrained macOS/Windows hosts, bounds socket buffers to sane
+///   weak-network limits (`1 MiB` bulk / `256 KiB` interactive send buffer) to
+///   avoid multi-megabyte bufferbloat while keeping Linux kernel dynamic TCP
+///   autotuning untouched.
 pub fn tune_tcp_stream(stream: &TcpStream, bulk: bool) {
     let _ = stream.set_nodelay(true);
+
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(not(windows))]
+    let ka = ka.with_retries(TCP_KEEPALIVE_RETRIES);
+    let _ = sock.set_tcp_keepalive(&ka);
 
     let constrained = is_constrained();
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsRawFd;
         let _ = bulk;
+        let user_timeout: libc::c_uint = LINUX_TCP_USER_TIMEOUT_MS;
+        // SAFETY: `stream` owns a live TCP socket fd and `user_timeout` is a
+        // valid `c_uint` millisecond value for `TCP_USER_TIMEOUT`.
+        let _ = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw const user_timeout).cast::<libc::c_void>(),
+                std::mem::size_of_val(&user_timeout) as libc::socklen_t,
+            )
+        };
         if !constrained {
-            use std::os::fd::AsRawFd;
             const BBR: &[u8] = b"bbr\0";
             // SAFETY: `stream` owns a live TCP socket fd and `BBR` is a valid
             // NUL-terminated congestion-control name. Errors (ENOENT/EPERM)
@@ -138,23 +172,22 @@ pub fn tune_tcp_stream(stream: &TcpStream, bulk: bool) {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        if bulk && !constrained {
-            const STEPS: &[usize] = &[
-                4 * 1024 * 1024,
-                2 * 1024 * 1024,
-                1024 * 1024,
-                512 * 1024,
-            ];
-            let sock = socket2::SockRef::from(stream);
-            for &sz in STEPS {
-                if sock.set_recv_buffer_size(sz).is_ok() {
-                    break;
+        if !constrained {
+            if bulk {
+                const BULK_STEPS: &[usize] = &[1024 * 1024, 512 * 1024, 256 * 1024];
+                for &sz in BULK_STEPS {
+                    if sock.set_recv_buffer_size(sz).is_ok() {
+                        break;
+                    }
                 }
-            }
-            for &sz in STEPS {
-                if sock.set_send_buffer_size(sz).is_ok() {
-                    break;
+                for &sz in BULK_STEPS {
+                    if sock.set_send_buffer_size(sz).is_ok() {
+                        break;
+                    }
                 }
+            } else {
+                const INTERACTIVE_SNDBUF: usize = 256 * 1024;
+                let _ = sock.set_send_buffer_size(INTERACTIVE_SNDBUF);
             }
         }
     }
@@ -675,6 +708,27 @@ mod tests {
         tune_tcp_stream(&b, true);
         assert!(a.nodelay().unwrap(), "TCP_NODELAY must be enabled (bulk=false)");
         assert!(b.nodelay().unwrap(), "TCP_NODELAY must be enabled (bulk=true)");
+        assert!(
+            socket2::SockRef::from(&a).keepalive().unwrap(),
+            "SO_KEEPALIVE must be enabled"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut val: libc::c_uint = 0;
+            let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    a.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) failed");
+            assert_eq!(val, LINUX_TCP_USER_TIMEOUT_MS);
+        }
     }
 
     #[test]

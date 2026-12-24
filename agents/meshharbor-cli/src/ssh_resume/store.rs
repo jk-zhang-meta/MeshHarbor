@@ -12,10 +12,15 @@ use anyhow::{Context, Result, bail};
 use meshharbor_node_core::pty_resume::{
     SessionId, now_unix_ms,
     proof::{ensure_private_dir, write_private_atomic},
+    v2::{
+        catalog::SessionCatalog,
+        types::{SessionMetadataV2, SessionStateV2, SessionTtl},
+    },
 };
 use serde::{Deserialize, Serialize};
 
-/// Persisted client-side resume credentials (owner-only permissions, deleted on exit/kill).
+/// Persisted client-side resume credentials (owner-only permissions, deleted on
+/// explicit terminal exit/kill — NEVER deleted on transient auth/network errors).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
     pub sid: SessionId,
@@ -37,6 +42,24 @@ pub struct StoredSession {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Optional explicit SSH username (`mh ssh user@device`) preserved across reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_user: Option<String>,
+    /// Optional human-friendly session name (`--name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// User tags (`--tag`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Configured session TTL (`7d`, `24h`, `forever`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<SessionTtl>,
+    /// Whether this session was opened over `meshharbor-pty@v2`.
+    #[serde(default)]
+    pub protocol_v2: bool,
+    /// Last monotonic attachment epoch used by this client.
+    #[serde(default)]
+    pub attach_epoch: u64,
 }
 
 impl StoredSession {
@@ -52,7 +75,58 @@ impl StoredSession {
     }
 
     pub fn is_expired(&self) -> bool {
+        if self.deadline_ms == u64::MAX || matches!(self.ttl, Some(SessionTtl::Forever)) {
+            return false;
+        }
         now_unix_ms() >= self.deadline_ms
+    }
+
+    pub fn ssh_username(&self) -> &str {
+        self.requested_user.as_deref().unwrap_or("meshharbor")
+    }
+}
+
+pub fn default_catalog_dir() -> Result<PathBuf> {
+    if let Ok(override_dir) = std::env::var("MESHHARBOR_SSH_CATALOG_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_dir.trim()));
+    }
+    let proj = directories::ProjectDirs::from("fans", "itachi", "meshharbor")
+        .context("could not resolve platform state directory")?;
+    Ok(proj.data_local_dir().join("ssh-catalog"))
+}
+
+pub fn open_client_catalog() -> Result<SessionCatalog> {
+    let dir = default_catalog_dir()?;
+    SessionCatalog::open(dir).context("opening client A SSH v2 session catalog")
+}
+
+/// Best-effort upsert of a `SessionMetadataV2` record into Client A's persistent
+/// cross-device catalog.
+pub fn upsert_catalog_meta(meta: SessionMetadataV2) {
+    if let Ok(cat) = open_client_catalog() {
+        let _ = cat.upsert(meta, now_unix_ms());
+    }
+}
+
+/// Mark a session as ended inside Client A's catalog without deleting historical
+/// metadata (so `mh ssh ls --all` / `mh ssh inspect` remain truthful).
+pub fn mark_catalog_ended(sid: &SessionId, exit_code: Option<i32>) {
+    if let Ok(cat) = open_client_catalog()
+        && let Ok(Some(entry)) = cat.get_by_id(sid)
+    {
+        let mut meta = entry.meta;
+        meta.state = SessionStateV2::Exited;
+        meta.attached_clients = 0;
+        if let Some(code) = exit_code {
+            meta.exit_status = Some(meshharbor_node_core::pty_resume::ExitStatusInfo {
+                code: Some(code),
+                signal: None,
+            });
+        }
+        meta.revision = meta.revision.saturating_add(1);
+        let _ = cat.upsert(meta, now_unix_ms());
     }
 }
 
@@ -108,7 +182,10 @@ pub fn list_in(dir: &Path, device_filter: Option<&str>) -> Vec<StoredSession> {
         let Ok(sess) = serde_json::from_slice::<StoredSession>(&raw) else {
             continue;
         };
-        if sess.deadline_ms <= now {
+        if sess.deadline_ms != u64::MAX
+            && !matches!(sess.ttl, Some(SessionTtl::Forever))
+            && sess.deadline_ms <= now
+        {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -127,6 +204,22 @@ pub fn list_for_device(device: &str) -> Vec<StoredSession> {
     default_store_dir()
         .map(|d| list_in(&d, Some(device)))
         .unwrap_or_default()
+}
+
+pub fn list_all() -> Vec<StoredSession> {
+    default_store_dir()
+        .map(|d| list_in(&d, None))
+        .unwrap_or_default()
+}
+
+pub fn load_by_sid_in(dir: &Path, sid: &SessionId) -> Option<StoredSession> {
+    let raw = std::fs::read(dir.join(format!("{}.json", sid.to_hex()))).ok()?;
+    serde_json::from_slice::<StoredSession>(&raw).ok()
+}
+
+pub fn load_by_sid(sid: &SessionId) -> Option<StoredSession> {
+    let dir = default_store_dir().ok()?;
+    load_by_sid_in(&dir, sid)
 }
 
 pub fn find_by_prefix_in(dir: &Path, device: &str, prefix: Option<&str>) -> Result<StoredSession> {
@@ -252,6 +345,12 @@ mod tests {
             tenant_id: tenant_id.map(str::to_string),
             user_id: user_id.map(str::to_string),
             agent_id: agent_id.map(str::to_string),
+            requested_user: None,
+            name: None,
+            tags: Vec::new(),
+            ttl: None,
+            protocol_v2: false,
+            attach_epoch: 0,
         }
     }
 

@@ -74,6 +74,149 @@ const HASH_FILE_EXT: &str = "hash-file@meshharbor.net";
 /// MeshHarbor's handle-bound SHA-256 extension (`string handle || u64 offset || u64 len`)
 /// so `mh cp` hashes an open staged file descriptor directly without pathname TOCTOU.
 const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
+/// MeshHarbor v2 4 MiB BLAKE3 chunk-tree extension (`string path || u32 chunk_size || u64 max_len`)
+/// returning `[u32 chunk_size][u32 count][32*count blake3 hashes]` for sparse/O(chunk) resume.
+const CHUNK_TREE_EXT: &str = "chunk-tree@meshharbor.net";
+/// Environment override for Receiver B's durable transfer ledger directory.
+pub const ENV_RECEIVER_TRANSFER_LEDGER_DIR: &str = "MESHHARBORD_TRANSFER_LEDGER_DIR";
+
+/// Build the sanitized `ENV_BULK_*` environment variable pairs for spawned SFTP child
+/// processes (including Windows `console_user` SFTP sessions).
+pub fn bulk_env_vars_for_child(
+    bind_ip: Option<std::net::IpAddr>,
+    peer_ip: Option<std::net::IpAddr>,
+    kwg_ifname: Option<&str>,
+    kwg_bind_ip: Option<std::net::IpAddr>,
+    kwg_peer_ip: Option<std::net::IpAddr>,
+) -> Vec<(&'static str, String)> {
+    let mut vars = Vec::with_capacity(5);
+    if let (Some(b), Some(p)) = (bind_ip, peer_ip) {
+        vars.push((ENV_BULK_BIND_IP, b.to_string()));
+        vars.push((ENV_BULK_PEER_IP, p.to_string()));
+    }
+    if let (Some(ifn), Some(kb), Some(kp)) = (kwg_ifname, kwg_bind_ip, kwg_peer_ip)
+        && !ifn.trim().is_empty()
+    {
+        vars.push((ENV_BULK_KWG_IFNAME, ifn.trim().to_string()));
+        vars.push((ENV_BULK_KWG_BIND_IP, kb.to_string()));
+        vars.push((ENV_BULK_KWG_PEER_IP, kp.to_string()));
+    }
+    vars
+}
+
+/// Default directory for Receiver B's durable [`meshharbor_node_core::transfer_v2::TransferLedger`].
+pub fn default_receiver_transfer_ledger_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var(ENV_RECEIVER_TRANSFER_LEDGER_DIR)
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("MeshHarbor")
+            .join("transfer-ledger")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("meshharbor")
+            .join("transfer-ledger")
+    }
+}
+
+/// Open Receiver B's durable `TransferLedger` for committed receipt idempotency & orphan `.stage` GC.
+pub fn open_receiver_transfer_ledger()
+-> Result<meshharbor_node_core::transfer_v2::TransferLedger, meshharbor_node_core::transfer_v2::TransferError>
+{
+    meshharbor_node_core::transfer_v2::TransferLedger::open(default_receiver_transfer_ledger_dir())
+}
+
+/// Persist a durable [`meshharbor_node_core::transfer_v2::CommittedReceipt`] on Receiver B
+/// so post-commit reconnects return [`meshharbor_node_core::transfer_v2::CommitCheck::AlreadyCommitted`].
+pub fn record_receiver_committed(
+    ledger: &meshharbor_node_core::transfer_v2::TransferLedger,
+    transfer_id: meshharbor_node_core::transfer_v2::TransferId,
+    dest_path: &Path,
+    root_blake3: [u8; 32],
+    total_size: u64,
+    committed_at_ms: u64,
+) -> Result<(), meshharbor_node_core::transfer_v2::TransferError> {
+    ledger.record_committed(meshharbor_node_core::transfer_v2::CommittedReceipt {
+        transfer_id,
+        dest_path: dest_path.to_string_lossy().into_owned(),
+        root_blake3,
+        total_size,
+        committed_at_ms,
+    })
+}
+
+/// Check idempotently whether Receiver B already committed `transfer_id`.
+pub fn check_receiver_committed(
+    ledger: &meshharbor_node_core::transfer_v2::TransferLedger,
+    transfer_id: &meshharbor_node_core::transfer_v2::TransferId,
+) -> Result<meshharbor_node_core::transfer_v2::CommitCheck, meshharbor_node_core::transfer_v2::TransferError>
+{
+    ledger.check_committed(transfer_id)
+}
+
+/// Sweep unreferenced orphan `.meshharbor-cp-*.stage` directories in `dir` older than
+/// `max_age_secs` (default 7d) using Receiver B's `TransferLedger`, NEVER deleting `.stage`
+/// directories referenced by active or fresh paused transfers.
+pub fn gc_receiver_orphan_stages_in_dir(
+    ledger: &meshharbor_node_core::transfer_v2::TransferLedger,
+    dir: &Path,
+    now_ms: u64,
+    max_age_secs: u64,
+) -> std::io::Result<usize> {
+    let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with(".meshharbor-cp-") && name_str.ends_with(".stage")) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        candidates.push((path, mtime_ms));
+    }
+    let victims = ledger
+        .gc_orphan_stages(&candidates, now_ms, max_age_secs)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut removed = 0usize;
+    for v in victims {
+        if std::fs::remove_dir_all(&v).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 /// MeshHarbor's handle-bound atomic commit extension (`string handle || string dest_path`)
 /// so `mh cp` commits an open verified staging handle directly into place without
 /// closing first or exposing a stage-directory replacement window.
@@ -620,8 +763,10 @@ struct OpenFile {
     /// so `HandleIoSync` releases with zero stall.
     pending_bulk_accepts: std::sync::Mutex<Vec<(u64, OpKind, tokio_util::sync::CancellationToken)>>,
     next_bulk_accept_id: AtomicU64,
+    /// Used ONLY for `append_only` writes on Windows; all positioned `pread`/`pwrite`/hash
+    /// operations use lock-free `std::os::windows::fs::FileExt::{seek_read, seek_write}`!
     #[cfg(windows)]
-    win_io_lock: tokio::sync::Mutex<()>,
+    win_append_lock: tokio::sync::Mutex<()>,
 }
 
 struct PendingBulkAcceptGuard {
@@ -1874,6 +2019,8 @@ fn build_version(
     v.extensions
         .insert(HASH_HANDLE_EXT.to_string(), "1".to_string());
     v.extensions
+        .insert(CHUNK_TREE_EXT.to_string(), "1".to_string());
+    v.extensions
         .insert(READ_DEFLATE_EXT.to_string(), "1".to_string());
     v.extensions
         .insert(extensions::LIMITS.to_string(), "1".to_string());
@@ -2086,7 +2233,7 @@ async fn open_file_entry(
             pending_bulk_accepts: std::sync::Mutex::new(Vec::new()),
             next_bulk_accept_id: AtomicU64::new(1),
             #[cfg(windows)]
-            win_io_lock: tokio::sync::Mutex::new(()),
+            win_append_lock: tokio::sync::Mutex::new(()),
         }))
     })
     .await
@@ -2129,16 +2276,17 @@ async fn pread_file(
     }
     #[cfg(windows)]
     {
-        use std::io::{Read, Seek, SeekFrom};
-        let _io = entry.win_io_lock.lock().await;
+        // Lock-free positioned read via `FileExt::seek_read` (no `win_io_lock` mutex bottleneck!).
         let std_file = entry.std_file.clone();
         tokio::task::spawn_blocking(move || -> Result<Data, StatusCode> {
-            let mut f = &*std_file;
-            f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
+            use std::os::windows::fs::FileExt;
             let mut data = vec![0u8; want];
             let mut filled = 0usize;
             while filled < want {
-                match f.read(&mut data[filled..]) {
+                let pos = offset
+                    .checked_add(filled as u64)
+                    .ok_or(StatusCode::BadMessage)?;
+                match std_file.seek_read(&mut data[filled..], pos) {
                     Ok(0) => break,
                     Ok(n) => filled += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2164,7 +2312,7 @@ async fn pwrite_file(
 ) -> Result<Status, StatusCode> {
     if entry.append_only {
         #[cfg(windows)]
-        let _io = entry.win_io_lock.lock().await;
+        let _io = entry.win_append_lock.lock().await;
         let std_file = entry.std_file.clone();
         tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
             use std::io::{Seek, SeekFrom, Write};
@@ -2193,13 +2341,27 @@ async fn pwrite_file(
     }
     #[cfg(windows)]
     {
-        use std::io::{Seek, SeekFrom, Write};
-        let _io = entry.win_io_lock.lock().await;
+        // Lock-free positioned write via `FileExt::seek_write` (no `win_io_lock` mutex bottleneck!).
         let std_file = entry.std_file.clone();
         tokio::task::spawn_blocking(move || -> Result<(), StatusCode> {
-            let mut f = &*std_file;
-            f.seek(SeekFrom::Start(offset)).map_err(status_of)?;
-            f.write_all(&data).map_err(status_of)
+            use std::os::windows::fs::FileExt;
+            if offset.checked_add(data.len() as u64).is_none() {
+                return Err(StatusCode::BadMessage);
+            }
+            let mut slice = data.as_slice();
+            let mut pos = offset;
+            while !slice.is_empty() {
+                match std_file.seek_write(slice, pos) {
+                    Ok(0) => return Err(StatusCode::Failure),
+                    Ok(n) => {
+                        slice = &slice[n..];
+                        pos = pos.saturating_add(n as u64);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(status_of(e)),
+                }
+            }
+            Ok(())
         })
         .await
         .map_err(|_| StatusCode::Failure)??;
@@ -2278,8 +2440,6 @@ async fn hash_open_file(
     offset: u64,
     length: u64,
 ) -> Result<Vec<u8>, StatusCode> {
-    #[cfg(windows)]
-    let _io = entry.win_io_lock.lock().await;
     let std_file = entry.std_file.clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
         let meta = std_file.metadata().map_err(status_of)?;
@@ -2291,15 +2451,7 @@ async fn hash_open_file(
             return Err(StatusCode::Eof);
         }
         // Always hash the actual pinned file descriptor directly (256 KiB sequential
-        // readback) rather than trusting any write-only digest cache, so mutations via
-        // a second writable fd or concurrent process are guaranteed to be detected.
-        #[cfg(not(unix))]
-        let mut f = {
-            use std::io::Seek;
-            let mut f = &*std_file;
-            f.seek(std::io::SeekFrom::Start(offset)).map_err(status_of)?;
-            f
-        };
+        // positioned readback) rather than trusting any write-only digest cache.
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buf = vec![0u8; 256 * 1024];
         let mut rem = length;
@@ -2317,16 +2469,23 @@ async fn hash_open_file(
                     }
                 }
             };
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             let n = {
-                use std::io::Read;
+                use std::os::windows::fs::FileExt;
                 loop {
-                    match f.read(&mut buf[..want]) {
+                    match std_file.seek_read(&mut buf[..want], cur) {
                         Ok(n) => break n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(status_of(e)),
                     }
                 }
+            };
+            #[cfg(not(any(unix, windows)))]
+            let n = {
+                use std::io::{Read, Seek};
+                let mut f = &*std_file;
+                f.seek(std::io::SeekFrom::Start(cur)).map_err(status_of)?;
+                f.read(&mut buf[..want]).map_err(status_of)?
             };
             if n == 0 {
                 return Err(StatusCode::Eof);
@@ -2557,6 +2716,15 @@ async fn process_meta_packet(
                         data: digest,
                     }))
                 }
+                CHUNK_TREE_EXT => {
+                    let (raw_path, chunk_size, max_len) =
+                        decode_chunk_tree_req(&req.data).ok_or(StatusCode::BadMessage)?;
+                    let data = chunk_tree_file_path(&raw_path, chunk_size, max_len).await?;
+                    Ok(Packet::ExtendedReply(russh_sftp::protocol::ExtendedReply {
+                        id: req.id,
+                        data,
+                    }))
+                }
                 extensions::STATVFS => {
                     let raw_path = first_string(&req.data).ok_or(StatusCode::BadMessage)?;
                     let path = path_of(&raw_path)?;
@@ -2782,6 +2950,80 @@ async fn symlink_impl(linkpath: &str, targetpath: &str) -> Result<(), StatusCode
         let _ = (linkpath, targetpath);
         Err(StatusCode::OpUnsupported)
     }
+}
+
+/// Compute a 4 MiB BLAKE3 chunk-tree for `[0, min(file_len, max_len))` using
+/// `meshharbor_node_core::transfer_v2::ChunkTreeManifest` (O(chunk) RAM, zero 300s hash stalls).
+async fn chunk_tree_file_path(
+    raw_path: &str,
+    chunk_size: u32,
+    max_len: u64,
+) -> Result<Vec<u8>, StatusCode> {
+    let path = path_of(raw_path)?;
+    let cs = chunk_size.clamp(
+        64 * 1024,
+        meshharbor_node_core::transfer_v2::TRANSFER_CHUNK_SIZE as u32,
+    );
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, StatusCode> {
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&path).map_err(status_of)?;
+        let meta = file.metadata().map_err(status_of)?;
+        if !meta.is_file() {
+            return Err(StatusCode::Failure);
+        }
+        let limit = if max_len == 0 {
+            meta.len()
+        } else {
+            meta.len().min(max_len)
+        };
+        let cs_usize = cs as usize;
+        let mut buf = vec![0u8; cs_usize];
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let want = remaining.min(cs_usize as u64) as usize;
+            let mut filled = 0usize;
+            while filled < want {
+                match file.read(&mut buf[filled..want]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(status_of(e)),
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk_manifest = meshharbor_node_core::transfer_v2::ChunkTreeManifest::compute_for_bytes(
+                &buf[..filled],
+                cs,
+                0,
+                0,
+                false,
+            );
+            if let Some(h) = chunk_manifest.chunk_hashes.first() {
+                hashes.push(*h);
+            }
+            remaining -= filled as u64;
+        }
+        let count = u32::try_from(hashes.len()).map_err(|_| StatusCode::Failure)?;
+        let mut out = Vec::with_capacity(8 + hashes.len() * 32);
+        out.extend_from_slice(&cs.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        for h in hashes {
+            out.extend_from_slice(&h);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| StatusCode::Failure)?
 }
 
 async fn hash_file_path(raw_path: &str, offset: u64, length: u64) -> Result<Vec<u8>, StatusCode> {
@@ -3044,6 +3286,20 @@ fn two_strings(data: &[u8]) -> Option<(String, String)> {
     let end2 = 4usize.checked_add(len2)?;
     let s2 = String::from_utf8(rem.get(4..end2)?.to_vec()).ok()?;
     Some((s1, s2))
+}
+
+/// Decode `chunk-tree@meshharbor.net` request: `string path || u32 chunk_size || u64 max_len`.
+fn decode_chunk_tree_req(data: &[u8]) -> Option<(String, u32, u64)> {
+    let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let end = 4usize.checked_add(len)?;
+    let path = String::from_utf8(data.get(4..end)?.to_vec()).ok()?;
+    let rem = data.get(end..)?;
+    if rem.len() != 12 {
+        return None;
+    }
+    let chunk_size = u32::from_be_bytes(rem[0..4].try_into().ok()?);
+    let max_len = u64::from_be_bytes(rem[4..12].try_into().ok()?);
+    Some((path, chunk_size, max_len))
 }
 
 /// Decode `hash-file@meshharbor.net` request: `string path || u64 offset || u64 length`.
@@ -7683,5 +7939,129 @@ mod tests {
             cancel.cancel();
             mock_srv.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn chunk_tree_extension_and_receiver_committed_receipt_idempotency_and_gc() {
+        let dir = tmp("chunk-tree-ledger");
+        let blob_path = dir.join("blob.bin");
+        let mut payload = vec![0u8; 160 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 19) % 251) as u8;
+        }
+        std::fs::write(&blob_path, &payload).unwrap();
+
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (r, w) = tokio::io::split(b);
+        tokio::spawn(serve(r, w));
+        let raw = russh_sftp::client::RawSftpSession::new(a);
+        let ver = raw.init().await.unwrap();
+        assert_eq!(
+            ver.extensions.get(CHUNK_TREE_EXT).map(String::as_str),
+            Some("1")
+        );
+
+        let path_s = p(&blob_path);
+        let cs = 64 * 1024u32;
+        let mut req = Vec::new();
+        req.extend_from_slice(&(path_s.len() as u32).to_be_bytes());
+        req.extend_from_slice(path_s.as_bytes());
+        req.extend_from_slice(&cs.to_be_bytes());
+        req.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        let rep = raw.extended(CHUNK_TREE_EXT, req).await.unwrap();
+        let Packet::ExtendedReply(er) = rep else {
+            panic!("expected ExtendedReply for chunk-tree, got {rep:?}");
+        };
+        assert_eq!(u32::from_be_bytes(er.data[0..4].try_into().unwrap()), cs);
+        let count = u32::from_be_bytes(er.data[4..8].try_into().unwrap()) as usize;
+        assert_eq!(count, 3);
+        let expected_manifest =
+            meshharbor_node_core::transfer_v2::ChunkTreeManifest::compute_for_bytes(
+                &payload, cs, 0, 0o644, false,
+            );
+        for (idx, exp_hash) in expected_manifest.chunk_hashes.iter().enumerate() {
+            assert_eq!(&er.data[8 + idx * 32..8 + (idx + 1) * 32], exp_hash);
+        }
+
+        // Receiver B TransferLedger: CommittedReceipt idempotency + orphan .stage GC!
+        let ledger =
+            meshharbor_node_core::transfer_v2::TransferLedger::open(dir.join("ledger")).unwrap();
+        let tid = meshharbor_node_core::transfer_v2::TransferId::generate();
+        assert_eq!(
+            check_receiver_committed(&ledger, &tid).unwrap(),
+            meshharbor_node_core::transfer_v2::CommitCheck::NotCommitted
+        );
+        record_receiver_committed(
+            &ledger,
+            tid,
+            &blob_path,
+            expected_manifest.root_blake3,
+            payload.len() as u64,
+            1_000,
+        )
+        .unwrap();
+        match check_receiver_committed(&ledger, &tid).unwrap() {
+            meshharbor_node_core::transfer_v2::CommitCheck::AlreadyCommitted(rcpt) => {
+                assert_eq!(rcpt.transfer_id, tid);
+                assert_eq!(rcpt.root_blake3, expected_manifest.root_blake3);
+                assert_eq!(rcpt.total_size, payload.len() as u64);
+            }
+            other => panic!("expected AlreadyCommitted, got {other:?}"),
+        }
+
+        // Orphan .stage GC protects active/paused stage and removes expired unreferenced orphan.
+        let stage_dir = dir.join("stages");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let active_stage = stage_dir.join(".meshharbor-cp-active.stage");
+        let orphan_stage = stage_dir.join(".meshharbor-cp-orphan.stage");
+        std::fs::create_dir_all(&active_stage).unwrap();
+        std::fs::create_dir_all(&orphan_stage).unwrap();
+        let active_tid = meshharbor_node_core::transfer_v2::TransferId::generate();
+        ledger
+            .upsert_transfer(meshharbor_node_core::transfer_v2::TransferRecord {
+                transfer_id: active_tid,
+                direction: meshharbor_node_core::transfer_v2::TransferDirection::Upload,
+                state: meshharbor_node_core::transfer_v2::TransferState::Running,
+                node_id: "node-a".into(),
+                tenant_id: "org-1".into(),
+                src_path: "/src".into(),
+                src_fingerprint: "fp".into(),
+                dest_path: "/dst".into(),
+                stage_path: Some(active_stage.to_string_lossy().into_owned()),
+                total_size: 1000,
+                chunk_size: cs,
+                root_blake3: [0u8; 32],
+                bitmap_bytes: Vec::new(),
+                bytes_completed: 0,
+                created_ms: 1_000,
+                updated_ms: 1_000,
+                error: None,
+            })
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + (meshharbor_node_core::transfer_v2::DEFAULT_ORPHAN_STAGE_GC_SECS + 60) * 1000;
+        let swept = gc_receiver_orphan_stages_in_dir(
+            &ledger,
+            &stage_dir,
+            now_ms,
+            meshharbor_node_core::transfer_v2::DEFAULT_ORPHAN_STAGE_GC_SECS,
+        )
+        .unwrap();
+        assert_eq!(swept, 1);
+        assert!(active_stage.exists(), "active stage MUST be protected");
+        assert!(!orphan_stage.exists(), "expired orphan stage MUST be swept");
+
+        // Verify bulk_env_vars_for_child helper emits all 5 ENV_BULK_* vars cleanly.
+        let env_vars = bulk_env_vars_for_child(
+            Some("100.65.0.1".parse().unwrap()),
+            Some("100.65.0.2".parse().unwrap()),
+            Some("mh-kwg0"),
+            Some("100.126.0.1".parse().unwrap()),
+            Some("100.126.0.2".parse().unwrap()),
+        );
+        assert_eq!(env_vars.len(), 5);
     }
 }

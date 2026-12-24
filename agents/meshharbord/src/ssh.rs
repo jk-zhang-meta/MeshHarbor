@@ -2857,11 +2857,12 @@ pub(crate) mod sshd {
                 return Ok(Auth::reject());
             }
 
-            // FR-141 — check surviving persistent SSH sessions (or tombstones)
+            // FR-141 / SSH v2 — check surviving persistent SSH sessions (or tombstones)
             // in THIS org before falling through to key-list auth. A key that
             // matches here is admitted as `ResumeOnly` — it may ONLY open one
-            // channel and request `meshharbor-pty@v1` -> `Attach`.
-            if !self.ctx.via_service && crate::ssh_persist::resume_enabled_globally() {
+            // channel and request `meshharbor-pty@v1` or `meshharbor-pty@v2` -> `Attach`/`Mgmt`.
+            // Note: permitted on `via_service` as well when resume is enabled globally!
+            if crate::ssh_persist::resume_enabled_globally() {
                 match crate::ssh_persist::lookup_resume_key(&self.ctx.org_id, &fingerprint) {
                     lookup @ (crate::ssh_persist::ResumeLookup::Live(_)
                     | crate::ssh_persist::ResumeLookup::Tombstone { .. }) => {
@@ -3902,7 +3903,10 @@ pub(crate) mod sshd {
             name: &str,
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            if self.shared_stream {
+            let is_pty_v1 = name == meshharbor_node_core::pty_resume::SUBSYSTEM_NAME;
+            let is_pty_v2 = name == meshharbor_node_core::pty_resume::v2::SUBSYSTEM_NAME_V2;
+            let is_pty_resume = is_pty_v1 || is_pty_v2;
+            if self.shared_stream && !is_pty_resume {
                 return refuse(
                     session,
                     channel,
@@ -3921,19 +3925,39 @@ pub(crate) mod sshd {
                     "this session was granted one command, not a subsystem.",
                 );
             }
-            if name == meshharbor_node_core::pty_resume::SUBSYSTEM_NAME {
-                // Gate BEFORE `channel_success` so ineligible sessions (SYSTEM
-                // service, disabled resume, grants without `resume_allowed`,
-                // broken state dir) receive a clean SSH channel failure and
-                // `mh ssh` falls back to classic shell on the SAME handle!
-                if self.ctx.via_service {
-                    return refuse(
-                        session,
-                        channel,
-                        self.peer,
-                        name,
-                        "resumable SSH is not supported on the SYSTEM service port.",
-                    );
+            if is_pty_resume {
+                // Gate BEFORE `channel_success` so ineligible sessions receive
+                // an explicit SSH channel refusal naming the policy reason (never
+                // silent downgrade).
+                if self.shared_stream {
+                    let allowed = self
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.resume_allowed == Some(true));
+                    if !allowed {
+                        return refuse(
+                            session,
+                            channel,
+                            self.peer,
+                            name,
+                            "shared-device SSH policy disallows resumable PTY sessions (ephemeral only).",
+                        );
+                    }
+                }
+                if self.ctx.via_service && self.resume_only.is_none() {
+                    let allowed = self
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.resume_allowed == Some(true));
+                    if !allowed {
+                        return refuse(
+                            session,
+                            channel,
+                            self.peer,
+                            name,
+                            "this SYSTEM service grant does not permit resumable SSH sessions.",
+                        );
+                    }
                 }
                 if !crate::ssh_persist::resume_enabled_globally() {
                     return refuse(
@@ -4001,6 +4025,8 @@ pub(crate) mod sshd {
                     client_key_in_authorized_list: self.client_key_in_authorized_list,
                     classic_counted: self.classic_counted.clone(),
                     via_service: self.ctx.via_service,
+                    protocol_v2: is_pty_v2,
+                    shared_lease_cancel: self.shared_cancel.clone(),
                     peer: self.peer,
                     open_auth,
                     resume_only: self.resume_only.clone(),
@@ -4017,7 +4043,7 @@ pub(crate) mod sshd {
                     channel,
                     self.peer,
                     name,
-                    "resume-only connection may only request `meshharbor-pty@v1`.",
+                    "resume-only connection may only request `meshharbor-pty@v1` or `meshharbor-pty@v2`.",
                 );
             }
             if name == "sftp" || name == MH_SFTP_SUBSYSTEM {
@@ -5556,7 +5582,7 @@ pub struct Grant {
 #[cfg(feature = "ssh-server")]
 impl Grant {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_shared_stream(
+    pub(crate) fn for_shared_stream_with_policy(
         recipient_user_id: meshharbor_id::ObjectId,
         grant_id: String,
         public_key: String,
@@ -5566,6 +5592,7 @@ impl Grant {
         consent_mode: Option<meshharbor_remote_control::models::ConsentMode>,
         session_secs: u64,
         deadline: std::time::Instant,
+        allow_resume: bool,
     ) -> Self {
         Self {
             grant_id,
@@ -5580,7 +5607,7 @@ impl Grant {
             // Revocations identify the recipient by ID, never by the descriptive
             // caller string displayed in activity history.
             principal_id: Some(recipient_user_id.to_hex()),
-            resume_allowed: Some(false),
+            resume_allowed: Some(allow_resume),
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
             deadline,
@@ -5696,6 +5723,7 @@ fn revoked_at_registration(
 }
 
 #[cfg(not(feature = "ssh-server"))]
+#[allow(dead_code)]
 pub(crate) fn is_grant_or_principal_revoked(
     _org_id: &str,
     _grant_id: Option<&str>,

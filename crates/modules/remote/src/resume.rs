@@ -470,9 +470,11 @@ async fn write_back(state: &RemoteState, ctx: &AgentCtx, session_id: ObjectId, a
     crate::slots::keep(state, ctx.tenant_id, session_id, resume_by).await;
 }
 
-/// How long the claim waits on the device's presence: as the rejoin's relay
-/// waits on it. Past this, the presence counts as unreadable.
-const PRESENCE_READ_BUDGET: Duration = Duration::from_millis(250);
+/// How long the claim (and rejoin's foreign-owner lookup) waits on the
+/// device's Redis presence before counting it unreadable. Raised from 250 ms
+/// to 1500 ms so cross-AZ Redis jitter or high-RTT roaming spikes do not
+/// falsely refuse live session resumes.
+pub(crate) const PRESENCE_READ_BUDGET: Duration = Duration::from_millis(1_500);
 
 /// The claim's commit (spec §4.4, "Fencing"), at the number read (`seq`,
 /// `now`). `Some(n)`: committed at `n`, and the session resumes at `n + 1`.
@@ -876,5 +878,14 @@ mod tests {
         assert_eq!(inferred_end(&row(1, Some(2), Some(3), None)), at(3));
         assert_eq!(inferred_end(&row(1, Some(2), None, None)), at(2));
         assert_eq!(inferred_end(&row(1, None, None, None)), at(1));
+    }
+
+    #[test]
+    fn presence_read_budget_absorbs_high_rtt_and_redis_jitter() {
+        assert!(
+            PRESENCE_READ_BUDGET >= Duration::from_millis(1_500),
+            "presence read budget {:?} must clear 250 ms cross-AZ/roaming spikes",
+            PRESENCE_READ_BUDGET
+        );
     }
 }

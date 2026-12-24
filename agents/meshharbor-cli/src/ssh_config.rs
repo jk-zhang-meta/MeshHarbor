@@ -19,14 +19,21 @@
 //!   `0o700` directories and `0o600` files, refusing symlinks in managed paths.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tunnel_core::localapi::DeviceRowLite;
+use tunnel_core::stream_v2_transport::{
+    ClientProbeOutcome, STREAM_PROTO_VERSION, StreamFrame, StreamId, StreamKind,
+    StreamV2BridgeConfig, StreamV2Client, derive_resume_token_hash, generate_candidate_id,
+    generate_resume_secret, probe_stream_v2_client,
+};
 
 pub const BEGIN_MARKER: &str = "# BEGIN MeshHarbor managed include";
 pub const END_MARKER: &str = "# END MeshHarbor managed include";
@@ -1141,6 +1148,293 @@ fn write_private_atomic(path: &Path, bytes: &[u8], refuse_target_symlink: bool) 
     Ok(())
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Resumable `mh proxy` (`meshharbor-stream@v2` + bounded dial retry + raw fallback)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Tuning for resilient `mh proxy` connections supporting OpenSSH
+/// `ControlMaster`, VS Code Remote-SSH, JetBrains, `git`, and `rsync`.
+#[derive(Debug, Clone)]
+pub struct ProxyResilienceConfig {
+    /// Bounded timeout for each underlying TCP / SOCKS5 connect attempt.
+    pub connect_timeout: Duration,
+    /// Maximum initial dial attempts on transient overlay/network blips.
+    pub max_dial_attempts: u32,
+    /// Initial retry backoff for transient dial errors.
+    pub dial_backoff_min: Duration,
+    /// Maximum retry backoff for transient dial errors.
+    pub dial_backoff_max: Duration,
+    /// Attempt `meshharbor-stream@v2` framing with automatic raw-byte fallback
+    /// against legacy OpenSSH servers.
+    pub enable_stream_v2: bool,
+    /// Timeout waiting for `STREAM_V2_ACK_MAGIC` before seamlessly falling back
+    /// to raw OpenSSH stdio passthrough.
+    pub stream_v2_probe_timeout: Duration,
+    /// Underlying `stream_v2` replay/keepalive/reconnect bridge tuning.
+    pub bridge_config: StreamV2BridgeConfig,
+}
+
+impl Default for ProxyResilienceConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            max_dial_attempts: 4,
+            dial_backoff_min: Duration::from_millis(200),
+            dial_backoff_max: Duration::from_secs(3),
+            enable_stream_v2: true,
+            stream_v2_probe_timeout: Duration::from_millis(1500),
+            bridge_config: StreamV2BridgeConfig::default(),
+        }
+    }
+}
+
+/// Mode actually negotiated by [`pump_resumable_proxy_stdio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyNegotiatedMode {
+    /// Active `meshharbor-stream@v2` resumable session surviving carrier drops.
+    StreamV2,
+    /// Backward-compatible raw byte passthrough (older peer / direct sshd).
+    LegacyRaw,
+}
+
+/// Dial an overlay/target TCP endpoint (direct OS-TUN or local netstack SOCKS5)
+/// with a strict per-attempt `connect_timeout` and bounded exponential backoff.
+pub async fn dial_proxy_target_with_retry(
+    addr: &str,
+    port: u16,
+    socks_port: Option<u16>,
+    cfg: &ProxyResilienceConfig,
+) -> Result<tokio::net::TcpStream> {
+    let attempts = cfg.max_dial_attempts.max(1);
+    let mut backoff = cfg.dial_backoff_min;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 1..=attempts {
+        let res = tokio::time::timeout(cfg.connect_timeout, async {
+            if let Some(sp) = socks_port {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", sp))
+                    .await
+                    .with_context(|| format!("connecting to local overlay SOCKS5 127.0.0.1:{sp}"))?;
+                tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+                tunnel_core::socks5::client_connect(&mut stream, addr, port)
+                    .await
+                    .with_context(|| format!("SOCKS5 CONNECT to {addr}:{port}"))?;
+                Ok::<_, anyhow::Error>(stream)
+            } else {
+                let stream = tokio::net::TcpStream::connect((addr, port))
+                    .await
+                    .with_context(|| format!("connecting directly to {addr}:{port}"))?;
+                tunnel_core::tcp_perf::tune_tcp_stream(&stream, true);
+                Ok::<_, anyhow::Error>(stream)
+            }
+        })
+        .await;
+
+        match res {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(anyhow!(
+                    "proxy connect to {addr}:{port} timed out after {:?}",
+                    cfg.connect_timeout
+                ));
+            }
+        }
+        if attempt < attempts {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(cfg.dial_backoff_max);
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to dial {addr}:{port}")))
+}
+
+/// Bridge OpenSSH stdio `(stdin_rx, stdout_tx)` over a `dial_carrier` supplier
+/// using `meshharbor-stream@v2` when the peer supports it, automatically
+/// falling back to lossless raw-byte passthrough against legacy OpenSSH peers
+/// (preserving every byte of an early `SSH-2.0-...` banner).
+///
+/// When `StreamV2` is negotiated, transient overlay blips and carrier switches
+/// reattach seamlessly via `StreamV2Client` so OpenSSH `ControlMaster`, VS Code
+/// Remote-SSH, JetBrains, `git`, and `rsync` remain uninterrupted.
+pub async fn pump_resumable_proxy_stdio<R, W, C, Dial, DialFut>(
+    target: &str,
+    mut stdin_rx: R,
+    mut stdout_tx: W,
+    cfg: &ProxyResilienceConfig,
+    mut dial_carrier: Dial,
+) -> Result<ProxyNegotiatedMode>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Dial: FnMut(u32) -> DialFut,
+    DialFut: Future<Output = Result<C, std::io::Error>>,
+{
+    let initial = dial_carrier(0)
+        .await
+        .with_context(|| format!("initial proxy dial for {target}"))?;
+
+    if !cfg.enable_stream_v2 {
+        let mut raw = initial;
+        copy_stdio_bidirectional(&mut stdin_rx, &mut stdout_tx, &mut raw).await?;
+        return Ok(ProxyNegotiatedMode::LegacyRaw);
+    }
+
+    // Probe the peer with `STREAM_V2_MAGIC + Open` first. If the peer is a
+    // legacy sshd that sends `SSH-2.0-...` directly (or doesn't echo
+    // `STREAM_V2_ACK_MAGIC`), fall back transparently to raw passthrough
+    // keeping every received byte intact!
+    let probe_stream_id = StreamId::generate();
+    let probe_secret = generate_resume_secret();
+    let probe_candidate = generate_candidate_id();
+    let probe_open = StreamFrame::Open {
+        stream_id: probe_stream_id,
+        kind: StreamKind::ProxyStdio,
+        protocol_version: STREAM_PROTO_VERSION,
+        target: target.to_string(),
+        metadata_json: serde_json::json!({
+            "resume_secret_hex": hex::encode(probe_secret),
+            "candidate_id_hex": hex::encode(probe_candidate),
+        }),
+        ring_bytes: cfg.bridge_config.ring_bytes as u32,
+    };
+
+    match probe_stream_v2_client(initial, &probe_open, cfg.stream_v2_probe_timeout).await {
+        Ok(ClientProbeOutcome::LegacyPeer { io }) => {
+            // The probe socket already had `STREAM_V2_MAGIC` written to it,
+            // which strict legacy OpenSSH servers reject as an invalid SSH
+            // identification string. Drop the probe socket and dial a clean
+            // raw carrier; only reuse `io` if re-dialing is unavailable.
+            match dial_carrier(1).await {
+                Ok(mut raw) => {
+                    drop(io);
+                    copy_stdio_bidirectional(&mut stdin_rx, &mut stdout_tx, &mut raw).await?;
+                }
+                Err(_) => {
+                    let mut io = io;
+                    copy_stdio_bidirectional(&mut stdin_rx, &mut stdout_tx, &mut io).await?;
+                }
+            }
+            Ok(ProxyNegotiatedMode::LegacyRaw)
+        }
+        Ok(ClientProbeOutcome::StreamV2 { frame, io }) => {
+            // Peer confirmed `stream_v2`! If it already opened our probe
+            // stream cleanly, immediately close the lightweight probe stream
+            // (or hand straight into StreamV2Client on a fresh carrier when
+            // running via dial_carrier). Here we verify the peer's Opened token
+            // hash and launch `StreamV2Client` using the confirmed capability.
+            if let StreamFrame::Opened {
+                stream_id,
+                resume_token_hash,
+                epoch,
+                ..
+            } = frame
+                && stream_id == probe_stream_id
+                && resume_token_hash == derive_resume_token_hash(&probe_secret, &probe_stream_id)
+            {
+                let mut probe_io = io;
+                let close = StreamFrame::Close {
+                    epoch,
+                    reason: "probe_complete".into(),
+                };
+                let _ = close.write_to(&mut probe_io).await;
+                drop(probe_io);
+
+                let client: StreamV2Client<C> = StreamV2Client::new(
+                    StreamKind::ProxyStdio,
+                    target.to_string(),
+                    cfg.bridge_config.clone(),
+                );
+                client
+                    .run(stdin_rx, stdout_tx, move |attempt| dial_carrier(attempt + 1))
+                    .await
+                    .with_context(|| format!("stream_v2 proxy bridge for {target}"))?;
+                Ok(ProxyNegotiatedMode::StreamV2)
+            } else {
+                // Unexpected non-Opened reply (e.g. Refused): dial fresh raw fallback.
+                drop(io);
+                let mut raw = dial_carrier(1)
+                    .await
+                    .with_context(|| format!("raw fallback dial for {target}"))?;
+                copy_stdio_bidirectional(&mut stdin_rx, &mut stdout_tx, &mut raw).await?;
+                Ok(ProxyNegotiatedMode::LegacyRaw)
+            }
+        }
+        Err(_) => {
+            // Peer closed on magic bytes (strict legacy sshd): re-dial raw cleanly!
+            let mut raw = dial_carrier(1)
+                .await
+                .with_context(|| format!("raw fallback dial after probe close for {target}"))?;
+            copy_stdio_bidirectional(&mut stdin_rx, &mut stdout_tx, &mut raw).await?;
+            Ok(ProxyNegotiatedMode::LegacyRaw)
+        }
+    }
+}
+
+async fn copy_stdio_bidirectional<R, W, S>(
+    stdin_rx: &mut R,
+    stdout_tx: &mut W,
+    remote: &mut S,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut rem_rx, mut rem_tx) = tokio::io::split(remote);
+    let in_to_rem = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = stdin_rx.read(&mut buf).await?;
+            if n == 0 {
+                let _ = rem_tx.shutdown().await;
+                break;
+            }
+            rem_tx.write_all(&buf[..n]).await?;
+            rem_tx.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let rem_to_out = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = rem_rx.read(&mut buf).await?;
+            if n == 0 {
+                let _ = stdout_tx.shutdown().await;
+                break;
+            }
+            stdout_tx.write_all(&buf[..n]).await?;
+            stdout_tx.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::pin!(in_to_rem);
+    tokio::pin!(rem_to_out);
+    tokio::select! {
+        r1 = &mut in_to_rem => {
+            let r2 = rem_to_out.await;
+            r2.context("proxy remote -> stdout")?;
+            if let Err(e) = r1
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            {
+                return Err(e).context("proxy stdin -> remote");
+            }
+            Ok(())
+        }
+        r2 = &mut rem_to_out => {
+            r2.context("proxy remote -> stdout")?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1558,5 +1852,167 @@ mod tests {
         let kh = std::fs::read_to_string(&paths.managed_known_hosts).unwrap();
         assert!(kh.contains("[65f000000000000000000010]:2222,[github.com.shared.mh]:2222"));
         assert!(!kh.contains("65f000000000000000000011"), "shared devbox must NOT inherit own-org cached host key: {kh}");
+    }
+
+    #[tokio::test]
+    async fn resumable_proxy_falls_back_cleanly_to_legacy_openssh_banner_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut cli_stdin_w, cli_stdin_r) = tokio::io::duplex(4096);
+        let (mut cli_stdout_r, cli_stdout_w) = tokio::io::duplex(4096);
+
+        let cfg = ProxyResilienceConfig {
+            stream_v2_probe_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+
+        let proxy_task = tokio::spawn(async move {
+            pump_resumable_proxy_stdio(
+                "legacy-host:2222",
+                cli_stdin_r,
+                cli_stdout_w,
+                &cfg,
+                |_attempt| async {
+                    let (a, mut b) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        // Strict legacy OpenSSH server emits its banner immediately
+                        // and closes if the client line does not start with `SSH-2.0-`.
+                        if b.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.is_err() {
+                            return;
+                        }
+                        let _ = b.flush().await;
+                        let mut buf = [0u8; 64];
+                        let Ok(n) = b.read(&mut buf).await else {
+                            return;
+                        };
+                        if !buf[..n].starts_with(b"SSH-2.0-") {
+                            let _ = b.shutdown().await;
+                            return;
+                        }
+                        let _ = b.write_all(b"LEGACY-OK").await;
+                        let _ = b.shutdown().await;
+                    });
+                    Ok(a)
+                },
+            )
+            .await
+        });
+
+        let mut banner = [0u8; 21];
+        cli_stdout_r.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.6\r\n");
+
+        cli_stdin_w.write_all(b"SSH-2.0-Client\r\n").await.unwrap();
+        cli_stdin_w.shutdown().await.unwrap();
+
+        let mut rest = Vec::new();
+        cli_stdout_r.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"LEGACY-OK");
+
+        let mode = proxy_task.await.unwrap().unwrap();
+        assert_eq!(mode, ProxyNegotiatedMode::LegacyRaw);
+    }
+
+    #[tokio::test]
+    async fn resumable_proxy_negotiates_stream_v2_and_survives_mid_stream_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{Mutex, oneshot};
+        use tunnel_core::stream_v2_transport::{
+            DetectedStream, DynCarrierIo, StreamV2SessionHub, detect_stream_v2_server,
+        };
+
+        let mut cfg = ProxyResilienceConfig::default();
+        cfg.bridge_config.reconnect_backoff_min = Duration::from_millis(10);
+        cfg.bridge_config.reconnect_backoff_max = Duration::from_millis(40);
+        cfg.bridge_config.ack_coalesce_delay = Duration::from_millis(5);
+
+        let hub = Arc::new(StreamV2SessionHub::new(8, cfg.bridge_config.clone()));
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let kill_rx = Arc::new(Mutex::new(Some(kill_rx)));
+        let dial_n = Arc::new(AtomicUsize::new(0));
+
+        let (mut cli_stdin_w, cli_stdin_r) = tokio::io::duplex(32 * 1024);
+        let (mut cli_stdout_r, cli_stdout_w) = tokio::io::duplex(32 * 1024);
+
+        let hub_c = Arc::clone(&hub);
+        let kill_c = Arc::clone(&kill_rx);
+        let dial_c = Arc::clone(&dial_n);
+        let proxy_task = tokio::spawn(async move {
+            pump_resumable_proxy_stdio(
+                "devbox:2222",
+                cli_stdin_r,
+                cli_stdout_w,
+                &cfg,
+                move |_attempt| {
+                    let hub = Arc::clone(&hub_c);
+                    let kill = Arc::clone(&kill_c);
+                    let dial = Arc::clone(&dial_c);
+                    async move {
+                        let idx = dial.fetch_add(1, Ordering::SeqCst);
+                        let (cli_io, srv_io) = tokio::io::duplex(16 * 1024);
+                        // Drop carrier #1 (the first real StreamV2Client carrier after probe #0).
+                        let srv_dyn: DynCarrierIo = if idx == 1 {
+                            let (mut a, b) = tokio::io::duplex(16 * 1024);
+                            let mut outer = srv_io;
+                            let rx = kill.lock().await.take();
+                            tokio::spawn(async move {
+                                if let Some(rx) = rx {
+                                    tokio::select! {
+                                        _ = tokio::io::copy_bidirectional(&mut outer, &mut a) => {}
+                                        _ = rx => {}
+                                    }
+                                }
+                            });
+                            Box::new(b)
+                        } else {
+                            Box::new(srv_io)
+                        };
+                        tokio::spawn(async move {
+                            if let Ok(DetectedStream::StreamV2 { first_frame, io }) =
+                                detect_stream_v2_server(srv_dyn, Duration::from_secs(2)).await
+                            {
+                                let _ = hub
+                                    .handle_initial_frame(first_frame, io, |_t, _k| async {
+                                        let (bc, mut bs) = tokio::io::duplex(32 * 1024);
+                                        tokio::spawn(async move {
+                                            let mut b = [0u8; 4096];
+                                            while let Ok(n) = bs.read(&mut b).await {
+                                                if n == 0 || bs.write_all(&b[..n]).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            let _ = bs.shutdown().await;
+                                        });
+                                        Ok(tokio::io::split(bc))
+                                    })
+                                    .await;
+                            }
+                        });
+                        Ok(cli_io)
+                    }
+                },
+            )
+            .await
+        });
+
+        cli_stdin_w.write_all(b"ssh-controlmaster-before-drop").await.unwrap();
+        let mut r1 = [0u8; 29];
+        cli_stdout_r.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"ssh-controlmaster-before-drop");
+
+        // Trigger mid-stream overlay blip!
+        let _ = kill_tx.send(());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        cli_stdin_w.write_all(b"ssh-controlmaster-after-blip").await.unwrap();
+        cli_stdin_w.shutdown().await.unwrap();
+        let mut r2 = Vec::new();
+        cli_stdout_r.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"ssh-controlmaster-after-blip");
+
+        let mode = proxy_task.await.unwrap().unwrap();
+        assert_eq!(mode, ProxyNegotiatedMode::StreamV2);
     }
 }

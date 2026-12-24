@@ -1396,9 +1396,10 @@ fn handle_offline_ssh_grant(
             two_factor_code,
             org_id: Some(ctx.org_key.clone()),
             principal_id: None,
-            // Offline P2P grants have no live server revocation channel; do not
-            // open persistent resumable sessions on offline grants.
-            resume_allowed: Some(false),
+            // Explicit policy for offline P2P SSH grants: permit durable PTY
+            // sessions bounded by the offline grant policy when enabled on the
+            // target rather than silently downgrading behind the user's back.
+            resume_allowed: Some(crate::ssh_persist::resume_enabled_globally()),
             bulk_v3_allowed: false,
             bulk_v3_grant: None,
         },
@@ -2290,6 +2291,9 @@ pub async fn ssh_session_offline(
                 } else {
                     (None, None, None)
                 };
+                let offline_resume = error.is_none()
+                    && port.is_some()
+                    && crate::ssh_persist::resume_enabled_globally();
                 Response::SshSession {
                     request_id,
                     node: node.to_string(),
@@ -2300,7 +2304,7 @@ pub async fn ssh_session_offline(
                     expires_at_ms,
                     error,
                     two_factor,
-                    resume: false,
+                    resume: offline_resume,
                     kwg_ifname,
                     kwg_local_ip,
                     kwg_peer_ip,

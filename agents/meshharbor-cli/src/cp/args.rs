@@ -269,6 +269,7 @@ pub enum OperationMode {
     CopyOrSync,
     JobsList,
     CancelJob(String),
+    Clean,
     Ls,
     Stat,
     Tree,
@@ -281,7 +282,12 @@ pub enum OperationMode {
 /// Unified arguments for `mh cp` (file copy, tree sync, remote-to-remote,
 /// stdin/stdout streaming, persistent resume, and remote FS operations).
 #[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct CpCliArgs {
+    /// Transfer-management subcommand (`ls`, `resume`, `cancel`, `clean`).
+    #[command(subcommand)]
+    pub subcommand: Option<super::CpSubcommand>,
+
     /// Source and destination paths (`<SRC>... <DST>` for copy/sync/mv, or `<PATH>...` for remote ops).
     /// Supports local paths, `-` (stdin/stdout), `[user@]device:path`, and `[user@][ipv6]:path`.
     #[arg(value_name = "PATH")]
@@ -392,6 +398,10 @@ pub struct CpCliArgs {
     #[arg(long, default_value_t = 20, value_name = "N")]
     pub max_retries: usize,
 
+    /// Patiently wait and retry while the remote peer is offline (progress-resetting jittered backoff).
+    #[arg(long)]
+    pub wait_online: bool,
+
     /// Suppress progress output and non-error diagnostics on stderr.
     #[arg(short = 'q', long)]
     pub quiet: bool,
@@ -399,6 +409,14 @@ pub struct CpCliArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+
+    /// Include completed/failed/cancelled transfers in `--jobs-list` / `--clean`.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Clean expired orphan `.stage` directories (and terminal ledger records with `--all`).
+    #[arg(long, group = "remote_op")]
+    pub clean: bool,
 
     /// Progress display style (`auto`, `plain`, `json`, `none`).
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto, value_name = "MODE")]
@@ -452,6 +470,7 @@ pub struct CpCliArgs {
 impl Default for CpCliArgs {
     fn default() -> Self {
         Self {
+            subcommand: None,
             paths: Vec::new(),
             recursive: false,
             preserve: false,
@@ -479,8 +498,11 @@ impl Default for CpCliArgs {
             bwlimit: None,
             session_secs: 0,
             max_retries: 20,
+            wait_online: false,
             quiet: false,
             json: false,
+            all: false,
+            clean: false,
             progress: ProgressMode::Auto,
             resume: None,
             jobs_list: false,
@@ -503,6 +525,8 @@ impl CpCliArgs {
             OperationMode::JobsList
         } else if let Some(ref id) = self.cancel {
             OperationMode::CancelJob(id.clone())
+        } else if self.clean {
+            OperationMode::Clean
         } else if self.ls {
             OperationMode::Ls
         } else if self.stat {
@@ -599,6 +623,7 @@ impl CpCliArgs {
         let active_ops = [
             self.jobs_list,
             self.cancel.is_some(),
+            self.clean,
             self.ls,
             self.stat,
             self.tree,
@@ -611,16 +636,16 @@ impl CpCliArgs {
         .filter(|&b| b)
         .count();
         if active_ops > 1 {
-            bail!("remote/job operation flags (--ls, --stat, --tree, --hash, --mkdir, --mv, --rm, --jobs-list, --cancel) are mutually exclusive");
+            bail!("remote/job operation flags (--ls, --stat, --tree, --hash, --mkdir, --mv, --rm, --jobs-list, --cancel, --clean) are mutually exclusive");
         }
 
         match mode {
-            OperationMode::JobsList | OperationMode::CancelJob(_) => {
+            OperationMode::JobsList | OperationMode::CancelJob(_) | OperationMode::Clean => {
                 if !self.paths.is_empty() {
-                    bail!("--jobs-list / --cancel do not accept positional path operands");
+                    bail!("--jobs-list / --cancel / --clean do not accept positional path operands");
                 }
                 if self.resume.is_some() {
-                    bail!("--resume cannot be combined with --jobs-list / --cancel");
+                    bail!("--resume cannot be combined with --jobs-list / --cancel / --clean");
                 }
             }
             OperationMode::Ls

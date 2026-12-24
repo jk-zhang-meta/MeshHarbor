@@ -32,6 +32,7 @@
 //! A change made while another is still unconfirmed keeps the older,
 //! confirmed baseline as its rollback target.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -164,6 +165,139 @@ pub fn render(set: &[NatForward]) -> (String, Vec<(usize, String)>) {
     (t, bad)
 }
 
+/// Structural diff between a previously applied `NatForward` set and a new
+/// desired set, enabling diff-only incremental `nftables` updates that leave
+/// untouched forward rules and active flows intact.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NftRuleDiff {
+    pub added: Vec<NatForward>,
+    pub removed: Vec<NatForward>,
+    pub modified: Vec<(NatForward, NatForward)>,
+    pub unchanged: Vec<NatForward>,
+}
+
+impl NftRuleDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    }
+}
+
+/// Compute the minimal rule-level diff between `prev` and `next`.
+pub fn diff_forwards(prev: &[NatForward], next: &[NatForward]) -> NftRuleDiff {
+    let prev_map: HashMap<&str, &NatForward> = prev.iter().map(|f| (f.id.as_str(), f)).collect();
+    let next_map: HashMap<&str, &NatForward> = next.iter().map(|f| (f.id.as_str(), f)).collect();
+    let mut diff = NftRuleDiff::default();
+
+    for f in prev {
+        if !next_map.contains_key(f.id.as_str()) {
+            diff.removed.push(f.clone());
+        }
+    }
+    for f in next {
+        match prev_map.get(f.id.as_str()) {
+            None => diff.added.push(f.clone()),
+            Some(old) if *old == f => diff.unchanged.push(f.clone()),
+            Some(old) => diff.modified.push(((*old).clone(), f.clone())),
+        }
+    }
+    diff
+}
+
+/// Parse rule handles from `nft -a list table inet meshharbor_fwd`, returning
+/// `(chain_name, handle)` pairs keyed by `(forward_id, revision)`.
+pub fn parse_rule_handles(table_text: &str) -> HashMap<(String, u64), Vec<(String, u64)>> {
+    let mut out: HashMap<(String, u64), Vec<(String, u64)>> = HashMap::new();
+    let mut current_chain: Option<String> = None;
+    for line in table_text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("chain ")
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            current_chain = Some(name.to_string());
+            continue;
+        }
+        if line == "}" {
+            current_chain = None;
+            continue;
+        }
+        let Some(chain) = current_chain.as_ref() else {
+            continue;
+        };
+        let Some(tag_part) = line.split("comment \"mf:").nth(1) else {
+            continue;
+        };
+        let Some((id_rev, after_quote)) = tag_part.split_once('"') else {
+            continue;
+        };
+        let Some((id, rev_str)) = id_rev.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(rev) = rev_str.parse::<u64>() else {
+            continue;
+        };
+        let Some(handle_str) = after_quote.split("# handle ").nth(1) else {
+            continue;
+        };
+        let Ok(handle) = handle_str
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .parse::<u64>()
+        else {
+            continue;
+        };
+        out.entry((id.to_string(), rev))
+            .or_default()
+            .push((chain.clone(), handle));
+    }
+    out
+}
+
+/// Build one atomic diff-only `nft -f` transaction that deletes ONLY the
+/// handles of removed/modified forwards and adds ONLY added/modified forwards
+/// without deleting or flushing `table inet meshharbor_fwd`.
+///
+/// Returns `None` if a needed handle cannot be located in `handles` (caller
+/// falls back to [`replace_script`]).
+pub fn incremental_script(
+    diff: &NftRuleDiff,
+    handles: &HashMap<(String, u64), Vec<(String, u64)>>,
+) -> Option<String> {
+    if diff.is_empty() {
+        return Some(String::new());
+    }
+    let mut script = String::new();
+
+    for old in diff
+        .removed
+        .iter()
+        .chain(diff.modified.iter().map(|(old, _)| old))
+    {
+        let key = (old.id.clone(), old.revision);
+        let rule_handles = handles.get(&key)?;
+        if rule_handles.is_empty() {
+            return None;
+        }
+        for (chain, handle) in rule_handles {
+            script += &format!("delete rule inet {TABLE} {chain} handle {handle}\n");
+        }
+    }
+
+    for new_fwd in diff
+        .added
+        .iter()
+        .chain(diff.modified.iter().map(|(_, new)| new))
+    {
+        if let Ok((pre, post)) = rules(new_fwd) {
+            script += &format!("add rule inet {TABLE} prerouting {pre}\n");
+            if let Some(p) = post {
+                script += &format!("add rule inet {TABLE} postrouting {p}\n");
+            }
+        }
+    }
+
+    Some(script)
+}
+
 /// The script that makes the owned table exactly `table` (`None`: absent),
 /// as one transaction. `add` first, so `delete` never fails on a fresh host.
 pub fn replace_script(table: Option<&str>) -> String {
@@ -246,6 +380,21 @@ impl Nft {
             .map(Some)
     }
 
+    /// The owned table with rule handles (`nft -a list table inet ...`), or
+    /// `None` when the table is absent.
+    pub async fn current_with_handles(&self) -> Result<Option<String>, String> {
+        let tables = self.run(&["list", "tables", "inet"], None).await?;
+        if !tables
+            .lines()
+            .any(|l| l.trim() == format!("table inet {TABLE}"))
+        {
+            return Ok(None);
+        }
+        self.run(&["-a", "list", "table", "inet", TABLE], None)
+            .await
+            .map(Some)
+    }
+
     /// Preflight `script`, then commit it.
     pub async fn apply(&self, script: &str) -> Result<(), String> {
         self.run(&["-c", "-f", "-"], Some(script)).await?;
@@ -311,6 +460,9 @@ pub struct NftBackend {
     /// `nft` listed it right after. Both must still match for a set to be
     /// unchanged, so a hand edit of the owned table is overwritten.
     last: Option<(String, Option<String>)>,
+    /// Last-known-good applied forward set used to compute diff-only incremental
+    /// updates on subsequent reconciles (e.g. after a control-WS reconnect).
+    applied_set: Vec<NatForward>,
 }
 
 impl NftBackend {
@@ -323,6 +475,7 @@ impl NftBackend {
             generation: 0,
             pending: None,
             last: None,
+            applied_set: Vec::new(),
         }
     }
 
@@ -342,6 +495,12 @@ impl NftBackend {
     /// The generation waiting for confirmation, if any.
     pub fn pending(&self) -> Option<u64> {
         self.pending.as_ref().map(|p| p.generation)
+    }
+
+    /// Snapshot of the last-known-good applied `NatForward` set preserved across
+    /// transient control-WS disconnects.
+    pub fn applied_set(&self) -> &[NatForward] {
+        &self.applied_set
     }
 
     async fn arm(&mut self) -> Result<Option<String>, String> {
@@ -440,17 +599,42 @@ impl NftBackend {
                 deadline: Instant::now() + self.window,
                 unit,
             });
-            let script = replace_script((!set.is_empty()).then_some(table.as_str()));
+            let diff = diff_forwards(&self.applied_set, set);
+            let script = if before.is_some()
+                && !set.is_empty()
+                && !self.applied_set.is_empty()
+                && !diff.is_empty()
+            {
+                let handles_opt = self
+                    .nft
+                    .current_with_handles()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|txt| parse_rule_handles(&txt));
+                handles_opt
+                    .as_ref()
+                    .and_then(|h| incremental_script(&diff, h))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| replace_script(Some(table.as_str())))
+            } else {
+                replace_script((!set.is_empty()).then_some(table.as_str()))
+            };
             if let Err(e) = self.nft.apply(&script).await {
                 warn!(%e, "managed forward: nft refused the change");
                 self.rollback("nft refused the change").await;
                 return (fail_all(e), None);
             }
             self.last = Some((want, self.nft.current().await.ok().flatten()));
+            self.applied_set = set.to_vec();
             info!(
                 generation = self.generation,
                 forwards = set.len(),
-                "managed forward: nft table replaced, awaiting confirmation"
+                added = diff.added.len(),
+                removed = diff.removed.len(),
+                modified = diff.modified.len(),
+                unchanged = diff.unchanged.len(),
+                "managed forward: nft rules reconciled, awaiting confirmation"
             );
             Some(self.generation)
         };
@@ -512,6 +696,7 @@ impl NftBackend {
 
     async fn rollback(&mut self, why: &str) {
         self.last = None;
+        self.applied_set.clear();
         if let Some(p) = self.pending.take()
             && let Some(u) = p.unit
         {
@@ -542,6 +727,7 @@ impl NftBackend {
         }
         let _ = std::fs::remove_file(self.rollback_file());
         self.last = None;
+        self.applied_set.clear();
         if self.nft.current().await?.is_some() {
             self.nft.apply(&replace_script(None)).await?;
         }
@@ -707,6 +893,69 @@ mod tests {
             calls.lines().collect::<Vec<_>>(),
             vec!["list tables inet", "-c -f -", "-c -f -", "-f -"],
             "{calls}"
+        );
+    }
+
+    #[test]
+    fn diff_forwards_and_incremental_script_avoid_table_wipe() {
+        let f1 = fwd("a1", "10.9.0.1:8080", "10.9.0.2:80", &["10.0.0.0/8"], true);
+        let f2 = fwd("b2", "10.9.0.1:8081", "10.9.0.2:81", &["10.0.0.0/8"], false);
+        let mut f2_v4 = f2.clone();
+        f2_v4.revision = 4;
+        let f3 = fwd("c3", "10.9.0.1:8082", "10.9.0.2:82", &["10.0.0.0/8"], false);
+
+        // Identical set -> empty diff (zero mutations on WS reconnect).
+        let same = diff_forwards(&[f1.clone(), f2.clone()], &[f1.clone(), f2.clone()]);
+        assert!(same.is_empty());
+        assert_eq!(same.unchanged.len(), 2);
+
+        // Modify b2 (rev 3 -> 4), add c3, keep a1 untouched.
+        let diff = diff_forwards(&[f1.clone(), f2.clone()], &[f1.clone(), f2_v4, f3]);
+        assert_eq!(diff.unchanged.len(), 1);
+        assert_eq!(diff.unchanged[0].id, "a1");
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.added.len(), 1);
+        assert!(diff.removed.is_empty());
+
+        let listed_with_handles = r#"table inet meshharbor_fwd {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		ip daddr 10.9.0.1 tcp dport 8080 ip saddr { 10.0.0.0/8 } dnat ip to 10.9.0.2:80 comment "mf:a1:3" # handle 11
+		ip daddr 10.9.0.1 tcp dport 8081 ip saddr { 10.0.0.0/8 } dnat ip to 10.9.0.2:81 comment "mf:b2:3" # handle 12
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		meta l4proto tcp ip daddr 10.9.0.2 tcp dport 80 ct original ip daddr 10.9.0.1 ct original proto-dst 8080 masquerade comment "mf:a1:3" # handle 21
+	}
+}"#;
+        let handles = parse_rule_handles(listed_with_handles);
+        assert_eq!(
+            handles.get(&("a1".into(), 3)).unwrap(),
+            &vec![("prerouting".into(), 11), ("postrouting".into(), 21)]
+        );
+        assert_eq!(
+            handles.get(&("b2".into(), 3)).unwrap(),
+            &vec![("prerouting".into(), 12)]
+        );
+
+        let script = incremental_script(&diff, &handles).expect("incremental script");
+        assert!(
+            !script.contains("delete table"),
+            "diff-only script must not wipe the table: {script}"
+        );
+        assert!(
+            !script.contains("handle 11") && !script.contains("handle 21"),
+            "untouched forward a1 must not be deleted: {script}"
+        );
+        assert!(
+            script.contains("delete rule inet meshharbor_fwd prerouting handle 12"),
+            "old revision of b2 must be deleted by handle: {script}"
+        );
+        assert!(
+            script.contains("add rule inet meshharbor_fwd prerouting")
+                && script.contains("comment \"mf:b2:4\"")
+                && script.contains("comment \"mf:c3:3\""),
+            "new/modified rules must be added incrementally: {script}"
         );
     }
 

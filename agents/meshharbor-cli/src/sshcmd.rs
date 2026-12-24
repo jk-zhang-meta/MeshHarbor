@@ -25,17 +25,20 @@
 //! trust-on-first-use — a client that cannot verify should say so, not quietly
 //! accept whatever answers.
 
-//! ## FR-141 amendment: built-in resumable SSH for interactive shells
+//! ## SSH v2 amendment: built-in durable SSH (`meshharbor-pty@v2` / `v1`)
 //!
-//! Interactive shells (`mh ssh <device>` and `mh ssh <device> -t <cmd>`) now
-//! run through the built-in `russh` + `crossterm` client (`crate::ssh_resume`)
-//! speaking `meshharbor-pty@v1` so sessions survive Wi-Fi drops, DERP failover,
-//! and target `meshharbord` restarts/updates with a non-corrupting top-row
-//! recovery banner. OpenSSH flags (`-L/-R/-D/-W/-J/-N/-A/-X/-o`),
-//! `<user>@<device>`, `--no-resume`, and non-TTY invocations use the system
-//! OpenSSH exec path below (with per-user `ControlMaster` socket pooling on Unix
-//! and multi-connection netstack SOCKS5 bridging). File transfer is served by
-//! `mh cp` (`crate::cpcmd`).
+//! Interactive shells (`mh ssh <device>`, `mh ssh <user>@<device>`, and
+//! `mh ssh [user@]<device> -t <cmd>`) ALWAYS create a NEW durable session via
+//! the built-in `russh` + `crossterm` client (`crate::ssh_resume`) speaking
+//! `meshharbor-pty@v2` (falling back to `v1` on legacy targets) so sessions
+//! survive Wi-Fi drops, DERP failover, and target `meshharbord` restarts/updates
+//! with a non-corrupting top-row recovery banner. Resuming is always explicit
+//! (`mh ssh resume`, `mh ssh attach`, `mh ssh watch`). Non-interactive exec,
+//! unsupported OpenSSH flags (`-W/-J/-N/-X/-o`), and `--no-resume` use the
+//! system OpenSSH exec path below. File transfer is served by `mh cp` (`crate::cpcmd`).
+
+#[path = "ssh_sessions/mod.rs"]
+pub mod ssh_sessions;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,8 +101,30 @@ pub fn parse_ssh_target(raw: &str) -> Result<SshTarget<'_>> {
     })
 }
 
+/// Decide whether `mh ssh [user@]<device> [args...]` uses the built-in durable
+/// SSH v2 PTY path.
+///
+/// Crucially, BOTH `mh ssh B` AND `mh ssh user@B` route through built-in
+/// durable SSH v2 (preserving `requested_user` for authentication and
+/// reconnects) — never skipping durability simply because `<user>@` was given!
+pub fn should_use_builtin_durable_route(
+    _target: &SshTarget<'_>,
+    args: &[String],
+    no_resume: bool,
+    stdin_is_tty: bool,
+) -> Option<crate::ssh_resume::BuiltinPtyPlan> {
+    crate::ssh_resume::parse_builtin_route(args, no_resume, stdin_is_tty)
+}
+
 pub async fn run(device: &str, session_secs: u64, args: &[String]) -> Result<i32> {
-    run_with_options(device, session_secs, args, false, false).await
+    run_v2(
+        device,
+        session_secs,
+        args,
+        false,
+        ssh_sessions::SshCreateOptions::default(),
+    )
+    .await
 }
 
 pub async fn run_with_options(
@@ -109,15 +134,38 @@ pub async fn run_with_options(
     no_resume: bool,
     ephemeral: bool,
 ) -> Result<i32> {
+    run_v2(
+        device,
+        session_secs,
+        args,
+        no_resume,
+        ssh_sessions::SshCreateOptions {
+            ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Primary SSH v2 entrypoint supporting `--name`, `--tag`, `--ttl`, `--ephemeral`,
+/// and `--carrier` on BOTH `mh ssh B` and `mh ssh user@B`.
+///
+/// Invariant: ALWAYS creates a NEW durable session; NEVER silently auto-resumes
+/// an existing detached session.
+pub async fn run_v2(
+    device: &str,
+    session_secs: u64,
+    args: &[String],
+    no_resume: bool,
+    create_opts: ssh_sessions::SshCreateOptions,
+) -> Result<i32> {
     let parsed = parse_ssh_target(device)?;
-    if parsed.requested_user.is_none()
-        && let Some(plan) = crate::ssh_resume::parse_builtin_route(
-            args,
-            no_resume,
-            crate::ssh_resume::stdin_is_tty(),
-        )
-    {
-        crate::ssh_resume::hint_detached_sessions(parsed.device);
+    if let Some(plan) = should_use_builtin_durable_route(
+        &parsed,
+        args,
+        no_resume,
+        crate::ssh_resume::stdin_is_tty(),
+    ) {
         let target = localclient::ssh_target(parsed.device).await?;
         let node = target.node.clone();
         let key = mint_session_key().context("minting a session key")?;
@@ -152,7 +200,7 @@ pub async fn run_with_options(
                 &host_pubkey,
                 bridge,
                 key,
-                None,
+                parsed.requested_user,
                 force_tty,
                 &bridge_args,
             )
@@ -180,18 +228,23 @@ pub async fn run_with_options(
         );
         return crate::ssh_resume::run_builtin_pty(crate::ssh_resume::BuiltinPtyOptions {
             device: parsed.device.to_string(),
+            requested_user: parsed.requested_user.map(str::to_string),
             address,
             port,
             socks_port,
             host_pubkey,
             session_key: key,
             command: plan.command,
-            ephemeral,
+            ephemeral: create_opts.ephemeral,
             resume_allowed: grant.resume,
             forwards: plan.forwards,
             tenant_id: None,
             user_id: None,
             agent_id: Some(node),
+            name: create_opts.name,
+            tags: create_opts.tags,
+            ttl: create_opts.ttl,
+            carrier: create_opts.carrier,
         })
         .await;
     }
@@ -752,12 +805,21 @@ async fn socks_bridge(
 ///
 /// A literal overlay IP passes straight through.
 pub async fn proxy(host: &str, port: u16) -> Result<()> {
-    proxy_with_grant(host, port, false).await
+    proxy_with_options(host, port, false, false).await
 }
 
 pub async fn proxy_with_grant(host: &str, port: u16, grant: bool) -> Result<()> {
+    proxy_with_options(host, port, grant, false).await
+}
+
+pub async fn proxy_with_options(
+    host: &str,
+    port: u16,
+    grant: bool,
+    no_stream_v2: bool,
+) -> Result<()> {
     if grant {
-        return proxy_grant(host).await;
+        return proxy_grant(host, no_stream_v2).await;
     }
 
     // An address is already an answer. Only a NAME needs the daemon, so a
@@ -794,21 +856,52 @@ pub async fn proxy_with_grant(host: &str, port: u16, grant: bool) -> Result<()> 
     } else {
         None
     };
-    let sock = dial(&addr, port, socks).await.with_context(|| {
-        let hint = match literal {
-            Some(ip) if !is_overlay_address(ip) => HOSTNAME_BEFORE_PERCENT_H,
-            _ => "",
-        };
-        format!("connecting to {addr}:{port}{hint}")
-    })?;
-    // Nagle would add up to 40 ms to every keystroke of an interactive
-    // session riding this pipe; enable TCP_NODELAY + per-socket tuning.
-    tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
 
-    pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
+    if no_stream_v2 {
+        let sock = dial(&addr, port, socks).await.with_context(|| {
+            let hint = match literal {
+                Some(ip) if !is_overlay_address(ip) => HOSTNAME_BEFORE_PERCENT_H,
+                _ => "",
+            };
+            format!("connecting to {addr}:{port}{hint}")
+        })?;
+        // Nagle would add up to 40 ms to every keystroke of an interactive
+        // session riding this pipe; enable TCP_NODELAY + per-socket tuning.
+        tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
+        return pump(sock, tokio::io::stdin(), tokio::io::stdout()).await;
+    }
+
+    let cfg = crate::ssh_config::ProxyResilienceConfig {
+        enable_stream_v2: true,
+        ..Default::default()
+    };
+    let hint = match literal {
+        Some(ip) if !is_overlay_address(ip) => HOSTNAME_BEFORE_PERCENT_H,
+        _ => "",
+    };
+    let target = format!("{addr}:{port}");
+    let dial_cfg = cfg.clone();
+    let dial_addr = addr.clone();
+    crate::ssh_config::pump_resumable_proxy_stdio(
+        &target,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        &cfg,
+        move |_attempt| {
+            let addr = dial_addr.clone();
+            let cfg = dial_cfg.clone();
+            async move {
+                crate::ssh_config::dial_proxy_target_with_retry(&addr, port, socks, &cfg)
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("connecting to {addr}:{port}{hint}: {e}")))
+            }
+        },
+    )
+    .await?;
+    Ok(())
 }
 
-async fn proxy_grant(host: &str) -> Result<()> {
+async fn proxy_grant(host: &str, no_stream_v2: bool) -> Result<()> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>()
         && !is_overlay_address(ip)
     {
@@ -859,11 +952,40 @@ async fn proxy_grant(host: &str) -> Result<()> {
         &host_pubkey,
     );
 
-    let sock = dial(&address, grant_port, socks_port)
-        .await
-        .with_context(|| format!("connecting to {address}:{grant_port}"))?;
-    tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
-    pump(sock, tokio::io::stdin(), tokio::io::stdout()).await
+    if no_stream_v2 {
+        let sock = dial(&address, grant_port, socks_port)
+            .await
+            .with_context(|| format!("connecting to {address}:{grant_port}"))?;
+        tunnel_core::tcp_perf::tune_tcp_stream(&sock, true);
+        return pump(sock, tokio::io::stdin(), tokio::io::stdout()).await;
+    }
+
+    let cfg = crate::ssh_config::ProxyResilienceConfig {
+        enable_stream_v2: true,
+        ..Default::default()
+    };
+    let target_addr = format!("{address}:{grant_port}");
+    let dial_cfg = cfg.clone();
+    let dial_addr = address.clone();
+    crate::ssh_config::pump_resumable_proxy_stdio(
+        &target_addr,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        &cfg,
+        move |_attempt| {
+            let addr = dial_addr.clone();
+            let cfg = dial_cfg.clone();
+            async move {
+                crate::ssh_config::dial_proxy_target_with_retry(&addr, grant_port, socks_port, &cfg)
+                    .await
+                    .map_err(|e| {
+                        std::io::Error::other(format!("connecting to {addr}:{grant_port}: {e}"))
+                    })
+            }
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn discover_local_ed25519_pubkey() -> Result<String> {
@@ -1731,5 +1853,32 @@ mod tests {
         assert!(user_overrides_mux(&args(&["-S", "none"])));
         assert!(user_overrides_mux(&args(&["-o", "ControlMaster=no"])));
         assert!(user_overrides_mux(&args(&["-oControlPath=none"])));
+    }
+
+    #[test]
+    fn user_at_device_routes_through_builtin_durable_ssh_v2() {
+        let bare = parse_ssh_target("gpu-box").unwrap();
+        let with_user = parse_ssh_target("alice@gpu-box").unwrap();
+        assert!(
+            should_use_builtin_durable_route(&bare, &[], false, true).is_some(),
+            "mh ssh B must use built-in durable SSH v2"
+        );
+        assert!(
+            should_use_builtin_durable_route(&with_user, &[], false, true).is_some(),
+            "mh ssh user@B must ALSO use built-in durable SSH v2 (regression guard)"
+        );
+        assert!(
+            should_use_builtin_durable_route(&with_user, &args(&["-t", "htop"]), false, true)
+                .is_some(),
+            "mh ssh user@B -t htop must use built-in durable SSH v2"
+        );
+        assert!(
+            should_use_builtin_durable_route(&with_user, &[], true, true).is_none(),
+            "--no-resume must bypass built-in durable SSH"
+        );
+        assert!(
+            should_use_builtin_durable_route(&with_user, &[], false, false).is_none(),
+            "non-TTY stdin must use classic OpenSSH"
+        );
     }
 }

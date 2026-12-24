@@ -47,11 +47,16 @@ use std::time::{Duration, Instant};
 
 use meshharbor_id::ObjectId;
 
+use super::lifecycle::adaptive_deadline;
+
 /// How often a measured path gets a probe.
 pub(crate) const PROBE_EVERY: Duration = Duration::from_secs(1);
-/// A probe unanswered for this long is lost. Above any round trip a usable
-/// path has; an answer that arrives later still counts as lost.
+/// Default floor for probe timeout. On high-RTT weak links (500–1500 ms +
+/// jitter) [`Track::probe_timeout`] scales upward via [`adaptive_deadline`] up
+/// to [`PROBE_TIMEOUT_CAP`].
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for SRTT-scaled probe resolution timeout.
+const PROBE_TIMEOUT_CAP: Duration = Duration::from_secs(8);
 /// The span of resolved probes a report covers.
 pub(crate) const WINDOW: Duration = Duration::from_secs(10);
 /// How often a compared pair is reported.
@@ -99,8 +104,10 @@ const RECHECK_MAX: Duration = Duration::from_secs(900);
 /// The fewest resolved direct probes a report is worth sending for.
 const MIN_REPORT_PROBES: u32 = 5;
 /// While a verdict holds, a relay path that answers nothing for this long
-/// (or cannot be probed at all) is reported as down.
+/// (or cannot be probed at all) is reported as down. Scaled upward on high-RTT
+/// links up to [`RELAY_DOWN_AFTER_CAP`].
 const RELAY_DOWN_AFTER: Duration = Duration::from_secs(6);
+const RELAY_DOWN_AFTER_CAP: Duration = Duration::from_secs(24);
 /// Slack on periodic probe and report slots: the runtime drives [`Engine::tick`]
 /// from a 1 s `tokio::time::interval`, whose wakeups jitter around each grid
 /// deadline. Without slack, a tick that wakes tens of microseconds earlier
@@ -266,6 +273,9 @@ struct Track {
     probes: VecDeque<Probe>,
     /// When the next probe is due; `None` = now.
     next: Option<Instant>,
+    /// RFC 6298 EWMA RTT estimate (ms) across answered probes on this track.
+    srtt_ms: Option<f64>,
+    rttvar_ms: f64,
 }
 
 fn slot_due(slot: Option<Instant>, now: Instant) -> bool {
@@ -292,9 +302,39 @@ impl Track {
         });
     }
 
+    fn record_rtt(&mut self, rtt_ms: f64) {
+        match self.srtt_ms {
+            None => {
+                self.srtt_ms = Some(rtt_ms);
+                self.rttvar_ms = rtt_ms * 0.25;
+            }
+            Some(srtt) => {
+                let err = (rtt_ms - srtt).abs();
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
+                self.srtt_ms = Some(0.875 * srtt + 0.125 * rtt_ms);
+            }
+        }
+    }
+
+    /// SRTT-scaled probe resolution timeout for this path: keeps the 2 s floor
+    /// on normal links and widens up to 8 s on 500–1500 ms jittery links so
+    /// delayed replies are measured instead of falsely dropped as lost.
+    fn probe_timeout(&self) -> Duration {
+        match self.srtt_ms {
+            Some(srtt) => adaptive_deadline(
+                srtt.round() as u64,
+                self.rttvar_ms.round() as u64,
+                PROBE_EVERY.as_millis() as u64,
+                PROBE_TIMEOUT.as_millis() as u64,
+                PROBE_TIMEOUT_CAP.as_millis() as u64,
+            ),
+            None => PROBE_TIMEOUT,
+        }
+    }
+
     /// Drop what no window can reach any more; returns the dropped nonces.
     fn trim(&mut self, now: Instant) -> Vec<[u8; 8]> {
-        let keep = WINDOW + PROBE_TIMEOUT + PROBE_EVERY;
+        let keep = WINDOW + self.probe_timeout() + PROBE_EVERY;
         let mut gone = Vec::new();
         while let Some(p) = self.probes.front() {
             if now.saturating_duration_since(p.sent) <= keep {
@@ -308,16 +348,19 @@ impl Track {
 
     fn clear(&mut self) -> Vec<[u8; 8]> {
         self.next = None;
+        self.srtt_ms = None;
+        self.rttvar_ms = 0.0;
         self.probes.drain(..).map(|p| p.nonce).collect()
     }
 
-    /// The resolved window ending [`PROBE_TIMEOUT`] ago, and its span.
+    /// The resolved window ending `probe_timeout()` ago, and its span.
     fn stats(&self, now: Instant) -> (Stats, Duration) {
+        let timeout = self.probe_timeout();
         let mut rtts: Vec<f64> = Vec::new();
         let (mut sent, mut first, mut last) = (0u32, None, None);
         for p in &self.probes {
             let age = now.saturating_duration_since(p.sent);
-            if age < PROBE_TIMEOUT || age > PROBE_TIMEOUT + WINDOW {
+            if age < timeout || age > timeout + WINDOW {
                 continue;
             }
             sent += 1;
@@ -344,11 +387,12 @@ impl Track {
     /// Of the last `of` probes that can be judged (answered, or past the
     /// timeout), are at least `need` bad: lost, or at or above `rtt_ms`?
     fn recently_bad(&self, now: Instant, rtt_ms: f64, need: usize, of: usize) -> bool {
+        let timeout = self.probe_timeout();
         self.probes
             .iter()
             .rev()
             .filter(|p| {
-                p.rtt_ms.is_some() || now.saturating_duration_since(p.sent) >= PROBE_TIMEOUT
+                p.rtt_ms.is_some() || now.saturating_duration_since(p.sent) >= timeout
             })
             .take(of)
             .filter(|p| p.rtt_ms.is_none_or(|r| r >= rtt_ms))
@@ -361,13 +405,14 @@ impl Track {
     /// answered) is not this: its failover and its return are the carrier
     /// lifecycle's business.
     fn lossy_but_alive(&self, now: Instant) -> bool {
+        let timeout = self.probe_timeout();
         let (mut lost, mut answered) = (0, 0);
         for p in self
             .probes
             .iter()
             .rev()
             .filter(|p| {
-                p.rtt_ms.is_some() || now.saturating_duration_since(p.sent) >= PROBE_TIMEOUT
+                p.rtt_ms.is_some() || now.saturating_duration_since(p.sent) >= timeout
             })
             .take(6)
         {
@@ -502,14 +547,17 @@ impl Engine {
             Leg::Direct => &mut pair.direct,
             Leg::Relay => &mut pair.relay,
         };
+        let timeout = track.probe_timeout();
         let Some(p) = track.probes.iter_mut().find(|p| p.nonce == nonce) else {
             return false;
         };
         let rtt = at.saturating_duration_since(p.sent);
-        if rtt > PROBE_TIMEOUT {
+        if rtt > timeout {
             return false; // already counted lost; a window never changes its mind
         }
-        p.rtt_ms = Some(rtt.as_secs_f64() * 1000.0);
+        let rtt_ms = rtt.as_secs_f64() * 1000.0;
+        p.rtt_ms = Some(rtt_ms);
+        track.record_rtt(rtt_ms);
         true
     }
 
@@ -662,21 +710,31 @@ impl Engine {
             if p.relay_rx_recent {
                 pair.last_relay_rx = Some(now);
             }
+            let relay_down_after = match pair.relay.srtt_ms {
+                Some(srtt) => adaptive_deadline(
+                    (srtt * 3.0).round() as u64,
+                    pair.relay.rttvar_ms.round() as u64,
+                    PROBE_EVERY.as_millis() as u64,
+                    RELAY_DOWN_AFTER.as_millis() as u64,
+                    RELAY_DOWN_AFTER_CAP.as_millis() as u64,
+                ),
+                None => RELAY_DOWN_AFTER,
+            };
             let heard = pair
                 .last_relay_rx
                 .or_else(|| pair.relay.last_answer())
-                .is_some_and(|t| now.saturating_duration_since(t) < RELAY_DOWN_AFTER);
+                .is_some_and(|t| now.saturating_duration_since(t) < relay_down_after);
             if heard {
                 pair.relay_silent_since = None;
             } else {
                 let since = *pair.relay_silent_since.get_or_insert(now);
                 // Only against a direct path that does answer: with both
                 // dark there is nothing better to go back to.
-                relay_down = now.saturating_duration_since(since) >= RELAY_DOWN_AFTER
+                relay_down = now.saturating_duration_since(since) >= relay_down_after
                     && pair
                         .direct
                         .last_answer()
-                        .is_some_and(|t| now.saturating_duration_since(t) < RELAY_DOWN_AFTER);
+                        .is_some_and(|t| now.saturating_duration_since(t) < relay_down_after);
             }
         } else {
             pair.relay_silent_since = None;
@@ -1495,5 +1553,42 @@ mod tests {
         let acts = run(&mut e, t0, 0, 80, p, direct_mild, relay_bad);
         assert!(!e.comparing(&peer()), "worse relay settles cleanly");
         assert!(reports(&acts).iter().all(|r| !r.prefers_relay()));
+    }
+
+    #[test]
+    fn high_rtt_jittery_link_scales_probe_timeout_instead_of_dropping_replies() {
+        let (t0, mut e) = (Instant::now(), Engine::with_seed(11));
+        let p = now_peer(true, false, true);
+        // Warm up with 1400 ms base RTT and +/- 300 ms jitter -> probe timeout
+        // scales above the 2000 ms floor so a 2300 ms jitter spike is accepted.
+        let mut accepted_spike = false;
+        for s in 0..16u64 {
+            let now = t0 + Duration::from_secs(s);
+            let acts = e.tick(now, &[p]);
+            for a in acts {
+                if let Action::Probe { peer, leg, nonce } = a {
+                    e.sent(peer, leg, nonce, now);
+                    let rtt = if leg == Leg::Direct {
+                        if s == 12 {
+                            2_300
+                        } else if s % 2 == 0 {
+                            1_200
+                        } else {
+                            1_700
+                        }
+                    } else {
+                        500
+                    };
+                    let ok = e.on_pong(&peer, nonce, now + Duration::from_millis(rtt));
+                    if leg == Leg::Direct && s == 12 {
+                        accepted_spike = ok;
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted_spike,
+            "2300 ms jitter spike on a ~1450 ms RTT link must be accepted by adaptive probe timeout"
+        );
     }
 }

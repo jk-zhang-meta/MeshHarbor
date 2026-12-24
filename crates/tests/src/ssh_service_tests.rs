@@ -497,13 +497,13 @@ async fn managed_ssh_checks_the_initiator_on_admission_and_each_transfer_lease()
 
     send_cli_ssh(&mut origin.ws, &target).await;
     let managed = next_grant(&mut target.ws).await;
-    assert_ne!(managed["resume_allowed"], true);
+    assert_eq!(managed["resume_allowed"], true);
     let key = managed["grant_id"].as_str().unwrap();
     send_ack(&mut target.ws, key, None).await;
     let reply = next_ssh_frame(&mut origin.ws, "rc:ssh.response").await;
     assert_eq!(reply["grant_id"], key);
     assert!(reply["offline_cap"].is_null());
-    assert_ne!(reply["resume"], true);
+    assert_eq!(reply["resume"], true);
     let bulk = &reply["bulk_v3_grant"];
     let tenant = ObjectId::parse_str(&seeded.tenant_id).unwrap();
     let destination = ObjectId::parse_str(&target.agent_id).unwrap();

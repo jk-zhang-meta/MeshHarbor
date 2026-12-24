@@ -48,6 +48,10 @@
         <false/>
     </dict>
 
+    <!-- SSH v2 PTY survival: do not kill detached `ssh-pty-host` children on daemon restart/upgrade. -->
+    <key>AbandonProcessGroup</key>
+    <true/>
+
     <!-- Restart backoff: a crash-looping daemon must not spin the machine. -->
     <key>ThrottleInterval</key>
     <integer>10</integer>

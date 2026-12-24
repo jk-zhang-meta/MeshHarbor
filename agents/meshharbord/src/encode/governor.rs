@@ -3469,13 +3469,15 @@ mod tests {
     }
 
     /// Plan invariant (P8c #2): the divisor can never starve the
-    /// refine/quiet-tick signal — the viewer-rate min_fps floor (12)
-    /// bounds the divisor at ceil(target_fps / 12), so encoded frames
+    /// refine/quiet-tick signal — the viewer-rate min_fps floor
+    /// (`DEFAULT_VIEWER_RATE_MIN_FPS`, 4 fps on weak/congested links)
+    /// bounds the divisor at `ceil(target_fps / min_fps)`, so encoded frames
     /// keep flowing no matter how weak the reported decode rate is.
     #[test]
     fn divisor_never_starves_encoded_cadence() {
         let start = Instant::now();
         let mut g = gov(start);
+        let max_divisor = 30u32.div_ceil(viewer_rate::DEFAULT_VIEWER_RATE_MIN_FPS);
         for i in 1..=30u64 {
             let now = start + Duration::from_secs(2 * i);
             // A viewer reporting 1 fps and struggling, forever.
@@ -3491,9 +3493,11 @@ mod tests {
             );
             let w = w.expect("2 s apart — every window due");
             assert!(
-                w.skip_divisor <= 3,
-                "divisor {} exceeds ceil(30/min_fps=12)=3 — encoded cadence starved",
-                w.skip_divisor
+                w.skip_divisor <= max_divisor,
+                "divisor {} exceeds ceil(30/min_fps={})={} — encoded cadence starved",
+                w.skip_divisor,
+                viewer_rate::DEFAULT_VIEWER_RATE_MIN_FPS,
+                max_divisor
             );
         }
     }

@@ -56,6 +56,7 @@ pub struct BuiltinPtyPlan {
 /// Parameters for launching built-in resumable PTY with optional forwarding specs.
 pub struct BuiltinPtyOptions {
     pub device: String,
+    pub requested_user: Option<String>,
     pub address: String,
     pub port: u16,
     pub socks_port: Option<u16>,
@@ -68,6 +69,10 @@ pub struct BuiltinPtyOptions {
     pub tenant_id: Option<String>,
     pub user_id: Option<String>,
     pub agent_id: Option<String>,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    pub ttl: Option<meshharbor_node_core::pty_resume::v2::types::SessionTtl>,
+    pub carrier: Option<meshharbor_node_core::pty_resume::v2::types::CarrierKind>,
 }
 
 /// Launch built-in resumable SSH PTY alongside any requested `-L`/`-R`/`-D`/`-A`
@@ -76,6 +81,7 @@ pub async fn run_builtin_pty(opts: BuiltinPtyOptions) -> Result<i32> {
     client::run_open_with_forwards(
         client::OpenParams {
             device: opts.device,
+            requested_user: opts.requested_user,
             address: opts.address,
             port: opts.port,
             socks_port: opts.socks_port,
@@ -84,6 +90,10 @@ pub async fn run_builtin_pty(opts: BuiltinPtyOptions) -> Result<i32> {
             command: opts.command,
             ephemeral: opts.ephemeral,
             resume_allowed: opts.resume_allowed,
+            name: opts.name,
+            tags: opts.tags,
+            ttl: opts.ttl,
+            carrier: opts.carrier,
         },
         opts.forwards,
         opts.tenant_id,
@@ -306,14 +316,23 @@ pub fn print_sessions(device: &str) -> Result<i32> {
         );
     }
     for s in sessions {
-        let rem_min = s.deadline_ms.saturating_sub(now) / 60_000;
+        let exp_str = if s.deadline_ms == u64::MAX
+            || matches!(
+                s.ttl,
+                Some(meshharbor_node_core::pty_resume::v2::types::SessionTtl::Forever)
+            )
+        {
+            "forever".to_string()
+        } else {
+            format!("{}m", s.deadline_ms.saturating_sub(now) / 60_000)
+        };
         println!(
-            "  {}  addr={}:{}  rx={}B  expires_in={}m",
+            "  {}  addr={}:{}  rx={}B  expires_in={}",
             s.sid.short_hex(),
             s.address,
             s.port,
             s.last_rx,
-            rem_min
+            exp_str
         );
     }
     Ok(0)

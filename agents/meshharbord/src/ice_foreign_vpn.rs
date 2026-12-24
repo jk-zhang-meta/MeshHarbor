@@ -35,7 +35,7 @@
 //! start, so the skip stays opt-in.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tunnel_core::env::node_env;
 use webrtc::ice::agent::agent_config::IpFilterFn;
@@ -45,6 +45,54 @@ use crate::rc_overlay::RcOverlay;
 /// Tailscale's ULA, assigned on every OS next to the node's `100.x` address.
 const TAILSCALE_ULA: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0);
 const TAILSCALE_ULA_PREFIX: u32 = 48;
+
+/// RFC 2544 benchmarking block (`198.18.0.0/15`), widely used as Clash /
+/// Mihomo / Sing-box FakeIP TUN space — never routable by remote WebRTC peers.
+fn in_fakeip_cidr(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Foreign VPN / proxy TUN adapter name tokens (lowercased). Never applied to
+/// MeshHarbor's own overlay adapter (`peer::is_overlay_iface`) or physical NICs.
+const FOREIGN_VPN_NAME_TOKENS: &[&str] = &[
+    "tailscale",
+    "zerotier",
+    "cloudflarewarp",
+    "warp",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "singbox",
+    "flclash",
+    "wireguard",
+    "openvpn",
+    "anyconnect",
+    "cisco",
+    "globalprotect",
+    "pan-gp",
+    "checkpoint",
+    "fortinet",
+    "nordlynx",
+    "mullvad",
+    "proton",
+];
+
+fn is_foreign_vpn_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if FOREIGN_VPN_NAME_TOKENS.iter().any(|tok| lower.contains(tok)) {
+        return true;
+    }
+    // ZeroTier interfaces on Linux/Windows/macOS (`zt...` >= 6 chars) or
+    // third-party WireGuard (`wg0`..`wg99`) — never matches physical eth/en/wlan.
+    (lower.starts_with("zt") && lower.len() >= 6 && lower[2..].bytes().all(|b| b.is_ascii_alphanumeric()))
+        || (lower.starts_with("wg") && lower.len() >= 3 && lower[2..].bytes().all(|b| b.is_ascii_digit()))
+}
 
 fn in_tailscale_ula(ip: &IpAddr) -> bool {
     match ip {
@@ -68,7 +116,8 @@ pub fn parse_skip_enabled(raw: Option<&str>) -> bool {
 }
 
 pub fn skip_enabled_from_env() -> bool {
-    let val = node_env("ICE_SKIP_TAILSCALE_HOST")
+    let val = node_env("ICE_SKIP_FOREIGN_VPN_HOST")
+        .or_else(|| node_env("ICE_SKIP_TAILSCALE_HOST"))
         .or_else(|| std::env::var("MESHHARBOR_ICE_SKIP_TAILSCALE_HOST").ok());
     parse_skip_enabled(val.as_deref())
 }
@@ -96,17 +145,73 @@ where
     out
 }
 
-/// This host's Tailscale addresses to leave out of ICE host candidates; empty
-/// when the switch is off or the interfaces cannot be listed (fail open to the
-/// old behaviour: a listing error must never cost a session its candidates).
+/// Broadened foreign-VPN / proxy TUN address detector covering Tailscale,
+/// ZeroTier, Cloudflare WARP, Clash/Mihomo/Sing-box FakeIP (`198.18.0.0/15`),
+/// third-party WireGuard (`wg*`), OpenVPN, AnyConnect, GlobalProtect,
+/// CheckPoint, Fortinet, NordLynx, Mullvad, and Proton while NEVER touching
+/// MeshHarbor's own overlay adapter or ISP CGNAT on physical NICs.
+pub fn foreign_vpn_ips<I>(ifaces: I) -> HashSet<IpAddr>
+where
+    I: IntoIterator<Item = (String, IpAddr)>,
+{
+    let mut by_iface: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    for (name, ip) in ifaces {
+        by_iface.entry(name).or_default().push(ip);
+    }
+    let mut out = HashSet::new();
+    for (name, ips) in by_iface {
+        if crate::peer::is_overlay_iface(&name) {
+            continue;
+        }
+        if is_foreign_vpn_iface_name(&name)
+            || ips.iter().any(in_tailscale_ula)
+            || ips.iter().any(in_fakeip_cidr)
+        {
+            out.extend(ips);
+        }
+    }
+    out
+}
+
+/// Extract non-routable FakeIP (`198.18.0.0/15`) addresses (always skipped on
+/// non-overlay adapters because remote WebRTC peers can never reach them).
+pub fn fakeip_ips<I>(ifaces: I) -> HashSet<IpAddr>
+where
+    I: IntoIterator<Item = (String, IpAddr)>,
+{
+    ifaces
+        .into_iter()
+        .filter(|(name, ip)| !crate::peer::is_overlay_iface(name) && in_fakeip_cidr(ip))
+        .map(|(_, ip)| ip)
+        .collect()
+}
+
+/// This host's foreign-VPN / non-routable FakeIP addresses to leave out of ICE
+/// host candidates. Always skips unroutable FakeIP (`198.18.0.0/15`); skips
+/// all foreign VPNs (Tailscale/ZeroTier/WARP/WireGuard/corp VPN) when
+/// `ICE_SKIP_FOREIGN_VPN_HOST` or `ICE_SKIP_TAILSCALE_HOST` is enabled.
 pub fn host_ips_to_skip() -> HashSet<IpAddr> {
-    if !skip_enabled_from_env() {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return HashSet::new();
+    };
+    let rows: Vec<(String, IpAddr)> = ifaces
+        .into_iter()
+        .map(|i| {
+            let ip = i.ip();
+            (i.name, ip)
+        })
+        .collect();
+    if skip_enabled_from_env() {
+        foreign_vpn_ips(rows)
+    } else {
+        fakeip_ips(rows)
     }
-    match if_addrs::get_if_addrs() {
-        Ok(ifaces) => tailscale_ips(ifaces.into_iter().map(|i| (i.name.clone(), i.ip()))),
-        Err(_) => HashSet::new(),
-    }
+}
+
+/// Validate that a candidate IPv4 is not in FakeIP space (for tests/helpers).
+#[allow(dead_code)]
+pub fn is_fakeip_v4(ip: Ipv4Addr) -> bool {
+    in_fakeip_cidr(&IpAddr::V4(ip))
 }
 
 /// The session's `SettingEngine` IP filter: the overlay rule from
@@ -251,5 +356,42 @@ mod tests {
         );
         assert!(!f(ts), "tailscale address filtered");
         assert!(f("192.168.1.50".parse().unwrap()));
+    }
+
+    #[test]
+    fn foreign_vpn_ips_filters_fakeip_zerotier_warp_clash_wg_and_keeps_meshharbor_and_cgnat() {
+        let skipped = foreign_vpn_ips(vec![
+            row("utun6", "198.18.0.1"),
+            row("Mihomo", "198.19.1.2"),
+            row("ztxyz1234", "10.147.20.5"),
+            row("CloudflareWARP", "172.16.0.2"),
+            row("wg0", "10.8.0.2"),
+            row("Tailscale", "100.101.102.103"),
+            row("MeshHarbor", "100.64.0.7"),
+            row("eth0", "100.72.3.4"),
+            row("en0", "192.168.1.10"),
+        ]);
+        for bad in [
+            "198.18.0.1",
+            "198.19.1.2",
+            "10.147.20.5",
+            "172.16.0.2",
+            "10.8.0.2",
+            "100.101.102.103",
+        ] {
+            assert!(
+                skipped.contains(&bad.parse().unwrap()),
+                "foreign VPN/FakeIP {bad} must be skipped"
+            );
+        }
+        for good in ["100.64.0.7", "100.72.3.4", "192.168.1.10"] {
+            assert!(
+                !skipped.contains(&good.parse().unwrap()),
+                "MeshHarbor/LAN/ISP-CGNAT {good} must be kept"
+            );
+        }
+        assert!(is_fakeip_v4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fakeip_v4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_fakeip_v4(Ipv4Addr::new(198, 20, 0, 1)));
     }
 }

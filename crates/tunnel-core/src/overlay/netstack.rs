@@ -221,12 +221,15 @@ const CHAN_CAP: usize = 32;
 /// First ephemeral local port handed to outbound connects (IANA dynamic range).
 const EPHEMERAL_BASE: u16 = 49152;
 /// Default connect timeout — smoltcp will retransmit SYNs for far longer, but
-/// an app expects a bounded failure when the peer is unreachable.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// an app expects a bounded failure when the peer is unreachable. Raised to
+/// 30 s so high-RTT weak links and mid-connect carrier failover can complete
+/// TCP SYN/SYN-ACK handshakes cleanly.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time a passive listener may stay in `SynReceived` waiting for the
 /// client's final ACK before it is aborted and the port is re-armed. Prevents a
-/// single half-open handshake from wedging inbound SSH/p2pctl acceptance.
-const PASSIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// single half-open handshake from wedging inbound SSH/p2pctl acceptance while
+/// tolerating high-RTT/roaming clients.
+const PASSIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Grace window to flush queued outbound bytes + FIN when the app writes a
 /// final reply (e.g. `p2pctl::serve_conn`) and immediately drops `NsTcpStream`.
 const CLOSE_LINGER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -468,6 +471,10 @@ enum Control {
         /// Fires with the measured round-trip time when the echo reply lands.
         resp: oneshot::Sender<Duration>,
     },
+    /// Carrier healed / promoted / recovered: wake the stack immediately and
+    /// nudge idle established sockets with a keepalive probe so stalled peer
+    /// ACKs resume without waiting out idle timers.
+    PokeCarrierHeal,
 }
 
 /// App-facing handle to a running netstack. Cheap to clone; each clone can open
@@ -594,6 +601,15 @@ impl NetstackHandle {
                 format!("ping to {dst} timed out"),
             )),
         }
+    }
+
+    /// Notify the userspace TCP stack that an underlying overlay carrier just
+    /// healed, promoted, or rebuilt. Non-blocking; wakes the poll loop and
+    /// nudges live sockets immediately so traffic resumes without waiting out
+    /// idle keepalive timers.
+    pub fn notify_carrier_healed(&self) {
+        let _ = self.ctl.try_send(Control::PokeCarrierHeal);
+        self.wake.notify_one();
     }
 }
 
@@ -2007,6 +2023,21 @@ impl PollLoop {
         best
     }
 
+    fn do_poke_carrier_heal(&mut self) {
+        let keepalive = Some(smoltcp::time::Duration::from_secs(TCP_KEEPALIVE_SECS));
+        for &h in self.conns.keys() {
+            let sock = self.sockets.get_mut::<tcp::Socket>(h);
+            if matches!(sock.state(), tcp::State::Established) && sock.send_queue() == 0 {
+                // Re-arming keepalive on an idle socket winds smoltcp's
+                // keep-alive deadline to t=0 so an immediate probe ACK leaves
+                // on the healed carrier, eliciting a fresh peer ACK without
+                // disturbing RTT estimation or timeout clocks.
+                sock.set_keep_alive(None);
+                sock.set_keep_alive(keepalive);
+            }
+        }
+    }
+
     async fn run(mut self) {
         let rx_cap = self.config.packet_queue_cap;
         loop {
@@ -2033,6 +2064,7 @@ impl PollLoop {
                     Some(Control::Unlisten { port }) => self.do_unlisten(port),
                     Some(Control::UdpBind { resp }) => self.do_udp_bind(resp),
                     Some(Control::Ping { dst, resp }) => self.do_ping(dst, resp),
+                    Some(Control::PokeCarrierHeal) => self.do_poke_carrier_heal(),
                     None => break, // handle dropped ⇒ shut down
                 },
                 pkt = self.in_rx.recv(), if can_recv_in => match pkt {

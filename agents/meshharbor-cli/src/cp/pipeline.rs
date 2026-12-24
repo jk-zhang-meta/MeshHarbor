@@ -1443,6 +1443,7 @@ async fn bulk_upload_slice(
             && server_written == slice_len
             && server_sha == local_slice_sha.as_slice()
         {
+            disabled_flag.record_success();
             return BulkSliceOutcome::Ok {
                 slice_sha: local_slice_sha,
                 slice_hasher: Box::new(slice_hasher),
@@ -1970,6 +1971,7 @@ async fn bulk_download_slice(
             )));
         }
 
+        disabled_flag.record_success();
         return BulkSliceOutcome::Ok {
             slice_sha: local_slice_sha,
             slice_hasher: Box::new(slice_hasher),
@@ -2665,6 +2667,7 @@ where
             && server_written == remaining
             && server_sha == local_range_sha.as_slice()
         {
+            disabled_flag.record_success();
             return BulkAttemptOutcome::Ran((hasher, start_offset + remaining, Ok(())));
         } else if status == BULK_STATUS_IO_ERR {
             return BulkAttemptOutcome::Ran((

@@ -5822,6 +5822,472 @@ impl LocalApiState for DaemonState {
         self.ensure_event_observer_running();
         Ok(EventSubscription { rx, permit })
     }
+
+    async fn ssh_sessions_list(&self, node: Option<&str>, include_exited: bool) -> Response {
+        if self.is_primary_retired() {
+            return Response::SshSessionsList {
+                sessions: Vec::new(),
+                warnings: Vec::new(),
+            };
+        }
+        crate::ssh_persist::localapi_ssh_sessions_list(node, include_exited).await
+    }
+
+    async fn ssh_session_inspect(&self, node: Option<&str>, session_ref: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        crate::ssh_persist::localapi_ssh_session_inspect(node, session_ref).await
+    }
+
+    async fn ssh_session_mutate(
+        &self,
+        node: Option<&str>,
+        session_ref: &str,
+        action: tunnel_core::localapi::SshSessionAction,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        crate::ssh_persist::localapi_ssh_session_mutate(node, session_ref, action).await
+    }
+
+    async fn exec_job_start(
+        &self,
+        node: &str,
+        command: &str,
+        detach: bool,
+        stream: bool,
+        timeout_secs: Option<u64>,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        let timeout_ms = match timeout_secs {
+            Some(s) if s > 0 => s.saturating_mul(1000),
+            _ if detach => 300_000,
+            _ => 30_000,
+        };
+        let node_owned = node.to_string();
+        let command_owned = command.to_string();
+        if let Some(sink) = self.tunnel_hub.sink_now() {
+            let budget =
+                meshharbor_remote_control::models::exec_limits::clamp_timeout_ms(timeout_ms);
+            let deadline = Duration::from_millis(budget) + Duration::from_secs(30);
+            return crate::exec::shared_jobs()
+                .start_remote_job_with(
+                    node,
+                    command,
+                    detach,
+                    stream,
+                    timeout_secs,
+                    move |job_id| async move {
+                        let (_guard, rx) = crate::exec::expect_response(&job_id);
+                        if sink
+                            .send(meshharbor_remote_control::ClientMsg::RpcExecRequest {
+                                two_factor_code: None,
+                                request_id: job_id,
+                                target: node_owned.clone(),
+                                shell: String::new(),
+                                command: command_owned,
+                                timeout_ms,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return crate::exec::ExecOutcome {
+                                error: Some(
+                                    "the server connection dropped while sending the command"
+                                        .into(),
+                                ),
+                                ..Default::default()
+                            };
+                        }
+                        match tokio::time::timeout(deadline, rx).await {
+                            Ok(Ok(o)) => o,
+                            Ok(Err(_)) => crate::exec::ExecOutcome {
+                                error: Some(
+                                    "the server connection dropped while awaiting the result"
+                                        .into(),
+                                ),
+                                ..Default::default()
+                            },
+                            Err(_) => crate::exec::ExecOutcome {
+                                error: Some(format!(
+                                    "no answer from {node_owned} within {}s",
+                                    deadline.as_secs()
+                                )),
+                                ..Default::default()
+                            },
+                        }
+                    },
+                    |_force| {},
+                )
+                .await;
+        }
+        if let Some(tid) = self.current_tenant_id() {
+            let nid = self.current_node_id();
+            let org_key = crate::config::AgentConfig::runtime_org_key(&tid, &nid);
+            return crate::exec::shared_jobs()
+                .start_remote_job_with(
+                    node,
+                    command,
+                    detach,
+                    stream,
+                    timeout_secs,
+                    move |_job_id| async move {
+                        match crate::p2pctl::exec_offline(
+                            &org_key,
+                            &node_owned,
+                            "",
+                            &command_owned,
+                            timeout_ms,
+                            None,
+                        )
+                        .await
+                        {
+                            Response::ExecResult {
+                                exit_code,
+                                stdout,
+                                stderr,
+                                truncated,
+                                duration_ms,
+                                error,
+                                ..
+                            } => {
+                                let stdout_bytes = stdout.as_bytes().to_vec();
+                                let stderr_bytes = stderr.as_bytes().to_vec();
+                                crate::exec::ExecOutcome {
+                                    exit_code,
+                                    stdout,
+                                    stderr,
+                                    stdout_bytes,
+                                    stderr_bytes,
+                                    truncated,
+                                    duration_ms,
+                                    error,
+                                }
+                            }
+                            Response::Error { message } => crate::exec::ExecOutcome {
+                                error: Some(message),
+                                ..Default::default()
+                            },
+                            other => crate::exec::ExecOutcome {
+                                error: Some(format!("unexpected offline exec response: {other:?}")),
+                                ..Default::default()
+                            },
+                        }
+                    },
+                    |_force| {},
+                )
+                .await;
+        }
+        Response::ExecJobStatus {
+            job: tunnel_core::localapi::ExecJobView::default(),
+            error: Some(
+                "not connected to the server — remote commands need the control \
+                 connection (check `mh status`)"
+                    .into(),
+            ),
+        }
+    }
+
+    async fn exec_job_list(&self, node: Option<&str>, include_finished: bool) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        Response::ExecJobList {
+            jobs: crate::exec::shared_jobs()
+                .list_jobs(node, include_finished)
+                .await,
+        }
+    }
+
+    async fn exec_job_status(&self, job_id: &str) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        let (job, error) = crate::exec::shared_jobs().job_status(job_id).await;
+        Response::ExecJobStatus { job, error }
+    }
+
+    async fn exec_job_logs(&self, job_id: &str, offset: u64, max_bytes: usize) -> Response {
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        crate::exec::shared_jobs()
+            .job_logs(job_id, offset, max_bytes)
+            .await
+    }
+
+    async fn exec_job_cancel(&self, job_id: &str, force: bool) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        let (job, error) = crate::exec::shared_jobs().cancel_job(job_id, force).await;
+        Response::ExecJobStatus { job, error }
+    }
+
+    async fn transfer_list(&self, include_completed: bool) -> Response {
+        if self.is_primary_retired() {
+            return Response::TransferList {
+                transfers: Vec::new(),
+            };
+        }
+        let Ok(ledger) = open_daemon_transfer_ledger() else {
+            return Response::TransferList {
+                transfers: Vec::new(),
+            };
+        };
+        let records = ledger
+            .list_transfers(include_completed)
+            .unwrap_or_default();
+        let transfers = records.into_iter().map(transfer_record_to_view).collect();
+        Response::TransferList { transfers }
+    }
+
+    async fn transfer_control(
+        &self,
+        transfer_id: &str,
+        action: tunnel_core::localapi::TransferControlAction,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        if self.is_primary_retired() {
+            return Self::primary_retired_error();
+        }
+        let ledger = match open_daemon_transfer_ledger() {
+            Ok(l) => l,
+            Err(e) => {
+                return Response::TransferControl {
+                    ok: false,
+                    error: Some(format!("opening daemon transfer ledger: {e}")),
+                };
+            }
+        };
+        apply_transfer_control(&ledger, transfer_id, action)
+    }
+}
+
+fn open_daemon_transfer_ledger()
+-> Result<meshharbor_node_core::transfer_v2::TransferLedger, meshharbor_node_core::transfer_v2::TransferError>
+{
+    #[cfg(feature = "ssh-server")]
+    {
+        crate::sftp_builtin::open_receiver_transfer_ledger()
+    }
+    #[cfg(not(feature = "ssh-server"))]
+    {
+        let dir = if let Ok(custom) = std::env::var("MESHHARBORD_TRANSFER_LEDGER_DIR")
+            && !custom.trim().is_empty()
+        {
+            std::path::PathBuf::from(custom)
+        } else {
+            meshharbor_node_core::appdirs::project_dirs()
+                .map(|d| d.data_local_dir().join("transfer-ledger"))
+                .unwrap_or_else(|| std::env::temp_dir().join("meshharbor").join("transfer-ledger"))
+        };
+        meshharbor_node_core::transfer_v2::TransferLedger::open(dir)
+    }
+}
+
+fn transfer_record_to_view(
+    rec: meshharbor_node_core::transfer_v2::TransferRecord,
+) -> tunnel_core::localapi::TransferView {
+    let chunks_total = if rec.chunk_size > 0 && rec.total_size > 0 {
+        rec.total_size
+            .div_ceil(u64::from(rec.chunk_size))
+            .min(u64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
+    let chunks_completed = rec
+        .bitmap_bytes
+        .iter()
+        .map(|b| b.count_ones())
+        .sum::<u32>()
+        .min(chunks_total);
+    tunnel_core::localapi::TransferView {
+        transfer_id: rec.transfer_id.to_hex(),
+        direction: rec.direction.as_str().to_string(),
+        state: rec.state.as_str().to_string(),
+        node: rec.node_id,
+        src_path: rec.src_path,
+        dest_path: rec.dest_path,
+        total_size: rec.total_size,
+        bytes_completed: rec.bytes_completed,
+        chunk_size: rec.chunk_size,
+        chunks_total,
+        chunks_completed,
+        created_ms: rec.created_ms,
+        updated_ms: rec.updated_ms,
+        error: rec.error,
+    }
+}
+
+fn resolve_daemon_transfer(
+    ledger: &meshharbor_node_core::transfer_v2::TransferLedger,
+    query: &str,
+) -> Result<meshharbor_node_core::transfer_v2::TransferRecord, String> {
+    let trimmed = query.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("transfer_id must not be empty".into());
+    }
+    if let Ok(exact) = meshharbor_node_core::transfer_v2::TransferId::from_hex(&trimmed)
+        && let Ok(Some(rec)) = ledger.get_transfer(&exact)
+    {
+        return Ok(rec);
+    }
+    let all = ledger
+        .list_transfers(true)
+        .map_err(|e| format!("reading transfer ledger: {e}"))?;
+    let matches: Vec<_> = all
+        .into_iter()
+        .filter(|r| r.transfer_id.to_hex().starts_with(&trimmed))
+        .collect();
+    match matches.len() {
+        0 => Err(format!("no transfer matching id {query:?}")),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(format!(
+            "ambiguous transfer id prefix {query:?} ({n} matches)"
+        )),
+    }
+}
+
+fn apply_transfer_control(
+    ledger: &meshharbor_node_core::transfer_v2::TransferLedger,
+    transfer_id: &str,
+    action: tunnel_core::localapi::TransferControlAction,
+) -> Response {
+    use meshharbor_node_core::transfer_v2::TransferState;
+    use tunnel_core::localapi::TransferControlAction;
+
+    match action {
+        TransferControlAction::Clean => {
+            let Ok(records) = ledger.list_transfers(true) else {
+                return Response::TransferControl {
+                    ok: false,
+                    error: Some("failed reading transfer ledger".into()),
+                };
+            };
+            for rec in records {
+                if rec.state.is_terminal() {
+                    let _ = ledger.remove_transfer(&rec.transfer_id);
+                }
+            }
+            let _ = ledger.compact();
+            Response::TransferControl {
+                ok: true,
+                error: None,
+            }
+        }
+        TransferControlAction::Pause => match resolve_daemon_transfer(ledger, transfer_id) {
+            Ok(mut rec) => {
+                if rec.state.is_terminal() {
+                    return Response::TransferControl {
+                        ok: false,
+                        error: Some(format!(
+                            "cannot pause transfer in terminal state `{}`",
+                            rec.state.as_str()
+                        )),
+                    };
+                }
+                rec.state = TransferState::Paused;
+                rec.updated_ms = unix_now_ms();
+                match ledger.upsert_transfer(rec) {
+                    Ok(()) => Response::TransferControl {
+                        ok: true,
+                        error: None,
+                    },
+                    Err(e) => Response::TransferControl {
+                        ok: false,
+                        error: Some(format!("updating transfer ledger: {e}")),
+                    },
+                }
+            }
+            Err(e) => Response::TransferControl {
+                ok: false,
+                error: Some(e),
+            },
+        },
+        TransferControlAction::Resume => match resolve_daemon_transfer(ledger, transfer_id) {
+            Ok(mut rec) => {
+                if rec.state.is_terminal() {
+                    return Response::TransferControl {
+                        ok: false,
+                        error: Some(format!(
+                            "cannot resume transfer in terminal state `{}`",
+                            rec.state.as_str()
+                        )),
+                    };
+                }
+                rec.state = TransferState::Pending;
+                rec.error = None;
+                rec.updated_ms = unix_now_ms();
+                match ledger.upsert_transfer(rec) {
+                    Ok(()) => Response::TransferControl {
+                        ok: true,
+                        error: None,
+                    },
+                    Err(e) => Response::TransferControl {
+                        ok: false,
+                        error: Some(format!("updating transfer ledger: {e}")),
+                    },
+                }
+            }
+            Err(e) => Response::TransferControl {
+                ok: false,
+                error: Some(e),
+            },
+        },
+        TransferControlAction::Cancel { clean_stage } => {
+            match resolve_daemon_transfer(ledger, transfer_id) {
+                Ok(mut rec) => {
+                    if clean_stage
+                        && let Some(ref stage) = rec.stage_path
+                    {
+                        let p = std::path::Path::new(stage);
+                        if let Ok(meta) = std::fs::symlink_metadata(p)
+                            && !meta.file_type().is_symlink()
+                        {
+                            if meta.is_dir() {
+                                let _ = std::fs::remove_dir_all(p);
+                            } else {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                    }
+                    rec.state = TransferState::Cancelled;
+                    rec.error = Some("cancelled via LocalAPI".into());
+                    rec.updated_ms = unix_now_ms();
+                    match ledger.upsert_transfer(rec) {
+                        Ok(()) => Response::TransferControl {
+                            ok: true,
+                            error: None,
+                        },
+                        Err(e) => Response::TransferControl {
+                            ok: false,
+                            error: Some(format!("updating transfer ledger: {e}")),
+                        },
+                    }
+                }
+                Err(e) => Response::TransferControl {
+                    ok: false,
+                    error: Some(e),
+                },
+            }
+        }
+    }
 }
 
 /// Lightweight in-process observer context spawned lazily when >=1

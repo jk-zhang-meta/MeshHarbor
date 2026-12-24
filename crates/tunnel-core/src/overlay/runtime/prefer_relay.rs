@@ -504,23 +504,25 @@ impl OverlayRuntime {
                         direct = ?r.direct, relay = ?r.relay,
                         "overlay path quality: reporting this window to the server"
                     );
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(10),
-                        self.outbound.send(ClientMsg::OverlayPathQuality {
-                            peer_node_id: r.peer,
-                            window_ms: r.window_ms,
-                            direct_sent: r.direct.sent,
-                            direct_lost: r.direct.lost,
-                            direct_rtt_ms: r.direct.rtt_ms,
-                            direct_jitter_ms: r.direct.jitter_ms,
-                            relay_sent: r.relay.sent,
-                            relay_lost: r.relay.lost,
-                            relay_rtt_ms: r.relay.rtt_ms,
-                            relay_jitter_ms: r.relay.jitter_ms,
-                            on_relay: r.on_relay,
-                        }),
-                    )
-                    .await;
+                    if let Err(err) = self.outbound.try_send(ClientMsg::OverlayPathQuality {
+                        peer_node_id: r.peer,
+                        window_ms: r.window_ms,
+                        direct_sent: r.direct.sent,
+                        direct_lost: r.direct.lost,
+                        direct_rtt_ms: r.direct.rtt_ms,
+                        direct_jitter_ms: r.direct.jitter_ms,
+                        relay_sent: r.relay.sent,
+                        relay_lost: r.relay.lost,
+                        relay_rtt_ms: r.relay.rtt_ms,
+                        relay_jitter_ms: r.relay.jitter_ms,
+                        on_relay: r.on_relay,
+                    }) {
+                        debug!(
+                            peer = %r.peer,
+                            ?err,
+                            "overlay path quality: outbound control channel busy; dropping report instead of blocking"
+                        );
+                    }
                 }
                 Action::LossyDirect { peer } => {
                     // Good for a little over two ticks: a carrier that dies

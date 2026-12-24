@@ -330,7 +330,10 @@ pub async fn run_remote_op(args: &CpCliArgs, mode: OperationMode) -> Result<i32>
             print_actions(&all, args.json)?;
             return Ok(0);
         }
-        OperationMode::CopyOrSync | OperationMode::JobsList | OperationMode::CancelJob(_) => {
+        OperationMode::CopyOrSync
+        | OperationMode::JobsList
+        | OperationMode::CancelJob(_)
+        | OperationMode::Clean => {
             unreachable!()
         }
     }

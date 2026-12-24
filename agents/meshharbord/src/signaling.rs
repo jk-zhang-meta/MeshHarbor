@@ -1317,6 +1317,7 @@ pub async fn run(
             None
         }
     };
+    let mut ladder_wake_rx = crate::sleep_notice::subscribe_wake();
     let mut auth_failures: u32 = 0;
     // rc.53: rolling window of recent `ReplacedByNewerConnection`
     // events. Three within 5 min escalates from "back off 60 s and
@@ -2223,6 +2224,15 @@ pub async fn run(
                             slowness_cycles = 0;
                             break;
                         },
+                        // M1 — OS wake from sleep: reset backoff ladder and
+                        // retry control-WS reconnect immediately instead of
+                        // sitting through a pre-sleep exponential delay.
+                        Ok(()) = ladder_wake_rx.changed() => {
+                            info!("OS wake detected during reconnect backoff — retrying immediately");
+                            backoff = Duration::from_secs(1);
+                            slowness_cycles = 0;
+                            break;
+                        },
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
                                 let live_rc_ids = table.live_session_ids();
@@ -3117,6 +3127,37 @@ async fn connect_once(
     drain_pending_rotation_report(&org_key, &outbound_tx);
     // FR-130 — and what the device ended while no socket was up.
     peers.connected(&outbound_tx);
+    // M5 — replay any buffered `rc:rpc.result` completions queued while the
+    // control WS was disconnected so durable `mh exec` never drops outcomes.
+    {
+        let tx = outbound_tx.clone();
+        tokio::spawn(async move {
+            let replayed = crate::exec::shared_outbox()
+                .replay_results(|item| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(ClientMsg::RpcResult {
+                            request_id: item.request_id,
+                            exit_code: item.outcome.exit_code,
+                            stdout: item.outcome.stdout,
+                            stderr: item.outcome.stderr,
+                            truncated: item.outcome.truncated,
+                            duration_ms: item.outcome.duration_ms,
+                            error: item.outcome.error,
+                        })
+                        .await
+                        .map_err(|_| ())
+                    }
+                })
+                .await;
+            if replayed > 0 {
+                info!(
+                    replayed,
+                    "exec outbox: replayed buffered rc:rpc.result completions after reconnect"
+                );
+            }
+        });
+    }
     // FR-99 P1d — the curtains the previous process died holding, reported as
     // `worker_exit` on the first healthy connection of the org each belonged to.
     crate::privacy::drain_leftovers(&org_key, &outbound_tx);
@@ -3475,8 +3516,22 @@ async fn connect_once(
     // the overlay runtime; resolves once `OverlayRuntime` publishes a fresh
     // post-netmap `OverlayView` with `self_ip.is_some()`.
     let mut pending_live_netmap_rx: Option<watch::Receiver<OverlayView>> = None;
+    let mut wake_rx = crate::sleep_notice::subscribe_wake();
     loop {
         tokio::select! {
+            Ok(()) = wake_rx.changed() => {
+                let _stage = watchdog::enter(ctx.pump, "sleep_wake");
+                info!("OS wake detected on live signaling connection — triggering overlay reprobe and immediate keepalive check");
+                #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+                if let Some(ref tx) = overlay_evt_tx {
+                    let _ = tx.send_reliable(
+                        tunnel_core::overlay::runtime::OverlayEvent::RebuildDirect,
+                    );
+                }
+                // Fire the keepalive arm immediately so suspend-skew detection
+                // and a fresh WS ping run right away without waiting 25 s.
+                keepalive.reset_immediately();
+            }
             applied = wait_live_netmap_applied(&mut pending_live_netmap_rx) => {
                 if applied && !ctx.retired.load(Ordering::SeqCst) {
                     ctx.live_netmap_applied.store(true, Ordering::SeqCst);
@@ -4098,6 +4153,31 @@ async fn connect_once(
                                 );
                             }
                         }
+                        ClientMsg::RpcResult {
+                            request_id,
+                            exit_code,
+                            stdout,
+                            stderr,
+                            truncated,
+                            duration_ms,
+                            error,
+                        } => {
+                            let stdout_bytes = stdout.as_bytes().to_vec();
+                            let stderr_bytes = stderr.as_bytes().to_vec();
+                            crate::exec::shared_outbox().enqueue_result(
+                                request_id,
+                                crate::exec::ExecOutcome {
+                                    exit_code,
+                                    stdout,
+                                    stderr,
+                                    stdout_bytes,
+                                    stderr_bytes,
+                                    truncated,
+                                    duration_ms,
+                                    error,
+                                },
+                            );
+                        }
                         _ => {}
                     }
                     // A failed control-WS write means the connection is
@@ -4651,6 +4731,27 @@ async fn connect_once(
                                 }
                                 other => other,
                             };
+                            // M2 — explicit fatal goodbye or receive-only containment
+                            // immediately revokes daemon-level managed forwards
+                            // (whereas transient WS disconnects preserve them across
+                            // reconnect grace and reconcile diff-only).
+                            if matches!(
+                                &parsed,
+                                ServerMsg::Goodbye {
+                                    reason: AgentCloseReason::AgentDeleted
+                                        | AgentCloseReason::PolicyRejected,
+                                    ..
+                                }
+                            ) {
+                                let _ = managed_forward_tx
+                                    .try_send(crate::managed_forward::Cmd::Revoke);
+                            }
+                            if let ServerMsg::OverlayNetmap { network, .. } = &parsed
+                                && network.self_receive_only
+                            {
+                                let _ = managed_forward_tx
+                                    .try_send(crate::managed_forward::Cmd::Revoke);
+                            }
                             // Phase 3b: route `rc:overlay.*` to the node
                             // runtime; everything else falls through to the
                             // normal dispatch below.
@@ -6465,6 +6566,73 @@ async fn handle_server_msg(
             peer_auth: _,
             zone_route,
         } => {
+            // M1 — mid-session ICE restart offer on an already-live peer:
+            // renegotiate in place instead of destroying and rebuilding the peer.
+            if !pending_session_meta.contains_key(&session_id)
+                && let Some(existing) = peers.get(&session_id)
+            {
+                info!(
+                    %session_id,
+                    sdp_len = sdp.len(),
+                    "rc:sdp.offer on live session — applying ICE restart"
+                );
+                match existing.handle_ice_restart_offer(sdp.clone()).await {
+                    Ok(answer_sdp) => {
+                        let extauth_mac = match crate::extauth::seal_answer(
+                            remote_cfg,
+                            session_id,
+                            &answer_sdp,
+                        ) {
+                            crate::extauth::Seal::Ordinary => None,
+                            crate::extauth::Seal::Sealed(mac) => Some(mac),
+                            crate::extauth::Seal::Refused(why) => {
+                                warn!(%session_id, why, "external session: ICE restart answer withheld");
+                                return Ok(());
+                            }
+                        };
+                        let peer_auth = crate::peer_auth::sign_answer(
+                            remote_cfg.peer_auth_offers(),
+                            remote_cfg.config_path(),
+                            tenant_id,
+                            &agent_cfg.agent_id,
+                            session_id,
+                            &answer_sdp,
+                        );
+                        let peer_auth_verdict = crate::peer_auth::answer_verdict(
+                            remote_cfg.peer_auth_offers(),
+                            remote_cfg.peer_auth_policy(),
+                            session_id,
+                            extauth_mac.is_some(),
+                        );
+                        if let Err(e) = reply_for_session(
+                            ws,
+                            delegated,
+                            &ClientMsg::SdpAnswer {
+                                session_id,
+                                sdp: answer_sdp,
+                                extauth_mac,
+                                peer_auth,
+                                peer_auth_verdict,
+                            },
+                        )
+                        .await
+                        {
+                            return Err(ConnectError::Transient(
+                                e.context("sending ICE restart answer"),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        warn!(
+                            %session_id,
+                            %e,
+                            "ICE restart offer failed on live peer — falling back to fresh peer"
+                        );
+                    }
+                }
+            }
+
             info!(%session_id, sdp_len = sdp.len(), "rc:sdp.offer — creating peer");
 
             // Build a fresh peer for this session. If an old one somehow
@@ -7119,9 +7287,20 @@ async fn handle_server_msg(
 
         // Controller-oriented messages shouldn't reach us.
         ServerMsg::Ready { session_id, .. }
-        | ServerMsg::SessionCreated { session_id, .. }
-        | ServerMsg::SdpAnswer { session_id, .. } => {
+        | ServerMsg::SessionCreated { session_id, .. } => {
             debug!(%session_id, "unexpected controller-side msg on agent socket");
+        }
+        // M1 — agent-initiated ICE restart answer from the controller.
+        ServerMsg::SdpAnswer {
+            session_id, sdp, ..
+        } => {
+            if let Some(peer) = peers.get(&session_id) {
+                if let Err(e) = peer.handle_answer(sdp).await {
+                    warn!(%session_id, %e, "rc:sdp.answer (ICE restart) apply failed");
+                }
+            } else {
+                debug!(%session_id, "rc:sdp.answer for unknown session — ignoring");
+            }
         }
         ServerMsg::Pong { .. } => {}
 
@@ -8106,17 +8285,24 @@ async fn handle_server_msg(
             ) {
                 Ok(a) => a,
                 Err(why) => {
-                    let _ = outbound_tx
-                        .send(ClientMsg::RpcResult {
+                    let msg = ClientMsg::RpcResult {
+                        request_id: request_id.clone(),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                        duration_ms: 0,
+                        error: Some(why.clone()),
+                    };
+                    if outbound_tx.send(msg).await.is_err() {
+                        crate::exec::shared_outbox().enqueue_result(
                             request_id,
-                            exit_code: None,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            truncated: false,
-                            duration_ms: 0,
-                            error: Some(why),
-                        })
-                        .await;
+                            crate::exec::ExecOutcome {
+                                error: Some(why),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     return Ok(());
                 }
             };
@@ -8180,15 +8366,16 @@ async fn handle_server_msg(
                     .send(ClientMsg::RpcResult {
                         request_id: request_id.clone(),
                         exit_code: outcome.exit_code,
-                        stdout: outcome.stdout,
-                        stderr: outcome.stderr,
+                        stdout: outcome.stdout.clone(),
+                        stderr: outcome.stderr.clone(),
                         truncated: outcome.truncated,
                         duration_ms: outcome.duration_ms,
-                        error: outcome.error,
+                        error: outcome.error.clone(),
                     })
                     .await
                 {
-                    warn!(%request_id, %e, "rc:rpc.result send failed (channel closed)");
+                    warn!(%request_id, %e, "rc:rpc.result send failed (channel closed); buffering in exec outbox for reconnect replay");
+                    crate::exec::shared_outbox().enqueue_result(request_id, outcome);
                 }
             });
         }

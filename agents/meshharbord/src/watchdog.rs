@@ -61,7 +61,198 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Grace window granted immediately after OS wake/resume so network, TLS,
+/// and async pump tasks can resume cleanly without triggering a false
+/// `exit(2)` stall kill.
+pub const WAKE_GRACE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Thread-watchdog poll interval and awake-only stall threshold.
+const THREAD_WATCHDOG_POLL: Duration = Duration::from_secs(30);
+const THREAD_WATCHDOG_STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Monotonic **awake-only** clock excluding OS suspend/sleep time:
+/// * Windows: `QueryUnbiasedInterruptTime` (explicitly excludes sleep/Modern
+///   Standby, unlike `Instant::now()` / QPC which advances across sleep).
+/// * Linux: `CLOCK_MONOTONIC` (excludes suspend; compared against
+///   `CLOCK_BOOTTIME` for sleep-delta detection).
+/// * macOS: `CLOCK_UPTIME_RAW` (excludes sleep; compared against
+///   `SystemTime` / `CLOCK_MONOTONIC_RAW` for sleep-delta detection).
+pub fn awake_now() -> Duration {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
+        }
+        let mut ticks_100ns: u64 = 0;
+        // SAFETY: `ticks_100ns` is a valid writable `u64`.
+        if unsafe { QueryUnbiasedInterruptTime(&raw mut ticks_100ns) } != 0 {
+            let secs = ticks_100ns / 10_000_000;
+            let rem_100ns = (ticks_100ns % 10_000_000) as u32;
+            return Duration::new(secs, rem_100ns * 100);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    static FALLBACK_BASE: OnceLock<Instant> = OnceLock::new();
+    FALLBACK_BASE.get_or_init(Instant::now).elapsed()
+}
+
+/// Total elapsed clock INCLUDING OS suspend/sleep time (`CLOCK_BOOTTIME` on
+/// Linux; `SystemTime` elsewhere) used alongside [`awake_now`] to detect
+/// suspend jumps even before OS power callbacks arrive.
+fn total_clock_now() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// Pure verdict produced by [`ThreadWatchdogState::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadWatchdogVerdict {
+    Healthy,
+    WakeGrace,
+    ForceExit { awake_stuck_for: Duration },
+}
+
+/// Pure, clock-injectable state machine for [`spawn_thread_watchdog`].
+///
+/// Tracks awake-only progress (`awake_now`) so OS suspend/sleep time NEVER
+/// counts toward the 60 s deadlock budget, and grants [`WAKE_GRACE_WINDOW`]
+/// whenever the host resumes from sleep.
+#[derive(Debug, Clone)]
+pub(crate) struct ThreadWatchdogState {
+    last_heartbeat: u64,
+    last_progress_awake: Duration,
+    prev_awake: Duration,
+    prev_total: Duration,
+    last_wake_seq: u64,
+    grace_until_awake: Option<Duration>,
+    poll_interval: Duration,
+    stall_limit: Duration,
+    wake_grace: Duration,
+}
+
+impl ThreadWatchdogState {
+    pub(crate) fn new(
+        heartbeat: u64,
+        awake: Duration,
+        total: Duration,
+        wake_seq: u64,
+        poll_interval: Duration,
+        stall_limit: Duration,
+        wake_grace: Duration,
+    ) -> Self {
+        Self {
+            last_heartbeat: heartbeat,
+            last_progress_awake: awake,
+            prev_awake: awake,
+            prev_total: total,
+            last_wake_seq: wake_seq,
+            grace_until_awake: None,
+            poll_interval,
+            stall_limit,
+            wake_grace,
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        heartbeat: u64,
+        awake: Duration,
+        total: Duration,
+        wake_seq: u64,
+    ) -> ThreadWatchdogVerdict {
+        let awake_delta = awake.saturating_sub(self.prev_awake);
+        let total_delta = total.saturating_sub(self.prev_total);
+        self.prev_awake = awake;
+        self.prev_total = total;
+
+        let sleep_delta = total_delta.saturating_sub(awake_delta);
+        let wake_event = wake_seq != self.last_wake_seq;
+        self.last_wake_seq = wake_seq;
+
+        let suspend_jump = wake_event
+            || sleep_delta >= Duration::from_secs(5)
+            || awake_delta > self.poll_interval + SUSPEND_TOLERANCE;
+        if suspend_jump {
+            self.last_heartbeat = heartbeat;
+            self.last_progress_awake = awake;
+            self.grace_until_awake = Some(awake.saturating_add(self.wake_grace));
+            return ThreadWatchdogVerdict::WakeGrace;
+        }
+
+        if heartbeat != self.last_heartbeat {
+            self.last_heartbeat = heartbeat;
+            self.last_progress_awake = awake;
+            if self.grace_until_awake.is_some_and(|until| awake >= until) {
+                self.grace_until_awake = None;
+            }
+            return ThreadWatchdogVerdict::Healthy;
+        }
+
+        if let Some(until) = self.grace_until_awake {
+            if awake < until {
+                // Keep resetting progress anchor across the wake grace window
+                // so a 60 s deadlock budget begins AFTER grace ends.
+                self.last_progress_awake = awake;
+                return ThreadWatchdogVerdict::WakeGrace;
+            }
+            self.grace_until_awake = None;
+            self.last_progress_awake = awake;
+            return ThreadWatchdogVerdict::Healthy;
+        }
+
+        let awake_stuck_for = awake.saturating_sub(self.last_progress_awake);
+        if awake_stuck_for > self.stall_limit {
+            ThreadWatchdogVerdict::ForceExit { awake_stuck_for }
+        } else {
+            ThreadWatchdogVerdict::Healthy
+        }
+    }
+}
 
 /// Default scan cadence. Cheap enough to run every 5 s without
 /// noticeable CPU; granular enough that a 90 s stall surfaces
@@ -455,33 +646,65 @@ pub(crate) async fn run_with_intervals(
     scan_interval: Duration,
     suspend_tolerance: Duration,
 ) {
+    let mut wake_rx = crate::sleep_notice::subscribe_wake();
     let mut prev = Instant::now();
+    let mut prev_awake = awake_now();
+    let mut prev_total = total_clock_now();
+    let mut grace_until_awake: Option<Duration> = None;
     loop {
         if *shutdown.borrow() {
             return;
         }
+        let mut woke_signal = false;
         tokio::select! {
             _ = tokio::time::sleep(scan_interval) => {},
             _ = shutdown.changed() => {
                 if *shutdown.borrow() { return; }
             },
+            res = wake_rx.changed() => {
+                if res.is_ok() {
+                    woke_signal = true;
+                }
+            },
         }
         let now = Instant::now();
+        let cur_awake = awake_now();
+        let cur_total = total_clock_now();
         // Bump our own heartbeat first so the std::thread watchdog-
         // of-watchdog doesn't flag us mid-iteration on a slow host.
         wd.own_heartbeat.fetch_add(1, Ordering::Release);
 
         let actual = now.saturating_duration_since(prev);
-        if actual > scan_interval + suspend_tolerance {
+        let awake_delta = cur_awake.saturating_sub(prev_awake);
+        let total_delta = cur_total.saturating_sub(prev_total);
+        let sleep_delta = total_delta.saturating_sub(awake_delta);
+        prev = now;
+        prev_awake = cur_awake;
+        prev_total = cur_total;
+
+        if woke_signal
+            || sleep_delta >= Duration::from_secs(5)
+            || actual > scan_interval + suspend_tolerance
+        {
             tracing::warn!(
                 lag_secs = actual.as_secs(),
-                "watchdog detected wall-clock jump (suspend/resume); resetting pump heartbeats"
+                sleep_delta_secs = sleep_delta.as_secs(),
+                woke_signal,
+                grace_secs = WAKE_GRACE_WINDOW.as_secs(),
+                "watchdog detected OS sleep/resume; resetting pump heartbeats and opening wake grace"
             );
             wd.reset_all(now);
-            prev = now;
+            grace_until_awake = Some(cur_awake.saturating_add(WAKE_GRACE_WINDOW));
             continue;
         }
-        prev = now;
+
+        if let Some(until) = grace_until_awake {
+            if cur_awake < until {
+                wd.reset_all(now);
+                continue;
+            }
+            grace_until_awake = None;
+        }
 
         let stalled = wd.scan_at(now);
         if !stalled.is_empty() && !on_stall(&stalled) {
@@ -491,9 +714,11 @@ pub(crate) async fn run_with_intervals(
 }
 
 /// Spawn the watchdog-of-watchdog on a dedicated `std::thread`.
-/// Force-exits the process if the async watchdog's heartbeat
-/// counter has not moved in >60 s — catches the case where the
-/// tokio runtime itself is deadlocked.
+/// Force-exits the process if the async watchdog's heartbeat counter has not
+/// moved for >60 s of **AWAKE** time (excluding OS suspend via Windows
+/// `QueryUnbiasedInterruptTime` / Linux `CLOCK_MONOTONIC` / macOS
+/// `CLOCK_UPTIME_RAW`, plus [`WAKE_GRACE_WINDOW`] after wake) — catches a
+/// genuine tokio runtime deadlock without false-killing laptops on wake.
 pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
     let _ = std::thread::Builder::new()
         .name("meshharbord-watchdog-of-watchdog".into())
@@ -501,19 +726,25 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
             // Spawned now, so a trip below allocates nothing on this thread.
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             crate::thread_dump::prepare();
-            let mut prev_count = wd.own_heartbeat();
-            let mut prev_at = Instant::now();
+            let mut state = ThreadWatchdogState::new(
+                wd.own_heartbeat(),
+                awake_now(),
+                total_clock_now(),
+                crate::sleep_notice::wake_count(),
+                THREAD_WATCHDOG_POLL,
+                THREAD_WATCHDOG_STALL_LIMIT,
+                WAKE_GRACE_WINDOW,
+            );
             loop {
-                std::thread::sleep(Duration::from_secs(30));
-                let now_count = wd.own_heartbeat();
-                let now_at = Instant::now();
-                if now_count != prev_count {
-                    prev_count = now_count;
-                    prev_at = now_at;
-                    continue;
-                }
-                let stuck_for = now_at.saturating_duration_since(prev_at);
-                if stuck_for > Duration::from_secs(60) {
+                std::thread::sleep(THREAD_WATCHDOG_POLL);
+                let verdict = state.step(
+                    wd.own_heartbeat(),
+                    awake_now(),
+                    total_clock_now(),
+                    crate::sleep_notice::wake_count(),
+                );
+                if let ThreadWatchdogVerdict::ForceExit { awake_stuck_for } = verdict {
+                    let _ = awake_stuck_for;
                     // FR-97 P6e (#1538) — never `eprintln!` here: on a failing
                     // stderr it panics, this thread dies, and the exit below,
                     // the last line of defense, never happens.
@@ -522,13 +753,13 @@ pub fn spawn_thread_watchdog(wd: Arc<Watchdog>) {
                     // that lock, and this exit must not wait on it.
                     #[cfg(any(target_os = "linux", target_os = "windows"))]
                     crate::thread_dump::raw_stderr(
-                        b"watchdog-of-watchdog: async watchdog has not heartbeat in over 60s; forcing exit(2)\n",
+                        b"watchdog-of-watchdog: async watchdog has not heartbeat in over 60s awake; forcing exit(2)\n",
                     );
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     crate::logging::say_on_stderr(format_args!(
-                        "watchdog-of-watchdog: async watchdog has not heartbeat in {:?}; \
+                        "watchdog-of-watchdog: async watchdog has not heartbeat in {:?} awake; \
                          forcing exit({STALL_EXIT_CODE})",
-                        stuck_for
+                        awake_stuck_for
                     ));
                     // Every thread's state and stack, so the trip carries its
                     // own cause. Bounded: the exit below happens regardless.
@@ -1275,5 +1506,89 @@ mod tests {
         let summary = stall_summary(&stalled, |n| wd.stage_of(n));
         assert!(summary.starts_with("signaling="), "{summary}");
         assert!(summary.ends_with("s@device_end"), "{summary}");
+    }
+
+    #[test]
+    fn thread_watchdog_survives_long_sleep_wake_without_false_exit() {
+        let mut st = ThreadWatchdogState::new(
+            10,
+            Duration::from_secs(1_000),
+            Duration::from_secs(1_000),
+            0,
+            THREAD_WATCHDOG_POLL,
+            THREAD_WATCHDOG_STALL_LIMIT,
+            WAKE_GRACE_WINDOW,
+        );
+        // Simulate a 4-hour laptop sleep (14,400 s total jump, 1 s awake):
+        // heartbeat hasn't ticked yet on the first wake instant -> MUST grant
+        // WakeGrace, NEVER ForceExit!
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_001),
+                Duration::from_secs(15_401),
+                0
+            ),
+            ThreadWatchdogVerdict::WakeGrace
+        );
+        // Inside 30 s wake grace with no heartbeat yet: still WakeGrace!
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_020),
+                Duration::from_secs(15_420),
+                0
+            ),
+            ThreadWatchdogVerdict::WakeGrace
+        );
+        // Explicit wake event from OS monitor also grants WakeGrace even if
+        // total clock didn't jump (e.g., short Modern Standby sleep).
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_025),
+                Duration::from_secs(15_425),
+                1
+            ),
+            ThreadWatchdogVerdict::WakeGrace
+        );
+        // Grace expires at 1_055 -> healthy transition starts fresh 60 s budget.
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_060),
+                Duration::from_secs(15_460),
+                1
+            ),
+            ThreadWatchdogVerdict::Healthy
+        );
+        // Real AWAKE deadlock (no heartbeat for 61 s awake, no sleep): ForceExit!
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_090),
+                Duration::from_secs(15_490),
+                1
+            ),
+            ThreadWatchdogVerdict::Healthy
+        );
+        assert_eq!(
+            st.step(
+                10,
+                Duration::from_secs(1_121),
+                Duration::from_secs(15_521),
+                1
+            ),
+            ThreadWatchdogVerdict::ForceExit {
+                awake_stuck_for: Duration::from_secs(61)
+            }
+        );
+    }
+
+    #[test]
+    fn awake_now_is_monotonic() {
+        let a = awake_now();
+        let b = awake_now();
+        assert!(b >= a, "awake clock must not go backwards: {a:?} -> {b:?}");
     }
 }

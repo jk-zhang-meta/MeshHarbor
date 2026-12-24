@@ -17,6 +17,8 @@
 //! - Independently enforces wall+monotonic deadline, detach TTL, and 10 min
 //!   orphan TTL (fails closed if the daemon disappears or is downgraded).
 
+pub mod introspect;
+
 #[cfg(feature = "ssh-server")]
 use std::ffi::OsStr;
 #[cfg(feature = "ssh-server")]
@@ -31,14 +33,25 @@ use meshharbor_node_core::pty_resume::{
     DEFAULT_RING_BYTES, ExitStatusInfo, IPC_VERSION, MAX_DATA_CHUNK, NoticeKind, PersistStatus,
     RefuseReason, ReplayKind, RunAsDescriptor, STREAM_STDIN, STREAM_STDOUT, SessionDescriptor,
     SignalKind, TerminateReason, clamp_dims,
-    frame::WireFrame,
+    frame::{WireFrame, read_raw_frame, write_raw_frame},
     ipc::{
         AttachStartFrame, HostHelloFrame, HostState, IpcFrame, SpawnErrorFrame, SpawnSpec,
         SpawnedFrame,
     },
     now_unix_ms,
     proof::{verify_server_proof, write_private_file},
-    seq::{ByteRing, C2sHostDedup, VtScreenTracker},
+    seq::ByteRing,
+    v2::{
+        terminal::{
+            CoalescedOutput, OutputFloodCoalescer, ShellIntegrationState, TerminalEngine,
+            VtV2TerminalEngine, suppress_osc52_in_replay,
+        },
+        types::{AttachRole, PersistenceClass, SessionTtl},
+    },
+};
+#[cfg(feature = "ssh-server")]
+use meshharbor_remote_control::stream_v2::{
+    AttachmentEpoch, AttachmentFence, CandidateAction, FenceError, StreamRole,
 };
 #[cfg(feature = "ssh-server")]
 use serde::{Deserialize, Serialize};
@@ -55,8 +68,113 @@ pub const SUBCOMMAND: &str = "ssh-pty-host";
 /// IPC capability ceiling advertised by this host in `HostHelloFrame::ipc_max`:
 /// - `1`: legacy FR-141 host (no `0x16 ResizePx` handler).
 /// - `2`: supports `0x16 ResizePx`.
+/// - `3`: SSH v2 host (AttachRole/AttachmentFence, VtV2TerminalEngine, zero-dotfile
+///        introspection, non-attaching QueryState/Peek/Tail/Signal/SetTtl, flood coalescing).
 #[cfg(feature = "ssh-server")]
 pub(crate) const HOST_IPC_MAX_RESIZE_PX: u16 = 2;
+#[cfg(feature = "ssh-server")]
+pub(crate) const HOST_IPC_MAX_V2: u16 = 3;
+
+/// V2 daemon ↔ `ssh-pty-host` IPC extension frame tags (`0x90..=0x9F`, disjoint
+/// from frozen `0x00`, wire `0x01..=0x50`, and v1 IPC `0x81..=0x88`).
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_V2_ATTACH_START: u8 = 0x90;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_V2_QUERY_STATE: u8 = 0x91;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_V2_STATE_RESP: u8 = 0x92;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_V2_META_PUSH: u8 = 0x93;
+#[cfg(feature = "ssh-server")]
+pub(crate) const IPC_V2_ATTACHED: u8 = 0x94;
+
+/// V2 attach handshake frame forwarded from daemon to `ssh-pty-host`.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachStartV2 {
+    pub role: AttachRole,
+    pub epoch: u64,
+    pub candidate_id: [u8; 16],
+    pub last_rx: u64,
+    pub c2s_next_client: u64,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub xpixel: u16,
+    #[serde(default)]
+    pub ypixel: u16,
+    pub snapshot_allowed: bool,
+    pub server_proof: [u8; 32],
+}
+
+/// V2 attached reply emitted by `ssh-pty-host` with absolute stream cursor.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedV2Host {
+    pub server_proof: [u8; 32],
+    pub replay: ReplayKind,
+    /// Exact absolute stream offset at which replayed bytes (or snapshot) begin.
+    pub replay_base_seq: u64,
+    /// Current head byte offset on the host ring.
+    pub s2c_head: u64,
+    pub gap_bytes: u64,
+    /// Strictly `written_offset` (bytes actually written to the PTY fd/pipe).
+    pub c2s_acked: u64,
+    pub epoch: u64,
+    pub role: AttachRole,
+}
+
+/// Non-attaching management queries sent from daemon to `ssh-pty-host`.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostQueryV2 {
+    QueryMeta,
+    Peek { lines: usize },
+    Tail { lines: usize },
+    SendSignal { signal: SignalKind },
+    DetachController,
+    UpdateTtl {
+        ttl: SessionTtl,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<u64>,
+    },
+}
+
+/// Live state / introspection snapshot returned by `IPC_V2_STATE_RESP` and
+/// unsolicited `IPC_V2_META_PUSH` updates.
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStateRespV2 {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_integration: Option<ShellIntegrationState>,
+    pub meta_revision: u64,
+    pub s2c_head: u64,
+    pub c2s_acked: u64,
+    pub attached_clients: u32,
+    pub watcher_clients: u32,
+    pub alt_screen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    pub state: HostState,
+    pub persistence: PersistenceClass,
+    pub ttl: SessionTtl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
 
 /// Bootstrap metadata written by `ssh_persist` to an owner-only temp file and
 /// unlinked immediately by the host on startup.
@@ -84,6 +202,16 @@ pub struct HostBootstrapMeta {
     /// Optional sessions directory override for `.pipe` marker cleanup on Windows.
     #[serde(default)]
     pub sessions_dir: Option<PathBuf>,
+    /// SSH v2 detached/orphan TTL policy (`7d` default, or `forever`).
+    #[serde(default)]
+    pub v2_ttl: Option<SessionTtl>,
+    /// Optional explicit finite expiry timestamp (Unix ms); `None` for `Forever`.
+    #[serde(default)]
+    pub v2_expires_at_ms: Option<u64>,
+    /// Explicit Windows `CREATE_BREAKAWAY_FROM_JOB` outcome reported by spawner.
+    /// `Some(false)` forces honest degraded persistence reporting!
+    #[serde(default)]
+    pub windows_breakaway_ok: Option<bool>,
 }
 
 /// Returns `true` when invoked as `<exe> ssh-pty-host ...`.
@@ -102,10 +230,10 @@ pub fn exit_if_requested() {
         return;
     }
 
-    // 1. Parse `--meta-file <path>` BEFORE closing fds or creating runtime.
-    let meta_path = match parse_meta_file_arg() {
-        Some(p) => p,
-        None => std::process::exit(2),
+    // 1. Parse `--meta-file <path>` and optional `--breakaway-degraded` BEFORE closing fds.
+    let (meta_path, breakaway_degraded) = match parse_host_args() {
+        (Some(p), deg) => (p, deg),
+        (None, _) => std::process::exit(2),
     };
 
     // 2. Read & immediately remove bootstrap metadata file.
@@ -116,7 +244,7 @@ pub fn exit_if_requested() {
         }
         Err(_) => std::process::exit(3),
     };
-    let meta: HostBootstrapMeta = match serde_json::from_slice(&meta_bytes) {
+    let mut meta: HostBootstrapMeta = match serde_json::from_slice(&meta_bytes) {
         Ok(m) => {
             meta_bytes.zeroize();
             m
@@ -126,6 +254,9 @@ pub fn exit_if_requested() {
             std::process::exit(4);
         }
     };
+    if breakaway_degraded {
+        meta.windows_breakaway_ok = Some(false);
+    }
 
     // 3. Close every inherited fd >= 3, detach stdio to /dev/null, harden dumpable.
     harden_process_before_runtime();
@@ -144,14 +275,18 @@ pub fn exit_if_requested() {
 }
 
 #[cfg(feature = "ssh-server")]
-fn parse_meta_file_arg() -> Option<PathBuf> {
+fn parse_host_args() -> (Option<PathBuf>, bool) {
     let mut it = std::env::args_os().skip(2);
+    let mut meta_file = None;
+    let mut breakaway_degraded = false;
     while let Some(arg) = it.next() {
         if arg == OsStr::new("--meta-file") {
-            return it.next().map(PathBuf::from);
+            meta_file = it.next().map(PathBuf::from);
+        } else if arg == OsStr::new("--breakaway-degraded") {
+            breakaway_degraded = true;
         }
     }
-    None
+    (meta_file, breakaway_degraded)
 }
 
 #[cfg(feature = "ssh-server")]
@@ -234,36 +369,153 @@ fn close_inherited_fds_from(first_fd: i32) {
     }
 }
 
+/// Truthful persistence reporting for Windows job-breakaway outcomes.
+///
+/// NEVER reports `PersistStatus::survives()` when `CREATE_BREAKAWAY_FROM_JOB`
+/// failed and fell back to spawning inside the daemon's job object!
+#[cfg(feature = "ssh-server")]
+pub(crate) fn measure_windows_persist_honesty(
+    breakaway_ok: bool,
+) -> (PersistStatus, PersistenceClass) {
+    if breakaway_ok {
+        (
+            PersistStatus::survives(),
+            PersistenceClass::SurvivesDaemonRestart,
+        )
+    } else {
+        let reason = "windows_job_breakaway_failed".to_string();
+        (
+            PersistStatus::degraded(reason.clone()),
+            PersistenceClass::SurvivesNetworkOnly { reason },
+        )
+    }
+}
+
 /// Measure actual OS restart-survival isolation from inside the host process.
 #[cfg(feature = "ssh-server")]
-fn measure_persist_status(scope_unit: Option<&str>) -> PersistStatus {
+fn measure_persist_status(
+    scope_unit: Option<&str>,
+    windows_breakaway_ok: Option<bool>,
+) -> (PersistStatus, PersistenceClass) {
+    let _ = windows_breakaway_ok;
     #[cfg(target_os = "linux")]
     {
         if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
-            return PersistStatus::degraded("container");
+            return (
+                PersistStatus::degraded("container"),
+                PersistenceClass::SurvivesNetworkOnly {
+                    reason: "container".into(),
+                },
+            );
         }
         if let Some(unit) = scope_unit {
             if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup")
                 && cg.contains(unit)
             {
-                return PersistStatus::survives();
+                return (
+                    PersistStatus::survives(),
+                    PersistenceClass::SurvivesDaemonRestart,
+                );
             }
-            return PersistStatus::degraded("cgroup_escape_unverified");
+            return (
+                PersistStatus::degraded("cgroup_escape_unverified"),
+                PersistenceClass::SurvivesNetworkOnly {
+                    reason: "cgroup_escape_unverified".into(),
+                },
+            );
         }
         if !Path::new("/run/systemd/system").exists() {
-            return PersistStatus::survives();
+            return (
+                PersistStatus::survives(),
+                PersistenceClass::SurvivesDaemonRestart,
+            );
         }
-        PersistStatus::degraded("systemd_same_cgroup")
+        (
+            PersistStatus::degraded("systemd_same_cgroup"),
+            PersistenceClass::SurvivesNetworkOnly {
+                reason: "systemd_same_cgroup".into(),
+            },
+        )
     }
     #[cfg(target_os = "macos")]
     {
         let _ = scope_unit;
-        PersistStatus::survives()
+        (
+            PersistStatus::survives(),
+            PersistenceClass::SurvivesDaemonRestart,
+        )
     }
     #[cfg(windows)]
     {
         let _ = scope_unit;
-        PersistStatus::survives()
+        // Require explicit breakaway confirmation (`Some(true)` or default `None`
+        // only when caller did not hit breakaway fallback); `Some(false)` ALWAYS
+        // reports degraded honestly!
+        measure_windows_persist_honesty(windows_breakaway_ok.unwrap_or(true))
+    }
+}
+
+/// Exact post-write c2s byte tracker eliminating the `accepted` vs `written` race.
+///
+/// - `written_offset` advances ONLY after `PtyHandle::write_all` succeeds.
+/// - `in_flight_end` tracks bytes currently queued toward the PTY writer so
+///   duplicate frames in-flight are not double-written, while a writer failure
+///   rolls `in_flight_end` back to `written_offset` so the client's retransmit
+///   starting at `c2s_acked == written_offset` is accepted cleanly!
+#[cfg(feature = "ssh-server")]
+#[derive(Debug, Default, Clone)]
+pub(crate) struct C2sWriteTracker {
+    written_offset: u64,
+    in_flight_end: u64,
+}
+
+#[cfg(feature = "ssh-server")]
+impl C2sWriteTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            written_offset: 0,
+            in_flight_end: 0,
+        }
+    }
+
+    pub(crate) fn written_offset(&self) -> u64 {
+        self.written_offset
+    }
+
+    pub(crate) fn in_flight_end(&self) -> u64 {
+        self.in_flight_end
+    }
+
+    /// Accept contiguous fresh bytes starting at or before `in_flight_end`
+    /// without advancing `written_offset` until `confirm_written` runs!
+    pub(crate) fn queue_fresh<'a>(&mut self, seq: u64, data: &'a [u8]) -> (&'a [u8], u64) {
+        if data.is_empty() || seq > self.in_flight_end {
+            return (&[], self.in_flight_end);
+        }
+        let end = seq.saturating_add(data.len() as u64);
+        if end <= self.in_flight_end {
+            return (&[], self.in_flight_end);
+        }
+        let skip = (self.in_flight_end - seq) as usize;
+        let fresh = &data[skip..];
+        self.in_flight_end = end;
+        (fresh, end)
+    }
+
+    /// Commit `written_offset` ONLY AFTER bytes have been actually written to PTY.
+    pub(crate) fn confirm_written(&mut self, upto: u64) -> u64 {
+        let clamped = upto.min(self.in_flight_end);
+        if clamped > self.written_offset {
+            self.written_offset = clamped;
+        }
+        self.written_offset
+    }
+
+    /// Roll back unconfirmed in-flight bytes if the PTY write failed before
+    /// completing so a subsequent client retransmit from `written_offset` is NOT
+    /// silently discarded!
+    pub(crate) fn rollback_unwritten(&mut self) {
+        self.in_flight_end = self.written_offset;
     }
 }
 
@@ -301,6 +553,10 @@ struct ConnAuthState {
 struct ConnHandle {
     tx: mpsc::Sender<OutboundIpc>,
     reader_cancel: tokio_util::sync::CancellationToken,
+    /// Set to `true` once this IPC connection opts into v2 frames (`0x90..=0x94`).
+    /// Prevents sending unknown `IPC_V2_META_PUSH` (`0x93`) frames to legacy v1
+    /// `IpcFrame::read_from` callers!
+    v2_capable: bool,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -308,14 +564,17 @@ enum InternalEvent {
     PtyOutput(Vec<u8>),
     PtyExited(ExitStatusInfo),
     StdinAck { conn_id: u64, upto: u64 },
+    StdinWriteFailed { conn_id: u64 },
     StdinWriterClosed,
     ConnDropped(u64),
     ClientFrame { conn_id: u64, frame: IpcFrame },
+    ClientRaw { conn_id: u64, frame_type: u8, body: Vec<u8> },
 }
 
 #[cfg(feature = "ssh-server")]
 enum OutboundIpc {
     Frame(IpcFrame),
+    Raw(u8, Vec<u8>),
     Flush(tokio::sync::oneshot::Sender<bool>),
 }
 
@@ -326,14 +585,16 @@ struct HostCore {
     seal: [u8; 32],
     resume_secret: Option<Zeroizing<[u8; 32]>>,
     persist: PersistStatus,
+    persistence: PersistenceClass,
     scope_unit: Option<String>,
     job_name: Option<String>,
     state: HostState,
     termination_phase: TerminationPhase,
     ring: ByteRing,
-    vt: VtScreenTracker,
-    dedup: C2sHostDedup,
-    /// Highest contiguous c2s byte offset accepted into host dedup / queued toward PTY.
+    vt: VtV2TerminalEngine,
+    flood_coalescer: OutputFloodCoalescer,
+    c2s: C2sWriteTracker,
+    /// Highest contiguous c2s byte offset accepted into host tracker / spillover.
     received_offset: u64,
     /// Highest c2s byte offset handed to the PTY writer task.
     queued_offset: u64,
@@ -347,8 +608,7 @@ struct HostCore {
     /// PTY stdin buffers NEVER stall `Terminate` or deadline ticks!
     stdin_tx: Option<mpsc::Sender<StdinOp>>,
     /// Spillover queue when `stdin_tx` is momentarily full: prevents silently
-    /// dropping an in-order input chunk (which would leave a permanent hole in
-    /// `C2sHostDedup` and freeze all subsequent typing).
+    /// dropping an in-order input chunk.
     pending_stdin: std::collections::VecDeque<(u64, u64, Vec<u8>)>,
     sig_tx: Option<mpsc::Sender<SignalKind>>,
     pty_kill_tx: Option<tokio::sync::oneshot::Sender<u32>>,
@@ -358,26 +618,42 @@ struct HostCore {
     /// know with certainty whether a child process was ever created.
     child_ever_spawned: bool,
     exit_status: Option<ExitStatusInfo>,
-    /// Active attached daemon IPC connection (at most ONE client attached).
-    active_attach: Option<(u64, mpsc::Sender<OutboundIpc>)>,
+    /// Monotonic attachment fence preventing stale epochs & make-before-break self-supersession.
+    fence: AttachmentFence,
+    /// Active attached controller IPC connection `(conn_id, candidate_id, tx)`.
+    active_attach: Option<(u64, [u8; 16], mpsc::Sender<OutboundIpc>)>,
+    /// Read-only watcher connections (`AttachRole::Watch`) — never renew writer lease or reset detach TTL.
+    watchers: std::collections::HashMap<u64, mpsc::Sender<OutboundIpc>>,
     /// All currently open daemon IPC control/attach connections.
     conns: std::collections::HashMap<u64, ConnHandle>,
     /// Per-connection attach nonces & pixel geometry received before `AttachStart`.
     conn_auth: std::collections::HashMap<u64, ConnAuthState>,
-    /// When the last client detached (for snapshot offline duration + detach TTL).
+    /// When the last controller detached (for snapshot offline duration + detach TTL).
     detached_since: Option<Instant>,
-    /// When the last daemon connection dropped (for fail-closed 10 min orphan TTL).
+    /// When the last daemon connection dropped (for orphan TTL inheriting remaining detach TTL).
     orphan_since: Option<Instant>,
     /// When the child process exited (for exit linger TTL).
     exited_since: Option<Instant>,
     /// Client requested `WireFrame::Terminate`; exit host right after delivering `Exited`.
     terminating_for_client: bool,
     terminating_deadline: Option<Instant>,
-    /// Monotonic deadline mirroring wall-clock `descriptor.deadline_ms`.
-    deadline_at: Instant,
+    /// SSH v2 session TTL policy (`7d` default, or `forever`).
+    ttl: SessionTtl,
+    /// Absolute expiry timestamp in Unix ms (`None` when `ttl == SessionTtl::Forever`).
+    expires_at_ms: Option<u64>,
+    /// Monotonic deadline (`None` when `ttl == SessionTtl::Forever`).
+    deadline_at: Option<Instant>,
     deadline_warned: bool,
-    detach_ttl: Duration,
-    orphan_ttl: Duration,
+    /// Effective detached TTL (`None` when `Forever`).
+    detach_ttl: Option<Duration>,
+    /// Effective orphan TTL inheriting remaining detached TTL (`None` when `Forever`).
+    orphan_ttl: Option<Duration>,
+    /// Cached zero-dotfile OS + OSC metadata & monotonic revision.
+    cached_cwd: Option<String>,
+    cached_fg_process: Option<String>,
+    cached_fg_cmdline: Option<String>,
+    cached_title: Option<String>,
+    meta_revision: u64,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -388,12 +664,37 @@ impl HostCore {
         let resume_secret = meta.resume_secret.take().map(Zeroizing::new);
         meta.resume_secret.zeroize();
         let now_ms = now_unix_ms();
-        let rem_deadline_ms = descriptor.deadline_ms.saturating_sub(now_ms);
-        let max_ms = meshharbor_remote_control::models::ssh_limits::MAX_SESSION_SECS * 1000;
-        let deadline_dur = Duration::from_millis(rem_deadline_ms.min(max_ms));
-        let detach_ttl = Duration::from_millis(descriptor.detach_ttl_ms.min(max_ms).max(10_000));
-        let orphan_ttl = Duration::from_millis(descriptor.orphan_ttl_ms.clamp(30_000, 3_600_000));
-        let persist = measure_persist_status(meta.scope_unit.as_deref());
+
+        // Resolve SSH v2 TTL (`7d` default or `forever`, NEVER clamped to 10-min orphan kill!).
+        let ttl = if let Some(v2_ttl) = meta.v2_ttl {
+            v2_ttl
+        } else if descriptor.deadline_ms == u64::MAX || descriptor.detach_ttl_ms == u64::MAX {
+            SessionTtl::Forever
+        } else {
+            let secs = (descriptor.detach_ttl_ms / 1000).max(10);
+            SessionTtl::DurationSecs(secs)
+        };
+
+        let expires_at_ms = match ttl {
+            SessionTtl::Forever => None,
+            SessionTtl::DurationSecs(secs) => meta.v2_expires_at_ms.or_else(|| {
+                if meta.v2_ttl.is_some() {
+                    Some(now_ms.saturating_add(secs.saturating_mul(1000)))
+                } else if descriptor.deadline_ms > now_ms && descriptor.deadline_ms < u64::MAX {
+                    Some(descriptor.deadline_ms)
+                } else {
+                    Some(now_ms.saturating_add(secs.saturating_mul(1000)))
+                }
+            }),
+        };
+
+        let detach_ttl = ttl.to_ms().map(Duration::from_millis);
+        let remaining_detach_ms = SessionTtl::remaining_detach_ttl_ms(expires_at_ms, now_ms);
+        let orphan_ttl = SessionTtl::orphan_ttl_ms(remaining_detach_ms).map(Duration::from_millis);
+        let deadline_at = remaining_detach_ms.map(|rem| Instant::now() + Duration::from_millis(rem));
+
+        let (persist, persistence) =
+            measure_persist_status(meta.scope_unit.as_deref(), meta.windows_breakaway_ok);
         // Only advertise `scope_unit` when we verified our own process actually
         // landed inside that systemd scope cgroup. If `systemd-run` failed and
         // fell back to `setsid`, clear `scope_unit` so the daemon never relies
@@ -410,13 +711,15 @@ impl HostCore {
             seal: meta.seal,
             resume_secret,
             persist,
+            persistence,
             scope_unit: effective_scope_unit,
             job_name: meta.job_name,
             state: HostState::AwaitingSpawn,
             termination_phase: TerminationPhase::Running,
             ring: ByteRing::new(DEFAULT_RING_BYTES),
-            vt: VtScreenTracker::new(80, 24, 1000),
-            dedup: C2sHostDedup::new(),
+            vt: VtV2TerminalEngine::new(80, 24, 1000),
+            flood_coalescer: OutputFloodCoalescer::default_30hz(),
+            c2s: C2sWriteTracker::new(),
             received_offset: 0,
             queued_offset: 0,
             written_offset: 0,
@@ -431,7 +734,9 @@ impl HostCore {
             child_pid: None,
             child_ever_spawned: false,
             exit_status: None,
+            fence: AttachmentFence::new(),
             active_attach: None,
+            watchers: std::collections::HashMap::new(),
             conns: std::collections::HashMap::new(),
             conn_auth: std::collections::HashMap::new(),
             detached_since: Some(Instant::now()),
@@ -439,23 +744,30 @@ impl HostCore {
             exited_since: None,
             terminating_for_client: false,
             terminating_deadline: None,
-            deadline_at: Instant::now() + deadline_dur,
+            ttl,
+            expires_at_ms,
+            deadline_at,
             deadline_warned: false,
             detach_ttl,
             orphan_ttl,
+            cached_cwd: None,
+            cached_fg_process: None,
+            cached_fg_cmdline: None,
+            cached_title: None,
+            meta_revision: 1,
         })
     }
 
     fn make_hello(&self) -> IpcFrame {
         IpcFrame::HostHello(HostHelloFrame {
             ipc_min: IPC_VERSION,
-            ipc_max: HOST_IPC_MAX_RESIZE_PX,
+            ipc_max: HOST_IPC_MAX_V2,
             build: env!("CARGO_PKG_VERSION").to_string(),
             descriptor_json: self.descriptor_json.clone(),
             seal: self.seal,
             state: self.state,
             s2c_head: self.ring.head_offset(),
-            c2s_next: self.written_offset,
+            c2s_next: self.c2s.written_offset(),
             attached: self.active_attach.is_some(),
             child_pid: self.child_pid,
             exit_status: self.exit_status.clone(),
@@ -479,32 +791,116 @@ impl HostCore {
         }
     }
 
+    fn send_raw_to_conn(&self, conn_id: u64, frame_type: u8, body: Vec<u8>) {
+        if let Some(ch) = self.conns.get(&conn_id) {
+            let _ = ch.tx.try_send(OutboundIpc::Raw(frame_type, body));
+        }
+    }
+
     fn disconnect_conn(&mut self, conn_id: u64) {
         self.conn_auth.remove(&conn_id);
+        self.watchers.remove(&conn_id);
         if let Some(ch) = self.conns.remove(&conn_id) {
             ch.reader_cancel.cancel();
         }
         if self.conns.is_empty() {
-            self.orphan_since = Some(Instant::now());
+            self.enter_orphan_state();
         }
     }
 
-    /// Send to the active viewer; if its channel is saturated or closed, drop
-    /// that lagging attachment cleanly and cancel its IPC reader half so it
-    /// reconnects and replays losslessly from `last_rx`.
+    fn enter_detached_state(&mut self) {
+        let now_ms = now_unix_ms();
+        self.detached_since = Some(Instant::now());
+        self.expires_at_ms = self.ttl.to_ms().map(|ms| now_ms.saturating_add(ms));
+        self.detach_ttl = self.ttl.to_ms().map(Duration::from_millis);
+        self.deadline_at = self.detach_ttl.map(|d| Instant::now() + d);
+        if self.conns.is_empty() {
+            self.enter_orphan_state();
+        }
+    }
+
+    fn enter_orphan_state(&mut self) {
+        let now_ms = now_unix_ms();
+        self.orphan_since = Some(Instant::now());
+        // **Invariant**: Orphaned PTY host inherits remaining detached TTL
+        // (`7d` default or `None` for `forever`) — never a hidden 10-min kill!
+        let rem_ms = SessionTtl::remaining_detach_ttl_ms(self.expires_at_ms, now_ms)
+            .or_else(|| self.ttl.to_ms());
+        self.orphan_ttl = SessionTtl::orphan_ttl_ms(rem_ms).map(Duration::from_millis);
+    }
+
+    /// Send a wire frame to the active controller AND all read-only watchers.
+    /// Saturated watchers are dropped cleanly without affecting the controller;
+    /// saturated controller queues drop cleanly so the client replays from `last_rx`.
     fn send_to_active(&mut self, frame: IpcFrame) {
-        if let Some((conn_id, tx)) = &self.active_attach
-            && tx.try_send(OutboundIpc::Frame(frame)).is_err()
+        if let Some((conn_id, cand_id, tx)) = &self.active_attach
+            && tx.try_send(OutboundIpc::Frame(frame.clone())).is_err()
         {
             let cid = *conn_id;
+            let cand = *cand_id;
             self.active_attach = None;
-            self.detached_since = Some(Instant::now());
+            self.fence.release_owner(cand);
+            self.enter_detached_state();
             self.disconnect_conn(cid);
         }
     }
 
+    fn broadcast_output_frame(&mut self, frame: IpcFrame) {
+        self.send_to_active(frame.clone());
+        let mut drop_watchers = Vec::new();
+        for (&wid, tx) in &self.watchers {
+            if tx.try_send(OutboundIpc::Frame(frame.clone())).is_err() {
+                drop_watchers.push(wid);
+            }
+        }
+        for wid in drop_watchers {
+            self.disconnect_conn(wid);
+        }
+    }
+
+    fn emit_coalesced(&mut self, out: CoalescedOutput) {
+        match out {
+            CoalescedOutput::Bytes {
+                start_seq, data, ..
+            } => {
+                if self.active_attach.is_none() && self.watchers.is_empty() {
+                    return;
+                }
+                let mut off = start_seq;
+                for chunk in data.chunks(MAX_DATA_CHUNK) {
+                    self.broadcast_output_frame(IpcFrame::Wire(WireFrame::Data {
+                        stream: STREAM_STDOUT,
+                        seq: off,
+                        bytes: chunk.to_vec(),
+                    }));
+                    off = off.saturating_add(chunk.len() as u64);
+                }
+            }
+            CoalescedOutput::SnapshotNeeded { end_seq, .. } => {
+                if self.active_attach.is_none() && self.watchers.is_empty() {
+                    return;
+                }
+                let max_snap_bytes =
+                    meshharbor_node_core::pty_resume::MAX_FRAME_BYTES.saturating_sub(1024);
+                if let Some(snap) = self.vt.snapshot(0, 0)
+                    && snap.len() <= max_snap_bytes
+                {
+                    let (cols, rows) = self.vt.size();
+                    let alt = self.vt.is_alternate_screen();
+                    self.broadcast_output_frame(IpcFrame::Wire(WireFrame::Snapshot {
+                        at_seq: end_seq,
+                        alt_screen: alt,
+                        cols,
+                        rows,
+                        bytes: snap,
+                    }));
+                }
+            }
+        }
+    }
+
     fn active_tx(&self) -> Option<mpsc::Sender<OutboundIpc>> {
-        self.active_attach.as_ref().map(|(_, tx)| tx.clone())
+        self.active_attach.as_ref().map(|(_, _, tx)| tx.clone())
     }
 
     fn conn_tx(&self, conn_id: u64) -> Option<mpsc::Sender<OutboundIpc>> {
@@ -514,7 +910,139 @@ impl HostCore {
     fn is_active_conn(&self, conn_id: u64) -> bool {
         self.active_attach
             .as_ref()
-            .is_some_and(|(id, _)| *id == conn_id)
+            .is_some_and(|(id, _, _)| *id == conn_id)
+    }
+
+    fn build_state_resp(&self, ok: bool, error: Option<String>, text: Option<String>) -> HostStateRespV2 {
+        let hints = self.vt.metadata_hints();
+        HostStateRespV2 {
+            ok,
+            error,
+            cwd: self.cached_cwd.clone().or(hints.cwd),
+            fg_process: self.cached_fg_process.clone(),
+            fg_cmdline: self.cached_fg_cmdline.clone(),
+            title: self.cached_title.clone().or(hints.title),
+            shell_integration: hints.shell_integration,
+            meta_revision: self.meta_revision,
+            s2c_head: self.ring.head_offset(),
+            c2s_acked: self.c2s.written_offset(),
+            attached_clients: u32::from(self.active_attach.is_some()),
+            watcher_clients: self.watchers.len() as u32,
+            alt_screen: self.vt.is_alternate_screen(),
+            child_pid: self.child_pid,
+            state: self.state,
+            persistence: self.persistence.clone(),
+            ttl: self.ttl,
+            expires_at_ms: self.expires_at_ms,
+            text,
+        }
+    }
+
+    /// Refresh zero-dotfile OS metadata + OSC hints; increments `meta_revision`
+    /// and returns `true` whenever any field changed.
+    fn refresh_metadata(&mut self) -> bool {
+        let os = self
+            .child_pid
+            .map(introspect::introspect_pty_child)
+            .unwrap_or_default();
+        let hints = self.vt.metadata_hints();
+        let (cwd, fg_process, fg_cmdline, title) = introspect::merge_metadata_with_osc(&os, &hints);
+        let changed = cwd != self.cached_cwd
+            || fg_process != self.cached_fg_process
+            || fg_cmdline != self.cached_fg_cmdline
+            || title != self.cached_title;
+        if changed {
+            self.cached_cwd = cwd;
+            self.cached_fg_process = fg_process;
+            self.cached_fg_cmdline = fg_cmdline;
+            self.cached_title = title;
+            self.meta_revision = self.meta_revision.saturating_add(1);
+        }
+        changed
+    }
+
+    fn broadcast_meta_push(&self) {
+        let resp = self.build_state_resp(true, None, None);
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            for ch in self.conns.values() {
+                if ch.v2_capable {
+                    let _ = ch
+                        .tx
+                        .try_send(OutboundIpc::Raw(IPC_V2_META_PUSH, body.clone()));
+                }
+            }
+        }
+    }
+
+    fn handle_query_v2(&mut self, conn_id: u64, query: HostQueryV2) {
+        let resp = match query {
+            HostQueryV2::QueryMeta => {
+                self.refresh_metadata();
+                self.build_state_resp(true, None, None)
+            }
+            HostQueryV2::Peek { lines } => {
+                self.refresh_metadata();
+                let max_lines = lines.clamp(1, 500);
+                let raw = self.vt.contents().unwrap_or_default();
+                let all: Vec<&str> = raw.lines().collect();
+                let start = all.len().saturating_sub(max_lines);
+                let text = all[start..].join("\n");
+                self.build_state_resp(true, None, Some(text))
+            }
+            HostQueryV2::Tail { lines } => {
+                self.refresh_metadata();
+                let max_lines = lines.clamp(1, 1000);
+                let raw_bytes = self
+                    .ring
+                    .read_from(self.ring.base_offset())
+                    .unwrap_or_default();
+                let clean = suppress_osc52_in_replay(&raw_bytes);
+                let lossy = String::from_utf8_lossy(&clean);
+                let all: Vec<&str> = lossy.lines().collect();
+                let start = all.len().saturating_sub(max_lines);
+                let text = all[start..].join("\n");
+                self.build_state_resp(true, None, Some(text))
+            }
+            HostQueryV2::SendSignal { signal } => {
+                if let Some(tx) = &self.sig_tx {
+                    let _ = tx.try_send(signal);
+                    self.build_state_resp(true, None, None)
+                } else {
+                    self.build_state_resp(false, Some("session process is not running".into()), None)
+                }
+            }
+            HostQueryV2::DetachController => {
+                if let Some((old_id, old_cand, old_tx)) = self.active_attach.take() {
+                    let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
+                        WireFrame::Notice(NoticeKind::Superseded),
+                    )));
+                    self.fence.release_owner(old_cand);
+                    self.enter_detached_state();
+                    self.disconnect_conn(old_id);
+                    self.meta_revision = self.meta_revision.saturating_add(1);
+                }
+                self.build_state_resp(true, None, None)
+            }
+            HostQueryV2::UpdateTtl { ttl, expires_at_ms } => {
+                let now_ms = now_unix_ms();
+                self.ttl = ttl;
+                self.expires_at_ms = match ttl {
+                    SessionTtl::Forever => None,
+                    SessionTtl::DurationSecs(secs) => {
+                        expires_at_ms.or_else(|| Some(now_ms.saturating_add(secs.saturating_mul(1000))))
+                    }
+                };
+                self.detach_ttl = ttl.to_ms().map(Duration::from_millis);
+                let rem_ms = SessionTtl::remaining_detach_ttl_ms(self.expires_at_ms, now_ms);
+                self.deadline_at = rem_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+                self.orphan_ttl = SessionTtl::orphan_ttl_ms(rem_ms).map(Duration::from_millis);
+                self.meta_revision = self.meta_revision.saturating_add(1);
+                self.build_state_resp(true, None, None)
+            }
+        };
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            self.send_raw_to_conn(conn_id, IPC_V2_STATE_RESP, body);
+        }
     }
 
     fn handle_spawn(&mut self, conn_id: u64, spec: SpawnSpec, ev_tx: &mpsc::Sender<InternalEvent>) {
@@ -582,6 +1110,7 @@ impl HostCore {
 
         // Dedicated non-blocking stdin writer task: writes to PTY slave without
         // ever stalling `HostCore` control/terminate/deadline processing!
+        // Only emits `StdinAck` AFTER `write_handle.write_all` actually succeeds!
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinOp>(256);
         self.stdin_tx = Some(stdin_tx);
         let ack_tx = ev_tx.clone();
@@ -590,6 +1119,9 @@ impl HostCore {
                 match op {
                     StdinOp::Data { conn_id: cid, upto, bytes } => {
                         if !bytes.is_empty() && write_handle.write_all(&bytes).await.is_err() {
+                            let _ = ack_tx
+                                .send(InternalEvent::StdinWriteFailed { conn_id: cid })
+                                .await;
                             break;
                         }
                         let _ = ack_tx
@@ -761,6 +1293,34 @@ impl HostCore {
     }
 
     fn handle_attach(&mut self, conn_id: u64, req: AttachStartFrame) {
+        let mut legacy_cand = [0xAAu8; 16];
+        legacy_cand[8..16].copy_from_slice(&conn_id.to_be_bytes());
+        let next_epoch = self.fence.current_epoch().next().value();
+        let auth_px = self.conn_auth.get(&conn_id).copied().unwrap_or_default();
+        self.handle_attach_inner(
+            conn_id,
+            AttachStartV2 {
+                role: AttachRole::Takeover,
+                epoch: next_epoch,
+                candidate_id: legacy_cand,
+                last_rx: req.last_rx,
+                c2s_next_client: req.c2s_next_client,
+                cols: req.cols,
+                rows: req.rows,
+                xpixel: auth_px.xpixel,
+                ypixel: auth_px.ypixel,
+                snapshot_allowed: req.snapshot_allowed,
+                server_proof: req.server_proof,
+            },
+            false,
+        );
+    }
+
+    fn handle_attach_v2(&mut self, conn_id: u64, req: AttachStartV2) {
+        self.handle_attach_inner(conn_id, req, true);
+    }
+
+    fn handle_attach_inner(&mut self, conn_id: u64, req: AttachStartV2, v2_reply: bool) {
         let Some(tx) = self.conn_tx(conn_id) else {
             return;
         };
@@ -790,21 +1350,87 @@ impl HostCore {
             return;
         }
 
-        // Preempt any prior active attachment cleanly (make-before-break!).
-        if let Some((old_id, old_tx)) = self.active_attach.take()
-            && old_id != conn_id
-        {
-            let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Notice(
-                NoticeKind::Superseded,
-            ))));
-        }
+        let stream_role = match req.role {
+            AttachRole::Controller => StreamRole::Active,
+            AttachRole::Watch => StreamRole::Watcher,
+            AttachRole::Takeover => StreamRole::Takeover,
+        };
+        let action = match self.fence.stage_candidate(
+            req.candidate_id,
+            AttachmentEpoch::new(req.epoch),
+            stream_role,
+        ) {
+            Ok(act) => act,
+            Err(FenceError::ActiveOwnerConflict { .. }) => {
+                let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                    RefuseReason::Busy {
+                        detail: "session already has an active controller; use --takeover or --watch"
+                            .into(),
+                    },
+                ))));
+                self.disconnect_conn(conn_id);
+                return;
+            }
+            Err(FenceError::StaleEpoch { current, presented }) => {
+                let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                    RefuseReason::Policy {
+                        detail: format!(
+                            "stale attachment epoch {presented} (current {current})"
+                        ),
+                    },
+                ))));
+                self.disconnect_conn(conn_id);
+                return;
+            }
+            Err(FenceError::CandidateMismatch) => {
+                let _ = tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(
+                    RefuseReason::Internal {
+                        detail: "attachment candidate mismatch".into(),
+                    },
+                ))));
+                self.disconnect_conn(conn_id);
+                return;
+            }
+        };
+
+        let is_watcher = matches!(action, CandidateAction::AttachedWatcher { .. });
+        let effective_epoch = if is_watcher {
+            self.fence.current_epoch().value()
+        } else {
+            let Ok(promoted) = self.fence.promote_candidate(req.candidate_id) else {
+                self.disconnect_conn(conn_id);
+                return;
+            };
+            // Preempt any prior active attachment cleanly:
+            // - `SameOwnerStaged` (make-before-break candidate dial from the SAME
+            //   client): hand over quietly WITHOUT sending `NoticeKind::Superseded`
+            //   (prevents self-supersession!).
+            // - `TakeoverStaged`: explicitly notify the old controller with `Superseded`!
+            if let Some((old_id, _old_cand, old_tx)) = self.active_attach.take()
+                && old_id != conn_id
+            {
+                if matches!(action, CandidateAction::TakeoverStaged { .. }) {
+                    let _ = old_tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(
+                        WireFrame::Notice(NoticeKind::Superseded),
+                    )));
+                } else {
+                    self.disconnect_conn(old_id);
+                }
+            }
+            promoted.value()
+        };
+
+        // Flush any buffered flood coalescer bytes into the live stream before snapshot/replay.
+        let _ = self.flood_coalescer.force_flush();
 
         let offline_secs = self
             .detached_since
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
-        self.detached_since = None;
-        self.orphan_since = None;
+        if !is_watcher {
+            self.detached_since = None;
+            self.orphan_since = None;
+        }
 
         let (cols, rows) = clamp_dims(req.cols, req.rows);
         let can_replay = self.ring.can_replay_from(req.last_rx);
@@ -813,7 +1439,7 @@ impl HostCore {
         let (replay_kind, snapshot_payload) = if can_replay {
             (ReplayKind::Bytes, None)
         } else if req.snapshot_allowed && self.vt.is_healthy() {
-            match self.vt.build_snapshot(gap_bytes, offline_secs) {
+            match self.vt.snapshot(gap_bytes, offline_secs) {
                 Some(snap) if snap.len() <= max_snap_bytes => (ReplayKind::Snapshot, Some(snap)),
                 _ => (ReplayKind::Bytes, None),
             }
@@ -821,16 +1447,44 @@ impl HostCore {
             (ReplayKind::Bytes, None)
         };
 
-        let attached =
-            WireFrame::Attached(meshharbor_node_core::pty_resume::frame::AttachedFrame {
+        let replay_base_seq = if snapshot_payload.is_some() {
+            self.ring.head_offset()
+        } else {
+            req.last_rx.max(self.ring.base_offset())
+        };
+        let c2s_acked = self.c2s.written_offset();
+
+        let attached_send_ok = if v2_reply {
+            let v2_msg = AttachedV2Host {
                 server_proof: req.server_proof,
                 replay: replay_kind,
+                replay_base_seq,
+                s2c_head: self.ring.head_offset(),
                 gap_bytes,
-                c2s_acked: self.written_offset,
-            });
-        if tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(attached))).is_err() {
+                c2s_acked,
+                epoch: effective_epoch,
+                role: req.role,
+            };
+            serde_json::to_vec(&v2_msg)
+                .ok()
+                .is_some_and(|body| tx.try_send(OutboundIpc::Raw(IPC_V2_ATTACHED, body)).is_ok())
+        } else {
+            let attached =
+                WireFrame::Attached(meshharbor_node_core::pty_resume::frame::AttachedFrame {
+                    server_proof: req.server_proof,
+                    replay: replay_kind,
+                    gap_bytes,
+                    c2s_acked,
+                });
+            tx.try_send(OutboundIpc::Frame(IpcFrame::Wire(attached)))
+                .is_ok()
+        };
+        if !attached_send_ok {
             self.disconnect_conn(conn_id);
-            self.detached_since = Some(Instant::now());
+            if !is_watcher {
+                self.fence.release_owner(req.candidate_id);
+                self.enter_detached_state();
+            }
             return;
         }
 
@@ -849,11 +1503,14 @@ impl HostCore {
                     .is_err()
                 {
                     self.disconnect_conn(conn_id);
-                    self.detached_since = Some(Instant::now());
+                    if !is_watcher {
+                        self.fence.release_owner(req.candidate_id);
+                        self.enter_detached_state();
+                    }
                     return;
                 }
-                // Force SIGWINCH redraw in alternate-screen TUI apps (vim/htop/nvitop).
-                if alt && let Some(handle) = &self.pty_handle {
+                // Force SIGWINCH redraw in alternate-screen TUI apps (controller only).
+                if !is_watcher && alt && let Some(handle) = &self.pty_handle {
                     let tweak = if cols > 2 { cols - 1 } else { cols + 1 };
                     let _ = handle.resize(crate::pty::WinSize { cols: tweak, rows });
                 }
@@ -861,34 +1518,55 @@ impl HostCore {
             None => {
                 let start = req.last_rx.max(self.ring.base_offset());
                 if let Some(missed) = self.ring.read_from(start) {
+                    // Suppress historical OSC 52 clipboard side effects during replay.
+                    let is_replaying_history = start < self.ring.head_offset();
+                    let replay_bytes = if is_replaying_history {
+                        suppress_osc52_in_replay(&missed)
+                    } else {
+                        missed
+                    };
+                    // Advance seq using the original ring length so client cursor aligns
+                    // accurately with `self.ring.head_offset()` even when OSC 52 was stripped!
+                    let total_orig_end = self.ring.head_offset();
                     let mut seq = start;
-                    for chunk in missed.chunks(MAX_DATA_CHUNK) {
+                    let total_chunks = replay_bytes.chunks(MAX_DATA_CHUNK).len();
+                    for (idx, chunk) in replay_bytes.chunks(MAX_DATA_CHUNK).enumerate() {
+                        let send_seq = if idx + 1 == total_chunks
+                            && seq.saturating_add(chunk.len() as u64) < total_orig_end
+                        {
+                            total_orig_end.saturating_sub(chunk.len() as u64)
+                        } else {
+                            seq
+                        };
                         if tx
                             .try_send(OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Data {
                                 stream: STREAM_STDOUT,
-                                seq,
+                                seq: send_seq,
                                 bytes: chunk.to_vec(),
                             })))
                             .is_err()
                         {
                             self.disconnect_conn(conn_id);
-                            self.detached_since = Some(Instant::now());
+                            if !is_watcher {
+                                self.fence.release_owner(req.candidate_id);
+                                self.enter_detached_state();
+                            }
                             return;
                         }
-                        seq = seq.saturating_add(chunk.len() as u64);
+                        seq = send_seq.saturating_add(chunk.len() as u64);
                     }
                 }
             }
         }
 
-        // Apply client's current geometry (including pixel dimensions when available).
-        self.vt.resize(cols, rows);
-        if let Some(handle) = &self.pty_handle {
-            let _ = handle.resize_with_pixels(
-                crate::pty::WinSize { cols, rows },
-                auth.xpixel,
-                auth.ypixel,
-            );
+        // Apply controller's current geometry (watchers NEVER resize the PTY!).
+        if !is_watcher {
+            let xp = if req.xpixel > 0 { req.xpixel } else { auth.xpixel };
+            let yp = if req.ypixel > 0 { req.ypixel } else { auth.ypixel };
+            self.vt.resize(cols, rows);
+            if let Some(handle) = &self.pty_handle {
+                let _ = handle.resize_with_pixels(crate::pty::WinSize { cols, rows }, xp, yp);
+            }
         }
 
         if let Some(status) = &self.exit_status
@@ -899,11 +1577,19 @@ impl HostCore {
                 .is_err()
         {
             self.disconnect_conn(conn_id);
-            self.detached_since = Some(Instant::now());
+            if !is_watcher {
+                self.fence.release_owner(req.candidate_id);
+                self.enter_detached_state();
+            }
             return;
         }
 
-        self.active_attach = Some((conn_id, tx));
+        if is_watcher {
+            self.watchers.insert(conn_id, tx);
+        } else {
+            self.active_attach = Some((conn_id, req.candidate_id, tx));
+        }
+        self.meta_revision = self.meta_revision.saturating_add(1);
     }
 
     fn handle_wire(&mut self, conn_id: u64, wf: WireFrame) -> bool {
@@ -933,8 +1619,8 @@ impl HostCore {
                         && let Some(tx) = &self.stdin_tx
                         && let Ok(permit) = tx.try_reserve()
                     {
-                        let fresh = self.dedup.accept(seq, &bytes).to_vec();
-                        let upto = self.dedup.next_expected();
+                        let (fresh_slice, upto) = self.c2s.queue_fresh(seq, &bytes);
+                        let fresh = fresh_slice.to_vec();
                         self.queued_offset = upto;
                         self.received_offset = self.received_offset.max(upto);
                         if fresh.is_empty() {
@@ -943,7 +1629,7 @@ impl HostCore {
                                 conn_id,
                                 IpcFrame::Wire(WireFrame::Ack {
                                     stream: STREAM_STDIN,
-                                    upto: self.written_offset,
+                                    upto: self.c2s.written_offset(),
                                 }),
                             );
                         } else {
@@ -1029,8 +1715,11 @@ impl HostCore {
                 self.send_to_conn(conn_id, IpcFrame::Wire(WireFrame::Pong { t_ms }));
             }
             WireFrame::Detach if is_active => {
-                self.active_attach = None;
-                self.detached_since = Some(Instant::now());
+                if let Some((_, cand, _)) = self.active_attach.take() {
+                    self.fence.release_owner(cand);
+                }
+                self.enter_detached_state();
+                self.meta_revision = self.meta_revision.saturating_add(1);
             }
             WireFrame::Terminate if is_active => {
                 if let Some(status) = self.exit_status.clone() {
@@ -1056,8 +1745,8 @@ impl HostCore {
             let Ok(permit) = tx.try_reserve() else {
                 break;
             };
-            let fresh = self.dedup.accept(*seq, bytes).to_vec();
-            let upto = self.dedup.next_expected();
+            let (fresh_slice, upto) = self.c2s.queue_fresh(*seq, bytes);
+            let fresh = fresh_slice.to_vec();
             self.queued_offset = upto;
             self.received_offset = self.received_offset.max(upto);
             let cid = *conn_id;
@@ -1068,7 +1757,7 @@ impl HostCore {
                     cid,
                     IpcFrame::Wire(WireFrame::Ack {
                         stream: STREAM_STDIN,
-                        upto: self.written_offset,
+                        upto: self.c2s.written_offset(),
                     }),
                 );
             } else {
@@ -1112,32 +1801,44 @@ impl HostCore {
         let now = Instant::now();
         let wall_now = now_unix_ms();
 
-        // Hard deadline check (both monotonic & wall clock).
-        if now >= self.deadline_at || wall_now >= self.descriptor.deadline_ms {
-            return Some(TerminateReason::Expired);
-        }
-        if !self.deadline_warned
-            && self.deadline_at.saturating_duration_since(now) <= Duration::from_secs(60)
-        {
-            self.deadline_warned = true;
-            let in_ms = self.deadline_at.saturating_duration_since(now).as_millis() as u64;
-            self.send_to_active(IpcFrame::Wire(WireFrame::Notice(
-                NoticeKind::DeadlineSoon { in_ms },
-            )));
+        // Finite expiry check ONLY when `ttl` is finite (`SessionTtl::Forever` NEVER expires!).
+        if self.ttl != SessionTtl::Forever {
+            if let Some(dl) = self.deadline_at
+                && now >= dl
+            {
+                return Some(TerminateReason::Expired);
+            }
+            if let Some(exp_ms) = self.expires_at_ms
+                && wall_now >= exp_ms
+            {
+                return Some(TerminateReason::Expired);
+            }
+            if !self.deadline_warned
+                && let Some(dl) = self.deadline_at
+                && dl.saturating_duration_since(now) <= Duration::from_secs(60)
+            {
+                self.deadline_warned = true;
+                let in_ms = dl.saturating_duration_since(now).as_millis() as u64;
+                self.send_to_active(IpcFrame::Wire(WireFrame::Notice(
+                    NoticeKind::DeadlineSoon { in_ms },
+                )));
+            }
         }
 
-        // Fail-closed orphan TTL when no daemon is connected.
+        // Orphan TTL inherits remaining detached TTL (`None` for `Forever`!).
         if let Some(since) = self.orphan_since
             && self.conns.is_empty()
-            && since.elapsed() >= self.orphan_ttl
+            && let Some(orphan_ttl) = self.orphan_ttl
+            && since.elapsed() >= orphan_ttl
         {
             return Some(TerminateReason::OrphanTimeout);
         }
 
-        // Detach TTL when no client is attached.
+        // Detach TTL when no controller is attached (`None` for `Forever`!).
         if let Some(since) = self.detached_since
             && self.active_attach.is_none()
-            && since.elapsed() >= self.detach_ttl
+            && let Some(detach_ttl) = self.detach_ttl
+            && since.elapsed() >= detach_ttl
         {
             return Some(TerminateReason::DetachTimeout);
         }
@@ -1285,36 +1986,36 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut flood_tick = tokio::time::interval(Duration::from_millis(33));
+    flood_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut meta_tick_count: u64 = 0;
     let mut exit_wait_budget = Duration::from_millis(2000);
     let mut flush_terminal_frame = false;
     let mut terminate_ack_tx: Option<mpsc::Sender<OutboundIpc>> = None;
 
     loop {
+        let is_flooding = core.flood_coalescer.is_flooding();
         tokio::select! {
             Some((conn_id, out_tx, reader_cancel)) = new_conn_rx.recv() => {
                 core.orphan_since = None;
                 let hello = core.make_hello();
                 let _ = out_tx.try_send(OutboundIpc::Frame(hello));
-                core.conns.insert(conn_id, ConnHandle { tx: out_tx, reader_cancel });
+                core.conns.insert(conn_id, ConnHandle { tx: out_tx, reader_cancel, v2_capable: false });
             }
             Some(ev) = ev_rx.recv() => {
                 match ev {
                     InternalEvent::PtyOutput(data) => {
                         let seq = core.ring.push(&data);
                         core.vt.process(&data);
-                        if core.active_attach.is_some() {
-                            let mut off = seq;
-                            for chunk in data.chunks(MAX_DATA_CHUNK) {
-                                core.send_to_active(IpcFrame::Wire(WireFrame::Data {
-                                    stream: STREAM_STDOUT,
-                                    seq: off,
-                                    bytes: chunk.to_vec(),
-                                }));
-                                off = off.saturating_add(chunk.len() as u64);
-                            }
+                        let now_ms = now_unix_ms();
+                        if let Some(coalesced) = core.flood_coalescer.ingest(seq, &data, now_ms) {
+                            core.emit_coalesced(coalesced);
                         }
                     }
                     InternalEvent::PtyExited(status) => {
+                        if let Some(flushed) = core.flood_coalescer.force_flush() {
+                            core.emit_coalesced(flushed);
+                        }
                         core.state = HostState::Exited;
                         core.child_pid = None;
                         core.exit_status = Some(status.clone());
@@ -1331,14 +2032,16 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 status: status.clone(),
                             }
                         };
-                        core.send_to_active(IpcFrame::Wire(WireFrame::Exited(status)));
+                        core.broadcast_output_frame(IpcFrame::Wire(WireFrame::Exited(status)));
                         if core.terminating_for_client {
                             flush_terminal_frame = true;
                             break;
                         }
                     }
                     InternalEvent::StdinAck { conn_id, upto } => {
-                        core.written_offset = core.written_offset.max(upto);
+                        // Advance `c2s_acked` STRICTLY AFTER PTY write_all succeeds!
+                        let confirmed = core.c2s.confirm_written(upto);
+                        core.written_offset = confirmed;
                         core.send_to_active(IpcFrame::Wire(WireFrame::Ack {
                             stream: STREAM_STDIN,
                             upto: core.written_offset,
@@ -1354,19 +2057,41 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                         }
                         core.drain_pending_stdin();
                     }
+                    InternalEvent::StdinWriteFailed { conn_id } => {
+                        // Roll back unconfirmed in-flight bytes so client retransmits
+                        // starting at `written_offset` are never lost!
+                        core.c2s.rollback_unwritten();
+                        core.queued_offset = core.c2s.written_offset();
+                        core.send_to_conn(
+                            conn_id,
+                            IpcFrame::Wire(WireFrame::Ack {
+                                stream: STREAM_STDIN,
+                                upto: core.c2s.written_offset(),
+                            }),
+                        );
+                    }
                     InternalEvent::StdinWriterClosed => {
+                        core.c2s.rollback_unwritten();
+                        core.queued_offset = core.c2s.written_offset();
                         core.stdin_tx = None;
                         core.pending_stdin.clear();
                     }
                     InternalEvent::ConnDropped(conn_id) => {
                         core.conn_auth.remove(&conn_id);
+                        core.watchers.remove(&conn_id);
                         core.conns.remove(&conn_id);
-                        if core.active_attach.as_ref().is_some_and(|(id, _)| *id == conn_id) {
-                            core.active_attach = None;
-                            core.detached_since = Some(Instant::now());
+                        if core
+                            .active_attach
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == conn_id)
+                        {
+                            if let Some((_, cand, _)) = core.active_attach.take() {
+                                core.fence.release_owner(cand);
+                            }
+                            core.enter_detached_state();
                         }
                         if core.conns.is_empty() {
-                            core.orphan_since = Some(Instant::now());
+                            core.enter_orphan_state();
                         }
                     }
                     InternalEvent::ClientFrame { conn_id, frame } => {
@@ -1382,17 +2107,20 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                                 core.send_to_conn(conn_id, IpcFrame::Pong { t_ms });
                             }
                             IpcFrame::DaemonDetaching(d) => {
-                                core.send_to_active(IpcFrame::Wire(WireFrame::Notice(
+                                core.broadcast_output_frame(IpcFrame::Wire(WireFrame::Notice(
                                     NoticeKind::TargetRestarting {
                                         reason: d.reason,
                                         eta_ms: d.eta_ms,
                                         to_version: d.to_version,
                                     },
                                 )));
-                                core.orphan_since = Some(Instant::now());
+                                core.enter_orphan_state();
                             }
                             IpcFrame::Spawn(spec) => {
                                 core.handle_spawn(conn_id, spec, &ev_tx);
+                                if core.refresh_metadata() {
+                                    core.broadcast_meta_push();
+                                }
                             }
                             IpcFrame::AttachStart(req) => {
                                 core.handle_attach(conn_id, req);
@@ -1407,9 +2135,43 @@ async fn run_host(meta: HostBootstrapMeta) -> Result<(), String> {
                             _ => {}
                         }
                     }
+                    InternalEvent::ClientRaw { conn_id, frame_type, body } => {
+                        if let Some(ch) = core.conns.get_mut(&conn_id) {
+                            ch.v2_capable = true;
+                        }
+                        match frame_type {
+                            IPC_V2_ATTACH_START => {
+                                if let Ok(req) = serde_json::from_slice::<AttachStartV2>(&body) {
+                                    core.handle_attach_v2(conn_id, req);
+                                }
+                            }
+                            IPC_V2_QUERY_STATE => {
+                                if let Ok(q) = serde_json::from_slice::<HostQueryV2>(&body) {
+                                    core.handle_query_v2(conn_id, q);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ = flood_tick.tick(), if is_flooding => {
+                if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
+                    core.emit_coalesced(flushed);
                 }
             }
             _ = tick.tick() => {
+                if let Some(flushed) = core.flood_coalescer.flush_due(now_unix_ms()) {
+                    core.emit_coalesced(flushed);
+                }
+                meta_tick_count = meta_tick_count.saturating_add(1);
+                let introspect_cadence = if core.active_attach.is_some() { 2 } else { 5 };
+                if core.state == HostState::Running
+                    && meta_tick_count.is_multiple_of(introspect_cadence)
+                    && core.refresh_metadata()
+                {
+                    core.broadcast_meta_push();
+                }
                 if core.terminating_deadline.is_some_and(|d| Instant::now() >= d) {
                     // Client terminate grace elapsed: force-terminate & reap child
                     // below and still deliver `WireFrame::Exited` before closing.
@@ -1588,6 +2350,11 @@ async fn pump_ipc_conn<S>(
                                 break;
                             }
                         }
+                        OutboundIpc::Raw(ty, body) => {
+                            if write_raw_frame(&mut wr, ty, &body).await.is_err() {
+                                break;
+                            }
+                        }
                         OutboundIpc::Flush(ack_tx) => {
                             let ok = wr.flush().await.is_ok();
                             let _ = ack_tx.send(ok);
@@ -1605,15 +2372,33 @@ async fn pump_ipc_conn<S>(
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = reader_cancel.cancelled() => break,
-            res = IpcFrame::read_from(&mut rd) => {
+            res = read_raw_frame(&mut rd) => {
                 match res {
-                    Ok(Some(frame)) => {
+                    Ok(Some((ty, body))) if (0x90..=0x9F).contains(&ty) => {
                         if ev_tx
-                            .send(InternalEvent::ClientFrame { conn_id, frame })
+                            .send(InternalEvent::ClientRaw {
+                                conn_id,
+                                frame_type: ty,
+                                body,
+                            })
                             .await
                             .is_err()
                         {
                             break;
+                        }
+                    }
+                    Ok(Some((ty, body))) => {
+                        match IpcFrame::decode_parts(ty, &body) {
+                            Ok(frame) => {
+                                if ev_tx
+                                    .send(InternalEvent::ClientFrame { conn_id, frame })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
                     _ => break,
@@ -1922,6 +2707,9 @@ mod tests {
             allowed_sid: None,
             resume_secret: Some(secret),
             sessions_dir: None,
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
         };
         let mut core = HostCore::new(meta).unwrap();
         core.state = HostState::Running;
@@ -1936,6 +2724,7 @@ mod tests {
             ConnHandle {
                 tx,
                 reader_cancel: cancel.clone(),
+                v2_capable: true,
             },
         );
         (rx, cancel)
@@ -2180,5 +2969,224 @@ mod tests {
         };
         assert_eq!(hello.ipc_min, IPC_VERSION);
         assert!(hello.ipc_max >= HOST_IPC_MAX_RESIZE_PX);
+        assert!(hello.ipc_max >= HOST_IPC_MAX_V2);
+    }
+
+    #[test]
+    fn c2s_acked_post_write_invariant_and_rollback_on_failure() {
+        let mut tracker = C2sWriteTracker::new();
+        assert_eq!(tracker.written_offset(), 0);
+
+        // Queueing bytes into PTY writer MUST NOT advance written_offset!
+        let (fresh, end) = tracker.queue_fresh(0, b"echo hi\n");
+        assert_eq!(fresh, b"echo hi\n");
+        assert_eq!(end, 8);
+        assert_eq!(tracker.in_flight_end(), 8);
+        assert_eq!(tracker.written_offset(), 0);
+
+        // Duplicate while in-flight is not double-queued.
+        let (dup, _) = tracker.queue_fresh(0, b"echo hi\n");
+        assert!(dup.is_empty());
+
+        // Simulate PTY write failure -> rollback lets client retransmit from c2s_acked == 0!
+        tracker.rollback_unwritten();
+        assert_eq!(tracker.written_offset(), 0);
+        assert_eq!(tracker.in_flight_end(), 0);
+        let (retried, end2) = tracker.queue_fresh(0, b"echo hi\n");
+        assert_eq!(retried, b"echo hi\n");
+        assert_eq!(end2, 8);
+        assert_eq!(tracker.written_offset(), 0);
+
+        // Confirm write ONLY AFTER write_all succeeded.
+        assert_eq!(tracker.confirm_written(8), 8);
+        assert_eq!(tracker.written_offset(), 8);
+    }
+
+    #[test]
+    fn make_before_break_same_candidate_does_not_self_supersede_and_watcher_is_readonly() {
+        let secret = [0x61u8; 32];
+        let mut core = make_test_core(secret);
+        let cand_a = [0xA1u8; 16];
+        let cand_b = [0xB2u8; 16];
+        let cand_w = [0xC3u8; 16];
+
+        let attach_v2 = |core: &mut HostCore,
+                         conn_id: u64,
+                         role: AttachRole,
+                         epoch: u64,
+                         cand: [u8; 16]| {
+            let s_nonce = [conn_id as u8; 32];
+            let c_nonce = [(conn_id as u8).wrapping_add(50); 32];
+            core.handle_wire(
+                conn_id,
+                WireFrame::Hello(HelloFrame {
+                    proto_max: PROTO_VERSION,
+                    server_nonce: s_nonce,
+                    caps: vec![],
+                }),
+            );
+            core.handle_wire(
+                conn_id,
+                WireFrame::Attach(AttachFrame {
+                    session_id: core.descriptor.sid,
+                    client_nonce: c_nonce,
+                    proof: [0u8; 32],
+                    last_rx: 0,
+                    last_rx_stderr: 0,
+                    c2s_next: 0,
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                }),
+            );
+            let proof = compute_server_proof(&secret, &core.descriptor.sid, &c_nonce, &s_nonce);
+            core.handle_attach_v2(
+                conn_id,
+                AttachStartV2 {
+                    role,
+                    epoch,
+                    candidate_id: cand,
+                    last_rx: 0,
+                    c2s_next_client: 0,
+                    cols: 80,
+                    rows: 24,
+                    xpixel: 0,
+                    ypixel: 0,
+                    snapshot_allowed: true,
+                    server_proof: proof,
+                },
+            );
+        };
+
+        // 1. Controller A attaches on conn 1 at epoch 1.
+        let (mut rx1, _c1) = insert_conn(&mut core, 1);
+        attach_v2(&mut core, 1, AttachRole::Controller, 1, cand_a);
+        assert!(core.is_active_conn(1));
+        while rx1.try_recv().is_ok() {}
+
+        // 2. Same owner A performs make-before-break candidate dial on conn 2:
+        //    MUST promote conn 2 WITHOUT sending Notice::Superseded to conn 1!
+        let (mut rx2, _c2) = insert_conn(&mut core, 2);
+        attach_v2(&mut core, 2, AttachRole::Controller, 1, cand_a);
+        assert!(core.is_active_conn(2));
+        while let Ok(msg) = rx1.try_recv() {
+            assert!(
+                !matches!(
+                    msg,
+                    OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Notice(NoticeKind::Superseded)))
+                ),
+                "same candidate_id make-before-break must NEVER self-supersede!"
+            );
+        }
+        let attached_raw = rx2.try_recv().expect("conn 2 receives AttachedV2");
+        assert!(matches!(attached_raw, OutboundIpc::Raw(IPC_V2_ATTACHED, _)));
+
+        // 3. Distinct owner B with role=Controller is refused Busy (does not steal).
+        let (mut rx3, _c3) = insert_conn(&mut core, 3);
+        attach_v2(&mut core, 3, AttachRole::Controller, 5, cand_b);
+        assert!(core.is_active_conn(2));
+        assert!(matches!(
+            rx3.try_recv().unwrap(),
+            OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Refused(RefuseReason::Busy { .. })))
+        ));
+
+        // 4. Watcher joins read-only without disturbing active controller or accepting stdin.
+        let (mut rx4, _c4) = insert_conn(&mut core, 4);
+        attach_v2(&mut core, 4, AttachRole::Watch, 0, cand_w);
+        assert!(core.is_active_conn(2));
+        assert!(core.watchers.contains_key(&4));
+        assert!(matches!(
+            rx4.try_recv().unwrap(),
+            OutboundIpc::Raw(IPC_V2_ATTACHED, _)
+        ));
+
+        // 5. Distinct owner B with role=Takeover DOES supersede controller A cleanly.
+        let (mut rx5, _c5) = insert_conn(&mut core, 5);
+        attach_v2(&mut core, 5, AttachRole::Takeover, 10, cand_b);
+        assert!(core.is_active_conn(5));
+        let mut saw_superseded = false;
+        while let Ok(msg) = rx2.try_recv() {
+            if matches!(
+                msg,
+                OutboundIpc::Frame(IpcFrame::Wire(WireFrame::Notice(NoticeKind::Superseded)))
+            ) {
+                saw_superseded = true;
+            }
+        }
+        assert!(saw_superseded, "explicit Takeover must emit Superseded to old controller");
+        assert!(matches!(
+            rx5.try_recv().unwrap(),
+            OutboundIpc::Raw(IPC_V2_ATTACHED, _)
+        ));
+    }
+
+    #[test]
+    fn orphan_ttl_inherits_7d_and_forever_without_hidden_10m_kill() {
+        let sid = SessionId::generate();
+        let desc = test_descriptor(sid);
+        let desc_json = serde_json::to_vec(&desc).unwrap();
+
+        // 7-day finite session inherits ~7d orphan TTL (NEVER 600s!).
+        let seven_days_secs = meshharbor_node_core::pty_resume::v2::DEFAULT_DETACH_TTL_SECS;
+        let meta_7d = HostBootstrapMeta {
+            endpoint: "/tmp/test-7d.sock".into(),
+            descriptor_json: desc_json.clone(),
+            seal: [1u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: None,
+            allowed_sid: None,
+            resume_secret: Some([2u8; 32]),
+            sessions_dir: None,
+            v2_ttl: Some(SessionTtl::DurationSecs(seven_days_secs)),
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+        };
+        let core_7d = HostCore::new(meta_7d).unwrap();
+        let orphan_7d = core_7d.orphan_ttl.expect("finite orphan TTL");
+        assert!(
+            orphan_7d >= Duration::from_secs(seven_days_secs - 5),
+            "7d session orphan_ttl must inherit full 7d, got {orphan_7d:?}"
+        );
+
+        // Forever session has NO orphan TTL and NEVER expires!
+        let meta_forever = HostBootstrapMeta {
+            endpoint: "/tmp/test-forever.sock".into(),
+            descriptor_json: desc_json,
+            seal: [1u8; 32],
+            scope_unit: None,
+            job_name: None,
+            allowed_uid: None,
+            allowed_sid: None,
+            resume_secret: Some([2u8; 32]),
+            sessions_dir: None,
+            v2_ttl: Some(SessionTtl::Forever),
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
+        };
+        let mut core_forever = HostCore::new(meta_forever).unwrap();
+        core_forever.state = HostState::Running;
+        assert_eq!(core_forever.orphan_ttl, None);
+        assert_eq!(core_forever.detach_ttl, None);
+        assert_eq!(core_forever.deadline_at, None);
+        assert_eq!(core_forever.should_expire(), None);
+    }
+
+    #[test]
+    fn windows_breakaway_honesty_never_reports_survives_when_breakaway_failed() {
+        let (ok_p, ok_c) = measure_windows_persist_honesty(true);
+        assert!(ok_p.survives_restart);
+        assert_eq!(ok_c, PersistenceClass::SurvivesDaemonRestart);
+
+        let (deg_p, deg_c) = measure_windows_persist_honesty(false);
+        assert!(!deg_p.survives_restart);
+        assert_eq!(deg_p.reason.as_deref(), Some("windows_job_breakaway_failed"));
+        assert_eq!(
+            deg_c,
+            PersistenceClass::SurvivesNetworkOnly {
+                reason: "windows_job_breakaway_failed".into()
+            }
+        );
     }
 }

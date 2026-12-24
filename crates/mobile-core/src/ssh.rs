@@ -331,6 +331,24 @@ pub async fn dial_ssh_stream_with_context(
     }))
 }
 
+/// Construct the `russh::client::Config` for mobile SSH/SFTP sessions.
+///
+/// **CRITICAL (`russh 0.62.7` pre-auth keepalive livelock)**: NEVER set
+/// `keepalive_interval: Some(...)` on `russh::client::Config`! In `russh 0.62.7`,
+/// when `keepalive_timer` fires before `EncryptedState::Authenticated`,
+/// `sent_keepalive` stays `false` and the completed `tokio::time::Sleep` is
+/// never reset, causing an immediate 100% CPU spin loop during slow handshakes
+/// or overlay dials. Keepalives are instead sent strictly **post-auth** via
+/// `WIRE_PING` (`meshharbor-pty@v1`) or `Handle::send_ping()` (classic SSH).
+pub(crate) fn build_mobile_ssh_client_config() -> russh::client::Config {
+    russh::client::Config {
+        keepalive_interval: None,
+        keepalive_max: 3,
+        inactivity_timeout: Some(Duration::from_secs(180)),
+        ..Default::default()
+    }
+}
+
 /// Mint ephemeral Ed25519 key, obtain & strictly validate SSH grant (Codex P1),
 /// dial target, verify pinned `host_pubkey` (never TOFU), and authenticate as `"meshharbor"`.
 pub async fn connect_authenticated_ssh(
@@ -367,12 +385,7 @@ pub async fn connect_authenticated_ssh(
     .await?;
 
     let (handler, mismatch) = PinnedHostKeyHandler::new(grant.expected_host_key.clone());
-    let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(10)),
-        keepalive_max: 3,
-        inactivity_timeout: Some(Duration::from_secs(180)),
-        ..Default::default()
-    });
+    let config = Arc::new(build_mobile_ssh_client_config());
 
     let mut handle = match tokio::time::timeout(
         Duration::from_secs(20),
@@ -806,15 +819,38 @@ impl SshManager {
         mut cmd_rx: mpsc::Receiver<SshCommand>,
     ) {
         let mut exit_code: Option<i32> = None;
+        // Post-auth keepalive probe (safe because auth already completed, avoiding
+        // russh 0.62.7's pre-auth keepalive_interval livelock).
+        let mut keepalive_tick = tokio::time::interval(Duration::from_secs(10));
+        keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive_tick.tick().await;
+        let mut missed_keepalives: u8 = 0;
 
         loop {
             tokio::select! {
+                _ = keepalive_tick.tick() => {
+                    match tokio::time::timeout(Duration::from_secs(10), handle.send_ping()).await {
+                        Ok(Ok(())) => {
+                            missed_keepalives = 0;
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            missed_keepalives = missed_keepalives.saturating_add(1);
+                            if missed_keepalives >= 3 {
+                                warn!(session_id = %session_id, "ssh classic: 3 missed post-auth keepalive pings; closing");
+                                break;
+                            }
+                        }
+                    }
+                }
                 msg = channel.wait() => {
                     match msg {
                         Some(russh::ChannelMsg::Data { data }) => {
+                            missed_keepalives = 0;
                             self.deliver_output(&session_id, &data);
                         }
                         Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                            missed_keepalives = 0;
                             self.deliver_output(&session_id, &data);
                         }
                         Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
@@ -1187,5 +1223,15 @@ mod tests {
         let mut bad_dec = pty_v1::FrameDecoder::new();
         bad_dec.push(&(2_000_000u32).to_be_bytes());
         assert!(bad_dec.next_raw().is_err());
+    }
+
+    #[test]
+    fn mobile_ssh_client_config_disables_pre_auth_keepalive_livelock() {
+        let cfg = build_mobile_ssh_client_config();
+        assert!(
+            cfg.keepalive_interval.is_none(),
+            "russh 0.62.7 pre-auth keepalive_interval MUST be None to avoid 100% CPU livelock"
+        );
+        assert!(cfg.inactivity_timeout.is_some());
     }
 }

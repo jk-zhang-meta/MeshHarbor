@@ -49,6 +49,71 @@
 //! does not sum to its total is the most useful number in the line, so it must
 //! not depend on somebody noticing.
 
+use std::time::{Duration, Instant};
+
+/// Baseline minimum spacing between viewer-triggered IDR keyframes on low-RTT
+/// clean links.
+pub const KEYFRAME_MIN_GAP_FLOOR: Duration = Duration::from_millis(500);
+/// Upper bound on keyframe pacing gap so severely degraded links still recover.
+pub const KEYFRAME_MIN_GAP_CAP: Duration = Duration::from_secs(4);
+
+/// Compute an RTT- and loss-aware minimum spacing between generated IDR
+/// keyframes so high-RTT (500–1500 ms) or lossy weak links do not thrash
+/// heavyweight keyframes before the previous IDR can even traverse the link.
+pub fn keyframe_min_gap(rtt_ms: Option<u32>, loss_ratio: f32) -> Duration {
+    let base_ms: u64 = match rtt_ms {
+        Some(rtt) if rtt > 0 => u64::from(rtt).saturating_mul(2).saturating_add(250),
+        _ => KEYFRAME_MIN_GAP_FLOOR.as_millis() as u64,
+    };
+    let loss = if loss_ratio.is_finite() {
+        loss_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let loss_penalty_ms: u64 = if loss >= 0.20 {
+        1_000
+    } else if loss >= 0.10 {
+        500
+    } else {
+        0
+    };
+    Duration::from_millis(base_ms.saturating_add(loss_penalty_ms))
+        .clamp(KEYFRAME_MIN_GAP_FLOOR, KEYFRAME_MIN_GAP_CAP)
+}
+
+/// Stateful per-session IDR request pacer preventing keyframe storms on
+/// high-RTT / lossy links.
+#[derive(Debug, Default)]
+pub struct KeyframePacer {
+    last_granted: Option<Instant>,
+    suppressed: u64,
+}
+
+impl KeyframePacer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if a new IDR keyframe should be granted at `now` given
+    /// the current link RTT and packet loss ratio; returns `false` (and counts
+    /// suppression) if the previous IDR has not yet had time to arrive.
+    pub fn allow(&mut self, now: Instant, rtt_ms: Option<u32>, loss_ratio: f32) -> bool {
+        let gap = keyframe_min_gap(rtt_ms, loss_ratio);
+        if let Some(prev) = self.last_granted
+            && now.saturating_duration_since(prev) < gap
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return false;
+        }
+        self.last_granted = Some(now);
+        true
+    }
+
+    pub fn suppressed(&self) -> u64 {
+        self.suppressed
+    }
+}
+
 /// One pump iteration's phase breakdown, in microseconds.
 ///
 /// Every field is a DELTA for this pass (the pump keeps running accumulators
@@ -461,5 +526,28 @@ mod tests {
         };
         assert!(pass.is_stall(100_000));
         assert_eq!(pass.dominant_phase(), Some(("encode", 250_000)));
+    }
+
+    #[test]
+    fn keyframe_pacer_prevents_idr_thrash_on_high_rtt_and_lossy_links() {
+        assert_eq!(keyframe_min_gap(None, 0.0), Duration::from_millis(500));
+        assert_eq!(keyframe_min_gap(Some(50), 0.0), Duration::from_millis(500));
+        // 1200 ms RTT + 15% loss -> 2*1200 + 250 + 500 = 3150 ms.
+        assert_eq!(
+            keyframe_min_gap(Some(1_200), 0.15),
+            Duration::from_millis(3_150)
+        );
+        // Capped at 4 s even on extreme RTT/loss.
+        assert_eq!(keyframe_min_gap(Some(2_500), 0.25), KEYFRAME_MIN_GAP_CAP);
+
+        let t0 = Instant::now();
+        let mut pacer = KeyframePacer::new();
+        assert!(pacer.allow(t0, Some(1_000), 0.10));
+        // 600 ms later (would have passed old 500 ms gap): MUST suppress!
+        assert!(!pacer.allow(t0 + Duration::from_millis(600), Some(1_000), 0.10));
+        assert!(!pacer.allow(t0 + Duration::from_millis(2_000), Some(1_000), 0.10));
+        assert_eq!(pacer.suppressed(), 2);
+        // After 2*1000 + 250 + 500 = 2750 ms: allowed again!
+        assert!(pacer.allow(t0 + Duration::from_millis(2_750), Some(1_000), 0.10));
     }
 }

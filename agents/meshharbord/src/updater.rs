@@ -124,9 +124,9 @@ pub const STARTUP_UPDATE_COOLDOWN: Duration = Duration::from_secs(300);
 pub const MANUAL_WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Connect timeout for update manifest & artifact HTTP requests so an
-/// unreachable first management entry fails over quickly instead of stalling
-/// the full 30 s request timeout.
-pub const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// unreachable first management entry fails over without prematurely
+/// aborting on 500–1500 ms weak links.
+pub const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a desktop user's keyboard/mouse must be idle before an automatic
 /// background update installs while unlocked (15 minutes). Locked screens and
@@ -163,6 +163,15 @@ pub const NET_TRANSITION_WINDOW: Duration = Duration::from_secs(600);
 /// With the shared MAX_CONSECUTIVE_DEFERS cap the worst added delay is
 /// ~14 min before the update forces through.
 pub const NET_DEFER_RECHECK: Duration = Duration::from_secs(120);
+
+/// Recheck cadence when deferring a staged background update because an
+/// interactive remote-control or SSH/exec session is active (5 min).
+pub const SESSION_DEFER_RECHECK: Duration = Duration::from_secs(5 * 60);
+
+/// Maximum consecutive interactive-session defers before forcing a security
+/// update through: `72 × 5 min = 6 hours` (replacing the previous 14 min
+/// net-defer ceiling that killed active RC/SSH sessions mid-work).
+pub const MAX_SESSION_DEFERS: u32 = 72;
 
 /// #1755 — how soon a check that failed on the TRANSPORT runs again, by
 /// consecutive failure; past the end of the table, the periodic interval.
@@ -273,8 +282,9 @@ pub enum DesktopInstallGate {
 /// Pure gate deciding whether a periodic auto-update should install now or
 /// stay staged while the machine is busy.
 ///
-/// - Never interrupts an active remote-control session (`active_rc_sessions > 0`)
-///   until `MAX_CONSECUTIVE_DEFERS` is reached.
+/// - Never interrupts an active interactive RC or SSH/exec session
+///   (`active_rc_sessions > 0`) until [`MAX_SESSION_DEFERS`] (`72 × 5 min = 6 h`)
+///   is reached (replacing the old 14 min cap that cut active RC sessions).
 /// - Preserves existing `active_work` (transfers/recordings) and
 ///   `net_transition` deferral rules.
 /// - When a desktop companion is connected (`desktop_connected == true`), waits
@@ -294,12 +304,12 @@ pub fn decide_desktop_auto_install(
     consecutive_defers: u32,
 ) -> DesktopInstallGate {
     if active_rc_sessions > 0 {
-        if consecutive_defers >= MAX_CONSECUTIVE_DEFERS {
+        if consecutive_defers >= MAX_SESSION_DEFERS {
             return DesktopInstallGate::InstallNow;
         }
         return DesktopInstallGate::Defer {
             reason: "active_session",
-            recheck: NET_DEFER_RECHECK,
+            recheck: SESSION_DEFER_RECHECK,
         };
     }
     match decide_defer(active_work, net_transition, consecutive_defers) {
@@ -497,6 +507,85 @@ pub(crate) async fn wait_for_agent_turns(
     _by: &'static str,
 ) -> bool {
     !*shutdown.borrow()
+}
+
+type ActiveSessionProbe = std::sync::Arc<dyn Fn() -> usize + Send + Sync>;
+
+static ACTIVE_SESSION_PROBE: std::sync::OnceLock<
+    std::sync::RwLock<Option<ActiveSessionProbe>>,
+> = std::sync::OnceLock::new();
+
+/// Register a daemon-level active session probe (live RC peers + active SSH
+/// PTY sessions + active file transfers) consulted by the background
+/// auto-updater so self-updates never interrupt live sessions mid-flight.
+pub fn set_active_session_probe(probe: ActiveSessionProbe) {
+    let lock = ACTIVE_SESSION_PROBE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(probe);
+    }
+}
+
+/// Active interactive sessions (remote-control + SSH/exec activity guards +
+/// registered daemon probe) that must not be interrupted by a background
+/// self-update restart.
+pub(crate) fn active_interactive_sessions() -> usize {
+    let rc = crate::gpu_clock::active_rc_sessions().max(crate::sleep_notice::live());
+    let ssh_exec = crate::power::shared_activity().load(std::sync::atomic::Ordering::Relaxed);
+    let ssh_pty = crate::ssh_persist::live_session_count();
+    let base = rc.saturating_add(ssh_exec).saturating_add(ssh_pty);
+    let probed = ACTIVE_SESSION_PROBE
+        .get()
+        .and_then(|l| l.read().ok())
+        .and_then(|g| g.as_ref().map(|f| f()))
+        .unwrap_or(0);
+    base.max(probed)
+}
+
+/// Safely stage an OpenWrt `meshharbord.xz` payload on flash-constrained
+/// routers: verifies SHA-256 and checks `available_bytes >= len + 256 KiB`
+/// BEFORE replacing any existing `meshharbord.xz`, writing via temp + fsync +
+/// atomic rename so a failed/truncated update never bricks the router.
+pub fn stage_openwrt_xz_safely(
+    staged_xz: &std::path::Path,
+    target_dir: &std::path::Path,
+    expected_sha256_hex: &str,
+    available_bytes: u64,
+) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    const FLASH_HEADROOM_BYTES: u64 = 256 * 1024;
+    let bytes = std::fs::read(staged_xz)
+        .with_context(|| format!("reading staged router archive {}", staged_xz.display()))?;
+    let actual_hex = format!("{:x}", Sha256::digest(&bytes));
+    if !actual_hex.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
+        bail!(
+            "OpenWrt archive SHA-256 mismatch (expected {}, got {actual_hex})",
+            expected_sha256_hex.trim()
+        );
+    }
+    let need = (bytes.len() as u64).saturating_add(FLASH_HEADROOM_BYTES);
+    if available_bytes < need {
+        bail!(
+            "insufficient OpenWrt flash headroom ({available_bytes} bytes free, need {need} bytes)"
+        );
+    }
+    std::fs::create_dir_all(target_dir)
+        .with_context(|| format!("creating router target dir {}", target_dir.display()))?;
+    let tmp = target_dir.join(format!(".meshharbord.xz.tmp.{}", std::process::id()));
+    let final_path = target_dir.join("meshharbord.xz");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &final_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("atomically staging {}", final_path.display()));
+    }
+    Ok(final_path)
 }
 
 /// Work an installer would cut short: file transfers in flight, plus an
@@ -4347,6 +4436,38 @@ pub fn request_update_now(pin: Option<String>) -> bool {
 /// Act on a check outcome: log, and on `UpdateReady` spawn the
 /// installer + signal shutdown. Returns `true` when the loop should
 /// exit (installer running, agent about to be replaced). Shared by the
+/// Async wrapper around [`act_on_outcome`] used by [`run_periodic`]:
+/// 1. Before restarting, emits a bounded `TargetRestarting` notice over active
+///    remote-control DataChannels and records the pending update version for
+///    surviving SSH PTY hosts (`FR-141`).
+/// 2. Offloads blocking installer execution (`dpkg` / tarball unpack / MSI
+///    spawn) onto `tokio::task::spawn_blocking` so Tokio worker threads never
+///    stall and trip the async watchdog during package installation.
+async fn act_on_outcome_async(
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+) -> bool {
+    if let CheckOutcome::UpdateReady { ref latest, .. } = outcome {
+        crate::ssh_persist::record_pending_update_version(latest);
+        let told = crate::sleep_notice::notify_target_restarting(latest).await;
+        if told > 0 {
+            tracing::info!(
+                latest = %latest,
+                told,
+                "auto-updater: announced TargetRestarting to active remote-control sessions"
+            );
+        }
+    }
+    let tx = shutdown_tx.clone();
+    match tokio::task::spawn_blocking(move || act_on_outcome(outcome, &tx)).await {
+        Ok(exiting) => exiting,
+        Err(e) => {
+            tracing::error!(error = %e, "auto-updater: blocking installer task panicked");
+            false
+        }
+    }
+}
+
 /// periodic and forced paths.
 fn act_on_outcome(outcome: CheckOutcome, shutdown_tx: &tokio::sync::watch::Sender<bool>) -> bool {
     act_on_outcome_with(outcome, shutdown_tx, spawn_installer_with_watch)
@@ -4643,7 +4764,7 @@ pub async fn run_periodic(
                 }
                 return;
             }
-            if act_on_outcome(outcome, &shutdown_tx) {
+            if act_on_outcome_async(outcome, &shutdown_tx).await {
                 return;
             }
             schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
@@ -4673,7 +4794,7 @@ pub async fn run_periodic(
         } = outcome
         {
             let active = active_work();
-            let rc_sessions = crate::gpu_clock::active_rc_sessions();
+            let rc_sessions = active_interactive_sessions();
             let net_transition = net_transition_recent();
             let desktop_connected = crate::companion::connected_version().is_some();
             let (idle_secs, screen_locked) = if desktop_connected {
@@ -4733,7 +4854,7 @@ pub async fn run_periodic(
             }
             return;
         }
-        if act_on_outcome(outcome, &shutdown_tx) {
+        if act_on_outcome_async(outcome, &shutdown_tx).await {
             return;
         }
         schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
@@ -8906,13 +9027,43 @@ mod install_owner_fence_tests {
 
     #[test]
     fn desktop_auto_install_gate_defers_for_active_sessions_and_active_user() {
-        // Active remote-control session always defers below the force cap.
+        // Active interactive RC/SSH session defers for up to MAX_SESSION_DEFERS
+        // (6 hours at 5 min cadence) rather than killing sessions at 14 min.
         assert_eq!(
             decide_desktop_auto_install(0, 1, false, true, Some(3600), true, 0),
             DesktopInstallGate::Defer {
                 reason: "active_session",
-                recheck: NET_DEFER_RECHECK,
+                recheck: SESSION_DEFER_RECHECK,
             }
+        );
+        // Still defers well past the old MAX_CONSECUTIVE_DEFERS (7 = 14 min).
+        assert_eq!(
+            decide_desktop_auto_install(
+                0,
+                1,
+                false,
+                true,
+                Some(3600),
+                true,
+                MAX_CONSECUTIVE_DEFERS
+            ),
+            DesktopInstallGate::Defer {
+                reason: "active_session",
+                recheck: SESSION_DEFER_RECHECK,
+            }
+        );
+        // Bounded ceiling: forces through only after MAX_SESSION_DEFERS (6 h).
+        assert_eq!(
+            decide_desktop_auto_install(
+                0,
+                1,
+                false,
+                true,
+                Some(3600),
+                true,
+                MAX_SESSION_DEFERS
+            ),
+            DesktopInstallGate::InstallNow
         );
         // Active desktop user (< 15 min idle, unlocked) defers with user_active.
         assert_eq!(
@@ -8974,5 +9125,52 @@ mod install_owner_fence_tests {
         record_staged_installer("agent-v0.4.217", &path, &hex);
         std::fs::write(&path, b"tampered-bytes").unwrap();
         assert!(take_valid_staged("agent-v0.4.217").is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_safe_updater_tests {
+    use super::*;
+
+    #[test]
+    fn session_safe_updater_defers_past_legacy_14min_and_caps_at_6h() {
+        assert_eq!(UPDATE_CONNECT_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(SESSION_DEFER_RECHECK, Duration::from_secs(5 * 60));
+        assert_eq!(MAX_SESSION_DEFERS, 72);
+        assert_eq!(
+            decide_desktop_auto_install(0, 1, false, true, Some(3600), true, MAX_CONSECUTIVE_DEFERS),
+            DesktopInstallGate::Defer {
+                reason: "active_session",
+                recheck: SESSION_DEFER_RECHECK,
+            }
+        );
+        assert_eq!(
+            decide_desktop_auto_install(0, 1, false, true, Some(3600), true, MAX_SESSION_DEFERS),
+            DesktopInstallGate::InstallNow
+        );
+    }
+
+    #[test]
+    fn openwrt_xz_staging_checks_digest_and_flash_headroom_atomically() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("download.xz");
+        let dst_dir = dir.path().join("flash");
+        let payload = b"fake-xz-router-payload";
+        std::fs::write(&src, payload).unwrap();
+        let digest = format!("{:x}", Sha256::digest(payload));
+
+        // Insufficient flash headroom must refuse BEFORE touching target_dir.
+        assert!(stage_openwrt_xz_safely(&src, &dst_dir, &digest, 1024).is_err());
+        assert!(!dst_dir.join("meshharbord.xz").exists());
+
+        // Digest mismatch must refuse.
+        assert!(stage_openwrt_xz_safely(&src, &dst_dir, "0000", 10 * 1024 * 1024).is_err());
+
+        // Valid digest + headroom stages atomically.
+        let staged = stage_openwrt_xz_safely(&src, &dst_dir, &digest, 10 * 1024 * 1024).unwrap();
+        assert_eq!(staged, dst_dir.join("meshharbord.xz"));
+        assert_eq!(std::fs::read(&staged).unwrap(), payload);
     }
 }

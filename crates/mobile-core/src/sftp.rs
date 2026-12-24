@@ -1,12 +1,14 @@
 //! SFTP file drop, directory listing, and download over passwordless MeshHarbor SSH grants
 //! (`mh-sftp@meshharbor.net` with fallback to standard `sftp`).
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::stream::{FuturesOrdered, StreamExt};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode, Version};
@@ -32,7 +34,20 @@ const HASH_FILE_EXT: &str = "hash-file@meshharbor.net";
 
 /// Streaming chunk size (64 KiB — keeps iOS/Android memory footprint minimal).
 const SFTP_CHUNK_SIZE: usize = 64 * 1024;
+/// Default bounded in-flight pipelined SFTP requests (8 x 64 KiB = 512 KiB BDP window).
+pub const DEFAULT_MOBILE_PIPELINE_DEPTH: usize = 8;
+/// Maximum allowed in-flight pipelined SFTP requests on mobile devices (1 MiB window).
+pub const MAX_MOBILE_PIPELINE_DEPTH: usize = 16;
+/// Periodic durable checkpoint interval during resumable mobile downloads (2 MiB).
+const MOBILE_DOWNLOAD_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
+/// Default bounded transient reconnect retries for mobile SFTP transfers.
+const DEFAULT_MOBILE_RETRIES: usize = 3;
+const MOBILE_RETRY_BACKOFF_MS: &[u64] = &[500, 1_500, 4_000];
 const SFTP_OP_TIMEOUT_SECS: u64 = 60;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SftpUploadParams {
@@ -46,6 +61,12 @@ pub struct SftpUploadParams {
     /// Explicit confirmation required to replace an existing remote file (defaults to `false`).
     #[serde(default)]
     pub overwrite: bool,
+    /// Enable deterministic `.stage` prefix-verified resume across disconnects (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub resumable: bool,
+    /// Bounded in-flight pipelined SFTP write requests (default `8`, clamped `1..=16`).
+    #[serde(default)]
+    pub max_inflight: Option<usize>,
     #[serde(default)]
     pub two_factor_code: Option<String>,
     #[serde(default)]
@@ -56,6 +77,8 @@ pub struct SftpUploadParams {
 pub struct SftpUploadResult {
     pub remote_path: String,
     pub bytes_written: u64,
+    #[serde(default)]
+    pub resumed_from: u64,
     pub sha256: String,
     pub subsystem: String,
 }
@@ -97,6 +120,12 @@ pub struct SftpDownloadParams {
     pub tenant_id: Option<String>,
     pub remote_path: String,
     pub local_path: String,
+    /// Enable deterministic `.stage` prefix-verified resume across disconnects (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub resumable: bool,
+    /// Bounded in-flight pipelined SFTP read requests (default `8`, clamped `1..=16`).
+    #[serde(default)]
+    pub max_inflight: Option<usize>,
     #[serde(default)]
     pub two_factor_code: Option<String>,
     #[serde(default)]
@@ -108,8 +137,40 @@ pub struct SftpDownloadResult {
     pub remote_path: String,
     pub local_path: String,
     pub bytes_read: u64,
+    #[serde(default)]
+    pub resumed_from: u64,
     pub sha256: String,
     pub subsystem: String,
+}
+
+/// Cooperative cancellation handle for mobile SFTP uploads and downloads.
+#[derive(Debug, Clone, Default)]
+pub struct SftpCancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SftpCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// Durable checkpoint sidecar for resumable mobile SFTP downloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MobileDownloadStageMeta {
+    remote_path: String,
+    remote_size: u64,
+    remote_mtime: Option<u32>,
+    verified_offset: u64,
+    prefix_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -283,6 +344,185 @@ pub fn sibling_temp_upload_path(dest_path: &str, token: &str) -> String {
     }
 }
 
+/// Deterministic sibling staging path (`<parent>/.mh-stage-<tag16>.part`) derived from
+/// `(dest_path, total_size, head_tag)` so interrupted mobile uploads resume instead of
+/// restarting from byte 0.
+pub fn deterministic_remote_stage_path(dest_path: &str, fingerprint: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"mh-mobile-upload-stage-v1\0");
+    h.update(dest_path.as_bytes());
+    h.update(b"\0");
+    h.update(fingerprint.as_bytes());
+    let tag = &hex::encode(h.finalize())[..16];
+    let trimmed = dest_path.trim();
+    let uses_backslash = trimmed.contains('\\') && !trimmed.contains('/');
+    let sep = if uses_backslash { '\\' } else { '/' };
+    let stage_name = format!(".mh-stage-{tag}.part");
+    match trimmed.rfind(sep) {
+        Some(0) => format!("{sep}{stage_name}"),
+        Some(idx) => format!("{}{sep}{stage_name}", &trimmed[..idx]),
+        None => stage_name,
+    }
+}
+
+/// Deterministic local staging data + metadata sidecar paths next to `local_path`.
+pub fn deterministic_local_download_stage_paths(
+    local_path: &Path,
+    remote_path: &str,
+) -> (PathBuf, PathBuf) {
+    let mut h = Sha256::new();
+    h.update(b"mh-mobile-download-stage-v1\0");
+    h.update(remote_path.as_bytes());
+    h.update(b"\0");
+    h.update(local_path.to_string_lossy().as_bytes());
+    let tag = &hex::encode(h.finalize())[..16];
+    let base = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let part = local_path.with_file_name(format!(".{base}.mh-stage-{tag}.part"));
+    let meta = local_path.with_file_name(format!(".{base}.mh-stage-{tag}.meta.json"));
+    (part, meta)
+}
+
+fn clamp_pipeline_depth(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_MOBILE_PIPELINE_DEPTH)
+        .clamp(1, MAX_MOBILE_PIPELINE_DEPTH)
+}
+
+fn is_transient_mobile_sftp_err(err: &MobileError) -> bool {
+    match err {
+        MobileError::Timeout(_) | MobileError::Network(_) | MobileError::Io(_) => true,
+        MobileError::Sftp(msg) | MobileError::Ssh(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("eof")
+                || lower.contains("closed")
+                || lower.contains("broken pipe")
+                || lower.contains("connection reset")
+                || lower.contains("disconnected")
+                || lower.contains("channel")
+        }
+        _ => false,
+    }
+}
+
+/// Compute a lightweight local file fingerprint (`size:head64k_sha256`) without reading the
+/// whole file into memory, leaving the cursor reset at offset 0.
+fn local_upload_fingerprint(local_file: &mut File, total_size: u64) -> Result<String> {
+    local_file.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; total_size.min(SFTP_CHUNK_SIZE as u64) as usize];
+    let mut read_so_far = 0usize;
+    while read_so_far < head.len() {
+        let n = local_file.read(&mut head[read_so_far..])?;
+        if n == 0 {
+            break;
+        }
+        read_so_far += n;
+    }
+    local_file.seek(SeekFrom::Start(0))?;
+    let head_hex = hex::encode(Sha256::digest(&head[..read_so_far]));
+    Ok(format!("{total_size}:{}", &head_hex[..16]))
+}
+
+/// Hash the first `len` bytes of `file` sequentially, returning `(hex_digest, running_hasher)`
+/// with the file cursor positioned at `len`.
+fn hash_local_file_prefix(file: &mut File, len: u64) -> Result<(String, Sha256)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SFTP_CHUNK_SIZE];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(MobileError::Sftp(format!(
+                "local file ended early while verifying prefix ({remaining} bytes short)"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let hex_digest = hex::encode(hasher.clone().finalize());
+    Ok((hex_digest, hasher))
+}
+
+/// Compute remote SHA-256 of `[0, length)` using 1-RTT `hash-file@meshharbor.net` when
+/// supported, or bounded pipelined SFTP reads as a fallback on standard SFTP servers.
+async fn hash_remote_prefix_pipelined(
+    raw: &RawSftpSession,
+    caps: SftpCapabilities,
+    path: &str,
+    length: u64,
+    pipeline_depth: usize,
+) -> std::result::Result<String, SftpError> {
+    if length == 0 {
+        return Ok(hex::encode(Sha256::new().finalize()));
+    }
+    if caps.has_hash_file
+        && let Ok(Some(digest)) = verify_remote_hash_file(raw, path, length).await
+    {
+        return Ok(digest);
+    }
+
+    let handle = raw
+        .open(path, OpenFlags::READ, FileAttributes::empty())
+        .await?
+        .handle;
+    let handle_ref = handle.as_str();
+    let res = async {
+        let mut inflight = FuturesOrdered::new();
+        let mut next_offset: u64 = 0;
+        let mut hasher = Sha256::new();
+        let mut hashed: u64 = 0;
+
+        while next_offset < length || !inflight.is_empty() {
+            while next_offset < length && inflight.len() < pipeline_depth {
+                let want = (length - next_offset).min(SFTP_CHUNK_SIZE as u64) as u32;
+                let req_off = next_offset;
+                next_offset = next_offset.saturating_add(u64::from(want));
+                inflight.push_back(async move {
+                    let data = raw.read(handle_ref, req_off, want).await?;
+                    Ok::<(u64, Vec<u8>), SftpError>((req_off, data.data))
+                });
+            }
+            if let Some(chunk_res) = inflight.next().await {
+                let (_off, data) = chunk_res?;
+                if data.is_empty() {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "remote '{path}' truncated during prefix hash at {hashed}/{length}"
+                    )));
+                }
+                hasher.update(&data);
+                hashed = hashed.saturating_add(data.len() as u64);
+            }
+        }
+        if hashed != length {
+            return Err(SftpError::UnexpectedBehavior(format!(
+                "remote '{path}' prefix hash short read ({hashed}/{length})"
+            )));
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+    .await;
+    let _ = raw.close(&handle).await;
+    res
+}
+
+fn write_download_stage_meta(meta_path: &Path, meta: &MobileDownloadStageMeta) -> Result<()> {
+    let bytes = serde_json::to_vec(meta)?;
+    let tmp = meta_path.with_extension("meta.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, meta_path)?;
+    Ok(())
+}
+
 fn is_not_found_sftp_err(err: &SftpError) -> bool {
     matches!(err, SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile)
 }
@@ -360,6 +600,8 @@ fn remote_exists_conflict(dest: &str) -> MobileError {
     ))
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn upload_via_raw_session(
     raw: &RawSftpSession,
     caps: SftpCapabilities,
@@ -369,6 +611,37 @@ async fn upload_via_raw_session(
     explicit_remote_path: Option<&str>,
     overwrite: bool,
 ) -> Result<SftpUploadResult> {
+    upload_via_raw_session_opts(
+        raw,
+        caps,
+        subsystem,
+        local_file,
+        file_name,
+        explicit_remote_path,
+        overwrite,
+        false,
+        DEFAULT_MOBILE_PIPELINE_DEPTH,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_via_raw_session_opts(
+    raw: &RawSftpSession,
+    caps: SftpCapabilities,
+    subsystem: String,
+    local_file: &mut File,
+    file_name: &str,
+    explicit_remote_path: Option<&str>,
+    overwrite: bool,
+    resumable: bool,
+    pipeline_depth: usize,
+    cancel: Option<&SftpCancelToken>,
+) -> Result<SftpUploadResult> {
+    let pipeline_depth = pipeline_depth.clamp(1, MAX_MOBILE_PIPELINE_DEPTH);
+    let total_size = local_file.metadata()?.len();
+
     let remote_dest = match explicit_remote_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -413,60 +686,145 @@ async fn upload_via_raw_session(
         }
     }
 
-    // Stream into a unique sibling temporary file created exclusively (`CREATE | EXCLUDE | WRITE`).
-    let mut opened_temp: Option<(String, String)> = None;
-    let mut last_open_err: Option<SftpError> = None;
-    for _ in 0..3 {
-        let uuid_hex = Uuid::new_v4().simple().to_string();
-        let candidate = sibling_temp_upload_path(&remote_dest, &uuid_hex[..8]);
-        match raw
-            .open(
-                &candidate,
-                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                FileAttributes::empty(),
-            )
-            .await
+    // Determine staging path & verified resume offset.
+    let (temp_path, remote_handle, mut resume_offset, mut hasher) = if resumable {
+        let fp = local_upload_fingerprint(local_file, total_size)?;
+        let stage_path = deterministic_remote_stage_path(&remote_dest, &fp);
+        let mut verified_resume: u64 = 0;
+        let mut running_hasher = Sha256::new();
+
+        if let Some(st) = remote_entry_attrs(raw, &stage_path).await?
+            && !st.is_dir()
+            && !st.is_symlink()
         {
-            Ok(h) => {
-                opened_temp = Some((candidate, h.handle));
-                break;
+            let remote_len = st.size.unwrap_or(0).min(total_size);
+            if remote_len > 0 {
+                let (local_prefix_sha, prefix_hasher) =
+                    hash_local_file_prefix(local_file, remote_len)?;
+                match hash_remote_prefix_pipelined(raw, caps, &stage_path, remote_len, pipeline_depth)
+                    .await
+                {
+                    Ok(remote_prefix_sha)
+                        if remote_prefix_sha.eq_ignore_ascii_case(&local_prefix_sha) =>
+                    {
+                        verified_resume = remote_len;
+                        running_hasher = prefix_hasher;
+                    }
+                    Ok(_) => {
+                        // Prefix mismatch — discard stale stage and restart cleanly from 0.
+                        let _ = raw.remove(&stage_path).await;
+                        local_file.seek(SeekFrom::Start(0))?;
+                    }
+                    Err(_) => {
+                        local_file.seek(SeekFrom::Start(0))?;
+                    }
+                }
             }
-            Err(e) => {
-                last_open_err = Some(e);
+        } else {
+            local_file.seek(SeekFrom::Start(0))?;
+        }
+
+        let open_flags = if verified_resume > 0 {
+            OpenFlags::CREATE | OpenFlags::WRITE
+        } else {
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+        };
+        let handle = raw
+            .open(&stage_path, open_flags, FileAttributes::empty())
+            .await
+            .map_err(|e| {
+                MobileError::Sftp(format!(
+                    "opening resumable stage file '{stage_path}' for '{remote_dest}': {e}"
+                ))
+            })?
+            .handle;
+        (stage_path, handle, verified_resume, running_hasher)
+    } else {
+        local_file.seek(SeekFrom::Start(0))?;
+        // Stream into a unique sibling temporary file created exclusively (`CREATE | EXCLUDE | WRITE`).
+        let mut opened_temp: Option<(String, String)> = None;
+        let mut last_open_err: Option<SftpError> = None;
+        for _ in 0..3 {
+            let uuid_hex = Uuid::new_v4().simple().to_string();
+            let candidate = sibling_temp_upload_path(&remote_dest, &uuid_hex[..8]);
+            match raw
+                .open(
+                    &candidate,
+                    OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                    FileAttributes::empty(),
+                )
+                .await
+            {
+                Ok(h) => {
+                    opened_temp = Some((candidate, h.handle));
+                    break;
+                }
+                Err(e) => {
+                    last_open_err = Some(e);
+                }
             }
         }
-    }
-    let (temp_path, remote_handle) = match opened_temp {
-        Some(pair) => pair,
-        None => {
-            let err_msg = last_open_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown open error".into());
-            return Err(MobileError::Sftp(format!(
-                "opening temporary upload file for '{remote_dest}': {err_msg}"
-            )));
-        }
+        let (temp_path, remote_handle) = match opened_temp {
+            Some(pair) => pair,
+            None => {
+                let err_msg = last_open_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown open error".into());
+                return Err(MobileError::Sftp(format!(
+                    "opening temporary upload file for '{remote_dest}': {err_msg}"
+                )));
+            }
+        };
+        (temp_path, remote_handle, 0u64, Sha256::new())
     };
 
-    let mut buf = vec![0u8; SFTP_CHUNK_SIZE];
-    let mut offset: u64 = 0;
-    let mut hasher = Sha256::new();
+    local_file.seek(SeekFrom::Start(resume_offset))?;
+    let mut offset: u64 = resume_offset;
 
+    // Bounded in-flight pipelined SFTP writes (`pipeline_depth` chunks concurrent on wire).
     let write_loop: Result<()> = async {
-        loop {
-            let n = local_file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let mut inflight = FuturesOrdered::new();
+        let mut eof = false;
+
+        while !eof || !inflight.is_empty() {
+            if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+                // Drain in-flight writes before returning Cancelled so remote `.stage`
+                // stays clean and resumable!
+                while let Some(res) = inflight.next().await {
+                    let _ = res;
+                }
+                return Err(MobileError::Sftp("SFTP upload cancelled".into()));
             }
-            hasher.update(&buf[..n]);
-            raw.write(&remote_handle, offset, buf[..n].to_vec())
-                .await
-                .map_err(|e| {
-                    MobileError::Sftp(format!(
-                        "writing remote temp '{temp_path}' at {offset}: {e}"
-                    ))
-                })?;
-            offset = offset.saturating_add(n as u64);
+            while !eof && inflight.len() < pipeline_depth {
+                if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+                    break;
+                }
+                let mut chunk = vec![0u8; SFTP_CHUNK_SIZE];
+                let n = local_file.read(&mut chunk)?;
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                chunk.truncate(n);
+                hasher.update(&chunk);
+                let write_off = offset;
+                offset = offset.saturating_add(n as u64);
+                let handle_ref = remote_handle.as_str();
+                let temp_ref = temp_path.as_str();
+                inflight.push_back(async move {
+                    raw.write(handle_ref, write_off, chunk)
+                        .await
+                        .map_err(|e| {
+                            MobileError::Sftp(format!(
+                                "writing remote temp '{temp_ref}' at {write_off}: {e}"
+                            ))
+                        })
+                        .map(|_| ())
+                });
+            }
+            if let Some(res) = inflight.next().await {
+                res?;
+            }
         }
         if caps.has_fsync {
             match raw.fsync(&remote_handle).await {
@@ -485,11 +843,18 @@ async fn upload_via_raw_session(
 
     let close_res = raw.close(&remote_handle).await;
     if let Err(e) = write_loop {
-        let _ = raw.remove(&temp_path).await;
+        // Non-resumable single-shot uploads remove temp immediately; resumable uploads
+        // PRESERVE `.stage` on cancellation or transient write failures so reconnects
+        // resume directly from the verified prefix!
+        if !resumable {
+            let _ = raw.remove(&temp_path).await;
+        }
         return Err(e);
     }
     if let Err(e) = close_res {
-        let _ = raw.remove(&temp_path).await;
+        if !resumable {
+            let _ = raw.remove(&temp_path).await;
+        }
         return Err(MobileError::Sftp(format!(
             "closing remote temp '{temp_path}': {e}"
         )));
@@ -510,7 +875,9 @@ async fn upload_via_raw_session(
             }
         }
         Err(e) => {
-            let _ = raw.remove(&temp_path).await;
+            if !resumable {
+                let _ = raw.remove(&temp_path).await;
+            }
             return Err(MobileError::Sftp(format!(
                 "verifying remote temp '{temp_path}': {e}"
             )));
@@ -526,7 +893,9 @@ async fn upload_via_raw_session(
             }
             Ok(_) => {}
             Err(e) => {
-                let _ = raw.remove(&temp_path).await;
+                if !resumable {
+                    let _ = raw.remove(&temp_path).await;
+                }
                 return Err(MobileError::Sftp(format!(
                     "verifying SHA-256 of remote temp '{temp_path}': {e}"
                 )));
@@ -593,9 +962,14 @@ async fn upload_via_raw_session(
         }
     }
 
+    if resume_offset > offset {
+        resume_offset = offset;
+    }
+
     Ok(SftpUploadResult {
         remote_path: remote_dest,
         bytes_written: offset,
+        resumed_from: resume_offset,
         sha256: local_sha256,
         subsystem,
     })
@@ -604,14 +978,27 @@ async fn upload_via_raw_session(
 /// Upload a local mobile file to a MeshHarbor peer's `Downloads/` drop folder (or explicit `remote_path`).
 ///
 /// Validates and opens the local file first, refuses to clobber existing remote files unless
-/// `overwrite == true`, streams into a unique sibling `.mh-upload-<uuid8>.part` temporary file,
-/// verifies completion, and atomically promotes to `remote_path`.
+/// `overwrite == true`, streams via bounded in-flight pipelined writes into a sibling staging file
+/// (deterministic & resumable across transient reconnects by default), verifies completion, and
+/// atomically promotes to `remote_path`.
 pub async fn upload_file(
     control: &Arc<ControlPlane>,
     overlay: &OverlayEngine,
     protector: &SharedSocketProtector,
     account: &AccountProfile,
     params: SftpUploadParams,
+) -> Result<SftpUploadResult> {
+    upload_file_cancellable(control, overlay, protector, account, params, None).await
+}
+
+/// Cancellable variant of [`upload_file`].
+pub async fn upload_file_cancellable(
+    control: &Arc<ControlPlane>,
+    overlay: &OverlayEngine,
+    protector: &SharedSocketProtector,
+    account: &AccountProfile,
+    params: SftpUploadParams,
+    cancel: Option<&SftpCancelToken>,
 ) -> Result<SftpUploadResult> {
     let local = PathBuf::from(params.local_path.trim());
     // Validate AND open local source file FIRST — before connecting or touching any remote file.
@@ -628,33 +1015,72 @@ pub async fn upload_file(
         )));
     }
     let file_name = sanitize_drop_filename(&local)?;
+    let pipeline_depth = clamp_pipeline_depth(params.max_inflight);
+    let max_attempts = if params.resumable {
+        DEFAULT_MOBILE_RETRIES
+    } else {
+        0
+    };
 
-    let sftp = ConnectedSftp::open(
-        control,
-        overlay,
-        protector,
-        account,
-        &params.agent_id,
-        params.tenant_id.as_deref(),
-        params.two_factor_code,
-        params.account,
-    )
-    .await?;
+    let mut last_err: Option<MobileError> = None;
+    for attempt in 0..=max_attempts {
+        if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+            return Err(MobileError::Sftp("SFTP upload cancelled".into()));
+        }
+        if attempt > 0 {
+            let backoff_ms = MOBILE_RETRY_BACKOFF_MS
+                .get((attempt - 1).min(MOBILE_RETRY_BACKOFF_MS.len() - 1))
+                .copied()
+                .unwrap_or(4_000);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+        let sftp = match ConnectedSftp::open(
+            control,
+            overlay,
+            protector,
+            account,
+            &params.agent_id,
+            params.tenant_id.as_deref(),
+            params.two_factor_code.clone(),
+            params.account.clone(),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) if attempt < max_attempts && is_transient_mobile_sftp_err(&e) => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
-    let subsystem = sftp.subsystem.clone();
-    let res = upload_via_raw_session(
-        &sftp.raw,
-        sftp.caps,
-        subsystem,
-        &mut local_file,
-        &file_name,
-        params.remote_path.as_deref(),
-        params.overwrite,
-    )
-    .await;
+        let subsystem = sftp.subsystem.clone();
+        let res = upload_via_raw_session_opts(
+            &sftp.raw,
+            sftp.caps,
+            subsystem,
+            &mut local_file,
+            &file_name,
+            params.remote_path.as_deref(),
+            params.overwrite,
+            params.resumable,
+            pipeline_depth,
+            cancel,
+        )
+        .await;
+        sftp.close().await;
 
-    sftp.close().await;
-    res
+        match res {
+            Ok(ok) => return Ok(ok),
+            Err(e) if attempt < max_attempts && is_transient_mobile_sftp_err(&e) => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| MobileError::Sftp("SFTP upload failed".into())))
 }
 
 /// List entries in a remote directory on a MeshHarbor peer over SFTP.
@@ -753,13 +1179,275 @@ pub async fn list_dir(
     res
 }
 
-/// Download a remote file from a MeshHarbor peer to `local_path` (atomic write via sibling temp file).
+#[allow(clippy::too_many_arguments)]
+async fn download_via_raw_session_opts(
+    raw: &RawSftpSession,
+    caps: SftpCapabilities,
+    subsystem: String,
+    remote_path: &str,
+    local_path: &Path,
+    resumable: bool,
+    pipeline_depth: usize,
+    cancel: Option<&SftpCancelToken>,
+) -> Result<SftpDownloadResult> {
+    let pipeline_depth = pipeline_depth.clamp(1, MAX_MOBILE_PIPELINE_DEPTH);
+    let remote_attrs = raw
+        .stat(remote_path)
+        .await
+        .map_err(|e| MobileError::Sftp(format!("stat remote '{remote_path}': {e}")))?
+        .attrs;
+    if remote_attrs.is_dir() {
+        return Err(MobileError::Sftp(format!(
+            "remote path '{remote_path}' is a directory"
+        )));
+    }
+    let remote_size = remote_attrs.size;
+    let remote_mtime = remote_attrs.mtime;
+
+    let remote_handle = raw
+        .open(remote_path, OpenFlags::READ, FileAttributes::empty())
+        .await
+        .map_err(|e| MobileError::Sftp(format!("opening remote '{remote_path}': {e}")))?
+        .handle;
+
+    let (stage_part, stage_meta) = if resumable {
+        deterministic_local_download_stage_paths(local_path, remote_path)
+    } else {
+        let tmp = local_path.with_file_name(format!(
+            ".{}.dl-{}",
+            local_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file"),
+            Uuid::new_v4().simple()
+        ));
+        let meta = tmp.with_extension("meta.json");
+        (tmp, meta)
+    };
+
+    // Attempt prefix-verified resume when a matching deterministic local `.part` + `.meta` exists.
+    let mut resume_offset: u64 = 0;
+    let mut hasher = Sha256::new();
+    let mut out_file = if resumable && stage_part.exists() {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&stage_part)?;
+        let part_len = f.metadata()?.len();
+        let can_try_resume = remote_size.is_none_or(|sz| part_len <= sz) && part_len > 0;
+        let meta_matches = fs::read(&stage_meta)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<MobileDownloadStageMeta>(&b).ok())
+            .is_some_and(|m| {
+                m.remote_path == remote_path
+                    && remote_size.is_none_or(|sz| m.remote_size == sz)
+                    && (m.remote_mtime.is_none() || m.remote_mtime == remote_mtime)
+            });
+
+        if can_try_resume && (meta_matches || !stage_meta.exists()) {
+            let (local_sha, prefix_hasher) = hash_local_file_prefix(&mut f, part_len)?;
+            let remote_sha_ok = if caps.has_hash_file {
+                verify_remote_hash_file(raw, remote_path, part_len)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&local_sha))
+            } else {
+                // Without remote hash-file extension, trust persisted `.meta.json` digest match
+                // against live local bytes + matching `(remote_size, remote_mtime)`.
+                fs::read(&stage_meta)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<MobileDownloadStageMeta>(&b).ok())
+                    .is_some_and(|m| {
+                        m.verified_offset == part_len
+                            && m.prefix_sha256.eq_ignore_ascii_case(&local_sha)
+                    })
+            };
+            if remote_sha_ok {
+                resume_offset = part_len;
+                hasher = prefix_hasher;
+                f.seek(SeekFrom::Start(resume_offset))?;
+                f
+            } else {
+                f.set_len(0)?;
+                f.seek(SeekFrom::Start(0))?;
+                f
+            }
+        } else {
+            f.set_len(0)?;
+            f.seek(SeekFrom::Start(0))?;
+            f
+        }
+    } else {
+        File::create(&stage_part)?
+    };
+
+    let mut offset: u64 = resume_offset;
+    let mut last_checkpoint: u64 = resume_offset;
+
+    let dl_loop: Result<()> = async {
+        let mut inflight = FuturesOrdered::new();
+        let mut next_req_offset: u64 = resume_offset;
+        let mut reached_eof = remote_size.is_some_and(|sz| next_req_offset >= sz);
+
+        while !reached_eof || !inflight.is_empty() {
+            if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+                break;
+            }
+            while !reached_eof && inflight.len() < pipeline_depth {
+                if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+                    break;
+                }
+                let want = match remote_size {
+                    Some(sz) => {
+                        if next_req_offset >= sz {
+                            reached_eof = true;
+                            break;
+                        }
+                        (sz - next_req_offset).min(SFTP_CHUNK_SIZE as u64) as u32
+                    }
+                    None => SFTP_CHUNK_SIZE as u32,
+                };
+                let req_off = next_req_offset;
+                next_req_offset = next_req_offset.saturating_add(u64::from(want));
+                let handle_ref = remote_handle.as_str();
+                inflight.push_back(async move {
+                    match raw.read(handle_ref, req_off, want).await {
+                        Ok(chunk) => Ok((req_off, chunk.data)),
+                        Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
+                            Ok((req_off, Vec::new()))
+                        }
+                        Err(e) => Err(MobileError::Sftp(format!(
+                            "reading remote '{remote_path}' at {req_off}: {e}"
+                        ))),
+                    }
+                });
+            }
+
+            if let Some(chunk_res) = inflight.next().await {
+                let (req_off, data) = chunk_res?;
+                if data.is_empty() {
+                    break;
+                }
+                if req_off != offset {
+                    return Err(MobileError::Sftp(format!(
+                        "non-contiguous SFTP read response for '{remote_path}': expected {offset}, got {req_off}"
+                    )));
+                }
+                hasher.update(&data);
+                out_file.write_all(&data)?;
+                offset = offset.saturating_add(data.len() as u64);
+
+                if resumable && offset.saturating_sub(last_checkpoint) >= MOBILE_DOWNLOAD_CHECKPOINT_BYTES {
+                    out_file.sync_all()?;
+                    let _ = write_download_stage_meta(
+                        &stage_meta,
+                        &MobileDownloadStageMeta {
+                            remote_path: remote_path.to_string(),
+                            remote_size: remote_size.unwrap_or(offset),
+                            remote_mtime,
+                            verified_offset: offset,
+                            prefix_sha256: hex::encode(hasher.clone().finalize()),
+                        },
+                    );
+                    last_checkpoint = offset;
+                }
+
+                if (data.len() as usize) < SFTP_CHUNK_SIZE
+                    && remote_size.is_none_or(|sz| offset >= sz)
+                {
+                    reached_eof = true;
+                }
+            }
+        }
+
+        if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+            out_file.sync_all()?;
+            if resumable {
+                let _ = write_download_stage_meta(
+                    &stage_meta,
+                    &MobileDownloadStageMeta {
+                        remote_path: remote_path.to_string(),
+                        remote_size: remote_size.unwrap_or(offset),
+                        remote_mtime,
+                        verified_offset: offset,
+                        prefix_sha256: hex::encode(hasher.clone().finalize()),
+                    },
+                );
+            }
+            return Err(MobileError::Sftp("SFTP download cancelled".into()));
+        }
+
+        if let Some(sz) = remote_size
+            && offset != sz
+        {
+            return Err(MobileError::Sftp(format!(
+                "short download for '{remote_path}': received {offset}/{sz} bytes"
+            )));
+        }
+
+        out_file.sync_all()?;
+        Ok(())
+    }
+    .await;
+
+    let _ = raw.close(&remote_handle).await;
+    if let Err(e) = dl_loop {
+        if resumable && offset > 0 {
+            let _ = out_file.sync_all();
+            let _ = write_download_stage_meta(
+                &stage_meta,
+                &MobileDownloadStageMeta {
+                    remote_path: remote_path.to_string(),
+                    remote_size: remote_size.unwrap_or(offset),
+                    remote_mtime,
+                    verified_offset: offset,
+                    prefix_sha256: hex::encode(hasher.clone().finalize()),
+                },
+            );
+        }
+        drop(out_file);
+        if !resumable {
+            let _ = fs::remove_file(&stage_part);
+            let _ = fs::remove_file(&stage_meta);
+        }
+        return Err(e);
+    }
+    drop(out_file);
+    fs::rename(&stage_part, local_path)?;
+    let _ = fs::remove_file(&stage_meta);
+
+    Ok(SftpDownloadResult {
+        remote_path: remote_path.to_string(),
+        local_path: local_path.to_string_lossy().to_string(),
+        bytes_read: offset,
+        resumed_from: resume_offset,
+        sha256: hex::encode(hasher.finalize()),
+        subsystem,
+    })
+}
+
+/// Download a remote file from a MeshHarbor peer to `local_path` using bounded in-flight
+/// pipelined reads, deterministic `.stage` prefix-verified resume across disconnects, and
+/// atomic sibling rename.
 pub async fn download_file(
     control: &Arc<ControlPlane>,
     overlay: &OverlayEngine,
     protector: &SharedSocketProtector,
     account: &AccountProfile,
     params: SftpDownloadParams,
+) -> Result<SftpDownloadResult> {
+    download_file_cancellable(control, overlay, protector, account, params, None).await
+}
+
+/// Cancellable variant of [`download_file`].
+pub async fn download_file_cancellable(
+    control: &Arc<ControlPlane>,
+    overlay: &OverlayEngine,
+    protector: &SharedSocketProtector,
+    account: &AccountProfile,
+    params: SftpDownloadParams,
+    cancel: Option<&SftpCancelToken>,
 ) -> Result<SftpDownloadResult> {
     let remote_path = params.remote_path.trim().to_string();
     let local_path = PathBuf::from(params.local_path.trim());
@@ -774,89 +1462,70 @@ pub async fn download_file(
         fs::create_dir_all(parent)?;
     }
 
-    let sftp = ConnectedSftp::open(
-        control,
-        overlay,
-        protector,
-        account,
-        &params.agent_id,
-        params.tenant_id.as_deref(),
-        params.two_factor_code,
-        params.account,
-    )
-    .await?;
+    let pipeline_depth = clamp_pipeline_depth(params.max_inflight);
+    let max_attempts = if params.resumable {
+        DEFAULT_MOBILE_RETRIES
+    } else {
+        0
+    };
 
-    let subsystem = sftp.subsystem.clone();
-    let res = async {
-        let remote_handle = sftp
-            .raw
-            .open(&remote_path, OpenFlags::READ, FileAttributes::empty())
-            .await
-            .map_err(|e| MobileError::Sftp(format!("opening remote '{remote_path}': {e}")))?
-            .handle;
-
-        let tmp_path = local_path.with_file_name(format!(
-            ".{}.dl-{}",
-            local_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file"),
-            Uuid::new_v4().simple()
-        ));
-
-        let mut out_file = File::create(&tmp_path)?;
-        let mut offset: u64 = 0;
-        let mut hasher = Sha256::new();
-
-        let dl_loop: Result<()> = async {
-            loop {
-                match sftp
-                    .raw
-                    .read(&remote_handle, offset, SFTP_CHUNK_SIZE as u32)
-                    .await
-                {
-                    Ok(chunk) => {
-                        if chunk.data.is_empty() {
-                            break;
-                        }
-                        hasher.update(&chunk.data);
-                        out_file.write_all(&chunk.data)?;
-                        offset = offset.saturating_add(chunk.data.len() as u64);
-                    }
-                    Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
-                    Err(e) => {
-                        return Err(MobileError::Sftp(format!(
-                            "reading remote '{remote_path}' at {offset}: {e}"
-                        )));
-                    }
-                }
+    let mut last_err: Option<MobileError> = None;
+    for attempt in 0..=max_attempts {
+        if cancel.is_some_and(SftpCancelToken::is_cancelled) {
+            return Err(MobileError::Sftp("SFTP download cancelled".into()));
+        }
+        if attempt > 0 {
+            let backoff_ms = MOBILE_RETRY_BACKOFF_MS
+                .get((attempt - 1).min(MOBILE_RETRY_BACKOFF_MS.len() - 1))
+                .copied()
+                .unwrap_or(4_000);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+        let sftp = match ConnectedSftp::open(
+            control,
+            overlay,
+            protector,
+            account,
+            &params.agent_id,
+            params.tenant_id.as_deref(),
+            params.two_factor_code.clone(),
+            params.account.clone(),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) if attempt < max_attempts && is_transient_mobile_sftp_err(&e) => {
+                last_err = Some(e);
+                continue;
             }
-            out_file.sync_all()?;
-            Ok(())
-        }
-        .await;
+            Err(e) => return Err(e),
+        };
 
-        let _ = sftp.raw.close(&remote_handle).await;
-        if let Err(e) = dl_loop {
-            drop(out_file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        drop(out_file);
-        fs::rename(&tmp_path, &local_path)?;
-
-        Ok(SftpDownloadResult {
-            remote_path,
-            local_path: local_path.to_string_lossy().to_string(),
-            bytes_read: offset,
-            sha256: hex::encode(hasher.finalize()),
+        let subsystem = sftp.subsystem.clone();
+        let res = download_via_raw_session_opts(
+            &sftp.raw,
+            sftp.caps,
             subsystem,
-        })
-    }
-    .await;
+            &remote_path,
+            &local_path,
+            params.resumable,
+            pipeline_depth,
+            cancel,
+        )
+        .await;
+        sftp.close().await;
 
-    sftp.close().await;
-    res
+        match res {
+            Ok(ok) => return Ok(ok),
+            Err(e) if attempt < max_attempts && is_transient_mobile_sftp_err(&e) => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| MobileError::Sftp("SFTP download failed".into())))
 }
 
 #[cfg(test)]
@@ -865,15 +1534,16 @@ mod tests {
     use std::collections::HashMap;
     use std::io::SeekFrom;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use russh_sftp::protocol::{Attrs, Handle, Name, Status};
+    use russh_sftp::protocol::{Attrs, Data, Handle, Name, Status};
     use tempfile::TempDir;
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
     #[derive(Default)]
     struct MockSftpOpts {
         advertise_posix_rename: bool,
         advertise_hash_file: bool,
         fail_writes_after: Option<usize>,
+        fail_reads_after: Option<usize>,
     }
 
     struct MockSftpServer {
@@ -882,6 +1552,7 @@ mod tests {
         next_handle: u64,
         handles: HashMap<String, tokio::fs::File>,
         write_calls: Arc<AtomicUsize>,
+        read_calls: Arc<AtomicUsize>,
     }
 
     impl MockSftpServer {
@@ -892,6 +1563,7 @@ mod tests {
                 next_handle: 0,
                 handles: HashMap::new(),
                 write_calls: Arc::new(AtomicUsize::new(0)),
+                read_calls: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -981,6 +1653,38 @@ mod tests {
             let mut f = self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
             f.flush().await.map_err(Self::map_err)?;
             Ok(Self::ok_status(id))
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: String,
+            offset: u64,
+            len: u32,
+        ) -> std::result::Result<Data, Self::Error> {
+            if let Some(after) = self.opts.fail_reads_after
+                && self.read_calls.fetch_add(1, Ordering::SeqCst) >= after
+            {
+                return Err(StatusCode::Failure);
+            }
+            let f = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+            f.seek(SeekFrom::Start(offset))
+                .await
+                .map_err(Self::map_err)?;
+            let mut buf = vec![0u8; len as usize];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = f.read(&mut buf[filled..]).await.map_err(Self::map_err)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                return Err(StatusCode::Eof);
+            }
+            buf.truncate(filled);
+            Ok(Data { id, data: buf })
         }
 
         async fn write(
@@ -1108,10 +1812,20 @@ mod tests {
                 }
                 let path = std::str::from_utf8(&data[4..4 + path_len])
                     .map_err(|_| StatusCode::BadMessage)?;
+                let off_start = 4 + path_len;
+                let off = u64::from_be_bytes(data[off_start..off_start + 8].try_into().unwrap())
+                    as usize;
+                let len = u64::from_be_bytes(
+                    data[off_start + 8..off_start + 16].try_into().unwrap(),
+                ) as usize;
                 let bytes = tokio::fs::read(self.resolve(path))
                     .await
                     .map_err(Self::map_err)?;
-                let digest = Sha256::digest(&bytes).to_vec();
+                let end = off.checked_add(len).ok_or(StatusCode::BadMessage)?;
+                if end > bytes.len() {
+                    return Err(StatusCode::Eof);
+                }
+                let digest = Sha256::digest(&bytes[off..end]).to_vec();
                 return Ok(Packet::ExtendedReply(
                     russh_sftp::protocol::ExtendedReply { id, data: digest },
                 ));
@@ -1210,6 +1924,7 @@ mod tests {
                 advertise_posix_rename: true,
                 advertise_hash_file: true,
                 fail_writes_after: None,
+                ..Default::default()
             },
         )
         .await;
@@ -1253,6 +1968,7 @@ mod tests {
                     advertise_posix_rename: true,
                     advertise_hash_file: true,
                     fail_writes_after: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1292,6 +2008,7 @@ mod tests {
                     advertise_posix_rename: false,
                     advertise_hash_file: false,
                     fail_writes_after: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1374,6 +2091,7 @@ mod tests {
                 advertise_posix_rename: true,
                 advertise_hash_file: false,
                 fail_writes_after: Some(1),
+                ..Default::default()
             },
         )
         .await;
@@ -1433,5 +2151,199 @@ mod tests {
         assert!(err.to_string().contains("is a directory"), "{err}");
         assert!(target_dir.is_dir());
         assert!(list_part_files(remote_dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipelined_resumable_upload_preserves_stage_and_resumes_only_remaining_bytes() {
+        let remote_dir = TempDir::new().unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let local_src = local_dir.path().join("video.bin");
+        // 10 chunks (640 KiB) so pipelining + mid-transfer failure + resume are exercised.
+        let mut payload = Vec::with_capacity(10 * SFTP_CHUNK_SIZE);
+        for i in 0..(10 * SFTP_CHUNK_SIZE) {
+            payload.push(((i * 31) % 251) as u8);
+        }
+        fs::write(&local_src, &payload).unwrap();
+
+        // Attempt 1: fail after 3 writes -> must preserve deterministic `.mh-stage-*.part`.
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_posix_rename: true,
+                    advertise_hash_file: true,
+                    fail_writes_after: Some(3),
+                    fail_reads_after: None,
+                },
+            )
+            .await;
+            let mut f = File::open(&local_src).unwrap();
+            let err = upload_via_raw_session_opts(
+                &raw,
+                caps,
+                MH_SFTP_SUBSYSTEM.to_string(),
+                &mut f,
+                "video.bin",
+                Some("/video.bin"),
+                true,
+                true,
+                4,
+                None,
+            )
+            .await
+            .expect_err("mid-stream failure should interrupt attempt 1");
+            assert!(err.to_string().contains("writing remote temp"), "{err}");
+        }
+
+        // Verify `.mh-stage-*.part` is preserved on remote!
+        let stages: Vec<String> = fs::read_dir(remote_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".mh-stage-") && n.ends_with(".part"))
+            .collect();
+        assert_eq!(stages.len(), 1, "resumable upload MUST preserve .stage file");
+        let staged_len = fs::metadata(remote_dir.path().join(&stages[0]))
+            .unwrap()
+            .len();
+        assert_eq!(staged_len, (3 * SFTP_CHUNK_SIZE) as u64);
+
+        // Attempt 2: reconnect on healthy mock SFTP -> resumes from exact 3-chunk prefix!
+        let (raw2, caps2) = connect_mock_sftp(
+            remote_dir.path().to_path_buf(),
+            MockSftpOpts {
+                advertise_posix_rename: true,
+                advertise_hash_file: true,
+                fail_writes_after: None,
+                fail_reads_after: None,
+            },
+        )
+        .await;
+        let mut f2 = File::open(&local_src).unwrap();
+        let res = upload_via_raw_session_opts(
+            &raw2,
+            caps2,
+            MH_SFTP_SUBSYSTEM.to_string(),
+            &mut f2,
+            "video.bin",
+            Some("/video.bin"),
+            true,
+            true,
+            8,
+            None,
+        )
+        .await
+        .expect("attempt 2 must resume and complete byte-exact");
+
+        assert_eq!(res.resumed_from, (3 * SFTP_CHUNK_SIZE) as u64);
+        assert_eq!(res.bytes_written, payload.len() as u64);
+        assert_eq!(res.sha256, hex::encode(Sha256::digest(&payload)));
+        assert_eq!(fs::read(remote_dir.path().join("video.bin")).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn pipelined_resumable_download_preserves_stage_on_interrupt_and_resumes_cleanly() {
+        let remote_dir = TempDir::new().unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let mut payload = Vec::with_capacity(9 * SFTP_CHUNK_SIZE + 1234);
+        for i in 0..(9 * SFTP_CHUNK_SIZE + 1234) {
+            payload.push(((i * 17) % 247) as u8);
+        }
+        fs::write(remote_dir.path().join("dataset.bin"), &payload).unwrap();
+        let local_dst = local_dir.path().join("dataset.bin");
+
+        // Attempt 1: fail reads after 4 chunks -> preserves local `.part` + `.meta.json`.
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_posix_rename: true,
+                    advertise_hash_file: true,
+                    fail_writes_after: None,
+                    fail_reads_after: Some(4),
+                },
+            )
+            .await;
+            let err = download_via_raw_session_opts(
+                &raw,
+                caps,
+                MH_SFTP_SUBSYSTEM.to_string(),
+                "/dataset.bin",
+                &local_dst,
+                true,
+                4,
+                None,
+            )
+            .await
+            .expect_err("mid-download read failure should interrupt attempt 1");
+            assert!(err.to_string().contains("reading remote"), "{err}");
+        }
+
+        let (stage_part, stage_meta) =
+            deterministic_local_download_stage_paths(&local_dst, "/dataset.bin");
+        assert!(stage_part.exists(), "local stage .part must be preserved");
+        assert!(stage_meta.exists(), "local stage .meta.json must be preserved");
+        assert!(!local_dst.exists(), "final dst must not exist yet");
+
+        // Attempt 2: cancelled immediately via SftpCancelToken -> still preserves stage!
+        {
+            let (raw, caps) = connect_mock_sftp(
+                remote_dir.path().to_path_buf(),
+                MockSftpOpts {
+                    advertise_posix_rename: true,
+                    advertise_hash_file: true,
+                    fail_writes_after: None,
+                    fail_reads_after: None,
+                },
+            )
+            .await;
+            let cancel = SftpCancelToken::new();
+            cancel.cancel();
+            let err = download_via_raw_session_opts(
+                &raw,
+                caps,
+                MH_SFTP_SUBSYSTEM.to_string(),
+                "/dataset.bin",
+                &local_dst,
+                true,
+                8,
+                Some(&cancel),
+            )
+            .await
+            .expect_err("cancelled download must return Cancelled");
+            assert!(err.to_string().contains("cancelled"), "{err:?}");
+            assert!(stage_part.exists(), "cancelled download must preserve .part");
+        }
+
+        // Attempt 3: healthy reconnect -> resumes from 4 chunks and commits byte-exact!
+        let (raw3, caps3) = connect_mock_sftp(
+            remote_dir.path().to_path_buf(),
+            MockSftpOpts {
+                advertise_posix_rename: true,
+                advertise_hash_file: true,
+                fail_writes_after: None,
+                fail_reads_after: None,
+            },
+        )
+        .await;
+        let res = download_via_raw_session_opts(
+            &raw3,
+            caps3,
+            MH_SFTP_SUBSYSTEM.to_string(),
+            "/dataset.bin",
+            &local_dst,
+            true,
+            8,
+            None,
+        )
+        .await
+        .expect("attempt 3 must resume and complete byte-exact");
+
+        assert_eq!(res.resumed_from, (4 * SFTP_CHUNK_SIZE) as u64);
+        assert_eq!(res.bytes_read, payload.len() as u64);
+        assert_eq!(res.sha256, hex::encode(Sha256::digest(&payload)));
+        assert_eq!(fs::read(&local_dst).unwrap(), payload);
+        assert!(!stage_part.exists(), "committed download removes stage part");
+        assert!(!stage_meta.exists(), "committed download removes stage meta");
     }
 }

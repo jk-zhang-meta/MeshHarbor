@@ -265,10 +265,10 @@ impl FrameType {
     pub const fn allowed_flags_mask(self) -> u8 {
         match self {
             Self::Bind => BIND_FLAG_ACK,
-            Self::Data => DATA_FLAG_FINAL_BLOCK,
+            Self::Data => DATA_FLAG_FINAL_BLOCK | DATA_FLAG_RETRY_REASSIGN,
             Self::Written => 0,
             Self::Durable => DURABLE_FLAG_VERIFIED | DURABLE_FLAG_COMMITTED,
-            Self::End => END_FLAG_HAS_WHOLE_SHA256,
+            Self::End => END_FLAG_HAS_WHOLE_SHA256 | END_FLAG_LANE_FAILOVER,
             Self::Abort => 0,
             Self::Drain => DRAIN_FLAG_KTLS_EPOCH | DRAIN_FLAG_ACK,
         }
@@ -292,12 +292,17 @@ impl FrameType {
 pub const BIND_FLAG_ACK: u8 = 0x01;
 /// `DATA` flag: marks the final block touching EOF.
 pub const DATA_FLAG_FINAL_BLOCK: u8 = 0x01;
+/// `DATA` flag: block was reassigned to a surviving lane after draining a failed lane.
+pub const DATA_FLAG_RETRY_REASSIGN: u8 = 0x02;
 /// `DURABLE` flag: transfer reached EOF and passed whole-file verification (staged).
 pub const DURABLE_FLAG_VERIFIED: u8 = 0x01;
 /// `DURABLE` flag: transfer completed the full 12-step atomic commit into `dest_path`.
 pub const DURABLE_FLAG_COMMITTED: u8 = 0x02;
 /// `END` flag: payload carries `EndPayload` with the sender's whole-file SHA-256.
 pub const END_FLAG_HAS_WHOLE_SHA256: u8 = 0x01;
+/// `END` flag: sender performed clean per-lane failover; `EndPayload.total_lanes` is the
+/// exact number of surviving lanes sending `END` after draining failed lane(s).
+pub const END_FLAG_LANE_FAILOVER: u8 = 0x02;
 /// `DRAIN` flag: rotation triggered by 16 GiB bounded `kTLS` epoch.
 pub const DRAIN_FLAG_KTLS_EPOCH: u8 = 0x01;
 /// `DRAIN` flag: receiver acknowledgement that drained lane finished all in-flight writes.
@@ -1377,6 +1382,15 @@ impl BulkV3ReorderWindow {
         Ok(())
     }
 
+    /// Returns `true` if `file_offset` has already completed disk write (and is NOT currently
+    /// in flight), allowing idempotent `WRITTEN` reply on a failover-reassigned block whose
+    /// original ACK was lost on a dropped lane.
+    pub fn is_already_written(&self, file_offset: u64) -> bool {
+        !self.in_flight.contains(&file_offset)
+            && (file_offset < self.contiguous_written_end
+                || self.completed_above.contains_key(&file_offset))
+    }
+
     /// Release a reserved block if positioned disk I/O failed before commit.
     pub fn release_failed_block(&mut self, file_offset: u64) {
         self.in_flight.remove(&file_offset);
@@ -1632,6 +1646,20 @@ impl SenderWindowTracker {
         if let Some(slot) = self.in_flight_per_lane.get_mut(usize::from(lane_index)) {
             *slot = slot.saturating_add(len);
             self.offset_to_lane.insert(offset, lane_index);
+        }
+    }
+
+    /// Release per-lane outstanding accounting for drained blocks belonging to a failed lane
+    /// before those blocks are re-dispatched onto surviving lanes (keeping aggregate
+    /// `in_flight_bytes` accurate because the blocks are still awaiting `WRITTEN`).
+    pub fn release_failed_lane_blocks(&mut self, lane_index: u8, offsets_and_lens: &[(u64, u64)]) {
+        for &(offset, len) in offsets_and_lens {
+            if self.offset_to_lane.get(&offset).copied() == Some(lane_index) {
+                self.offset_to_lane.remove(&offset);
+                if let Some(slot) = self.in_flight_per_lane.get_mut(usize::from(lane_index)) {
+                    *slot = slot.saturating_sub(len);
+                }
+            }
         }
     }
 

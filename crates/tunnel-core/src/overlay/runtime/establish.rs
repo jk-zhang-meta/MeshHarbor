@@ -192,17 +192,28 @@ pub(super) fn poke_settled(
     (hs && !data_pending, data_pending)
 }
 
+#[cfg(test)]
 pub(super) fn standby_tee_wanted(
     poke: Option<PokeArm>,
     answered: bool,
     capable: bool,
     now: Instant,
 ) -> bool {
+    standby_tee_wanted_with_arm(poke, answered, capable, now, STANDBY_ARM_AFTER)
+}
+
+pub(super) fn standby_tee_wanted_with_arm(
+    poke: Option<PokeArm>,
+    answered: bool,
+    capable: bool,
+    now: Instant,
+    arm_after: Duration,
+) -> bool {
     capable
         && !answered
         && poke.is_some_and(|p| {
             (p.from_business || p.from_major)
-                && now.saturating_duration_since(p.at) >= STANDBY_ARM_AFTER
+                && now.saturating_duration_since(p.at) >= arm_after
         })
 }
 
@@ -211,6 +222,7 @@ pub(super) fn standby_tee_wanted(
 /// proof that follows is answered), or the peer's own copies arriving ahead
 /// of its direct packets (the reciprocal window, which needs no hello: a
 /// peer that copies to us takes copies).
+#[cfg(test)]
 pub(super) fn standby_tee_decision(
     poke: Option<PokeArm>,
     answered: bool,
@@ -219,9 +231,29 @@ pub(super) fn standby_tee_decision(
     reciprocal: bool,
     now: Instant,
 ) -> bool {
+    standby_tee_decision_with_arm(
+        poke,
+        answered,
+        capable,
+        early,
+        reciprocal,
+        now,
+        STANDBY_ARM_AFTER,
+    )
+}
+
+pub(super) fn standby_tee_decision_with_arm(
+    poke: Option<PokeArm>,
+    answered: bool,
+    capable: bool,
+    early: bool,
+    reciprocal: bool,
+    now: Instant,
+    arm_after: Duration,
+) -> bool {
     reciprocal
         || (early && capable && !answered)
-        || standby_tee_wanted(poke, answered, capable, now)
+        || standby_tee_wanted_with_arm(poke, answered, capable, now, arm_after)
 }
 
 /// FR-139 — enumerate all advertised LAN candidates for `cfg` against `ctx`.
@@ -715,7 +747,6 @@ impl OverlayRuntime {
                 view_changed = true;
             }
             if wg.peer_is_dormant_or_waking(&e.pubkey) == Some(true)
-                || !e.is_direct
                 || !hs_done
                 || now.saturating_duration_since(e.since) < crate::overlay::lifecycle::DIRECT_GRACE
             {
@@ -723,40 +754,38 @@ impl OverlayRuntime {
                 e.confirm_due = None;
                 continue;
             }
-            // #280 — an answered handshake still waiting for its keepalive:
-            // book when it comes due so the sweep is pulled forward to judge it.
-            e.confirm_due = super::responder_confirm()
+            // #280 — an answered handshake still waiting for its keepalive
+            // (direct carriers only): book when it comes due using the
+            // SRTT-scaled responder confirmation window.
+            let confirm_deadline =
+                crate::overlay::lifecycle::adaptive_responder_confirm_deadline(e.last_rtt_ms);
+            e.confirm_due = (e.is_direct && super::responder_confirm())
                 .then(|| wg.peer_responder_unconfirmed_age(&e.pubkey))
                 .flatten()
-                .map(|age| {
-                    now + crate::overlay::lifecycle::RESPONDER_CONFIRM_DEADLINE.saturating_sub(age)
-                });
+                .map(|age| now + confirm_deadline.saturating_sub(age));
             let Some(traffic) = wg.peer_business_traffic(&e.pubkey) else {
                 samples.remove(nid);
                 continue;
             };
             let previous = samples.get(nid).copied();
             let mut retapped = previous.and_then(|s| s.retapped);
-            // §6.3 F1 — a business proof still unanswered after
-            // BUSINESS_POKE_RETAP_AFTER gets ONE fresh initiation, so its 2 s
-            // window judges two attempts. Once per proof (keyed by its arm
-            // instant), never for a Major poke. Judged BEFORE the traffic
-            // sample below: a proof armed by sparse traffic (one packet per
-            // 15 s, field 2026-11-17) sees no new tx in the next second, and
-            // gating the re-send on fresh tx meant it never fired — one lost
-            // initiation or response then convicted a healthy carrier.
+            // §6.3 F1 — a business proof still unanswered after the
+            // SRTT-scaled retap delay gets ONE fresh initiation, so its
+            // window judges two attempts (works on both direct and relay
+            // carriers so silent relay blackholes also get a second try).
+            let retap_after =
+                crate::overlay::lifecycle::adaptive_business_retap_after(e.last_rtt_ms);
             if let Some(p) = e.poke
                 && p.from_business
                 && !p.from_major
                 && super::business_poke_fast()
                 && retapped != Some(p.at)
-                && now.saturating_duration_since(p.at)
-                    >= crate::overlay::lifecycle::BUSINESS_POKE_RETAP_AFTER
+                && now.saturating_duration_since(p.at) >= retap_after
                 && !wg.peer_initiator_hs_answered(&e.pubkey, p.at)
                 && wg.retap_carrier_revalidation(&e.pubkey)
             {
                 retapped = Some(p.at);
-                info!(peer = %nid, tier = ?e.tier,
+                info!(peer = %nid, tier = ?e.tier, is_direct = e.is_direct,
                     "overlay: business proof still unanswered — second initiation");
             }
             let (pending, arm) = match previous {
@@ -791,19 +820,19 @@ impl OverlayRuntime {
                     from_confirm: false,
                 });
                 e.proof_tx_mark = Some((now, traffic.0));
-                info!(peer = %nid, tier = ?e.tier,
-                    "overlay: unanswered business traffic — fast validation of the direct carrier");
+                info!(peer = %nid, tier = ?e.tier, is_direct = e.is_direct,
+                    "overlay: unanswered business traffic — fast validation of the carrier");
             }
         }
         view_changed
     }
 
     /// F5 — the business watch. Arms the same business proof the scout
-    /// does, once business traffic has gone unanswered for
+    /// does, once business traffic has gone unanswered for the SRTT-scaled
     /// [`super::business_watch_window`], sampling every
-    /// [`super::BUSINESS_WATCH_TICK`] instead of every second. It never
-    /// settles a proof or judges a carrier, and leaves the F1 re-send to the
-    /// scout. Returns whether it armed one.
+    /// [`super::BUSINESS_WATCH_TICK`] instead of every second. Covers BOTH
+    /// direct and relay carriers so silent relay blackholes are probed
+    /// promptly instead of stalling for 45–90 s.
     pub(super) fn watch_business_traffic(
         &self,
         wg: &mut WgDevice,
@@ -818,7 +847,6 @@ impl OverlayRuntime {
         let mut armed = false;
         for (nid, e) in by_node.iter_mut() {
             if wg.peer_is_dormant_or_waking(&e.pubkey) == Some(true)
-                || !e.is_direct
                 || !wg.peer_handshake_done(&e.pubkey).unwrap_or(false)
                 || now.saturating_duration_since(e.since) < crate::overlay::lifecycle::DIRECT_GRACE
             {
@@ -838,7 +866,8 @@ impl OverlayRuntime {
                 *s = super::BusinessWatchSample::new(e.since, tx, rx);
                 continue;
             }
-            if !super::business_watch_step(s, e.since, tx, rx, now, window) {
+            let peer_window = super::adaptive_business_watch_window(window, e.last_rtt_ms);
+            if !super::business_watch_step(s, e.since, tx, rx, now, peer_window) {
                 continue;
             }
             if wg.request_carrier_revalidation(&e.pubkey) {
@@ -850,8 +879,9 @@ impl OverlayRuntime {
                 });
                 e.proof_tx_mark = Some((now, tx));
                 armed = true;
-                info!(peer = %nid, tier = ?e.tier, watch_ms = window.as_millis() as u64,
-                    "overlay: unanswered business traffic — fast validation of the direct carrier");
+                info!(peer = %nid, tier = ?e.tier, is_direct = e.is_direct,
+                    watch_ms = peer_window.as_millis() as u64,
+                    "overlay: unanswered business traffic — fast validation of the carrier");
             }
         }
         armed
@@ -952,13 +982,15 @@ impl OverlayRuntime {
                 .poke
                 .is_some_and(|p| poke_settled(wg, &e.pubkey, e.is_direct, p).0);
             let capable = crate::overlay::disco::standby_capable(&e.pubkey, now);
-            let tee = standby_tee_decision(
+            let arm_after = super::adaptive_standby_arm_after(e.last_rtt_ms);
+            let tee = standby_tee_decision_with_arm(
                 e.poke,
                 answered,
                 capable,
                 e.early_standby,
                 wg.peer_standby_reciprocal(&e.pubkey),
                 now,
+                arm_after,
             );
             wg.set_standby_tee(&e.pubkey, tee.then(|| mux.clone()));
         }
@@ -1015,7 +1047,8 @@ impl OverlayRuntime {
             {
                 continue;
             }
-            if waited >= super::EARLY_STANDBY_AFTER {
+            let early_after = super::adaptive_early_standby_after(e.last_rtt_ms);
+            if waited >= early_after {
                 e.early_standby = true;
                 changed = true;
                 let waited_ms = waited.as_millis() as u64;
@@ -1246,7 +1279,15 @@ impl OverlayRuntime {
                     _ => false,
                 };
             let v = carrier_tick(&HealthInputs {
-                business_poke_window: super::business_poke_window(),
+                business_poke_window: crate::overlay::lifecycle::adaptive_business_poke_deadline(
+                    super::business_poke_window(),
+                    e.last_rtt_ms,
+                ),
+                major_poke_window: crate::overlay::lifecycle::adaptive_major_poke_deadline(
+                    e.last_rtt_ms,
+                ),
+                relay_business_poke_window:
+                    crate::overlay::lifecycle::adaptive_relay_business_poke_deadline(e.last_rtt_ms),
                 tier: e.tier,
                 is_direct: e.is_direct,
                 // An ORG carrier lives only as long as its session: once the
@@ -1391,13 +1432,12 @@ impl OverlayRuntime {
             // window is only honest against a FRESH initiation — boringtun's
             // last re-send of an in-flight poke can already be ~5 s old.
             // An unanswered business packet is evidence to VERIFY the path
-            // before TCP backs off and the next idle sweep clears its
-            // one-way counter. Keep the normal handshake proof/deadline;
-            // healthy one-way traffic can answer without a carrier switch.
-            let unanswered_traffic = e.is_direct && handshake_done && v.bad_sweeps > 0;
-            let forced = force_poke != ForcedPoke::No
-                && e.is_direct
-                && should_poke_on_netchange(handshake_done);
+            // (direct OR relay!) before TCP backs off and silent relay
+            // blackholes stall for 45–90 s. Healthy one-way traffic answers
+            // the rekey probe without switching carriers.
+            let unanswered_traffic = handshake_done && v.bad_sweeps > 0;
+            let forced =
+                force_poke != ForcedPoke::No && should_poke_on_netchange(handshake_done);
             let business_rearm =
                 unanswered_traffic && e.poke.is_some_and(|p| !p.from_major && !p.from_business);
             // #280 — beside the one transition: an answered handshake the
@@ -1470,6 +1510,7 @@ impl OverlayRuntime {
                 {
                     crate::overlay::wg::MultipathFailure::Promoted(kind) => {
                         Self::apply_multipath_promotion(e, wg, kind);
+                        self.notify_carrier_healed();
                         carrier_lost = true;
                     }
                     crate::overlay::wg::MultipathFailure::Pending => {}
@@ -1628,6 +1669,7 @@ impl OverlayRuntime {
                 false
             };
             if rehomed {
+                self.notify_carrier_healed();
                 info!(peer = %nid, tier = ?tier, reason = reason.as_str(),
                     "overlay: carrier convicted — live session kept on /derp floor in place (no new handshake)");
             } else {
@@ -6509,6 +6551,95 @@ mod tests {
                 .direct_loss_suspect_at(&peer, now + Duration::from_secs(3))
                 .is_none(),
             "same-Via Direct roam with bumped carrier_gen must fence the prior loss window"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_blackhole_triggers_fast_business_poke_and_convicts_in_seconds() {
+        let kp = WgKeypair::generate();
+        let peer_kp = WgKeypair::generate();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+        let (tun_mock, _inj, _del) = super::super::tests::MockTun::new();
+        let tf: TunFactory = {
+            let m = tun_mock.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280);
+        let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        wg.ensure_direct_demux(sock.clone());
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let ip = Ipv4Addr::new(100, 64, 0, 88);
+        let pk = peer_kp.public.to_bytes();
+        wg.add_direct_peer(sock.clone(), pk, ip, dead, true).await;
+        wg.test_latch_handshake_done(&pk);
+
+        let nid = ObjectId::from_bytes([88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut by_node = HashMap::new();
+        by_node.insert(
+            nid,
+            Installed {
+                since: Instant::now() - Duration::from_secs(30),
+                last_rx_at: Instant::now(),
+                relay_kind: Some(RelayKind::Derp),
+                ..Installed::base(pk, ip, DirectTier::Relay, Instant::now())
+            },
+        );
+        assert!(!by_node[&nid].is_direct);
+
+        // Unanswered business traffic on a RELAY carrier arms a fast business poke.
+        let mut samples = HashMap::new();
+        wg.test_set_ip_traffic(&pk, 10, 10);
+        rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
+        wg.test_set_ip_traffic(&pk, 11, 10);
+        rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
+        wg.test_set_ip_traffic(&pk, 12, 10);
+        rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
+        assert!(
+            by_node[&nid].poke.is_some_and(|p| p.from_business),
+            "relay carrier with unanswered business traffic must arm a fast business poke"
+        );
+
+        // Age the unanswered relay poke just past RELAY_BUSINESS_POKE_DEADLINE (~6 s,
+        // far below 45 s handshake deadline and 90 s rx-stale): sweep convicts it.
+        by_node.get_mut(&nid).unwrap().poke.as_mut().unwrap().at =
+            Instant::now() - crate::overlay::lifecycle::RELAY_BUSINESS_POKE_DEADLINE
+                - Duration::from_millis(50);
+        let tun: Arc<dyn TunIo> = tun_mock;
+        let mut relay_refresh = HashMap::new();
+        let mut relay: Option<RelayCoordinator> = None;
+        let current_peers: HashMap<ObjectId, NetmapPeer> = HashMap::new();
+        let lost = rt
+            .sweep_carrier_health(
+                &mut wg,
+                &mut by_node,
+                &mut relay,
+                &tun,
+                &mut relay_refresh,
+                &current_peers,
+                ForcedPoke::No,
+            )
+            .await;
+        assert!(lost, "silent relay blackhole must convict promptly");
+        assert!(!by_node.contains_key(&nid));
+    }
+
+    #[test]
+    fn high_rtt_direct_carrier_scales_business_watch_and_early_standby() {
+        let base = super::super::BUSINESS_WATCH_UNANSWERED;
+        assert_eq!(super::super::adaptive_business_watch_window(base, None), base);
+        assert!(
+            super::super::adaptive_business_watch_window(base, Some(1_000))
+                >= Duration::from_millis(2_000),
+            "1000 ms RTT must not false-arm at 400 ms"
+        );
+        assert!(
+            super::super::adaptive_early_standby_after(Some(1_200))
+                >= Duration::from_millis(2_400)
+        );
+        assert!(
+            super::super::adaptive_standby_arm_after(Some(1_200))
+                >= Duration::from_millis(2_000)
         );
     }
 }

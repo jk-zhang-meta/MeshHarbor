@@ -22,6 +22,7 @@
 //!    TLS to the edge is unavailable, disabled, fails, or times out.
 //! 6. Never logs `stream_token` or `agent_token`.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
@@ -29,9 +30,10 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
@@ -42,7 +44,7 @@ use meshharbor_remote_control::signaling::ServiceTargetWire;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
@@ -69,6 +71,32 @@ const WS_MAX_FRAME_CHUNK: usize = 64 * 1024;
 
 const TUNNEL_UPGRADE_PROTOCOL: &str = "mh-ingress-tunnel";
 const HDR_STREAM_TOKEN: &str = "x-meshharbor-stream-token";
+pub(crate) const MUX_STREAM_ID_PREFIX: &str = "mux_";
+pub(crate) const HDR_TUNNEL_MUX: &str = "x-meshharbor-tunnel-mux";
+pub(crate) const TUNNEL_MUX_VERSION: &str = "v2";
+pub(crate) const MUX_HELLO_MAGIC: &[u8; 8] = b"MHMUXV2\0";
+pub(crate) const MUX_HELLO_ACK: &[u8; 8] = b"MHMUXV2!";
+
+const MUX_FRAME_OPEN: u8 = 0x01;
+const MUX_FRAME_OPEN_OK: u8 = 0x02;
+const MUX_FRAME_OPEN_ERR: u8 = 0x03;
+const MUX_FRAME_DATA: u8 = 0x04;
+const MUX_FRAME_WINDOW: u8 = 0x05;
+const MUX_FRAME_HALF_CLOSE: u8 = 0x06;
+const MUX_FRAME_RESET: u8 = 0x07;
+const MUX_FRAME_PING: u8 = 0x08;
+const MUX_FRAME_PONG: u8 = 0x09;
+const MUX_FRAME_GOAWAY: u8 = 0x0A;
+
+const MUX_MAX_FRAME_LEN: usize = 128 * 1024;
+const MUX_MAX_DATA_CHUNK: usize = 32 * 1024;
+const MUX_MAX_CONCURRENT_CHANNELS: usize = 64;
+const MUX_CHANNEL_DUPLEX_BYTES: usize = 256 * 1024;
+const MUX_PING_INTERVAL: Duration = Duration::from_secs(20);
+const MUX_RX_DEADLINE: Duration = Duration::from_secs(60);
+const MUX_IDLE_SESSION_TTL: Duration = Duration::from_secs(180);
+const MUX_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+const MUX_WS_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Global bounded concurrency limiter for target-side reverse-tunnel accepts.
 fn accept_semaphore() -> &'static Arc<Semaphore> {
@@ -618,20 +646,22 @@ fn verify_upgrade_101_response(header_bytes: &[u8]) -> anyhow::Result<()> {
 /// `ServerName::try_from(host)`), perform `POST /_mh_ingress_tunnel/{stream_id}`
 /// with `Upgrade: mh-ingress-tunnel` and `X-MeshHarbor-Stream-Token`, verify
 /// `HTTP/1.1 101` + `Connection: upgrade` + `Upgrade: mh-ingress-tunnel`, and
-/// return a [`PrefixedIo`] preserving any early bytes read past `\r\n\r\n`.
+/// return `(PrefixedIo, mux_negotiated)` preserving any early bytes read past
+/// `\r\n\r\n`.
 pub(crate) async fn dial_direct_tls_tunnel(
     host: &str,
     port: u16,
     stream_id: &str,
     stream_token: &str,
     tls_config: Arc<rustls::ClientConfig>,
-) -> anyhow::Result<PrefixedIo<tokio_rustls::client::TlsStream<TcpStream>>> {
+) -> anyhow::Result<(PrefixedIo<tokio_rustls::client::TlsStream<TcpStream>>, bool)> {
     if port == 0 {
         bail!("edge_tls_port is 0");
     }
     let host = validate_tls_host(host).ok_or_else(|| anyhow::anyhow!("invalid edge_tls_host"))?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|_| anyhow::anyhow!("invalid TLS ServerName for edge_tls_host"))?;
+    let offer_mux = stream_id.starts_with(MUX_STREAM_ID_PREFIX);
 
     tokio::time::timeout(DIRECT_TLS_TOTAL_TIMEOUT, async {
         let tcp = TcpStream::connect((host, port))
@@ -646,12 +676,18 @@ pub(crate) async fn dial_direct_tls_tunnel(
             .await
             .context("direct edge TLS handshake failed")?;
 
+        let mux_hdr = if offer_mux {
+            format!("X-MeshHarbor-Tunnel-Mux: {TUNNEL_MUX_VERSION}\r\n")
+        } else {
+            String::new()
+        };
         let upgrade_req = format!(
             "POST /_mh_ingress_tunnel/{stream_id} HTTP/1.1\r\n\
              Host: {host}:{port}\r\n\
              Connection: Upgrade\r\n\
              Upgrade: {TUNNEL_UPGRADE_PROTOCOL}\r\n\
              X-MeshHarbor-Stream-Token: {stream_token}\r\n\
+             {mux_hdr}\
              Content-Length: 0\r\n\r\n"
         );
 
@@ -673,8 +709,9 @@ pub(crate) async fn dial_direct_tls_tunnel(
             resp_buf.extend_from_slice(&chunk[..n]);
             if let Some(header_end) = find_header_end(&resp_buf) {
                 verify_upgrade_101_response(&resp_buf[..header_end])?;
+                let mux_agreed = offer_mux && response_acknowledges_mux(&resp_buf[..header_end]);
                 let leftover = Bytes::copy_from_slice(&resp_buf[header_end..]);
-                return Ok::<_, anyhow::Error>(PrefixedIo::new(tls, leftover));
+                return Ok::<_, anyhow::Error>((PrefixedIo::new(tls, leftover), mux_agreed));
             }
             if resp_buf.len() > MAX_UPGRADE_RESP_HEADER_BYTES {
                 bail!("edge upgrade response headers exceeded 8 KiB");
@@ -683,6 +720,817 @@ pub(crate) async fn dial_direct_tls_tunnel(
     })
     .await
     .context("direct edge TLS tunnel attempt timed out")?
+}
+
+fn response_acknowledges_mux(header_bytes: &[u8]) -> bool {
+    let Ok(head_str) = std::str::from_utf8(header_bytes) else {
+        return false;
+    };
+    head_str.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case(HDR_TUNNEL_MUX)
+                && v.trim().eq_ignore_ascii_case(TUNNEL_MUX_VERSION)
+        })
+    })
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Persistent Multiplexed Reverse-Tunnel Framing (`IngressMux`)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+enum MuxFrame {
+    Open { chan_id: u32 },
+    OpenOk { chan_id: u32 },
+    OpenErr {
+        chan_id: u32,
+        code: String,
+        reason: String,
+    },
+    Data { chan_id: u32, bytes: Bytes },
+    Window { chan_id: u32, credit: u32 },
+    HalfClose { chan_id: u32 },
+    Reset { chan_id: u32, reason: String },
+    Ping { t_ms: u64 },
+    Pong { t_ms: u64 },
+    GoAway,
+}
+
+impl MuxFrame {
+    fn encode(&self) -> Vec<u8> {
+        let (ty, chan_id, body): (u8, u32, Vec<u8>) = match self {
+            Self::Open { chan_id } => (MUX_FRAME_OPEN, *chan_id, Vec::new()),
+            Self::OpenOk { chan_id } => (MUX_FRAME_OPEN_OK, *chan_id, Vec::new()),
+            Self::OpenErr {
+                chan_id,
+                code,
+                reason,
+            } => {
+                let code_b = code.as_bytes();
+                let clen = code_b.len().min(u16::MAX as usize);
+                let mut b = Vec::with_capacity(2 + clen + reason.len());
+                b.extend_from_slice(&(clen as u16).to_be_bytes());
+                b.extend_from_slice(&code_b[..clen]);
+                b.extend_from_slice(reason.as_bytes());
+                (MUX_FRAME_OPEN_ERR, *chan_id, b)
+            }
+            Self::Data { chan_id, bytes } => (MUX_FRAME_DATA, *chan_id, bytes.to_vec()),
+            Self::Window { chan_id, credit } => {
+                (MUX_FRAME_WINDOW, *chan_id, credit.to_be_bytes().to_vec())
+            }
+            Self::HalfClose { chan_id } => (MUX_FRAME_HALF_CLOSE, *chan_id, Vec::new()),
+            Self::Reset { chan_id, reason } => {
+                (MUX_FRAME_RESET, *chan_id, reason.as_bytes().to_vec())
+            }
+            Self::Ping { t_ms } => (MUX_FRAME_PING, 0, t_ms.to_be_bytes().to_vec()),
+            Self::Pong { t_ms } => (MUX_FRAME_PONG, 0, t_ms.to_be_bytes().to_vec()),
+            Self::GoAway => (MUX_FRAME_GOAWAY, 0, Vec::new()),
+        };
+        let total_len = (1 + 4 + body.len()) as u32;
+        let mut out = Vec::with_capacity(4 + total_len as usize);
+        out.extend_from_slice(&total_len.to_be_bytes());
+        out.push(ty);
+        out.extend_from_slice(&chan_id.to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    async fn read_from<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Self>> {
+        let mut len_buf = [0u8; 4];
+        match r.read_exact(&mut len_buf[..1]).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        r.read_exact(&mut len_buf[1..]).await?;
+        let total_len = u32::from_be_bytes(len_buf) as usize;
+        if !(5..=MUX_MAX_FRAME_LEN).contains(&total_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("mux frame length {total_len} out of bounds"),
+            ));
+        }
+        let mut payload = vec![0u8; total_len];
+        r.read_exact(&mut payload).await?;
+        let ty = payload[0];
+        let chan_id = u32::from_be_bytes(payload[1..5].try_into().unwrap());
+        let body = &payload[5..];
+        let frame = match ty {
+            MUX_FRAME_OPEN => Self::Open { chan_id },
+            MUX_FRAME_OPEN_OK => Self::OpenOk { chan_id },
+            MUX_FRAME_OPEN_ERR => {
+                if body.len() < 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "short OPEN_ERR frame",
+                    ));
+                }
+                let clen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                if body.len() < 2 + clen {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated OPEN_ERR code",
+                    ));
+                }
+                let code = String::from_utf8_lossy(&body[2..2 + clen]).into_owned();
+                let reason = String::from_utf8_lossy(&body[2 + clen..]).into_owned();
+                Self::OpenErr {
+                    chan_id,
+                    code,
+                    reason,
+                }
+            }
+            MUX_FRAME_DATA => Self::Data {
+                chan_id,
+                bytes: Bytes::copy_from_slice(body),
+            },
+            MUX_FRAME_WINDOW => {
+                if body.len() != 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid WINDOW frame length",
+                    ));
+                }
+                Self::Window {
+                    chan_id,
+                    credit: u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                }
+            }
+            MUX_FRAME_HALF_CLOSE => Self::HalfClose { chan_id },
+            MUX_FRAME_RESET => Self::Reset {
+                chan_id,
+                reason: String::from_utf8_lossy(body).into_owned(),
+            },
+            MUX_FRAME_PING => {
+                if body.len() != 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid PING frame length",
+                    ));
+                }
+                Self::Ping {
+                    t_ms: u64::from_be_bytes(body[0..8].try_into().unwrap()),
+                }
+            }
+            MUX_FRAME_PONG => {
+                if body.len() != 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid PONG frame length",
+                    ));
+                }
+                Self::Pong {
+                    t_ms: u64::from_be_bytes(body[0..8].try_into().unwrap()),
+                }
+            }
+            MUX_FRAME_GOAWAY => Self::GoAway,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown mux frame type 0x{other:02x}"),
+                ));
+            }
+        };
+        Ok(Some(frame))
+    }
+}
+
+/// Logical bidirectional stream riding inside a persistent [`IngressMuxClient`]
+/// reverse tunnel session. Implements `AsyncRead + AsyncWrite + Unpin + Send`
+/// so it plugs directly into `RawUpstreamIo` and `hyper` HTTP/WS proxying.
+pub(crate) struct IngressMuxChannelIo {
+    inner: tokio::io::DuplexStream,
+    _pump_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for IngressMuxChannelIo {
+    fn drop(&mut self) {
+        self._pump_abort.abort();
+    }
+}
+
+impl AsyncRead for IngressMuxChannelIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IngressMuxChannelIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Error returned when opening a logical channel on a pooled [`IngressMuxClient`].
+#[derive(Debug)]
+pub(crate) enum MuxOpenError {
+    /// Underlying pooled tunnel is dead/stale (safe to evict and retry BEFORE
+    /// sending any HTTP request headers!).
+    TransportDead(String),
+    /// Target explicitly refused or failed dialing its local service (`OPEN_ERR`).
+    TargetDialFailed { code: String, reason: String },
+}
+
+enum ChannelEvent {
+    Data(Bytes),
+    HalfClose,
+    Reset(String),
+}
+
+struct PendingOpen {
+    tx: oneshot::Sender<Result<(), (String, String)>>,
+    inbound_tx: mpsc::Sender<ChannelEvent>,
+}
+
+/// Edge-side persistent multiplexed reverse-tunnel session reused across many
+/// HTTP/WS requests to one `route_id`.
+pub(crate) struct IngressMuxClient {
+    out_tx: mpsc::Sender<MuxFrame>,
+    next_chan_id: AtomicU32,
+    channels_opened: AtomicU64,
+    alive: Arc<AtomicBool>,
+    goaway: Arc<AtomicBool>,
+    pending_opens: Arc<StdMutex<HashMap<u32, PendingOpen>>>,
+    channels: Arc<StdMutex<HashMap<u32, mpsc::Sender<ChannelEvent>>>>,
+    pending_pings: Arc<StdMutex<HashMap<u64, oneshot::Sender<()>>>>,
+    ping_seq: AtomicU64,
+    tasks: StdMutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Drop for IngressMuxClient {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        for h in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl IngressMuxClient {
+    pub(crate) fn spawn<S>(io: S) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_with_timers(io, MUX_PING_INTERVAL, MUX_RX_DEADLINE)
+    }
+
+    pub(crate) fn spawn_with_timers<S>(
+        io: S,
+        ping_interval: Duration,
+        rx_deadline: Duration,
+    ) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut rd, mut wr) = tokio::io::split(io);
+        let (out_tx, mut out_rx) = mpsc::channel::<MuxFrame>(256);
+        let alive = Arc::new(AtomicBool::new(true));
+        let goaway = Arc::new(AtomicBool::new(false));
+        let pending_opens: Arc<StdMutex<HashMap<u32, PendingOpen>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let channels: Arc<StdMutex<HashMap<u32, mpsc::Sender<ChannelEvent>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let pending_pings: Arc<StdMutex<HashMap<u64, oneshot::Sender<()>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+
+        let alive_w = Arc::clone(&alive);
+        let writer_handle = tokio::spawn(async move {
+            let mut ping_tick = tokio::time::interval(ping_interval);
+            ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_tick.tick().await;
+            let started = Instant::now();
+            loop {
+                tokio::select! {
+                    maybe = out_rx.recv() => match maybe {
+                        Some(frame) => {
+                            let bytes = frame.encode();
+                            if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = ping_tick.tick() => {
+                        let t_ms = started.elapsed().as_millis() as u64;
+                        let bytes = MuxFrame::Ping { t_ms }.encode();
+                        if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            alive_w.store(false, Ordering::Release);
+            let _ = wr.shutdown().await;
+        })
+        .abort_handle();
+
+        let alive_r = Arc::clone(&alive);
+        let goaway_r = Arc::clone(&goaway);
+        let pending_r = Arc::clone(&pending_opens);
+        let chans_r = Arc::clone(&channels);
+        let pings_r = Arc::clone(&pending_pings);
+        let out_for_r = out_tx.clone();
+        let reader_handle = tokio::spawn(async move {
+            loop {
+                let frame = match tokio::time::timeout(rx_deadline, MuxFrame::read_from(&mut rd)).await {
+                    Ok(Ok(Some(f))) => f,
+                    _ => break,
+                };
+                match frame {
+                    MuxFrame::OpenOk { chan_id } => {
+                        let maybe = pending_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&chan_id);
+                        if let Some(p) = maybe {
+                            chans_r
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(chan_id, p.inbound_tx);
+                            let _ = p.tx.send(Ok(()));
+                        }
+                    }
+                    MuxFrame::OpenErr {
+                        chan_id,
+                        code,
+                        reason,
+                    } => {
+                        let maybe = pending_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&chan_id);
+                        if let Some(p) = maybe {
+                            let _ = p.tx.send(Err((code, reason)));
+                        }
+                    }
+                    MuxFrame::Data { chan_id, bytes } => {
+                        let tx = chans_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&chan_id)
+                            .cloned();
+                        if let Some(tx) = tx
+                            && tx.send(ChannelEvent::Data(bytes)).await.is_err()
+                        {
+                            chans_r
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&chan_id);
+                        }
+                    }
+                    MuxFrame::HalfClose { chan_id } => {
+                        let tx = chans_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&chan_id)
+                            .cloned();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(ChannelEvent::HalfClose).await;
+                        }
+                    }
+                    MuxFrame::Reset { chan_id, reason } => {
+                        let tx = chans_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&chan_id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(ChannelEvent::Reset(reason)).await;
+                        }
+                    }
+                    MuxFrame::Ping { t_ms } => {
+                        let _ = out_for_r.try_send(MuxFrame::Pong { t_ms });
+                    }
+                    MuxFrame::Pong { t_ms } => {
+                        if let Some(tx) = pings_r
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&t_ms)
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                    MuxFrame::GoAway => {
+                        goaway_r.store(true, Ordering::Release);
+                    }
+                    MuxFrame::Window { .. } | MuxFrame::Open { .. } => {}
+                }
+            }
+            alive_r.store(false, Ordering::Release);
+            // Wake every pending open and channel reader cleanly.
+            pending_r
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            chans_r.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            pings_r.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        })
+        .abort_handle();
+
+        Arc::new(Self {
+            out_tx,
+            next_chan_id: AtomicU32::new(1),
+            channels_opened: AtomicU64::new(0),
+            alive,
+            goaway,
+            pending_opens,
+            channels,
+            pending_pings,
+            ping_seq: AtomicU64::new(1),
+            tasks: StdMutex::new(vec![writer_handle, reader_handle]),
+        })
+    }
+
+    pub(crate) fn is_usable(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.goaway.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn channels_opened(&self) -> u64 {
+        self.channels_opened.load(Ordering::Relaxed)
+    }
+
+    /// Actively health-probe the persistent tunnel with a `MUX_PING`/`MUX_PONG`.
+    #[allow(dead_code)]
+    pub(crate) async fn probe_health(&self, timeout: Duration) -> bool {
+        if !self.is_usable() {
+            return false;
+        }
+        let seq = self.ping_seq.fetch_add(1, Ordering::Relaxed) | (1u64 << 62);
+        let (tx, rx) = oneshot::channel();
+        self.pending_pings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(seq, tx);
+        if self.out_tx.send(MuxFrame::Ping { t_ms: seq }).await.is_err() {
+            self.pending_pings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&seq);
+            return false;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(())) => true,
+            _ => {
+                self.pending_pings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&seq);
+                false
+            }
+        }
+    }
+
+    /// Open a fresh logical stream to the target service over this persistent
+    /// multiplexed reverse tunnel, waiting for explicit `OPEN_OK` / `OPEN_ERR`.
+    pub(crate) async fn open_channel(&self) -> Result<IngressMuxChannelIo, MuxOpenError> {
+        if !self.is_usable() {
+            return Err(MuxOpenError::TransportDead("pooled mux tunnel is closed".into()));
+        }
+        let active_count = self.channels.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if active_count >= MUX_MAX_CONCURRENT_CHANNELS {
+            return Err(MuxOpenError::TransportDead(
+                "pooled mux session channel cap reached".into(),
+            ));
+        }
+
+        let chan_id = self.next_chan_id.fetch_add(1, Ordering::Relaxed);
+        let (open_tx, open_rx) = oneshot::channel();
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<ChannelEvent>(64);
+        self.pending_opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                chan_id,
+                PendingOpen {
+                    tx: open_tx,
+                    inbound_tx,
+                },
+            );
+
+        if self.out_tx.send(MuxFrame::Open { chan_id }).await.is_err() {
+            self.pending_opens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&chan_id);
+            return Err(MuxOpenError::TransportDead(
+                "failed sending MUX_OPEN on pooled tunnel".into(),
+            ));
+        }
+
+        match tokio::time::timeout(MUX_OPEN_TIMEOUT, open_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err((code, reason)))) => {
+                return Err(MuxOpenError::TargetDialFailed { code, reason });
+            }
+            Ok(Err(_)) => {
+                return Err(MuxOpenError::TransportDead(
+                    "pooled mux tunnel closed before OPEN_OK".into(),
+                ));
+            }
+            Err(_) => {
+                self.pending_opens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&chan_id);
+                let _ = self.out_tx.try_send(MuxFrame::Reset {
+                    chan_id,
+                    reason: "open_timeout".into(),
+                });
+                return Err(MuxOpenError::TransportDead(
+                    "timed out awaiting MUX_OPEN_OK".into(),
+                ));
+            }
+        }
+
+        self.channels_opened.fetch_add(1, Ordering::Relaxed);
+        let (outer, inner) = tokio::io::duplex(MUX_CHANNEL_DUPLEX_BYTES);
+        let (mut app_rd, mut app_wr) = tokio::io::split(inner);
+        let out_tx = self.out_tx.clone();
+        let channels_map = Arc::clone(&self.channels);
+
+        let pump_abort = tokio::spawn(async move {
+            let out_w = out_tx.clone();
+            let up_task = async move {
+                let mut buf = vec![0u8; MUX_MAX_DATA_CHUNK];
+                loop {
+                    match app_rd.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = out_w.send(MuxFrame::HalfClose { chan_id }).await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if out_w
+                                .send(MuxFrame::Data {
+                                    chan_id,
+                                    bytes: Bytes::copy_from_slice(&buf[..n]),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = out_w
+                                .send(MuxFrame::Reset {
+                                    chan_id,
+                                    reason: "local_read_err".into(),
+                                })
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            };
+
+            let down_task = async move {
+                while let Some(ev) = inbound_rx.recv().await {
+                    match ev {
+                        ChannelEvent::Data(bytes) => {
+                            if app_wr.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        ChannelEvent::HalfClose => {
+                            let _ = app_wr.shutdown().await;
+                            break;
+                        }
+                        ChannelEvent::Reset(_) => break,
+                    }
+                }
+                let _ = app_wr.shutdown().await;
+            };
+
+            tokio::join!(up_task, down_task);
+            channels_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&chan_id);
+        })
+        .abort_handle();
+
+        Ok(IngressMuxChannelIo {
+            inner: outer,
+            _pump_abort: pump_abort,
+        })
+    }
+}
+
+/// Target-side persistent multiplexed reverse-tunnel server loop: accepts
+/// `MUX_OPEN` frames, dials strictly the pre-validated DB-authorized `target`,
+/// replies `OPEN_OK` or fail-fast `OPEN_ERR`, and multiplexes up to
+/// [`MUX_MAX_CONCURRENT_CHANNELS`] concurrent streams with keepalive + idle GC.
+pub(crate) async fn serve_target_mux_session<S>(
+    io: S,
+    target: ValidatedTarget,
+    stream_id: &str,
+    route_id: ObjectId,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(io);
+    let (out_tx, mut out_rx) = mpsc::channel::<MuxFrame>(256);
+    let channels: Arc<StdMutex<HashMap<u32, mpsc::Sender<ChannelEvent>>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            let bytes = frame.encode();
+            if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+
+    let mut last_channel_activity = Instant::now();
+    loop {
+        let frame = match tokio::time::timeout(MUX_RX_DEADLINE, MuxFrame::read_from(&mut rd)).await {
+            Ok(Ok(Some(f))) => f,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                debug!(%stream_id, %route_id, error = %e, "public_ingress_target: mux read ended");
+                break;
+            }
+            Err(_) => {
+                debug!(%stream_id, %route_id, "public_ingress_target: mux RX deadline expired");
+                break;
+            }
+        };
+
+        match frame {
+            MuxFrame::Open { chan_id } => {
+                last_channel_activity = Instant::now();
+                let active = channels.lock().unwrap_or_else(|e| e.into_inner()).len();
+                if active >= MUX_MAX_CONCURRENT_CHANNELS {
+                    let _ = out_tx
+                        .send(MuxFrame::OpenErr {
+                            chan_id,
+                            code: "capacity_exceeded".into(),
+                            reason: "target mux concurrency limit reached".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                let target_clone = target.clone();
+                let out_clone = out_tx.clone();
+                let chans_clone = Arc::clone(&channels);
+                tokio::spawn(async move {
+                    let local_io = match dial_local_target(&target_clone).await {
+                        Ok(io) => io,
+                        Err(err) => {
+                            let _ = out_clone
+                                .send(MuxFrame::OpenErr {
+                                    chan_id,
+                                    code: "target_dial_failed".into(),
+                                    reason: err.to_string(),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let (in_tx, mut in_rx) = mpsc::channel::<ChannelEvent>(64);
+                    chans_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(chan_id, in_tx);
+                    if out_clone.send(MuxFrame::OpenOk { chan_id }).await.is_err() {
+                        chans_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&chan_id);
+                        return;
+                    }
+
+                    let (mut local_rd, mut local_wr) = tokio::io::split(local_io);
+                    let out_r = out_clone.clone();
+                    let local_to_mux = async move {
+                        let mut buf = vec![0u8; MUX_MAX_DATA_CHUNK];
+                        loop {
+                            match local_rd.read(&mut buf).await {
+                                Ok(0) => {
+                                    let _ = out_r.send(MuxFrame::HalfClose { chan_id }).await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if out_r
+                                        .send(MuxFrame::Data {
+                                            chan_id,
+                                            bytes: Bytes::copy_from_slice(&buf[..n]),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = out_r
+                                        .send(MuxFrame::Reset {
+                                            chan_id,
+                                            reason: "local_read_err".into(),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let mux_to_local = async move {
+                        while let Some(ev) = in_rx.recv().await {
+                            match ev {
+                                ChannelEvent::Data(bytes) => {
+                                    if local_wr.write_all(&bytes).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                ChannelEvent::HalfClose => {
+                                    let _ = local_wr.shutdown().await;
+                                    break;
+                                }
+                                ChannelEvent::Reset(_) => break,
+                            }
+                        }
+                        let _ = local_wr.shutdown().await;
+                    };
+
+                    tokio::join!(local_to_mux, mux_to_local);
+                    chans_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&chan_id);
+                });
+            }
+            MuxFrame::Data { chan_id, bytes } => {
+                last_channel_activity = Instant::now();
+                let tx = channels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&chan_id)
+                    .cloned();
+                if let Some(tx) = tx
+                    && tx.send(ChannelEvent::Data(bytes)).await.is_err()
+                {
+                    channels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&chan_id);
+                }
+            }
+            MuxFrame::HalfClose { chan_id } => {
+                let tx = channels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&chan_id)
+                    .cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(ChannelEvent::HalfClose).await;
+                }
+            }
+            MuxFrame::Reset { chan_id, reason } => {
+                let tx = channels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&chan_id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(ChannelEvent::Reset(reason)).await;
+                }
+            }
+            MuxFrame::Ping { t_ms } => {
+                let _ = out_tx.try_send(MuxFrame::Pong { t_ms });
+                if channels.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    && last_channel_activity.elapsed() > MUX_IDLE_SESSION_TTL
+                {
+                    let _ = out_tx.send(MuxFrame::GoAway).await;
+                    break;
+                }
+            }
+            MuxFrame::Pong { .. } | MuxFrame::Window { .. } => {}
+            MuxFrame::GoAway => break,
+            MuxFrame::OpenOk { .. } | MuxFrame::OpenErr { .. } => {}
+        }
+    }
+
+    channels.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drop(out_tx);
+    let _ = writer.await;
+    Ok(())
 }
 
 async fn dial_local_target(target: &ValidatedTarget) -> anyhow::Result<LocalTargetIo> {
@@ -837,7 +1685,7 @@ async fn handle_accept_validated(
     let route_id = params.route_id;
 
     // 1. Outbound transport ladder: Direct verified TLS to edge first -> WS relay fallback.
-    let mut remote_io_opt: Option<(RemoteTunnelIo, &'static str)> = None;
+    let mut remote_io_opt: Option<(RemoteTunnelIo, &'static str, bool)> = None;
 
     if let Some(raw_host) = params.edge_tls_host.as_deref()
         && let Some(host) = validate_tls_host(raw_host)
@@ -852,8 +1700,12 @@ async fn handle_accept_validated(
         )
         .await
         {
-            Ok(tls_io) => {
-                remote_io_opt = Some((RemoteTunnelIo::DirectTls(Box::new(tls_io)), "direct_tls"));
+            Ok((tls_io, mux_agreed)) => {
+                remote_io_opt = Some((
+                    RemoteTunnelIo::DirectTls(Box::new(tls_io)),
+                    "direct_tls",
+                    mux_agreed,
+                ));
             }
             Err(err) => {
                 debug!(
@@ -868,8 +1720,8 @@ async fn handle_accept_validated(
         }
     }
 
-    let (mut remote_io, transport) = match remote_io_opt {
-        Some(pair) => pair,
+    let (mut remote_io, transport, mut use_mux) = match remote_io_opt {
+        Some(triple) => triple,
         None => {
             if params.fallback_ws_url.trim().is_empty() {
                 bail!("direct TLS unavailable/failed and fallback_ws_url is empty");
@@ -882,9 +1734,36 @@ async fn handle_accept_validated(
             )
             .await
             .context("fallback control-plane WS relay connect failed")?;
-            (RemoteTunnelIo::WsRelay(ws_io), "ws_relay")
+            let mut remote = RemoteTunnelIo::WsRelay(ws_io);
+            let mut ws_mux = false;
+            if stream_id.starts_with(MUX_STREAM_ID_PREFIX) {
+                remote
+                    .write_all(MUX_HELLO_MAGIC)
+                    .await
+                    .context("write mux hello on WS relay")?;
+                remote.flush().await.context("flush mux hello on WS relay")?;
+                let mut ack = [0u8; 8];
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(MUX_WS_HELLO_TIMEOUT, remote.read_exact(&mut ack)).await
+                    && &ack == MUX_HELLO_ACK
+                {
+                    ws_mux = true;
+                }
+            }
+            (remote, "ws_relay", ws_mux)
         }
     };
+
+    if use_mux {
+        info!(
+            %stream_id,
+            %route_id,
+            transport,
+            "public_ingress_target: persistent multiplexed reverse tunnel established"
+        );
+        return serve_target_mux_session(remote_io, target, stream_id, route_id).await;
+    }
+    let _ = &mut use_mux;
 
     // 2. Dial local authorized service target.
     let mut local_io = match dial_local_target(&target).await {

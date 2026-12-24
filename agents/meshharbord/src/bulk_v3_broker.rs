@@ -197,9 +197,30 @@ pub type RevalidateFuture = Pin<Box<dyn Future<Output = Result<BulkV3Grant, Stri
 pub type RevalidateFn =
     Arc<dyn Fn(String, BulkV3Grant, bool) -> RevalidateFuture + Send + Sync>;
 
+/// Classify whether a revalidation error string represents a transient control-WS drop
+/// or RPC timeout (as opposed to an explicit policy/authorization revocation or containment).
+fn is_transient_ws_reval_error(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("revoked")
+        || lower.contains("denied")
+        || lower.contains("containment")
+        || lower.contains("receive-only")
+        || lower.contains("mismatch")
+        || lower.contains("downgrade")
+        || lower.contains("missing ssh_grant_id")
+    {
+        return false;
+    }
+    lower.contains("websocket offline")
+        || lower.contains("websocket closed")
+        || lower.contains("control plane offline")
+        || lower.contains("timed out")
+        || lower.contains("channel dropped")
+}
+
 /// Production authoritative revalidator: sends `ClientMsg::BulkV3Revalidate` over the
 /// tenant's live control WS, awaits `ServerMsg::BulkV3RevalidateResult` within 5s, and
-/// strictly verifies grant bounds and identity/policy-epoch binding (P0-3).
+/// strictly verifies grant bounds and identity/monotonic-policy-epoch binding (P0-3).
 pub async fn revalidate_grant_over_signaling(
     ssh_grant_id: String,
     grant: BulkV3Grant,
@@ -211,15 +232,28 @@ pub async fn revalidate_grant_over_signaling(
     if ssh_grant_id.trim().is_empty() {
         return Err("missing ssh_grant_id for Bulk V3 authoritative revalidation".into());
     }
-    let outbound_tx = SIGNALING_SINKS
-        .get()
-        .and_then(|m| {
+    // Tolerate a brief control-WS reconnect blip (up to 3.5s within the 5s RPC budget)
+    // before failing closed so transient 1-3s WS flaps never kill active bulk transfers.
+    let sink_wait_deadline = Instant::now() + Duration::from_millis(3_500);
+    let outbound_tx = loop {
+        if is_bulk_v3_contained() {
+            return Err("local device is in receive-only containment".into());
+        }
+        if let Some(tx) = SIGNALING_SINKS.get().and_then(|m| {
             m.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&grant.tenant_id)
                 .map(|(_, tx)| tx.clone())
-        })
-        .ok_or_else(|| "control signaling WebSocket offline; lease renewal failed closed".to_owned())?;
+        }) {
+            break tx;
+        }
+        if Instant::now() >= sink_wait_deadline {
+            return Err(
+                "control signaling WebSocket offline; lease renewal failed closed".to_owned(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
 
     let request_id = random_hex_16();
     let (tx, rx) = oneshot::channel();
@@ -261,13 +295,17 @@ pub async fn revalidate_grant_over_signaling(
     if let Some(exp) = reply.expires_at_unix {
         fresh_grant.expires_at_unix = exp;
     }
-    if let Some(pe) = reply.policy_epoch
-        && pe != grant.policy_epoch
-    {
-        return Err(format!(
-            "Bulk V3 policy_epoch mismatch during revalidation: expected {}, got {pe}",
-            grant.policy_epoch
-        ));
+    // Benign managed-config `revision` / `policy_epoch` increments where the control plane
+    // explicitly authorizes `reply.allowed == true` with a fresh signed grant advance cleanly
+    // (monotonic `>=`); reject policy_epoch downgrades (`<`) strictly!
+    if let Some(pe) = reply.policy_epoch {
+        if pe < grant.policy_epoch {
+            return Err(format!(
+                "Bulk V3 policy_epoch downgrade during revalidation: expected >= {}, got {pe}",
+                grant.policy_epoch
+            ));
+        }
+        fresh_grant.policy_epoch = pe;
     }
     let now = now_unix_secs();
     fresh_grant
@@ -276,7 +314,7 @@ pub async fn revalidate_grant_over_signaling(
     if fresh_grant.tenant_id != grant.tenant_id
         || fresh_grant.source_device_id != grant.source_device_id
         || fresh_grant.destination_device_id != grant.destination_device_id
-        || fresh_grant.policy_epoch != grant.policy_epoch
+        || fresh_grant.policy_epoch < grant.policy_epoch
     {
         return Err("renewed BulkV3Grant identity/epoch binding mismatch".into());
     }
@@ -779,12 +817,58 @@ impl BulkV3OriginBroker {
                             break;
                         }
                         // P0-3: Bound renewal RPC strictly by remaining monotonic lease deadline
-                        // and reject any reply arriving at or after `deadline`!
-                        let renew_res = tokio::time::timeout(
-                            rem_lease,
-                            (broker.revalidator)(ssh_grant_id, grant, false),
-                        )
-                        .await;
+                        // and reject any reply arriving at or after `deadline`, retrying transient
+                        // control-WS blips inside the existing monotonic lease window!
+                        let mut stopped_early = false;
+                        let renew_res = loop {
+                            let rem_now = deadline.saturating_duration_since(Instant::now());
+                            if is_bulk_v3_contained() || !bulk_v3_enabled() || rem_now.is_zero() {
+                                break Err(());
+                            }
+                            let attempt = tokio::select! {
+                                biased;
+                                _ = session_cancel.cancelled() => {
+                                    stopped_early = true;
+                                    break Err(());
+                                }
+                                r = tokio::time::timeout(
+                                    rem_now,
+                                    (broker.revalidator)(ssh_grant_id.clone(), grant.clone(), false),
+                                ) => r.map_err(|_| ()),
+                            };
+                            match attempt {
+                                Ok(Err(why))
+                                    if is_transient_ws_reval_error(&why)
+                                        && deadline.saturating_duration_since(Instant::now())
+                                            > Duration::from_millis(200)
+                                        && !is_bulk_v3_contained() =>
+                                {
+                                    let rem_after =
+                                        deadline.saturating_duration_since(Instant::now());
+                                    tracing::debug!(
+                                        session = %sess_key,
+                                        reason = %why,
+                                        rem_ms = rem_after.as_millis() as u64,
+                                        "bulk_v3_broker: transient control-WS error on origin lease renewal — retrying within monotonic deadline"
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = session_cancel.cancelled() => {
+                                            stopped_early = true;
+                                            break Err(());
+                                        }
+                                        _ = tokio::time::sleep(
+                                            Duration::from_millis(200).min(rem_after / 2),
+                                        ) => {}
+                                    }
+                                    continue;
+                                }
+                                other => break other,
+                            }
+                        };
+                        if stopped_early {
+                            break;
+                        }
                         match renew_res {
                             Ok(Ok(fresh_grant)) => {
                                 if Instant::now() >= deadline {
@@ -2317,19 +2401,65 @@ pub(crate) async fn spawn_dest_parent_broker_with_uid_mode(
                             || !wd_files.lock().await.is_empty();
                         if has_active_work {
                             // P0-3: Bound renewal RPC strictly by remaining monotonic lease
-                            // deadline and reject any reply arriving at or after `lease_dl`!
-                            if tokio::time::Instant::now() >= deadline {
-                                wd_cancel.cancel();
+                            // deadline and reject any reply arriving at or after `lease_dl`,
+                            // retrying transient control-WS blips within the existing deadline!
+                            let mut dest_stopped = false;
+                            let renew_res = loop {
+                                if is_bulk_v3_contained()
+                                    || !bulk_v3_enabled()
+                                    || tokio::time::Instant::now() >= deadline
+                                {
+                                    break Err(());
+                                }
+                                let attempt = tokio::select! {
+                                    biased;
+                                    _ = wd_cancel.cancelled() => {
+                                        dest_stopped = true;
+                                        break Err(());
+                                    }
+                                    res = tokio::time::timeout_at(
+                                        deadline,
+                                        (wd_hub.revalidator)(
+                                            (*wd_ssh_gid).clone(),
+                                            cur_grant.clone(),
+                                            false,
+                                        ),
+                                    ) => res.map_err(|_| ()),
+                                };
+                                match attempt {
+                                    Ok(Err(why))
+                                        if is_transient_ws_reval_error(&why)
+                                            && deadline.saturating_duration_since(
+                                                tokio::time::Instant::now(),
+                                            ) > Duration::from_millis(200)
+                                            && !is_bulk_v3_contained() =>
+                                    {
+                                        let rem_after = deadline.saturating_duration_since(
+                                            tokio::time::Instant::now(),
+                                        );
+                                        tracing::debug!(
+                                            reason = %why,
+                                            rem_ms = rem_after.as_millis() as u64,
+                                            "bulk_v3_broker: transient control-WS error on destination lease renewal — retrying within monotonic deadline"
+                                        );
+                                        tokio::select! {
+                                            biased;
+                                            _ = wd_cancel.cancelled() => {
+                                                dest_stopped = true;
+                                                break Err(());
+                                            }
+                                            _ = tokio::time::sleep(
+                                                Duration::from_millis(200).min(rem_after / 2),
+                                            ) => {}
+                                        }
+                                        continue;
+                                    }
+                                    other => break other,
+                                }
+                            };
+                            if dest_stopped {
                                 break;
                             }
-                            let renew_res = tokio::select! {
-                                biased;
-                                _ = wd_cancel.cancelled() => break,
-                                res = tokio::time::timeout_at(
-                                    deadline,
-                                    (wd_hub.revalidator)((*wd_ssh_gid).clone(), cur_grant, false),
-                                ) => res,
-                            };
                             match renew_res {
                                 Ok(Ok(fresh_grant)) => {
                                     let mut g = wd_grant.lock().await;
@@ -5055,5 +5185,139 @@ mod tests {
         dest.mark_child_exited();
         hub.drop_cached_fabric().await;
         ctrl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_ws_blip_retries_within_lease_and_benign_revision_bump_refreshes_cleanly() {
+        let _guard = lock_test_containment().await;
+        clear_receive_only_containment();
+
+        // 1. Transient WS offline on first renewal attempt retries within the monotonic lease
+        //    and succeeds cleanly once WS recovers, keeping destination auth alive!
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let flaky_reval: RevalidateFn = Arc::new(move |_gid, mut grant, _is_resume| {
+            let att = Arc::clone(&attempts_c);
+            Box::pin(async move {
+                let n = att.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(
+                        "control signaling WebSocket offline; lease renewal failed closed"
+                            .to_owned(),
+                    );
+                }
+                let now = now_unix_secs();
+                grant.issued_at_unix = now;
+                grant.expires_at_unix = now + 25;
+                grant.lease_ttl_secs = 4;
+                // Simulate a benign managed-config `policy_epoch` increment!
+                grant.policy_epoch = grant.policy_epoch.saturating_add(1);
+                Ok(grant)
+            })
+        });
+
+        let mut grant = sample_grant();
+        grant.lease_ttl_secs = 2; // renewal fires at 1s, leaving 1s for transient retry!
+        let origin = Arc::new(BulkV3OriginBroker::with_revalidator(
+            None,
+            Arc::clone(&flaky_reval),
+        ));
+        let (sess_ref, _) = origin
+            .register_session("ssh-rev-bump".into(), grant.clone(), "hyonix-la", false, 1)
+            .expect("origin registered");
+
+        // Trigger managed-config revision bump (rev 1 -> 2): first call sees transient WS error
+        // only on direct call? Wait: use a second clean revalidator for origin revision bump
+        // test so we verify benign revision+policy_epoch refresh deterministically!
+        let rev_reval: RevalidateFn = Arc::new(|_gid, mut g, _is_resume| {
+            Box::pin(async move {
+                let now = now_unix_secs();
+                g.issued_at_unix = now;
+                g.expires_at_unix = now + 25;
+                g.lease_ttl_secs = 15;
+                g.policy_epoch = g.policy_epoch.saturating_add(1);
+                Ok(g)
+            })
+        });
+        let origin_rev = Arc::new(BulkV3OriginBroker::with_revalidator(None, rev_reval));
+        let (rev_ref, _) = origin_rev
+            .register_session("ssh-rev-bump-2".into(), grant.clone(), "hyonix-la", false, 1)
+            .expect("origin_rev registered");
+        // Calling plan with `current_config_rev = 2` (bumped from 1!) refreshes cleanly and
+        // passes authorization (only hitting missing local fabricd, NOT authorization_revoked)!
+        let bumped = origin_rev.plan(&rev_ref, 2, false, false, 2).await;
+        assert!(
+            matches!(
+                bumped,
+                tunnel_core::localapi::Response::BulkV3Error {
+                    hard_deny: false,
+                    allows_fallback: true,
+                    ..
+                }
+            ),
+            "benign managed-config revision bump must refresh grant cleanly, got {bumped:?}"
+        );
+        let _ = sess_ref;
+
+        // 2. Destination broker with active file owner: attempt 0 sees transient WS offline at
+        //    t=1s, retries cleanly within remaining 1s lease, succeeds on attempt 1!
+        let hub = Arc::new(
+            DestTrunkAcceptorHub::with_revalidator(None, flaky_reval)
+                .with_test_trunk_capable(true),
+        );
+        let cancel = CancellationToken::new();
+        let dest = spawn_dest_parent_broker(
+            Arc::clone(&hub),
+            "ssh-ws-blip".into(),
+            grant,
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("dest broker spawned");
+        let client = DestBrokerClient::new(dest.addr, dest.secret.clone(), dest.max_lanes);
+        let gen_id = match client
+            .call(DestBrokerCmd::AcquireFileOwner {
+                file_key: "wsblip:1".into(),
+                write: true,
+            })
+            .await
+            .unwrap()
+        {
+            DestBrokerResponse::FileOwnerAcquired {
+                ok: true,
+                generation,
+                ..
+            } => generation,
+            other => panic!("expected acquire ok, got {other:?}"),
+        };
+
+        // Wait past initial 1s renewal tick + 250ms retry so both attempt 0 (transient error)
+        // and attempt 1 (success!) execute, then confirm broker stays AUTHORIZED!
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 2,
+            "expected transient WS retry (>= 2 attempts), got {}",
+            attempts.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(
+                client.call(DestBrokerCmd::CheckAuth).await.unwrap(),
+                DestBrokerResponse::Auth {
+                    authorized: true,
+                    ..
+                }
+            ),
+            "destination broker must remain authorized after transient WS blip recovers before deadline"
+        );
+        let _ = client
+            .call(DestBrokerCmd::ReleaseFileOwner {
+                file_key: "wsblip:1".into(),
+                generation: gen_id,
+            })
+            .await;
+        dest.mark_child_exited();
+        cancel.cancel();
     }
 }

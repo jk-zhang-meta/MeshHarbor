@@ -17,6 +17,45 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Explicit SSH durability policy for shared-device streams.
+///
+/// Replaces silent downgrade to ephemeral classic SSH: shared-device leases
+/// explicitly choose either bounded durable PTY resume (clamped to the share
+/// lease lifetime and immediately terminated on share revocation) or explicit
+/// ephemeral-only SSH with a human-readable reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSshPolicy {
+    pub allow_resume: bool,
+    pub max_detach_ttl_secs: u64,
+    pub explicit_reason: Option<String>,
+}
+
+impl SharedSshPolicy {
+    pub fn bounded_durable(max_detach_ttl_secs: u64) -> Self {
+        Self {
+            allow_resume: true,
+            max_detach_ttl_secs: max_detach_ttl_secs.max(1),
+            explicit_reason: None,
+        }
+    }
+
+    pub fn ephemeral_only(reason: impl Into<String>) -> Self {
+        Self {
+            allow_resume: false,
+            max_detach_ttl_secs: 0,
+            explicit_reason: Some(reason.into()),
+        }
+    }
+}
+
+impl Default for SharedSshPolicy {
+    fn default() -> Self {
+        Self::ephemeral_only(
+            "shared-device lease policy requires ephemeral SSH only (resumable PTY not enabled on this share grant)",
+        )
+    }
+}
+
 /// Fields are explicit so the upcoming share PDP bridge cannot accidentally
 /// inherit the device-wide authorized-key list or enable a generic forward.
 pub struct SharedSshSpec {
@@ -29,6 +68,7 @@ pub struct SharedSshSpec {
     pub consent_mode: Option<ConsentMode>,
     pub expires_at_ms: u64,
     pub session_secs: u64,
+    pub shared_policy: SharedSshPolicy,
 }
 /// Prepared once, consumed once. The grant is private to this stream; it never
 /// enters the process-global GRANTS table or authenticates an overlay SSH port.
@@ -76,7 +116,15 @@ impl SharedSshStream {
         }
         let ctx = crate::ssh::sshd::Ctx::build(cfg, services)
             .context("device has no usable embedded SSH host key")?;
-        let grant = crate::ssh::Grant::for_shared_stream(
+        let clamped_session_secs = ssh_limits::clamp_session_secs(spec.session_secs);
+        let bounded_session_secs = if spec.shared_policy.allow_resume
+            && spec.shared_policy.max_detach_ttl_secs > 0
+        {
+            clamped_session_secs.min(spec.shared_policy.max_detach_ttl_secs)
+        } else {
+            clamped_session_secs
+        };
+        let grant = crate::ssh::Grant::for_shared_stream_with_policy(
             spec.recipient_user_id,
             spec.grant_id,
             spec.public_key,
@@ -88,8 +136,9 @@ impl SharedSshStream {
             } else {
                 ConsentMode::Prompt
             }),
-            ssh_limits::clamp_session_secs(spec.session_secs),
+            bounded_session_secs,
             Instant::now() + window,
+            spec.shared_policy.allow_resume,
         );
         Ok(Self { ctx, grant, refresh })
     }
@@ -213,6 +262,7 @@ mod tests {
                 .as_millis() as u64
                 + 30_000,
             session_secs: 30,
+            shared_policy: SharedSshPolicy::default(),
         }
     }
     fn prepared(key: &PrivateKey, listed: Option<&PrivateKey>) -> SharedSshStream {
@@ -521,5 +571,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_ssh_pty_hup_ignore_revocation_kills_owned_parent_and_child() {
         shared_process_cancel_oracle(true).await;
+    }
+
+    #[test]
+    fn shared_ssh_policy_is_explicit_never_silent_downgrade() {
+        let eph = SharedSshPolicy::default();
+        assert!(!eph.allow_resume);
+        assert!(eph.explicit_reason.is_some());
+        let dur = SharedSshPolicy::bounded_durable(1800);
+        assert!(dur.allow_resume);
+        assert_eq!(dur.max_detach_ttl_secs, 1800);
+        assert!(dur.explicit_reason.is_none());
+
+        let target = key(89);
+        let mut s = spec(&target);
+        s.session_secs = 600;
+        s.shared_policy = SharedSshPolicy::bounded_durable(300);
+        let prepared = prepared_spec(s, None, true);
+        assert_eq!(prepared.grant.resume_allowed, Some(true));
+        assert_eq!(prepared.grant.session_secs, 300);
     }
 }

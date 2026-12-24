@@ -45,10 +45,13 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 
 use crate::flow_listener::Carry;
 use crate::forward::{
-    FlowCancel, FlowCanceller, FlowDemux, FlowPoolRegistration, HalfCloseSink, SessionThroughput,
-    run_flow, run_flow_quic,
+    DcFlowStreamIo, FlowCancel, FlowCanceller, FlowDemux, FlowPoolRegistration, HalfCloseSink,
+    SessionThroughput, run_flow, run_flow_quic,
 };
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
+use crate::stream_v2_transport::{
+    DynCarrierIo, QuicBiStreamIo, StreamKind, StreamV2BridgeConfig, StreamV2Client,
+};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
 use crate::transport::webrtc_dc::TunnelPeer;
@@ -850,9 +853,311 @@ impl Carrier {
     }
 }
 
+/// Gate for `meshharbor-stream@v2` resumable TCP forwarding on tunnel flows
+/// (`MESHHARBORD_TUNNEL_STREAM_V2` / `MESHHARBOR_NODE_TUNNEL_STREAM_V2`).
+pub fn tunnel_stream_v2_enabled() -> bool {
+    crate::env::flag("TUNNEL_STREAM_V2", false)
+}
+
 impl Carry for Carrier {
     fn carry(&self, tcp: tokio::net::TcpStream, peer_addr: std::net::SocketAddr) {
         Carrier::carry(self, tcp, peer_addr);
+    }
+
+    fn carry_resumable(
+        &self,
+        tcp: tokio::net::TcpStream,
+        peer_addr: std::net::SocketAddr,
+        carrier_watch: watch::Receiver<Option<Arc<Self>>>,
+    ) {
+        Carrier::carry_resumable(self, tcp, peer_addr, carrier_watch);
+    }
+}
+
+impl Carrier {
+    /// Open one accepted raw carrier byte stream (`DynCarrierIo`) toward
+    /// `(dst_host, dst_port)` on this carrier's active data plane (QUIC or
+    /// WebRTC-DC). Used by `meshharbor-stream@v2` resumable flows to open
+    /// initial and replacement carrier channels cleanly across reconnects.
+    pub async fn open_raw_flow_io(
+        &self,
+        dst_host: &str,
+        dst_port: u16,
+    ) -> Result<DynCarrierIo> {
+        let flow_id = self.flow_counter.fetch_add(1, Ordering::Relaxed);
+        let session_id = self.session_id;
+        let (reply_tx, reply_rx) = oneshot::channel::<ForwardReply>();
+        self.reply_registry.lock().await.insert(flow_id, reply_tx);
+
+        match &self.plane {
+            Plane::Quic { conn, .. } => {
+                if let Err(e) = self
+                    .sink
+                    .send(ClientMsg::TcpForwardRequest {
+                        session_id,
+                        flow_id,
+                        dst_host: dst_host.to_string(),
+                        dst_port,
+                    })
+                    .await
+                {
+                    self.reply_registry.lock().await.remove(&flow_id);
+                    return Err(e).context("send TcpForwardRequest (quic stream_v2)");
+                }
+                let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
+                    Ok(Ok(r)) => {
+                        record_flow_progress(&self.flow_timeout_streak);
+                        r
+                    }
+                    Ok(Err(_)) => {
+                        self.reply_registry.lock().await.remove(&flow_id);
+                        bail!("reply oneshot dropped (quic stream_v2)");
+                    }
+                    Err(_) => {
+                        self.reply_registry.lock().await.remove(&flow_id);
+                        if record_flow_timeout(&self.flow_timeout_streak) {
+                            self.session_dead.notify_one();
+                        }
+                        bail!("TcpForwardRequest timed out (quic stream_v2)");
+                    }
+                };
+                match reply {
+                    ForwardReply::Accept { .. } => {}
+                    ForwardReply::Reject { kind, reason } => {
+                        bail!("forward rejected ({kind:?}): {reason}");
+                    }
+                }
+                let (send, recv) = quic::open_flow(conn, flow_id).await?;
+                Ok(Box::new(QuicBiStreamIo::new(send, recv)))
+            }
+            Plane::Dc {
+                demuxes, cancel, ..
+            } => {
+                let mut reg =
+                    match FlowPoolRegistration::reserve(Arc::clone(demuxes), flow_id).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.reply_registry.lock().await.remove(&flow_id);
+                            return Err(e);
+                        }
+                    };
+                if let Err(e) = self
+                    .sink
+                    .send(ClientMsg::TcpForwardRequest {
+                        session_id,
+                        flow_id,
+                        dst_host: dst_host.to_string(),
+                        dst_port,
+                    })
+                    .await
+                {
+                    self.reply_registry.lock().await.remove(&flow_id);
+                    return Err(e).context("send TcpForwardRequest (dc stream_v2)");
+                }
+                let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
+                    Ok(Ok(r)) => {
+                        record_flow_progress(&self.flow_timeout_streak);
+                        r
+                    }
+                    Ok(Err(_)) => {
+                        self.reply_registry.lock().await.remove(&flow_id);
+                        bail!("reply oneshot dropped (dc stream_v2)");
+                    }
+                    Err(_) => {
+                        self.reply_registry.lock().await.remove(&flow_id);
+                        if record_flow_timeout(&self.flow_timeout_streak) {
+                            self.session_dead.notify_one();
+                        }
+                        bail!("TcpForwardRequest timed out (dc stream_v2)");
+                    }
+                };
+                let dc_index = match reply {
+                    ForwardReply::Accept { dc_index } => dc_index,
+                    ForwardReply::Reject { kind, reason } => {
+                        bail!("forward rejected ({kind:?}): {reason}");
+                    }
+                };
+                let (from_dc, stats) = reg.activate(dc_index).await?;
+                let dc = demuxes[dc_index as usize].dc();
+                let sink = self.sink.clone();
+                let half_close: HalfCloseSink = Arc::new(move |fid| {
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        let _ = sink
+                            .send(ClientMsg::TcpHalfClose {
+                                session_id,
+                                flow_id: fid,
+                                direction: Direction::SrcToDst,
+                            })
+                            .await;
+                    });
+                });
+                Ok(Box::new(DcFlowStreamIo::new(
+                    dc,
+                    flow_id,
+                    from_dc,
+                    half_close,
+                    stats,
+                    cancel.handle(),
+                )))
+            }
+        }
+    }
+
+    /// Carry one accepted local TCP connection wrapped in a resumable
+    /// `meshharbor-stream@v2` bridge that automatically reattaches across
+    /// `FlowListener` carrier replacements published on `carrier_watch`.
+    pub fn carry_resumable(
+        &self,
+        mut tcp: tokio::net::TcpStream,
+        peer_addr: std::net::SocketAddr,
+        mut carrier_watch: watch::Receiver<Option<Arc<Carrier>>>,
+    ) {
+        tune_local_socket(&tcp, peer_addr);
+        let target = self.target.clone();
+        let in_flight = InFlight::new(&self.in_flight, &self.idle);
+
+        // Ensure SOCKS5 UDP ASSOCIATE stays on the standard datagram path.
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            let (host, port, socks, kind) = match &target {
+                Target::Static { host, port } => {
+                    (host.clone(), *port, false, StreamKind::TcpForward)
+                }
+                Target::Socks5 => match crate::socks5::accept_request(&mut tcp).await {
+                    Ok(crate::socks5::Socks5Request::Connect { host, port }) => {
+                        (host, port, true, StreamKind::Socks5)
+                    }
+                    Ok(crate::socks5::Socks5Request::UdpAssociate) => {
+                        let cur = carrier_watch.borrow().clone();
+                        if let Some(c) = cur {
+                            c.carry_udp_associate(tcp, peer_addr);
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(%peer_addr, %e, "socks5 handshake failed (resumable); dropping");
+                        return;
+                    }
+                },
+                Target::SessionSocks5(cred) => {
+                    match crate::socks5::accept_connect_authenticated(&mut tcp, cred).await {
+                        Ok((host, port)) => (host, port, true, StreamKind::Socks5),
+                        Err(e) => {
+                            warn!(%peer_addr, %e, "session socks5 handshake refused (resumable)");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            // Wait for an initial live carrier from `carrier_watch` before replying
+            // SOCKS5 success so clients get clean feedback on immediate failures.
+            let first_carrier = match wait_live_carrier(&mut carrier_watch).await {
+                Some(c) => c,
+                None => {
+                    if socks {
+                        crate::socks5::reply(&mut tcp, crate::socks5::REP_GENERAL_FAILURE).await;
+                    }
+                    return;
+                }
+            };
+            let first_io = match first_carrier.open_raw_flow_io(&host, port).await {
+                Ok(io) => io,
+                Err(e) => {
+                    warn!(%peer_addr, %host, port, %e, "resumable stream_v2 initial dial failed");
+                    if socks {
+                        crate::socks5::reply(&mut tcp, crate::socks5::REP_GENERAL_FAILURE).await;
+                    }
+                    return;
+                }
+            };
+            if socks {
+                crate::socks5::reply(&mut tcp, crate::socks5::REP_SUCCESS).await;
+            }
+
+            let first_slot = Arc::new(Mutex::new(Some(first_io)));
+            let watch_slot = Arc::new(Mutex::new(carrier_watch));
+            let (local_rx, local_tx) = tcp.into_split();
+            let client: StreamV2Client<DynCarrierIo> = StreamV2Client::new(
+                kind,
+                format!("{host}:{port}"),
+                StreamV2BridgeConfig::default(),
+            );
+            let res = client
+                .run(local_rx, local_tx, move |attempt| {
+                    let first_slot = Arc::clone(&first_slot);
+                    let watch_slot = Arc::clone(&watch_slot);
+                    let host = host.clone();
+                    async move {
+                        if attempt == 0
+                            && let Some(io) = first_slot.lock().await.take()
+                        {
+                            return Ok(io);
+                        }
+                        let mut rx = watch_slot.lock().await;
+                        let carrier = wait_live_carrier(&mut rx).await.ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "flow listener closed",
+                            )
+                        })?;
+                        carrier
+                            .open_raw_flow_io(&host, port)
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                    }
+                })
+                .await;
+            match res {
+                Ok(stats) => debug!(%peer_addr, ?stats, "resumable stream_v2 flow completed"),
+                Err(e) => warn!(%peer_addr, %e, "resumable stream_v2 flow ended with error"),
+            }
+        });
+    }
+
+    fn carry_udp_associate(&self, tcp: tokio::net::TcpStream, peer_addr: std::net::SocketAddr) {
+        let session_id = self.session_id;
+        let reply_registry = Arc::clone(&self.reply_registry);
+        let sink = self.sink.clone();
+        let flow_counter = Arc::clone(&self.flow_counter);
+        let session = Arc::clone(&self.session);
+        let assoc_carrier = match &self.plane {
+            Plane::Dc { demuxes, .. } => crate::udp::AssocCarrier::Dc {
+                demuxes: Arc::clone(demuxes),
+            },
+            Plane::Quic { conn, .. } => crate::udp::AssocCarrier::Quic {
+                conn: Arc::clone(conn),
+            },
+        };
+        tokio::spawn(async move {
+            if let Err(e) = crate::udp::handle_associate(
+                tcp,
+                session_id,
+                assoc_carrier,
+                reply_registry,
+                sink,
+                flow_counter,
+                session,
+            )
+            .await
+            {
+                warn!(%peer_addr, %e, "socks5 UDP associate ended with error");
+            }
+        });
+    }
+}
+
+async fn wait_live_carrier(
+    rx: &mut watch::Receiver<Option<Arc<Carrier>>>,
+) -> Option<Arc<Carrier>> {
+    loop {
+        if let Some(c) = rx.borrow_and_update().clone() {
+            return Some(c);
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
     }
 }
 

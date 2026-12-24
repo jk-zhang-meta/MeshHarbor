@@ -22,6 +22,8 @@ pub mod cpcmd;
 /// FR-103 — the tunnel client renews its own token, and the renewal rule
 /// `meshharbord` shares.
 pub mod credential;
+/// Durable `mh exec` v2 CLI (`ls`, `status`, `logs`, `attach`, `cancel`, `--stream`, `--detach`).
+pub mod execcmd;
 pub mod forward;
 /// Thin-client read verbs (`status`/`peers`/`flows`) over the daemon LocalAPI.
 pub mod localclient;
@@ -39,6 +41,7 @@ pub mod ssh_config;
 /// VT100 top-row reconnect overlay, escapes, and local `0600` session store.
 pub mod ssh_resume;
 pub mod sshcmd;
+pub use crate::sshcmd::ssh_sessions;
 pub mod update;
 /// Unified Smart Mesh VPN & Exit-Node CLI (`mh vpn`, `mh exit`) over LocalAPI.
 pub mod vpncmd;

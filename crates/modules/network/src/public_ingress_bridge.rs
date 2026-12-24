@@ -17,6 +17,7 @@
 //!   tokens verified in constant time alongside authenticated `AuthAgent` identity,
 //!   and pure binary frame splicing.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -68,6 +69,31 @@ pub const MAX_PENDING_SLOTS_PER_TENANT: usize = 64;
 pub const STREAM_TOKEN_TTL_MS: i64 = 30_000;
 /// Bounded WebSocket message size for binary relay splicing.
 const MAX_RELAY_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Stream-id prefix marking a persistent multiplexed reverse tunnel session
+/// (still a valid `8..=64` ASCII `[A-Za-z0-9_-]` stream id for full backward
+/// compatibility with legacy single-request peers).
+pub const MUX_STREAM_ID_PREFIX: &str = "mux_";
+/// Periodic WebSocket Ping interval keeping persistent multiplexed relay
+/// tunnels alive across middleboxes and NATs.
+pub const RELAY_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Maximum receive silence tolerated on either relay WebSocket leg before
+/// declaring the tunnel half-open and tearing down cleanly.
+pub const RELAY_WS_RX_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Returns `true` when `stream_id` denotes a persistent multiplexed reverse
+/// tunnel rather than a legacy single-request stream.
+pub fn is_mux_stream_id(stream_id: &str) -> bool {
+    stream_id.starts_with(MUX_STREAM_ID_PREFIX) && is_valid_stream_id(stream_id)
+}
+
+/// Snapshot of pod-local bridge relay activity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublicIngressBridgeStats {
+    pub pending_slots: usize,
+    pub active_relays: usize,
+    pub mux_relays_total: u64,
+    pub legacy_relays_total: u64,
+}
 
 struct PendingRelaySlot {
     route_id: ObjectId,
@@ -114,6 +140,9 @@ pub struct PublicIngressBridgeHub {
     max_slots_per_route: usize,
     max_slots_per_tenant: usize,
     slot_ttl: Duration,
+    active_relays: AtomicUsize,
+    mux_relays_total: AtomicU64,
+    legacy_relays_total: AtomicU64,
 }
 
 impl Default for PublicIngressBridgeHub {
@@ -153,7 +182,30 @@ impl PublicIngressBridgeHub {
             max_slots_per_route: max_slots_per_route.max(1),
             max_slots_per_tenant: max_slots_per_tenant.max(1),
             slot_ttl,
+            active_relays: AtomicUsize::new(0),
+            mux_relays_total: AtomicU64::new(0),
+            legacy_relays_total: AtomicU64::new(0),
         }
+    }
+
+    /// Snapshot active and cumulative relay metrics.
+    pub fn stats(&self) -> PublicIngressBridgeStats {
+        PublicIngressBridgeStats {
+            pending_slots: self.slots.len(),
+            active_relays: self.active_relays.load(Ordering::Relaxed),
+            mux_relays_total: self.mux_relays_total.load(Ordering::Relaxed),
+            legacy_relays_total: self.legacy_relays_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn begin_relay(&self, is_mux: bool) -> ActiveRelayGuard<'_> {
+        self.active_relays.fetch_add(1, Ordering::Relaxed);
+        if is_mux {
+            self.mux_relays_total.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.legacy_relays_total.fetch_add(1, Ordering::Relaxed);
+        }
+        ActiveRelayGuard { hub: self }
     }
 
     /// Remove expired pending slots.
@@ -319,6 +371,16 @@ impl PublicIngressBridgeHub {
 
     pub fn remove_slot(&self, stream_id: &str) {
         self.slots.remove(stream_id);
+    }
+}
+
+struct ActiveRelayGuard<'a> {
+    hub: &'a PublicIngressBridgeHub,
+}
+
+impl Drop for ActiveRelayGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.active_relays.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -976,6 +1038,8 @@ pub async fn target_relay_ws(
 
             match tokio::time::timeout(EDGE_ATTACH_TIMEOUT, claimed.edge_ws_rx).await {
                 Ok(Ok(edge_ws)) => {
+                    let is_mux = is_mux_stream_id(&stream_id_owned);
+                    let _relay_guard = bridge.begin_relay(is_mux);
                     splice_binary_websockets(target_ws, edge_ws).await;
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -1019,45 +1083,135 @@ pub async fn edge_relay_ws(
 }
 
 /// Bidirectionally splice `Message::Binary` frames between `target_ws` and
-/// `edge_ws` until either side closes or errors.
+/// `edge_ws` with periodic 20 s WebSocket Ping keepalives and a 60 s RX
+/// liveness deadline on each leg so persistent multiplexed reverse tunnels
+/// survive NAT/proxy idle timeouts and detect half-open peers promptly.
 async fn splice_binary_websockets(target_ws: WebSocket, edge_ws: WebSocket) {
+    splice_binary_websockets_with_timers(
+        target_ws,
+        edge_ws,
+        RELAY_WS_PING_INTERVAL,
+        RELAY_WS_RX_DEADLINE,
+    )
+    .await;
+}
+
+async fn splice_binary_websockets_with_timers(
+    target_ws: WebSocket,
+    edge_ws: WebSocket,
+    ping_interval: Duration,
+    rx_deadline: Duration,
+) {
     let (mut target_tx, mut target_rx) = target_ws.split();
     let (mut edge_tx, mut edge_rx) = edge_ws.split();
 
-    let t_to_e = async {
-        while let Some(Ok(msg)) = target_rx.next().await {
-            match msg {
-                Message::Binary(data) => {
-                    if edge_tx.send(Message::Binary(data)).await.is_err() {
+    let (t_out_tx, mut t_out_rx) = mpsc::channel::<Message>(64);
+    let (e_out_tx, mut e_out_rx) = mpsc::channel::<Message>(64);
+
+    let target_writer = async move {
+        let mut ping_tick = tokio::time::interval(ping_interval);
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_tick.tick().await;
+        loop {
+            tokio::select! {
+                maybe = t_out_rx.recv() => match maybe {
+                    Some(msg) => {
+                        if target_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = target_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                },
+                _ = ping_tick.tick() => {
+                    if target_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
                 }
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) | Message::Text(_) => {}
             }
         }
-        let _ = edge_tx.send(Message::Close(None)).await;
     };
 
-    let e_to_t = async {
-        while let Some(Ok(msg)) = edge_rx.next().await {
-            match msg {
-                Message::Binary(data) => {
-                    if target_tx.send(Message::Binary(data)).await.is_err() {
+    let edge_writer = async move {
+        let mut ping_tick = tokio::time::interval(ping_interval);
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_tick.tick().await;
+        loop {
+            tokio::select! {
+                maybe = e_out_rx.recv() => match maybe {
+                    Some(msg) => {
+                        if edge_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = edge_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                },
+                _ = ping_tick.tick() => {
+                    if edge_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
                 }
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) | Message::Text(_) => {}
             }
         }
-        let _ = target_tx.send(Message::Close(None)).await;
+    };
+
+    let t_out_for_t = t_out_tx.clone();
+    let e_out_for_t = e_out_tx.clone();
+    let t_to_e = async move {
+        loop {
+            match tokio::time::timeout(rx_deadline, target_rx.next()).await {
+                Ok(Some(Ok(msg))) => match msg {
+                    Message::Binary(data) => {
+                        if e_out_for_t.send(Message::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        let _ = t_out_for_t.try_send(Message::Pong(payload));
+                    }
+                    Message::Pong(_) | Message::Text(_) => {}
+                    Message::Close(_) => break,
+                },
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
+    };
+
+    let t_out_for_e = t_out_tx.clone();
+    let e_out_for_e = e_out_tx.clone();
+    let e_to_t = async move {
+        loop {
+            match tokio::time::timeout(rx_deadline, edge_rx.next()).await {
+                Ok(Some(Ok(msg))) => match msg {
+                    Message::Binary(data) => {
+                        if t_out_for_e.send(Message::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        let _ = e_out_for_e.try_send(Message::Pong(payload));
+                    }
+                    Message::Pong(_) | Message::Text(_) => {}
+                    Message::Close(_) => break,
+                },
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
     };
 
     tokio::select! {
         _ = t_to_e => {}
         _ = e_to_t => {}
+        _ = target_writer => {}
+        _ = edge_writer => {}
     }
+    drop(t_out_tx);
+    drop(e_out_tx);
 }
 
 #[cfg(test)]
@@ -1352,5 +1506,28 @@ mod public_ingress_bridge_tests {
             Err(BridgeClaimError::NotFoundOrExpired)
         ));
         assert_eq!(hub.pending_count(), 0);
+    }
+
+    #[test]
+    fn mux_stream_id_prefix_validates_and_tracks_bridge_stats() {
+        assert_eq!(RELAY_WS_PING_INTERVAL, Duration::from_secs(20));
+        assert_eq!(RELAY_WS_RX_DEADLINE, Duration::from_secs(60));
+        assert!(is_mux_stream_id("mux_0123456789abcdef0123456789ab"));
+        assert!(!is_mux_stream_id("0123456789abcdef0123456789abcdef"));
+        assert!(!is_mux_stream_id("mux_1")); // too short (< 8)
+
+        let hub = PublicIngressBridgeHub::new();
+        {
+            let _g1 = hub.begin_relay(true);
+            let _g2 = hub.begin_relay(false);
+            let s = hub.stats();
+            assert_eq!(s.active_relays, 2);
+            assert_eq!(s.mux_relays_total, 1);
+            assert_eq!(s.legacy_relays_total, 1);
+        }
+        let after = hub.stats();
+        assert_eq!(after.active_relays, 0);
+        assert_eq!(after.mux_relays_total, 1);
+        assert_eq!(after.legacy_relays_total, 1);
     }
 }

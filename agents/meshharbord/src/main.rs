@@ -6874,6 +6874,47 @@ async fn run_cmd(
     // FR-93 P5h — tell each viewer before this computer sleeps (Linux;
     // nothing elsewhere). A thread of its own; the runtime sends the notices.
     meshharbord::sleep_notice::start(tokio::runtime::Handle::current());
+    // M1 — register active-session probe into the self-updater (checking live
+    // RC peers + active SSH PTY sessions + active file transfers) so background
+    // auto-updates never interrupt live sessions mid-flight.
+    {
+        let rc_probe = rc_sessions.clone();
+        meshharbord::updater::set_active_session_probe(std::sync::Arc::new(move || {
+            let rc = rc_probe
+                .list()
+                .len()
+                .max(meshharbord::sleep_notice::live())
+                .max(meshharbord::gpu_clock::active_rc_sessions());
+            let ssh_pty = meshharbord::ssh_persist::live_session_count()
+                .max(meshharbord::power::shared_activity().load(std::sync::atomic::Ordering::Relaxed));
+            let transfers = meshharbord::files::active_transfer_count();
+            rc.saturating_add(ssh_pty).saturating_add(transfers)
+        }));
+    }
+    // M1 — fan out OS sleep/wake events to Smart Mesh VPN roaming recovery
+    // (overlay reprobe and WS backoff reset subscribe directly in signaling.rs).
+    let wake_vpn_task = {
+        let vpn_wake = vpn_mgr.clone();
+        let mut wake_rx = meshharbord::sleep_notice::subscribe_wake();
+        let mut stop_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    res = wake_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        vpn_wake.handle_network_roam("sleep-wake").await;
+                    }
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
     // FR-94 — ask this machine's SYSTEM service whether it is anchored, and
     // for which device, so the connection for that device offers
     // `exec-system` (Windows; nothing elsewhere).
@@ -7668,6 +7709,8 @@ async fn run_cmd(
     if let Some(ref sup) = public_ingress_sup {
         sup.shutdown().await;
     }
+    meshharbord::managed_forward::shutdown_daemon_supervisors().await;
+    wake_vpn_task.abort();
     if let Some(ref sup) = kwg_fastlane_sup {
         if !sup.shutdown().await {
             tracing::warn!("shutdown: kwg_fastlane teardown did not confirm mh-kwg0 deletion");

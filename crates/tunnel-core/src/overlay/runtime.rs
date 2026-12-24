@@ -625,8 +625,9 @@ impl BusinessWatchSample {
 }
 
 /// P2-4-02 — Seed missing/reinstalled `BusinessWatchSample` entries for
-/// eligible direct peers using WireGuard's unanswered-business timestamp before
-/// `watch_business_traffic` samples counters.
+/// eligible established peers (direct AND relay) using WireGuard's
+/// unanswered-business timestamp before `watch_business_traffic` samples
+/// counters.
 fn seed_business_watch_samples(
     wg: &WgDevice,
     by_node: &HashMap<ObjectId, Installed>,
@@ -635,7 +636,6 @@ fn seed_business_watch_samples(
 ) {
     for (nid, e) in by_node {
         if wg.peer_is_dormant_or_waking(&e.pubkey) == Some(true)
-            || !e.is_direct
             || !wg.peer_handshake_done(&e.pubkey).unwrap_or(false)
             || now.saturating_duration_since(e.since) < crate::overlay::lifecycle::DIRECT_GRACE
             || e.poke.is_some()
@@ -1270,12 +1270,92 @@ fn business_poke_window() -> Duration {
     }
 }
 
+/// SRTT-scaled business watch window: keeps `base` (default 400 ms) on low-RTT
+/// paths and scales up to 5 s on 500–1500 ms weak links.
+pub(super) fn adaptive_business_watch_window(base: Duration, srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            crate::overlay::lifecycle::adaptive_deadline(
+                srtt,
+                srtt / 4,
+                250,
+                base.as_millis() as u64,
+                5_000,
+            )
+        }
+        None => base,
+    }
+}
+
+/// SRTT-scaled early standby threshold (floor [`EARLY_STANDBY_AFTER`] = 400 ms,
+/// cap 4 s).
+pub(super) fn adaptive_early_standby_after(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            crate::overlay::lifecycle::adaptive_deadline(
+                srtt,
+                srtt / 4,
+                250,
+                EARLY_STANDBY_AFTER.as_millis() as u64,
+                4_000,
+            )
+        }
+        None => EARLY_STANDBY_AFTER,
+    }
+}
+
+/// SRTT-scaled standby tee arm delay (floor [`STANDBY_ARM_AFTER`] = 200 ms,
+/// cap 2.5 s).
+pub(super) fn adaptive_standby_arm_after(srtt_ms: Option<u32>) -> Duration {
+    match srtt_ms {
+        Some(rtt) => {
+            let srtt = u64::from(rtt);
+            crate::overlay::lifecycle::adaptive_deadline(
+                srtt,
+                srtt / 4,
+                250,
+                STANDBY_ARM_AFTER.as_millis() as u64,
+                2_500,
+            )
+        }
+        None => STANDBY_ARM_AFTER,
+    }
+}
+
+/// SRTT-scaled fallback recheck delay after a netstate Major arms forced pokes.
+fn adaptive_major_recheck_after(by_node: &HashMap<ObjectId, Installed>) -> Duration {
+    let min_window = by_node
+        .values()
+        .filter(|e| e.poke.is_some_and(|p| p.from_major))
+        .map(|e| crate::overlay::lifecycle::adaptive_major_poke_deadline(e.last_rtt_ms))
+        .min();
+    match min_window {
+        Some(w) => (w + Duration::from_millis(250)).max(MAJOR_RECHECK_AFTER),
+        None => MAJOR_RECHECK_AFTER,
+    }
+}
+
 fn business_poke_recheck(by_node: &HashMap<ObjectId, Installed>, now: Instant) -> Option<Duration> {
+    let base_window = business_poke_window();
     let deadline = by_node
         .values()
-        .filter_map(|e| e.poke)
-        .filter(|p| p.from_business && !p.from_major)
-        .map(|p| p.at + business_poke_window() + Duration::from_millis(250))
+        .filter_map(|e| {
+            let p = e.poke?;
+            if !p.from_business || p.from_major {
+                return None;
+            }
+            let window = if e.is_direct {
+                crate::overlay::lifecycle::adaptive_business_poke_deadline(
+                    base_window,
+                    e.last_rtt_ms,
+                )
+            } else {
+                crate::overlay::lifecycle::adaptive_relay_business_poke_deadline(e.last_rtt_ms)
+            };
+            Some(p.at + window + Duration::from_millis(250))
+        })
         // #280 — an answered handshake coming due for its confirmation.
         .chain(
             by_node
@@ -2783,6 +2863,13 @@ impl ControlTx {
     ) -> Result<(), tokio::sync::mpsc::error::SendError<ClientMsg>> {
         self.current().send(msg).await
     }
+    /// Non-blocking send on the current control-plane channel.
+    pub fn try_send(
+        &self,
+        msg: ClientMsg,
+    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<ClientMsg>> {
+        self.current().try_send(msg)
+    }
 }
 
 /// B3 — lexicographic `(auth_revision, epoch)` monotonicity guard for
@@ -3423,6 +3510,10 @@ pub struct OverlayRuntime {
     /// M2 — agent-provided gateway proxy sink consuming `SplitTun` TCP/UDP channels.
     #[cfg(feature = "overlay-netstack")]
     service_proxy_sink: Option<ServiceProxySink>,
+    /// Optional userspace netstack handle to poke immediately when an overlay
+    /// carrier heals, promotes, or fails over.
+    #[cfg(feature = "overlay-netstack")]
+    netstack_handle: Option<super::netstack::NetstackHandle>,
 }
 
 /// FR-139 — state handed to the agent's local signed netmap-cache writer
@@ -3692,6 +3783,8 @@ impl OverlayRuntime {
             service_views: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "overlay-netstack")]
             service_proxy_sink: None,
+            #[cfg(feature = "overlay-netstack")]
+            netstack_handle: None,
         }
     }
 
@@ -3743,6 +3836,8 @@ impl OverlayRuntime {
             service_views: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "overlay-netstack")]
             service_proxy_sink: None,
+            #[cfg(feature = "overlay-netstack")]
+            netstack_handle: None,
         }
     }
 
@@ -3752,6 +3847,25 @@ impl OverlayRuntime {
     pub fn with_service_proxy_sink(mut self, sink: Option<ServiceProxySink>) -> Self {
         self.service_proxy_sink = sink;
         self
+    }
+
+    /// Attach a [`super::netstack::NetstackHandle`] so carrier heals and
+    /// failovers immediately wake and probe userspace TCP sockets.
+    #[cfg(feature = "overlay-netstack")]
+    pub fn with_netstack_handle(
+        mut self,
+        handle: Option<super::netstack::NetstackHandle>,
+    ) -> Self {
+        self.netstack_handle = handle;
+        self
+    }
+
+    /// Poke any attached userspace netstack after a carrier heals or fails over.
+    pub(super) fn notify_carrier_healed(&self) {
+        #[cfg(feature = "overlay-netstack")]
+        if let Some(ns) = &self.netstack_handle {
+            ns.notify_carrier_healed();
+        }
     }
 
     /// FR-140 — declare whether this runtime actually serves the intercepted
@@ -7432,7 +7546,7 @@ impl OverlayRuntime {
                                 // sweep). Phase-shifting the fallback grid is
                                 // harmless: every tick body is idempotent and
                                 // the D8 re-upgrade counter is a modulo.
-                                fallback.reset_after(MAJOR_RECHECK_AFTER);
+                                fallback.reset_after(adaptive_major_recheck_after(&by_node));
                             }
                             // The route wave rides EVERY delta — including
                             // immaterial ones (an erased peer /32 is
@@ -11819,8 +11933,10 @@ mod tests {
         assert!(by_node[&nid].poke.unwrap().from_business);
         assert!(by_node[&nid].poke.unwrap().at > normal);
 
-        // New installations and installing/relay carriers cannot inherit an
-        // older carrier's sample or use this established-direct fast path.
+        // New unestablished installations cannot inherit an older carrier's
+        // sample; once a relay carrier has a completed handshake, the fast
+        // business scout tracks it too so silent relay blackholes convict
+        // promptly instead of stalling for 45–90s.
         by_node.get_mut(&nid).unwrap().poke = None;
         by_node.get_mut(&nid).unwrap().since = Instant::now() - Duration::from_secs(21);
         wg.test_set_ip_traffic(&pk, 15, 11);
@@ -11836,7 +11952,22 @@ mod tests {
         wg.test_latch_handshake_done(&pk);
         rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
         assert!(by_node[&nid].poke.is_none());
-        assert!(!samples.contains_key(&nid));
+        assert!(
+            samples.contains_key(&nid),
+            "established relay carrier must be sampled for fast relay blackhole detection"
+        );
+        wg.test_set_ip_traffic(&pk, 2, 0);
+        rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
+        assert!(
+            by_node[&nid].poke.is_none(),
+            "first unanswered tx tick on relay sets pending without immediately poking"
+        );
+        wg.test_set_ip_traffic(&pk, 3, 0);
+        rt.scout_business_traffic(&mut wg, &mut by_node, &mut samples);
+        assert!(
+            by_node[&nid].poke.is_some_and(|p| p.from_business),
+            "second consecutive unanswered tx tick on relay must arm a fast business poke"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

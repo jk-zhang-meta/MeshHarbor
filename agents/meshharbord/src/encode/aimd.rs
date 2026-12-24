@@ -59,6 +59,18 @@ use std::time::{Duration, Instant};
 /// ×0.8 so the quality dip on each backoff is less eye-catching.
 const MD_NUM: u32 = 85;
 const MD_DEN: u32 = 100;
+/// Steeper multiplicative-decrease factor (×0.70) under severe unordered DC
+/// packet loss (>= [`LOSS_HARD_MD_THRESHOLD`]).
+const LOSS_HARD_MD_NUM: u32 = 70;
+/// Viewer-reported unordered DC packet loss ratio (>= 2%) that suppresses
+/// additive increase so an empty send queue under UDP loss never climbs up.
+pub const LOSS_HOLD_THRESHOLD: f32 = 0.02;
+/// Viewer-reported unordered DC packet loss ratio (>= 5%) that triggers
+/// rate-limited multiplicative decrease (×0.85).
+pub const LOSS_MD_THRESHOLD: f32 = 0.05;
+/// Viewer-reported unordered DC packet loss ratio (>= 20%) that triggers
+/// steeper multiplicative decrease (×0.70).
+pub const LOSS_HARD_MD_THRESHOLD: f32 = 0.20;
 /// Additive-increase step per settle interval = `max(ceiling / AI_STEP_DIVISOR,
 /// AI_MIN_STEP_BPS)`. ADDITIVE (not the old multiplicative ×1.1) so the
 /// controller CONVERGES just under the link capacity with a small ripple
@@ -121,6 +133,12 @@ pub struct AimdController {
     /// Last time the channel was observed full (or a buffer overflow was
     /// noted). AI is blocked until this is `AI_SETTLE` in the past.
     last_full_at: Instant,
+    /// Last time viewer-reported unordered DC packet loss reached
+    /// [`LOSS_HOLD_THRESHOLD`]. Blocks AI climb for `AI_SETTLE` even when the
+    /// unordered send channel stays empty (`occupied == 0`).
+    last_loss_at: Option<Instant>,
+    /// Smoothed viewer-reported packet loss ratio in `[0.0, 1.0]`.
+    smoothed_loss_ratio: f32,
     /// FR-35 — count of applied decreases, so the governor can tell the
     /// ceiling learner "the pipe pushed back" without reading the target.
     decreases: u32,
@@ -148,6 +166,8 @@ impl AimdController {
             // immediately and the settle window is measured from now.
             last_event_at: now,
             last_full_at: now,
+            last_loss_at: None,
+            smoothed_loss_ratio: 0.0,
             decreases: 0,
         }
     }
@@ -167,10 +187,63 @@ impl AimdController {
         } else if self.occ_avg < AI_OCC_THRESHOLD
             && now.duration_since(self.last_full_at) >= AI_SETTLE
             && now.duration_since(self.last_event_at) >= AI_SETTLE
+            && self
+                .last_loss_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= AI_SETTLE)
         {
             self.apply_ai(now);
         }
         self.desired_bps
+    }
+
+    /// Loss-aware observation for unordered DataChannel video pumps: folds
+    /// viewer-reported packet loss BEFORE evaluating channel occupancy so
+    /// unordered DC packet loss (where `occupied == 0` because SCTP does not
+    /// retransmit) drives bitrate DOWN and suppresses AI instead of climbing.
+    pub fn observe_with_loss(
+        &mut self,
+        occupied: u32,
+        full: bool,
+        loss_ratio: Option<f32>,
+        now: Instant,
+    ) -> u32 {
+        if let Some(loss) = loss_ratio {
+            self.note_packet_loss(loss, now);
+        }
+        self.observe(occupied, full, now)
+    }
+
+    /// Apply a viewer-reported packet loss ratio (`0.0..=1.0`).
+    /// * `>= 2%` loss holds additive increase for [`AI_SETTLE`].
+    /// * `>= 5%` loss triggers rate-limited multiplicative decrease (`×0.85`).
+    /// * `>= 20%` loss triggers steeper rate-limited MD (`×0.70`).
+    pub fn note_packet_loss(&mut self, loss_ratio: f32, now: Instant) -> u32 {
+        let loss = if loss_ratio.is_finite() {
+            loss_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = if loss > self.smoothed_loss_ratio {
+            0.5
+        } else {
+            0.25
+        };
+        self.smoothed_loss_ratio += alpha * (loss - self.smoothed_loss_ratio);
+        let effective = loss.max(self.smoothed_loss_ratio);
+        if effective >= LOSS_HOLD_THRESHOLD {
+            self.last_loss_at = Some(now);
+        }
+        if effective >= LOSS_HARD_MD_THRESHOLD {
+            self.apply_md_factor(now, LOSS_HARD_MD_NUM, MD_DEN);
+        } else if effective >= LOSS_MD_THRESHOLD {
+            self.apply_md(now);
+        }
+        self.desired_bps
+    }
+
+    /// Current smoothed viewer-reported packet loss ratio in `[0.0, 1.0]`.
+    pub fn smoothed_loss_ratio(&self) -> f32 {
+        self.smoothed_loss_ratio
     }
 
     /// Secondary decrease trigger: the VP9 pump also polls
@@ -233,11 +306,15 @@ impl AimdController {
     }
 
     fn apply_md(&mut self, now: Instant) {
+        self.apply_md_factor(now, MD_NUM, MD_DEN);
+    }
+
+    fn apply_md_factor(&mut self, now: Instant, num: u32, den: u32) {
         if now.duration_since(self.last_event_at) < MD_MIN_INTERVAL {
             return;
         }
-        let next = (self.desired_bps / MD_DEN)
-            .saturating_mul(MD_NUM)
+        let next = (self.desired_bps / den)
+            .saturating_mul(num)
             .max(self.floor_bps);
         if next < self.desired_bps {
             self.desired_bps = next;
@@ -695,6 +772,50 @@ mod tests {
             fast.desired(),
             2_000_000 + 2_550_000 / AI_STEP_DIVISOR,
             "the nominal step above the floor is unchanged"
+        );
+    }
+
+    #[test]
+    fn unordered_dc_packet_loss_drives_bitrate_down_and_blocks_ai_climb() {
+        let t0 = Instant::now();
+        let mut c = ctrl(10_000_000, 8, t0);
+        c.take_pending();
+
+        // Empty send queue (`occupied=0, full=false`, as on unordered DC under
+        // 20% UDP loss) MUST drive bitrate DOWN instead of climbing UP!
+        let mut t = t0;
+        for _ in 0..8 {
+            t += Duration::from_secs(1);
+            c.observe_with_loss(0, false, Some(0.20), t);
+        }
+        assert!(
+            c.desired() < 4_000_000,
+            "20% unordered DC loss must drive bitrate sharply down, got {}",
+            c.desired()
+        );
+        assert!(c.decreases() >= 3);
+
+        // Moderate 3% loss holds AI steady even across > 5 s of empty queue.
+        let held = c.desired();
+        for _ in 0..10 {
+            t += Duration::from_secs(1);
+            c.observe_with_loss(0, false, Some(0.03), t);
+        }
+        assert!(
+            c.desired() <= held,
+            "3% loss must not allow AI climb ({} > {held})",
+            c.desired()
+        );
+
+        // Once loss returns to 0% for > AI_SETTLE, AI resumes cleanly.
+        let floor_before_recovery = c.desired();
+        for _ in 0..12 {
+            t += Duration::from_secs(1);
+            c.observe_with_loss(0, false, Some(0.0), t);
+        }
+        assert!(
+            c.desired() > floor_before_recovery,
+            "clean link after loss clears must resume additive recovery"
         );
     }
 }

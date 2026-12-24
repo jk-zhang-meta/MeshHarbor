@@ -603,6 +603,22 @@ async fn authorize_target(
 // Dispatch
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Validate a caller-supplied durable submission ID (`8..=64` ASCII
+/// alphanumeric, `-`, or `_`). Invalid IDs return `None` so callers fall back
+/// to server-minted ObjectIds.
+pub fn validate_submission_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (8..=64).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 /// Gate, push, await, audit. The ONE path a command takes, whether it came
 /// from the browser, the CLI, or a bulk fan-out.
 pub async fn dispatch(
@@ -612,8 +628,27 @@ pub async fn dispatch(
     caller: &Caller,
     body: &ExecRequestBody,
 ) -> ExecResponse {
+    dispatch_with_request_id(state, tenant_id, agent, caller, body, None).await
+}
+
+/// [`dispatch`] with an optional caller-supplied durable submission ID
+/// (`request_id`) for idempotent retries and outbox replay recovery across
+/// WebSocket disconnects.
+pub async fn dispatch_with_request_id(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent: &Agent,
+    caller: &Caller,
+    body: &ExecRequestBody,
+    submission_id: Option<String>,
+) -> ExecResponse {
     let agent_id = agent.id.unwrap_or_default();
-    let request_id = ObjectId::new().to_hex();
+    let caller_supplied_id = submission_id
+        .as_deref()
+        .and_then(validate_submission_id);
+    let request_id = caller_supplied_id
+        .clone()
+        .unwrap_or_else(|| ObjectId::new().to_hex());
     // Resolve BEFORE the allowlist check, and send the resolved name on the
     // wire, so the policy decision and the execution can never disagree about
     // which shell ran. An empty request means "the host default", which the
@@ -669,6 +704,28 @@ pub async fn dispatch(
             deny(audit, reason, message)
         }
         Ok(is_padmin) => {
+            // Idempotent outbox replay check: if the caller re-submitted a
+            // durable submission ID whose result was already delivered (or
+            // replayed after a transient WS drop), return it immediately
+            // AFTER passing all authorization gates so we never re-run the
+            // command or bypass auth.
+            if caller_supplied_id.is_some()
+                && let Some(cached) = state.rc_hub.get_cached_exec_result(&request_id)
+            {
+                audit.exit_code = cached.exit_code;
+                audit.duration_ms = Some(cached.duration_ms);
+                audit.truncated = cached.truncated;
+                let combined = format!("{}{}", cached.stdout, cached.stderr);
+                audit.output_bytes = combined.len() as u64;
+                audit.output_sha256 = hex::encode(Sha256::digest(combined.as_bytes()));
+                audit.output_sample = truncate_sample(&combined);
+                return ExecResponse {
+                    request_id,
+                    agent_id: agent_id.to_hex(),
+                    agent_name: agent.name.clone(),
+                    outcome: cached,
+                };
+            }
             let consent_mode = if is_padmin {
                 effective_exec_consent_mode(
                     true,
@@ -1189,6 +1246,30 @@ pub async fn exec_bulk(
         results.extend(futures::future::join_all(runs).await);
     }
     Ok(Json(BulkExecResponse { results }))
+}
+
+/// Cancel an in-flight exec request on `agent_id` (withdrawing any unclaimed
+/// Windows SYSTEM-service pending row and sending `ServerMsg::RpcCancel`).
+///
+/// Returns `Ok(true)` if cancellation was dispatched, `Ok(false)` if the
+/// request already finished (present in the hub's recent result cache), or
+/// `Err(HubError)` if the target agent is offline/unreachable.
+pub async fn cancel_for_origin(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    request_id: &str,
+) -> Result<bool, HubError> {
+    if state.rc_hub.get_cached_exec_result(request_id).is_some() {
+        return Ok(false);
+    }
+    if let Err(e) = state.exec_pending.cancel(request_id, tenant_id).await {
+        warn!(%agent_id, %request_id, %e, "fleet-rpc: could not withdraw a pending command");
+    }
+    state
+        .rc_hub
+        .cancel_exec(agent_id, tenant_id, request_id.to_string())?;
+    Ok(true)
 }
 
 /// `POST /api/tenant/{tenant_id}/agent/{agent_id}/exec/{request_id}/cancel`
@@ -1832,5 +1913,21 @@ mod tests {
             authorize_origin_device(Some(false), false, false, true, true, true, true),
             Err(ExecDenyReason::OriginNotAllowed)
         );
+    }
+
+    #[test]
+    fn validate_submission_id_enforces_safe_bounds_and_charset() {
+        assert_eq!(
+            validate_submission_id("job_1234-abcd").as_deref(),
+            Some("job_1234-abcd")
+        );
+        assert_eq!(
+            validate_submission_id("  6ace07367d06cf41e19e54b0  ").as_deref(),
+            Some("6ace07367d06cf41e19e54b0")
+        );
+        assert!(validate_submission_id("short").is_none());
+        assert!(validate_submission_id(&"a".repeat(65)).is_none());
+        assert!(validate_submission_id("job/../../etc").is_none());
+        assert!(validate_submission_id("job with spaces").is_none());
     }
 }

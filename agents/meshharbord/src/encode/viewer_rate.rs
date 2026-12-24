@@ -41,11 +41,14 @@ fn env_u32(suffix: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
-/// Lowest fps the controller will cap down to. Below this, motion is a
-/// slideshow; deeper relief is the (manual) resolution lever's job, not more
-/// fps shedding. Env `MESHHARBORD_VIEWER_RATE_MIN_FPS` (default 12).
+/// Default minimum fps floor for weak/high-loss networks (lowered from 12 to
+/// 4 fps so 500–1500 ms / 20%-loss links stay interactive instead of stalling).
+pub const DEFAULT_VIEWER_RATE_MIN_FPS: u32 = 4;
+
+/// Lowest fps the controller will cap down to. Env
+/// `MESHHARBORD_VIEWER_RATE_MIN_FPS` (default [`DEFAULT_VIEWER_RATE_MIN_FPS`] = 4).
 fn min_fps() -> u32 {
-    env_u32("VIEWER_RATE_MIN_FPS", 12).max(1)
+    env_u32("VIEWER_RATE_MIN_FPS", DEFAULT_VIEWER_RATE_MIN_FPS).max(1)
 }
 
 /// fps step per adjustment — down on struggle, and (unless overridden) up on
@@ -344,13 +347,37 @@ pub fn unpack_link(raw: u64) -> Option<(u32, i16)> {
     Some(((raw >> 32) as u32, ((raw >> 16) & 0xFFFF) as u16 as i16))
 }
 
+/// Presence bit for [`pack_loss`] so a genuinely 0.0% loss report is distinct
+/// from the `0` no-report sentinel.
+const LOSS_PRESENT_BIT: u32 = 1 << 31;
+const LOSS_PPM_MASK: u32 = 0x000F_FFFF;
+
+/// Pack a viewer-reported unordered DC packet loss ratio (`0.0..=1.0`) into a
+/// lock-free `u32` (parts-per-million + presence flag).
+pub fn pack_loss(loss_ratio: f32) -> u32 {
+    let clamped = if loss_ratio.is_finite() {
+        loss_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ppm = ((clamped * 1_000_000.0).round() as u32).min(1_000_000);
+    LOSS_PRESENT_BIT | (ppm & LOSS_PPM_MASK)
+}
+
+/// Unpack a value from [`pack_loss`]; `0` (no report) -> `None`.
+pub fn unpack_loss(raw: u32) -> Option<f32> {
+    if raw & LOSS_PRESENT_BIT == 0 {
+        return None;
+    }
+    let ppm = (raw & LOSS_PPM_MASK).min(1_000_000);
+    Some(ppm as f32 / 1_000_000.0)
+}
+
 /// Everything one viewer tells the agent about how the stream is actually
 /// landing: the rc.188 decode report (fps + struggling), the FR-15 paint
-/// age, and the FR-59 P3 link report. ONE shared cell per session — the
-/// control handler writes, the DC pump swaps once a viewer window, and a
-/// follower's is read by the shared pipeline's fold. Every slot uses `0`
-/// as "nothing reported this window", so a viewer that goes quiet decays
-/// to no-signal instead of pinning a stale value.
+/// age, the FR-59 P3 link report, and unordered DC packet loss. ONE shared
+/// cell per session — the control handler writes, the DC pump swaps once a
+/// viewer window, and a follower's is read by the shared pipeline's fold.
 #[derive(Debug, Default)]
 pub struct ViewerFeedback {
     report: std::sync::atomic::AtomicU32,
@@ -358,8 +385,11 @@ pub struct ViewerFeedback {
     age: std::sync::atomic::AtomicU64,
     link: std::sync::atomic::AtomicU64,
     last_link: std::sync::atomic::AtomicU64,
+    /// Unordered DC packet loss ratio reported by the viewer (`pack_loss`).
+    loss: std::sync::atomic::AtomicU32,
+    last_loss: std::sync::atomic::AtomicU32,
     /// FR-119 P1 — the frame rate this viewer asked for with `rc:fps`; `0` =
-    /// it never asked. Unlike the three reports above this is not a per-window
+    /// it never asked. Unlike the reports above this is not a per-window
     /// signal: it stands until the viewer asks again, so it is read, never taken.
     fps_asked: std::sync::atomic::AtomicU32,
 }
@@ -438,7 +468,34 @@ impl ViewerFeedback {
         {
             return true;
         }
+        if self.peek_loss_ratio().is_some_and(|loss| loss >= 0.05) {
+            return true;
+        }
         false
+    }
+
+    /// Record viewer-reported unordered DC packet loss ratio (`0.0..=1.0`).
+    pub fn store_loss(&self, loss_ratio: f32) {
+        let packed = pack_loss(loss_ratio);
+        self.loss
+            .store(packed, std::sync::atomic::Ordering::Relaxed);
+        self.last_loss
+            .store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Consume the latest viewer packet loss report, leaving "no signal" behind.
+    pub fn take_loss(&self) -> Option<f32> {
+        unpack_loss(self.loss.swap(0, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Non-consuming read of the most recently reported viewer packet loss ratio.
+    pub fn peek_loss_ratio(&self) -> Option<f32> {
+        let cur = self.loss.load(std::sync::atomic::Ordering::Relaxed);
+        if cur != 0 {
+            unpack_loss(cur)
+        } else {
+            unpack_loss(self.last_loss.load(std::sync::atomic::Ordering::Relaxed))
+        }
     }
 
     /// FR-15 — overwrite the paint-age report (see [`pack_age`]).
@@ -1286,5 +1343,24 @@ mod tests {
         let mut congested = AgeLoop::new();
         assert!(!congested.observe_for_profile(400, 390, 240, TransportProfile::OrgRelay));
         assert!(congested.observe_for_profile(400, 390, 240, TransportProfile::OrgRelay));
+    }
+
+    #[test]
+    fn viewer_loss_feedback_roundtrips_and_min_fps_default_is_four() {
+        assert_eq!(DEFAULT_VIEWER_RATE_MIN_FPS, 4);
+        assert_eq!(unpack_loss(0), None);
+        assert_eq!(unpack_loss(pack_loss(0.0)), Some(0.0));
+        let p = unpack_loss(pack_loss(0.185)).unwrap();
+        assert!((p - 0.185).abs() < 0.0001, "got {p}");
+        assert_eq!(unpack_loss(pack_loss(1.5)), Some(1.0));
+
+        let fb = ViewerFeedback::new();
+        assert_eq!(fb.take_loss(), None);
+        assert_eq!(fb.peek_loss_ratio(), None);
+        fb.store_loss(0.20);
+        assert!(fb.peek_is_under_load());
+        assert!((fb.take_loss().unwrap() - 0.20).abs() < 0.0001);
+        assert_eq!(fb.take_loss(), None);
+        assert!((fb.peek_loss_ratio().unwrap() - 0.20).abs() < 0.0001);
     }
 }

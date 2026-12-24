@@ -33,10 +33,10 @@
 //! (default 750, clamped 100–5000) via the standard env bridge
 //! (`MESHHARBORD_OVERLAY_NETMON*`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -92,6 +92,96 @@ const MAJOR_PUBLISH_COOLDOWN: Duration = Duration::from_secs(120);
 /// Pure decision for the demotion above (unit-tested).
 fn major_cooldown_active(since_last_major: Option<Duration>) -> bool {
     since_last_major.is_some_and(|d| d < MAJOR_PUBLISH_COOLDOWN)
+}
+
+/// Interface/endpoint signature used to key per-endpoint Major flap damping.
+///
+/// Keying the cooldown by the destination uplink signature allows genuine
+/// multi-homed network transitions (e.g. `Wi-Fi -> 5G -> Wi-Fi`, where each
+/// leg enters an interface not recently published) to propagate immediately as
+/// `Severity::Major`, while rapid flapping on the *same* unstable interface or
+/// repeated ping-pong oscillation back onto an interface already published
+/// within [`MAJOR_PUBLISH_COOLDOWN`] is damped to `Severity::Minor`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EndpointSignature {
+    pub(crate) uplink_v4: Option<(String, Option<IpAddr>)>,
+    pub(crate) uplink_v6: Option<(String, Option<IpAddr>)>,
+}
+
+impl EndpointSignature {
+    pub(crate) fn from_snapshot(snap: &NetSnapshot) -> Self {
+        let v4 = snap
+            .uplink_v4
+            .as_ref()
+            .or(snap.default_v4.as_ref())
+            .map(|r| (r.ifref.clone(), r.gateway));
+        let v6 = snap
+            .uplink_v6
+            .as_ref()
+            .or(snap.default_v6.as_ref())
+            .map(|r| (r.ifref.clone(), r.gateway));
+        Self {
+            uplink_v4: v4,
+            uplink_v6: v6,
+        }
+    }
+}
+
+/// Endpoint-aware Major flap damper used by [`monitor`].
+#[derive(Debug, Default)]
+pub(crate) struct MajorFlapDamper {
+    /// Timestamp of the last published Major of any kind (used to damp
+    /// `own_capture_only` exit flapping).
+    last_any_major: Option<Instant>,
+    /// Per-destination-signature timestamp of the last published non-exit
+    /// network Major.
+    last_by_sig: HashMap<EndpointSignature, Instant>,
+}
+
+impl MajorFlapDamper {
+    /// Decide whether a material `Severity::Major` transition into `target_sig`
+    /// at `now` should be demoted to `Minor`.
+    pub(crate) fn is_demoted(
+        &self,
+        own_capture_only: bool,
+        target_sig: &EndpointSignature,
+        now: Instant,
+    ) -> bool {
+        let since_any = self
+            .last_any_major
+            .map(|t| now.saturating_duration_since(t));
+        let since_sig = self
+            .last_by_sig
+            .get(target_sig)
+            .map(|&t| now.saturating_duration_since(t));
+        major_demoted(own_capture_only, since_any, since_sig)
+    }
+
+    /// Record a published `Severity::Major` transition into `target_sig` at
+    /// `now`. Own-exit capture transitions never spend a real endpoint's
+    /// cooldown (FR-97 N14).
+    pub(crate) fn record_published(
+        &mut self,
+        own_capture_only: bool,
+        target_sig: EndpointSignature,
+        now: Instant,
+    ) {
+        self.last_any_major = Some(now);
+        if !own_capture_only {
+            self.last_by_sig
+                .retain(|_, &mut t| now.saturating_duration_since(t) < MAJOR_PUBLISH_COOLDOWN);
+            if self.last_by_sig.len() >= 64
+                && let Some(oldest_key) = self
+                    .last_by_sig
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_by_sig.remove(&oldest_key);
+            }
+            self.last_by_sig.insert(target_sig, now);
+        }
+    }
 }
 
 /// Raw change classes from the OS backend. Deliberately coarse — the
@@ -471,9 +561,7 @@ async fn monitor(
     mut prev: Arc<NetSnapshot>,
 ) {
     let quiet = debounce();
-    let mut last_major_pub: Option<tokio::time::Instant> = None;
-    // FR-97 N14 — the last Major that was not our own exit's capture.
-    let mut last_network_major_pub: Option<tokio::time::Instant> = None;
+    let mut damper = MajorFlapDamper::default();
     loop {
         let Some((first, _detail)) = raw_rx.recv().await else {
             warn!(
@@ -505,15 +593,15 @@ async fn monitor(
         let next = Arc::new(sample_snapshot());
         match diff(&prev, &next, saw_addr, saw_iface) {
             Some(mut delta) => {
-                // Flap damping — see MAJOR_PUBLISH_COOLDOWN. Demotion keeps
-                // the wake-up flowing; only the heavy lanes are spared.
+                let target_sig = EndpointSignature::from_snapshot(&next);
+                let now = Instant::now();
+                // Endpoint-aware flap damping: legitimate transitions to a
+                // different interface/endpoint (e.g. Wi-Fi -> 5G -> Wi-Fi)
+                // propagate immediately, while rapid flapping onto the same
+                // endpoint within MAJOR_PUBLISH_COOLDOWN is demoted to Minor.
                 if delta.material
                     && delta.severity == Severity::Major
-                    && major_demoted(
-                        delta.own_capture_only,
-                        last_major_pub.map(|t| t.elapsed()),
-                        last_network_major_pub.map(|t| t.elapsed()),
-                    )
+                    && damper.is_demoted(delta.own_capture_only, &target_sig, now)
                 {
                     delta.severity = Severity::Minor;
                     delta.summary = format!("{} [major demoted: flap cooldown]", delta.summary);
@@ -525,11 +613,7 @@ async fn monitor(
                     "netstate: network changed"
                 );
                 if delta.material && delta.severity == Severity::Major {
-                    let now = tokio::time::Instant::now();
-                    last_major_pub = Some(now);
-                    if !delta.own_capture_only {
-                        last_network_major_pub = Some(now);
-                    }
+                    damper.record_published(delta.own_capture_only, target_sig, now);
                     stamp_major();
                 }
                 let _ = snap_tx.send(next.clone());
@@ -1717,6 +1801,55 @@ mod tests {
             !major_cooldown_active(Some(MAJOR_PUBLISH_COOLDOWN)),
             "cooldown elapsed — next Major publishes"
         );
+    }
+
+    #[test]
+    fn endpoint_aware_damper_allows_wifi_to_5g_to_wifi_while_damping_same_iface_flap() {
+        let t0 = Instant::now();
+        let wifi_snap = snap(&[("wlan0", &["192.168.1.50"])], Some("wlan0"));
+        let cell_snap = snap(&[("wwan0", &["10.42.0.9"])], Some("wwan0"));
+        let eth_snap = snap(&[("eth0", &["10.0.0.12"])], Some("eth0"));
+        let wifi = EndpointSignature::from_snapshot(&wifi_snap);
+        let cell = EndpointSignature::from_snapshot(&cell_snap);
+        let eth = EndpointSignature::from_snapshot(&eth_snap);
+
+        let mut damper = MajorFlapDamper::default();
+
+        // Leg 1: Wi-Fi -> 5G at t+10s propagates immediately as Major.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!damper.is_demoted(false, &cell, t1));
+        damper.record_published(false, cell.clone(), t1);
+
+        // Leg 2: 5G -> Wi-Fi at t+25s (well inside 120 s!) MUST propagate immediately!
+        let t2 = t0 + Duration::from_secs(25);
+        assert!(
+            !damper.is_demoted(false, &wifi, t2),
+            "Wi-Fi -> 5G -> Wi-Fi return transition must not be silenced by a flat 120 s cooldown"
+        );
+        damper.record_published(false, wifi.clone(), t2);
+
+        // Leg 3: Rapid flapping back onto 5G (or Wi-Fi address churn) inside 120 s IS damped.
+        let t3 = t0 + Duration::from_secs(35);
+        assert!(
+            damper.is_demoted(false, &cell, t3),
+            "rapid oscillation back onto 5G inside cooldown must be damped"
+        );
+        assert!(
+            damper.is_demoted(false, &wifi, t3),
+            "same-interface flapping on Wi-Fi inside cooldown must be damped"
+        );
+
+        // Leg 4: Switching to a brand-new uplink (Ethernet) at t+40s propagates immediately!
+        let t4 = t0 + Duration::from_secs(40);
+        assert!(
+            !damper.is_demoted(false, &eth, t4),
+            "genuine transition onto a new interface must propagate immediately"
+        );
+        damper.record_published(false, eth, t4);
+
+        // Leg 5: After cooldown expires, 5G is eligible again.
+        let t5 = t1 + MAJOR_PUBLISH_COOLDOWN;
+        assert!(!damper.is_demoted(false, &cell, t5));
     }
 
     /// The severity contract: default-route movement or vanished addresses

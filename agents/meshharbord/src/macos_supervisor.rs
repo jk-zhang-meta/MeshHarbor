@@ -59,6 +59,33 @@ pub const MAX_FAST_EXITS: u32 = 5;
 /// Backoff ceiling for respawns.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// Graceful shutdown wait after `SIGTERM` before escalating to `SIGKILL`.
+/// Strictly greater than `main.rs`'s 3.5 s quiesce window (raised from 2 s to
+/// 6 s so active workers flush cleanly instead of being `SIGKILL`ed mid-exit).
+pub const STOP_WORKER_GRACE: Duration = Duration::from_secs(6);
+#[cfg(target_os = "macos")]
+const STOP_WORKER_POLL: Duration = Duration::from_millis(100);
+#[cfg(target_os = "macos")]
+const STOP_WORKER_GRACE_POLLS: usize =
+    (STOP_WORKER_GRACE.as_millis() / STOP_WORKER_POLL.as_millis()) as usize;
+
+/// Capped exponential retry backoff after reaching `Action::GaveUp` so a
+/// transient startup failure (e.g., LoginWindow / TCC race after reboot)
+/// self-heals instead of wedging permanently until manual restart.
+pub const GAVE_UP_RETRY_BACKOFF_MIN: Duration = Duration::from_secs(60);
+pub const GAVE_UP_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Compute the retry delay (60 s -> 120 s -> 240 s -> 480 s -> 600 s cap) for
+/// the `attempt`-th recovery probe after `Action::GaveUp` (0-indexed).
+pub fn gave_up_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(8);
+    let secs = GAVE_UP_RETRY_BACKOFF_MIN
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(GAVE_UP_RETRY_BACKOFF_MAX.as_secs());
+    Duration::from_secs(secs)
+}
+
 /// How many polls the supervisor keeps re-trying to start launchd's own worker
 /// after it has released its own. Bounded because a Mac where launchd simply
 /// refuses should not spawn a `launchctl` every [`POLL`] for the daemon's whole
@@ -536,10 +563,10 @@ mod imp {
         unsafe {
             libc::kill(-pgid, libc::SIGTERM);
         }
-        for _ in 0..20 {
+        for _ in 0..STOP_WORKER_GRACE_POLLS {
             match child.try_wait() {
                 Ok(Some(_)) => break,
-                _ => std::thread::sleep(Duration::from_millis(100)),
+                _ => std::thread::sleep(STOP_WORKER_POLL),
             }
         }
         // SAFETY: same contract as above.
@@ -586,6 +613,8 @@ mod imp {
         let mut worker: Option<(u32, Child, Instant)> = None;
         let mut backoff = BACKOFF_MIN;
         let mut fast_exits: u32 = 0;
+        let mut gave_up_attempts: u32 = 0;
+        let mut gave_up_retry_at: Option<Instant> = None;
         let mut wait_until: Option<Instant> = None;
         let mut last_action: Option<Action> = None;
         // Polls left to keep re-trying launchd's own worker after a hand-back
@@ -610,6 +639,8 @@ mod imp {
             if let Some((uid, ran, status)) = exited {
                 backoff = next_backoff(backoff, ran);
                 fast_exits = if ran >= HEALTHY_RUN {
+                    gave_up_attempts = 0;
+                    gave_up_retry_at = None;
                     0
                 } else {
                     fast_exits + 1
@@ -671,13 +702,41 @@ mod imp {
             }
 
             match action {
-                Action::Healthy | Action::Disabled => {}
+                Action::Healthy | Action::Disabled => {
+                    gave_up_retry_at = None;
+                }
                 Action::GaveUp => {
-                    // Logged once via the transition logger above; nothing to
-                    // do until the situation changes.
+                    let now = Instant::now();
+                    match gave_up_retry_at {
+                        None => {
+                            let delay = gave_up_retry_delay(gave_up_attempts);
+                            gave_up_retry_at = Some(now + delay);
+                            tracing::warn!(
+                                console_uid = ?uid_now,
+                                retry_in_secs = delay.as_secs(),
+                                attempt = gave_up_attempts + 1,
+                                "macOS supervisor: scheduling capped backoff retry instead of permanent wedge"
+                            );
+                        }
+                        Some(at) if now >= at => {
+                            gave_up_attempts = gave_up_attempts.saturating_add(1);
+                            gave_up_retry_at = None;
+                            fast_exits = MAX_FAST_EXITS.saturating_sub(1);
+                            backoff = BACKOFF_MIN;
+                            wait_until = None;
+                            tracing::info!(
+                                console_uid = ?uid_now,
+                                attempt = gave_up_attempts,
+                                "macOS supervisor: backoff elapsed — retrying GUI worker spawn"
+                            );
+                        }
+                        Some(_) => {}
+                    }
                 }
                 Action::NoGuiSession => {
                     fast_exits = 0;
+                    gave_up_attempts = 0;
+                    gave_up_retry_at = None;
                     // Nobody is logged in, so there is no LaunchAgent to owe a
                     // kickstart to; forget any debt from the last session.
                     kickstart_debt = 0;
@@ -687,6 +746,8 @@ mod imp {
                 }
                 Action::LaunchdOwns => {
                     fast_exits = 0;
+                    gave_up_attempts = 0;
+                    gave_up_retry_at = None;
                     // We hold no worker here, so `HandBack` will never come
                     // around again — this is the ONLY place a failed hand-back
                     // can be retried from. See `kickstart_launch_agent`.
@@ -1137,5 +1198,20 @@ mod tests {
             );
         }
         assert!(worker_env_args(|_| None).is_empty());
+    }
+
+    #[test]
+    fn stop_worker_grace_exceeds_quiesce_window_and_gave_up_retries_with_capped_backoff() {
+        assert_eq!(STOP_WORKER_GRACE, Duration::from_secs(6));
+        assert!(
+            STOP_WORKER_GRACE > Duration::from_millis(3_500),
+            "6 s grace must strictly exceed main.rs's 3.5 s quiesce window before SIGKILL"
+        );
+        assert_eq!(gave_up_retry_delay(0), Duration::from_secs(60));
+        assert_eq!(gave_up_retry_delay(1), Duration::from_secs(120));
+        assert_eq!(gave_up_retry_delay(2), Duration::from_secs(240));
+        assert_eq!(gave_up_retry_delay(3), Duration::from_secs(480));
+        assert_eq!(gave_up_retry_delay(4), GAVE_UP_RETRY_BACKOFF_MAX);
+        assert_eq!(gave_up_retry_delay(12), GAVE_UP_RETRY_BACKOFF_MAX);
     }
 }

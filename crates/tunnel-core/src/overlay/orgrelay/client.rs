@@ -139,8 +139,9 @@ pub const LIVENESS_FLOWING: Duration = Duration::from_secs(2);
 /// round waits this long: a one-way stream costs one re-bind per interval.
 pub const LIVENESS_RECHECK: Duration = Duration::from_secs(2);
 /// The bind round trip a leg's timing is scaled by is capped here, so a
-/// mismeasured bind cannot stretch the verdict without bound.
-const LIVENESS_RTT_CAP: Duration = Duration::from_secs(1);
+/// mismeasured bind cannot stretch the verdict without bound while still
+/// accommodating 500–1500 ms+ weak/satellite links without clipping at 1 s.
+const LIVENESS_RTT_CAP: Duration = Duration::from_secs(3);
 
 /// Why a bind did not complete.
 #[derive(Debug)]
@@ -759,15 +760,29 @@ impl LivenessTiming {
     fn for_rtt(rtt: Duration) -> Self {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let rtt = ms(rtt.min(LIVENESS_RTT_CAP));
-        let echo_wait = ms(LIVENESS_ECHO_WAIT).max(rtt * 2 + 100);
+        let cap_ms = ms(LIVENESS_RTT_CAP);
+        let echo_wait = crate::overlay::lifecycle::adaptive_deadline_ms(
+            rtt.saturating_mul(2),
+            0,
+            100,
+            ms(LIVENESS_ECHO_WAIT),
+            cap_ms.saturating_mul(2).saturating_add(100),
+        );
+        let silence = crate::overlay::lifecycle::adaptive_deadline_ms(
+            rtt,
+            rtt / 2,
+            100,
+            ms(LIVENESS_SILENCE),
+            cap_ms.saturating_mul(3),
+        );
         Self {
-            silence: ms(LIVENESS_SILENCE).max(rtt * 3),
+            silence,
             // A bind's answer is due before the next one leaves.
             fast_gap: ms(LIVENESS_FAST_GAP).max(echo_wait),
             slow_gap: ms(LIVENESS_SLOW_GAP).max(echo_wait),
             echo_wait,
-            flowing: ms(LIVENESS_FLOWING),
-            recheck: ms(LIVENESS_RECHECK),
+            flowing: ms(LIVENESS_FLOWING).max(rtt.saturating_mul(2)),
+            recheck: ms(LIVENESS_RECHECK).max(silence),
         }
     }
 }
@@ -2476,9 +2491,15 @@ mod tests {
             (900, 700, 700)
         );
         assert_eq!(slow.slow_gap, 700);
+        // A 1500 ms weak link scales above the old 1 s cap instead of shattering.
+        let weak = LivenessTiming::for_rtt(Duration::from_millis(1_500));
+        assert_eq!(weak.silence, 4_500);
+        assert_eq!(weak.echo_wait, 3_100);
+        assert_eq!(weak.fast_gap, 3_100);
+        assert_eq!(weak.slow_gap, 3_100);
         // A mismeasured bind cannot stretch the verdict without bound.
         let capped = LivenessTiming::for_rtt(Duration::from_secs(30));
-        assert_eq!(capped, LivenessTiming::for_rtt(Duration::from_secs(1)));
+        assert_eq!(capped, LivenessTiming::for_rtt(LIVENESS_RTT_CAP));
     }
 
     /// A relay whose serve task can be stopped while its socket stays open:

@@ -26,10 +26,332 @@ use std::time::Duration;
 
 /// Bit 15 of `chunk_count` marking XOR-parity FEC chunk framing.
 pub const FEC_FLAG_BIT: u16 = 0x8000;
+/// Bit 14 of `chunk_count` marking adaptive interleaved multi-parity FEC
+/// framing (multiple parity groups scaling with measured packet loss).
+pub const FEC_MULTI_FLAG_BIT: u16 = 0x4000;
+/// Mask extracting `data_chunks` from `chunk_count` when multi-parity FEC is set.
+pub const FEC_MULTI_COUNT_MASK: u16 = 0x3FFF;
 /// FR-17 chunk header size in bytes.
 pub const CHUNK_HEADER_BYTES: usize = 8;
 /// Inner per-chunk length prefix size (`actual_len: u16 LE`).
 pub const FEC_BLOCK_LEN_BYTES: usize = 2;
+/// Multi-parity header size inside parity chunks: `[group_count: u8, group_idx: u8]`.
+pub const FEC_MULTI_META_BYTES: usize = 2;
+
+/// Target wire message ceiling (~1100 B) for unordered `video-bytes` chunks so
+/// each SCTP DATA chunk fits cleanly inside a single 1200 B UDP/DTLS datagram,
+/// eliminating 16 KiB multi-fragment UDP loss amplification under 10–20% loss.
+pub const UNORDERED_PMTU_CHUNK_BYTES: usize = 1_100;
+/// Maximum payload bytes per unordered PMTU-safe FEC chunk (leaves room for
+/// 8 B FR-17 header + 2 B inner length + 6 B framing headroom <= 1100 B).
+pub const FEC_PMTU_MAX_CHUNK_DATA: usize = 1_084;
+
+/// Adaptive FEC plan chosen for a frame of `data_chunks` at a given measured
+/// loss ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecPlan {
+    /// Number of interleaved XOR parity chunks to emit (`0` = plain FR-17).
+    pub parity_chunks: usize,
+    /// Number of extra duplicate parity chunks for v1-compat single-parity
+    /// receivers when packet loss is heavy (`>= 8%`), protecting the parity
+    /// packet itself from loss while remaining wire-compatible with v1 clients.
+    pub v1_parity_copies: usize,
+}
+
+/// Adaptive FEC controller scaling parity overhead smoothly with measured
+/// unordered DataChannel packet loss.
+#[derive(Debug, Clone)]
+pub struct AdaptiveFecController {
+    smoothed_loss: f32,
+}
+
+impl Default for AdaptiveFecController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveFecController {
+    pub fn new() -> Self {
+        Self { smoothed_loss: 0.0 }
+    }
+
+    /// Update the smoothed packet loss ratio (`0.0..=1.0`). Uses fast attack
+    /// (α = 0.5) so sudden loss spikes raise protection immediately and slower
+    /// decay (α = 0.2) so protection does not flap off prematurely.
+    pub fn update_loss(&mut self, loss_ratio: f32) {
+        let clamped = if loss_ratio.is_finite() {
+            loss_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = if clamped > self.smoothed_loss { 0.5 } else { 0.2 };
+        self.smoothed_loss += alpha * (clamped - self.smoothed_loss);
+    }
+
+    pub fn smoothed_loss(&self) -> f32 {
+        self.smoothed_loss
+    }
+
+    /// Compute the adaptive parity plan for `data_chunks` at the current
+    /// smoothed loss ratio.
+    pub fn plan_for(&self, data_chunks: usize) -> FecPlan {
+        Self::plan_for_loss(data_chunks, self.smoothed_loss)
+    }
+
+    /// Pure loss -> parity-count policy:
+    /// * `< 1%` loss: 0 multi-parity groups (v1 keeps 1 single parity copy)
+    /// * `1%..5%` loss: ~12.5% parity overhead (`ceil(N / 8)`, min 1)
+    /// * `5%..12%` loss: ~25% parity overhead (`ceil(N / 4)`, min 1)
+    /// * `12%..20%` loss: ~33% parity overhead (`ceil(N / 3)`, min 2 when N>=4)
+    /// * `>= 20%` loss: up to 50% parity overhead (`ceil(N / 2)`, capped at `N`)
+    pub fn plan_for_loss(data_chunks: usize, loss_ratio: f32) -> FecPlan {
+        if data_chunks < 2 {
+            return FecPlan {
+                parity_chunks: 0,
+                v1_parity_copies: 0,
+            };
+        }
+        let loss = if loss_ratio.is_finite() {
+            loss_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (parity_chunks, v1_parity_copies) = if loss < 0.01 {
+            (0, 1)
+        } else if loss < 0.05 {
+            (data_chunks.div_ceil(8).max(1), 1)
+        } else if loss < 0.12 {
+            (data_chunks.div_ceil(4).max(1), 2)
+        } else if loss < 0.20 {
+            let g = data_chunks.div_ceil(3).max(if data_chunks >= 4 { 2 } else { 1 });
+            (g.min(data_chunks), 2)
+        } else {
+            let g = data_chunks.div_ceil(2).max(1);
+            (g.min(data_chunks), 3)
+        };
+        FecPlan {
+            parity_chunks: parity_chunks.min(u8::MAX as usize),
+            v1_parity_copies,
+        }
+    }
+}
+
+/// Wire-compatible v1 adaptive encoder for current browsers (`rc-chunk-framing.ts`):
+/// always emits standard v1 `FEC_FLAG_BIT` single-parity chunks, and duplicates
+/// the parity chunk under elevated loss (`>= 5%` -> 2 copies, `>= 20%` -> 3
+/// copies) so parity itself survives bursty UDP loss (v1 browsers harmlessly
+/// deduplicate duplicate parity packets).
+pub fn encode_fec_chunks_v1_adaptive(
+    frame_seq: u32,
+    payload: &[u8],
+    max_chunk_data: usize,
+    loss_ratio: f32,
+) -> Vec<Vec<u8>> {
+    let mut chunks = encode_fec_chunks(frame_seq, payload, max_chunk_data);
+    if chunks.len() < 3 {
+        return chunks;
+    }
+    let data_chunks = chunks.len() - 1;
+    let plan = AdaptiveFecController::plan_for_loss(data_chunks, loss_ratio);
+    if plan.v1_parity_copies > 1
+        && let Some(parity) = chunks.last().cloned()
+    {
+        for _ in 1..plan.v1_parity_copies {
+            chunks.push(parity.clone());
+        }
+    }
+    chunks
+}
+
+/// Encode `payload` with adaptive interleaved multi-parity FEC scaling with
+/// `loss_ratio`.
+///
+/// * When `plan.parity_chunks == 0` (clean link `< 1%` loss or single chunk):
+///   emits plain FR-17 chunks (zero FEC overhead!).
+/// * When `plan.parity_chunks == 1`: emits standard v1 single-parity FEC
+///   (`FEC_FLAG_BIT`).
+/// * When `plan.parity_chunks >= 2`: sets `FEC_FLAG_BIT | FEC_MULTI_FLAG_BIT`
+///   and interleaves data chunks across `G = plan.parity_chunks` parity groups
+///   (`chunk i` belongs to group `i % G`), tolerating up to `G` consecutive
+///   packet drops in a single burst!
+pub fn encode_adaptive_fec_chunks(
+    frame_seq: u32,
+    payload: &[u8],
+    max_chunk_data: usize,
+    loss_ratio: f32,
+) -> Vec<Vec<u8>> {
+    let max_data = max_chunk_data.max(1);
+    if payload.is_empty() {
+        return vec![fr17_raw_chunk(frame_seq, 0, 1, payload)];
+    }
+    let data_chunks = payload.len().div_ceil(max_data);
+    let plan = AdaptiveFecController::plan_for_loss(data_chunks, loss_ratio);
+    if plan.parity_chunks == 0 || data_chunks > (FEC_MULTI_COUNT_MASK as usize) {
+        let count_u16 = data_chunks as u16;
+        return payload
+            .chunks(max_data)
+            .enumerate()
+            .map(|(i, s)| fr17_raw_chunk(frame_seq, i as u16, count_u16, s))
+            .collect();
+    }
+    if plan.parity_chunks == 1 {
+        return encode_fec_chunks(frame_seq, payload, max_data);
+    }
+
+    let groups = plan.parity_chunks.min(data_chunks).min(u8::MAX as usize);
+    let wire_chunk_count = FEC_FLAG_BIT | FEC_MULTI_FLAG_BIT | (data_chunks as u16);
+    let max_slice_len = payload.chunks(max_data).map(|c| c.len()).max().unwrap_or(0);
+    let parity_block_len = FEC_BLOCK_LEN_BYTES + max_slice_len;
+    let mut parity_blocks = vec![vec![0u8; parity_block_len]; groups];
+
+    let mut out = Vec::with_capacity(data_chunks + groups);
+    for (idx, slice) in payload.chunks(max_data).enumerate() {
+        let len_le = (slice.len() as u16).to_le_bytes();
+        let mut msg = Vec::with_capacity(CHUNK_HEADER_BYTES + FEC_BLOCK_LEN_BYTES + slice.len());
+        msg.extend_from_slice(&frame_seq.to_le_bytes());
+        msg.extend_from_slice(&(idx as u16).to_le_bytes());
+        msg.extend_from_slice(&wire_chunk_count.to_le_bytes());
+        msg.extend_from_slice(&len_le);
+        msg.extend_from_slice(slice);
+
+        let g = idx % groups;
+        let pb = &mut parity_blocks[g];
+        pb[0] ^= len_le[0];
+        pb[1] ^= len_le[1];
+        for (p, &b) in pb[2..2 + slice.len()].iter_mut().zip(slice.iter()) {
+            *p ^= b;
+        }
+        out.push(msg);
+    }
+
+    for (g, pb) in parity_blocks.into_iter().enumerate() {
+        let mut parity_msg =
+            Vec::with_capacity(CHUNK_HEADER_BYTES + FEC_MULTI_META_BYTES + pb.len());
+        parity_msg.extend_from_slice(&frame_seq.to_le_bytes());
+        parity_msg.extend_from_slice(&((data_chunks + g) as u16).to_le_bytes());
+        parity_msg.extend_from_slice(&wire_chunk_count.to_le_bytes());
+        parity_msg.push(groups as u8);
+        parity_msg.push(g as u8);
+        parity_msg.extend_from_slice(&pb);
+        out.push(parity_msg);
+    }
+    out
+}
+
+/// Reassemble a frame encoded by [`encode_adaptive_fec_chunks`] (supports plain
+/// FR-17, v1 single-parity FEC, AND interleaved multi-parity FEC).
+pub fn decode_adaptive_fec_chunks(chunks: &[&[u8]]) -> Result<Vec<u8>, String> {
+    if chunks.is_empty() {
+        return Err("no chunks supplied".to_string());
+    }
+    if chunks[0].len() < CHUNK_HEADER_BYTES {
+        return Err("truncated chunk header".to_string());
+    }
+    let wire_count = u16::from_le_bytes(chunks[0][6..8].try_into().unwrap());
+    if (wire_count & FEC_MULTI_FLAG_BIT) == 0 {
+        return decode_fec_chunks(chunks);
+    }
+
+    let expected_seq = u32::from_le_bytes(chunks[0][0..4].try_into().unwrap());
+    let data_chunks = (wire_count & FEC_MULTI_COUNT_MASK) as usize;
+    if data_chunks == 0 {
+        return Err("chunk_count cannot be 0".to_string());
+    }
+    let mut data_slots: Vec<Option<&[u8]>> = vec![None; data_chunks];
+    let mut group_count: Option<usize> = None;
+    let mut parity_slots: Vec<(usize, &[u8])> = Vec::new();
+
+    for raw in chunks {
+        if raw.len() < CHUNK_HEADER_BYTES {
+            return Err("truncated chunk header".to_string());
+        }
+        let seq = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let idx = u16::from_le_bytes(raw[4..6].try_into().unwrap()) as usize;
+        let wc = u16::from_le_bytes(raw[6..8].try_into().unwrap());
+        if seq != expected_seq || wc != wire_count {
+            return Err("mismatched multi-FEC frame metadata".to_string());
+        }
+        let body = &raw[CHUNK_HEADER_BYTES..];
+        if idx < data_chunks {
+            data_slots[idx] = Some(body);
+        } else {
+            if body.len() < FEC_MULTI_META_BYTES {
+                return Err("truncated multi-FEC parity metadata".to_string());
+            }
+            let gc = body[0] as usize;
+            let gi = body[1] as usize;
+            if gc == 0 || gi >= gc || idx != data_chunks + gi {
+                return Err("invalid multi-FEC group metadata".to_string());
+            }
+            if let Some(prev_gc) = group_count
+                && prev_gc != gc
+            {
+                return Err("inconsistent multi-FEC group_count".to_string());
+            }
+            group_count = Some(gc);
+            parity_slots.push((gi, &body[FEC_MULTI_META_BYTES..]));
+        }
+    }
+
+    let mut recovered: Vec<Option<Vec<u8>>> = vec![None; data_chunks];
+    if data_slots.iter().any(Option::is_none) {
+        let gc = group_count
+            .ok_or_else(|| "missing data chunks with no multi-FEC parity received".to_string())?;
+        let mut parity_by_group: Vec<Option<&[u8]>> = vec![None; gc];
+        for (gi, pb) in parity_slots {
+            parity_by_group[gi] = Some(pb);
+        }
+        for g in 0..gc {
+            let missing_in_group: Vec<usize> = (g..data_chunks)
+                .step_by(gc)
+                .filter(|&i| data_slots[i].is_none())
+                .collect();
+            match missing_in_group.len() {
+                0 => {}
+                1 => {
+                    let miss_idx = missing_in_group[0];
+                    let parity = parity_by_group[g].ok_or_else(|| {
+                        format!("missing data chunk {miss_idx} and parity for group {g}")
+                    })?;
+                    let mut rec = parity.to_vec();
+                    for i in (g..data_chunks).step_by(gc) {
+                        if let Some(block) = data_slots[i] {
+                            if rec.len() < block.len() {
+                                rec.resize(block.len(), 0);
+                            }
+                            for (r, &b) in rec.iter_mut().zip(block.iter()) {
+                                *r ^= b;
+                            }
+                        }
+                    }
+                    recovered[miss_idx] = Some(rec);
+                }
+                n => {
+                    return Err(format!(
+                        "lost {n} data chunks in interleaved group {g}; unrecoverable"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for i in 0..data_chunks {
+        let block: &[u8] = data_slots[i]
+            .or(recovered[i].as_deref())
+            .ok_or_else(|| format!("missing chunk {i}"))?;
+        if block.len() < FEC_BLOCK_LEN_BYTES {
+            return Err(format!("FEC block {i} truncated"));
+        }
+        let actual_len = u16::from_le_bytes(block[0..2].try_into().unwrap()) as usize;
+        if block.len() < FEC_BLOCK_LEN_BYTES + actual_len {
+            return Err(format!("FEC block {i} shorter than declared actual_len"));
+        }
+        out.extend_from_slice(&block[2..2 + actual_len]);
+    }
+    Ok(out)
+}
 
 /// Minimum chunk count per frame before gentle micro-burst pacing triggers so
 /// multi-chunk IDR keyframes do not overflow Wi-Fi / LTE UDP socket buffers.
@@ -358,5 +680,52 @@ mod tests {
         assert_eq!(pace_chunk_delay(3, 12), None);
         assert_eq!(pace_chunk_delay(4, 8), Some(PACE_BURST_DELAY));
         assert_eq!(pace_chunk_delay(8, 12), Some(PACE_BURST_DELAY));
+    }
+
+    #[test]
+    fn pmtu_chunk_size_fits_single_udp_datagram_and_adaptive_fec_scales_with_loss() {
+        assert!(
+            FEC_PMTU_MAX_CHUNK_DATA + CHUNK_HEADER_BYTES + FEC_BLOCK_LEN_BYTES
+                <= UNORDERED_PMTU_CHUNK_BYTES
+        );
+        let payload = test_payload(12 * FEC_PMTU_MAX_CHUNK_DATA + 211); // 13 data chunks
+
+        // Clean link (0% loss): 0 parity chunks (plain FR-17).
+        let clean = encode_adaptive_fec_chunks(1, &payload, FEC_PMTU_MAX_CHUNK_DATA, 0.0);
+        assert_eq!(clean.len(), 13);
+        let clean_refs: Vec<&[u8]> = clean.iter().map(Vec::as_slice).collect();
+        assert_eq!(decode_adaptive_fec_chunks(&clean_refs).unwrap(), payload);
+
+        // Moderate loss (8%): scales parity upward (~25% -> 4 groups).
+        let med = encode_adaptive_fec_chunks(2, &payload, FEC_PMTU_MAX_CHUNK_DATA, 0.08);
+        assert_eq!(med.len(), 13 + 4);
+
+        // Severe 20% loss: scales to 50% interleaved parity (7 groups for 13 chunks)
+        // and recovers a 4-packet consecutive burst loss bit-for-bit!
+        let heavy = encode_adaptive_fec_chunks(3, &payload, FEC_PMTU_MAX_CHUNK_DATA, 0.22);
+        assert_eq!(heavy.len(), 13 + 7);
+        assert!(
+            heavy.iter().all(|c| c.len() <= UNORDERED_PMTU_CHUNK_BYTES),
+            "every PMTU-safe chunk must fit within {UNORDERED_PMTU_CHUNK_BYTES} B"
+        );
+        // Drop 4 consecutive chunks (indices 3, 4, 5, 6) -> ~30% burst loss!
+        let surviving: Vec<&[u8]> = heavy
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!(3..=6).contains(&i)).then_some(c.as_slice()))
+            .collect();
+        assert_eq!(
+            decode_adaptive_fec_chunks(&surviving).unwrap(),
+            payload,
+            "interleaved adaptive FEC must recover multi-packet burst drops under 20%+ loss"
+        );
+
+        // v1-compat adaptive encoder duplicates parity under heavy loss while
+        // keeping standard v1 framing decodable by existing browsers.
+        let v1_heavy = encode_fec_chunks_v1_adaptive(4, &payload, FEC_PMTU_MAX_CHUNK_DATA, 0.22);
+        assert_eq!(v1_heavy.len(), 13 + 3);
+        let mut ctrl = AdaptiveFecController::new();
+        ctrl.update_loss(0.25);
+        assert!(ctrl.plan_for(12).parity_chunks >= 4);
     }
 }

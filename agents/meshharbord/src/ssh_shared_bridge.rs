@@ -44,6 +44,15 @@ impl SharedSshTargets {
         }
         #[cfg(feature = "ssh-server")]
         {
+            let shared_policy = if crate::ssh_persist::resume_enabled_globally()
+                && setup.session_secs > 0
+            {
+                crate::ssh_shared_stream::SharedSshPolicy::bounded_durable(setup.session_secs)
+            } else {
+                crate::ssh_shared_stream::SharedSshPolicy::ephemeral_only(
+                    "resumable SSH is disabled by device configuration on this shared target",
+                )
+            };
             let spec = crate::ssh_shared_stream::SharedSshSpec {
                 recipient_user_id: setup.recipient_user_id,
                 grant_id: setup.ssh_grant_id,
@@ -54,6 +63,7 @@ impl SharedSshTargets {
                 consent_mode: setup.consent_mode,
                 expires_at_ms: setup.expires_at_ms,
                 session_secs: setup.session_secs,
+                shared_policy,
             };
             let Ok(stream) =
                 crate::ssh_shared_stream::SharedSshStream::prepare(cfg, services, spec)

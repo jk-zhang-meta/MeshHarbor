@@ -63,9 +63,11 @@ mod runtime {
     use anyhow::{Context, Result, anyhow, bail};
     use meshharbor_remote_control::models::{
         EntryLoadSummaryWire, TrafficPolicy as WireTrafficPolicy, VpnActivePathInfo,
-        VpnGatewayMode, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeRole,
-        VpnNodeScheduleHint, VpnRouteMode, VpnTransitMode,
+        VpnGatewayMode, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeScheduleHint,
+        VpnRouteMode, VpnTransitMode,
     };
+    #[cfg(feature = "vpn-ingress")]
+    use meshharbor_remote_control::models::VpnNodeRole;
     use meshharbor_vpn_core::flow_proto::DEFAULT_MHVF_PORT;
     use meshharbor_vpn_core::local_proxy::{
         LocalProxyConfig, SmartExitBridgeHandle, SmartExitBridgeServer,
@@ -707,25 +709,40 @@ mod runtime {
     /// Cooldown between automatic background Mihomo crash-recovery reconciles (P2-3)
     /// so a persistently crashing binary cannot tight-loop CPU.
     const MIHOMO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(2);
+    /// Upper cap for exponential crash-recovery backoff.
+    const MIHOMO_RECOVERY_MAX_COOLDOWN: Duration = Duration::from_secs(30);
+    /// Healthy runtime window after which the consecutive crash streak resets.
+    const MIHOMO_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(60);
 
-    /// Tracks automatic Mihomo crash-recovery scheduling across rapid consecutive crashes
-    /// so a second crash inside `cooldown` is deferred (never silently discarded, P1-9).
+    /// Tracks automatic Mihomo crash-recovery scheduling, bounded exponential
+    /// backoff, and crash telemetry across rapid consecutive crashes so a
+    /// second crash inside `cooldown` is deferred (never silently discarded, P1-9).
     struct MihomoRecoveryState {
         cooldown: Duration,
+        max_cooldown: Duration,
         in_flight: bool,
         last_attempt_at: Option<std::time::Instant>,
         pending_recovery_at: Option<std::time::Instant>,
         timer_armed: bool,
+        consecutive_crashes: u32,
+        total_crashes: u64,
+        last_crash_at: Option<std::time::Instant>,
+        last_crash_reason: Option<String>,
     }
 
     impl Default for MihomoRecoveryState {
         fn default() -> Self {
             Self {
                 cooldown: MIHOMO_RECOVERY_COOLDOWN,
+                max_cooldown: MIHOMO_RECOVERY_MAX_COOLDOWN,
                 in_flight: false,
                 last_attempt_at: None,
                 pending_recovery_at: None,
                 timer_armed: false,
+                consecutive_crashes: 0,
+                total_crashes: 0,
+                last_crash_at: None,
+                last_crash_reason: None,
             }
         }
     }
@@ -877,6 +894,7 @@ mod runtime {
         self_weak: std::sync::Weak<Self>,
         shutting_down: std::sync::atomic::AtomicBool,
         mihomo_recovery: Arc<std::sync::Mutex<MihomoRecoveryState>>,
+        netwatch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
         server_url: String,
         agent_token: String,
         server_host: Option<String>,
@@ -997,6 +1015,7 @@ mod runtime {
                 self_weak: weak.clone(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
+                netwatch_task: std::sync::Mutex::new(None),
                 server_url,
                 agent_token,
                 server_host,
@@ -1111,6 +1130,7 @@ mod runtime {
         /// **Headless server safety guard**: completely inert unless `vpn_enabled == true`
         /// AND an explicit non-`"off"` gateway mode is configured.
         pub async fn bootstrap_from_config(&self) {
+            self.ensure_netwatch_roam_listener();
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let should_start = {
                 let st = self.state.lock().await;
@@ -1199,6 +1219,14 @@ mod runtime {
         pub async fn shutdown(&self) {
             self.shutting_down
                 .store(true, std::sync::atomic::Ordering::Release);
+            if let Some(task) = self
+                .netwatch_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                task.abort();
+            }
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
             self.stop_mihomo_and_bridge().await;
@@ -1229,7 +1257,165 @@ mod runtime {
             self.engine.stop().await;
         }
 
-        fn record_pending_mihomo_recovery(&self) {
+        /// Subscribe once to OS `netwatch` network-change events so Wi-Fi <-> 5G
+        /// switches immediately invoke [`Self::handle_network_roam`].
+        fn ensure_netwatch_roam_listener(&self) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let mut slot = self
+                .netwatch_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return;
+            }
+            let Some(net_rx) = crate::tunnel::netwatch::subscribe() else {
+                return;
+            };
+            let weak = self.self_weak.clone();
+            *slot = Some(rt.spawn(async move {
+                let mut opt_rx = Some(net_rx);
+                loop {
+                    let summary = crate::tunnel::netwatch::next_major(&mut opt_rx).await;
+                    let Some(mgr) = weak.upgrade() else {
+                        break;
+                    };
+                    if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    mgr.handle_network_roam(&summary).await;
+                }
+            }));
+        }
+
+        /// React to an OS network roam (`netwatch`) or sleep/wake event:
+        /// - If Mihomo is active and alive, flush all stale connections
+        ///   (`DELETE /connections`) + Fake-IP DNS cache (`POST /cache/fakeip/flush`)
+        ///   so traffic recovers on the new uplink in <1 s.
+        /// - If Mihomo exited unexpectedly, trigger immediate watchdog teardown & recovery.
+        /// - If VPN is enabled in a degraded fallback mode (e.g. `ensure_mihomo_core`
+        ///   previously failed while offline), trigger a non-blocking reconcile retry.
+        pub async fn handle_network_roam(&self, summary: &str) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let (mihomo_opt, should_retry_core) = {
+                let st = self.state.lock().await;
+                let retry = st.cfg.enabled
+                    && st.cfg.gateway_mode != "off"
+                    && st.mihomo.is_none()
+                    && !st.core_installed;
+                (st.mihomo.clone(), retry)
+            };
+
+            if let Some(mihomo) = mihomo_opt {
+                if let Some(reason) = mihomo.try_check_exited() {
+                    self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                        .await;
+                    return;
+                }
+                match mihomo.flush_connections_on_roam().await {
+                    Ok(rep) => {
+                        tracing::info!(
+                            summary = %summary,
+                            connections_closed = rep.connections_closed,
+                            fakeip_flushed = rep.fakeip_flushed,
+                            fakeip_unsupported = rep.fakeip_unsupported,
+                            "vpn: flushed Mihomo connections & DNS cache on network roam"
+                        );
+                    }
+                    Err(e) => {
+                        if let Some(reason) = mihomo.try_check_exited() {
+                            self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                .await;
+                        } else {
+                            tracing::warn!(
+                                summary = %summary,
+                                %e,
+                                "vpn: Mihomo roam connection flush failed"
+                            );
+                        }
+                    }
+                }
+            } else if should_retry_core
+                && let Some(mgr) = self.self_weak.upgrade()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let why = summary.to_string();
+                rt.spawn(async move {
+                    let _reconcile_guard = mgr.reconcile_lock.lock().await;
+                    if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let still_needs = {
+                        let st = mgr.state.lock().await;
+                        st.cfg.enabled && st.cfg.gateway_mode != "off" && st.mihomo.is_none()
+                    };
+                    if !still_needs {
+                        return;
+                    }
+                    let epoch = mgr
+                        .lifecycle_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    tracing::info!(
+                        summary = %why,
+                        "vpn: retrying Mihomo core/gateway reconcile after network roam"
+                    );
+                    if let Err(e) = mgr.reconcile_gateway_locked(epoch).await {
+                        tracing::debug!(%e, "vpn: post-roam Mihomo reconcile retry did not activate");
+                    }
+                });
+            }
+        }
+
+        /// Wire the proactive `child.wait()` unexpected-exit callback on `handle`
+        /// so a Mihomo crash immediately invalidates stale TUN/proxy state and
+        /// triggers bounded-backoff recovery without waiting for status polling.
+        fn attach_mihomo_watchdog(&self, handle: &Arc<mihomo_api::MihomoRuntimeHandle>) {
+            let weak_mgr = self.self_weak.clone();
+            let weak_handle = Arc::downgrade(handle);
+            let rt_opt = tokio::runtime::Handle::try_current().ok();
+            handle.set_exit_callback(Arc::new(move |event| {
+                let Some(mgr) = weak_mgr.upgrade() else {
+                    return;
+                };
+                let Some(dead) = weak_handle.upgrade() else {
+                    return;
+                };
+                if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let rt = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .or_else(|| rt_opt.clone());
+                if let Some(rt) = rt {
+                    rt.spawn(async move {
+                        mgr.handle_unexpected_mihomo_exit(&dead, event.reason, true)
+                            .await;
+                    });
+                }
+            }));
+        }
+
+        /// Snapshot of Mihomo crash telemetry: `(total_crashes, consecutive_crashes, last_crash_reason)`.
+        pub fn mihomo_crash_telemetry(&self) -> (u64, u32, Option<String>) {
+            let rec = self
+                .mihomo_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                rec.total_crashes,
+                rec.consecutive_crashes,
+                rec.last_crash_reason.clone(),
+            )
+        }
+
+        fn record_pending_mihomo_recovery(&self, reason: Option<&str>) {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
@@ -1238,17 +1424,45 @@ mod runtime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let now = std::time::Instant::now();
+            rec.total_crashes = rec.total_crashes.saturating_add(1);
+            rec.last_crash_at = Some(now);
+            if let Some(r) = reason {
+                rec.last_crash_reason = Some(r.to_string());
+            }
             let ready_at = match rec.last_attempt_at {
                 Some(prev) => {
-                    let deadline = prev + rec.cooldown;
-                    if deadline > now { deadline } else { now }
+                    if now.saturating_duration_since(prev) >= MIHOMO_HEALTHY_RESET_WINDOW {
+                        rec.consecutive_crashes = 1;
+                        now
+                    } else {
+                        rec.consecutive_crashes = rec.consecutive_crashes.saturating_add(1);
+                        let shift = rec.consecutive_crashes.saturating_sub(2).min(4);
+                        let backoff = rec
+                            .cooldown
+                            .saturating_mul(1u32 << shift)
+                            .min(rec.max_cooldown);
+                        let deadline = prev + backoff;
+                        if deadline > now { deadline } else { now }
+                    }
                 }
-                None => now,
+                None => {
+                    rec.consecutive_crashes = 1;
+                    now
+                }
             };
             rec.pending_recovery_at = Some(ready_at);
         }
 
         fn clear_pending_mihomo_recovery(&self) {
+            let mut rec = self
+                .mihomo_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rec.pending_recovery_at = None;
+            rec.consecutive_crashes = 0;
+        }
+
+        fn clear_pending_mihomo_recovery_keep_streak(&self) {
             let mut rec = self
                 .mihomo_recovery
                 .lock()
@@ -1307,7 +1521,7 @@ mod runtime {
                 st.listen_addr = None;
                 st.sys_proxy.disable();
                 st.sys_proxy_error = None;
-                st.last_error = Some(reason);
+                st.last_error = Some(reason.clone());
                 let recover = trigger_recovery
                     && st.cfg.enabled
                     && st.cfg.gateway_mode != "off"
@@ -1315,7 +1529,15 @@ mod runtime {
                 if recover {
                     // Record pending recovery while holding `self.state` so an in-flight
                     // reconcile completing concurrently can never wipe out a newer crash.
-                    self.record_pending_mihomo_recovery();
+                    self.record_pending_mihomo_recovery(Some(&reason));
+                } else {
+                    let mut rec = self
+                        .mihomo_recovery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    rec.total_crashes = rec.total_crashes.saturating_add(1);
+                    rec.last_crash_at = Some(std::time::Instant::now());
+                    rec.last_crash_reason = Some(reason);
                 }
                 (removed, recover)
             };
@@ -4954,6 +5176,8 @@ mod runtime {
                 .version_display()
                 .map(str::to_string)
                 .unwrap_or_else(|| installed.meta.display_version());
+            self.ensure_netwatch_roam_listener();
+            self.attach_mihomo_watchdog(&active_mihomo);
             {
                 let mut st = self.state.lock().await;
                 st.mihomo = Some(active_mihomo);
@@ -4968,7 +5192,7 @@ mod runtime {
                 st.tls_fallback_enabled = rendered.tls_fallback_enabled;
                 st.running = true;
                 st.listen_addr = Some(listen_addr_str);
-                self.clear_pending_mihomo_recovery();
+                self.clear_pending_mihomo_recovery_keep_streak();
             }
 
             Ok(true)
@@ -6334,11 +6558,11 @@ mod runtime {
     mod tests {
         use super::*;
         use meshharbor_remote_control::models::{
-            VpnGatewayMode, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeAuthEntry,
-            VpnNodeRole, VpnRouteMode, VpnTopologyNode, VpnTransitMode, VpnTransitPolicyWire,
+            VpnGatewayMode, VpnIngressEndpointSpec, VpnLanFailPolicy, VpnNodeRole, VpnRouteMode,
+            VpnTopologyNode, VpnTransitMode, VpnTransitPolicyWire,
         };
         #[cfg(feature = "vpn-ingress")]
-        use meshharbor_remote_control::models::VpnNodeSecretConfig;
+        use meshharbor_remote_control::models::{VpnNodeAuthEntry, VpnNodeSecretConfig};
 
         fn sample_topology() -> VpnTopologyPayload {
             VpnTopologyPayload {
@@ -8213,6 +8437,178 @@ mod runtime {
             );
 
             ctrl_srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn proactive_watchdog_recovers_mihomo_crash_without_any_status_polling() {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let home_dir = tmp.path().join("home");
+            std::fs::create_dir_all(&home_dir).unwrap();
+            let cfg_file = home_dir.join("config.yaml");
+            std::fs::write(&cfg_file, "mixed-port: 0\n").unwrap();
+            let trigger_file = tmp.path().join("crash-proactive.now");
+            let fake_bin = tmp.path().join("fake-mihomo-proactive.sh");
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\nexit 99\n",
+                trigger_file.display()
+            );
+            std::fs::write(&fake_bin, script).unwrap();
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+            let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+            let ctrl_srv = tokio::spawn(async move {
+                while let Ok((mut s, _)) = ctrl_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path.starts_with("/proxies") {
+                        r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#
+                    } else {
+                        r#"{"version":"v-proactive","meta":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let handle = Arc::new(
+                mihomo_api::MihomoRuntimeHandle::start(
+                    fake_bin,
+                    home_dir,
+                    cfg_file,
+                    ctrl_port,
+                    "secret-proactive".into(),
+                )
+                .await
+                .expect("mock Mihomo handle must start"),
+            );
+
+            let free_proxy_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.listen_port = free_proxy_port;
+                st.cfg.system_proxy = false;
+                st.running = true;
+                st.listen_addr = Some(format!("127.0.0.1:{free_proxy_port}"));
+                st.mihomo = Some(Arc::clone(&handle));
+                st.mihomo_gateway_mode = Some("proxy".into());
+                st.mihomo_ctrl_port = Some(ctrl_port);
+                st.mihomo_ctrl_secret = Some("secret-proactive".into());
+            }
+            mgr.attach_mihomo_watchdog(&handle);
+
+            // Trigger crash and DO NOT call local_status() or try_check_exited()
+            // to stimulate recovery: the proactive watchdog alone must detect
+            // exit, record telemetry, clear dead Mihomo, and restore VPN!
+            std::fs::write(&trigger_file, b"boom").unwrap();
+
+            let mut recovered = false;
+            for _ in 0..80 {
+                let (crashes, _, ref reason) = mgr.mihomo_crash_telemetry();
+                let (running, has_mihomo) = {
+                    let st = mgr.state.lock().await;
+                    (st.running, st.mihomo.is_some())
+                };
+                if crashes >= 1
+                    && reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("Mihomo exited unexpectedly"))
+                    && running
+                    && !has_mihomo
+                {
+                    recovered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                recovered,
+                "proactive child.wait() watchdog must detect crash and recover without polling"
+            );
+
+            ctrl_srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn handle_network_roam_flushes_mihomo_connections_and_fakeip_promptly() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctrl_port = listener.local_addr().unwrap().port();
+            let reqs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let reqs_srv = Arc::clone(&reqs);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    reqs_srv.lock().await.push(line);
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.attach_test_mihomo_controller(ctrl_port).await;
+
+            let started = std::time::Instant::now();
+            mgr.handle_network_roam("wifi->5g").await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "roam flush must complete in <1s, took {:?}",
+                started.elapsed()
+            );
+
+            let seen = reqs.lock().await.clone();
+            assert!(
+                seen.iter().any(|l| l.starts_with("DELETE /connections ")),
+                "expected DELETE /connections on roam, saw {seen:?}"
+            );
+            assert!(
+                seen.iter().any(|l| l.starts_with("POST /cache/fakeip/flush ")),
+                "expected POST /cache/fakeip/flush on roam, saw {seen:?}"
+            );
+
+            srv.abort();
             mgr.shutdown().await;
         }
 
@@ -10474,6 +10870,8 @@ mod stub {
         }
 
         pub async fn bootstrap_from_config(&self) {}
+
+        pub async fn handle_network_roam(&self, _summary: &str) {}
 
         pub async fn shutdown(&self) {}
 

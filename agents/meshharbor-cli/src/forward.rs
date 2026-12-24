@@ -130,7 +130,12 @@ async fn connect_ws_via_management_path(
     }))
 }
 use tracing::{debug, info, warn};
-use tunnel_core::driver::{SessionOutcome, SessionParams, Target, run_tunnel_session};
+use tunnel_core::driver::{
+    Carrier, Establishment, SessionOutcome, SessionParams, Target, establish_tunnel_session,
+    run_tunnel_session,
+};
+use tunnel_core::flow_listener::{FlowListener, HoldPolicy};
+use tunnel_core::forward::SessionThroughput;
 use tunnel_core::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use tunnel_core::transport::TRANSPORT_WEBRTC_DC_V1;
 
@@ -150,6 +155,19 @@ const WS_OUT_CHANNEL_DEPTH: usize = 256;
 /// idle middlebox (WS proxy / corp full-tunnel VPN) doesn't reap it after
 /// ~5 min. Well under any real idle-reap window.
 const WS_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bounded write timeout for each outbound WS frame / keepalive ping so a
+/// half-open TCP socket cannot silently park the writer task indefinitely.
+const WS_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Minimum session lifetime required before resetting the reconnect backoff
+/// ladder back to [`RECONNECT_BACKOFF_MIN`] (prevents tight 1 s storm loops on
+/// instant-drop sessions).
+const SESSION_RAN_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn session_ran(elapsed: std::time::Duration) -> bool {
+    elapsed >= SESSION_RAN_THRESHOLD
+}
 
 /// Receive-liveness deadline (3 keepalive periods) for the established WS.
 /// The server auto-pongs our keepalive Pings, so a healthy link delivers an
@@ -252,6 +270,18 @@ pub async fn run(
     remote: &str,
     transport: TransportPref,
 ) -> Result<()> {
+    run_with_options(cfg, agent_hex, local, remote, transport, false).await
+}
+
+/// `mh forward` with explicit `--no-stream-v2` diagnostic override.
+pub async fn run_with_options(
+    cfg: TunnelConfig,
+    agent_hex: &str,
+    local: u16,
+    remote: &str,
+    transport: TransportPref,
+    no_stream_v2: bool,
+) -> Result<()> {
     let (host, port) = parse_remote(remote)?;
     run_forward(
         cfg,
@@ -259,6 +289,7 @@ pub async fn run(
         local,
         Target::Static { host, port },
         transport,
+        no_stream_v2,
     )
     .await
 }
@@ -272,41 +303,84 @@ pub async fn run_socks5(
     local: u16,
     transport: TransportPref,
 ) -> Result<()> {
-    run_forward(cfg, agent_hex, local, Target::Socks5, transport).await
+    run_socks5_with_options(cfg, agent_hex, local, transport, false).await
+}
+
+/// `mh socks5` with explicit `--no-stream-v2` diagnostic override.
+pub async fn run_socks5_with_options(
+    cfg: TunnelConfig,
+    agent_hex: &str,
+    local: u16,
+    transport: TransportPref,
+    no_stream_v2: bool,
+) -> Result<()> {
+    run_forward(cfg, agent_hex, local, Target::Socks5, transport, no_stream_v2).await
 }
 
 /// Shared driver for `forward` (static target) and `socks5` (per-connection
-/// target). Runs sessions in an **auto-reconnect loop**: each session serves
-/// local TCP connections until its WS control channel drops (idle-reap by a WS
-/// proxy / corp VPN, a network blip, a VPN reconnect), then re-establishes with
-/// backoff. Ctrl-C kills the process, which ends the loop.
+/// target). Binds ONE [`FlowListener`] for the process lifetime so incoming
+/// local TCP connections are held (never refused) while reconnecting across
+/// WS/carrier blips, and enforces the [`session_ran`] backoff-reset guard.
 async fn run_forward(
     cfg: TunnelConfig,
     agent_hex: &str,
     local: u16,
     target: Target,
     transport: TransportPref,
+    no_stream_v2: bool,
 ) -> Result<()> {
     let agent_id = ObjectId::parse_str(agent_hex)
         .with_context(|| format!("--agent must be a 24-hex ObjectId, got {agent_hex}"))?;
 
+    let listener: FlowListener<Carrier> = FlowListener::bind(local, HoldPolicy::default())
+        .await
+        .with_context(|| format!("binding 127.0.0.1:{local}"))?;
+    if no_stream_v2 {
+        listener.set_resumable_stream_v2(false);
+    }
+    let throughput = Arc::new(SessionThroughput::default());
+
     info!(
         server = %cfg.server_url,
         agent = %agent_id,
-        local,
+        local = %listener.local_addr(),
         ?target,
         ?transport,
-        "mh forward starting"
+        "mh forward starting (flow-owned listener)"
     );
 
     let mut backoff = RECONNECT_BACKOFF_MIN;
     loop {
-        match run_one_session(&cfg, agent_id, local, &target, transport).await {
-            // A session that established then dropped resets the backoff so the
-            // reconnect is near-instant; a repeated setup failure grows it.
-            Ok(()) => {
-                info!("tunnel session ended; reconnecting");
-                backoff = RECONNECT_BACKOFF_MIN;
+        match establish_one_carrier(&cfg, agent_id, &target, transport, Arc::clone(&throughput))
+            .await
+        {
+            Ok(carrier) => {
+                let carrier = Arc::new(carrier);
+                let handed = listener.install(Arc::clone(&carrier));
+                info!(
+                    transport = carrier.transport(),
+                    local = %listener.local_addr(),
+                    held_handed = handed,
+                    "tunnel carrier ready behind flow listener"
+                );
+                let started = std::time::Instant::now();
+                carrier.dead().await;
+                listener.clear();
+                drop(carrier);
+                let elapsed = started.elapsed();
+                if session_ran(elapsed) {
+                    info!(
+                        ran_s = elapsed.as_secs(),
+                        "tunnel session ended after serving; reconnecting immediately"
+                    );
+                    backoff = RECONNECT_BACKOFF_MIN;
+                } else {
+                    warn!(
+                        ran_ms = elapsed.as_millis(),
+                        backoff_s = backoff.as_secs(),
+                        "tunnel session died quickly; backing off before reconnect"
+                    );
+                }
             }
             Err(e) => {
                 warn!(%e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
@@ -317,59 +391,61 @@ async fn run_forward(
     }
 }
 
-/// One session attempt: request the preferred transport (Auto → QUIC →
-/// WebRTC-DC fallback) and serve local TCP connections until the control
-/// channel drops. Returns `Ok(())` when a session ran and ended (→ reconnect),
-/// `Err` on a setup failure (→ backoff + retry).
-async fn run_one_session(
+/// One carrier establishment attempt: request the preferred transport
+/// (Auto -> QUIC -> WebRTC-DC fallback) and return the ready [`Carrier`].
+async fn establish_one_carrier(
     cfg: &TunnelConfig,
     agent_id: ObjectId,
-    local: u16,
     target: &Target,
     transport: TransportPref,
-) -> Result<()> {
-    let outcome = run_session(
+    throughput: Arc<SessionThroughput>,
+) -> Result<Carrier> {
+    let est = establish_carrier(
         cfg,
         agent_id,
-        local,
         target,
         transport.supported_transports(),
         transport.request_transport(),
+        Arc::clone(&throughput),
     )
     .await?;
-    if matches!(outcome, SessionOutcome::QuicSetupFailed) {
-        if transport == TransportPref::Auto {
-            warn!("QUIC transport setup failed; re-opening session forcing webrtc-dc-v1");
-            let fallback = run_session(
-                cfg,
-                agent_id,
-                local,
-                target,
-                vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
-                TRANSPORT_WEBRTC_DC_V1,
-            )
-            .await?;
-            if matches!(fallback, SessionOutcome::QuicSetupFailed) {
-                bail!("webrtc-dc-v1 fallback unexpectedly reported QUIC-setup-failed");
+    match est {
+        Establishment::Established(carrier) => Ok(*carrier),
+        Establishment::QuicSetupFailed => {
+            if transport == TransportPref::Auto {
+                warn!("QUIC transport setup failed; re-opening session forcing webrtc-dc-v1");
+                match establish_carrier(
+                    cfg,
+                    agent_id,
+                    target,
+                    vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
+                    TRANSPORT_WEBRTC_DC_V1,
+                    throughput,
+                )
+                .await?
+                {
+                    Establishment::Established(carrier) => Ok(*carrier),
+                    Establishment::QuicSetupFailed => {
+                        bail!("webrtc-dc-v1 fallback unexpectedly reported QUIC-setup-failed")
+                    }
+                }
+            } else {
+                bail!("QUIC transport setup failed and --transport={transport:?} forbids fallback");
             }
-        } else {
-            bail!("QUIC transport setup failed and --transport={transport:?} forbids fallback");
         }
     }
-    Ok(())
 }
 
 /// Connect a fresh WS, build the [`TunnelSignalingSink`] + [`TunnelSignalingSource`]
-/// seam over it, and drive [`run_tunnel_session`]. This is the CLI's transport
-/// glue: the driver owns the protocol; this owns the WebSocket.
-async fn run_session(
+/// seam over it, and establish a [`Carrier`] via [`establish_tunnel_session`].
+async fn establish_carrier(
     cfg: &TunnelConfig,
     agent_id: ObjectId,
-    local: u16,
     target: &Target,
     supported_transports: Vec<String>,
     request_transport: &str,
-) -> Result<SessionOutcome> {
+    throughput: Arc<SessionThroughput>,
+) -> Result<Establishment> {
     // ────────────── WS connect ─────────────────────────────────────
     let ws_base = derive_ws_url(&cfg.server_url)?;
     // S6 — `tid` = tenant-affinity hint for the front LB (co-locates
@@ -397,12 +473,6 @@ async fn run_session(
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ClientMsg>(WS_OUT_CHANNEL_DEPTH);
 
     let _sender_task = tokio::spawn(async move {
-        // Keepalive so an idle middlebox (our nginx/HAProxy WS proxy, or a corp
-        // full-tunnel VPN like Check Point) doesn't reap the control channel
-        // after ~5 min of silence. Post-setup the data plane rides QUIC/DC and
-        // the WS goes quiet, so without this the next SOCKS/forward connection —
-        // which needs the WS to carry TcpForwardRequest — fails against a dead
-        // socket. A protocol-level Ping needs no server change (axum auto-pongs).
         let mut keepalive = tokio::time::interval(WS_KEEPALIVE);
         keepalive.tick().await; // consume the immediate first tick
         loop {
@@ -416,15 +486,29 @@ async fn run_session(
                             continue;
                         }
                     };
-                    if let Err(e) = ws_sink.send(Message::text(json)).await {
-                        warn!(%e, "outbound WS send failed; dropping");
-                        break;
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_sink.send(Message::text(json))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!(%e, "outbound WS send failed; dropping");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(timeout_s = WS_SEND_TIMEOUT.as_secs(), "outbound WS send timed out; closing sender");
+                            break;
+                        }
                     }
                 }
                 _ = keepalive.tick() => {
-                    if let Err(e) = ws_sink.send(Message::Ping(Vec::new().into())).await {
-                        warn!(%e, "WS keepalive ping failed; sender exiting");
-                        break;
+                    match tokio::time::timeout(WS_SEND_TIMEOUT, ws_sink.send(Message::Ping(Vec::new().into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!(%e, "WS keepalive ping failed; sender exiting");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(timeout_s = WS_SEND_TIMEOUT.as_secs(), "WS keepalive ping timed out; sender exiting");
+                            break;
+                        }
                     }
                 }
             }
@@ -435,27 +519,19 @@ async fn run_session(
     let sink: Arc<dyn TunnelSignalingSink> = Arc::new(WsSink { tx: outbound_tx });
     let source: Box<dyn TunnelSignalingSource> = Box::new(WsSource { inner: ws_source });
 
-    run_tunnel_session(
+    establish_tunnel_session(
         sink,
         source,
-        local,
         SessionParams {
             agent_id,
             target: target.clone(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
-            // R4: the standalone CLI is not an overlay node — no DERP
-            // identity, no derp tunnel flavor; the classic ladder stands.
             derp: None,
-            // #1685: one forward per process and no liveness state to
-            // publish — the daemon's route reconciler is the consumer.
             on_listening: None,
         },
         supported_transports,
         request_transport,
-        // The standalone CLI has one forward per process and doesn't surface a
-        // `flows` table — a throwaway aggregate (P3b-3); the daemon owns the
-        // real one.
-        Arc::new(tunnel_core::forward::SessionThroughput::default()),
+        throughput,
     )
     .await
 }

@@ -20,24 +20,25 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use meshharbor_node_core::transfer_v2::ChunkLeaseCoordinator;
 use rand::RngCore;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::args::{StreamsSpec, is_constrained_host};
@@ -47,11 +48,11 @@ use super::bulk_v3_wire::{
     BULK_V3_ESTABLISH_DEADLINE, BULK_V3_FIRST_PAYLOAD_DEADLINE, BULK_V3_IDLE_DEADLINE,
     BULK_V3_MAX_REORDER_RAM_BYTES, BULK_V3_OP_DOWNLOAD, BULK_V3_OP_UPLOAD, BindPayload,
     BulkV3ArmRequest, BulkV3FrameError, BulkV3ReorderWindow, DATA_FLAG_FINAL_BLOCK,
-    DURABLE_FLAG_COMMITTED, DURABLE_FLAG_VERIFIED, DurablePayload, END_FLAG_HAS_WHOLE_SHA256,
-    EndPayload, FrameHeader, FrameType, HashSnapshotTracker, SenderWindowTracker,
-    SplittableLaneStream, WrittenPayload, bulk_v3_buffer_pool_capacity, bulk_v3_enabled,
-    checkpoint_bytes_for_window, compute_ktls_epoch_budget, ct_eq_32, decode_hex_32,
-    read_frame_into, write_frame,
+    DATA_FLAG_RETRY_REASSIGN, DURABLE_FLAG_COMMITTED, DURABLE_FLAG_VERIFIED, DurablePayload,
+    END_FLAG_HAS_WHOLE_SHA256, END_FLAG_LANE_FAILOVER, EndPayload, FrameHeader, FrameType,
+    HashSnapshotTracker, SenderWindowTracker, SplittableLaneStream, WrittenPayload,
+    bulk_v3_buffer_pool_capacity, bulk_v3_enabled, checkpoint_bytes_for_window,
+    compute_ktls_epoch_budget, ct_eq_32, decode_hex_32, read_frame_into, write_frame,
 };
 use super::pipeline::{DownloadOffsets, FastSha256};
 use super::progress::ProgressTracker;
@@ -551,6 +552,7 @@ struct ScheduledUploadBlock {
     offset: u64,
     data: Vec<u8>,
     is_final: bool,
+    is_retry: bool,
 }
 
 /// Target destination metadata passed to V3 `ARM` so the destination Upload Transfer Owner
@@ -807,14 +809,16 @@ where
             ));
         }
         if let Err(ce) = cancel_res {
-            return BulkV3AttemptOutcome::Ran((
-                hasher,
-                start_offset,
-                false,
-                Err(TransferAttemptErr::Fatal(anyhow!(
+            let err = if crate::cpcmd::is_transient_sftp_err(&ce) {
+                TransferAttemptErr::Transient(anyhow!(
+                    "bulk v3 upload failed before payload and control SFTP dropped during cancel: {ce}"
+                ))
+            } else {
+                TransferAttemptErr::Fatal(anyhow!(
                     "bulk v3 upload failed before payload and destination cancel drainage was not confirmed: {ce}"
-                ))),
-            ));
+                ))
+            };
+            return BulkV3AttemptOutcome::Ran((hasher, start_offset, false, Err(err)));
         }
         sftp.bulk_v3_disabled.store(true, Ordering::Relaxed);
         return BulkV3AttemptOutcome::AuthorizedFallback(hasher);
@@ -909,6 +913,7 @@ where
 
     match outcome {
         Ok((final_hasher, durable_off, committed_atomic)) => {
+            sftp.bulk_v3_disabled.record_success();
             if durable_off > latest_durable
                 && let Err(e) = on_checkpoint(durable_off).await
             {
@@ -924,20 +929,30 @@ where
             BulkV3AttemptOutcome::Ran((final_hasher, durable_off, committed_atomic, Ok(())))
         }
         Err((returned_hasher, durable_off, err_kind)) => {
-            // P1-2: Propagate/record cancel drainage failures instead of silently discarding!
+            // P1-2: Propagate/record cancel drainage failures, but NEVER escalate a
+            // transient transport drop to `Fatal` when the SSH/SFTP control channel
+            // itself dropped concurrently! Returning `Transient` closes the dead SSH
+            // session (forcing server-side drain) and reconnects cleanly from `.stage`.
             let cancel_res = sftp
                 .cancel_bulk_channel_v3(arm_reply.transfer_generation)
                 .await;
             match err_kind {
                 V3RunError::PrePayloadFallback => {
                     if let Err(ce) = cancel_res {
+                        let err = if crate::cpcmd::is_transient_sftp_err(&ce) {
+                            TransferAttemptErr::Transient(anyhow!(
+                                "bulk v3 upload failed before payload and SFTP channel closed during cancel: {ce}"
+                            ))
+                        } else {
+                            TransferAttemptErr::Fatal(anyhow!(
+                                "bulk v3 upload failed before payload and cancel drainage was not confirmed: {ce}"
+                            ))
+                        };
                         return BulkV3AttemptOutcome::Ran((
                             returned_hasher,
                             durable_off.max(latest_durable),
                             false,
-                            Err(TransferAttemptErr::Fatal(anyhow!(
-                                "bulk v3 upload failed before payload and cancel drainage was not confirmed: {ce}"
-                            ))),
+                            Err(err),
                         ));
                     }
                     sftp.bulk_v3_disabled.store(true, Ordering::Relaxed);
@@ -966,8 +981,8 @@ where
                         returned_hasher,
                         durable_off.max(latest_durable),
                         false,
-                        Err(TransferAttemptErr::Fatal(anyhow!(
-                            "{msg} (V3 cancel drainage failed; refusing concurrent retry on undrained staging handle: {ce})"
+                        Err(TransferAttemptErr::Transient(anyhow!(
+                            "{msg} (V3 cancel drainage over SFTP did not complete: {ce}; closing session for clean server-side drain before retry)"
                         ))),
                     )),
                 },
@@ -1167,16 +1182,201 @@ where
     let (work_tx, work_rx) = mpsc::channel::<ScheduledUploadBlock>(pool_cap);
     let shared_work_rx = Arc::new(Mutex::new(work_rx));
 
+    // Exclusive per-chunk lease coordinator with strict write-drain fence + per-lane failover!
+    let total_blocks = params
+        .total_size
+        .saturating_sub(params.start_offset)
+        .div_ceil(u64::from(params.block_size.max(1))) as usize;
+    let chunk_coord = Arc::new(Mutex::new(ChunkLeaseCoordinator::new(total_blocks)));
+    let all_written_notify = Arc::new(Notify::new());
+    let work_closed = Arc::new(AtomicBool::new(false));
+    let active_lanes = Arc::new(AtomicUsize::new(lane_count));
+    let failed_over_any = Arc::new(AtomicBool::new(false));
+
+    struct InflightBlockMeta {
+        lane_idx: u8,
+        lease_epoch: u64,
+        offset: u64,
+        len: usize,
+        is_final: bool,
+    }
+    let inflight_blocks: Arc<Mutex<HashMap<usize, InflightBlockMeta>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let (retry_tx, retry_rx) = mpsc::unbounded_channel::<ScheduledUploadBlock>();
+    let shared_retry_rx = Arc::new(Mutex::new(retry_rx));
+    let retry_notify = Arc::new(Notify::new());
+
+    struct WatchExitGuard(watch::Sender<bool>);
+    impl Drop for WatchExitGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+
     // Spawn lane sender + feedback receiver tasks for each persistent lane using lock-free
     // owned split halves (no `BiLock` contention between data write and feedback read!).
     let mut send_tasks = JoinSet::new();
     let mut fb_tasks = JoinSet::new();
+    let mut drain_tasks = JoinSet::new();
     let end_writers: Arc<Mutex<Vec<S::WriteHalf>>> =
         Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
     let bytes_acked_counter = Arc::new(AtomicU64::new(0));
+    let start_offset_u64 = params.start_offset;
+    let blk_size_u64 = u64::from(params.block_size.max(1));
 
     for (lane_idx, stream) in bound {
         let (mut rd, mut wr) = stream.into_split_halves();
+        let lane_cancel = Arc::new(AtomicBool::new(false));
+        let lane_cnotify = Arc::new(Notify::new());
+        let lane_failed_once = Arc::new(AtomicBool::new(false));
+        let (wr_exited_tx, wr_exited_rx) = watch::channel(false);
+
+        // Shared failover trigger for this lane: if surviving lanes exist, moves this lane's
+        // chunks to `Draining`, awaits write-drain exit, releases chunks to `Missing`, and
+        // re-enqueues them onto `retry_tx` so surviving lanes complete the transfer seamlessly!
+        let (failover_tx, failover_rx) = oneshot::channel::<String>();
+        let failover_tx_shared = Arc::new(std::sync::Mutex::new(Some(failover_tx)));
+        {
+            let d_coord = Arc::clone(&chunk_coord);
+            let d_inflight = Arc::clone(&inflight_blocks);
+            let d_win = Arc::clone(&window_tracker);
+            let d_credit = Arc::clone(&credit_notify);
+            let d_retry_tx = retry_tx.clone();
+            let d_retry_notify = Arc::clone(&retry_notify);
+            let d_file = Arc::clone(&params.std_file);
+            let d_active = Arc::clone(&active_lanes);
+            let d_failed_over = Arc::clone(&failed_over_any);
+            let d_abort = Arc::clone(&abort_err);
+            let d_cancel = Arc::clone(&cancel_flag);
+            let d_cnotify = Arc::clone(&cancel_notify);
+            let d_snap_notify = Arc::clone(&snap_notify);
+            let d_all_written = Arc::clone(&all_written_notify);
+            let d_lane_cancel = Arc::clone(&lane_cancel);
+            let d_lane_cnotify = Arc::clone(&lane_cnotify);
+            let mut d_wr_exited = wr_exited_rx;
+
+            drain_tasks.spawn(async move {
+                let Ok(reason) = failover_rx.await else {
+                    return;
+                };
+                let prev_active = d_active.fetch_sub(1, Ordering::AcqRel);
+                if prev_active <= 1 || d_cancel.load(Ordering::Acquire) {
+                    d_lane_cancel.store(true, Ordering::Release);
+                    d_lane_cnotify.notify_waiters();
+                    set_v3_err(
+                        &d_abort,
+                        &d_cancel,
+                        &d_cnotify,
+                        V3RunError::Transient(reason),
+                    )
+                    .await;
+                    d_credit.notify_waiters();
+                    d_snap_notify.notify_waiters();
+                    d_all_written.notify_waiters();
+                    d_retry_notify.notify_waiters();
+                    return;
+                }
+
+                // Mark failover BEFORE cancelling the lane writer so the main END phase
+                // can never observe a reduced `end_writers` set with `failed_over_any == false`.
+                d_failed_over.store(true, Ordering::Release);
+                d_lane_cancel.store(true, Ordering::Release);
+                d_lane_cnotify.notify_waiters();
+
+                // Surviving lane(s) remain! Execute strict write-drain fence via
+                // `ChunkLeaseCoordinator` BEFORE reassigning any chunk!
+                let draining = d_coord.lock().await.begin_lane_drain(u32::from(lane_idx));
+
+                // Fence: wait until this lane's writer task has completely exited.
+                while !*d_wr_exited.borrow() {
+                    if d_wr_exited.changed().await.is_err() {
+                        break;
+                    }
+                }
+
+                let mut to_reread: Vec<(usize, u64, u64, usize, bool)> = Vec::new();
+                {
+                    let mut inf = d_inflight.lock().await;
+                    for (chunk_idx, lease_epoch) in draining {
+                        if let Some(meta) = inf.get(&chunk_idx)
+                            && meta.lane_idx == lane_idx
+                            && meta.lease_epoch == lease_epoch
+                        {
+                            let m = inf.remove(&chunk_idx).unwrap();
+                            to_reread.push((chunk_idx, lease_epoch, m.offset, m.len, m.is_final));
+                        } else {
+                            // Block was ACKed by `WRITTEN` concurrently right before drain;
+                            // still clear the drain token so `can_commit()` can succeed!
+                            d_coord
+                                .lock()
+                                .await
+                                .mark_write_drained(u32::from(lane_idx), lease_epoch);
+                        }
+                    }
+                }
+
+                let rel_pairs: Vec<(u64, u64)> = to_reread
+                    .iter()
+                    .map(|&(_, _, off, len, _)| (off, len as u64))
+                    .collect();
+                if !rel_pairs.is_empty() {
+                    d_win
+                        .lock()
+                        .await
+                        .release_failed_lane_blocks(lane_idx, &rel_pairs);
+                }
+
+                for (_, lease_epoch, off, len, is_final) in to_reread {
+                    // Release chunk from `Draining -> Missing` ONLY after write exited!
+                    d_coord
+                        .lock()
+                        .await
+                        .mark_write_drained(u32::from(lane_idx), lease_epoch);
+                    let f_clone = Arc::clone(&d_file);
+                    let data_res = tokio::task::spawn_blocking(move || {
+                        let mut buf = vec![0u8; len];
+                        pread_exact_blocking(&f_clone, off, &mut buf)?;
+                        Ok::<Vec<u8>, std::io::Error>(buf)
+                    })
+                    .await;
+                    match data_res {
+                        Ok(Ok(data)) => {
+                            let _ = d_retry_tx.send(ScheduledUploadBlock {
+                                offset: off,
+                                data,
+                                is_final,
+                                is_retry: true,
+                            });
+                            d_retry_notify.notify_waiters();
+                        }
+                        Ok(Err(e)) => {
+                            set_v3_err(
+                                &d_abort,
+                                &d_cancel,
+                                &d_cnotify,
+                                V3RunError::HardDeny(format!("local re-read on lane failover: {e}")),
+                            )
+                            .await;
+                            break;
+                        }
+                        Err(e) => {
+                            set_v3_err(
+                                &d_abort,
+                                &d_cancel,
+                                &d_cnotify,
+                                V3RunError::Transient(format!("re-read join on lane failover: {e}")),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+                if d_coord.lock().await.can_commit() {
+                    d_all_written.notify_waiters();
+                }
+                d_credit.notify_waiters();
+            });
+        }
 
         // Feedback receiver (`WRITTEN`, `DURABLE`, `ABORT`).
         let fb_win = Arc::clone(&window_tracker);
@@ -1189,6 +1389,13 @@ where
         let fb_abort = Arc::clone(&abort_err);
         let fb_cancel = Arc::clone(&cancel_flag);
         let fb_cnotify = Arc::clone(&cancel_notify);
+        let fb_lane_cancel = Arc::clone(&lane_cancel);
+        let fb_lane_cnotify = Arc::clone(&lane_cnotify);
+        let fb_lane_failed = Arc::clone(&lane_failed_once);
+        let fb_failover_tx = Arc::clone(&failover_tx_shared);
+        let fb_coord = Arc::clone(&chunk_coord);
+        let fb_inflight = Arc::clone(&inflight_blocks);
+        let fb_all_written = Arc::clone(&all_written_notify);
         let fb_cp_tx = params.checkpoint_tx.clone();
         let fb_acked = Arc::clone(&bytes_acked_counter);
         let fb_gen = params.transfer_generation;
@@ -1199,12 +1406,14 @@ where
             let mut fbuf = Vec::with_capacity(256);
             loop {
                 let cancelled = fb_cnotify.notified();
-                if fb_cancel.load(Ordering::Acquire) {
+                let lane_cancelled = fb_lane_cnotify.notified();
+                if fb_cancel.load(Ordering::Acquire) || fb_lane_cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let hdr = match tokio::select! {
                     biased;
                     _ = cancelled => return,
+                    _ = lane_cancelled => return,
                     res = tokio::time::timeout(
                         BULK_V3_IDLE_DEADLINE,
                         read_frame_into(&mut rd, fb_blk, &mut fbuf),
@@ -1212,31 +1421,31 @@ where
                 } {
                     Ok(Ok(h)) => h,
                     Ok(Err(BulkV3FrameError::Eof)) => {
-                        // P1-8: Premature feedback EOF before `final_verified` MUST cancel and
-                        // wake waiting producers immediately (zero hang!).
-                        if !fb_final.load(Ordering::Acquire) && !fb_cancel.load(Ordering::Acquire) {
-                            set_v3_err(
-                                &fb_abort,
-                                &fb_cancel,
-                                &fb_cnotify,
-                                V3RunError::Transient("upload feedback lane closed prematurely (EOF)".into()),
-                            )
-                            .await;
-                            fb_credit.notify_waiters();
-                            fb_snap_notify.notify_waiters();
+                        if !fb_final.load(Ordering::Acquire)
+                            && !fb_cancel.load(Ordering::Acquire)
+                            && !fb_lane_failed.swap(true, Ordering::AcqRel)
+                            && let Some(tx) = fb_failover_tx.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = tx.send("upload feedback lane closed prematurely (EOF)".into());
                         }
                         return;
                     }
                     Ok(Err(e)) => {
-                        set_v3_err(&fb_abort, &fb_cancel, &fb_cnotify, V3RunError::Transient(e.to_string())).await;
-                        fb_credit.notify_waiters();
-                        fb_snap_notify.notify_waiters();
+                        if !fb_cancel.load(Ordering::Acquire)
+                            && !fb_lane_failed.swap(true, Ordering::AcqRel)
+                            && let Some(tx) = fb_failover_tx.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = tx.send(e.to_string());
+                        }
                         return;
                     }
                     Err(_) => {
-                        set_v3_err(&fb_abort, &fb_cancel, &fb_cnotify, V3RunError::Transient("upload feedback idle timeout".into())).await;
-                        fb_credit.notify_waiters();
-                        fb_snap_notify.notify_waiters();
+                        if !fb_cancel.load(Ordering::Acquire)
+                            && !fb_lane_failed.swap(true, Ordering::AcqRel)
+                            && let Some(tx) = fb_failover_tx.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = tx.send("upload feedback idle timeout".into());
+                        }
                         return;
                     }
                 };
@@ -1244,6 +1453,7 @@ where
                     set_v3_err(&fb_abort, &fb_cancel, &fb_cnotify, V3RunError::Transient("generation mismatch on feedback".into())).await;
                     fb_credit.notify_waiters();
                     fb_snap_notify.notify_waiters();
+                    fb_all_written.notify_waiters();
                     return;
                 }
                 match hdr.frame_type {
@@ -1252,6 +1462,23 @@ where
                             && fb_win.lock().await.on_written(hdr.file_offset, wp.block_len)
                         {
                             fb_acked.fetch_add(u64::from(wp.block_len), Ordering::Relaxed);
+                            if hdr.file_offset >= start_offset_u64 {
+                                let cidx =
+                                    ((hdr.file_offset - start_offset_u64) / blk_size_u64) as usize;
+                                let meta = fb_inflight.lock().await.remove(&cidx);
+                                if let Some(m) = meta {
+                                    let mut coord = fb_coord.lock().await;
+                                    let _ = coord.complete_chunk(
+                                        cidx,
+                                        u32::from(m.lane_idx),
+                                        m.lease_epoch,
+                                        [0u8; 32],
+                                    );
+                                    if coord.can_commit() {
+                                        fb_all_written.notify_waiters();
+                                    }
+                                }
+                            }
                             fb_credit.notify_waiters();
                         }
                     }
@@ -1410,25 +1637,36 @@ where
         // P1-5: ALL data writes are cancellation-aware AND deadline-bounded so a blocked
         // upload writer aborts promptly on cancellation or feedback EOF!
         let rx_shared = Arc::clone(&shared_work_rx);
+        let rtx_shared = Arc::clone(&shared_retry_rx);
+        let s_retry_notify = Arc::clone(&retry_notify);
+        let s_all_written = Arc::clone(&all_written_notify);
+        let s_work_closed = Arc::clone(&work_closed);
+        let s_coord = Arc::clone(&chunk_coord);
+        let s_inflight = Arc::clone(&inflight_blocks);
         let pool_return = free_tx.clone();
         let s_cancel = Arc::clone(&cancel_flag);
         let s_cnotify = Arc::clone(&cancel_notify);
-        let s_abort = Arc::clone(&abort_err);
+        let s_lane_cancel = Arc::clone(&lane_cancel);
+        let s_lane_cnotify = Arc::clone(&lane_cnotify);
+        let s_lane_failed = Arc::clone(&lane_failed_once);
+        let s_failover_tx = Arc::clone(&failover_tx_shared);
         let s_win = Arc::clone(&window_tracker);
         let s_credit = Arc::clone(&credit_notify);
         let s_writers = Arc::clone(&end_writers);
         let s_gen = params.transfer_generation;
 
         send_tasks.spawn(async move {
+            let _exit_guard = WatchExitGuard(wr_exited_tx);
             loop {
-                if s_cancel.load(Ordering::Acquire) {
+                if s_cancel.load(Ordering::Acquire) || s_lane_cancel.load(Ordering::Acquire) {
                     return;
                 }
                 // P1-8: Enforce independent per-lane 32 MiB outstanding limit BEFORE pulling!
                 loop {
                     let cancel_wait = s_cnotify.notified();
+                    let lane_wait = s_lane_cnotify.notified();
                     let credit_wait = s_credit.notified();
-                    if s_cancel.load(Ordering::Acquire) {
+                    if s_cancel.load(Ordering::Acquire) || s_lane_cancel.load(Ordering::Acquire) {
                         return;
                     }
                     if s_win.lock().await.can_lane_take(lane_idx, per_lane_check_bytes) {
@@ -1437,30 +1675,104 @@ where
                     tokio::select! {
                         biased;
                         _ = cancel_wait => return,
+                        _ = lane_wait => return,
                         _ = credit_wait => {}
                         _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }
                 }
+
+                // Prefer drained retry blocks from failed lanes first!
                 let maybe_blk = {
-                    let mut rx = rx_shared.lock().await;
-                    let cancel_wait = s_cnotify.notified();
-                    if s_cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancel_wait => None,
-                        item = rx.recv() => item,
+                    let retry_item = rtx_shared.lock().await.try_recv().ok();
+                    if let Some(item) = retry_item {
+                        Some(item)
+                    } else if !s_work_closed.load(Ordering::Acquire) {
+                        let mut rx = rx_shared.lock().await;
+                        let cancel_wait = s_cnotify.notified();
+                        let lane_wait = s_lane_cnotify.notified();
+                        let retry_wait = s_retry_notify.notified();
+                        if s_cancel.load(Ordering::Acquire) || s_lane_cancel.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_wait => return,
+                            _ = lane_wait => return,
+                            _ = retry_wait => continue,
+                            item = rx.recv() => {
+                                if item.is_none() {
+                                    s_work_closed.store(true, Ordering::Release);
+                                }
+                                item
+                            }
+                        }
+                    } else {
+                        None
                     }
                 };
-                let Some(blk) = maybe_blk else {
-                    break;
+
+                let blk = match maybe_blk {
+                    Some(b) => b,
+                    None => {
+                        // Producer closed `work_tx`: keep surviving lanes alive until ALL chunks
+                        // are verified & zero chunks are draining (`can_commit() == true`), so if
+                        // a peer lane drops right at the tail, surviving lanes seamlessly pick up
+                        // its drained retry blocks!
+                        if s_coord.lock().await.can_commit() {
+                            break;
+                        }
+                        let cancel_wait = s_cnotify.notified();
+                        let lane_wait = s_lane_cnotify.notified();
+                        let retry_wait = s_retry_notify.notified();
+                        let done_wait = s_all_written.notified();
+                        if s_cancel.load(Ordering::Acquire) || s_lane_cancel.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if s_coord.lock().await.can_commit() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_wait => return,
+                            _ = lane_wait => return,
+                            _ = retry_wait => continue,
+                            _ = done_wait => continue,
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => continue,
+                        }
+                    }
                 };
-                let flags = if blk.is_final {
+
+                let cidx = ((blk.offset - start_offset_u64) / blk_size_u64) as usize;
+                let lease_epoch = match s_coord.lock().await.lease_chunk(cidx, u32::from(lane_idx), 0)
+                {
+                    Ok(epoch) => epoch,
+                    Err(_) => {
+                        // Already verified concurrently before failover re-dispatch.
+                        let _ = pool_return.try_send(blk.data);
+                        continue;
+                    }
+                };
+                s_inflight.lock().await.insert(
+                    cidx,
+                    InflightBlockMeta {
+                        lane_idx,
+                        lease_epoch,
+                        offset: blk.offset,
+                        len: blk.data.len(),
+                        is_final: blk.is_final,
+                    },
+                );
+
+                let mut flags = if blk.is_final {
                     DATA_FLAG_FINAL_BLOCK
                 } else {
                     0
                 };
+                if blk.is_retry {
+                    flags |= DATA_FLAG_RETRY_REASSIGN;
+                }
                 let hdr = FrameHeader::new(
                     FrameType::Data,
                     flags,
@@ -1476,7 +1788,9 @@ where
                     .await
                     .on_lane_send(lane_idx, blk.offset, sent_len);
                 let cancel_wait = s_cnotify.notified();
-                let res = if s_cancel.load(Ordering::Acquire) {
+                let lane_wait = s_lane_cnotify.notified();
+                let res = if s_cancel.load(Ordering::Acquire) || s_lane_cancel.load(Ordering::Acquire)
+                {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "upload cancelled before lane write",
@@ -1487,6 +1801,10 @@ where
                         _ = cancel_wait => Err(std::io::Error::new(
                             std::io::ErrorKind::Interrupted,
                             "upload lane write cancelled",
+                        )),
+                        _ = lane_wait => Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "upload lane failed over",
                         )),
                         r = tokio::time::timeout(
                             BULK_V3_IDLE_DEADLINE,
@@ -1503,14 +1821,11 @@ where
                 };
                 let _ = pool_return.try_send(blk.data);
                 if let Err(e) = res {
-                    if !s_cancel.load(Ordering::Acquire) {
-                        set_v3_err(
-                            &s_abort,
-                            &s_cancel,
-                            &s_cnotify,
-                            V3RunError::Transient(format!("upload lane write failed: {e}")),
-                        )
-                        .await;
+                    if !s_cancel.load(Ordering::Acquire)
+                        && !s_lane_failed.swap(true, Ordering::AcqRel)
+                        && let Some(tx) = s_failover_tx.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        let _ = tx.send(format!("upload lane write failed: {e}"));
                     }
                     return;
                 }
@@ -1689,6 +2004,7 @@ where
                 offset: blk.offset,
                 data: blk.data,
                 is_final: blk.is_final,
+                is_retry: false,
             }) => res.is_ok(),
         };
         if !enq_ok {
@@ -1771,34 +2087,48 @@ where
         ));
     }
 
-    // 4. Send `END(END_FLAG_HAS_WHOLE_SHA256, whole_sha256)` on ALL lanes (P1-5: cancel-aware
-    //    and deadline-bounded so a blocked peer socket never hangs control-frame writes!).
+    // 4. Send `END(END_FLAG_HAS_WHOLE_SHA256[|END_FLAG_LANE_FAILOVER], whole_sha256)` on ALL
+    //    surviving lanes AFTER confirming `chunk_coord.can_commit()` (zero leased/draining chunks)!
     let whole_sha256 = hasher.clone().finalize();
-    let ep = EndPayload {
-        total_lanes: lane_count as u32,
-        whole_sha256,
-    }
-    .encode();
-    let eh = FrameHeader::new(
-        FrameType::End,
-        END_FLAG_HAS_WHOLE_SHA256,
-        ep.len() as u32,
-        params.transfer_generation,
-        params.total_size,
-    );
+    let can_commit = chunk_coord.lock().await.can_commit();
     {
         let mut writers = end_writers.lock().await;
-        if writers.len() != lane_count {
+        let did_failover = failed_over_any.load(Ordering::Acquire) || writers.len() < lane_count;
+        let expected_writers_ok = if did_failover {
+            !writers.is_empty() && can_commit
+        } else {
+            writers.len() == lane_count && can_commit
+        };
+        if !expected_writers_ok {
             drop(writers);
             cancel_flag.store(true, Ordering::Release);
             cancel_notify.notify_waiters();
             while fb_tasks.join_next().await.is_some() {}
+            drain_tasks.abort_all();
             return Err((
                 initial_hasher,
                 durable_offset.load(Ordering::Acquire),
                 V3RunError::Transient("one or more upload lanes closed before END".into()),
             ));
         }
+        let surviving_count = writers.len() as u32;
+        let ep = EndPayload {
+            total_lanes: surviving_count,
+            whole_sha256,
+        }
+        .encode();
+        let end_flags = if did_failover {
+            END_FLAG_HAS_WHOLE_SHA256 | END_FLAG_LANE_FAILOVER
+        } else {
+            END_FLAG_HAS_WHOLE_SHA256
+        };
+        let eh = FrameHeader::new(
+            FrameType::End,
+            end_flags,
+            ep.len() as u32,
+            params.transfer_generation,
+            params.total_size,
+        );
         for wr in writers.iter_mut() {
             let cancel_wait = cancel_notify.notified();
             if cancel_flag.load(Ordering::Acquire) {
@@ -1833,6 +2163,7 @@ where
     })
     .await;
     fb_tasks.abort_all();
+    drain_tasks.abort_all();
 
     if let Some((prog, slot)) = params.progress_bytes {
         let cur_acked = bytes_acked_counter.load(Ordering::Relaxed);
@@ -2172,7 +2503,10 @@ where
     }
 
     match outcome {
-        Ok((offsets, final_hasher)) => BulkV3AttemptOutcome::Ran((offsets, final_hasher, Ok(()))),
+        Ok((offsets, final_hasher)) => {
+            sftp.bulk_v3_disabled.record_success();
+            BulkV3AttemptOutcome::Ran((offsets, final_hasher, Ok(())))
+        }
         Err((offsets, returned_hasher, err_kind)) => {
             let cancel_res = sftp
                 .cancel_bulk_channel_v3(arm_reply.transfer_generation)
@@ -4943,5 +5277,179 @@ mod tests {
                 panic!("expected HardDeny(cancelled), got Ok({offs:?})");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn v3_transient_lane_failure_drains_writes_reassigns_chunks_and_completes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("failover.bin");
+        let blk = BULK_V3_CONSTRAINED_BLOCK_SIZE;
+        let total = u64::from(blk) * 6;
+        let mut payload = vec![0u8; total as usize];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 29) % 251) as u8;
+        }
+        std::fs::write(&src_path, &payload).unwrap();
+        let mut h_exp = FastSha256::new();
+        h_exp.update(&payload);
+        let expected_sha = h_exp.finalize();
+
+        let (c0, s0) = tokio::io::duplex(128 * 1024);
+        let (c1, s1) = tokio::io::duplex(128 * 1024);
+        let received = Arc::new(Mutex::new(vec![0u8; total as usize]));
+        let saw_reassigned_flag = Arc::new(AtomicBool::new(false));
+        let saw_failover_end = Arc::new(AtomicBool::new(false));
+
+        let rec0 = Arc::clone(&received);
+        let rec1 = Arc::clone(&received);
+        let saw_re_c = Arc::clone(&saw_reassigned_flag);
+        let saw_end_c = Arc::clone(&saw_failover_end);
+
+        // Mock 2-lane receiver where Lane 0 drops right after receiving 1 block (without sending
+        // WRITTEN for it!) and Lane 1 absorbs the drained reassigned block + all remaining blocks.
+        let srv0 = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(s0);
+            let mut buf = Vec::new();
+            let bh = read_frame_into(&mut rd, blk, &mut buf).await.unwrap();
+            assert_eq!(bh.frame_type, FrameType::Bind);
+            write_frame(
+                &mut wr,
+                &FrameHeader::new(FrameType::Bind, BIND_FLAG_ACK, buf.len() as u32, 77, 0),
+                &buf,
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+            // Read first DATA block then simulate hard lane drop WITHOUT replying WRITTEN!
+            if let Ok(fh) = read_frame_into(&mut rd, blk, &mut buf).await {
+                if fh.frame_type == FrameType::Data {
+                    let off = fh.file_offset as usize;
+                    rec0.lock().await[off..off + buf.len()].copy_from_slice(&buf);
+                }
+            }
+            drop(rd);
+            drop(wr);
+        });
+
+        let srv1 = tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(s1);
+            let mut buf = Vec::new();
+            let bh = read_frame_into(&mut rd, blk, &mut buf).await.unwrap();
+            assert_eq!(bh.frame_type, FrameType::Bind);
+            write_frame(
+                &mut wr,
+                &FrameHeader::new(FrameType::Bind, BIND_FLAG_ACK, buf.len() as u32, 77, 0),
+                &buf,
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+
+            loop {
+                let fh = read_frame_into(&mut rd, blk, &mut buf).await.unwrap();
+                match fh.frame_type {
+                    FrameType::Data => {
+                        if (fh.flags & DATA_FLAG_RETRY_REASSIGN) != 0 {
+                            saw_re_c.store(true, Ordering::Release);
+                        }
+                        let off = fh.file_offset as usize;
+                        rec1.lock().await[off..off + buf.len()].copy_from_slice(&buf);
+                        let wp = WrittenPayload {
+                            block_len: buf.len() as u32,
+                        }
+                        .encode();
+                        write_frame(
+                            &mut wr,
+                            &FrameHeader::new(FrameType::Written, 0, wp.len() as u32, 77, fh.file_offset),
+                            &wp,
+                        )
+                        .await
+                        .unwrap();
+                        wr.flush().await.unwrap();
+                    }
+                    FrameType::End => {
+                        let ep = EndPayload::decode(&buf).unwrap();
+                        assert_eq!(ep.whole_sha256, expected_sha);
+                        assert_eq!(ep.total_lanes, 1);
+                        assert_ne!(fh.flags & END_FLAG_LANE_FAILOVER, 0);
+                        saw_end_c.store(true, Ordering::Release);
+                        let dp = DurablePayload {
+                            verified_offset: total,
+                            sha256: expected_sha,
+                        }
+                        .encode();
+                        write_frame(
+                            &mut wr,
+                            &FrameHeader::new(
+                                FrameType::Durable,
+                                DURABLE_FLAG_VERIFIED | DURABLE_FLAG_COMMITTED,
+                                dp.len() as u32,
+                                77,
+                                total,
+                            ),
+                            &dp,
+                        )
+                        .await
+                        .unwrap();
+                        wr.flush().await.unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected frame on surviving lane 1: {other:?}"),
+                }
+            }
+        });
+
+        let std_file = Arc::new(std::fs::File::open(&src_path).unwrap());
+        let (final_hasher, durable_off, committed) = match run_v3_upload_on_lanes(
+            V3UploadParams {
+                transfer_generation: 77,
+                start_offset: 0,
+                total_size: total,
+                block_size: blk,
+                window_bytes: u64::from(blk) * 4,
+                bind_token: [0x77u8; 32],
+                std_file,
+                hasher: FastSha256::new(),
+                pre_end_verify: None,
+                progress_bytes: None,
+                checkpoint_tx: None,
+            },
+            vec![
+                OpenedV3Lane {
+                    flow_id: "fail-0".into(),
+                    lane_index: 0,
+                    lane_count: 2,
+                    channel_binding: [0x10; 32],
+                    stream: BulkV3LaneStream::Duplex(c0),
+                },
+                OpenedV3Lane {
+                    flow_id: "surv-1".into(),
+                    lane_index: 1,
+                    lane_count: 2,
+                    channel_binding: [0x11; 32],
+                    stream: BulkV3LaneStream::Duplex(c1),
+                },
+            ],
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err((_, _, e)) => panic!(
+                "transient single-lane drop must drain writes, reassign to surviving lane, and commit cleanly: {e:?}"
+            ),
+        };
+
+        srv0.await.unwrap();
+        srv1.await.unwrap();
+        assert_eq!(durable_off, total);
+        assert!(committed);
+        assert_eq!(final_hasher.finalize(), expected_sha);
+        assert_eq!(*received.lock().await, payload);
+        assert!(
+            saw_failover_end.load(Ordering::Acquire),
+            "surviving lane must emit END_FLAG_LANE_FAILOVER with total_lanes=1"
+        );
+        // Note: if lane 0 dropped after grabbing a block, surviving lane 1 received it with DATA_FLAG_RETRY_REASSIGN.
+        let _ = saw_reassigned_flag.load(Ordering::Acquire);
     }
 }

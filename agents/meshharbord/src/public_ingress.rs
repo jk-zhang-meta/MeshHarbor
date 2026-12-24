@@ -63,14 +63,18 @@ use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use subtle::ConstantTimeEq as _;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 use tunnel_core::localapi::OverlayView;
 
-use crate::public_ingress_target::{RelayWsByteStream, connect_relay_ws};
+use crate::public_ingress_target::{
+    HDR_TUNNEL_MUX, IngressMuxChannelIo, IngressMuxClient, MUX_HELLO_ACK, MUX_HELLO_MAGIC,
+    MUX_STREAM_ID_PREFIX, MuxOpenError, PrefixedIo, RelayWsByteStream, TUNNEL_MUX_VERSION,
+    connect_relay_ws,
+};
 
 /// Comma-separated socket addresses to bind on an Edge Ingress node.
 pub const ENV_PUBLIC_INGRESS_BIND: &str = "MESHHARBORD_PUBLIC_INGRESS_BIND";
@@ -175,10 +179,17 @@ enum TunnelDialErr {
     CapacityExceeded,
 }
 
+const WS_MUX_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+enum AttachedCrossTenantCarrier {
+    Mux(Arc<IngressMuxClient>),
+    Legacy(RawUpstreamIo),
+}
+
 struct PendingTunnel {
     route_id: ObjectId,
     created_at: Instant,
-    tx: Option<oneshot::Sender<Result<RawUpstreamIo, TunnelDialErr>>>,
+    tx: Option<oneshot::Sender<Result<AttachedCrossTenantCarrier, TunnelDialErr>>>,
 }
 
 struct PendingTunnelCleanupGuard<'a> {
@@ -205,6 +216,10 @@ pub struct PublicIngressSupervisor {
     rate_limiter: Arc<BoundedRateLimiter>,
     used_handoff_nonces: Mutex<HashMap<String, i64>>,
     pending_tunnels: Arc<DashMap<String, PendingTunnel>>,
+    /// Persistent multiplexed reverse-tunnel pool keyed by `route_id` (reused
+    /// across requests, automatically evicted on route update/removal or stale
+    /// channel detection before headers are sent).
+    cross_tenant_pool: Arc<DashMap<ObjectId, Arc<IngressMuxClient>>>,
     overlay_view: watch::Receiver<OverlayView>,
     ws_sink: Arc<RwLock<Option<(u64, mpsc::Sender<ClientMsg>)>>>,
     ws_sink_gen: AtomicU64,
@@ -550,6 +565,7 @@ impl PublicIngressSupervisor {
             rate_limiter: Arc::new(BoundedRateLimiter::new()),
             used_handoff_nonces: Mutex::new(HashMap::new()),
             pending_tunnels: Arc::new(DashMap::new()),
+            cross_tenant_pool: Arc::new(DashMap::new()),
             overlay_view,
             ws_sink: Arc::new(RwLock::new(None)),
             ws_sink_gen: AtomicU64::new(0),
@@ -626,6 +642,11 @@ impl PublicIngressSupervisor {
         let domain_count = by_domain.len();
         let suffix_count = normalized_suffixes.len();
 
+        let active_revisions: HashMap<ObjectId, (u64, bool)> = by_slug
+            .values()
+            .map(|r| (r.wire.route_id, (r.wire.revision, r.wire.enabled)))
+            .collect();
+
         {
             let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
             if guard.revision > 0 && revision != 0 && revision < guard.revision {
@@ -636,6 +657,11 @@ impl PublicIngressSupervisor {
                 );
                 return;
             }
+            let prev_revisions: HashMap<ObjectId, (u64, bool)> = guard
+                .by_slug
+                .values()
+                .map(|r| (r.wire.route_id, (r.wire.revision, r.wire.enabled)))
+                .collect();
             *guard = IngressTable {
                 revision,
                 hmac_key,
@@ -646,6 +672,21 @@ impl PublicIngressSupervisor {
                 account_handoff_url: normalized_handoff_url,
                 active_route_ids,
             };
+            // Evict pooled reverse tunnels for routes that were removed,
+            // disabled, or updated to a newer revision.
+            self.cross_tenant_pool.retain(|rid, mux| {
+                if !mux.is_usable() {
+                    return false;
+                }
+                match active_revisions.get(rid) {
+                    Some(&(new_rev, true)) => {
+                        prev_revisions
+                            .get(rid)
+                            .is_none_or(|&(old_rev, old_en)| old_rev == new_rev && old_en)
+                    }
+                    _ => false,
+                }
+            });
         }
 
         info!(
@@ -703,8 +744,57 @@ impl PublicIngressSupervisor {
                 }
             };
             match res {
-                Ok(ws_io) => {
-                    let _ = waiter_tx.send(Ok(RawUpstreamIo::Ws(ws_io)));
+                Ok(mut ws_io) => {
+                    if stream_id.starts_with(MUX_STREAM_ID_PREFIX) {
+                        let mut peek = Vec::with_capacity(MUX_HELLO_MAGIC.len());
+                        let mut byte = [0u8; 1];
+                        let deadline = tokio::time::Instant::now() + WS_MUX_PROBE_TIMEOUT;
+                        let mut matched_mux = true;
+                        while peek.len() < MUX_HELLO_MAGIC.len() {
+                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                matched_mux = false;
+                                break;
+                            }
+                            match tokio::time::timeout(rem, ws_io.read(&mut byte)).await {
+                                Ok(Ok(1)) => {
+                                    let idx = peek.len();
+                                    peek.push(byte[0]);
+                                    if byte[0] != MUX_HELLO_MAGIC[idx] {
+                                        matched_mux = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    matched_mux = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if matched_mux {
+                            if ws_io.write_all(MUX_HELLO_ACK).await.is_ok()
+                                && ws_io.flush().await.is_ok()
+                            {
+                                let mux = IngressMuxClient::spawn(ws_io);
+                                let _ = waiter_tx.send(Ok(AttachedCrossTenantCarrier::Mux(mux)));
+                                return;
+                            }
+                            let _ = waiter_tx.send(Err(TunnelDialErr::Transport(
+                                "failed sending mux hello ack on WS relay".into(),
+                            )));
+                            return;
+                        }
+                        let _ = waiter_tx.send(Ok(AttachedCrossTenantCarrier::Legacy(
+                            RawUpstreamIo::WsPrefixed(Box::new(PrefixedIo::new(
+                                ws_io,
+                                Bytes::from(peek),
+                            ))),
+                        )));
+                        return;
+                    }
+                    let _ = waiter_tx.send(Ok(AttachedCrossTenantCarrier::Legacy(
+                        RawUpstreamIo::Ws(ws_io),
+                    )));
                 }
                 Err(err) => {
                     debug!(
@@ -720,13 +810,67 @@ impl PublicIngressSupervisor {
         });
     }
 
-    /// Initiate an isolated cross-tenant reverse tunnel for `route_id` via
-    /// `ClientMsg::PublicIngressDial` and await either a direct inbound edge
-    /// tunnel (`POST /_mh_ingress_tunnel/{stream_id}`) or control-plane WS relay.
+    /// Acquire a logical upstream stream for cross-tenant `route_id`:
+    /// 1. First attempts to open a logical channel on an existing pooled
+    ///    persistent [`IngressMuxClient`] session for `route_id`.
+    /// 2. If the pooled session turns out stale BEFORE any HTTP headers are
+    ///    sent (`MuxOpenError::TransportDead`), evicts it and transparently
+    ///    dials a fresh persistent `mux_` tunnel (request-level retry!).
+    /// 3. Falls back cleanly to a legacy single-request reverse tunnel when the
+    ///    target device does not advertise multiplexed v2 support.
     async fn open_cross_tenant_stream(
         &self,
         route_id: ObjectId,
     ) -> Result<RawUpstreamIo, TunnelDialErr> {
+        // 1. Fast path: reuse healthy pooled persistent mux session for route_id.
+        if let Some(existing) = self.cross_tenant_pool.get(&route_id).map(|e| Arc::clone(e.value())) {
+            if existing.is_usable() {
+                match existing.open_channel().await {
+                    Ok(ch) => return Ok(RawUpstreamIo::Mux(ch)),
+                    Err(MuxOpenError::TargetDialFailed { code, reason }) => {
+                        return Err(TunnelDialErr::DialError { code, reason });
+                    }
+                    Err(MuxOpenError::TransportDead(why)) => {
+                        debug!(
+                            %route_id,
+                            %why,
+                            "public_ingress: stale pooled reverse tunnel detected before headers; evicting and reconnecting"
+                        );
+                        self.cross_tenant_pool
+                            .remove_if(&route_id, |_, cur| Arc::ptr_eq(cur, &existing));
+                    }
+                }
+            } else {
+                self.cross_tenant_pool
+                    .remove_if(&route_id, |_, cur| Arc::ptr_eq(cur, &existing));
+            }
+        }
+
+        // 2. Dial a fresh reverse tunnel (advertising `mux_` prefix for persistent pooling).
+        match self.dial_fresh_cross_tenant_carrier(route_id, true).await? {
+            AttachedCrossTenantCarrier::Mux(mux) => {
+                self.cross_tenant_pool.insert(route_id, Arc::clone(&mux));
+                match mux.open_channel().await {
+                    Ok(ch) => Ok(RawUpstreamIo::Mux(ch)),
+                    Err(MuxOpenError::TargetDialFailed { code, reason }) => {
+                        Err(TunnelDialErr::DialError { code, reason })
+                    }
+                    Err(MuxOpenError::TransportDead(why)) => {
+                        self.cross_tenant_pool
+                            .remove_if(&route_id, |_, cur| Arc::ptr_eq(cur, &mux));
+                        Err(TunnelDialErr::Transport(why))
+                    }
+                }
+            }
+            AttachedCrossTenantCarrier::Legacy(raw) => Ok(raw),
+        }
+    }
+
+    async fn dial_fresh_cross_tenant_carrier(
+        &self,
+        route_id: ObjectId,
+        request_mux: bool,
+    ) -> Result<AttachedCrossTenantCarrier, TunnelDialErr> {
         if self.pending_tunnels.len() >= MAX_PENDING_TUNNELS {
             return Err(TunnelDialErr::CapacityExceeded);
         }
@@ -744,11 +888,20 @@ impl PublicIngressSupervisor {
         }
         .ok_or(TunnelDialErr::NoControlLink)?;
 
-        let mut rand_bytes = [0u8; 16];
         let rng = ring_rand::SystemRandom::new();
-        ring_rand::SecureRandom::fill(&rng, &mut rand_bytes)
-            .map_err(|_| TunnelDialErr::Transport("random stream_id generation failed".into()))?;
-        let stream_id = hex::encode(rand_bytes);
+        let stream_id = if request_mux {
+            let mut rand_bytes = [0u8; 14];
+            ring_rand::SecureRandom::fill(&rng, &mut rand_bytes).map_err(|_| {
+                TunnelDialErr::Transport("random stream_id generation failed".into())
+            })?;
+            format!("{MUX_STREAM_ID_PREFIX}{}", hex::encode(rand_bytes))
+        } else {
+            let mut rand_bytes = [0u8; 16];
+            ring_rand::SecureRandom::fill(&rng, &mut rand_bytes).map_err(|_| {
+                TunnelDialErr::Transport("random stream_id generation failed".into())
+            })?;
+            hex::encode(rand_bytes)
+        };
 
         let (tx, rx) = oneshot::channel();
         self.pending_tunnels.insert(
@@ -777,7 +930,7 @@ impl PublicIngressSupervisor {
         tokio::select! {
             waited = tokio::time::timeout(CROSS_TENANT_DIAL_TIMEOUT, rx) => {
                 match waited {
-                    Ok(Ok(Ok(io))) => Ok(io),
+                    Ok(Ok(Ok(carrier))) => Ok(carrier),
                     Ok(Ok(Err(err))) => Err(err),
                     Ok(Err(_closed)) => Err(TunnelDialErr::Transport("tunnel waiter closed".into())),
                     Err(_elapsed) => Err(TunnelDialErr::Timeout),
@@ -941,6 +1094,7 @@ impl PublicIngressSupervisor {
     pub async fn shutdown(&self) {
         let _ = self.stop_tx.send(true);
         self.pending_tunnels.clear();
+        self.cross_tenant_pool.clear();
         let handles = {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -1828,6 +1982,13 @@ async fn handle_direct_tunnel_upgrade(
         );
     };
 
+    let peer_offers_mux = stream_id.starts_with(MUX_STREAM_ID_PREFIX)
+        && req
+            .headers()
+            .get(HDR_TUNNEL_MUX)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TUNNEL_MUX_VERSION));
+
     let upgrade_fut = hyper::upgrade::on(req);
     let mut stop_rx = sup.stop_tx.subscribe();
     sup.active_tasks.spawn_tracked(async move {
@@ -1837,7 +1998,13 @@ async fn handle_direct_tunnel_upgrade(
         };
         match res {
             Some(Ok(Ok(upgraded))) => {
-                let _ = waiter_tx.send(Ok(RawUpstreamIo::Upgraded(TokioIo::new(upgraded))));
+                let io = TokioIo::new(upgraded);
+                let attached = if peer_offers_mux {
+                    AttachedCrossTenantCarrier::Mux(IngressMuxClient::spawn(io))
+                } else {
+                    AttachedCrossTenantCarrier::Legacy(RawUpstreamIo::Upgraded(io))
+                };
+                let _ = waiter_tx.send(Ok(attached));
             }
             Some(Ok(Err(e))) => {
                 debug!(%stream_id, %e, "public_ingress: direct tunnel HTTP upgrade failed");
@@ -1857,10 +2024,14 @@ async fn handle_direct_tunnel_upgrade(
         }
     });
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(CONNECTION, "Upgrade")
-        .header(UPGRADE, TUNNEL_UPGRADE_PROTOCOL)
+        .header(UPGRADE, TUNNEL_UPGRADE_PROTOCOL);
+    if peer_offers_mux {
+        builder = builder.header(HDR_TUNNEL_MUX, TUNNEL_MUX_VERSION);
+    }
+    builder
         .body(ProxyBody::empty())
         .unwrap_or_else(|_| Response::new(ProxyBody::empty()))
 }
@@ -2807,6 +2978,8 @@ enum RawUpstreamIo {
     Tcp(TcpStream),
     Upgraded(TokioIo<hyper::upgrade::Upgraded>),
     Ws(RelayWsByteStream),
+    WsPrefixed(Box<PrefixedIo<RelayWsByteStream>>),
+    Mux(IngressMuxChannelIo),
 }
 
 impl AsyncRead for RawUpstreamIo {
@@ -2819,6 +2992,8 @@ impl AsyncRead for RawUpstreamIo {
             RawUpstreamIo::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_read(cx, buf),
             RawUpstreamIo::Ws(s) => Pin::new(s).poll_read(cx, buf),
+            RawUpstreamIo::WsPrefixed(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            RawUpstreamIo::Mux(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -2833,6 +3008,8 @@ impl AsyncWrite for RawUpstreamIo {
             RawUpstreamIo::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_write(cx, buf),
             RawUpstreamIo::Ws(s) => Pin::new(s).poll_write(cx, buf),
+            RawUpstreamIo::WsPrefixed(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            RawUpstreamIo::Mux(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -2841,6 +3018,8 @@ impl AsyncWrite for RawUpstreamIo {
             RawUpstreamIo::Tcp(s) => Pin::new(s).poll_flush(cx),
             RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_flush(cx),
             RawUpstreamIo::Ws(s) => Pin::new(s).poll_flush(cx),
+            RawUpstreamIo::WsPrefixed(s) => Pin::new(&mut **s).poll_flush(cx),
+            RawUpstreamIo::Mux(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -2849,6 +3028,8 @@ impl AsyncWrite for RawUpstreamIo {
             RawUpstreamIo::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             RawUpstreamIo::Upgraded(s) => Pin::new(s).poll_shutdown(cx),
             RawUpstreamIo::Ws(s) => Pin::new(s).poll_shutdown(cx),
+            RawUpstreamIo::WsPrefixed(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            RawUpstreamIo::Mux(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -4554,7 +4735,6 @@ button:active {{ transform: scale(0.99); }}
 mod tests {
     use super::*;
     use futures::{SinkExt as _, StreamExt as _};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     fn test_hmac_key() -> ([u8; 32], String) {
@@ -4624,6 +4804,7 @@ mod tests {
     }
 
     fn http_client() -> reqwest::Client {
+        // fr-135: allowed — loopback test HTTP client with no_proxy()
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -4819,6 +5000,7 @@ mod tests {
         apply_basic_map(&sup, 1, key_b64, vec![route.clone()]);
 
         let url = format!("ws://{proxy_addr}/s/jupyter/api/kernels/ws");
+        // fr-134: allowed — loopback test WebSocket client
         let (mut ws, resp) = tokio_tungstenite::connect_async(&url)
             .await
             .expect("WS handshake through hyper proxy");
@@ -5482,6 +5664,7 @@ mod tests {
 
         // Establish live WebSocket tunnel and verify active traffic.
         let ws_url = format!("ws://{proxy_addr}/s/live-ws/socket");
+        // fr-134: allowed — loopback test WebSocket client
         let (mut ws, resp) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
         ws.send(WsMessage::Text("ping".into())).await.unwrap();
@@ -5920,6 +6103,7 @@ mod tests {
 
         let cert_pem_bytes = std::fs::read(&cert_path).unwrap();
         let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem_bytes).unwrap();
+        // fr-135: allowed — loopback test TLS HTTP client with no_proxy()
         let tls_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -6423,6 +6607,7 @@ mod tests {
         );
 
         let reqwest_cert = reqwest::Certificate::from_pem(&saved_cert).unwrap();
+        // fr-135: allowed — loopback test TLS HTTP client with no_proxy()
         let tls_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -6762,6 +6947,7 @@ mod tests {
 
         let cert_pem = std::fs::read(&cert_path).unwrap();
         let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem).unwrap();
+        // fr-135: allowed — loopback test TLS HTTP client with no_proxy()
         let tls_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -6952,6 +7138,7 @@ mod tests {
             Some("https://www.itachi.fans/meshharbor/api/public-ingress/account-handoff".into()),
         );
         let reqwest_cert = reqwest::Certificate::from_pem(&std::fs::read(&cert_path).unwrap()).unwrap();
+        // fr-135: allowed — loopback test TLS HTTP client with no_proxy()
         let tls_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -7032,6 +7219,7 @@ mod tests {
         std::fs::write(&key_path, &key_pem).unwrap();
 
         let reqwest_cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap();
+        // fr-135: allowed — loopback test TLS HTTP client with no_proxy()
         let tls_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -7174,5 +7362,189 @@ mod tests {
         );
 
         sup.shutdown().await;
+    }
+
+    // 25. Persistent multiplexed cross-tenant reverse tunnel pool:
+    //     - reuses ONE persistent reverse-tunnel session across multiple HTTP requests,
+    //     - detects stale/dropped pooled channel BEFORE headers are sent, evicts it,
+    //       reconnects cleanly, and succeeds transparently,
+    //     - fails fast on explicit target `OPEN_ERR` without waiting 15s!
+    #[tokio::test]
+    async fn public_ingress_pooled_reverse_tunnel_reuses_session_and_reconnects_on_drop() {
+        let (upstream_addr, _up) = spawn_echo_upstream().await;
+        let (sup, proxy_addr) = start_test_proxy().await;
+        let (_key, key_b64) = test_hmac_key();
+
+        let mut route = base_route(upstream_addr.port(), "pooled-ct");
+        route.cross_tenant = true;
+        let route_id = route.route_id;
+        apply_basic_map(&sup, 1, key_b64, vec![route]);
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<ClientMsg>(16);
+        let _ws_guard = sup.attach_ws_sink(ws_tx);
+
+        // Mock control plane + target: for every `PublicIngressDial { stream_id, route_id }`,
+        // spins up a persistent `serve_target_mux_session` over a killable duplex carrier
+        // and hands the edge side into `pending_tunnels`!
+        let dials = Arc::new(AtomicUsize::new(0));
+        let kill_first_tx: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+        let sup_srv = Arc::clone(&sup);
+        let dials_srv = Arc::clone(&dials);
+        let kill_slot = Arc::clone(&kill_first_tx);
+        let target_driver = tokio::spawn(async move {
+            while let Some(msg) = ws_rx.recv().await {
+                if let ClientMsg::PublicIngressDial {
+                    stream_id,
+                    route_id: dial_rid,
+                } = msg
+                {
+                    assert!(
+                        stream_id.starts_with(MUX_STREAM_ID_PREFIX),
+                        "edge must request persistent mux stream_id: {stream_id}"
+                    );
+                    assert_eq!(dial_rid, route_id);
+                    let dial_idx = dials_srv.fetch_add(1, Ordering::SeqCst);
+
+                    let (edge_io, target_io) = tokio::io::duplex(64 * 1024);
+                    if dial_idx == 0 {
+                        // Wrap session #0 behind a killable bridge so the test can drop it!
+                        let (mut a, b) = tokio::io::duplex(64 * 1024);
+                        let mut edge_outer = edge_io;
+                        let (ktx, krx) = oneshot::channel::<()>();
+                        *kill_slot.lock().unwrap() = Some(ktx);
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional(&mut edge_outer, &mut a) => {}
+                                _ = krx => {}
+                            }
+                        });
+                        let mux = IngressMuxClient::spawn_with_timers(
+                            b,
+                            Duration::from_secs(20),
+                            Duration::from_secs(60),
+                        );
+                        if let Some((_, mut pending)) = sup_srv.pending_tunnels.remove(&stream_id)
+                            && let Some(tx) = pending.tx.take()
+                        {
+                            let _ = tx.send(Ok(AttachedCrossTenantCarrier::Mux(mux)));
+                        }
+                    } else {
+                        let mux = IngressMuxClient::spawn_with_timers(
+                            edge_io,
+                            Duration::from_secs(20),
+                            Duration::from_secs(60),
+                        );
+                        if let Some((_, mut pending)) = sup_srv.pending_tunnels.remove(&stream_id)
+                            && let Some(tx) = pending.tx.take()
+                        {
+                            let _ = tx.send(Ok(AttachedCrossTenantCarrier::Mux(mux)));
+                        }
+                    }
+
+                    let sid = stream_id.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::public_ingress_target::serve_target_mux_session(
+                            target_io,
+                            crate::public_ingress_target::ValidatedTarget::Loopback(upstream_addr),
+                            &sid,
+                            dial_rid,
+                        )
+                        .await;
+                    });
+                }
+            }
+        });
+
+        let client = http_client();
+
+        // Request 1: establishes pooled mux session #0 (`dials == 1`).
+        let r1 = client
+            .get(format!("http://{proxy_addr}/s/pooled-ct/first"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let j1: serde_json::Value = r1.json().await.unwrap();
+        assert_eq!(j1["uri"], "/first");
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        // Request 2: MUST reuse the EXACT SAME pooled mux session (`dials` stays 1, `channels_opened == 2`)!
+        let r2 = client
+            .get(format!("http://{proxy_addr}/s/pooled-ct/second"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j2["uri"], "/second");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "second request must reuse persistent pooled reverse tunnel without re-dialing"
+        );
+        {
+            let pooled = sup.cross_tenant_pool.get(&route_id).unwrap();
+            assert_eq!(pooled.channels_opened(), 2);
+            assert!(pooled.probe_health(Duration::from_secs(2)).await);
+        }
+
+        // Drop pooled session #0 abruptly -> Request 3 MUST detect stale pooled
+        // session BEFORE headers are sent, evict it, dial fresh session #1, and succeed!
+        let ktx = kill_first_tx.lock().unwrap().take().unwrap();
+        let _ = ktx.send(());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let r3 = client
+            .get(format!("http://{proxy_addr}/s/pooled-ct/after-drop"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), reqwest::StatusCode::OK);
+        let j3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(j3["uri"], "/after-drop");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            2,
+            "stale pooled tunnel must trigger clean reconnect on drop"
+        );
+
+        target_driver.abort();
+        sup.shutdown().await;
+    }
+
+    // 26. Target fail-fast `OPEN_ERR` returns 502 immediately without 15s stall.
+    #[tokio::test]
+    async fn public_ingress_mux_open_err_fails_fast_without_stall() {
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], dead_port));
+        let (edge_io, target_io) = tokio::io::duplex(32 * 1024);
+        let route_id = ObjectId::new();
+        let mux = IngressMuxClient::spawn(edge_io);
+        tokio::spawn(async move {
+            let _ = crate::public_ingress_target::serve_target_mux_session(
+                target_io,
+                crate::public_ingress_target::ValidatedTarget::Loopback(dead_addr),
+                "mux_failfast01",
+                route_id,
+            )
+            .await;
+        });
+
+        let started = Instant::now();
+        let err = mux.open_channel().await.err().expect("expected OPEN_ERR");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "OPEN_ERR must fail fast, took {:?}",
+            started.elapsed()
+        );
+        match err {
+            MuxOpenError::TargetDialFailed { code, .. } => {
+                assert_eq!(code, "target_dial_failed");
+            }
+            other => panic!("expected TargetDialFailed, got {other:?}"),
+        }
     }
 }

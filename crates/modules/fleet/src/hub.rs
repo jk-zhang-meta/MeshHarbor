@@ -605,6 +605,17 @@ pub struct ConnectedController {
 pub type LocalAccountsAnswer =
     std::result::Result<Vec<meshharbor_remote_control::signaling::LocalAccount>, String>;
 
+struct ExecWaiter {
+    agent_id: ObjectId,
+    tx: oneshot::Sender<ExecOutcome>,
+    /// True for FR-94 Windows SYSTEM-service commands (`start_exec`), where
+    /// the service posts results over HTTPS independently of the worker WS.
+    via_service: bool,
+}
+
+const EXEC_RESULT_CACHE_MAX: usize = 512;
+const EXEC_RESULT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 struct ExecWaiterGuard {
     hub: Hub,
     request_id: String,
@@ -740,16 +751,26 @@ pub struct HubInner {
     /// Same-pod only: the agent's WS receive path and the awaiting HTTP
     /// handler live in one process; a pod without the device's socket answers
     /// offline (`agent_exec.rs`), and FR-94's service path uses `exec_pending`.
-    exec_waiters: DashMap<String, oneshot::Sender<ExecOutcome>>,
+    exec_waiters: DashMap<String, ExecWaiter>,
+
+    /// Bounded recent-result cache for outbox replay & idempotent durable
+    /// `mh exec` retries when an agent reconnects and replays a completed
+    /// `rc:rpc.result` after a transient WS drop.
+    exec_results_cache: DashMap<String, (std::time::Instant, ExecOutcome)>,
 
     /// MeshHarbor — owners parked on a `rc:accounts.result`, keyed by request
     /// id. Same-pod only, like [`Self::exec_waiters`].
-    account_waiters: DashMap<String, oneshot::Sender<LocalAccountsAnswer>>,
+    account_waiters: DashMap<String, (ObjectId, oneshot::Sender<LocalAccountsAnswer>)>,
 
     /// Unified Smart Mesh VPN — callers parked on a `rc:vpn.gateway_probe_result`,
     /// keyed by `request_id`. Same-pod only, exact pattern of `exec_waiters`/`account_waiters`.
-    vpn_probe_waiters:
-        DashMap<String, oneshot::Sender<meshharbor_remote_control::models::VpnGatewayProbeAnswer>>,
+    vpn_probe_waiters: DashMap<
+        String,
+        (
+            ObjectId,
+            oneshot::Sender<meshharbor_remote_control::models::VpnGatewayProbeAnswer>,
+        ),
+    >,
 
     /// Unified Smart Mesh VPN — post-construction channel registered by
     /// `meshharbor-mod-network` to apply cross-pod Redis `ctrl` `"vpn_sync"` events.
@@ -1028,6 +1049,7 @@ impl Hub {
                 audit,
                 consent_tx,
                 exec_waiters: DashMap::new(),
+                exec_results_cache: DashMap::new(),
                 account_waiters: DashMap::new(),
                 vpn_probe_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
@@ -2158,7 +2180,52 @@ impl Hub {
         self.inner
             .live_ssh
             .retain(|_, s| s.agent_id != agent_id || s.resume_allowed);
+        // Immediately wake any parked direct RPC waiters for this departed
+        // agent so callers fail fast with `AgentOffline` instead of hanging up
+        // to the full 350 s exec deadline.
+        self.fail_agent_rpc_waiters(agent_id);
         true
+    }
+
+    /// Wake and remove all pending direct RPC waiters bound to `agent_id`.
+    ///
+    /// Windows SYSTEM-service (`via_service == true`) waiters are preserved
+    /// because the SYSTEM service posts its outcome over HTTPS independently
+    /// of the user-session worker WebSocket.
+    fn fail_agent_rpc_waiters(&self, agent_id: ObjectId) {
+        let dead_exec: Vec<String> = self
+            .inner
+            .exec_waiters
+            .iter()
+            .filter_map(|e| {
+                (e.value().agent_id == agent_id && !e.value().via_service).then(|| e.key().clone())
+            })
+            .collect();
+        for req_id in dead_exec {
+            // Removing drops the `oneshot::Sender`, waking `exec_on_agent`
+            // immediately with `Error::AgentOffline`.
+            let _ = self.inner.exec_waiters.remove(&req_id);
+        }
+
+        let dead_accounts: Vec<String> = self
+            .inner
+            .account_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_accounts {
+            let _ = self.inner.account_waiters.remove(&req_id);
+        }
+
+        let dead_probes: Vec<String> = self
+            .inner
+            .vpn_probe_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_probes {
+            let _ = self.inner.vpn_probe_waiters.remove(&req_id);
+        }
     }
 
     /// Force-close every session tied to this agent. FR-130 — an end the hub
@@ -2204,6 +2271,7 @@ impl Hub {
         };
         info!("agent {} offline (removed)", agent_id);
         self.end_agent_sessions(agent_id);
+        self.fail_agent_rpc_waiters(agent_id);
         if !goodbye {
             return KickOutcome::NotTold;
         }
@@ -5346,7 +5414,14 @@ impl Hub {
         }
 
         let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        self.inner.exec_waiters.insert(
+            request_id.clone(),
+            ExecWaiter {
+                agent_id,
+                tx,
+                via_service: false,
+            },
+        );
         // Deregister on EVERY exit from here on, so an early error or an
         // expired deadline can't leave a slot a later id would deliver into.
         let _guard = ExecWaiterGuard {
@@ -5394,7 +5469,14 @@ impl Hub {
             }
         }
         let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        self.inner.exec_waiters.insert(
+            request_id.clone(),
+            ExecWaiter {
+                agent_id,
+                tx,
+                via_service: true,
+            },
+        );
         let guard = ExecWaiterGuard {
             hub: self.clone(),
             request_id,
@@ -5426,7 +5508,9 @@ impl Hub {
         }
         let request_id = ObjectId::new().to_hex();
         let (tx, rx) = oneshot::channel();
-        self.inner.account_waiters.insert(request_id.clone(), tx);
+        self.inner
+            .account_waiters
+            .insert(request_id.clone(), (agent_id, tx));
         struct Unpark<'a>(&'a Hub, String);
         impl Drop for Unpark<'_> {
             fn drop(&mut self) {
@@ -5445,7 +5529,7 @@ impl Hub {
     /// Hand a `rc:accounts.result` to the owner parked on it. `false` = nobody was.
     pub fn deliver_local_accounts(&self, request_id: &str, answer: LocalAccountsAnswer) -> bool {
         match self.inner.account_waiters.remove(request_id) {
-            Some((_, tx)) => tx.send(answer).is_ok(),
+            Some((_, (_, tx))) => tx.send(answer).is_ok(),
             None => false,
         }
     }
@@ -5480,7 +5564,9 @@ impl Hub {
         let clamped_ms = timeout_ms.clamp(1_000, 15_000);
         let request_id = ObjectId::new().to_hex();
         let (tx, rx) = oneshot::channel();
-        self.inner.vpn_probe_waiters.insert(request_id.clone(), tx);
+        self.inner
+            .vpn_probe_waiters
+            .insert(request_id.clone(), (agent_id, tx));
         struct Unpark<'a>(&'a Hub, String);
         impl Drop for Unpark<'_> {
             fn drop(&mut self) {
@@ -5513,18 +5599,70 @@ impl Hub {
         answer: meshharbor_remote_control::models::VpnGatewayProbeAnswer,
     ) -> bool {
         match self.inner.vpn_probe_waiters.remove(request_id) {
-            Some((_, tx)) => tx.send(answer).is_ok(),
+            Some((_, (_, tx))) => tx.send(answer).is_ok(),
             None => false,
         }
     }
 
-    /// Hand a `rc:rpc.result` to whoever is parked on it. `false` = nobody
-    /// was, which just means that caller already gave up.
+    /// Hand a `rc:rpc.result` to whoever is parked on it, and retain a bounded
+    /// TTL copy for outbox replay / idempotent submission-ID lookup after
+    /// transient WS disconnects. Returns whether a live waiter was woken.
     pub fn deliver_exec_result(&self, request_id: &str, outcome: ExecOutcome) -> bool {
+        self.cache_exec_result(request_id, outcome.clone());
         match self.inner.exec_waiters.remove(request_id) {
-            Some((_, tx)) => tx.send(outcome).is_ok(),
+            Some((_, waiter)) => waiter.tx.send(outcome).is_ok(),
             None => false,
         }
+    }
+
+    fn cache_exec_result(&self, request_id: &str, outcome: ExecOutcome) {
+        let now = std::time::Instant::now();
+        if self.inner.exec_results_cache.len() >= EXEC_RESULT_CACHE_MAX {
+            let expired: Vec<String> = self
+                .inner
+                .exec_results_cache
+                .iter()
+                .filter_map(|e| {
+                    (now.saturating_duration_since(e.value().0) >= EXEC_RESULT_CACHE_TTL)
+                        .then(|| e.key().clone())
+                })
+                .collect();
+            for k in expired {
+                let _ = self.inner.exec_results_cache.remove(&k);
+            }
+            if self.inner.exec_results_cache.len() >= EXEC_RESULT_CACHE_MAX {
+                if let Some(oldest_key) = self
+                    .inner
+                    .exec_results_cache
+                    .iter()
+                    .min_by_key(|e| e.value().0)
+                    .map(|e| e.key().clone())
+                {
+                    let _ = self.inner.exec_results_cache.remove(&oldest_key);
+                }
+            }
+        }
+        self.inner
+            .exec_results_cache
+            .insert(request_id.to_string(), (now, outcome));
+    }
+
+    /// Look up a recently delivered (or replayed-from-outbox) exec result by
+    /// `request_id` if still within [`EXEC_RESULT_CACHE_TTL`].
+    pub fn get_cached_exec_result(&self, request_id: &str) -> Option<ExecOutcome> {
+        let now = std::time::Instant::now();
+        let entry = self.inner.exec_results_cache.get(request_id)?;
+        if now.saturating_duration_since(entry.0) >= EXEC_RESULT_CACHE_TTL {
+            drop(entry);
+            let _ = self.inner.exec_results_cache.remove(request_id);
+            return None;
+        }
+        Some(entry.1.clone())
+    }
+
+    /// Whether a caller is currently parked waiting for `request_id`.
+    pub fn has_inflight_exec(&self, request_id: &str) -> bool {
+        self.inner.exec_waiters.contains_key(request_id)
     }
 
     /// Push `rc:rpc.cancel`. The device still answers with a `rc:rpc.result`
@@ -11568,6 +11706,225 @@ mod tests {
             !hub.deliver_exec_result("req-4", ExecOutcome::default()),
             "waiter must have been deregistered"
         );
+    }
+
+    #[tokio::test]
+    async fn unregister_agent_wakes_pending_exec_waiters_immediately() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let tenant = ObjectId::new();
+        let (tx, _cancel, mut agent_rx) = hub.register_agent(
+            agent_id,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            h.exec_on_agent(
+                agent_id,
+                tenant,
+                "req-disconnect-1".into(),
+                exec_msg("req-disconnect-1"),
+                // Full 350s-style deadline: without immediate wake on unregister
+                // this would hang for almost 6 minutes.
+                std::time::Duration::from_secs(350),
+            )
+            .await
+        });
+
+        // Confirm the push landed on the agent channel before disconnecting.
+        let pushed = agent_rx.recv().await.expect("agent got RpcExec");
+        assert!(matches!(pushed, ServerMsg::RpcExec { .. }));
+        assert!(hub.has_inflight_exec("req-disconnect-1"));
+
+        let started = std::time::Instant::now();
+        assert!(hub.unregister_agent(agent_id, Some(&tx)));
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("unregister_agent must wake pending exec waiter immediately, not hang 350s")
+            .unwrap()
+            .expect_err("disconnected agent must resolve with AgentOffline");
+        assert!(matches!(err, Error::AgentOffline(_)), "got {err:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "wake took {:?}",
+            started.elapsed()
+        );
+        assert!(!hub.has_inflight_exec("req-disconnect-1"));
+    }
+
+    #[tokio::test]
+    async fn unregister_agent_with_stale_tx_does_not_abort_replacement_exec_waiter() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let tenant = ObjectId::new();
+        let (tx1, _cancel1, _rx1) = hub.register_agent(
+            agent_id,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, mut rx2) = hub.register_agent(
+            agent_id,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            h.exec_on_agent(
+                agent_id,
+                tenant,
+                "req-displaced".into(),
+                exec_msg("req-displaced"),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        });
+        let _ = rx2.recv().await.expect("pushed onto replacement socket");
+
+        // Late teardown of displaced tx1 must NOT fail waiters on tx2!
+        assert!(!hub.unregister_agent(agent_id, Some(&tx1)));
+        assert!(hub.has_inflight_exec("req-displaced"));
+
+        assert!(hub.deliver_exec_result(
+            "req-displaced",
+            ExecOutcome {
+                exit_code: Some(0),
+                stdout: "survived".into(),
+                ..Default::default()
+            }
+        ));
+        let out = waiter.await.unwrap().expect("waiter must still resolve");
+        assert_eq!(out.stdout, "survived");
+    }
+
+    #[tokio::test]
+    async fn unregister_agent_preserves_via_service_waiter_while_waking_direct_waiter() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let tenant = ObjectId::new();
+        let (tx, _cancel, mut rx) = hub.register_agent(
+            agent_id,
+            tenant,
+            ObjectId::new(),
+            OsKind::Windows,
+            3,
+            false,
+            true,
+        );
+
+        // 1. Register a Windows SYSTEM-service waiter (`start_exec`).
+        let mut svc_started = hub
+            .start_exec(
+                agent_id,
+                tenant,
+                "req-svc".into(),
+                exec_msg("req-svc"),
+            )
+            .expect("start_exec");
+        let _ = rx.recv().await.unwrap();
+
+        // 2. Register a direct waiter (`exec_on_agent`).
+        let h = hub.clone();
+        let direct = tokio::spawn(async move {
+            h.exec_on_agent(
+                agent_id,
+                tenant,
+                "req-direct".into(),
+                exec_msg("req-direct"),
+                std::time::Duration::from_secs(350),
+            )
+            .await
+        });
+        let _ = rx.recv().await.unwrap();
+
+        // Disconnect worker WS.
+        assert!(hub.unregister_agent(agent_id, Some(&tx)));
+
+        // Direct waiter wakes immediately with AgentOffline.
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), direct)
+            .await
+            .expect("direct waiter must wake immediately")
+            .unwrap()
+            .expect_err("expected AgentOffline");
+        assert!(matches!(err, Error::AgentOffline(_)));
+
+        // SYSTEM-service waiter stays alive and receives HTTPS-posted outcome.
+        assert!(hub.deliver_exec_result(
+            "req-svc",
+            ExecOutcome {
+                exit_code: Some(0),
+                stdout: "from-system-service".into(),
+                ..Default::default()
+            }
+        ));
+        let svc_out = svc_started.rx.try_recv().expect("svc waiter resolved");
+        assert_eq!(svc_out.stdout, "from-system-service");
+    }
+
+    #[tokio::test]
+    async fn kick_removed_agent_wakes_pending_exec_waiters_and_caches_outbox_replay() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let tenant = ObjectId::new();
+        let (_tx, _cancel, mut rx) = hub.register_agent(
+            agent_id,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            h.exec_on_agent(
+                agent_id,
+                tenant,
+                "req-kick".into(),
+                exec_msg("req-kick"),
+                std::time::Duration::from_secs(350),
+            )
+            .await
+        });
+        let _ = rx.recv().await.unwrap();
+
+        assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("kick must wake pending exec waiter immediately")
+            .unwrap()
+            .expect_err("expected AgentOffline");
+        assert!(matches!(err, Error::AgentOffline(_)));
+
+        // Late outbox replay delivered after waiter gave up is cached for retrieval.
+        assert!(!hub.deliver_exec_result(
+            "req-replayed",
+            ExecOutcome {
+                exit_code: Some(0),
+                stdout: "replayed-output".into(),
+                ..Default::default()
+            }
+        ));
+        let cached = hub
+            .get_cached_exec_result("req-replayed")
+            .expect("replayed result must be cached");
+        assert_eq!(cached.stdout, "replayed-output");
     }
 
     #[test]

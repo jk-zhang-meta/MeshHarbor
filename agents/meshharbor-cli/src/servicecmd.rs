@@ -5,6 +5,9 @@
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
@@ -12,10 +15,148 @@ use tokio::net::{TcpListener, TcpStream};
 use tunnel_core::localapi::{
     self, DEFAULT_PUBLIC_INGRESS_RATE_LIMIT_RPM, PublicIngressExposeParams,
     PublicIngressExposedInfo, ServiceExposeParams, ServiceExposedInfo, ServiceStatusInfo,
-    ServiceTargetWire, ServiceView,
+    ServiceView, ServiceTargetWire,
 };
 
 use crate::localclient::daemon_err;
+
+/// Default bounded retry policy for transient 5xx / timeout / LocalAPI errors
+/// during `mh service connect`.
+const CONNECT_RETRY_MAX_ATTEMPTS: u32 = 6;
+const CONNECT_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const CONNECT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Proactive scoped lease TTL before triggering a background refresh.
+const SERVICE_LEASE_TTL: Duration = Duration::from_secs(30);
+/// Maximum stale-lease grace window when the central API is suffering a
+/// transient 5xx / timeout outage while the local overlay path stays healthy.
+const SERVICE_LEASE_STALE_GRACE: Duration = Duration::from_secs(120);
+/// Proactive background refresh cadence (also refreshes dynamic `socks5_port`).
+const SERVICE_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Bounded exponential-backoff + jitter policy for resilient `mh service connect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectRetryPolicy {
+    pub max_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    /// Upper bound of additive jitter as a percentage (`0..=50`) of the
+    /// computed exponential delay.
+    pub jitter_pct: u32,
+}
+
+impl Default for ConnectRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: CONNECT_RETRY_MAX_ATTEMPTS,
+            initial_backoff: CONNECT_RETRY_INITIAL_BACKOFF,
+            max_backoff: CONNECT_RETRY_MAX_BACKOFF,
+            jitter_pct: 25,
+        }
+    }
+}
+
+impl ConnectRetryPolicy {
+    /// Compute deterministic jittered delay for 1-based failed `attempt`.
+    pub fn delay_for_attempt(&self, attempt: u32, jitter_seed: u64) -> Duration {
+        let shift = attempt.saturating_sub(1).min(16);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self
+            .initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff);
+        let base_ms = base.as_millis() as u64;
+        if base_ms == 0 || self.jitter_pct == 0 {
+            return base;
+        }
+        let max_jitter = (base_ms.saturating_mul(u64::from(self.jitter_pct.min(50)))) / 100;
+        if max_jitter == 0 {
+            return base;
+        }
+        // Deterministic LCG mixing attempt + seed so tests stay reproducible.
+        let mixed = jitter_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(u64::from(attempt).wrapping_mul(1442695040888963407));
+        let jitter_ms = mixed % (max_jitter + 1);
+        Duration::from_millis(base_ms.saturating_add(jitter_ms)).min(self.max_backoff)
+    }
+}
+
+/// Classify whether a service lookup / verification error is transient (5xx,
+/// rate-limit, timeout, transport blip) vs permanent (404/removed, 401/403,
+/// service identity or VIP change).
+pub fn is_transient_service_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    // Fail-closed permanent signals never retry.
+    if lower.contains("identity changed")
+        || lower.contains("endpoint changed")
+        || lower.contains("replacement service")
+        || lower.contains("not found")
+        || lower.contains("404")
+        || lower.contains("removed")
+        || lower.contains("revoked")
+        || lower.contains("forbidden")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+        || lower.contains("temporary guest")
+    {
+        return false;
+    }
+    lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("5xx")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("gateway timeout")
+        || lower.contains("internal server error")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("connection aborted")
+        || lower.contains("connection refused")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("reconnecting")
+        || lower.contains("daemon")
+}
+
+/// Execute `op` with bounded exponential backoff + jitter on transient errors.
+async fn retry_transient_async<T, Op, Fut, OnRetry>(
+    policy: ConnectRetryPolicy,
+    jitter_seed: u64,
+    mut op: Op,
+    mut on_retry: OnRetry,
+) -> Result<T>
+where
+    Op: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+    OnRetry: FnMut(u32, u32, Duration, &anyhow::Error),
+{
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt = 1u32;
+    loop {
+        match op(attempt).await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if attempt >= max_attempts || !is_transient_service_error(&msg) {
+                    return Err(err);
+                }
+                let delay = policy.delay_for_attempt(attempt, jitter_seed);
+                on_retry(attempt, max_attempts, delay, &err);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
 
 /// Transport protocol for an exposed service (`tcp` or `udp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -673,57 +814,80 @@ async fn run_connect(name: &str, listen: Option<&str>) -> Result<()> {
     if needle.is_empty() {
         bail!("service name cannot be empty");
     }
-    let mut client = localapi::connect().await.map_err(daemon_err)?;
-    let status = client.status().await.map_err(daemon_err)?;
+    let policy = ConnectRetryPolicy::default();
+    let jitter_seed = needle
+        .bytes()
+        .fold(0x9e37_79b9_7f4a_7c15u64, |acc, b| acc.rotate_left(7) ^ u64::from(b));
 
-    let is_guest = status.is_guest
-        || status.personal_enrolled == Some(false)
-        || status.orgs.iter().any(|o| o.primary && o.temporary);
-    if is_guest {
-        bail!("temporary guest devices cannot connect to org published services");
-    }
+    let (client, status, svc) = retry_transient_async(
+        policy,
+        jitter_seed,
+        |_attempt| async {
+            let mut client = localapi::connect().await.map_err(daemon_err)?;
+            let status = client.status().await.map_err(daemon_err)?;
+
+            let is_guest = status.is_guest
+                || status.personal_enrolled == Some(false)
+                || status.orgs.iter().any(|o| o.primary && o.temporary);
+            if is_guest {
+                bail!("temporary guest devices cannot connect to org published services");
+            }
+
+            let socks5_port = status
+                .overlay_socks5_port
+                .or_else(|| status.exit_node.as_ref().and_then(|e| e.socks5_port));
+            if socks5_port == Some(0) {
+                bail!("daemon reported an invalid overlay SOCKS5 port");
+            }
+            if socks5_port.is_none()
+                && status
+                    .orgs
+                    .iter()
+                    .any(|o| o.primary && o.overlay_mode == "netstack")
+            {
+                bail!(
+                    "temporarily unavailable: the overlay netstack SOCKS5 proxy is not ready yet; wait for overlay join (`mh status`)"
+                );
+            }
+
+            let list = client.service_list().await.map_err(|e| anyhow!("{e}"))?;
+            let svc = match find_matching_service(&list.services, needle) {
+                Some(s) => s,
+                None => {
+                    let detail = client
+                        .service_status(needle)
+                        .await
+                        .map_err(|e| anyhow!("service {needle:?} lookup failed ({e})"))?;
+                    ServiceView {
+                        service_id: detail.service_id,
+                        name: detail.name,
+                        fqdn: detail.fqdn,
+                        vip_v4: detail.vip_v4,
+                        vip_v6: detail.vip_v6,
+                        listen_port: detail.listen_port,
+                        proto: detail.proto,
+                        healthy: !detail.endpoints.is_empty()
+                            && detail.endpoints.iter().any(|e| e.enabled && e.online),
+                        gateway_count: detail.endpoints.len(),
+                        is_local_gateway: false,
+                        revision: detail.revision,
+                    }
+                }
+            };
+            Ok((client, status, svc))
+        },
+        |attempt, max, delay, err| {
+            eprintln!(
+                "mh service connect {needle}: transient error ({err:#}); retrying in {}ms ({attempt}/{max})...",
+                delay.as_millis()
+            );
+        },
+    )
+    .await?;
 
     let socks5_port = status
         .overlay_socks5_port
         .or_else(|| status.exit_node.as_ref().and_then(|e| e.socks5_port));
-    if socks5_port == Some(0) {
-        bail!("daemon reported an invalid overlay SOCKS5 port");
-    }
-    if socks5_port.is_none()
-        && status
-            .orgs
-            .iter()
-            .any(|o| o.primary && o.overlay_mode == "netstack")
-    {
-        bail!(
-            "the overlay netstack SOCKS5 proxy is not ready yet; wait for overlay join (`mh status`)"
-        );
-    }
-
-    let list = client.service_list().await.map_err(|e| anyhow!("{e}"))?;
-    let svc = match find_matching_service(&list.services, needle) {
-        Some(s) => s,
-        None => {
-            let detail = client
-                .service_status(needle)
-                .await
-                .map_err(|e| anyhow!("service {needle:?} not found ({e})"))?;
-            ServiceView {
-                service_id: detail.service_id,
-                name: detail.name,
-                fqdn: detail.fqdn,
-                vip_v4: detail.vip_v4,
-                vip_v6: detail.vip_v6,
-                listen_port: detail.listen_port,
-                proto: detail.proto,
-                healthy: !detail.endpoints.is_empty()
-                    && detail.endpoints.iter().any(|e| e.enabled && e.online),
-                gateway_count: detail.endpoints.len(),
-                is_local_gateway: false,
-                revision: detail.revision,
-            }
-        }
-    };
 
     if svc.service_id.trim().is_empty() {
         bail!("service '{}' did not report a service_id; cannot pin identity", svc.name);
@@ -885,6 +1049,65 @@ pub async fn connect_service_stream(
     }
 }
 
+/// Shared proactive lease & dynamic `socks5_port` cache decoupled from
+/// per-connection synchronous central HTTP calls.
+struct ServiceLeaseCache {
+    last_verified: Instant,
+    permanent_error: Option<String>,
+    lease_ttl: Duration,
+    stale_grace: Duration,
+}
+
+impl ServiceLeaseCache {
+    fn new(lease_ttl: Duration, stale_grace: Duration) -> Self {
+        Self {
+            last_verified: Instant::now(),
+            permanent_error: None,
+            lease_ttl,
+            stale_grace,
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.permanent_error.is_none() && self.last_verified.elapsed() < self.lease_ttl
+    }
+
+    fn within_stale_grace(&self) -> bool {
+        self.permanent_error.is_none() && self.last_verified.elapsed() < self.stale_grace
+    }
+
+    fn mark_verified(&mut self) {
+        self.last_verified = Instant::now();
+        self.permanent_error = None;
+    }
+
+    fn mark_permanent_error(&mut self, err: String) {
+        self.permanent_error = Some(err);
+    }
+}
+
+async fn refresh_daemon_socks5_port(client: &mut Option<localapi::Client>) -> Option<u16> {
+    if client.is_none() {
+        *client = localapi::connect().await.ok();
+    }
+    let st = match client.as_mut() {
+        Some(c) => match c.status().await {
+            Ok(s) => Some(s),
+            Err(_) => {
+                *client = localapi::connect().await.ok();
+                match client.as_mut() {
+                    Some(c2) => c2.status().await.ok(),
+                    None => None,
+                }
+            }
+        },
+        None => None,
+    }?;
+    st.overlay_socks5_port
+        .or_else(|| st.exit_node.as_ref().and_then(|e| e.socks5_port))
+        .filter(|&p| p > 0)
+}
+
 async fn run_tcp_forwarder(
     listener: TcpListener,
     pinned: PinnedServiceTarget,
@@ -894,29 +1117,150 @@ async fn run_tcp_forwarder(
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    let client_slot = std::sync::Arc::new(tokio::sync::Mutex::new(Some(client)));
-    run_tcp_forwarder_until(
+    let client_slot = Arc::new(tokio::sync::Mutex::new(Some(client)));
+    let live_socks5 = Arc::new(AtomicU16::new(socks5_port.unwrap_or(0)));
+    let lease = Arc::new(tokio::sync::Mutex::new(ServiceLeaseCache::new(
+        SERVICE_LEASE_TTL,
+        SERVICE_LEASE_STALE_GRACE,
+    )));
+
+    // Proactive background refresher: keeps the pinned service lease warm AND
+    // dynamically updates `overlay_socks5_port` if the daemon restarts netstack.
+    let bg_client = Arc::clone(&client_slot);
+    let bg_socks5 = Arc::clone(&live_socks5);
+    let bg_lease = Arc::clone(&lease);
+    let bg_pinned = pinned.clone();
+    let refresher = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SERVICE_LEASE_REFRESH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let mut guard = bg_client.lock().await;
+            if let Some(port) = refresh_daemon_socks5_port(&mut guard).await {
+                let prev = bg_socks5.swap(port, Ordering::Relaxed);
+                if prev != 0 && prev != port {
+                    eprintln!(
+                        "mh service connect {}: overlay SOCKS5 port updated {prev} -> {port}",
+                        bg_pinned.name
+                    );
+                }
+            }
+            let status = fetch_service_status_with_reconnect(&mut guard, &bg_pinned.name).await;
+            drop(guard);
+            match verify_pinned_service_match(&bg_pinned, status) {
+                Ok(()) => bg_lease.lock().await.mark_verified(),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if !is_transient_service_error(&msg) {
+                        bg_lease.lock().await.mark_permanent_error(msg);
+                        break;
+                    }
+                    tracing::warn!(
+                        service = %bg_pinned.name,
+                        error = %err,
+                        "proactive service lease refresh hit transient error; keeping pinned lease during grace"
+                    );
+                }
+            }
+        }
+    });
+
+    let verify_client = Arc::clone(&client_slot);
+    let verify_lease = Arc::clone(&lease);
+    let verify_socks5 = Arc::clone(&live_socks5);
+    let res = run_tcp_forwarder_with_policy(
         listener,
         pinned,
-        socks5_port,
+        live_socks5,
+        ConnectRetryPolicy::default(),
         move |target| {
             let target = target.clone();
-            let slot = std::sync::Arc::clone(&client_slot);
+            let slot = Arc::clone(&verify_client);
+            let lease_arc = Arc::clone(&verify_lease);
+            let socks_arc = Arc::clone(&verify_socks5);
             async move {
+                {
+                    let l = lease_arc.lock().await;
+                    if let Some(ref perm) = l.permanent_error {
+                        bail!("{perm}");
+                    }
+                    if l.is_fresh() {
+                        return Ok(());
+                    }
+                }
                 let mut guard = slot.lock().await;
+                if let Some(port) = refresh_daemon_socks5_port(&mut guard).await {
+                    socks_arc.store(port, Ordering::Relaxed);
+                }
                 let status = fetch_service_status_with_reconnect(&mut guard, &target.name).await;
-                verify_pinned_service_match(&target, status)
+                drop(guard);
+                match verify_pinned_service_match(&target, status) {
+                    Ok(()) => {
+                        lease_arc.lock().await.mark_verified();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        if is_transient_service_error(&msg)
+                            && lease_arc.lock().await.within_stale_grace()
+                        {
+                            tracing::warn!(
+                                service = %target.name,
+                                error = %err,
+                                "transient service check error within stale lease grace; allowing connection"
+                            );
+                            return Ok(());
+                        }
+                        if !is_transient_service_error(&msg) {
+                            lease_arc.lock().await.mark_permanent_error(msg);
+                        }
+                        Err(err)
+                    }
+                }
             }
         },
+        shutdown,
+    )
+    .await;
+    refresher.abort();
+    res
+}
+
+#[cfg(test)]
+async fn run_tcp_forwarder_until<F, V, Fut>(
+    listener: TcpListener,
+    pinned: PinnedServiceTarget,
+    socks5_port: Option<u16>,
+    verify_service: V,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+    V: FnMut(&PinnedServiceTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    run_tcp_forwarder_with_policy(
+        listener,
+        pinned,
+        Arc::new(AtomicU16::new(socks5_port.unwrap_or(0))),
+        ConnectRetryPolicy {
+            max_attempts: 4,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+            jitter_pct: 20,
+        },
+        verify_service,
         shutdown,
     )
     .await
 }
 
-async fn run_tcp_forwarder_until<F, V, Fut>(
+async fn run_tcp_forwarder_with_policy<F, V, Fut>(
     listener: TcpListener,
     pinned: PinnedServiceTarget,
-    socks5_port: Option<u16>,
+    live_socks5: Arc<AtomicU16>,
+    retry_policy: ConnectRetryPolicy,
     mut verify_service: V,
     shutdown: F,
 ) -> Result<()>
@@ -926,6 +1270,7 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     tokio::pin!(shutdown);
+    let mut conn_seq = 0u64;
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -937,9 +1282,37 @@ where
                         continue;
                     }
                 };
+                conn_seq = conn_seq.wrapping_add(1);
                 tunnel_core::tcp_perf::tune_tcp_stream(&inbound, true);
-                if let Err(err) = verify_service(&pinned).await {
+
+                let verify_res = retry_transient_async(
+                    retry_policy,
+                    conn_seq,
+                    |_attempt| verify_service(&pinned),
+                    |attempt, max, delay, err| {
+                        eprintln!(
+                            "mh service connect {}: transient verify error ({err:#}); retrying in {}ms ({attempt}/{max})...",
+                            pinned.name,
+                            delay.as_millis()
+                        );
+                    },
+                )
+                .await;
+
+                if let Err(err) = verify_res {
                     drop(inbound);
+                    let msg = format!("{err:#}");
+                    if is_transient_service_error(&msg) {
+                        // Do NOT kill the forwarder or existing live TCP streams on a
+                        // transient control-plane 5xx/timeout blip!
+                        tracing::warn!(
+                            %peer,
+                            service = %pinned.name,
+                            error = %err,
+                            "transient verification error exhausted retries for one connection; keeping forwarder alive"
+                        );
+                        continue;
+                    }
                     tracing::error!(
                         %peer,
                         service = %pinned.name,
@@ -949,10 +1322,38 @@ where
                     );
                     return Err(err);
                 }
+
                 let target_vip = pinned.vip_v4.clone();
                 let port = pinned.listen_port;
+                let socks_arc = Arc::clone(&live_socks5);
+                let dial_policy = retry_policy;
+                let seed = conn_seq;
                 tokio::spawn(async move {
-                    match connect_service_stream(&target_vip, port, socks5_port).await {
+                    let dial_res = retry_transient_async(
+                        dial_policy,
+                        seed,
+                        |_attempt| {
+                            let vip = target_vip.clone();
+                            let sp = match socks_arc.load(Ordering::Relaxed) {
+                                0 => None,
+                                p => Some(p),
+                            };
+                            async move { connect_service_stream(&vip, port, sp).await }
+                        },
+                        |attempt, max, delay, err| {
+                            tracing::debug!(
+                                %peer,
+                                target = %format!("{target_vip}:{port}"),
+                                attempt,
+                                max,
+                                delay_ms = delay.as_millis(),
+                                error = %err,
+                                "transient service dial error; retrying"
+                            );
+                        },
+                    )
+                    .await;
+                    match dial_res {
                         Ok(mut upstream) => {
                             if let Err(e) =
                                 tunnel_core::tcp_perf::copy_bidirectional_tcp_zero_copy(
@@ -1832,5 +2233,140 @@ mod tests {
         let min_out = format_public_expose_summary(&minimal, &parsed_min);
         assert!(!min_out.contains("dns hint"), "{min_out}");
         assert!(min_out.contains("public (permanent)"), "{min_out}");
+    }
+
+    #[tokio::test]
+    async fn service_connect_retries_transient_5xx_and_succeeds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let policy = ConnectRetryPolicy {
+            max_attempts: 5,
+            initial_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(16),
+            jitter_pct: 25,
+        };
+
+        // Two transient 5xx failures followed by success -> succeeds on attempt 3!
+        let calls = Arc::new(AtomicU32::new(0));
+        let retry_notices = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let notices_ref = Arc::clone(&retry_notices);
+        let val = retry_transient_async(
+            policy,
+            42,
+            move |attempt| {
+                let c = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    match c {
+                        1 => bail!("HTTP 503 Service Unavailable"),
+                        2 => bail!("HTTP 502 Bad Gateway"),
+                        _ => Ok(format!("ok-on-{attempt}")),
+                    }
+                }
+            },
+            move |attempt, _max, delay, _err| {
+                assert!(delay <= policy.max_backoff);
+                notices_ref.lock().unwrap().push(attempt);
+            },
+        )
+        .await
+        .expect("transient 5xx must retry and succeed");
+
+        assert_eq!(val, "ok-on-3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(*retry_notices.lock().unwrap(), vec![1, 2]);
+
+        // Permanent 404/identity errors fail immediately without retry.
+        let perm_calls = Arc::new(AtomicU32::new(0));
+        let perm_ref = Arc::clone(&perm_calls);
+        let err = retry_transient_async::<(), _, _, _>(
+            policy,
+            42,
+            move |_attempt| {
+                perm_ref.fetch_add(1, Ordering::SeqCst);
+                async { bail!("HTTP 404 Not found") }
+            },
+            |_a, _m, _d, _e| panic!("permanent 404 must not retry"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("404"));
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_forwarder_retries_transient_5xx_during_verify_without_dropping_forwarder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let fwd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fwd_addr = fwd_listener.local_addr().unwrap();
+        let pinned = PinnedServiceTarget {
+            service_id: "svc-5xx-ok".into(),
+            name: "api".into(),
+            vip_v4: "127.0.0.1".into(),
+            listen_port: backend_port,
+            proto: "tcp".into(),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let task = tokio::spawn(run_tcp_forwarder_until(
+            fwd_listener,
+            pinned,
+            None,
+            move |target| {
+                let n = attempts_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let target = target.clone();
+                async move {
+                    if n <= 2 {
+                        verify_pinned_service_match(
+                            &target,
+                            Err("HTTP 503 Service Unavailable (control plane blip)".into()),
+                        )
+                    } else {
+                        verify_pinned_service_match(
+                            &target,
+                            Ok(ServiceStatusInfo {
+                                service_id: target.service_id.clone(),
+                                name: target.name.clone(),
+                                fqdn: "api.svc.acme.meshharbor.net".into(),
+                                vip_v4: target.vip_v4.clone(),
+                                vip_v6: None,
+                                listen_port: target.listen_port,
+                                proto: "tcp".into(),
+                                revision: 1,
+                                endpoints: vec![],
+                            }),
+                        )
+                    }
+                }
+            },
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let mut c = TcpStream::connect(fwd_addr).await.unwrap();
+        c.write_all(b"after-5xx").await.unwrap();
+        let mut reply = [0u8; 9];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"after-5xx");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let _ = stop_tx.send(());
+        task.await.unwrap().unwrap();
     }
 }

@@ -34,6 +34,7 @@ use super::pipeline::{
     effective_pipeline_window, hash_remote_handle_pipelined, max_reorder_bytes,
     maybe_deflate_chunk_async, pop_next_pipelined_read_range, saves_at_least_five_percent,
 };
+use super::ledger::{patient_retry_backoff_ms, spawn_graceful_cancel_watcher};
 use super::progress::{ProgressTracker, format_bytes};
 use super::r2r::{R2rFileState, r2r_file_over_sessions};
 use super::remote_ops::connect_sftp_with_retries;
@@ -44,14 +45,13 @@ use super::walker::{
 use crate::cpcmd::{
     DownloadFileState, LocalLockGuard, MeshHarborSftpConnector, RETRY_BACKOFF_MS, SftpClient,
     SftpConnector, TransferAttemptErr, UploadFileState, classify_sftp,
-    commit_local_atomic_with_opts, commit_remote_atomic, download_file_over_session,
-    download_file_over_sessions, generate_run_id, hash_file_sha256, hash_remote_range,
-    is_not_found_sftp_err, is_remote_parent_swap_safe, is_remote_private_dir, local_lock_path,
-    local_stage_dir_path, open_extra_download_sessions, open_local_private_stage_dir_pinned,
-    part_tag, private_remote_attrs, private_remote_dir_attrs, resolve_remote_parent_canon,
+    commit_local_atomic_with_opts, commit_remote_atomic, download_file_over_sessions_with_cancel,
+    generate_run_id, hash_file_sha256, hash_remote_range, is_not_found_sftp_err,
+    is_remote_parent_swap_safe, is_remote_private_dir, local_lock_path, local_stage_dir_path,
+    open_extra_download_sessions, open_local_private_stage_dir_pinned, part_tag,
+    private_remote_attrs, private_remote_dir_attrs, resolve_remote_parent_canon,
     safe_cleanup_remote_stage, upload_file_over_session_with_checkpoint,
-    validate_remote_upload_leaf,
-    validate_safe_basename,
+    validate_remote_upload_leaf, validate_safe_basename,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -2140,11 +2140,18 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         .sum();
     let progress = make_progress_tracker(args, active_indices.len(), active_bytes);
 
-    // Prepare per-file upload states.
+    // Prepare per-file upload states. Enable multi-stream directory concurrency:
+    // single file gets full `--streams`, 2 files share up to 2 streams each, and
+    // >= 3 files run concurrent multi-file jobs without over-subscribing sockets.
     let mut upload_states: BTreeMap<usize, UploadFileState> = BTreeMap::new();
     let scope = connector.target_scope().to_string();
-    let upload_bulk_streams = if active_indices.len() == 1 {
+    let upload_bulk_streams = if active_indices.len() <= 1 {
         args.streams
+    } else if active_indices.len() == 2 {
+        match args.streams {
+            StreamsSpec::Auto => StreamsSpec::Fixed(2),
+            StreamsSpec::Fixed(n) => StreamsSpec::Fixed(n.min(2)),
+        }
     } else {
         StreamsSpec::Fixed(1)
     };
@@ -2205,37 +2212,78 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
     let journal_mutex = Arc::new(Mutex::new(debounced_journal));
 
     let mut active_session: Option<Arc<crate::cpcmd::ConnectedSftp>> = Some(Arc::new(conn));
+    let (cancel_flag, cancel_watcher) = spawn_graceful_cancel_watcher();
+    let mut stalled_retries: usize = 0;
 
-    for retry in 0..=args.max_retries {
+    loop {
         if remaining.is_empty() {
             break;
+        }
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(s) = active_session.take() {
+                let _ = s.sftp.close_session();
+            }
+            let job_id = {
+                let mut jg = journal_mutex.lock().await;
+                if let Some(dj) = jg.as_mut() {
+                    dj.record_mut().phase = JobPhase::Transferring;
+                    let _ = dj.flush_async().await;
+                    Some(dj.job_id().to_string())
+                } else {
+                    fallback_job_id.clone()
+                }
+            };
+            cancel_watcher.abort();
+            progress.finish();
+            if let Some(id) = job_id {
+                bail!("upload paused on interrupt; remote .stage preserved (resume with: mh cp --resume {id})");
+            }
+            bail!("upload paused on interrupt; remote .stage preserved");
         }
         let session = if let Some(c) = active_session.take() {
             c
         } else {
-            let delay = RETRY_BACKOFF_MS
-                .get((retry - 1).min(RETRY_BACKOFF_MS.len() - 1))
-                .copied()
-                .unwrap_or(5000);
+            let delay = patient_retry_backoff_ms(
+                stalled_retries.saturating_sub(1),
+                args.wait_online,
+                reconnects as u64,
+            );
             progress.record_reconnect();
             progress.print_notice(&format!(
-                "reconnecting upload session (attempt {retry}/{}) in {delay}ms...",
-                args.max_retries
+                "reconnecting upload session (attempt {stalled_retries}{}) in {delay}ms...",
+                if args.wait_online {
+                    " --wait-online".to_string()
+                } else {
+                    format!("/{}", args.max_retries)
+                }
             ));
             tokio::time::sleep(Duration::from_millis(delay)).await;
             reconnects += 1;
-            let reconnected =
-                match connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(dj) = journal_mutex.lock().await.as_mut() {
-                            let _ = dj.flush_if_dirty_async().await;
-                        }
-                        return Err(e);
+            let reconnected = match connect_sftp_with_retries(
+                connector,
+                if args.wait_online {
+                    1
+                } else {
+                    args.max_retries.saturating_sub(stalled_retries)
+                },
+                true,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) if args.wait_online && !cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
+                    progress.print_notice(&format!("target offline ({e}); waiting to reconnect..."));
+                    stalled_retries = stalled_retries.saturating_add(1);
+                    continue;
+                }
+                Err(e) => {
+                    cancel_watcher.abort();
+                    if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                        let _ = dj.flush_if_dirty_async().await;
                     }
-                };
+                    return Err(e);
+                }
+            };
             Arc::new(reconnected)
         };
         let max_by_handles = session
@@ -2405,6 +2453,7 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         total_resumed += done_r;
 
         if let Some(err) = fatal_err.lock().await.take() {
+            cancel_watcher.abort();
             if let Some(dj) = journal_mutex.lock().await.as_mut() {
                 let _ = dj.flush_if_dirty_async().await;
             }
@@ -2430,7 +2479,14 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
         }
 
         let _ = session.sftp.close_session();
-        if retry >= args.max_retries {
+        // Progress-resetting retry budget: forward progress resets stalled retry counter!
+        if done_b > 0 || done_f > 0 {
+            stalled_retries = 1;
+        } else {
+            stalled_retries = stalled_retries.saturating_add(1);
+        }
+        if !args.wait_online && stalled_retries > args.max_retries {
+            cancel_watcher.abort();
             let job_id = {
                 let mut jg = journal_mutex.lock().await;
                 if let Some(dj) = jg.as_mut() {
@@ -2443,11 +2499,12 @@ pub(crate) async fn run_local_to_remote_with_store<C: SftpConnector>(
             };
             progress.finish();
             if let Some(id) = job_id {
-                bail!("upload interrupted and exceeded max retries (resume with: mh cp --resume {id})");
+                bail!("upload paused after exceeding max retries; remote .stage preserved (resume with: mh cp --resume {id})");
             }
-            bail!("upload interrupted and exceeded max retries");
+            bail!("upload paused after exceeding max retries; remote .stage preserved");
         }
     }
+    cancel_watcher.abort();
 
     let final_session = match active_session.take() {
         Some(s) => s,
@@ -3078,37 +3135,78 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
     let mut total_bytes_transferred = 0u64;
     let mut total_resumed = 0u64;
     let journal_mutex = Arc::new(Mutex::new(debounced_journal));
+    let (dl_cancel_flag, dl_cancel_watcher) = spawn_graceful_cancel_watcher();
+    let mut dl_stalled_retries: usize = 0;
 
-    for retry in 0..=args.max_retries {
+    loop {
         if remaining.is_empty() {
             break;
+        }
+        if dl_cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(s) = active_session.take() {
+                let _ = s.sftp.close_session();
+            }
+            let job_id = {
+                let mut jg = journal_mutex.lock().await;
+                if let Some(dj) = jg.as_mut() {
+                    dj.record_mut().phase = JobPhase::Transferring;
+                    let _ = dj.flush_async().await;
+                    Some(dj.job_id().to_string())
+                } else {
+                    fallback_job_id.clone()
+                }
+            };
+            dl_cancel_watcher.abort();
+            progress.finish();
+            if let Some(id) = job_id {
+                bail!("download paused on interrupt; local .stage preserved (resume with: mh cp --resume {id})");
+            }
+            bail!("download paused on interrupt; local .stage preserved");
         }
         let session = if let Some(c) = active_session.take() {
             c
         } else {
-            let delay = RETRY_BACKOFF_MS
-                .get((retry - 1).min(RETRY_BACKOFF_MS.len() - 1))
-                .copied()
-                .unwrap_or(5000);
+            let delay = patient_retry_backoff_ms(
+                dl_stalled_retries.saturating_sub(1),
+                args.wait_online,
+                reconnects as u64,
+            );
             progress.record_reconnect();
             progress.print_notice(&format!(
-                "reconnecting download session (attempt {retry}/{}) in {delay}ms...",
-                args.max_retries
+                "reconnecting download session (attempt {dl_stalled_retries}{}) in {delay}ms...",
+                if args.wait_online {
+                    " --wait-online".to_string()
+                } else {
+                    format!("/{}", args.max_retries)
+                }
             ));
             tokio::time::sleep(Duration::from_millis(delay)).await;
             reconnects += 1;
-            let reconnected =
-                match connect_sftp_with_retries(connector, args.max_retries.saturating_sub(retry), true)
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(dj) = journal_mutex.lock().await.as_mut() {
-                            let _ = dj.flush_if_dirty_async().await;
-                        }
-                        return Err(e);
+            let reconnected = match connect_sftp_with_retries(
+                connector,
+                if args.wait_online {
+                    1
+                } else {
+                    args.max_retries.saturating_sub(dl_stalled_retries)
+                },
+                true,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) if args.wait_online && !dl_cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
+                    progress.print_notice(&format!("target offline ({e}); waiting to reconnect..."));
+                    dl_stalled_retries = dl_stalled_retries.saturating_add(1);
+                    continue;
+                }
+                Err(e) => {
+                    dl_cancel_watcher.abort();
+                    if let Some(dj) = journal_mutex.lock().await.as_mut() {
+                        let _ = dj.flush_if_dirty_async().await;
                     }
-                };
+                    return Err(e);
+                }
+            };
             Arc::new(reconnected)
         };
         let max_by_handles = session
@@ -3124,8 +3222,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         // - On plain SFTP fallback (or `--compress` / `--bwlimit`), open extra
         //   independent SFTP sessions to work-steal 4 MiB extents.
         let constrained = is_constrained_host();
-        let download_bulk_streams = if remaining.len() == 1 {
+        let download_bulk_streams = if remaining.len() <= 1 {
             args.streams
+        } else if remaining.len() == 2 {
+            match args.streams {
+                StreamsSpec::Auto => StreamsSpec::Fixed(2),
+                StreamsSpec::Fixed(n) => StreamsSpec::Fixed(n.min(2)),
+            }
         } else {
             StreamsSpec::Fixed(1)
         };
@@ -3183,10 +3286,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             let item_clone = planned_items.clone();
             let scope = scope.clone();
             let bw_clone = bw.clone();
+            let worker_cancel = dl_cancel_flag.clone();
 
             workers.push(async move {
                 loop {
-                    if fatal.lock().await.is_some() {
+                    if fatal.lock().await.is_some()
+                        || worker_cancel.load(std::sync::atomic::Ordering::Acquire)
+                    {
                         break;
                     }
                     let idx = { q.lock().await.pop_front() };
@@ -3287,17 +3393,19 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
                                 for extra in extra_sftps.iter() {
                                     sftp_refs.push(&extra.sftp);
                                 }
-                                download_file_over_sessions(
+                                download_file_over_sessions_with_cancel(
                                     &sftp_refs,
                                     &mut st,
                                     Some((&progress, slot)),
+                                    Some(worker_cancel.as_ref()),
                                 )
                                 .await
                             } else {
-                                download_file_over_session(
-                                    &sftp.sftp,
+                                download_file_over_sessions_with_cancel(
+                                    &[&sftp.sftp],
                                     &mut st,
                                     Some((&progress, slot)),
+                                    Some(worker_cancel.as_ref()),
                                 )
                                 .await
                             };
@@ -3370,6 +3478,7 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         total_resumed += done_r;
 
         if let Some(err) = fatal_err.lock().await.take() {
+            dl_cancel_watcher.abort();
             if let Some(dj) = journal_mutex.lock().await.as_mut() {
                 let _ = dj.flush_if_dirty_async().await;
             }
@@ -3398,7 +3507,13 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
         }
 
         let _ = session.sftp.close_session();
-        if retry >= args.max_retries {
+        if done_b > 0 || done_f > 0 {
+            dl_stalled_retries = 1;
+        } else {
+            dl_stalled_retries = dl_stalled_retries.saturating_add(1);
+        }
+        if !args.wait_online && dl_stalled_retries > args.max_retries {
+            dl_cancel_watcher.abort();
             let job_id = {
                 let mut jg = journal_mutex.lock().await;
                 if let Some(dj) = jg.as_mut() {
@@ -3411,11 +3526,12 @@ pub(crate) async fn run_remote_to_local_with_store<C: SftpConnector>(
             };
             progress.finish();
             if let Some(id) = job_id {
-                bail!("download interrupted and exceeded max retries (resume with: mh cp --resume {id})");
+                bail!("download paused after exceeding max retries; local .stage preserved (resume with: mh cp --resume {id})");
             }
-            bail!("download interrupted and exceeded max retries");
+            bail!("download paused after exceeding max retries; local .stage preserved");
         }
     }
+    dl_cancel_watcher.abort();
 
     if let Some(session) = active_session.take() {
         let _ = session.sftp.close_session();

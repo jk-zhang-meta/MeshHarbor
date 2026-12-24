@@ -53,6 +53,7 @@ const POSIX_RENAME_EXT: &str = "posix-rename@openssh.com";
 const STATVFS_EXT: &str = "statvfs@openssh.com";
 const HASH_FILE_EXT: &str = "hash-file@meshharbor.net";
 const HASH_HANDLE_EXT: &str = "hash-handle@meshharbor.net";
+pub(crate) const CHUNK_TREE_EXT: &str = "chunk-tree@meshharbor.net";
 pub(crate) const COMMIT_HANDLE_EXT: &str = "commit-handle@meshharbor.net";
 const WRITE_DEFLATE_EXT: &str = "write-deflate@meshharbor.net";
 const READ_DEFLATE_EXT: &str = "read-deflate@meshharbor.net";
@@ -260,6 +261,12 @@ pub(crate) fn preferred_bulk_ciphers() -> std::borrow::Cow<'static, [russh::ciph
 /// Construct the bulk-transfer `russh::client::Config` (16 MiB window / 65,535
 /// max packet / 128 channel buffer on normal hosts; 2 MiB / 32,768 / 64 on
 /// constrained hosts) while preserving RFC 4253 1 GiB / 1h rekey limits.
+///
+/// **CRITICAL (`russh 0.62.7` pre-auth keepalive livelock)**: `keepalive_interval`
+/// MUST remain `None` here! In `russh 0.62.7`, firing `keepalive_timer` prior to
+/// `EncryptedState::Authenticated` leaves `sent_keepalive == false` and never
+/// resets the `Sleep` future, spinning at 100% CPU forever during slow handshakes.
+/// Keepalives are instead driven strictly **post-auth** via [`PostAuthKeepaliveGuard`].
 pub(crate) fn build_ssh_client_config(constrained: bool) -> russh::client::Config {
     let mut preferred = russh::Preferred::default();
     preferred.cipher = preferred_bulk_ciphers();
@@ -273,13 +280,61 @@ pub(crate) fn build_ssh_client_config(constrained: bool) -> russh::client::Confi
         channel_buffer_size: if constrained { 64 } else { 128 },
         preferred,
         nodelay: true,
-        // Keepalives detect dead peers within ~30s while allowing long
-        // whole-file `hash-file@meshharbor.net` requests (up to 300s)
-        // on slow disks to finish without dropping a live SSH session.
-        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_interval: None,
         keepalive_max: 3,
         inactivity_timeout: Some(Duration::from_secs(330)),
         ..Default::default()
+    }
+}
+
+/// Owns the authenticated `russh::client::Handle` and drives post-auth keepalive
+/// pings every 10s (3 missed replies -> disconnect), avoiding `russh 0.62.7`'s
+/// pre-auth `keepalive_interval` 100% CPU livelock.
+struct PostAuthKeepaliveGuard<H: russh::client::Handler + 'static> {
+    _handle: Arc<russh::client::Handle<H>>,
+    ping_task: tokio::task::JoinHandle<()>,
+}
+
+impl<H: russh::client::Handler + 'static> PostAuthKeepaliveGuard<H> {
+    fn spawn(handle: russh::client::Handle<H>) -> Self {
+        let shared = Arc::new(handle);
+        let task_handle = Arc::clone(&shared);
+        let ping_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut missed: u8 = 0;
+            loop {
+                tick.tick().await;
+                match tokio::time::timeout(Duration::from_secs(10), task_handle.send_ping()).await {
+                    Ok(Ok(())) => missed = 0,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        missed = missed.saturating_add(1);
+                        if missed >= 3 {
+                            let _ = task_handle
+                                .disconnect(
+                                    russh::Disconnect::ConnectionLost,
+                                    "post-auth keepalive timeout",
+                                    "en",
+                                )
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            _handle: shared,
+            ping_task,
+        }
+    }
+}
+
+impl<H: russh::client::Handler + 'static> Drop for PostAuthKeepaliveGuard<H> {
+    fn drop(&mut self) {
+        self.ping_task.abort();
     }
 }
 
@@ -377,6 +432,7 @@ pub struct SftpClient {
     pub(crate) has_fsync: bool,
     pub(crate) has_hash_file: bool,
     pub(crate) has_hash_handle: bool,
+    pub(crate) has_chunk_tree: bool,
     pub(crate) has_commit_handle: bool,
     pub(crate) has_statvfs: bool,
     pub(crate) has_write_deflate: bool,
@@ -390,9 +446,9 @@ pub struct SftpClient {
     pub(crate) expected_peer_kwg_ip: Option<std::net::IpAddr>,
     pub(crate) bulk_v3_max_lanes: Option<u8>,
     pub(crate) bulk_v3_session_ref: Option<String>,
-    pub(crate) bulk_disabled: Arc<AtomicBool>,
-    pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
-    pub(crate) bulk_v3_disabled: Arc<AtomicBool>,
+    pub(crate) bulk_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    pub(crate) bulk_v2_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    pub(crate) bulk_v3_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
     pub(crate) max_read_len: usize,
     pub(crate) max_write_len: usize,
     pub(crate) max_open_handles: Option<u64>,
@@ -423,6 +479,10 @@ impl SftpClient {
         let has_hash_handle = version
             .extensions
             .get(HASH_HANDLE_EXT)
+            .is_some_and(|v| v == "1");
+        let has_chunk_tree = version
+            .extensions
+            .get(CHUNK_TREE_EXT)
             .is_some_and(|v| v == "1");
         let has_commit_handle = version
             .extensions
@@ -483,6 +543,7 @@ impl SftpClient {
             has_fsync,
             has_hash_file,
             has_hash_handle,
+            has_chunk_tree,
             has_commit_handle,
             has_statvfs,
             has_write_deflate,
@@ -496,9 +557,9 @@ impl SftpClient {
             expected_peer_kwg_ip: None,
             bulk_v3_max_lanes: None,
             bulk_v3_session_ref: None,
-            bulk_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v3_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
             max_read_len,
             max_write_len,
             max_open_handles,
@@ -990,6 +1051,65 @@ impl SftpClient {
             || self.can_use_bulk_channel_v1()
     }
 
+    pub(crate) async fn chunk_tree_file(
+        &self,
+        path: &str,
+        chunk_size: u32,
+        max_len: u64,
+    ) -> std::result::Result<Vec<[u8; 32]>, SftpError> {
+        if !self.has_chunk_tree {
+            return Err(SftpError::Status(russh_sftp::protocol::Status {
+                id: 0,
+                status_code: StatusCode::OpUnsupported,
+                error_message: "chunk-tree not advertised".into(),
+                language_tag: "en-US".into(),
+            }));
+        }
+        let path_bytes = path.as_bytes();
+        let path_len = u32::try_from(path_bytes.len())
+            .map_err(|_| SftpError::UnexpectedBehavior("chunk-tree path exceeds u32".into()))?;
+        let mut req = Vec::with_capacity(4 + path_bytes.len() + 12);
+        req.extend_from_slice(&path_len.to_be_bytes());
+        req.extend_from_slice(path_bytes);
+        req.extend_from_slice(&chunk_size.to_be_bytes());
+        req.extend_from_slice(&max_len.to_be_bytes());
+        let timeout_secs = self.op_timeout_secs.max(120);
+        match self
+            .run_with_timeout(timeout_secs, self.raw.extended(CHUNK_TREE_EXT, req))
+            .await?
+        {
+            Packet::ExtendedReply(reply) => {
+                if reply.data.len() < 8 {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "short {CHUNK_TREE_EXT} reply ({} bytes)",
+                        reply.data.len()
+                    )));
+                }
+                let count = u32::from_be_bytes(reply.data[4..8].try_into().unwrap()) as usize;
+                let expected_bytes = 8usize
+                    .checked_add(count.saturating_mul(32))
+                    .ok_or_else(|| SftpError::UnexpectedBehavior("chunk-tree overflow".into()))?;
+                if reply.data.len() != expected_bytes {
+                    return Err(SftpError::UnexpectedBehavior(format!(
+                        "malformed {CHUNK_TREE_EXT} reply: expected {expected_bytes} bytes, got {}",
+                        reply.data.len()
+                    )));
+                }
+                let mut hashes = Vec::with_capacity(count);
+                for chunk in reply.data[8..].chunks_exact(32) {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(chunk);
+                    hashes.push(h);
+                }
+                Ok(hashes)
+            }
+            Packet::Status(s) => Err(SftpError::Status(s)),
+            other => Err(SftpError::UnexpectedBehavior(format!(
+                "unexpected reply to {CHUNK_TREE_EXT}: {other:?}"
+            ))),
+        }
+    }
+
     pub(crate) async fn arm_bulk_channel_v3(
         &self,
         req: &cp::bulk_v3_wire::BulkV3ArmRequest,
@@ -1247,12 +1367,18 @@ impl ConnectedSftp {
         self
     }
 
-    pub(crate) fn with_bulk_disabled(mut self, flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_bulk_disabled(
+        mut self,
+        flag: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    ) -> Self {
         self.sftp.bulk_disabled = flag;
         self
     }
 
-    pub(crate) fn with_bulk_v2_disabled(mut self, flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_bulk_v2_disabled(
+        mut self,
+        flag: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    ) -> Self {
         self.sftp.bulk_v2_disabled = flag;
         self
     }
@@ -1262,7 +1388,7 @@ impl ConnectedSftp {
         allowed: bool,
         max_lanes: Option<u8>,
         session_ref: Option<String>,
-        disabled_flag: Arc<AtomicBool>,
+        disabled_flag: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
     ) -> Self {
         if allowed && session_ref.is_some() {
             self.sftp.bulk_v3_max_lanes = max_lanes;
@@ -1376,15 +1502,15 @@ pub(crate) struct MeshHarborSftpConnector {
     pinned_node: Option<String>,
     /// Pinned SSH host public key across every reconnect attempt.
     pinned_host_key: Option<PublicKey>,
-    /// Shared session-scoped circuit breaker toggled if direct kernel-overlay
-    /// bulk TCP dials fail (e.g., strict host firewall), avoiding repeat timeouts.
-    bulk_disabled: Arc<AtomicBool>,
-    /// Independent circuit breaker for kernel WireGuard fast-lane (`bulk-channel-v2`,
-    /// `100.126.x.y`) so a v2 failure falls back cleanly to v1 (`100.65.x.y`).
-    bulk_v2_disabled: Arc<AtomicBool>,
-    /// Independent circuit breaker for HarborFabric split-TCP trunk (`bulk-channel-v3`)
-    /// toggled ONLY on authorized transport-unavailability errors.
-    bulk_v3_disabled: Arc<AtomicBool>,
+    /// Shared TTL-decaying session-scoped circuit breaker toggled if direct kernel-overlay
+    /// bulk TCP dials fail (e.g., strict host firewall), automatically probing recovery after cooldown.
+    bulk_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    /// Independent TTL-decaying circuit breaker for kernel WireGuard fast-lane (`bulk-channel-v2`,
+    /// `100.126.x.y`) so a v2 failure falls back cleanly to v1 (`100.65.x.y`) and probes recovery later.
+    bulk_v2_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+    /// Independent TTL-decaying circuit breaker for HarborFabric split-TCP trunk (`bulk-channel-v3`)
+    /// toggled ONLY on authorized transport-unavailability errors and auto-healing after cooldown.
+    bulk_v3_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
 }
 
 impl MeshHarborSftpConnector {
@@ -1394,9 +1520,9 @@ impl MeshHarborSftpConnector {
             session_secs,
             pinned_node: None,
             pinned_host_key: None,
-            bulk_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v3_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
         }
     }
 
@@ -1418,9 +1544,9 @@ impl MeshHarborSftpConnector {
             session_secs,
             pinned_node,
             pinned_host_key,
-            bulk_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
-            bulk_v3_disabled: Arc::new(AtomicBool::new(false)),
+            bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+            bulk_v3_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
         })
     }
 
@@ -1433,9 +1559,9 @@ impl MeshHarborSftpConnector {
         grant_bulk_v3: (bool, Option<u8>, Option<String>),
         key: PrivateKey,
         expected_host_key: PublicKey,
-        bulk_disabled: Arc<AtomicBool>,
-        bulk_v2_disabled: Arc<AtomicBool>,
-        bulk_v3_disabled: Arc<AtomicBool>,
+        bulk_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+        bulk_v2_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+        bulk_v3_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
     ) -> std::result::Result<ConnectedSftp, ConnectFailure> {
         let mismatch = Arc::new(AtomicBool::new(false));
         let peer_overlay_ip = if socks_port.is_none() {
@@ -1541,7 +1667,7 @@ impl MeshHarborSftpConnector {
                     })?
             };
 
-            Ok(ConnectedSftp::new(sftp, Some(Box::new(handle)))
+            Ok(ConnectedSftp::new(sftp, Some(Box::new(PostAuthKeepaliveGuard::spawn(handle))))
                 .with_peer_overlay_ip(peer_overlay_ip)
                 .with_local_kwg_endpoint(local_kwg_endpoint)
                 .with_bulk_disabled(bulk_disabled)
@@ -1879,18 +2005,51 @@ pub(crate) fn generate_run_id() -> String {
 pub(crate) fn remote_join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir == "." {
         name.to_string()
-    } else if dir.ends_with('/') {
+    } else if dir.ends_with('/') || dir.ends_with('\\') {
         format!("{dir}{name}")
+    } else if dir.contains('\\') && !dir.contains('/') {
+        format!("{dir}\\{name}")
     } else {
         format!("{dir}/{name}")
     }
 }
 
+/// Split a remote path (Unix `/` or Windows `\`, including drive roots `C:\file.bin`
+/// and mixed separators) into `(parent, leaf_name)`.
 pub(crate) fn remote_parent_and_name(path: &str) -> (&str, &str) {
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rsplit_once('/') {
-        Some(("", name)) => ("/", name),
-        Some((parent, name)) => (parent, name),
+    // Preserve bare root `/` or Windows drive root `C:\` / `C:/`.
+    let trimmed = if path == "/" {
+        return ("/", "");
+    } else if path.len() == 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+        && matches!(path.as_bytes()[2], b'/' | b'\\')
+    {
+        return (path, "");
+    } else {
+        path.trim_end_matches(['/', '\\'])
+    };
+    if trimmed.is_empty() {
+        return (if path.starts_with('/') { "/" } else { "" }, "");
+    }
+    match trimmed.rfind(['/', '\\']) {
+        Some(0) => {
+            let sep = &trimmed[..1];
+            (sep, &trimmed[1..])
+        }
+        Some(idx) => {
+            let parent = &trimmed[..idx];
+            let name = &trimmed[idx + 1..];
+            // Windows drive root (`C:\file.bin` -> parent `"C:\\"`, name `"file.bin"`).
+            if parent.len() == 2
+                && parent.as_bytes()[0].is_ascii_alphabetic()
+                && parent.as_bytes()[1] == b':'
+            {
+                (&trimmed[..=idx], name)
+            } else {
+                (parent, name)
+            }
+        }
         None => ("", trimmed),
     }
 }
@@ -3252,8 +3411,13 @@ fn hash_open_file_prefix(
 
 /// Compute SHA-256 of `[offset, offset+len)` on the remote SFTP server.
 /// Uses the 1-RTT `hash-file@meshharbor.net` extension with a per-call timeout
-/// (never mutating shared SFTP session timeout state), falling back seamlessly to
-/// pipelined streaming SFTP reads on `OpUnsupported` OR `Timeout`.
+/// (never mutating shared SFTP session timeout state), falling back to pipelined
+/// streaming SFTP reads ONLY on `StatusCode::OpUnsupported` (legacy servers).
+///
+/// **CRITICAL**: NEVER fall back from `SftpError::Timeout` to re-downloading the
+/// entire file over SFTP! Propagate `Timeout` as a transient error so callers can
+/// retry or use 4 MiB BLAKE3 `chunk-tree@meshharbor.net` verification without
+/// wiping/re-downloading a 99%-complete file.
 pub(crate) async fn hash_remote_range(
     sftp: &SftpClient,
     path: &str,
@@ -3264,7 +3428,6 @@ pub(crate) async fn hash_remote_range(
         match sftp.hash_file(path, offset, len).await {
             Ok(hex_sha) => return Ok(hex_sha),
             Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {}
-            Err(SftpError::Timeout) => {}
             Err(e) => return Err(e),
         }
     }
@@ -3373,6 +3536,28 @@ pub async fn upload_with_connector<C: SftpConnector>(
     quiet: bool,
     backoff_ms: &[u64],
 ) -> Result<CpOutcome> {
+    let ledger = cp::ledger::open_default_cp_ledger().ok();
+    upload_with_connector_and_ledger(
+        connector,
+        local_src,
+        remote_dst_raw,
+        max_retries,
+        quiet,
+        backoff_ms,
+        ledger.as_ref(),
+    )
+    .await
+}
+
+pub(crate) async fn upload_with_connector_and_ledger<C: SftpConnector>(
+    connector: &mut C,
+    local_src: &Path,
+    remote_dst_raw: &str,
+    max_retries: usize,
+    quiet: bool,
+    backoff_ms: &[u64],
+    ledger: Option<&meshharbor_node_core::transfer_v2::TransferLedger>,
+) -> Result<CpOutcome> {
     let local_meta = tokio::fs::metadata(local_src)
         .await
         .with_context(|| format!("stat local source {}", local_src.display()))?;
@@ -3399,8 +3584,28 @@ pub async fn upload_with_connector<C: SftpConnector>(
         .ok_or_else(|| anyhow!("local path {} has no file name", local_src.display()))?
         .to_string();
 
+    let mtime_ns = initial_mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let src_canonical = local_src.to_string_lossy().to_string();
+    let src_fingerprint = cp::ledger::compute_src_fingerprint(&src_canonical, total_size, mtime_ns);
+    let scope_for_lookup = connector.target_scope().to_string();
+    let lookup_key = cp::ledger::build_lookup_key(
+        meshharbor_node_core::transfer_v2::TransferDirection::Upload,
+        &scope_for_lookup,
+        "default",
+        src_fingerprint.clone(),
+        remote_dst_raw,
+    );
+    let resumed_record = ledger.and_then(|l| l.find_resumable(&lookup_key).ok().flatten());
+    let transfer_id = resumed_record
+        .as_ref()
+        .map(|r| r.transfer_id)
+        .unwrap_or_else(meshharbor_node_core::transfer_v2::TransferId::generate);
+
     let mut state = UploadFileState {
-        scope: String::new(),
+        scope: scope_for_lookup.clone(),
         run_id: generate_run_id(),
         local_src: local_src.to_path_buf(),
         local_name,
@@ -3416,11 +3621,16 @@ pub async fn upload_with_connector<C: SftpConnector>(
         bw: None,
         remote_dst_raw: remote_dst_raw.to_string(),
         initial_resumed_from: None,
-        active_remote_part: None,
+        active_remote_part: resumed_record.as_ref().and_then(|r| r.stage_path.clone()),
         active_remote_uid: None,
-        known_contiguous_offset: None,
+        known_contiguous_offset: resumed_record
+            .as_ref()
+            .filter(|r| r.bytes_completed > 0)
+            .map(|r| r.bytes_completed),
         computed_sha256: None,
-        resumed_from_journal: false,
+        resumed_from_journal: resumed_record
+            .as_ref()
+            .is_some_and(|r| r.stage_path.is_some()),
     };
 
     let mut reconnects = 0usize;
@@ -3448,7 +3658,28 @@ pub async fn upload_with_connector<C: SftpConnector>(
             Err(ConnectFailure::Fatal(e)) => return Err(e),
             Err(ConnectFailure::Transient(e)) => {
                 if attempt >= max_retries {
-                    return Err(e.context("upload failed after maximum reconnect attempts"));
+                    if let Some(ref l) = ledger {
+                        let _ = cp::ledger::persist_paused_transfer(
+                            l,
+                            transfer_id,
+                            meshharbor_node_core::transfer_v2::TransferDirection::Upload,
+                            &scope_for_lookup,
+                            "default",
+                            &src_canonical,
+                            &src_fingerprint,
+                            remote_dst_raw,
+                            state.active_remote_part.clone(),
+                            total_size,
+                            [0u8; 32],
+                            Vec::new(),
+                            state.known_contiguous_offset.unwrap_or(0),
+                            Some(e.to_string()),
+                        );
+                    }
+                    return Err(e.context(format!(
+                        "upload paused after maximum reconnect attempts (resume with: mh cp resume {})",
+                        transfer_id.short_hex()
+                    )));
                 }
                 continue;
             }
@@ -3458,6 +3689,9 @@ pub async fn upload_with_connector<C: SftpConnector>(
         match upload_file_over_session(&conn.sftp, &mut state, None).await {
             Ok((bytes, sha256_hex)) => {
                 let _ = conn.sftp.close_session();
+                if let Some(ref l) = ledger {
+                    let _ = cp::ledger::mark_transfer_committed(l, &transfer_id, bytes);
+                }
                 emit_progress(quiet, "upload", bytes, bytes, started);
                 return Ok(CpOutcome {
                     bytes,
@@ -3476,18 +3710,31 @@ pub async fn upload_with_connector<C: SftpConnector>(
             Err(TransferAttemptErr::Transient(e)) => {
                 let _ = conn.sftp.close_session();
                 if attempt >= max_retries {
-                    if let Some(ref part) = state.active_remote_part
-                        && let Ok(clean_conn) = connector.connect().await
-                    {
-                        safe_cleanup_remote_stage(
-                            &clean_conn.sftp,
-                            part,
-                            state.active_remote_uid,
-                        )
-                        .await;
-                        let _ = clean_conn.sftp.close_session();
+                    // NEVER delete remote `.stage` on retry exhaustion! Persist `Paused`
+                    // state in Client A's `TransferLedger` so repeat `mh cp` or
+                    // `mh cp resume <id>` continues directly from the preserved `.stage`.
+                    if let Some(ref l) = ledger {
+                        let _ = cp::ledger::persist_paused_transfer(
+                            l,
+                            transfer_id,
+                            meshharbor_node_core::transfer_v2::TransferDirection::Upload,
+                            &state.scope,
+                            "default",
+                            &src_canonical,
+                            &src_fingerprint,
+                            remote_dst_raw,
+                            state.active_remote_part.clone(),
+                            total_size,
+                            [0u8; 32],
+                            Vec::new(),
+                            state.known_contiguous_offset.unwrap_or(0),
+                            Some(e.to_string()),
+                        );
                     }
-                    return Err(e.context("upload interrupted and exceeded max retries"));
+                    return Err(e.context(format!(
+                        "upload paused after exceeding max retries; remote .stage preserved (resume with: mh cp resume {})",
+                        transfer_id.short_hex()
+                    )));
                 }
             }
         }
@@ -3822,16 +4069,29 @@ where
     // NEVER reopen or truncate an existing `data.part` by pathname because a
     // peer could have swapped in another transfer's stage under the same UID!
     // Rotate to a fresh exclusive `run_id` instead.
-    if state.active_remote_part.is_some() {
+    // On cross-process resume (`resumed_from_journal == true`), `active_remote_uid`
+    // starts `None` until we inspect the private `0700` staging directory's UID.
+    if let Some(ref existing_part) = state.active_remote_part {
+        let mut expected_uid = state.active_remote_uid;
+        if expected_uid.is_none() && state.resumed_from_journal {
+            let (existing_stage_dir, _) = remote_parent_and_name(existing_part);
+            if let Ok(dmeta) = sftp.lstat(existing_stage_dir).await
+                && is_remote_private_dir(&dmeta, None)
+            {
+                expected_uid = dmeta.uid;
+            }
+        }
         let still_swap_safe = sftp
             .lstat(&canon_parent)
             .await
             .ok()
-            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, state.active_remote_uid));
+            .is_some_and(|pm| is_remote_parent_swap_safe(&pm, expected_uid));
         if !still_swap_safe {
             state.run_id = generate_run_id();
             state.active_remote_part = None;
             state.known_contiguous_offset = None;
+        } else if state.active_remote_uid.is_none() {
+            state.active_remote_uid = expected_uid;
         }
     }
 
@@ -4067,8 +4327,52 @@ where
                 return Err(e);
             }
 
-            let rlen = target_rlen;
+            let mut rlen = target_rlen;
             let mut valid_resume = false;
+            if rlen > 0 && rlen <= total_size {
+                // Fast-path 4 MiB BLAKE3 chunk-tree verification when peer advertises
+                // `chunk-tree@meshharbor.net` (avoids slow single-hash O(N) timeouts and
+                // pinpoints the exact largest verified chunk prefix if any tail diverged).
+                if sftp.has_chunk_tree
+                    && parent_swap_safe
+                    && rlen >= meshharbor_node_core::transfer_v2::TRANSFER_CHUNK_SIZE as u64
+                    && let Ok(remote_chunks) = sftp
+                        .chunk_tree_file(
+                            &remote_part,
+                            meshharbor_node_core::transfer_v2::TRANSFER_CHUNK_SIZE as u32,
+                            rlen,
+                        )
+                        .await
+                {
+                    let local_path_for_tree = state.local_src.clone();
+                    if let Ok(Ok(local_manifest)) = tokio::task::spawn_blocking(move || {
+                        cp::ledger::compute_local_chunk_tree(&local_path_for_tree, false)
+                    })
+                    .await
+                    {
+                        let (_bm, chunk_contiguous) =
+                            cp::ledger::diff_chunk_tree_hashes(&local_manifest, &remote_chunks);
+                        let verified_prefix = chunk_contiguous.min(rlen);
+                        if verified_prefix < rlen {
+                            // Truncate back to the exact verified 4 MiB chunk boundary rather
+                            // than throwing away the whole file!
+                            if truncate_verified_remote_handle(
+                                sftp,
+                                &h,
+                                &remote_part,
+                                state.active_remote_uid,
+                                verified_prefix,
+                                "truncate diverged remote tail to verified BLAKE3 chunk boundary",
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                rlen = verified_prefix;
+                            }
+                        }
+                    }
+                }
+            }
             if rlen > 0 && rlen <= total_size {
                 let remote_prefix_sha = match hash_verified_remote_handle_or_path(
                     sftp,
@@ -5360,18 +5664,28 @@ pub async fn download_with_connector_opts<C: SftpConnector>(
     bail!("download exceeded max retries")
 }
 
+#[cfg(test)]
 pub(crate) async fn download_file_over_session(
     sftp: &SftpClient,
     state: &mut DownloadFileState,
     progress: Option<(&cp::progress::ProgressTracker, usize)>,
 ) -> std::result::Result<(u64, String), TransferAttemptErr> {
-    download_file_over_sessions(&[sftp], state, progress).await
+    download_file_over_sessions_with_cancel(&[sftp], state, progress, None).await
 }
 
 pub(crate) async fn download_file_over_sessions(
     sftps: &[&SftpClient],
     state: &mut DownloadFileState,
     progress: Option<(&cp::progress::ProgressTracker, usize)>,
+) -> std::result::Result<(u64, String), TransferAttemptErr> {
+    download_file_over_sessions_with_cancel(sftps, state, progress, None).await
+}
+
+pub(crate) async fn download_file_over_sessions_with_cancel(
+    sftps: &[&SftpClient],
+    state: &mut DownloadFileState,
+    progress: Option<(&cp::progress::ProgressTracker, usize)>,
+    cancel: Option<&AtomicBool>,
 ) -> std::result::Result<(u64, String), TransferAttemptErr> {
     const PART_LEAF: &str = "data.part";
     const META_LEAF: &str = "data.part.meta";
@@ -5612,7 +5926,7 @@ pub(crate) async fn download_file_over_sessions(
             state.bw.as_ref(),
             progress,
             cp::pipeline::CheckpointPolicy::default(),
-            None,
+            cancel,
             checkpoint_fn,
         )
         .await;
@@ -5652,7 +5966,7 @@ pub(crate) async fn download_file_over_sessions(
             state.bw.as_ref(),
             progress,
             cp::pipeline::CheckpointPolicy::default(),
-            None,
+            cancel,
             &mut checkpoint_fn,
         )
         .await
@@ -5671,7 +5985,7 @@ pub(crate) async fn download_file_over_sessions(
                     state.bw.as_ref(),
                     progress,
                     cp::pipeline::CheckpointPolicy::default(),
-                    None,
+                    cancel,
                     checkpoint_fn,
                 )
                 .await
@@ -7082,8 +7396,8 @@ pub(crate) mod tests {
         pub(crate) on_hash_file: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
         #[allow(clippy::type_complexity)]
         pub(crate) on_fstat: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
-        pub(crate) bulk_disabled: Arc<AtomicBool>,
-        pub(crate) bulk_v2_disabled: Arc<AtomicBool>,
+        pub(crate) bulk_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
+        pub(crate) bulk_v2_disabled: Arc<cp::carrier_breaker::CarrierCircuitBreaker>,
         pub(crate) connect_delay_ms: u64,
         pub(crate) limits_override: Option<(u64, u64)>,
         pub(crate) statvfs_override: Option<(u64, u64, u64)>,
@@ -7132,8 +7446,8 @@ pub(crate) mod tests {
                 on_bulk_done: None,
                 on_hash_file: None,
                 on_fstat: None,
-                bulk_disabled: Arc::new(AtomicBool::new(false)),
-                bulk_v2_disabled: Arc::new(AtomicBool::new(false)),
+                bulk_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
+                bulk_v2_disabled: Arc::new(cp::carrier_breaker::CarrierCircuitBreaker::new()),
                 connect_delay_ms: 0,
                 limits_override: None,
                 statvfs_override: None,
@@ -12011,5 +12325,127 @@ pub(crate) mod tests {
             "commit_local_atomic_with_intent MUST refuse to overwrite concurrently modified destination"
         );
         assert_eq!(std::fs::read(&dst).unwrap(), b"concurrent-third-party-write");
+    }
+
+    #[test]
+    fn ssh_client_config_disables_pre_auth_keepalive_livelock() {
+        assert!(
+            build_ssh_client_config(false).keepalive_interval.is_none(),
+            "russh 0.62.7 pre-auth keepalive_interval MUST be None on normal hosts"
+        );
+        assert!(
+            build_ssh_client_config(true).keepalive_interval.is_none(),
+            "russh 0.62.7 pre-auth keepalive_interval MUST be None on constrained hosts"
+        );
+    }
+
+    #[test]
+    fn remote_parent_and_name_handles_unix_and_windows_paths() {
+        assert_eq!(remote_parent_and_name("/tmp/foo.bin"), ("/tmp", "foo.bin"));
+        assert_eq!(remote_parent_and_name("/foo.bin"), ("/", "foo.bin"));
+        assert_eq!(remote_parent_and_name("foo.bin"), ("", "foo.bin"));
+        assert_eq!(
+            remote_parent_and_name(r"C:\Users\alice\data.bin"),
+            (r"C:\Users\alice", "data.bin")
+        );
+        assert_eq!(
+            remote_parent_and_name(r"C:\data.bin"),
+            (r"C:\", "data.bin")
+        );
+        assert_eq!(
+            remote_parent_and_name(r"C:\Users\alice\sub\"),
+            (r"C:\Users\alice", "sub")
+        );
+        assert_eq!(remote_join(r"C:\", "data.bin"), r"C:\data.bin");
+        assert_eq!(remote_join(r"C:\Users\alice", "data.bin"), r"C:\Users\alice\data.bin");
+    }
+
+    #[tokio::test]
+    async fn upload_retry_exhaustion_preserves_remote_stage_and_auto_resumes_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote");
+        tokio::fs::create_dir_all(&remote_root).await.unwrap();
+        let ledger =
+            meshharbor_node_core::transfer_v2::TransferLedger::open(tmp.path().join("ledger"))
+                .unwrap();
+
+        let payload = make_pattern_bytes(384 * 1024, 0x7D);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let local_src = tmp.path().join("big.bin");
+        tokio::fs::write(&local_src, &payload).await.unwrap();
+
+        // Run 1: drop mid-upload with max_retries = 0 -> MUST NOT delete remote `.stage`,
+        // MUST persist `TransferState::Paused` in the ledger!
+        let mut conn1 = FaultySftpConnector::new(remote_root.clone(), vec![Some(140 * 1024)]);
+        conn1.advertise_handle_ops = true;
+        let err = upload_with_connector_and_ledger(
+            &mut conn1,
+            &local_src,
+            "/big.bin",
+            0,
+            true,
+            &[0],
+            Some(&ledger),
+        )
+        .await
+        .expect_err("attempt 1 must pause on retry exhaustion");
+        assert!(
+            err.to_string().contains("preserved"),
+            "error should report preserved stage: {err}"
+        );
+
+        let paused = ledger.list_transfers(false).unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(
+            paused[0].state,
+            meshharbor_node_core::transfer_v2::TransferState::Paused
+        );
+        let stage_part = paused[0]
+            .stage_path
+            .as_ref()
+            .expect("stage_path must be persisted");
+        let local_stage_file = remote_root.join(stage_part.trim_start_matches('/'));
+        assert!(
+            local_stage_file.exists(),
+            "remote .stage/data.part MUST be preserved on retry exhaustion!"
+        );
+        assert!(
+            std::fs::metadata(&local_stage_file).unwrap().len() > 0,
+            "preserved stage must contain uploaded bytes"
+        );
+
+        // Run 2: repeat exact same upload -> auto-resumes from preserved `.stage` and commits!
+        let mut conn2 = FaultySftpConnector::new(remote_root.clone(), vec![None]);
+        conn2.advertise_handle_ops = true;
+        let out = upload_with_connector_and_ledger(
+            &mut conn2,
+            &local_src,
+            "/big.bin",
+            0,
+            true,
+            &[0],
+            Some(&ledger),
+        )
+        .await
+        .expect("run 2 must auto-resume from preserved stage");
+        assert!(
+            out.resumed_from > 0,
+            "repeat upload MUST resume from preserved bytes (got resumed_from={})",
+            out.resumed_from
+        );
+        assert_eq!(out.bytes, payload.len() as u64);
+        assert_eq!(out.sha256_hex, expected_sha);
+        assert_eq!(
+            tokio::fs::read(remote_root.join("big.bin")).await.unwrap(),
+            payload
+        );
+        assert_eq!(
+            ledger
+                .get_transfer(&paused[0].transfer_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            meshharbor_node_core::transfer_v2::TransferState::Committed
+        );
     }
 }

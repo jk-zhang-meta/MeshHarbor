@@ -25,7 +25,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshharbor_remote_control::net_inventory::L4;
@@ -35,7 +36,15 @@ use meshharbor_remote_control::signaling::{
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+
+/// Default reconnect grace during which active managed forwards and owned
+/// `nftables` rules are preserved across transient control-WS blips.
+pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(300);
+
+/// Optional operator override (in seconds) for managed-forward WS disconnect
+/// grace (`MESHHARBORD_MANAGED_FORWARD_DISCONNECT_GRACE_SECS`).
+pub const ENV_DISCONNECT_GRACE_SECS: &str = "MANAGED_FORWARD_DISCONNECT_GRACE_SECS";
 
 /// Concurrent TCP connections per forward.
 pub const MAX_TCP_CONNS: usize = 256;
@@ -240,11 +249,72 @@ impl Forwarders {
         out
     }
 
-    /// Stop everything (connection teardown).
+    /// Retry previously failed binds (e.g. after a `netwatch` Major network
+    /// change brings up a bind IP or clears a transient port race) without
+    /// restarting any already-listening forwards.
+    pub async fn retry_failed(&mut self, desired: &[Assignment]) -> Vec<Status> {
+        if self.failed.is_empty() {
+            return Vec::new();
+        }
+        let mut updated = Vec::new();
+        for a in desired {
+            let Some((rev, _)) = self.failed.get(&a.id) else {
+                continue;
+            };
+            if *rev != a.revision {
+                continue;
+            }
+            self.starts += 1;
+            match start(a.clone(), self.overlay.clone()).await {
+                Ok(task) => {
+                    self.failed.remove(&a.id);
+                    self.running.insert(
+                        a.id.clone(),
+                        Running {
+                            revision: a.revision,
+                            task,
+                        },
+                    );
+                    info!(
+                        forward = %a.id,
+                        bind = %a.bind,
+                        "managed forward: previously failed bind succeeded on retry"
+                    );
+                    updated.push(Status {
+                        id: a.id.clone(),
+                        revision: a.revision,
+                        state: State::Listening,
+                    });
+                }
+                Err(e) => {
+                    self.failed.insert(a.id.clone(), (a.revision, e.clone()));
+                    updated.push(Status {
+                        id: a.id.clone(),
+                        revision: a.revision,
+                        state: State::Failed(e),
+                    });
+                }
+            }
+        }
+        updated
+    }
+
+    /// Number of listener starts executed across this instance's lifetime.
+    pub fn starts(&self) -> u64 {
+        self.starts
+    }
+
+    /// Number of currently running userspace listeners.
+    pub fn active_count(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Stop everything (explicit revocation, empty desired set, or daemon shutdown).
     pub fn stop_all(&mut self) {
         for (_, r) in self.running.drain() {
             r.task.abort();
         }
+        self.failed.clear();
     }
 }
 
@@ -397,159 +467,451 @@ fn wire(s: Status) -> ManagedForwardStatusWire {
 
 /// What the connection hands its runner.
 pub enum Cmd {
-    /// `rc:forward.set`: the whole desired set.
+    /// `rc:forward.set`: the whole desired set (reconciled diff-only).
     Set(Vec<ManagedForwardAssignment>),
     /// `rc:forward.confirm`: keep that nft change.
     Confirm(u64),
+    /// Explicit server revocation: immediately tear down all managed forwards
+    /// and owned `nftables` rules.
+    Revoke,
+    /// Daemon shutdown: immediately tear down all managed forwards and owned
+    /// `nftables` rules and exit the supervisor loop.
+    Shutdown,
 }
 
-/// This connection's forward runner: send it each `rc:forward.set`; it
-/// reconciles and answers `rc:forward.status` on `outbound`. When the
-/// connection ends its sender drops, the runner exits, and every forward
-/// stops: a device the server can no longer reach (revoked, removed) keeps
-/// no listener or nft rule it was given. `native` lets this connection run
-/// the nft backend (the primary enrollment: the table is host-wide).
+enum SupervisorEvent {
+    Attach {
+        conn_id: u64,
+        outbound: mpsc::Sender<ClientMsg>,
+        overlay: Option<Arc<dyn OverlayDial>>,
+    },
+    Detach {
+        conn_id: u64,
+    },
+    Cmd {
+        conn_id: u64,
+        cmd: Cmd,
+    },
+    Shutdown,
+}
+
+fn configured_disconnect_grace() -> Duration {
+    tunnel_core::env::node_env(ENV_DISCONNECT_GRACE_SECS)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_DISCONNECT_GRACE)
+}
+
+/// Daemon-level managed-forward supervisor decoupled from individual control-WS
+/// connection lifetimes.
+///
+/// Transient control-WS disconnects preserve all last-known-good userspace
+/// forwards and Linux `nftables` rules for up to `disconnect_grace`. When the
+/// control WS reconnects, [`Self::attach_connection`] swaps in the new
+/// outbound channel and subsequent `rc:forward.set` snapshots reconcile
+/// diff-only without disrupting live listeners or flows. Forwards are torn
+/// down only on explicit server removal (`Set(vec![])`), explicit revocation
+/// (`Cmd::Revoke`), two-factor activation (FR-129), grace expiry, or daemon
+/// shutdown (`Self::shutdown`).
+#[derive(Clone)]
+pub struct ManagedForwardSupervisor {
+    tx: mpsc::Sender<SupervisorEvent>,
+    next_conn_id: Arc<AtomicU64>,
+    starts_counter: Arc<AtomicU64>,
+    active_counter: Arc<AtomicU64>,
+}
+
+impl ManagedForwardSupervisor {
+    /// Spawn a persistent supervisor with an explicit reconnect grace and
+    /// optional Linux `nft` backend enablement.
+    pub fn spawn_with_config(
+        native: bool,
+        disconnect_grace: Duration,
+        tick_interval: Duration,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<SupervisorEvent>(32);
+        let starts_counter = Arc::new(AtomicU64::new(0));
+        let active_counter = Arc::new(AtomicU64::new(0));
+        let starts_task = Arc::clone(&starts_counter);
+        let active_task = Arc::clone(&active_counter);
+
+        tokio::spawn(async move {
+            let mut forwarders = Forwarders::with_overlay(None);
+            #[cfg(target_os = "linux")]
+            let mut nft = (native && crate::managed_forward_nft::available())
+                .then(crate::managed_forward_nft::NftBackend::system);
+            #[cfg(not(target_os = "linux"))]
+            let _ = native;
+
+            // Only clean up an orphaned nft table once on daemon startup — never
+            // on subsequent control-WS reconnects!
+            #[cfg(target_os = "linux")]
+            if let Some(b) = nft.as_mut()
+                && let Err(e) = b.clear().await
+            {
+                warn!(%e, "managed forward: could not clear stale nft table at daemon boot");
+            }
+
+            #[cfg(target_os = "linux")]
+            let mut native_set: Vec<crate::managed_forward_nft::NatForward> = Vec::new();
+            let mut last_user_want: Vec<Assignment> = Vec::new();
+            let mut active_conn: Option<(u64, mpsc::Sender<ClientMsg>)> = None;
+            let mut disconnected_since: Option<Instant> = None;
+            let mut running = false;
+
+            let mut tick = tokio::time::interval(tick_interval.max(Duration::from_millis(10)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut net_rx = crate::tunnel::netwatch::subscribe();
+
+            loop {
+                let ev = tokio::select! {
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                    _summary = crate::tunnel::netwatch::next_major(&mut net_rx) => {
+                        if !last_user_want.is_empty() && !meshharbor_node_core::two_factor::active() {
+                            let retried = forwarders.retry_failed(&last_user_want).await;
+                            starts_task.store(forwarders.starts(), Ordering::Relaxed);
+                            active_task.store(forwarders.active_count() as u64, Ordering::Relaxed);
+                            if !retried.is_empty()
+                                && let Some((_, ref out)) = active_conn
+                            {
+                                let statuses = retried.into_iter().map(wire).collect();
+                                let _ = out
+                                    .try_send(ClientMsg::ManagedForwardStatus {
+                                        statuses,
+                                        confirm: None,
+                                    });
+                            }
+                        }
+                        continue;
+                    }
+                    _ = tick.tick() => {
+                        if running && meshharbor_node_core::two_factor::active() {
+                            warn!("managed forward: two-factor is on — every pushed forward stops");
+                            forwarders.stop_all();
+                            last_user_want.clear();
+                            starts_task.store(forwarders.starts(), Ordering::Relaxed);
+                            active_task.store(0, Ordering::Relaxed);
+                            #[cfg(target_os = "linux")]
+                            {
+                                if let Some(b) = nft.as_mut()
+                                    && let Err(e) = b.clear().await
+                                {
+                                    warn!(%e, "managed forward: could not remove the nft table");
+                                }
+                                native_set.clear();
+                            }
+                            running = false;
+                        }
+
+                        if running
+                            && let Some(since) = disconnected_since
+                            && since.elapsed() >= disconnect_grace
+                        {
+                            warn!(
+                                grace_s = disconnect_grace.as_secs(),
+                                "managed forward: control WS disconnect grace expired — stopping forwards"
+                            );
+                            forwarders.stop_all();
+                            last_user_want.clear();
+                            starts_task.store(forwarders.starts(), Ordering::Relaxed);
+                            active_task.store(0, Ordering::Relaxed);
+                            #[cfg(target_os = "linux")]
+                            {
+                                if let Some(b) = nft.as_mut()
+                                    && let Err(e) = b.clear().await
+                                {
+                                    warn!(%e, "managed forward: could not remove nft table on grace expiry");
+                                }
+                                native_set.clear();
+                            }
+                            running = false;
+                            disconnected_since = None;
+                        }
+
+                        #[cfg(target_os = "linux")]
+                        if let Some(b) = nft.as_mut()
+                            && b.expire().await
+                        {
+                            let statuses = native_set
+                                .iter()
+                                .map(|f| ManagedForwardStatusWire {
+                                    id: f.id.clone(),
+                                    revision: f.revision,
+                                    listening: false,
+                                    error: Some(
+                                        "rolled back: the server did not confirm the change in time"
+                                            .into(),
+                                    ),
+                                })
+                                .collect();
+                            native_set.clear();
+                            if let Some((_, ref out)) = active_conn {
+                                let _ = out
+                                    .try_send(ClientMsg::ManagedForwardStatus {
+                                        statuses,
+                                        confirm: None,
+                                    });
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                match ev {
+                    SupervisorEvent::Attach {
+                        conn_id,
+                        outbound,
+                        overlay,
+                    } => {
+                        let preserved_user = forwarders.active_count();
+                        active_conn = Some((conn_id, outbound));
+                        disconnected_since = None;
+                        forwarders.overlay = overlay;
+                        if preserved_user > 0 {
+                            info!(
+                                conn_id,
+                                preserved_forwards = preserved_user,
+                                "managed forward: control WS reattached; preserved active forwards"
+                            );
+                        }
+                    }
+                    SupervisorEvent::Detach { conn_id } => {
+                        if active_conn.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                            active_conn = None;
+                            if running {
+                                disconnected_since = Some(Instant::now());
+                                debug!(
+                                    conn_id,
+                                    grace_s = disconnect_grace.as_secs(),
+                                    active_forwards = forwarders.active_count(),
+                                    "managed forward: control WS disconnected; preserving forwards during reconnect grace"
+                                );
+                            }
+                        }
+                    }
+                    SupervisorEvent::Shutdown => break,
+                    SupervisorEvent::Cmd { conn_id, cmd } => {
+                        if !active_conn.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                            continue;
+                        }
+                        match cmd {
+                            Cmd::Confirm(_generation) => {
+                                #[cfg(target_os = "linux")]
+                                if let Some(b) = nft.as_mut() {
+                                    b.confirm(_generation).await;
+                                }
+                            }
+                            Cmd::Revoke => {
+                                info!("managed forward: explicit revocation — stopping all forwards");
+                                forwarders.stop_all();
+                                last_user_want.clear();
+                                starts_task.store(forwarders.starts(), Ordering::Relaxed);
+                                active_task.store(0, Ordering::Relaxed);
+                                #[cfg(target_os = "linux")]
+                                {
+                                    if let Some(b) = nft.as_mut()
+                                        && let Err(e) = b.clear().await
+                                    {
+                                        warn!(%e, "managed forward: could not remove nft table on revoke");
+                                    }
+                                    native_set.clear();
+                                }
+                                running = false;
+                                disconnected_since = None;
+                            }
+                            Cmd::Shutdown => break,
+                            Cmd::Set(set) => {
+                                let (set, refused) = if meshharbor_node_core::two_factor::active() {
+                                    let refused: Vec<ManagedForwardStatusWire> = set
+                                        .iter()
+                                        .map(|a| ManagedForwardStatusWire {
+                                            id: a.id.clone(),
+                                            revision: a.revision,
+                                            listening: false,
+                                            error: Some(
+                                                "two-factor is on: this device runs no pushed forward"
+                                                    .into(),
+                                            ),
+                                        })
+                                        .collect();
+                                    (Vec::new(), refused)
+                                } else {
+                                    (set, Vec::new())
+                                };
+                                running = !set.is_empty();
+                                let (want, _native_want, mut statuses) = split(set);
+                                statuses.extend(refused);
+                                last_user_want = want.clone();
+                                for s in forwarders.reconcile(want).await {
+                                    statuses.push(wire(s));
+                                }
+                                starts_task.store(forwarders.starts(), Ordering::Relaxed);
+                                active_task
+                                    .store(forwarders.active_count() as u64, Ordering::Relaxed);
+
+                                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                                let mut confirm = None;
+                                #[cfg(target_os = "linux")]
+                                if let Some(b) = nft.as_mut() {
+                                    let set: Vec<_> = _native_want
+                                        .into_iter()
+                                        .map(|(a, preserve)| {
+                                            crate::managed_forward_nft::NatForward {
+                                                id: a.id,
+                                                revision: a.revision,
+                                                bind: a.bind,
+                                                proto: a.proto,
+                                                sources: a.sources,
+                                                dest: a.dest,
+                                                masquerade: !preserve,
+                                            }
+                                        })
+                                        .collect();
+                                    let (st, g) = b.apply(&set).await;
+                                    statuses.extend(st.into_iter().map(wire));
+                                    confirm = g;
+                                    native_set = set;
+                                } else {
+                                    statuses
+                                        .extend(_native_want.into_iter().map(|(a, _)| no_native(a)));
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                statuses
+                                    .extend(_native_want.into_iter().map(|(a, _)| no_native(a)));
+
+                                if let Some((_, ref out)) = active_conn
+                                    && out
+                                        .send(ClientMsg::ManagedForwardStatus { statuses, confirm })
+                                        .await
+                                        .is_err()
+                                {
+                                    active_conn = None;
+                                    if running {
+                                        disconnected_since = Some(Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            forwarders.stop_all();
+            active_task.store(0, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if let Some(b) = nft.as_mut()
+                && let Err(e) = b.clear().await
+            {
+                warn!(%e, "managed forward: could not remove the nft table at daemon shutdown");
+            }
+        });
+
+        Self {
+            tx,
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+            starts_counter,
+            active_counter,
+        }
+    }
+
+    /// Attach a control-WS connection to this persistent daemon supervisor.
+    /// Dropping the returned sender signals a transient disconnect (preserving
+    /// active forwards during `disconnect_grace`), NOT an immediate teardown.
+    pub fn attach_connection(
+        &self,
+        outbound: mpsc::Sender<ClientMsg>,
+        overlay: Option<Arc<dyn OverlayDial>>,
+    ) -> mpsc::Sender<Cmd> {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(16);
+        let sup_tx = self.tx.clone();
+        tokio::spawn(async move {
+            if sup_tx
+                .send(SupervisorEvent::Attach {
+                    conn_id,
+                    outbound,
+                    overlay,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while let Some(cmd) = cmd_rx.recv().await {
+                if sup_tx
+                    .send(SupervisorEvent::Cmd { conn_id, cmd })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = sup_tx.send(SupervisorEvent::Detach { conn_id }).await;
+        });
+        cmd_tx
+    }
+
+    /// Explicitly shut down the supervisor and tear down all active forwards.
+    pub async fn shutdown(&self) {
+        let _ = self.tx.send(SupervisorEvent::Shutdown).await;
+    }
+
+    /// Cumulative listener start count (observability / idempotence tests).
+    pub fn total_starts(&self) -> u64 {
+        self.starts_counter.load(Ordering::Relaxed)
+    }
+
+    /// Currently active userspace forward listener count.
+    pub fn active_forwards(&self) -> u64 {
+        self.active_counter.load(Ordering::Relaxed)
+    }
+}
+
+static PRIMARY_SUPERVISOR: OnceLock<ManagedForwardSupervisor> = OnceLock::new();
+static SECONDARY_SUPERVISOR: OnceLock<ManagedForwardSupervisor> = OnceLock::new();
+
+fn daemon_supervisor(native: bool) -> &'static ManagedForwardSupervisor {
+    let slot = if native {
+        &PRIMARY_SUPERVISOR
+    } else {
+        &SECONDARY_SUPERVISOR
+    };
+    slot.get_or_init(|| {
+        ManagedForwardSupervisor::spawn_with_config(
+            native,
+            configured_disconnect_grace(),
+            Duration::from_secs(1),
+        )
+    })
+}
+
+/// Tear down all process-wide managed-forward supervisors cleanly on daemon
+/// shutdown.
+pub async fn shutdown_daemon_supervisors() {
+    if let Some(sup) = PRIMARY_SUPERVISOR.get() {
+        sup.shutdown().await;
+    }
+    if let Some(sup) = SECONDARY_SUPERVISOR.get() {
+        sup.shutdown().await;
+    }
+}
+
+/// Attach this control-WS connection to the daemon-level managed-forward
+/// supervisor.
+///
+/// Active userspace forwards and owned Linux `nftables` rules survive
+/// transient control-WS disconnects for [`DEFAULT_DISCONNECT_GRACE`] and
+/// reconcile diff-only on reconnect. Teardown occurs only on explicit removal,
+/// explicit revocation, two-factor activation, grace expiry, or daemon shutdown.
 pub fn spawn_agent(
     outbound: mpsc::Sender<ClientMsg>,
     native: bool,
     overlay: Option<Arc<dyn OverlayDial>>,
 ) -> mpsc::Sender<Cmd> {
-    let (tx, mut rx) = mpsc::channel::<Cmd>(4);
-    tokio::spawn(async move {
-        let mut forwarders = Forwarders::with_overlay(overlay);
-        #[cfg(target_os = "linux")]
-        let mut nft = (native && crate::managed_forward_nft::available())
-            .then(crate::managed_forward_nft::NftBackend::system);
-        #[cfg(not(target_os = "linux"))]
-        let _ = native;
-        // A table a crashed process left behind is not this connection's.
-        #[cfg(target_os = "linux")]
-        if let Some(b) = nft.as_mut()
-            && let Err(e) = b.clear().await
-        {
-            warn!(%e, "managed forward: could not clear a stale nft table");
-        }
-        #[cfg(target_os = "linux")]
-        let mut native_set: Vec<crate::managed_forward_nft::NatForward> = Vec::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        // FR-129 — whether a pushed forward runs here: a two-factor device runs none (a
-        // forward carries no person's code), and one that was running when two-factor went on
-        // stops at the next tick.
-        let mut running = false;
-        loop {
-            let cmd = tokio::select! {
-                cmd = rx.recv() => match cmd {
-                    Some(c) => c,
-                    None => break,
-                },
-                _ = tick.tick() => {
-                    if running && meshharbor_node_core::two_factor::active() {
-                        warn!("managed forward: two-factor is on — every pushed forward stops");
-                        forwarders.stop_all();
-                        #[cfg(target_os = "linux")]
-                        {
-                            if let Some(b) = nft.as_mut()
-                                && let Err(e) = b.clear().await
-                            {
-                                warn!(%e, "managed forward: could not remove the nft table");
-                            }
-                            native_set.clear();
-                        }
-                        running = false;
-                    }
-                    #[cfg(target_os = "linux")]
-                    if let Some(b) = nft.as_mut()
-                        && b.expire().await
-                    {
-                        let statuses = native_set
-                            .iter()
-                            .map(|f| ManagedForwardStatusWire {
-                                id: f.id.clone(),
-                                revision: f.revision,
-                                listening: false,
-                                error: Some("rolled back: the server did not confirm the change in time".into()),
-                            })
-                            .collect();
-                        native_set.clear();
-                        let _ = outbound
-                            .send(ClientMsg::ManagedForwardStatus { statuses, confirm: None })
-                            .await;
-                    }
-                    continue;
-                }
-            };
-            let set = match cmd {
-                Cmd::Confirm(_generation) => {
-                    #[cfg(target_os = "linux")]
-                    if let Some(b) = nft.as_mut() {
-                        b.confirm(_generation).await;
-                    }
-                    continue;
-                }
-                Cmd::Set(set) => set,
-            };
-            let (set, refused) = if meshharbor_node_core::two_factor::active() {
-                let refused: Vec<ManagedForwardStatusWire> = set
-                    .iter()
-                    .map(|a| ManagedForwardStatusWire {
-                        id: a.id.clone(),
-                        revision: a.revision,
-                        listening: false,
-                        error: Some("two-factor is on: this device runs no pushed forward".into()),
-                    })
-                    .collect();
-                (Vec::new(), refused)
-            } else {
-                (set, Vec::new())
-            };
-            running = !set.is_empty();
-            let (want, _native_want, mut statuses) = split(set);
-            statuses.extend(refused);
-            for s in forwarders.reconcile(want).await {
-                statuses.push(wire(s));
-            }
-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-            let mut confirm = None;
-            #[cfg(target_os = "linux")]
-            if let Some(b) = nft.as_mut() {
-                let set: Vec<_> = _native_want
-                    .into_iter()
-                    .map(|(a, preserve)| crate::managed_forward_nft::NatForward {
-                        id: a.id,
-                        revision: a.revision,
-                        bind: a.bind,
-                        proto: a.proto,
-                        sources: a.sources,
-                        dest: a.dest,
-                        masquerade: !preserve,
-                    })
-                    .collect();
-                let (st, g) = b.apply(&set).await;
-                statuses.extend(st.into_iter().map(wire));
-                confirm = g;
-                native_set = set;
-            } else {
-                statuses.extend(_native_want.into_iter().map(|(a, _)| no_native(a)));
-            }
-            #[cfg(not(target_os = "linux"))]
-            statuses.extend(_native_want.into_iter().map(|(a, _)| no_native(a)));
-            if outbound
-                .send(ClientMsg::ManagedForwardStatus { statuses, confirm })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        forwarders.stop_all();
-        #[cfg(target_os = "linux")]
-        if let Some(b) = nft.as_mut()
-            && let Err(e) = b.clear().await
-        {
-            warn!(%e, "managed forward: could not remove the nft table at disconnect");
-        }
-    });
-    tx
+    daemon_supervisor(native).attach_connection(outbound, overlay)
 }
 
 fn no_native(a: Assignment) -> ManagedForwardStatusWire {
@@ -958,5 +1320,149 @@ mod tests {
             TcpListener::bind(("127.0.0.1", port)).await.is_ok(),
             "the listener is gone"
         );
+    }
+
+    fn wire_assignment(id: &str, rev: u64, port: u16, dest: SocketAddr) -> ManagedForwardAssignment {
+        ManagedForwardAssignment {
+            id: id.into(),
+            revision: rev,
+            bind_addr: "127.0.0.1".into(),
+            port,
+            proto: L4::Tcp,
+            sources: vec!["127.0.0.0/8".into()],
+            dest_addr: dest.ip().to_string(),
+            dest_port: dest.port(),
+            backend: ForwardBackend::Userspace,
+            preserve_source: false,
+            via_overlay: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_retains_active_forwards_across_ws_disconnect_and_reconnects_diff_only() {
+        let echo = tcp_echo().await;
+        let port1 = free_port().await;
+        let port2 = free_port().await;
+
+        let sup = ManagedForwardSupervisor::spawn_with_config(
+            false,
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        );
+
+        // 1. Initial WS connection pushes forward f1.
+        let (out1_tx, mut out1_rx) = mpsc::channel::<ClientMsg>(8);
+        let cmd1 = sup.attach_connection(out1_tx, None);
+        let f1 = wire_assignment("f1", 1, port1, echo);
+        cmd1.send(Cmd::Set(vec![f1.clone()])).await.unwrap();
+        let status1 = tokio::time::timeout(Duration::from_secs(2), out1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match status1 {
+            ClientMsg::ManagedForwardStatus { statuses, .. } => {
+                assert_eq!(statuses.len(), 1);
+                assert!(statuses[0].listening);
+            }
+            other => panic!("unexpected status msg: {other:?}"),
+        }
+        assert_eq!(sup.total_starts(), 1);
+
+        // Open a live TCP stream through f1 BEFORE the WS blip!
+        let mut live_tcp = TcpStream::connect(("127.0.0.1", port1)).await.unwrap();
+        live_tcp.write_all(b"before-blip").await.unwrap();
+        let mut buf = [0u8; 11];
+        live_tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"before-blip");
+
+        // 2. Simulate transient control-WS disconnect (drop cmd1 & out1_rx).
+        drop(cmd1);
+        drop(out1_rx);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Active TCP stream AND new connections on port1 MUST stay alive during disconnect grace!
+        assert_eq!(sup.active_forwards(), 1);
+        live_tcp.write_all(b"during-blip").await.unwrap();
+        live_tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"during-blip");
+
+        // 3. Reconnect with a new WS channel and push diff (f1 unchanged + new f2).
+        let (out2_tx, mut out2_rx) = mpsc::channel::<ClientMsg>(8);
+        let cmd2 = sup.attach_connection(out2_tx, None);
+        let f2 = wire_assignment("f2", 1, port2, echo);
+        cmd2.send(Cmd::Set(vec![f1, f2])).await.unwrap();
+        let status2 = tokio::time::timeout(Duration::from_secs(2), out2_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match status2 {
+            ClientMsg::ManagedForwardStatus { statuses, .. } => {
+                assert_eq!(statuses.len(), 2);
+                assert!(statuses.iter().all(|s| s.listening));
+            }
+            other => panic!("unexpected status msg: {other:?}"),
+        }
+        // f1 was NOT restarted (only 2 total starts: f1 once + f2 once)!
+        assert_eq!(sup.total_starts(), 2);
+        assert_eq!(sup.active_forwards(), 2);
+
+        // Original live TCP connection on f1 still works uninterrupted!
+        live_tcp.write_all(b"after-recon").await.unwrap();
+        live_tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"after-recon");
+
+        // Explicit revocation tears everything down immediately.
+        cmd2.send(Cmd::Revoke).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(sup.active_forwards(), 0);
+        sup.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_tears_down_after_disconnect_grace_expires() {
+        let echo = tcp_echo().await;
+        let port = free_port().await;
+        let sup = ManagedForwardSupervisor::spawn_with_config(
+            false,
+            Duration::from_millis(80),
+            Duration::from_millis(15),
+        );
+
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMsg>(8);
+        let cmd = sup.attach_connection(out_tx, None);
+        cmd.send(Cmd::Set(vec![wire_assignment("g1", 1, port, echo)]))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sup.active_forwards(), 1);
+
+        // Disconnect and wait past 80ms grace -> forward must stop.
+        drop(cmd);
+        drop(out_rx);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(sup.active_forwards(), 0);
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+        sup.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forwarders_retry_failed_recovers_after_port_is_released() {
+        let echo = tcp_echo().await;
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let a = assignment("retry1", 1, busy, L4::Tcp, &["127.0.0.0/8"], echo);
+
+        let mut f = Forwarders::default();
+        let st1 = f.reconcile(vec![a.clone()]).await;
+        assert!(matches!(st1[0].state, State::Failed(_)));
+
+        // Release port and trigger retry_failed (as on netwatch Major event).
+        drop(held);
+        let st2 = f.retry_failed(&[a]).await;
+        assert_eq!(st2.len(), 1);
+        assert_eq!(st2[0].state, State::Listening);
     }
 }

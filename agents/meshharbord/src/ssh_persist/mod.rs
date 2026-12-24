@@ -5,7 +5,55 @@
 //! and explicit revocation across every teardown path.
 
 #[cfg(feature = "ssh-server")]
+pub mod catalog_ops;
+#[cfg(feature = "ssh-server")]
 pub mod subsystem;
+#[cfg(feature = "ssh-server")]
+pub mod v2_proto;
+
+#[cfg(feature = "ssh-server")]
+pub use catalog_ops::{
+    SpawnV2Options, delete_session_v2, detach_session_v2, doctor_host_v2,
+    evaluate_live_host_warnings, handle_mgmt_request_v2, inspect_session_v2, kill_session_v2,
+    list_sessions_v2, localapi_ssh_session_inspect, localapi_ssh_session_mutate,
+    localapi_ssh_sessions_list, peek_session_v2, rename_session_v2, resolve_session_ttl,
+    set_ttl_session_v2, signal_session_v2, tag_session_v2, tail_session_v2, untag_session_v2,
+};
+
+#[cfg(not(feature = "ssh-server"))]
+pub async fn localapi_ssh_sessions_list(
+    _node: Option<&str>,
+    _include_exited: bool,
+) -> tunnel_core::localapi::Response {
+    tunnel_core::localapi::Response::SshSessionsList {
+        sessions: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+#[cfg(not(feature = "ssh-server"))]
+pub async fn localapi_ssh_session_inspect(
+    _node: Option<&str>,
+    _session_ref: &str,
+) -> tunnel_core::localapi::Response {
+    tunnel_core::localapi::Response::SshSessionInspect {
+        session: None,
+        error: Some("ssh-server feature is not enabled in this build".into()),
+    }
+}
+
+#[cfg(not(feature = "ssh-server"))]
+pub async fn localapi_ssh_session_mutate(
+    _node: Option<&str>,
+    _session_ref: &str,
+    _action: tunnel_core::localapi::SshSessionAction,
+) -> tunnel_core::localapi::Response {
+    tunnel_core::localapi::Response::SshSessionMutate {
+        ok: false,
+        session_id: None,
+        error: Some("ssh-server feature is not enabled in this build".into()),
+    }
+}
 
 #[cfg(feature = "ssh-server")]
 use std::collections::HashMap;
@@ -22,8 +70,8 @@ use std::time::Duration;
 use meshharbor_node_core::pty_resume::TerminateReason;
 #[cfg(feature = "ssh-server")]
 use meshharbor_node_core::pty_resume::{
-    PROTO_VERSION, PersistStatus, RefuseReason, SessionDescriptor, SessionId,
-    frame::{AttachFrame, HelloFrame, WireFrame},
+    DEFAULT_RING_BYTES, PROTO_VERSION, PersistStatus, RefuseReason, SessionDescriptor, SessionId,
+    frame::{AttachFrame, HelloFrame, WireFrame, read_raw_frame, write_raw_frame},
     ipc::{
         AttachStartFrame, DaemonDetachingFrame, HostHelloFrame, IpcFrame, SpawnSpec, TerminateFrame,
     },
@@ -32,9 +80,8 @@ use meshharbor_node_core::pty_resume::{
         MasterKey, compute_server_proof, derive_resume_secret, ensure_private_dir, seal_descriptor,
         verify_client_proof, verify_descriptor_seal, write_private_file,
     },
+    v2::types::{AttachRole, SessionMetadataV2, SessionStateV2, SessionTtl, SessionWarning},
 };
-#[cfg(feature = "ssh-server")]
-use meshharbor_remote_control::models::ssh_limits;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ssh-server")]
 use sha2::{Digest, Sha256};
@@ -44,11 +91,10 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "ssh-server")]
-use crate::ssh_pty_host::HostBootstrapMeta;
-
-/// Maximum detached persistent sessions retained per principal before the
-/// principal's oldest detached session is LRU-evicted.
-pub const MAX_DETACHED_PER_PRINCIPAL: usize = 4;
+use crate::ssh_pty_host::{
+    AttachStartV2, AttachedV2Host, HOST_IPC_MAX_V2, HostBootstrapMeta, HostStateRespV2,
+    IPC_V2_ATTACH_START, IPC_V2_ATTACHED, IPC_V2_META_PUSH,
+};
 
 /// Summary of one live persistent SSH session (for `meshharbord ssh-sessions list`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +132,7 @@ pub struct SessionEntry {
     pub seal: [u8; 32],
     pub persist: PersistStatus,
     pub host_supports_resize_px: bool,
+    pub host_supports_v2: bool,
     pub scope_unit: Option<String>,
     pub job_name: Option<String>,
     pub child_pid: Option<u32>,
@@ -94,6 +141,7 @@ pub struct SessionEntry {
     pub last_detached_ms: u64,
     pub revoking: bool,
     pub failed_revoke: bool,
+    pub meta: SessionMetadataV2,
 }
 
 #[cfg(feature = "ssh-server")]
@@ -541,6 +589,8 @@ pub struct SpawnedPersistent {
     pub attach_gen: u64,
     pub resume_secret: Zeroizing<[u8; 32]>,
     pub stream: HostIpcStream,
+    pub warnings: Vec<SessionWarning>,
+    pub detached_count_on_host: usize,
 }
 
 /// Outcome of an idempotent `Open` request keyed by `open_request_id`.
@@ -584,8 +634,20 @@ pub async fn spawn_session_idempotent(
     spec: SpawnSpec,
     open_request_id: Option<SessionId>,
 ) -> Result<IdempotentSpawnOutcome, RefuseReason> {
+    spawn_session_idempotent_v2(descriptor, spec, open_request_id, SpawnV2Options::default()).await
+}
+
+/// V2 idempotent spawn accepting user-specified name, tags, TTL (`7d` or `forever`),
+/// and carrier metadata with ZERO silent LRU eviction and live tiered warning evaluation.
+#[cfg(feature = "ssh-server")]
+pub async fn spawn_session_idempotent_v2(
+    descriptor: SessionDescriptor,
+    spec: SpawnSpec,
+    open_request_id: Option<SessionId>,
+    v2_opts: SpawnV2Options,
+) -> Result<IdempotentSpawnOutcome, RefuseReason> {
     let Some(req_id) = open_request_id else {
-        return spawn_session_inner(descriptor, spec, None)
+        return spawn_session_inner(descriptor, spec, None, None, v2_opts)
             .await
             .map(IdempotentSpawnOutcome::Fresh);
     };
@@ -644,6 +706,8 @@ pub async fn spawn_session_idempotent(
         descriptor,
         spec,
         guard.in_flight.take().map(|(k, d)| (k, d)),
+        Some(req_id),
+        v2_opts,
     )
     .await;
     res.map(IdempotentSpawnOutcome::Fresh)
@@ -656,7 +720,7 @@ pub async fn spawn_session(
     descriptor: SessionDescriptor,
     spec: SpawnSpec,
 ) -> Result<SpawnedPersistent, RefuseReason> {
-    spawn_session_inner(descriptor, spec, None).await
+    spawn_session_inner(descriptor, spec, None, None, SpawnV2Options::default()).await
 }
 
 #[cfg(feature = "ssh-server")]
@@ -667,6 +731,8 @@ async fn spawn_session_inner(
         (String, String, SessionId),
         std::sync::Arc<tokio::sync::watch::Sender<bool>>,
     )>,
+    open_request_id: Option<SessionId>,
+    v2_opts: SpawnV2Options,
 ) -> Result<SpawnedPersistent, RefuseReason> {
     let mut open_guard = OpenFlightGuard {
         in_flight: open_tracker,
@@ -753,50 +819,31 @@ async fn spawn_session_inner(
             }
         }
     }
-    // Atomically check capacity, choose any single own-detached LRU eviction
-    // target, and register `pending_spawns` under ONE lock acquisition so:
-    // - doomed `Busy` callers never transiently inflate `pending_spawns` and
-    //   never futilely evict a detached session when still over cap;
-    // - revocations arriving during eviction fence this spawn immediately.
+    // SSH v2 admission policy:
+    // - ZERO silent LRU eviction of existing detached sessions!
+    // - Optional opt-in hard caps are strictly OFF by default (`None`).
+    // - Tiered warnings (`High`/`Standard`/`Low`) are evaluated and returned on
+    //   `OpenedV2` so the user is always informed without ever losing running work.
     let sid = descriptor.sid;
-    let (mut slot_guard, evict_target): (SpawnSlotGuard, Option<SessionEntry>) = {
+    let mut slot_guard: SpawnSlotGuard = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-        let mut own_detached: Vec<&SessionEntry> = g
+        let existing_metas: Vec<SessionMetadataV2> = g
             .sessions
             .values()
-            .filter(|e| {
-                !e.revoking
-                    && e.descriptor.org_id == descriptor.org_id
-                    && e.descriptor.principal == descriptor.principal
-                    && !e.attached
-            })
+            .filter(|e| !e.revoking)
+            .map(|e| e.meta.clone())
             .collect();
-        let total_after_self = g.sessions.len() + g.pending_spawns.len() + 1;
-        let need_evict_for_principal = own_detached.len() >= MAX_DETACHED_PER_PRINCIPAL;
-        let need_evict_for_cap = total_after_self == ssh_limits::MAX_CONCURRENT_PER_AGENT + 1
-            && !own_detached.is_empty();
-        let will_evict = need_evict_for_principal || need_evict_for_cap;
-        if total_after_self > ssh_limits::MAX_CONCURRENT_PER_AGENT + usize::from(will_evict) {
-            let r = RefuseReason::Busy {
-                detail: format!(
-                    "device reached limit of {} concurrent SSH sessions",
-                    ssh_limits::MAX_CONCURRENT_PER_AGENT
-                ),
-            };
+        let (warn_policy, _) =
+            catalog_ops::build_host_warning_context(&existing_metas, now_unix_ms());
+        if let Err(r) = catalog_ops::check_opt_in_hard_caps(
+            &warn_policy,
+            &existing_metas,
+            &descriptor.principal,
+        ) {
             drop(g);
             record_pre_spawn_reject(&mut open_guard, &r);
             return Err(r);
         }
-        let evict_target = if will_evict {
-            own_detached.sort_by_key(|e| e.last_detached_ms);
-            let old = own_detached[0].clone();
-            if let Some(e) = g.sessions.get_mut(&old.sid) {
-                e.revoking = true;
-            }
-            Some(old)
-        } else {
-            None
-        };
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = std::sync::Arc::new(tokio::sync::Notify::new());
         g.pending_spawns.insert(
@@ -808,35 +855,16 @@ async fn spawn_session_inner(
                 done: done.clone(),
             },
         );
-        (
-            SpawnSlotGuard {
-                slot: Some((sid, finished, done)),
-                launched: None,
-            },
-            evict_target,
-        )
+        SpawnSlotGuard {
+            slot: Some((sid, finished, done)),
+            launched: None,
+        }
     };
-    if let Some(old) = evict_target
-        && let Err(err) = terminate_entry(&old, TerminateReason::DetachTimeout).await
-    {
-        let r = RefuseReason::Busy {
-            detail: format!("failed to evict oldest detached SSH session: {err}"),
-        };
-        record_pre_spawn_reject(&mut open_guard, &r);
-        return Err(r);
-    }
     let pre_launch_err: Option<RefuseReason> = {
         let g = reg().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rev_reason) = g.pending_spawns.get(&sid).and_then(|p| p.revoked) {
             Some(RefuseReason::Revoked {
                 detail: format!("session revoked before host launch ({rev_reason:?})"),
-            })
-        } else if g.sessions.len() + g.pending_spawns.len() > ssh_limits::MAX_CONCURRENT_PER_AGENT {
-            Some(RefuseReason::Busy {
-                detail: format!(
-                    "device reached limit of {} concurrent SSH sessions",
-                    ssh_limits::MAX_CONCURRENT_PER_AGENT
-                ),
             })
         } else {
             None
@@ -873,6 +901,19 @@ async fn spawn_session_inner(
     #[cfg(not(windows))]
     let allowed_sid: Option<String> = None;
 
+    let effective_ttl = v2_opts.ttl.unwrap_or_else(|| {
+        if descriptor.deadline_ms == u64::MAX || descriptor.detach_ttl_ms == u64::MAX {
+            SessionTtl::Forever
+        } else if descriptor.detach_ttl_ms > 0 {
+            SessionTtl::DurationSecs((descriptor.detach_ttl_ms / 1000).max(1))
+        } else {
+            catalog_ops::configured_default_ttl()
+        }
+    });
+    let effective_expires_at_ms = effective_ttl
+        .to_ms()
+        .map(|ms| now_unix_ms().saturating_add(ms));
+
     let meta = HostBootstrapMeta {
         endpoint: endpoint.clone(),
         descriptor_json: descriptor_json.clone(),
@@ -883,6 +924,9 @@ async fn spawn_session_inner(
         allowed_sid,
         resume_secret: Some(*resume_secret),
         sessions_dir: Some(sessions_dir.clone()),
+        v2_ttl: Some(effective_ttl),
+        v2_expires_at_ms: effective_expires_at_ms,
+        windows_breakaway_ok: None,
     };
 
     let meta_path = sessions_dir.join(format!("{}.boot.json", sid.to_hex()));
@@ -914,14 +958,24 @@ async fn spawn_session_inner(
     if !used_systemd_run {
         scope_unit = None;
     }
+    let placeholder_persist = PersistStatus::degraded("spawn_cancelled");
+    let placeholder_meta = catalog_ops::build_session_metadata(
+        &descriptor,
+        &placeholder_persist,
+        false,
+        spec.ring_bytes,
+        &v2_opts,
+        open_request_id,
+    );
     slot_guard.launched = Some(SessionEntry {
         sid,
         endpoint: endpoint.clone(),
         descriptor: descriptor.clone(),
         descriptor_json: descriptor_json.clone(),
         seal,
-        persist: PersistStatus::degraded("spawn_cancelled"),
+        persist: placeholder_persist,
         host_supports_resize_px: false,
+        host_supports_v2: false,
         scope_unit: scope_unit.clone(),
         job_name: job_name.clone(),
         child_pid: None,
@@ -930,6 +984,7 @@ async fn spawn_session_inner(
         last_detached_ms: now_unix_ms(),
         revoking: true,
         failed_revoke: true,
+        meta: placeholder_meta,
     });
 
     // Helper invoked on ANY post-launch failure OR startup revocation: keeps
@@ -1051,14 +1106,24 @@ async fn spawn_session_inner(
             } else {
                 // Keep tracked as unconfirmed revoking session atomically under the
                 // SAME lock that removes `pending_spawns`!
+                let failed_persist = PersistStatus::degraded("boot_failed");
+                let failed_meta = catalog_ops::build_session_metadata(
+                    &descriptor,
+                    &failed_persist,
+                    false,
+                    DEFAULT_RING_BYTES as u32,
+                    &v2_opts,
+                    open_request_id,
+                );
                 let failed_entry = SessionEntry {
                     sid,
                     endpoint: endpoint.clone(),
                     descriptor,
                     descriptor_json,
                     seal,
-                    persist: PersistStatus::degraded("boot_failed"),
+                    persist: failed_persist,
                     host_supports_resize_px: false,
+                    host_supports_v2: false,
                     scope_unit,
                     job_name,
                     child_pid: None,
@@ -1067,6 +1132,7 @@ async fn spawn_session_inner(
                     last_detached_ms: now_unix_ms(),
                     revoking: true,
                     failed_revoke: true,
+                    meta: failed_meta,
                 };
                 let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
                 let taken = slot_guard.slot.take();
@@ -1104,6 +1170,17 @@ async fn spawn_session_inner(
     }
 
     let host_supports_resize_px = host_hello_supports_resize_px(&hello);
+    let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+    let mut session_meta = catalog_ops::build_session_metadata(
+        &descriptor,
+        &hello.persist,
+        true,
+        DEFAULT_RING_BYTES as u32,
+        &v2_opts,
+        open_request_id,
+    );
+    session_meta.ttl = effective_ttl;
+    session_meta.expires_at_ms = effective_expires_at_ms;
     let entry = SessionEntry {
         sid,
         endpoint: endpoint.clone(),
@@ -1112,6 +1189,7 @@ async fn spawn_session_inner(
         seal,
         persist: hello.persist,
         host_supports_resize_px,
+        host_supports_v2,
         scope_unit: hello.scope_unit,
         job_name: hello.job_name,
         child_pid,
@@ -1120,6 +1198,7 @@ async fn spawn_session_inner(
         last_detached_ms: now_unix_ms(),
         revoking: false,
         failed_revoke: false,
+        meta: session_meta.clone(),
     };
     slot_guard.launched = Some(entry.clone());
     // Check revocation while STILL keeping `sid` in `pending_spawns` if revoked!
@@ -1242,12 +1321,36 @@ async fn spawn_session_inner(
         return Err(revoke_err);
     }
     start_keepalive_monitor(sid, endpoint);
+    catalog_ops::persist_meta(&entry.meta);
+
+    let (warnings, detached_count_on_host) = {
+        let warnings = catalog_ops::evaluate_live_host_warnings(
+            Some(&entry.descriptor.org_id),
+            Some(&entry.descriptor.principal),
+        );
+        let detached_count = reg()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .values()
+            .filter(|e| {
+                !e.revoking
+                    && e.sid != sid
+                    && e.descriptor.org_id == entry.descriptor.org_id
+                    && e.descriptor.principal == entry.descriptor.principal
+                    && !e.attached
+            })
+            .count();
+        (warnings, detached_count)
+    };
 
     info!(
         sid = %sid.short_hex(),
         survives = entry.persist.survives_restart,
         reason = ?entry.persist.reason,
         child_pid = ?entry.child_pid,
+        ttl = %entry.meta.ttl,
+        warnings = warnings.len(),
         "ssh-persist: detached PTY session started"
     );
 
@@ -1256,6 +1359,226 @@ async fn spawn_session_inner(
         attach_gen: 1,
         resume_secret,
         stream,
+        warnings,
+        detached_count_on_host,
+    })
+}
+
+/// Verified v2 attach handle returned to `subsystem.rs` with absolute stream cursor,
+/// role/epoch fencing outcome, and host warnings.
+#[cfg(feature = "ssh-server")]
+pub struct AttachedPersistentV2 {
+    pub entry: SessionEntry,
+    pub attach_gen: u64,
+    pub stream: HostIpcStream,
+    pub attached_host: AttachedV2Host,
+    pub warnings: Vec<SessionWarning>,
+}
+
+/// Verify a v2 `AttachRequestV2` (with `AttachRole`, `epoch`, `candidate_id`),
+/// perform make-before-break/watcher/takeover handshake with `ssh-pty-host`, and
+/// return the live IPC stream + absolute cursor `AttachedV2Host`.
+#[cfg(feature = "ssh-server")]
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_and_attach_v2(
+    org_id: &str,
+    sid: &SessionId,
+    role: AttachRole,
+    epoch: u64,
+    candidate_id: [u8; 16],
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    client_proof: &[u8; 32],
+    host_key_fp: &str,
+    client_key_fp: &str,
+    client_key_in_authorized_list: bool,
+    last_rx: u64,
+    c2s_next_client: u64,
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+) -> Result<AttachedPersistentV2, RefuseReason> {
+    if !resume_enabled_globally() {
+        return Err(RefuseReason::Policy {
+            detail: "persistent SSH sessions are disabled on this device".into(),
+        });
+    }
+    let now = now_unix_ms();
+    let entry = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.tombstones.retain(|_, t| t.deadline_ms > now);
+        match g.sessions.get(sid) {
+            Some(e) if e.descriptor.org_id == org_id => {
+                if e.revoking {
+                    return Err(RefuseReason::Revoked {
+                        detail: "session is being revoked".into(),
+                    });
+                }
+                e.clone()
+            }
+            _ => {
+                if let Some(t) = g.tombstones.get(&(org_id.to_string(), *sid))
+                    && t.client_key_fp == client_key_fp
+                {
+                    return Err(t.reason.clone());
+                }
+                return Err(RefuseReason::UnknownSession);
+            }
+        }
+    };
+
+    if entry.descriptor.client_key_fp != client_key_fp {
+        return Err(RefuseReason::BadProof);
+    }
+    let master = master_key().map_err(|e| RefuseReason::Internal { detail: e })?;
+    let secret = derive_resume_secret(&master, sid, &entry.descriptor_json);
+    if !verify_client_proof(
+        &secret,
+        sid,
+        server_nonce,
+        client_nonce,
+        host_key_fp,
+        client_key_fp,
+        client_proof,
+    ) {
+        return Err(RefuseReason::BadProof);
+    }
+
+    if entry.meta.ttl != SessionTtl::Forever
+        && entry.meta.expires_at_ms.is_some_and(|exp| now >= exp)
+    {
+        let _ = terminate_entry(&entry, TerminateReason::Expired).await;
+        return Err(RefuseReason::Expired);
+    }
+
+    if let Err((term_reason, refuse_reason)) =
+        verify_live_policy(&entry, client_key_in_authorized_list)
+    {
+        let _ = terminate_entry(&entry, term_reason).await;
+        return Err(refuse_reason);
+    }
+
+    let server_proof = compute_server_proof(&secret, sid, client_nonce, server_nonce);
+    let (mut stream, host_supports_resize_px) = connect_and_verify_host(&master, &entry, sid).await?;
+    let mut entry = entry;
+    entry.host_supports_resize_px = host_supports_resize_px;
+
+    IpcFrame::Wire(WireFrame::Hello(HelloFrame {
+        proto_max: PROTO_VERSION,
+        server_nonce: *server_nonce,
+        caps: Vec::new(),
+    }))
+    .write_to(&mut stream)
+    .await
+    .map_err(|e| RefuseReason::Internal {
+        detail: format!("send host hello nonces: {e}"),
+    })?;
+    IpcFrame::Wire(WireFrame::Attach(AttachFrame {
+        session_id: *sid,
+        client_nonce: *client_nonce,
+        proof: *client_proof,
+        last_rx,
+        last_rx_stderr: 0,
+        c2s_next: c2s_next_client,
+        cols,
+        rows,
+        xpixel,
+        ypixel,
+    }))
+    .write_to(&mut stream)
+    .await
+    .map_err(|e| RefuseReason::Internal {
+        detail: format!("send host attach context: {e}"),
+    })?;
+
+    let req_v2 = AttachStartV2 {
+        role,
+        epoch,
+        candidate_id,
+        last_rx,
+        c2s_next_client,
+        cols,
+        rows,
+        xpixel,
+        ypixel,
+        snapshot_allowed: snapshot_enabled_globally(),
+        server_proof,
+    };
+    let req_body = serde_json::to_vec(&req_v2).map_err(|e| RefuseReason::Internal {
+        detail: format!("encode AttachStartV2: {e}"),
+    })?;
+    write_raw_frame(&mut stream, IPC_V2_ATTACH_START, &req_body)
+        .await
+        .map_err(|e| RefuseReason::Internal {
+            detail: format!("send AttachStartV2: {e}"),
+        })?;
+
+    // Read host's `IPC_V2_ATTACHED` or `WireFrame::Refused`.
+    let attached_host = match tokio::time::timeout(Duration::from_secs(3), read_raw_frame(&mut stream))
+        .await
+    {
+        Ok(Ok(Some((IPC_V2_ATTACHED, body)))) => {
+            serde_json::from_slice::<AttachedV2Host>(&body).map_err(|e| RefuseReason::Internal {
+                detail: format!("decode AttachedV2Host: {e}"),
+            })?
+        }
+        Ok(Ok(Some((ty, body)))) => match IpcFrame::decode_parts(ty, &body) {
+            Ok(IpcFrame::Wire(WireFrame::Refused(r))) => return Err(r),
+            other => {
+                return Err(RefuseReason::Internal {
+                    detail: format!("unexpected host reply to AttachStartV2: {other:?}"),
+                });
+            }
+        },
+        _ => {
+            return Err(RefuseReason::Internal {
+                detail: "timed out waiting for host AttachedV2".into(),
+            });
+        }
+    };
+
+    let (attach_gen, updated_meta) = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        match g.sessions.get_mut(sid) {
+            Some(e) if !e.revoking => {
+                if role != AttachRole::Watch {
+                    e.attach_gen = e.attach_gen.saturating_add(1);
+                    e.attached = true;
+                    e.meta.state = SessionStateV2::Active;
+                    e.meta.attached_clients = 1;
+                    e.meta.last_attached_ms = now_unix_ms();
+                    e.meta.last_detached_ms = None;
+                } else {
+                    e.meta.watcher_clients = e.meta.watcher_clients.saturating_add(1);
+                }
+                e.meta.s2c_head = attached_host.s2c_head;
+                e.meta.c2s_acked = attached_host.c2s_acked;
+                e.meta.revision = e.meta.revision.saturating_add(1);
+                e.host_supports_resize_px = host_supports_resize_px;
+                (e.attach_gen, e.meta.clone())
+            }
+            _ => {
+                drop(stream);
+                return Err(RefuseReason::Revoked {
+                    detail: "session was revoked during attach".into(),
+                });
+            }
+        }
+    };
+    entry.meta = updated_meta.clone();
+    catalog_ops::persist_meta(&updated_meta);
+    let warnings = catalog_ops::evaluate_live_host_warnings(
+        Some(&entry.descriptor.org_id),
+        Some(&entry.descriptor.principal),
+    );
+
+    Ok(AttachedPersistentV2 {
+        entry,
+        attach_gen,
+        stream,
+        attached_host,
+        warnings,
     })
 }
 
@@ -1746,30 +2069,76 @@ pub async fn attach_started_session(
 /// newer live attachment to detached!).
 #[cfg(feature = "ssh-server")]
 pub fn mark_detached(sid: &SessionId, attach_gen: u64) {
-    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = g.sessions.get_mut(sid)
-        && e.attach_gen == attach_gen
-    {
-        e.attached = false;
-        e.last_detached_ms = now_unix_ms();
+    let updated = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.sessions.get_mut(sid)
+            && e.attach_gen == attach_gen
+        {
+            let now = now_unix_ms();
+            e.attached = false;
+            e.last_detached_ms = now;
+            e.meta.state = SessionStateV2::Detached;
+            e.meta.attached_clients = 0;
+            e.meta.last_detached_ms = Some(now);
+            e.meta.expires_at_ms = e.meta.ttl.to_ms().map(|ms| now.saturating_add(ms));
+            e.meta.revision = e.meta.revision.saturating_add(1);
+            Some(e.meta.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(meta) = updated {
+        catalog_ops::persist_meta(&meta);
+    }
+}
+
+/// Decrement watcher count cleanly when a read-only watcher disconnects.
+#[cfg(feature = "ssh-server")]
+pub fn mark_watcher_detached(sid: &SessionId) {
+    let updated = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.sessions.get_mut(sid) {
+            e.meta.watcher_clients = e.meta.watcher_clients.saturating_sub(1);
+            e.meta.revision = e.meta.revision.saturating_add(1);
+            Some(e.meta.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(meta) = updated {
+        catalog_ops::persist_meta(&meta);
     }
 }
 
 /// Record that a session exited cleanly and remove it from live registry.
 #[cfg(feature = "ssh-server")]
 pub fn mark_ended(sid: &SessionId, status: meshharbor_node_core::pty_resume::ExitStatusInfo) {
-    let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tok) = g.keepalives.remove(sid) {
-        tok.cancel();
-    }
-    if let Some(entry) = g.sessions.remove(sid) {
-        g.insert_tombstone(
-            entry.descriptor.org_id,
-            entry.sid,
-            entry.descriptor.client_key_fp,
-            RefuseReason::Ended { status },
-            entry.descriptor.deadline_ms,
-        );
+    let ended_meta = {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tok) = g.keepalives.remove(sid) {
+            tok.cancel();
+        }
+        if let Some(mut entry) = g.sessions.remove(sid) {
+            entry.meta.state = SessionStateV2::Exited;
+            entry.meta.attached_clients = 0;
+            entry.meta.watcher_clients = 0;
+            entry.meta.exit_status = Some(status.clone());
+            entry.meta.revision = entry.meta.revision.saturating_add(1);
+            let meta_out = entry.meta.clone();
+            g.insert_tombstone(
+                entry.descriptor.org_id,
+                entry.sid,
+                entry.descriptor.client_key_fp,
+                RefuseReason::Ended { status },
+                entry.descriptor.deadline_ms,
+            );
+            Some(meta_out)
+        } else {
+            None
+        }
+    };
+    if let Some(meta) = ended_meta {
+        catalog_ops::persist_meta(&meta);
     }
 }
 
@@ -1822,25 +2191,15 @@ fn remove_entry_with_reason(entry: &SessionEntry, reason: RefuseReason) {
     );
 }
 
-#[cfg(feature = "ssh-server")]
-fn remove_entry_as_revoked(entry: &SessionEntry, detail: &str) {
-    remove_entry_with_reason(
-        entry,
-        RefuseReason::Revoked {
-            detail: detail.to_string(),
-        },
-    );
-}
-
 /// Spawn a lightweight supervisor IPC keepalive connection to `endpoint` so
 /// `ssh-pty-host`'s `conns` stays non-empty while `meshharbord` is healthy.
 /// When `meshharbord` crashes or stops, the OS closes this socket and the host
-/// starts its 10-minute fail-closed orphan timer. Conversely, if `ssh-pty-host`
-/// exits or crashes while detached, the keepalive observes EOF immediately,
-/// confirms the listener is gone, and evicts the dead entry so the session slot
-/// (`MAX_CONCURRENT_PER_AGENT`) is never leaked. On a transient pong miss or
-/// blip while the host is still healthy, the monitor reconnects and keeps
-/// supervising rather than abandoning the session.
+/// enters orphan state inheriting remaining detached TTL (7d default or forever).
+/// Conversely, if `ssh-pty-host` exits or crashes while detached, the keepalive
+/// observes EOF immediately, confirms the listener is gone, and evicts the dead
+/// entry cleanly. On a transient pong miss or blip while the host is still
+/// healthy, the monitor reconnects and keeps supervising rather than abandoning
+/// the session.
 #[cfg(feature = "ssh-server")]
 fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
     let tok = tokio_util::sync::CancellationToken::new();
@@ -1857,7 +2216,19 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
             if active_stream.is_none() {
                 match connect_host_once_io(&endpoint, Duration::from_secs(2)).await {
                     Ok(mut s) => {
-                        if read_host_hello(&mut s, Duration::from_secs(2)).await.is_ok() {
+                        if let Ok(hello) = read_host_hello(&mut s, Duration::from_secs(2)).await {
+                            if hello.ipc_max >= crate::ssh_pty_host::HOST_IPC_MAX_V2
+                                && let Ok(body) = serde_json::to_vec(
+                                    &crate::ssh_pty_host::HostQueryV2::QueryMeta,
+                                )
+                            {
+                                let _ = meshharbor_node_core::pty_resume::frame::write_raw_frame(
+                                    &mut s,
+                                    crate::ssh_pty_host::IPC_V2_QUERY_STATE,
+                                    &body,
+                                )
+                                .await;
+                            }
                             active_stream = Some(s);
                         } else {
                             tokio::select! {
@@ -1964,12 +2335,22 @@ fn start_keepalive_monitor(sid: SessionId, endpoint: String) {
                 };
                 tokio::select! {
                     _ = tok.cancelled() => break,
-                    frame = IpcFrame::read_from(&mut rd) => {
-                        match frame {
-                            Ok(Some(IpcFrame::Pong { .. })) => {
-                                pong_deadline = None;
+                    raw = read_raw_frame(&mut rd) => {
+                        match raw {
+                            Ok(Some((IPC_V2_META_PUSH, body))) => {
+                                if let Ok(hs) = serde_json::from_slice::<HostStateRespV2>(&body) {
+                                    let _ = catalog_ops::sync_host_state_into_registry(&sid, &hs);
+                                }
                             }
-                            Ok(Some(_)) => {}
+                            Ok(Some((ty, body))) => {
+                                match IpcFrame::decode_parts(ty, &body) {
+                                    Ok(IpcFrame::Pong { .. }) => {
+                                        pong_deadline = None;
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
                             Ok(None) | Err(_) => break,
                         }
                     }
@@ -2146,36 +2527,47 @@ where
              job_name: Option<String>,
              child_pid: Option<u32>,
              reason_tag: &str| {
+                let desc = SessionDescriptor {
+                    sid,
+                    org_id: String::new(),
+                    agent_id: String::new(),
+                    principal: String::new(),
+                    grant_id: None,
+                    client_key_fp: String::new(),
+                    host_key_fp: String::new(),
+                    run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
+                    mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
+                    cmd_digest: None,
+                    created_ms: now,
+                    deadline_ms: now,
+                    detach_ttl_ms: 0,
+                    orphan_ttl_ms: 0,
+                    two_factor_at_ms: None,
+                    offline_iat_ms: None,
+                    offline_exp_ms: None,
+                    via_service: false,
+                    key_list_auth: false,
+                    policy_digest: String::new(),
+                    epoch: 0,
+                };
+                let persist = PersistStatus::degraded(reason_tag);
+                let meta = catalog_ops::build_session_metadata(
+                    &desc,
+                    &persist,
+                    false,
+                    DEFAULT_RING_BYTES as u32,
+                    &SpawnV2Options::default(),
+                    None,
+                );
                 SessionEntry {
                     sid,
                     endpoint,
-                    descriptor: SessionDescriptor {
-                        sid,
-                        org_id: String::new(),
-                        agent_id: String::new(),
-                        principal: String::new(),
-                        grant_id: None,
-                        client_key_fp: String::new(),
-                        host_key_fp: String::new(),
-                        run_as: meshharbor_node_core::pty_resume::RunAsDescriptor::Daemon,
-                        mode: meshharbor_node_core::pty_resume::SessionMode::Pty,
-                        cmd_digest: None,
-                        created_ms: now,
-                        deadline_ms: now,
-                        detach_ttl_ms: 0,
-                        orphan_ttl_ms: 0,
-                        two_factor_at_ms: None,
-                        offline_iat_ms: None,
-                        offline_exp_ms: None,
-                        via_service: false,
-                        key_list_auth: false,
-                        policy_digest: String::new(),
-                        epoch: 0,
-                    },
+                    descriptor: desc,
                     descriptor_json: Vec::new(),
                     seal: [0u8; 32],
-                    persist: PersistStatus::degraded(reason_tag),
+                    persist,
                     host_supports_resize_px: false,
+                    host_supports_v2: false,
                     scope_unit,
                     job_name,
                     child_pid,
@@ -2184,6 +2576,7 @@ where
                     last_detached_ms: now,
                     revoking: true,
                     failed_revoke: true,
+                    meta,
                 }
             };
 
@@ -2375,6 +2768,15 @@ where
             } else {
                 let sid = desc.sid;
                 let host_supports_resize_px = host_hello_supports_resize_px(&hello);
+                let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+                let failed_meta = catalog_ops::build_session_metadata(
+                    &desc,
+                    &hello.persist,
+                    false,
+                    DEFAULT_RING_BYTES as u32,
+                    &SpawnV2Options::default(),
+                    None,
+                );
                 let failed_entry = SessionEntry {
                     sid,
                     endpoint: endpoint.clone(),
@@ -2383,6 +2785,7 @@ where
                     seal: hello.seal,
                     persist: hello.persist,
                     host_supports_resize_px,
+                    host_supports_v2,
                     scope_unit: hello.scope_unit,
                     job_name: hello.job_name,
                     child_pid: hello.child_pid,
@@ -2391,6 +2794,7 @@ where
                     last_detached_ms: now,
                     revoking: true,
                     failed_revoke: true,
+                    meta: failed_meta,
                 };
                 let retry_entry = failed_entry.clone();
                 reg()
@@ -2404,8 +2808,25 @@ where
         }
 
         // 4. Register valid surviving host (including exited hosts lingering for
-        // output replay + exit-code delivery) and arm daemon keepalive monitor.
+        // output replay + exit-code delivery), merge persisted Target B catalog
+        // metadata (preserving name/tags/ttl/revision across daemon restarts!),
+        // and arm daemon keepalive monitor.
         let host_supports_resize_px = host_hello_supports_resize_px(&hello);
+        let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+        let mut meta = catalog_ops::build_session_metadata(
+            &desc,
+            &hello.persist,
+            false,
+            DEFAULT_RING_BYTES as u32,
+            &SpawnV2Options::default(),
+            None,
+        );
+        meta.s2c_head = hello.s2c_head;
+        meta.c2s_acked = hello.c2s_next;
+        if let Some(st) = &hello.exit_status {
+            meta.state = SessionStateV2::Exited;
+            meta.exit_status = Some(st.clone());
+        }
         let entry = SessionEntry {
             sid: desc.sid,
             endpoint: endpoint.clone(),
@@ -2414,6 +2835,7 @@ where
             seal: hello.seal,
             persist: hello.persist,
             host_supports_resize_px,
+            host_supports_v2,
             scope_unit: hello.scope_unit,
             job_name: hello.job_name,
             child_pid: hello.child_pid,
@@ -2422,6 +2844,7 @@ where
             last_detached_ms: now,
             revoking: false,
             failed_revoke: false,
+            meta: meta.clone(),
         };
         let sid = entry.sid;
         reg()
@@ -2429,6 +2852,7 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .insert(sid, entry);
+        catalog_ops::persist_meta(&meta);
         start_keepalive_monitor(sid, endpoint);
         adopted += 1;
     }
@@ -3343,24 +3767,35 @@ fn spawn_detached_host(
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let try_flags = |flags: u32| {
-            std::process::Command::new(&staged)
-                .arg(crate::ssh_pty_host::SUBCOMMAND)
+        let try_flags = |flags: u32, breakaway_degraded: bool| {
+            let mut cmd = std::process::Command::new(&staged);
+            cmd.arg(crate::ssh_pty_host::SUBCOMMAND)
                 .arg("--meta-file")
-                .arg(meta_path)
-                .stdin(std::process::Stdio::null())
+                .arg(meta_path);
+            if breakaway_degraded {
+                cmd.arg("--breakaway-degraded");
+            }
+            cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .creation_flags(flags)
                 .spawn()
         };
+        // Try job breakaway FIRST; if Windows forbids breakaway, pass
+        // `--breakaway-degraded` so the host reports `SurvivesNetworkOnly` honestly!
         try_flags(
             DETACHED_PROCESS
                 | CREATE_NEW_PROCESS_GROUP
                 | CREATE_BREAKAWAY_FROM_JOB
                 | CREATE_NO_WINDOW,
+            false,
         )
-        .or_else(|_| try_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW))
+        .or_else(|_| {
+            try_flags(
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                true,
+            )
+        })
         .map(|_| false)
         .map_err(|e| format!("CreateProcess ssh-pty-host: {e}"))
     }
@@ -3483,6 +3918,9 @@ mod tests {
             allowed_sid: None,
             resume_secret: Some(*resume_secret),
             sessions_dir: Some(sessions_dir),
+            v2_ttl: None,
+            v2_expires_at_ms: None,
+            windows_breakaway_ok: None,
         };
         let host_task = tokio::spawn(crate::ssh_pty_host::run_host_for_test(meta));
 
@@ -3514,6 +3952,15 @@ mod tests {
         };
 
         let host_supports_resize_px = host_hello_supports_resize_px(&hello);
+        let host_supports_v2 = hello.ipc_max >= HOST_IPC_MAX_V2;
+        let meta = catalog_ops::build_session_metadata(
+            &desc,
+            &hello.persist,
+            true,
+            DEFAULT_RING_BYTES as u32,
+            &SpawnV2Options::default(),
+            None,
+        );
         let entry = SessionEntry {
             sid,
             endpoint: endpoint.clone(),
@@ -3522,6 +3969,7 @@ mod tests {
             seal,
             persist: hello.persist,
             host_supports_resize_px,
+            host_supports_v2,
             scope_unit: None,
             job_name: None,
             child_pid,
@@ -3530,12 +3978,14 @@ mod tests {
             last_detached_ms: now_unix_ms(),
             revoking: false,
             failed_revoke: false,
+            meta: meta.clone(),
         };
         reg()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .insert(sid, entry.clone());
+        catalog_ops::persist_meta(&meta);
         start_keepalive_monitor(sid, endpoint);
         (entry, resume_secret, stream, host_task)
     }
@@ -4166,6 +4616,7 @@ mod tests {
             seal: [0u8; 32],
             persist: PersistStatus::survives(),
             host_supports_resize_px: true,
+            host_supports_v2: true,
             scope_unit: None,
             job_name: None,
             child_pid: None,
@@ -4174,6 +4625,14 @@ mod tests {
             last_detached_ms: now_unix_ms(),
             revoking: false,
             failed_revoke: false,
+            meta: catalog_ops::build_session_metadata(
+                &desc,
+                &PersistStatus::survives(),
+                false,
+                DEFAULT_RING_BYTES as u32,
+                &SpawnV2Options::default(),
+                Some(open_req),
+            ),
         };
         {
             let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
@@ -4533,5 +4992,196 @@ mod tests {
 
         reset_in_memory_registry_for_restart_simulation();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_no_silent_lru_eviction_preserves_detached_sessions_and_emits_warnings() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        // Register 6 detached sessions for the SAME principal (previously
+        // `MAX_DETACHED_PER_PRINCIPAL=4` silently evicted older sessions!).
+        let mut sids = Vec::new();
+        for i in 0..6 {
+            let desc = make_test_descriptor("org-v2-nolru", "SHA256:fp-nolru", 7 * 86_400_000);
+            let mut opts = SpawnV2Options::default();
+            opts.name = Some(format!("work-{i}"));
+            opts.ttl = Some(SessionTtl::default());
+            let meta = catalog_ops::build_session_metadata(
+                &desc,
+                &PersistStatus::survives(),
+                false,
+                DEFAULT_RING_BYTES as u32,
+                &opts,
+                None,
+            );
+            let entry = SessionEntry {
+                sid: desc.sid,
+                endpoint: endpoint_for(tmp.path(), &desc.sid),
+                descriptor_json: serde_json::to_vec(&desc).unwrap(),
+                descriptor: desc.clone(),
+                seal: [0u8; 32],
+                persist: PersistStatus::survives(),
+                host_supports_resize_px: true,
+                host_supports_v2: true,
+                scope_unit: None,
+                job_name: None,
+                child_pid: None,
+                attached: false,
+                attach_gen: 0,
+                last_detached_ms: now_unix_ms(),
+                revoking: false,
+                failed_revoke: false,
+                meta: meta.clone(),
+            };
+            sids.push(desc.sid);
+            reg()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .insert(desc.sid, entry);
+            catalog_ops::persist_meta(&meta);
+        }
+
+        // Default hard caps are OFF -> all 6 sessions survive with zero eviction!
+        let (sessions, _warnings) = list_sessions_v2(Some("org-v2-nolru"), Some("tester@example.com"), false);
+        assert_eq!(sessions.len(), 6, "no detached session may be silently LRU-evicted");
+
+        let policy_low =
+            meshharbor_node_core::pty_resume::v2::SessionWarningPolicy::for_effective_ram(
+                512 * 1024 * 1024,
+            );
+        assert!(catalog_ops::check_opt_in_hard_caps(&policy_low, &sessions, "tester@example.com").is_ok());
+
+        // Tiered warning evaluation surfaces UserDetachedCount cleanly without evicting.
+        let snap = meshharbor_node_core::pty_resume::v2::HostResourceSnapshot {
+            effective_ram_bytes: 512 * 1024 * 1024,
+            available_ram_bytes: Some(256 * 1024 * 1024),
+            session_memory_bytes: 16 * 1024 * 1024,
+            pty_or_fd_used: None,
+            pty_or_fd_limit: None,
+            now_ms: now_unix_ms(),
+        };
+        let eval_warnings = meshharbor_node_core::pty_resume::v2::evaluate_host_warnings(
+            &policy_low,
+            &sessions,
+            Some("tester@example.com"),
+            &snap,
+        );
+        assert!(
+            eval_warnings.iter().any(|w| {
+                w.code == meshharbor_node_core::pty_resume::v2::WarningCode::UserDetachedCount
+            }),
+            "expected UserDetachedCount warning on Low tier with 6 detached sessions"
+        );
+        assert_eq!(live_session_count(), 6);
+        reset_in_memory_registry_for_restart_simulation();
+    }
+
+    #[tokio::test]
+    async fn v2_catalog_metadata_peek_and_non_attaching_kill_survive_adoption() {
+        let _lock = SSH_PERSIST_TEST_LOCK.lock().await;
+        reset_in_memory_registry_for_restart_simulation();
+        let tmp = tempfile::tempdir().unwrap();
+        init_state_dir(tmp.path()).unwrap();
+
+        let desc = make_test_descriptor("org-v2-mgmt", "SHA256:fp-mgmt", 7 * 86_400_000);
+        let (entry, _secret, _stream, host_task) = start_real_pty_host_session(
+            desc.clone(),
+            Some("echo MGMT_READY_BANNER; sleep 60".into()),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Rename, tag, and set TTL to `forever` without attaching!
+        let renamed = rename_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            &entry.sid.short_hex(),
+            "build-agent",
+        )
+        .expect("rename");
+        assert_eq!(renamed.name.as_deref(), Some("build-agent"));
+
+        let tagged = tag_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+            &["gpu".into(), "long".into()],
+        )
+        .expect("tag");
+        assert_eq!(tagged.tags, vec!["gpu".to_string(), "long".to_string()]);
+
+        let ttl_updated = set_ttl_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+            SessionTtl::Forever,
+        )
+        .await
+        .expect("set_ttl forever");
+        assert_eq!(ttl_updated.ttl, SessionTtl::Forever);
+        assert_eq!(ttl_updated.expires_at_ms, None);
+
+        // Non-attaching peek & inspect read live host output & /proc metadata!
+        let peeked = peek_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+            20,
+        )
+        .await
+        .expect("peek");
+        assert!(
+            peeked.contains("MGMT_READY_BANNER"),
+            "peek must return viewport text without attaching: {peeked:?}"
+        );
+
+        let inspected = inspect_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+        )
+        .await
+        .expect("inspect");
+        assert!(inspected.cwd.is_some(), "Linux /proc CWD must be populated");
+
+        // Simulate daemon restart -> `adopt_all` preserves name, tags, and `forever` TTL!
+        reset_in_memory_registry_for_restart_simulation();
+        init_state_dir(tmp.path()).unwrap();
+        assert_eq!(adopt_all(|_| Ok(())).await, 1);
+
+        let after_adopt = inspect_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+        )
+        .await
+        .expect("inspect by preserved name after restart");
+        assert_eq!(after_adopt.name.as_deref(), Some("build-agent"));
+        assert_eq!(after_adopt.tags, vec!["gpu".to_string(), "long".to_string()]);
+        assert_eq!(after_adopt.ttl, SessionTtl::Forever);
+
+        // Non-attaching verified kill terminates child & updates catalog to Terminated.
+        let killed = kill_session_v2(
+            Some("org-v2-mgmt"),
+            Some("tester@example.com"),
+            None,
+            "build-agent",
+            false,
+        )
+        .await
+        .expect("non-attaching kill");
+        assert_eq!(killed.state, SessionStateV2::Terminated);
+        assert_eq!(live_session_count(), 0);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
     }
 }

@@ -26,9 +26,54 @@ pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// One address's TCP connect; the caller's own timeout bounds the whole dial.
 const PER_ADDR_CONNECT: Duration = Duration::from_secs(10);
+/// Per-hop TLS + WebSocket upgrade handshake timeout so a blackholed TLS
+/// middlebox on one address fails over to the next candidate instead of
+/// wedging for the caller's entire connect budget.
+pub const PER_HOP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bounded budget for dialing a local `fabricd` loopback proxy AND completing
 /// its TLS/WebSocket handshake before invalidating and falling back directly.
-const FABRIC_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Raised to 8 s so 500–1500 ms high-RTT weak links do not prematurely
+/// invalidate a healthy proxy.
+pub const FABRIC_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// SRTT-resilient WebSocket pong/keepalive deadline (floor 15 s, cap 45 s)
+/// so 1–2 s weak-network RTT spikes never drop an established signaling/DERP WS.
+pub fn ws_pong_deadline(srtt_ms: Option<u64>) -> Duration {
+    const FLOOR_MS: u64 = 15_000;
+    const CAP_MS: u64 = 45_000;
+    match srtt_ms {
+        Some(srtt) => {
+            let rttvar = srtt / 2;
+            let margin = rttvar.saturating_mul(4).max(5_000);
+            Duration::from_millis(srtt.saturating_add(margin).clamp(FLOOR_MS, CAP_MS))
+        }
+        None => Duration::from_millis(FLOOR_MS),
+    }
+}
+
+/// Jittered exponential reconnect backoff (±25% jitter, clamped to `[250 ms, cap]`).
+pub fn jittered_reconnect_backoff(attempt: u32, base: Duration, cap: Duration) -> Duration {
+    use rand::Rng;
+    let cap_ms = cap.as_millis().min(u128::from(u64::MAX)) as u64;
+    let base_ms = base.as_millis().min(u128::from(u64::MAX)) as u64;
+    let shift = attempt.min(16);
+    let raw_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+    let min_ms = (raw_ms * 3 / 4).max(250).min(cap_ms.max(250));
+    let max_ms = (raw_ms * 5 / 4).min(cap_ms.max(min_ms)).max(min_ms);
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
+/// Sleep for `delay`, waking early and returning `true` if an OS sleep/wake
+/// event arrives so callers can reset reconnect backoff and retry immediately.
+pub async fn sleep_backoff_or_wake(
+    delay: Duration,
+    wake_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        res = wake_rx.changed() => res.is_ok(),
+    }
+}
 
 /// `connect_async`, with the host's address from `ctl_dns`. An address literal,
 /// or a name nothing knows, takes `connect_async`'s own path unchanged.
@@ -51,8 +96,20 @@ pub async fn connect(url: &str) -> Result<(Ws, Response), tungstenite::Error> {
     for addr in &addrs {
         match tokio::time::timeout(PER_ADDR_CONNECT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
-                // fr-134: allowed — the WS dial helper itself.
-                let done = client_async_tls_with_config(url, stream, None, None).await;
+                tunnel_core::tcp_perf::tune_tcp_stream(&stream, false);
+                let done = match tokio::time::timeout(
+                    PER_HOP_HANDSHAKE_TIMEOUT,
+                    // fr-134: allowed — the WS dial helper itself.
+                    client_async_tls_with_config(url, stream, None, None),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(tungstenite::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("TLS/WS handshake to {addr} timed out"),
+                    ))),
+                };
                 // An HTTP answer (a 401, say) proves the address; anything else
                 // may be a server that moved, so look again behind the caller.
                 if let Err(e) = &done
@@ -95,8 +152,20 @@ pub async fn connect_via(
             )));
         }
     };
-    // fr-134: allowed — the WS dial helper itself.
-    client_async_tls_with_config(url, stream, None, None).await
+    tunnel_core::tcp_perf::tune_tcp_stream(&stream, false);
+    match tokio::time::timeout(
+        PER_HOP_HANDSHAKE_TIMEOUT,
+        // fr-134: allowed — the WS dial helper itself.
+        client_async_tls_with_config(url, stream, None, None),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("TLS/WS handshake via entry {entry} timed out"),
+        ))),
+    }
 }
 
 /// FR-134 — dial a centre WebSocket (such as central `/derp`) along the management path ladder:
@@ -172,6 +241,20 @@ where
     F: Fn(std::net::SocketAddr) -> Option<(String, std::net::SocketAddr)>,
     Inv: Fn(&str, std::net::SocketAddr),
 {
+    connect_with_fabric_lookup_timeout(url, lookup, invalidate, FABRIC_PROXY_HANDSHAKE_TIMEOUT)
+        .await
+}
+
+async fn connect_with_fabric_lookup_timeout<F, Inv>(
+    url: &str,
+    lookup: F,
+    invalidate: Inv,
+    proxy_timeout: Duration,
+) -> Result<(Ws, Response), tungstenite::Error>
+where
+    F: Fn(std::net::SocketAddr) -> Option<(String, std::net::SocketAddr)>,
+    Inv: Fn(&str, std::net::SocketAddr),
+{
     if let Some(target) = resolve_single_canonical_addr(url).await
         && let Some((route_id, local_listen)) = lookup(target)
     {
@@ -179,11 +262,11 @@ where
             let stream = TcpStream::connect(local_listen)
                 .await
                 .map_err(tungstenite::Error::Io)?;
-            let _ = stream.set_nodelay(true);
+            tunnel_core::tcp_perf::tune_tcp_stream(&stream, false);
             // fr-134: allowed — the WS dial helper itself.
             client_async_tls_with_config(url, stream, None, None).await
         };
-        match tokio::time::timeout(FABRIC_PROXY_HANDSHAKE_TIMEOUT, via_fabric).await {
+        match tokio::time::timeout(proxy_timeout, via_fabric).await {
             Ok(Ok(ok)) => return Ok(ok),
             Ok(Err(e @ tungstenite::Error::Http(_))) => return Err(e),
             Ok(Err(e)) => {
@@ -201,7 +284,7 @@ where
                     route_id = %route_id,
                     local_listen = %local_listen,
                     %target,
-                    timeout = ?FABRIC_PROXY_HANDSHAKE_TIMEOUT,
+                    timeout = ?proxy_timeout,
                     "ws_connect: fabricd loopback dial/handshake timed out; falling back to direct connect"
                 );
                 invalidate(&route_id, local_listen);
@@ -458,9 +541,10 @@ mod tests {
 
         let invalidated = std::sync::Arc::new(AtomicUsize::new(0));
         let inv = std::sync::Arc::clone(&invalidated);
+        assert_eq!(FABRIC_PROXY_HANDSHAKE_TIMEOUT, Duration::from_secs(8));
         let (mut ws, _) = tokio::time::timeout(
-            Duration::from_secs(7),
-            connect_with_fabric_lookup(
+            Duration::from_secs(5),
+            connect_with_fabric_lookup_timeout(
                 &url,
                 |target| {
                     assert_eq!(target, backend_addr);
@@ -471,6 +555,7 @@ mod tests {
                     assert_eq!(addr, stalled_addr);
                     inv.fetch_add(1, Ordering::SeqCst);
                 },
+                Duration::from_millis(500),
             ),
         )
         .await
@@ -495,5 +580,36 @@ mod tests {
 
         stalled_task.abort();
         backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_pong_deadline_and_wake_backoff_are_weak_network_resilient() {
+        assert_eq!(ws_pong_deadline(None), Duration::from_secs(15));
+        assert_eq!(ws_pong_deadline(Some(1_500)), Duration::from_secs(15));
+        assert_eq!(ws_pong_deadline(Some(6_000)), Duration::from_secs(18));
+        assert_eq!(ws_pong_deadline(Some(25_000)), Duration::from_secs(45));
+
+        for attempt in 0..8 {
+            let d = jittered_reconnect_backoff(
+                attempt,
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+            );
+            assert!(d >= Duration::from_millis(250));
+            assert!(d <= Duration::from_secs(30));
+        }
+
+        // Sleep backoff must break immediately when an OS wake signal fires.
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let sleeper = tokio::spawn(async move {
+            sleep_backoff_or_wake(Duration::from_secs(60), &mut rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send_replace(1);
+        let woke = tokio::time::timeout(Duration::from_secs(2), sleeper)
+            .await
+            .expect("must wake immediately instead of sleeping 60 s")
+            .unwrap();
+        assert!(woke);
     }
 }

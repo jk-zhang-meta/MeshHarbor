@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot, watch};
 use tunnel_core::localapi::LocalVpnLiveConnection;
 
 pub const DEFAULT_DELAY_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
@@ -588,10 +589,121 @@ impl Drop for WinJobGuard {
     }
 }
 
-struct ChildState {
-    child: Option<Child>,
-    exited_reason: Option<String>,
+/// Structured telemetry recorded by the proactive `child.wait()` watchdog
+/// when a managed Mihomo process exits unexpectedly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MihomoExitEvent {
+    pub reason: String,
+    pub exit_code: Option<i32>,
+    pub pid: Option<u32>,
+    pub uptime_ms: u64,
+    pub unexpected: bool,
+}
+
+/// Callback fired proactively by the `child.wait()` watchdog on unexpected exit.
+pub type MihomoExitCallback = Arc<dyn Fn(MihomoExitEvent) + Send + Sync + 'static>;
+
+/// Result of flushing Mihomo connections + Fake-IP DNS cache after an OS roam
+/// or sleep/wake event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoamFlushReport {
+    pub connections_closed: bool,
+    pub fakeip_flushed: bool,
+    pub fakeip_unsupported: bool,
+}
+
+struct WatchdogState {
+    has_child: bool,
+    exited: Option<MihomoExitEvent>,
     stopped: bool,
+    callback: Option<MihomoExitCallback>,
+}
+
+fn spawn_child_watchdog(
+    mut child: Child,
+    started_at: Instant,
+    shared: Arc<std::sync::Mutex<WatchdogState>>,
+    exit_tx: watch::Sender<Option<MihomoExitEvent>>,
+    stop_rx: oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    let pid = child.id();
+    tokio::spawn(async move {
+        tokio::pin!(stop_rx);
+        tokio::select! {
+            res = child.wait() => {
+                let uptime_ms = started_at.elapsed().as_millis() as u64;
+                let (reason, exit_code) = match res {
+                    Ok(status) => (
+                        format!("Mihomo exited unexpectedly ({status})"),
+                        status.code(),
+                    ),
+                    Err(err) => (
+                        format!("failed to wait on Mihomo child process: {err}"),
+                        None,
+                    ),
+                };
+                let (event_opt, cb_opt) = {
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    st.has_child = false;
+                    if st.stopped {
+                        (None, None)
+                    } else {
+                        let ev = MihomoExitEvent {
+                            reason,
+                            exit_code,
+                            pid,
+                            uptime_ms,
+                            unexpected: true,
+                        };
+                        st.exited = Some(ev.clone());
+                        let cb = st.callback.clone();
+                        (Some(ev), cb)
+                    }
+                };
+                if let Some(ev) = event_opt {
+                    tracing::warn!(
+                        pid = ?ev.pid,
+                        exit_code = ?ev.exit_code,
+                        uptime_ms = ev.uptime_ms,
+                        reason = %ev.reason,
+                        "mihomo watchdog: child exited unexpectedly"
+                    );
+                    let _ = exit_tx.send(Some(ev.clone()));
+                    if let Some(cb) = cb_opt {
+                        cb(ev);
+                    }
+                }
+            }
+            _ = &mut stop_rx => {
+                {
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    st.stopped = true;
+                    st.callback = None;
+                }
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                }
+
+                match tokio::time::timeout(STOP_GRACE_TIMEOUT, child.wait()).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::warn!("mihomo: graceful stop timed out; forcing hard kill");
+                        let _ = child.kill().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    }
+                }
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                st.has_child = false;
+            }
+        }
+    })
 }
 
 /// Managed running Mihomo process + authenticated loopback controller client.
@@ -603,14 +715,20 @@ pub struct MihomoRuntimeHandle {
     ctrl_secret: String,
     version_display: Option<String>,
     http: reqwest::Client,
-    child: std::sync::Mutex<ChildState>,
+    started_at: Instant,
+    pid: Option<u32>,
+    watchdog_state: Arc<std::sync::Mutex<WatchdogState>>,
+    exit_rx: watch::Receiver<Option<MihomoExitEvent>>,
+    stop_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     log_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(target_os = "windows")]
     _win_job: Option<WinJobGuard>,
 }
 
 impl MihomoRuntimeHandle {
-    /// Pre-validate `config_path` with `-t`, spawn Mihomo, drain stdout/stderr cleanly,
+    /// Pre-validate `config_path` with `-t`, spawn Mihomo with a dedicated
+    /// proactive `child.wait()` watchdog task, drain stdout/stderr cleanly,
     /// and wait up to 5s for `GET http://127.0.0.1:<ctrl_port>/version` -> `200 OK`.
     pub async fn start(
         binary_path: PathBuf,
@@ -618,6 +736,27 @@ impl MihomoRuntimeHandle {
         config_path: PathBuf,
         ctrl_port: u16,
         ctrl_secret: String,
+    ) -> Result<Self> {
+        Self::start_with_exit_callback(
+            binary_path,
+            home_dir,
+            config_path,
+            ctrl_port,
+            ctrl_secret,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start`] with an optional proactive crash callback invoked the
+    /// instant the dedicated `child.wait()` watchdog observes an unexpected exit.
+    pub async fn start_with_exit_callback(
+        binary_path: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        ctrl_port: u16,
+        ctrl_secret: String,
+        on_exit: Option<MihomoExitCallback>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&home_dir)
             .with_context(|| format!("create Mihomo home dir {}", home_dir.display()))?;
@@ -644,6 +783,8 @@ impl MihomoRuntimeHandle {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn Mihomo binary {}", binary_path.display()))?;
+        let pid = child.id();
+        let started_at = Instant::now();
 
         #[cfg(target_os = "windows")]
         let win_job = Some(attach_mandatory_win_job(&mut child, "mihomo").await?);
@@ -673,6 +814,24 @@ impl MihomoRuntimeHandle {
             .context("build loopback Mihomo controller HTTP client")?;
         let ctrl_base_url = format!("http://127.0.0.1:{ctrl_port}");
 
+        // Spawn the proactive `child.wait()` watchdog immediately so unexpected
+        // crashes during OR after startup are detected without waiting for polling.
+        let watchdog_state = Arc::new(std::sync::Mutex::new(WatchdogState {
+            has_child: true,
+            exited: None,
+            stopped: false,
+            callback: on_exit,
+        }));
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let watchdog_task = spawn_child_watchdog(
+            child,
+            started_at,
+            Arc::clone(&watchdog_state),
+            exit_tx,
+            stop_rx,
+        );
+
         let handle = Self {
             binary_path,
             home_dir,
@@ -681,11 +840,12 @@ impl MihomoRuntimeHandle {
             ctrl_secret,
             version_display: None,
             http,
-            child: std::sync::Mutex::new(ChildState {
-                child: Some(child),
-                exited_reason: None,
-                stopped: false,
-            }),
+            started_at,
+            pid,
+            watchdog_state,
+            exit_rx,
+            stop_tx: std::sync::Mutex::new(Some(stop_tx)),
+            watchdog_task: Mutex::new(Some(watchdog_task)),
             log_tasks: Mutex::new(tasks),
             #[cfg(target_os = "windows")]
             _win_job: win_job,
@@ -705,6 +865,55 @@ impl MihomoRuntimeHandle {
         })
     }
 
+    /// Install (or replace) the proactive unexpected-exit callback. If the
+    /// watchdog already observed an unexpected exit before this call, `cb` is
+    /// invoked immediately so there is zero race window after `start()`.
+    pub fn set_exit_callback(&self, cb: MihomoExitCallback) {
+        let already_exited = {
+            let mut st = self
+                .watchdog_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.stopped {
+                return;
+            }
+            if let Some(ev) = st.exited.clone() {
+                Some(ev)
+            } else {
+                st.callback = Some(cb.clone());
+                None
+            }
+        };
+        if let Some(ev) = already_exited {
+            cb(ev);
+        }
+    }
+
+    /// Subscribe to the proactive `child.wait()` watchdog's unexpected-exit watch channel.
+    pub fn subscribe_exit(&self) -> watch::Receiver<Option<MihomoExitEvent>> {
+        self.exit_rx.clone()
+    }
+
+    /// Latest unexpected-exit crash telemetry recorded by the watchdog, if any.
+    pub fn last_exit_event(&self) -> Option<MihomoExitEvent> {
+        let st = self
+            .watchdog_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.stopped {
+            return None;
+        }
+        st.exited.clone()
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn uptime(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
     async fn wait_for_controller_ready(&self) -> Result<Option<String>> {
         let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
         let url = format!("{}/version", self.ctrl_base_url);
@@ -717,8 +926,11 @@ impl MihomoRuntimeHandle {
                 bail!("Mihomo exited prematurely during startup: {reason}");
             }
             {
-                let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.child.is_none() {
+                let guard = self
+                    .watchdog_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.has_child && guard.exited.is_none() {
                     bail!("Mihomo child process handle missing during startup");
                 }
             }
@@ -794,58 +1006,29 @@ impl MihomoRuntimeHandle {
         self.version_display.as_deref()
     }
 
-    /// Non-blocking check for unexpected Mihomo child exit via `Child::try_wait()`.
+    /// Non-blocking check for unexpected Mihomo child exit recorded by the
+    /// proactive `child.wait()` watchdog.
     ///
-    /// Returns `Some(reason)` if the child process exited unexpectedly (or failed to poll),
-    /// and `None` while the child is still running or after an intentional `stop_and_wait()`.
-    /// Uses `&self` so it can be called directly on `Arc<MihomoRuntimeHandle>` as well as
-    /// `&mut MihomoRuntimeHandle`.
+    /// Returns `Some(reason)` if the child process exited unexpectedly, and
+    /// `None` while the child is still running or after an intentional
+    /// `stop_and_wait()`.
     pub fn try_check_exited(&self) -> Option<String> {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .watchdog_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.stopped {
             return None;
         }
-        if let Some(ref reason) = guard.exited_reason {
-            return Some(reason.clone());
-        }
-        let ch = guard.child.as_mut()?;
-        match ch.try_wait() {
-            Ok(None) => None,
-            Ok(Some(status)) => {
-                let reason = format!("Mihomo exited unexpectedly ({status})");
-                guard.exited_reason = Some(reason.clone());
-                guard.child = None;
-                Some(reason)
-            }
-            Err(err) => {
-                let reason = format!("failed to poll Mihomo child process: {err}");
-                guard.exited_reason = Some(reason.clone());
-                Some(reason)
-            }
-        }
+        guard.exited.as_ref().map(|ev| ev.reason.clone())
     }
 
     pub async fn is_alive(&self) -> bool {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.stopped || guard.exited_reason.is_some() {
-            return false;
-        }
-        match guard.child.as_mut() {
-            Some(ch) => match ch.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    guard.exited_reason = Some(format!("Mihomo exited unexpectedly ({status})"));
-                    guard.child = None;
-                    false
-                }
-                Err(err) => {
-                    guard.exited_reason =
-                        Some(format!("failed to poll Mihomo child process: {err}"));
-                    false
-                }
-            },
-            None => false,
-        }
+        let guard = self
+            .watchdog_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !guard.stopped && guard.exited.is_none() && guard.has_child
     }
 
     /// Pre-validate `config_path` with `-t` and hot-reload Mihomo via `PUT /configs?force=true`.
@@ -1411,6 +1594,65 @@ impl MihomoRuntimeHandle {
         Ok(())
     }
 
+    /// Flush all stale active connections (`DELETE /connections`) and clear the
+    /// Mihomo Fake-IP DNS cache (`POST /cache/fakeip/flush`) upon an OS network
+    /// change (Wi-Fi <-> 5G roam) or sleep/wake event so client traffic recovers
+    /// in <1 s instead of hanging on dead sockets.
+    pub async fn flush_connections_on_roam(&self) -> Result<RoamFlushReport> {
+        let mut report = RoamFlushReport::default();
+
+        // 1. Immediately tear down all dead sockets bound to the previous uplink.
+        let conn_url = format!("{}/connections", self.ctrl_base_url);
+        let resp = self
+            .http
+            .delete(&conn_url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .context("Mihomo roam flush DELETE /connections")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo roam flush DELETE /connections returned HTTP {status}: {body}");
+        }
+        report.connections_closed = true;
+
+        // 2. Best-effort Fake-IP / DNS cache flush (optional on non-fake-ip setups).
+        let fakeip_url = format!("{}/cache/fakeip/flush", self.ctrl_base_url);
+        match self
+            .http
+            .post(&fakeip_url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                report.fakeip_flushed = true;
+            }
+            Ok(r)
+                if matches!(
+                    r.status().as_u16(),
+                    404 | 405 | 501
+                ) =>
+            {
+                report.fakeip_unsupported = true;
+            }
+            Ok(r) => {
+                tracing::debug!(
+                    status = %r.status(),
+                    "mihomo roam flush: POST /cache/fakeip/flush returned non-2xx"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(%e, "mihomo roam flush: POST /cache/fakeip/flush failed");
+            }
+        }
+
+        Ok(report)
+    }
+
     /// Fetch active compiled rules from `GET /rules` as typed `{ type, payload, proxy, size }` entries.
     pub async fn get_rules(&self) -> Result<Vec<MihomoRuleEntry>> {
         let url = format!("{}/rules", self.ctrl_base_url);
@@ -1495,31 +1737,25 @@ impl MihomoRuntimeHandle {
 
     /// Gracefully terminate Mihomo (SIGTERM -> 3s wait -> hard kill) and reap child + log tasks.
     pub async fn stop_and_wait(&self) {
-        let mut child_opt = {
-            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self
+                .watchdog_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.stopped = true;
-            guard.child.take()
-        };
-        if let Some(ref mut ch) = child_opt {
-            #[cfg(unix)]
-            if let Some(pid) = ch.id() {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = ch.start_kill();
-            }
-
-            match tokio::time::timeout(STOP_GRACE_TIMEOUT, ch.wait()).await {
-                Ok(_) => {}
-                Err(_) => {
-                    tracing::warn!("mihomo: graceful stop timed out; forcing hard kill");
-                    let _ = ch.kill().await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), ch.wait()).await;
-                }
-            }
+            guard.callback = None;
+        }
+        if let Some(tx) = self
+            .stop_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        let watchdog = self.watchdog_task.lock().await.take();
+        if let Some(task) = watchdog {
+            let _ = task.await;
         }
         let tasks = std::mem::take(&mut *self.log_tasks.lock().await);
         for t in tasks {
@@ -1536,6 +1772,25 @@ impl MihomoRuntimeHandle {
             .timeout(Duration::from_secs(6))
             .build()
             .unwrap();
+        let started_at = Instant::now();
+        let pid = child.as_ref().and_then(Child::id);
+        let watchdog_state = Arc::new(std::sync::Mutex::new(WatchdogState {
+            has_child: child.is_some(),
+            exited: None,
+            stopped: false,
+            callback: None,
+        }));
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let watchdog_task = child.map(|ch| {
+            spawn_child_watchdog(
+                ch,
+                started_at,
+                Arc::clone(&watchdog_state),
+                exit_tx,
+                stop_rx,
+            )
+        });
         MihomoRuntimeHandle {
             binary_path: PathBuf::new(),
             home_dir: PathBuf::new(),
@@ -1544,11 +1799,12 @@ impl MihomoRuntimeHandle {
             ctrl_secret: "test-secret".to_string(),
             version_display: None,
             http,
-            child: std::sync::Mutex::new(ChildState {
-                child,
-                exited_reason: None,
-                stopped: false,
-            }),
+            started_at,
+            pid,
+            watchdog_state,
+            exit_rx,
+            stop_tx: std::sync::Mutex::new(Some(stop_tx)),
+            watchdog_task: Mutex::new(watchdog_task),
             log_tasks: Mutex::new(Vec::new()),
             #[cfg(target_os = "windows")]
             _win_job: None,
@@ -2546,6 +2802,225 @@ mod tests {
             primary_timeout_ms < 1_200,
             "primary timeout query param must subtract HTTP overhead below 1200ms cap, got {primary_timeout_ms}"
         );
+
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proactive_child_wait_watchdog_detects_unexpected_exit_and_fires_callback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let cfg_file = home_dir.join("config.yaml");
+        std::fs::write(&cfg_file, "mixed-port: 0\n").unwrap();
+        let trigger = tmp.path().join("die.now");
+        let fake_bin = tmp.path().join("fake-mihomo-wd.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\nexit 17\n",
+            trigger.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        let ctrl_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ctrl_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.starts_with("/proxies") {
+                    r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#
+                } else {
+                    r#"{"version":"v-wd","meta":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (cb_tx, cb_rx) = oneshot::channel::<MihomoExitEvent>();
+        let cb_tx = Arc::new(std::sync::Mutex::new(Some(cb_tx)));
+        let cb: MihomoExitCallback = Arc::new(move |ev| {
+            if let Some(tx) = cb_tx.lock().unwrap().take() {
+                let _ = tx.send(ev);
+            }
+        });
+
+        let handle = MihomoRuntimeHandle::start_with_exit_callback(
+            fake_bin,
+            home_dir,
+            cfg_file,
+            ctrl_port,
+            "secret-wd".into(),
+            Some(cb),
+        )
+        .await
+        .expect("watchdog handle must start");
+        let mut watch_rx = handle.subscribe_exit();
+        assert!(handle.is_alive().await);
+        assert!(watch_rx.borrow().is_none());
+
+        // Trigger crash WITHOUT calling try_check_exited() or is_alive():
+        // the background child.wait() watchdog must proactively detect exit and
+        // fire BOTH the callback and the watch channel!
+        std::fs::write(&trigger, b"crash").unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), cb_rx)
+            .await
+            .expect("watchdog callback must fire proactively")
+            .unwrap();
+        assert!(ev.unexpected);
+        assert_eq!(ev.exit_code, Some(17));
+        assert!(ev.reason.contains("Mihomo exited unexpectedly"));
+
+        tokio::time::timeout(Duration::from_secs(1), watch_rx.changed())
+            .await
+            .expect("exit watch channel must notify")
+            .unwrap();
+        assert_eq!(watch_rx.borrow().as_ref().unwrap().exit_code, Some(17));
+        assert!(!handle.is_alive().await);
+        assert!(handle.try_check_exited().is_some());
+
+        ctrl_srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intentional_stop_and_wait_does_not_fire_unexpected_exit_callback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let cfg_file = home_dir.join("config.yaml");
+        std::fs::write(&cfg_file, "mixed-port: 0\n").unwrap();
+        let fake_bin = tmp.path().join("fake-mihomo-clean.sh");
+        std::fs::write(
+            &fake_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nexec sleep 30\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        let ctrl_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ctrl_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.starts_with("/proxies") {
+                    r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#
+                } else {
+                    r#"{"version":"v-clean","meta":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let handle = MihomoRuntimeHandle::start_with_exit_callback(
+            fake_bin,
+            home_dir,
+            cfg_file,
+            ctrl_port,
+            "secret-clean".into(),
+            Some(Arc::new(move |_| {
+                fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        )
+        .await
+        .unwrap();
+
+        handle.stop_and_wait().await;
+        assert!(
+            !fired.load(std::sync::atomic::Ordering::SeqCst),
+            "intentional stop_and_wait must never trigger unexpected-exit callback"
+        );
+        assert!(handle.try_check_exited().is_none());
+        assert!(!handle.is_alive().await);
+
+        ctrl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_connections_on_roam_closes_connections_and_flushes_fakeip_cache() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let return_404_fakeip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_srv = Arc::clone(&return_404_fakeip);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().await.push(first_line.clone());
+
+                let status = if first_line.starts_with("POST /cache/fakeip/flush ")
+                    && flag_srv.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    "404 Not Found"
+                } else {
+                    "204 No Content"
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        let r1 = handle
+            .flush_connections_on_roam()
+            .await
+            .expect("roam flush should succeed");
+        assert!(r1.connections_closed);
+        assert!(r1.fakeip_flushed);
+        assert!(!r1.fakeip_unsupported);
+
+        return_404_fakeip.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r2 = handle
+            .flush_connections_on_roam()
+            .await
+            .expect("404 on optional fakeip flush must remain non-fatal");
+        assert!(r2.connections_closed);
+        assert!(!r2.fakeip_flushed);
+        assert!(r2.fakeip_unsupported);
+
+        let reqs = seen.lock().await.clone();
+        assert!(reqs[0].starts_with("DELETE /connections "));
+        assert!(reqs[1].starts_with("POST /cache/fakeip/flush "));
+        assert!(reqs[2].starts_with("DELETE /connections "));
+        assert!(reqs[3].starts_with("POST /cache/fakeip/flush "));
 
         srv.abort();
     }

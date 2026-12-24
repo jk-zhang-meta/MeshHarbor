@@ -6,7 +6,9 @@
 //! Pure rendering and selection helpers take all inputs explicitly so they are
 //! unit-tested without a live daemon or TTY.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal as _, Write as _};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -15,10 +17,21 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use serde::Serialize;
+use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     self, DirectoryError, GpuCardView, GpuFleetPage, GpuHostView, GpuUsersPage,
 };
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
+/// Upper bound for each background LocalAPI fleet poll so a wedged daemon/node
+/// never stalls even the background task indefinitely.
+const WATCH_POLL_RPC_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum exponential backoff ceiling for unreachable fleet/peers.
+const WATCH_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// 60fps-grade terminal input poll slice (~16 ms) so keystrokes stay instant.
+const WATCH_INPUT_SLICE: Duration = Duration::from_millis(16);
+/// Periodic UI redraw tick so staleness counters (`stale 12s`) advance smoothly.
+const WATCH_TICK_REDRAW: Duration = Duration::from_millis(250);
 
 /// Arguments for `mh nvitop` (alias `mh gpu`).
 #[derive(Debug, Args)]
@@ -520,6 +533,501 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Per-node or fleet-level exponential backoff tracking for unreachable peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerBackoffState {
+    pub failures: u32,
+    pub next_retry_at: Instant,
+    pub last_error: Option<String>,
+}
+
+/// Immutable UI snapshot published over a `watch` channel by the background
+/// async poller so the TUI render/input loop NEVER awaits network/IPC I/O.
+#[derive(Debug, Clone, Default)]
+pub struct WatchSnapshot {
+    pub page: GpuFleetPage,
+    pub last_success_at: Option<Instant>,
+    pub last_error: Option<String>,
+    pub fetch_in_flight: bool,
+    pub consecutive_errors: u32,
+    pub next_retry_at: Option<Instant>,
+    pub recent_changes: Vec<String>,
+    pub per_host_last_fresh: HashMap<String, Instant>,
+}
+
+impl WatchSnapshot {
+    /// Seconds since the last fresh fleet snapshot when the displayed data is
+    /// stale (either because an error occurred or elapsed exceeds `2 * interval`).
+    pub fn stale_secs(&self, now: Instant, base_interval: Duration) -> Option<u64> {
+        let last = self.last_success_at?;
+        let elapsed = now.saturating_duration_since(last);
+        let threshold = base_interval.saturating_mul(2).max(Duration::from_secs(2));
+        if self.last_error.is_some() || elapsed >= threshold {
+            Some(elapsed.as_secs())
+        } else {
+            None
+        }
+    }
+
+    /// Remaining seconds until the next scheduled retry backoff expires, if backed off.
+    pub fn next_retry_in_secs(&self, now: Instant) -> Option<u64> {
+        let target = self.next_retry_at?;
+        let rem = target.saturating_duration_since(now);
+        if rem.is_zero() {
+            None
+        } else {
+            Some(rem.as_secs().max(1))
+        }
+    }
+
+    /// Build a live-aged view of `page` so per-host staleness (`[STALE 12s]`)
+    /// advances smoothly every second while displaying cached data.
+    pub fn rendered_page(&self, now: Instant, base_interval: Duration) -> GpuFleetPage {
+        let mut page = self.page.clone();
+        let stale_threshold = base_interval.saturating_mul(2).max(Duration::from_secs(2));
+        for h in &mut page.hosts {
+            if let Some(fresh_at) = self.per_host_last_fresh.get(&h.agent_id) {
+                let elapsed = now.saturating_duration_since(*fresh_at);
+                if self.last_error.is_some() || elapsed >= stale_threshold {
+                    h.age_ms = Some(elapsed.as_millis().min(i64::MAX as u128) as i64);
+                    if h.freshness == "fresh" && elapsed >= stale_threshold {
+                        h.freshness = "stale".to_string();
+                    }
+                }
+            }
+        }
+        page
+    }
+}
+
+/// Pure, injectable-clock cache and per-node exponential backoff state machine
+/// driving the background poller of `mh nvitop --watch`.
+#[derive(Debug)]
+pub struct WatchCacheState {
+    base_interval: Duration,
+    max_backoff: Duration,
+    cached_hosts: HashMap<String, (GpuHostView, Instant)>,
+    host_backoffs: HashMap<String, PeerBackoffState>,
+    fleet_backoff: Option<PeerBackoffState>,
+    last_page: GpuFleetPage,
+    last_success_at: Option<Instant>,
+    last_error: Option<String>,
+    prev_card_states: HashMap<(String, String), String>,
+    recent_changes: VecDeque<String>,
+}
+
+impl WatchCacheState {
+    pub fn new(base_interval: Duration) -> Self {
+        Self::with_max_backoff(base_interval, WATCH_MAX_BACKOFF)
+    }
+
+    pub fn with_max_backoff(base_interval: Duration, max_backoff: Duration) -> Self {
+        let base = base_interval.max(Duration::from_millis(500));
+        Self {
+            base_interval: base,
+            max_backoff: max_backoff.max(base),
+            cached_hosts: HashMap::new(),
+            host_backoffs: HashMap::new(),
+            fleet_backoff: None,
+            last_page: GpuFleetPage::default(),
+            last_success_at: None,
+            last_error: None,
+            prev_card_states: HashMap::new(),
+            recent_changes: VecDeque::new(),
+        }
+    }
+
+    /// Compute capped exponential backoff (`base * 2^(failures - 1)` clamped to `max_backoff`).
+    pub fn compute_backoff(base: Duration, failures: u32, max_backoff: Duration) -> Duration {
+        let shift = failures.saturating_sub(1).min(6);
+        let mult = 1u32.checked_shl(shift).unwrap_or(64);
+        base.saturating_mul(mult).min(max_backoff.max(base))
+    }
+
+    /// Whether the background poller is allowed to issue a fleet fetch at `now`.
+    pub fn should_poll_fleet(&self, now: Instant) -> bool {
+        self.fleet_backoff
+            .as_ref()
+            .is_none_or(|b| now >= b.next_retry_at)
+    }
+
+    /// When explicit host selectors are supplied, skip selectors currently in
+    /// per-node exponential backoff so unreachable nodes don't slow down healthy ones.
+    /// Returns `(selectors_to_poll, earliest_backed_off_wake)`.
+    pub fn active_host_selectors(
+        &self,
+        requested: &[String],
+        now: Instant,
+    ) -> (Vec<String>, Option<Instant>) {
+        if requested.is_empty() {
+            return (Vec::new(), None);
+        }
+        let mut active = Vec::new();
+        let mut earliest_wake: Option<Instant> = None;
+        for sel in requested {
+            let key = sel.trim().to_ascii_lowercase();
+            if let Some(bo) = self.host_backoffs.get(&key)
+                && now < bo.next_retry_at
+            {
+                earliest_wake = Some(match earliest_wake {
+                    Some(prev) => prev.min(bo.next_retry_at),
+                    None => bo.next_retry_at,
+                });
+                continue;
+            }
+            active.push(sel.clone());
+        }
+        (active, earliest_wake)
+    }
+
+    /// Record a per-node unreachable/offline failure and advance its exponential backoff.
+    pub fn record_peer_unreachable(
+        &mut self,
+        peer_key: &str,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Duration {
+        let key = peer_key.trim().to_ascii_lowercase();
+        let failures = self
+            .host_backoffs
+            .get(&key)
+            .map(|b| b.failures.saturating_add(1))
+            .unwrap_or(1);
+        let delay = Self::compute_backoff(self.base_interval, failures, self.max_backoff);
+        self.host_backoffs.insert(
+            key,
+            PeerBackoffState {
+                failures,
+                next_retry_at: now + delay,
+                last_error: reason,
+            },
+        );
+        delay
+    }
+
+    /// Inspect current per-node backoff state (keyed case-insensitively by host name or agent_id).
+    pub fn peer_backoff(&self, peer_key: &str) -> Option<&PeerBackoffState> {
+        self.host_backoffs.get(&peer_key.trim().to_ascii_lowercase())
+    }
+
+    /// Clear all backoffs immediately (invoked when the user presses `r`).
+    pub fn reset_backoffs(&mut self) {
+        self.fleet_backoff = None;
+        self.host_backoffs.clear();
+    }
+
+    /// Ingest a successful fleet snapshot: updates cached hosts, tracks state
+    /// changes, resets backoffs for healthy hosts, advances per-node backoff for
+    /// offline/stale hosts, and retains last-known GPU cards for offline hosts.
+    pub fn record_fleet_success(&mut self, mut page: GpuFleetPage, now: Instant, unix_secs: u64) {
+        self.fleet_backoff = None;
+        self.last_error = None;
+        self.last_success_at = Some(now);
+
+        let has_prev = !self.prev_card_states.is_empty();
+        let mut next_states = HashMap::new();
+        let ts_str = format!(
+            "{:02}:{:02}:{:02}Z",
+            (unix_secs / 3600) % 24,
+            (unix_secs / 60) % 60,
+            unix_secs % 60
+        );
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for h in &mut page.hosts {
+            seen_ids.insert(h.agent_id.clone());
+            let id_key = h.agent_id.to_ascii_lowercase();
+            let name_key = h.name.to_ascii_lowercase();
+            let disp_key = h
+                .display_name
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+
+            let healthy = h.is_online && h.freshness == "fresh" && !h.lagging;
+            if healthy {
+                self.host_backoffs.remove(&id_key);
+                self.host_backoffs.remove(&name_key);
+                if let Some(ref dk) = disp_key {
+                    self.host_backoffs.remove(dk);
+                }
+                self.cached_hosts
+                    .insert(h.agent_id.clone(), (h.clone(), now));
+            } else {
+                // Unreachable/stale peer: apply exponential backoff and retain
+                // last-known cached GPU cards if the degraded response omitted them.
+                let reason = h.status_detail.clone().or_else(|| Some(h.freshness.clone()));
+                self.record_peer_unreachable(&id_key, reason.clone(), now);
+                self.record_peer_unreachable(&name_key, reason.clone(), now);
+                if let Some(ref dk) = disp_key {
+                    self.record_peer_unreachable(dk, reason, now);
+                }
+                if let Some((cached, fresh_at)) = self.cached_hosts.get(&h.agent_id) {
+                    if h.gpus.is_empty() && !cached.gpus.is_empty() {
+                        h.gpus = cached.gpus.clone();
+                        h.total_count = cached.total_count;
+                        h.free_count = cached.free_count;
+                        h.busy_count = cached.busy_count;
+                        h.held_idle_count = cached.held_idle_count;
+                    }
+                    let stale_ms = now.saturating_duration_since(*fresh_at).as_millis() as i64;
+                    if h.age_ms.is_none() {
+                        h.age_ms = Some(stale_ms);
+                    }
+                } else {
+                    self.cached_hosts
+                        .insert(h.agent_id.clone(), (h.clone(), now));
+                }
+            }
+
+            let h_label = h.display_name.as_deref().unwrap_or(&h.name);
+            for g in &h.gpus {
+                let key = (h.agent_id.clone(), g.uuid.clone());
+                if has_prev
+                    && let Some(old_st) = self.prev_card_states.get(&key)
+                    && old_st != &g.state
+                {
+                    let slot = if g.backend.as_deref() == Some("ascend")
+                        || g.uuid.starts_with("ASCEND-")
+                    {
+                        format!("NPU{}", g.vendor_index.unwrap_or(g.idx))
+                    } else if g.backend.as_deref() == Some("tpu") || g.uuid.starts_with("TPU-") {
+                        format!("TPU{}", g.vendor_index.unwrap_or(g.idx))
+                    } else {
+                        format!("GPU#{}", g.idx)
+                    };
+                    self.recent_changes.push_front(format!(
+                        "[{ts_str}] {h_label} {slot}: {old_st} -> {}",
+                        g.state
+                    ));
+                    while self.recent_changes.len() > 5 {
+                        self.recent_changes.pop_back();
+                    }
+                }
+                next_states.insert(key, g.state.clone());
+            }
+        }
+
+        // Preserve any previously cached host omitted from a partial selective poll
+        // (e.g., while that host is skipped due to per-node backoff).
+        for (aid, (cached_host, fresh_at)) in &self.cached_hosts {
+            if !seen_ids.contains(aid) {
+                let mut stale_host = cached_host.clone();
+                stale_host.freshness = "stale".to_string();
+                stale_host.age_ms =
+                    Some(now.saturating_duration_since(*fresh_at).as_millis() as i64);
+                page.hosts.push(stale_host);
+            }
+        }
+
+        self.prev_card_states = next_states;
+        self.last_page = page;
+    }
+
+    /// Record a fleet-level fetch failure/timeout: preserves last-known cached
+    /// page and advances exponential backoff.
+    pub fn record_fleet_error(&mut self, err: String, now: Instant) -> Duration {
+        let failures = self
+            .fleet_backoff
+            .as_ref()
+            .map(|b| b.failures.saturating_add(1))
+            .unwrap_or(1);
+        let delay = Self::compute_backoff(self.base_interval, failures, self.max_backoff);
+        self.fleet_backoff = Some(PeerBackoffState {
+            failures,
+            next_retry_at: now + delay,
+            last_error: Some(err.clone()),
+        });
+        self.last_error = Some(err);
+        delay
+    }
+
+    pub fn next_poll_at(&self, now: Instant) -> Instant {
+        match &self.fleet_backoff {
+            Some(b) => b.next_retry_at.max(now),
+            None => now + self.base_interval,
+        }
+    }
+
+    pub fn snapshot(&self, fetch_in_flight: bool) -> WatchSnapshot {
+        let per_host_last_fresh = self
+            .cached_hosts
+            .iter()
+            .map(|(k, (_, ts))| (k.clone(), *ts))
+            .collect();
+        WatchSnapshot {
+            page: self.last_page.clone(),
+            last_success_at: self.last_success_at,
+            last_error: self.last_error.clone(),
+            fetch_in_flight,
+            consecutive_errors: self.fleet_backoff.as_ref().map_or(0, |b| b.failures),
+            next_retry_at: self.fleet_backoff.as_ref().map(|b| b.next_retry_at),
+            recent_changes: self.recent_changes.iter().cloned().collect(),
+            per_host_last_fresh,
+        }
+    }
+}
+
+/// Format a concise staleness banner/badge (`stale 12s`, `stale 12s · retry in 4s`).
+pub fn format_staleness_badge(
+    stale_secs: Option<u64>,
+    next_retry_in_secs: Option<u64>,
+    fetch_in_flight: bool,
+    lang: Lang,
+) -> Option<String> {
+    let s = stale_secs?;
+    let base = match lang {
+        Lang::En => format!("stale {s}s"),
+        Lang::Zh => format!("陈旧 {s}s"),
+    };
+    if fetch_in_flight {
+        Some(match lang {
+            Lang::En => format!("{base} · refreshing…"),
+            Lang::Zh => format!("{base} · 刷新中…"),
+        })
+    } else if let Some(retry) = next_retry_in_secs {
+        Some(match lang {
+            Lang::En => format!("{base} · retry in {retry}s"),
+            Lang::Zh => format!("{base} · {retry}s后重试"),
+        })
+    } else {
+        Some(base)
+    }
+}
+
+/// Spawn the decoupled async background poller that pushes [`WatchSnapshot`]
+/// updates over a `watch` channel while keeping the TUI render/input loop
+/// 100% non-blocking (zero IPC `.await` on the UI loop!).
+fn spawn_watch_poller(
+    org_hint: String,
+    live: bool,
+    interval: Duration,
+    lease_interval_ms: Option<u32>,
+    hosts: Vec<String>,
+    snap_tx: watch::Sender<WatchSnapshot>,
+    force_refresh: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut cache = WatchCacheState::new(interval);
+        let mut client_opt: Option<localapi::Client> = None;
+        let mut resolved_org = org_hint.clone();
+        let mut first_fetch = true;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let now = Instant::now();
+            if cache.should_poll_fleet(now) {
+                let _ = snap_tx.send(cache.snapshot(true));
+
+                // Ensure LocalAPI client with bounded timeout so a stalled socket
+                // never hangs the background poller.
+                if client_opt.is_none() {
+                    match tokio::time::timeout(WATCH_POLL_RPC_TIMEOUT, localapi::connect()).await {
+                        Ok(Ok(mut c)) => {
+                            if resolved_org.is_empty() && !org_hint.is_empty() {
+                                resolved_org = org_hint.clone();
+                            }
+                            if resolved_org.is_empty() {
+                                resolved_org = crate::localclient::resolve_default_org(
+                                    &mut c,
+                                    (!org_hint.is_empty()).then_some(org_hint.as_str()),
+                                )
+                                .await;
+                            }
+                            client_opt = Some(c);
+                        }
+                        Ok(Err(e)) => {
+                            let msg = format!(
+                                "cannot reach local meshharbord ({e}). Is the daemon running?"
+                            );
+                            cache.record_fleet_error(msg, Instant::now());
+                            let _ = snap_tx.send(cache.snapshot(false));
+                        }
+                        Err(_) => {
+                            cache.record_fleet_error(
+                                "timed out connecting to local meshharbord".to_string(),
+                                Instant::now(),
+                            );
+                            let _ = snap_tx.send(cache.snapshot(false));
+                        }
+                    }
+                }
+
+                if let Some(ref mut client) = client_opt {
+                    let poll_now = Instant::now();
+                    let (active_hosts, _) = cache.active_host_selectors(&hosts, poll_now);
+                    let query_hosts: &[String] = if hosts.is_empty() {
+                        &hosts
+                    } else if active_hosts.is_empty() {
+                        &hosts
+                    } else {
+                        &active_hosts
+                    };
+                    let wait_ms = if first_fetch && live { 1500 } else { 0 };
+                    first_fetch = false;
+
+                    let fetch_res = tokio::time::timeout(
+                        WATCH_POLL_RPC_TIMEOUT,
+                        client.gpu_fleet_with_interval(
+                            &resolved_org,
+                            live,
+                            wait_ms,
+                            query_hosts,
+                            lease_interval_ms,
+                        ),
+                    )
+                    .await;
+
+                    match fetch_res {
+                        Ok(Ok(page)) => {
+                            let unix_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            cache.record_fleet_success(page, Instant::now(), unix_secs);
+                        }
+                        Ok(Err(e)) => {
+                            cache.record_fleet_error(
+                                map_directory_err(e).to_string(),
+                                Instant::now(),
+                            );
+                            // Drop stale connection so next backoff cycle reconnects cleanly.
+                            client_opt = None;
+                        }
+                        Err(_) => {
+                            cache.record_fleet_error(
+                                format!(
+                                    "fleet poll timed out after {}s — showing cached snapshot",
+                                    WATCH_POLL_RPC_TIMEOUT.as_secs()
+                                ),
+                                Instant::now(),
+                            );
+                            client_opt = None;
+                        }
+                    }
+                    let _ = snap_tx.send(cache.snapshot(false));
+                }
+            }
+
+            let wake_at = cache.next_poll_at(Instant::now());
+            let sleep_dur = wake_at.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = force_refresh.notified() => {
+                    cache.reset_backoffs();
+                }
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    })
+}
+
 async fn run_watch(
     org: &str,
     live: bool,
@@ -531,23 +1039,26 @@ async fn run_watch(
         bail!("`mh nvitop --watch` requires an interactive terminal (TTY)");
     }
 
-    let mut client = localapi::connect().await.map_err(|e| {
-        anyhow!("cannot reach local meshharbord ({e}). Is the daemon running? Try `mh status`.")
-    })?;
-    let org =
-        crate::localclient::resolve_default_org(&mut client, (!org.is_empty()).then_some(org))
-            .await;
-
     let _guard = TerminalGuard::enter()?;
     let color = color_enabled();
     let clamped_ms = interval_ms.clamp(500, 60_000);
     let interval = Duration::from_millis(u64::from(clamped_ms));
     let lease_interval_ms = live.then_some(clamped_ms.clamp(500, 10_000));
 
-    let mut page = GpuFleetPage::default();
-    let mut last_err: Option<String> = None;
-    let mut first_fetch = true;
-    let mut next_refresh = Instant::now();
+    let (snap_tx, mut snap_rx) = watch::channel(WatchSnapshot::default());
+    let force_refresh = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let poller = spawn_watch_poller(
+        org.to_string(),
+        live,
+        interval,
+        lease_interval_ms,
+        hosts.to_vec(),
+        snap_tx,
+        Arc::clone(&force_refresh),
+        shutdown_rx,
+    );
 
     let mut show_procs = true;
     let mut sort = SortBy::Host;
@@ -557,226 +1068,200 @@ async fn run_watch(
     let mut selected_host_idx: usize = 0;
     let mut expanded_host: Option<String> = None;
     let mut scroll_offset: usize = 0;
-    let mut prev_card_states: std::collections::HashMap<(String, String), String> =
-        std::collections::HashMap::new();
-    let mut recent_changes: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut last_draw = Instant::now() - WATCH_TICK_REDRAW;
+    let mut needs_redraw = true;
 
     loop {
-        if Instant::now() >= next_refresh {
-            let wait_ms = if first_fetch && live { 1500 } else { 0 };
-            first_fetch = false;
-            match client
-                .gpu_fleet_with_interval(&org, live, wait_ms, hosts, lease_interval_ms)
-                .await
-            {
-                Ok(p) => {
-                    let has_prev = !prev_card_states.is_empty();
-                    let mut next_states = std::collections::HashMap::new();
-                    let secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let ts_str = format!(
-                        "{:02}:{:02}:{:02}Z",
-                        (secs / 3600) % 24,
-                        (secs / 60) % 60,
-                        secs % 60
-                    );
-                    for h in &p.hosts {
-                        let h_label = h.display_name.as_deref().unwrap_or(&h.name);
-                        for g in &h.gpus {
-                            let key = (h.agent_id.clone(), g.uuid.clone());
-                            if has_prev
-                                && let Some(old_st) = prev_card_states.get(&key)
-                                && old_st != &g.state
-                            {
-                                let slot = if g.backend.as_deref() == Some("ascend")
-                                    || g.uuid.starts_with("ASCEND-")
-                                {
-                                    format!("NPU{}", g.vendor_index.unwrap_or(g.idx))
-                                } else if g.backend.as_deref() == Some("tpu")
-                                    || g.uuid.starts_with("TPU-")
-                                {
-                                    format!("TPU{}", g.vendor_index.unwrap_or(g.idx))
-                                } else {
-                                    format!("GPU#{}", g.idx)
-                                };
-                                recent_changes.push_front(format!(
-                                    "[{ts_str}] {h_label} {slot}: {old_st} -> {}",
-                                    g.state
-                                ));
-                                while recent_changes.len() > 5 {
-                                    recent_changes.pop_back();
+        if snap_rx.has_changed().unwrap_or(false) {
+            let _ = snap_rx.borrow_and_update();
+            needs_redraw = true;
+        }
+        let now = Instant::now();
+        if needs_redraw || now.saturating_duration_since(last_draw) >= WATCH_TICK_REDRAW {
+            let snap = snap_rx.borrow().clone();
+            let page = snap.rendered_page(now, interval);
+            let stale_badge = format_staleness_badge(
+                snap.stale_secs(now, interval),
+                snap.next_retry_in_secs(now),
+                snap.fetch_in_flight,
+                lang,
+            );
+
+            let (cols, rows) = terminal::size().unwrap_or((100, 30));
+            let width = usize::from(cols).max(60);
+            let height = usize::from(rows).max(12);
+
+            let visible_hosts = filtered_sorted_hosts(&page.hosts, &filter, sort);
+            if !visible_hosts.is_empty() && selected_host_idx >= visible_hosts.len() {
+                selected_host_idx = visible_hosts.len() - 1;
+            }
+
+            let opts = RenderOpts {
+                color,
+                lang,
+                width,
+                show_procs,
+                sort,
+                filter: filter.clone(),
+                expanded_host: expanded_host.clone(),
+            };
+            let mut lines: Vec<String> = render_fleet_text(&page, &opts)
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+
+            if !snap.recent_changes.is_empty() {
+                lines.push(String::new());
+                lines.push(match lang {
+                    Lang::En => "Recent changes:".to_string(),
+                    Lang::Zh => "近期状态变化:".to_string(),
+                });
+                for ch in &snap.recent_changes {
+                    lines.push(format!("  • {ch}"));
+                }
+            }
+
+            if show_help {
+                lines.push(String::new());
+                lines.push(match lang {
+                    Lang::En => "Keys: q quit | / filter | s sort | p procs | r refresh | Enter detail | ↑/↓/PgUp/PgDn scroll | ? help".to_string(),
+                    Lang::Zh => "快捷键: q 退出 | / 过滤 | s 排序 | p 进程 | r 立即刷新 | Enter 详情 | ↑/↓/PgUp/PgDn 滚动 | ? 帮助".to_string(),
+                });
+            }
+            if let Some(badge) = &stale_badge {
+                let banner = match lang {
+                    Lang::En => format!("[cached · {badge}]"),
+                    Lang::Zh => format!("[缓存 · {badge}]"),
+                };
+                lines.push(paint(&truncate_width(&banner, width), "1;33", color));
+            }
+            if let Some(err) = &snap.last_error {
+                lines.push(format!("! {err}"));
+            }
+
+            let body_rows = height.saturating_sub(2);
+            let max_scroll = lines.len().saturating_sub(body_rows);
+            if scroll_offset > max_scroll {
+                scroll_offset = max_scroll;
+            }
+
+            let status_bar = format_watch_footer(
+                lang,
+                sort,
+                show_procs,
+                &filter,
+                filter_editing,
+                clamped_ms,
+                visible_hosts
+                    .get(selected_host_idx)
+                    .map(|h| host_label(h))
+                    .unwrap_or("—"),
+                stale_badge.as_deref(),
+                width,
+            );
+
+            let mut frame = String::with_capacity(width * height);
+            // DEC 2026 synchronized output prevents mid-frame flicker.
+            frame.push_str("\x1b[?2026h\x1b[H\x1b[2J");
+            for line in lines.iter().skip(scroll_offset).take(body_rows) {
+                frame.push_str(line);
+                frame.push_str("\r\n");
+            }
+            frame.push_str(&format!("\x1b[{};1H", height));
+            if color {
+                frame.push_str("\x1b[7m");
+                frame.push_str(&pad_right(&status_bar, width));
+                frame.push_str("\x1b[0m");
+            } else {
+                frame.push_str(&truncate_width(&status_bar, width));
+            }
+            frame.push_str("\x1b[?2026l");
+
+            let mut out = io::stdout();
+            out.write_all(frame.as_bytes())?;
+            out.flush()?;
+            last_draw = now;
+            needs_redraw = false;
+        }
+
+        // 60fps non-blocking input slice (~16 ms) + yield so background poller
+        // runs freely on the current-thread Tokio runtime without starving!
+        if event::poll(WATCH_INPUT_SLICE)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    needs_redraw = true;
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c')
+                    {
+                        break;
+                    }
+                    let snap = snap_rx.borrow().clone();
+                    let visible_hosts = filtered_sorted_hosts(&snap.page.hosts, &filter, sort);
+                    let (_, rows) = terminal::size().unwrap_or((100, 30));
+                    let body_rows = usize::from(rows).max(12).saturating_sub(2);
+                    if filter_editing {
+                        match key.code {
+                            KeyCode::Enter => filter_editing = false,
+                            KeyCode::Esc => {
+                                filter.clear();
+                                filter_editing = false;
+                            }
+                            KeyCode::Backspace => {
+                                filter.pop();
+                            }
+                            KeyCode::Char(c) => filter.push(c),
+                            _ => {}
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') | KeyCode::Esc => break,
+                            KeyCode::Char('/') => filter_editing = true,
+                            KeyCode::Char('s') => sort = sort.next(),
+                            KeyCode::Char('p') => show_procs = !show_procs,
+                            KeyCode::Char('?') => show_help = !show_help,
+                            KeyCode::Char('r') => force_refresh.notify_one(),
+                            KeyCode::Enter | KeyCode::Char('d') => {
+                                if let Some(h) = visible_hosts.get(selected_host_idx) {
+                                    if expanded_host.as_deref() == Some(h.agent_id.as_str()) {
+                                        expanded_host = None;
+                                    } else {
+                                        expanded_host = Some(h.agent_id.clone());
+                                    }
                                 }
                             }
-                            next_states.insert(key, g.state.clone());
-                        }
-                    }
-                    prev_card_states = next_states;
-                    page = p;
-                    last_err = None;
-                }
-                Err(e) => {
-                    last_err = Some(map_directory_err(e).to_string());
-                    if let Ok(reconn) = localapi::connect().await {
-                        client = reconn;
-                    }
-                }
-            }
-            next_refresh = Instant::now() + interval;
-        }
-
-        let (cols, rows) = terminal::size().unwrap_or((100, 30));
-        let width = usize::from(cols).max(60);
-        let height = usize::from(rows).max(12);
-
-        let visible_hosts = filtered_sorted_hosts(&page.hosts, &filter, sort);
-        if !visible_hosts.is_empty() && selected_host_idx >= visible_hosts.len() {
-            selected_host_idx = visible_hosts.len() - 1;
-        }
-
-        let opts = RenderOpts {
-            color,
-            lang,
-            width,
-            show_procs,
-            sort,
-            filter: filter.clone(),
-            expanded_host: expanded_host.clone(),
-        };
-        let mut lines: Vec<String> = render_fleet_text(&page, &opts)
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-
-        if !recent_changes.is_empty() {
-            lines.push(String::new());
-            lines.push(match lang {
-                Lang::En => "Recent changes:".to_string(),
-                Lang::Zh => "近期状态变化:".to_string(),
-            });
-            for ch in &recent_changes {
-                lines.push(format!("  • {ch}"));
-            }
-        }
-
-        if show_help {
-            lines.push(String::new());
-            lines.push(match lang {
-                Lang::En => "Keys: q quit | / filter | s sort | p procs | Enter detail | ↑/↓/PgUp/PgDn scroll | ? help".to_string(),
-                Lang::Zh => "快捷键: q 退出 | / 过滤 | s 排序 | p 进程 | Enter 详情 | ↑/↓/PgUp/PgDn 滚动 | ? 帮助".to_string(),
-            });
-        }
-        if let Some(err) = &last_err {
-            lines.push(format!("! {err}"));
-        }
-
-        let body_rows = height.saturating_sub(2);
-        let max_scroll = lines.len().saturating_sub(body_rows);
-        if scroll_offset > max_scroll {
-            scroll_offset = max_scroll;
-        }
-
-        let status_bar = format_watch_footer(
-            lang,
-            sort,
-            show_procs,
-            &filter,
-            filter_editing,
-            clamped_ms,
-            visible_hosts
-                .get(selected_host_idx)
-                .map(|h| host_label(h))
-                .unwrap_or("—"),
-            width,
-        );
-
-        let mut frame = String::with_capacity(width * height);
-        // DEC 2026 synchronized output prevents mid-frame flicker.
-        frame.push_str("\x1b[?2026h\x1b[H\x1b[2J");
-        for line in lines.iter().skip(scroll_offset).take(body_rows) {
-            frame.push_str(line);
-            frame.push_str("\r\n");
-        }
-        frame.push_str(&format!("\x1b[{};1H", height));
-        if color {
-            frame.push_str("\x1b[7m");
-            frame.push_str(&pad_right(&status_bar, width));
-            frame.push_str("\x1b[0m");
-        } else {
-            frame.push_str(&truncate_width(&status_bar, width));
-        }
-        frame.push_str("\x1b[?2026l");
-
-        let mut out = io::stdout();
-        out.write_all(frame.as_bytes())?;
-        out.flush()?;
-
-        // Poll input in short slices so refresh stays responsive.
-        let poll_budget = next_refresh
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(120));
-        if event::poll(poll_budget)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                break;
-            }
-            if filter_editing {
-                match key.code {
-                    KeyCode::Enter => filter_editing = false,
-                    KeyCode::Esc => {
-                        filter.clear();
-                        filter_editing = false;
-                    }
-                    KeyCode::Backspace => {
-                        filter.pop();
-                    }
-                    KeyCode::Char(c) => filter.push(c),
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('/') => filter_editing = true,
-                    KeyCode::Char('s') => sort = sort.next(),
-                    KeyCode::Char('p') => show_procs = !show_procs,
-                    KeyCode::Char('?') => show_help = !show_help,
-                    KeyCode::Char('r') => next_refresh = Instant::now(),
-                    KeyCode::Enter | KeyCode::Char('d') => {
-                        if let Some(h) = visible_hosts.get(selected_host_idx) {
-                            if expanded_host.as_deref() == Some(h.agent_id.as_str()) {
-                                expanded_host = None;
-                            } else {
-                                expanded_host = Some(h.agent_id.clone());
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                scroll_offset = scroll_offset.saturating_add(1);
+                                if selected_host_idx + 1 < visible_hosts.len() {
+                                    selected_host_idx += 1;
+                                }
                             }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                scroll_offset = scroll_offset.saturating_sub(1);
+                                selected_host_idx = selected_host_idx.saturating_sub(1);
+                            }
+                            KeyCode::PageDown => {
+                                scroll_offset = scroll_offset.saturating_add(body_rows.max(1));
+                            }
+                            KeyCode::PageUp => {
+                                scroll_offset = scroll_offset.saturating_sub(body_rows.max(1));
+                            }
+                            _ => {}
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if scroll_offset < max_scroll {
-                            scroll_offset += 1;
-                        }
-                        if selected_host_idx + 1 < visible_hosts.len() {
-                            selected_host_idx += 1;
-                        }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        scroll_offset = scroll_offset.saturating_sub(1);
-                        selected_host_idx = selected_host_idx.saturating_sub(1);
-                    }
-                    KeyCode::PageDown => {
-                        scroll_offset = (scroll_offset + body_rows.max(1)).min(max_scroll);
-                    }
-                    KeyCode::PageUp => {
-                        scroll_offset = scroll_offset.saturating_sub(body_rows.max(1));
-                    }
-                    _ => {}
                 }
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
+                _ => {}
             }
         }
+        // Yield once per slice so the background poller task makes immediate
+        // progress even on `mh`'s single-threaded Tokio runtime!
+        tokio::task::yield_now().await;
     }
 
+    let _ = shutdown_tx.send(true);
+    poller.abort();
     Ok(())
 }
 
@@ -789,6 +1274,7 @@ fn format_watch_footer(
     filter_editing: bool,
     interval_ms: u32,
     selected: &str,
+    stale_badge: Option<&str>,
     width: usize,
 ) -> String {
     let raw = if filter_editing {
@@ -802,22 +1288,27 @@ fn format_watch_footer(
         } else {
             format!(" | /{filter}")
         };
+        let stale_part = stale_badge
+            .map(|b| format!(" | {b}"))
+            .unwrap_or_default();
         let cadence = format_interval_ms(interval_ms);
         match lang {
             Lang::En => format!(
-                " q quit | / filter | s sort:{} | p procs:{} | Enter detail({}) | ? help | {}{}",
+                " q quit | / filter | s sort:{} | p procs:{} | Enter detail({}) | ? help | {}{}{}",
                 sort.label(lang),
                 if show_procs { "on" } else { "off" },
                 selected,
                 cadence,
+                stale_part,
                 f_part,
             ),
             Lang::Zh => format!(
-                " q 退出 | / 过滤 | s 排序:{} | p 进程:{} | Enter 详情({}) | ? 帮助 | {}{}",
+                " q 退出 | / 过滤 | s 排序:{} | p 进程:{} | Enter 详情({}) | ? 帮助 | {}{}{}",
                 sort.label(lang),
                 if show_procs { "开" } else { "关" },
                 selected,
                 cadence,
+                stale_part,
                 f_part,
             ),
         }
@@ -2110,5 +2601,92 @@ mod tests {
         assert_eq!(format_interval_ms(1_000), "1s");
         assert_eq!(format_interval_ms(1_500), "1.5s");
         assert_eq!(format_interval_ms(2_000), "2s");
+    }
+
+    #[test]
+    fn nonblocking_watch_cache_retains_snapshot_computes_staleness_and_backs_off() {
+        let t0 = Instant::now();
+        let base = Duration::from_secs(1);
+        let mut cache = WatchCacheState::with_max_backoff(base, Duration::from_secs(16));
+
+        // Initial healthy fleet poll populates cache with zero staleness.
+        cache.record_fleet_success(sample_page(), t0, 1_760_000_000);
+        assert!(cache.should_poll_fleet(t0));
+        let snap0 = cache.snapshot(false);
+        assert_eq!(snap0.page.hosts.len(), 2);
+        assert_eq!(snap0.stale_secs(t0 + Duration::from_secs(1), base), None);
+
+        // Fleet fetch errors: exponential backoff 1s -> 2s -> 4s -> 8s -> 16s (capped),
+        // while cached hosts remain completely intact and staleness ticks accurately!
+        let d1 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(2));
+        assert_eq!(d1, Duration::from_secs(1));
+        assert!(!cache.should_poll_fleet(t0 + Duration::from_millis(2_500)));
+        assert!(cache.should_poll_fleet(t0 + Duration::from_secs(3)));
+
+        let d2 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(3));
+        assert_eq!(d2, Duration::from_secs(2));
+        let d3 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(5));
+        assert_eq!(d3, Duration::from_secs(4));
+        let d4 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(9));
+        assert_eq!(d4, Duration::from_secs(8));
+        let d5 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(17));
+        assert_eq!(d5, Duration::from_secs(16));
+        let d6 = cache.record_fleet_error("timeout".into(), t0 + Duration::from_secs(33));
+        assert_eq!(d6, Duration::from_secs(16), "backoff must cap at max_backoff");
+
+        let snap_err = cache.snapshot(false);
+        assert_eq!(
+            snap_err.page.hosts.len(),
+            2,
+            "last-known cached GPUs must stay visible during outages"
+        );
+        let t_check = t0 + Duration::from_secs(12);
+        assert_eq!(snap_err.stale_secs(t_check, base), Some(12));
+        let badge = format_staleness_badge(
+            snap_err.stale_secs(t_check, base),
+            Some(4),
+            false,
+            Lang::En,
+        )
+        .unwrap();
+        assert_eq!(badge, "stale 12s · retry in 4s");
+        let rendered = snap_err.rendered_page(t_check, base);
+        assert!(rendered.hosts.iter().all(|h| h.freshness == "stale"));
+        assert!(rendered.hosts.iter().all(|h| h.age_ms == Some(12_000)));
+
+        // Per-node exponential backoff skips offline node while keeping healthy node active.
+        let mut page_offline = sample_page();
+        page_offline.hosts[1].is_online = false;
+        page_offline.hosts[1].freshness = "offline".into();
+        page_offline.hosts[1].gpus.clear(); // offline report strips GPUs
+        cache.record_fleet_success(page_offline, t0 + Duration::from_secs(50), 1_760_000_050);
+
+        // Cached GPUs of offline node are preserved instead of vanishing!
+        let offline_host = cache
+            .snapshot(false)
+            .page
+            .hosts
+            .into_iter()
+            .find(|h| h.agent_id == "aid2")
+            .unwrap();
+        assert_eq!(
+            offline_host.gpus.len(),
+            2,
+            "cached GPUs must remain visible when peer goes offline"
+        );
+        assert_eq!(cache.peer_backoff("shared-node-b").unwrap().failures, 1);
+
+        let req = vec!["lab-a100".to_string(), "shared-node-b".to_string()];
+        let (active, wake) =
+            cache.active_host_selectors(&req, t0 + Duration::from_millis(50_200));
+        assert_eq!(active, vec!["lab-a100"]);
+        assert!(wake.is_some());
+
+        // Manual refresh resets all backoffs immediately.
+        cache.reset_backoffs();
+        let (active_after, wake_after) =
+            cache.active_host_selectors(&req, t0 + Duration::from_millis(50_200));
+        assert_eq!(active_after, req);
+        assert!(wake_after.is_none());
     }
 }

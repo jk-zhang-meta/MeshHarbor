@@ -6,14 +6,15 @@
 use std::time::Duration;
 
 use meshharbor_node_core::pty_resume::{
-    DEFAULT_ORPHAN_TTL_SECS, DEFAULT_RING_BYTES, ExitStatusInfo, PROTO_VERSION, RefuseReason,
-    RunAsDescriptor, SessionDescriptor, SessionId, SessionMode,
-    frame::{AttachFrame, FrameDecoder, HelloFrame, OpenedFrame, WireFrame},
+    DEFAULT_RING_BYTES, ExitStatusInfo, PROTO_VERSION, RefuseReason, RunAsDescriptor,
+    SessionDescriptor, SessionId, SessionMode,
+    frame::{AttachFrame, FrameDecoder, HelloFrame, OpenedFrame, WireFrame, encode_raw, read_raw_frame},
     ipc::{AttachStartFrame, IpcFrame, SpawnSpec},
     now_unix_ms,
     proof::compute_server_proof,
+    v2::types::{AttachRequestV2, AttachRole, OpenRequestV2, PROTO_VERSION_V2, SessionTtl},
 };
-use meshharbor_remote_control::models::{SshActivityKind, ssh_limits};
+use meshharbor_remote_control::models::SshActivityKind;
 use rand::RngCore;
 use russh::ChannelId;
 use sha2::{Digest, Sha256};
@@ -21,12 +22,19 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::{
-    HostIpcStream, IdempotentSpawnOutcome, ResumeLookup, attach_started_session,
-    compute_live_policy_digest, mark_detached, mark_ended, resume_enabled_globally,
-    snapshot_enabled_globally, spawn_session_idempotent, verify_and_attach_with_pixels,
+    HostIpcStream, IdempotentSpawnOutcome, ResumeLookup, SpawnV2Options, attach_started_session,
+    catalog_ops, compute_live_policy_digest, handle_mgmt_request_v2, mark_detached, mark_ended,
+    mark_watcher_detached, resolve_session_ttl, resume_enabled_globally, snapshot_enabled_globally,
+    spawn_session_idempotent_v2,
+    v2_proto::{
+        AttachedV2, MgmtRequestV2, OpenedV2, WIRE_V2_ATTACH, WIRE_V2_ATTACHED, WIRE_V2_META_UPDATE,
+        WIRE_V2_MGMT_REQ, WIRE_V2_MGMT_RESP, WIRE_V2_OPEN, WIRE_V2_OPENED,
+    },
+    verify_and_attach_v2, verify_and_attach_with_pixels,
 };
+use crate::ssh_pty_host::{HostStateRespV2, IPC_V2_META_PUSH};
 
-/// Everything the `meshharbor-pty@v1` subsystem task needs from `ssh::Handler`.
+/// Everything the `meshharbor-pty@v1` / `meshharbor-pty@v2` subsystem task needs from `ssh::Handler`.
 pub struct SubsystemContext {
     pub handle: russh::server::Handle,
     pub channel: ChannelId,
@@ -37,11 +45,17 @@ pub struct SubsystemContext {
     pub client_key_in_authorized_list: bool,
     pub classic_counted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub via_service: bool,
+    /// `true` when negotiated over `meshharbor-pty@v2`; `false` for legacy `meshharbor-pty@v1`.
+    pub protocol_v2: bool,
+    /// When set (shared-device stream), cancelling this token revokes/terminates
+    /// the spawned persistent PTY immediately rather than detaching it, and TTL
+    /// is bounded to the shared lease `session_secs`.
+    pub shared_lease_cancel: Option<tokio_util::sync::CancellationToken>,
     pub peer: std::net::SocketAddr,
     /// `Some` if the connection authenticated as a fresh grant or key-list session;
     /// `None` if authenticated as `ConnClass::ResumeOnly`.
     pub open_auth: Option<OpenAuthContext>,
-    /// `Some` if authenticated as `ConnClass::ResumeOnly` (may ONLY send `Attach`).
+    /// `Some` if authenticated as `ConnClass::ResumeOnly` (may ONLY send `Attach` or scoped `Mgmt`).
     pub resume_only: Option<ResumeLookup>,
     pub activity: Option<(crate::ssh::ActivitySink, Option<String>, String)>,
     pub cancel: tokio_util::sync::CancellationToken,
@@ -61,7 +75,7 @@ pub struct OpenAuthContext {
     pub key_list_auth: bool,
 }
 
-/// Serve one `meshharbor-pty@v1` SSH subsystem channel.
+/// Serve one `meshharbor-pty@v1` or `meshharbor-pty@v2` SSH subsystem channel.
 pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<Vec<u8>>) {
     let mut server_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut server_nonce);
@@ -70,8 +84,21 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
     if snapshot_enabled_globally() {
         caps.push("snapshot".to_string());
     }
+    if ctx.protocol_v2 {
+        caps.extend([
+            "v2".to_string(),
+            "watch".to_string(),
+            "takeover".to_string(),
+            "mgmt".to_string(),
+            "flood_coalesce".to_string(),
+        ]);
+    }
     let hello = WireFrame::Hello(HelloFrame {
-        proto_max: PROTO_VERSION,
+        proto_max: if ctx.protocol_v2 {
+            PROTO_VERSION_V2
+        } else {
+            PROTO_VERSION
+        },
         server_nonce,
         caps,
     });
@@ -80,15 +107,102 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
     }
 
     let mut decoder = FrameDecoder::new();
-    // Wait up to 10 s for the opening `Open` or `Attach` frame.
-    let first = match tokio::time::timeout(
+    // Wait up to 10 s for the opening `Open` / `Attach` / `Mgmt` frame.
+    let (first_ty, first_body) = match tokio::time::timeout(
         Duration::from_secs(10),
-        read_next_wire(&mut in_rx, &mut decoder),
+        read_next_raw(&mut in_rx, &mut decoder),
     )
     .await
     {
-        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(Some(raw))) => raw,
         _ => {
+            let _ = ctx.handle.close(ctx.channel).await;
+            return;
+        }
+    };
+
+    // ── Non-attaching v2 target management RPC (`WIRE_V2_MGMT_REQ`) ──
+    if first_ty == WIRE_V2_MGMT_REQ {
+        let mut cur_body = first_body;
+        let bound_sid_only = match &ctx.resume_only {
+            Some(ResumeLookup::Live(sid)) => Some(*sid),
+            Some(ResumeLookup::Tombstone { sid, .. }) => Some(*sid),
+            _ => None,
+        };
+        let principal = ctx.open_auth.as_ref().map(|a| a.principal.as_str());
+        loop {
+            let resp = match serde_json::from_slice::<MgmtRequestV2>(&cur_body) {
+                Ok(req) => handle_mgmt_request_v2(&ctx.org_id, principal, bound_sid_only, req).await,
+                Err(e) => super::v2_proto::MgmtResponseV2::err(format!("malformed mgmt request: {e}")),
+            };
+            if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_MGMT_RESP, &resp)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            // Allow pipelining additional management requests on the same channel.
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                read_next_raw(&mut in_rx, &mut decoder),
+            )
+            .await
+            {
+                Ok(Ok(Some((WIRE_V2_MGMT_REQ, next_body)))) => {
+                    cur_body = next_body;
+                }
+                _ => break,
+            }
+        }
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    // ── V2 1-RTT Open (`WIRE_V2_OPEN` -> `OpenRequestV2`) ──
+    if first_ty == WIRE_V2_OPEN {
+        let open_v2 = match serde_json::from_slice::<OpenRequestV2>(&first_body) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = send_wire(
+                    &ctx.handle,
+                    ctx.channel,
+                    &WireFrame::Refused(RefuseReason::Policy {
+                        detail: format!("malformed OpenRequestV2: {e}"),
+                    }),
+                )
+                .await;
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+        };
+        handle_open_v2(ctx, in_rx, decoder, server_nonce, open_v2).await;
+        return;
+    }
+
+    // ── V2 Attach / Watch / Takeover (`WIRE_V2_ATTACH` -> `AttachRequestV2`) ──
+    if first_ty == WIRE_V2_ATTACH {
+        let attach_v2 = match serde_json::from_slice::<AttachRequestV2>(&first_body) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = send_wire(
+                    &ctx.handle,
+                    ctx.channel,
+                    &WireFrame::Refused(RefuseReason::Policy {
+                        detail: format!("malformed AttachRequestV2: {e}"),
+                    }),
+                )
+                .await;
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+        };
+        handle_attach_v2(ctx, in_rx, decoder, server_nonce, attach_v2).await;
+        return;
+    }
+
+    let first = match WireFrame::decode_parts(first_ty, &first_body) {
+        Ok(frame) => frame,
+        Err(_) => {
             let _ = ctx.handle.close(ctx.channel).await;
             return;
         }
@@ -121,8 +235,7 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
                 let _ = ctx.handle.close(ctx.channel).await;
                 return;
             };
-            if ctx.via_service
-                || !resume_enabled_globally()
+            if !resume_enabled_globally()
                 || !(auth.key_list_auth || auth.resume_allowed == Some(true))
             {
                 let _ = send_wire(
@@ -185,30 +298,24 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
 
             let sid = SessionId::generate();
             let now = now_unix_ms();
-            // Compute remaining lifetime from the resolved grant deadline so
-            // delayed subsystem opens never reset or extend the session clock!
-            let ttl_secs = match auth.deadline {
-                Some(dl) => {
-                    let now_inst = tokio::time::Instant::now();
-                    if dl <= now_inst {
-                        let _ = send_wire(
-                            &ctx.handle,
-                            ctx.channel,
-                            &WireFrame::Refused(RefuseReason::Expired),
-                        )
-                        .await;
-                        let _ = ctx.handle.close(ctx.channel).await;
-                        return;
-                    }
-                    dl.saturating_duration_since(now_inst)
-                        .as_secs()
-                        .clamp(1, ssh_limits::MAX_SESSION_SECS)
-                }
-                None => ssh_limits::clamp_session_secs(auth.session_secs),
+            // SSH v2 TTL policy: default 7d (or configured `forever`), orphan
+            // survival ALWAYS inherits remaining detached TTL — never a hidden
+            // 10-minute kill! Shared-device streams clamp TTL to the share lease.
+            let effective_ttl = if ctx.shared_lease_cancel.is_some() {
+                SessionTtl::DurationSecs(auth.session_secs.max(1))
+            } else {
+                resolve_session_ttl(None)
             };
-            let deadline_ms = now.saturating_add(ttl_secs * 1000);
-            let detach_ttl_ms = ttl_secs * 1000;
-            let orphan_ttl_ms = DEFAULT_ORPHAN_TTL_SECS * 1000;
+            let (deadline_ms, detach_ttl_ms, orphan_ttl_ms) = match effective_ttl {
+                SessionTtl::Forever => (u64::MAX, u64::MAX, u64::MAX),
+                SessionTtl::DurationSecs(secs) => {
+                    let ms = secs.saturating_mul(1000);
+                    let dl = now.saturating_add(ms);
+                    let rem = SessionTtl::remaining_detach_ttl_ms(Some(dl), now);
+                    let orphan = SessionTtl::orphan_ttl_ms(rem).unwrap_or(ms);
+                    (dl, ms, orphan)
+                }
+            };
 
             let cmd_digest = open
                 .command
@@ -261,6 +368,12 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
             let open_xpixel = open.xpixel;
             let open_ypixel = open.ypixel;
 
+            let v2_opts = SpawnV2Options {
+                ttl: Some(effective_ttl),
+                shell_or_cmd: open.command.clone(),
+                ..Default::default()
+            };
+
             let spec = SpawnSpec {
                 mode: open.mode,
                 term: if open.term.is_empty() {
@@ -297,15 +410,16 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
                 return;
             }
 
-            let spawn_outcome = match spawn_session_idempotent(descriptor, spec, open_req_id).await
-            {
-                Ok(s) => s,
-                Err(reason) => {
-                    let _ = send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason)).await;
-                    let _ = ctx.handle.close(ctx.channel).await;
-                    return;
-                }
-            };
+            let spawn_outcome =
+                match spawn_session_idempotent_v2(descriptor, spec, open_req_id, v2_opts).await {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        let _ =
+                            send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason)).await;
+                        let _ = ctx.handle.close(ctx.channel).await;
+                        return;
+                    }
+                };
 
             match spawn_outcome {
                 IdempotentSpawnOutcome::Fresh(spawned) => {
@@ -349,6 +463,19 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
                     }
                     if spawned.entry.persist.survives_restart {
                         crate::ssh::release_classic_connection_slot(&ctx.classic_counted);
+                    }
+                    if let Some(shared_cancel) = ctx.shared_lease_cancel.clone() {
+                        let org_clone = ctx.org_id.clone();
+                        let sid_hex = sid.to_hex();
+                        tokio::spawn(async move {
+                            shared_cancel.cancelled().await;
+                            let _ = super::terminate_session_in_org(
+                                &org_clone,
+                                &sid_hex,
+                                meshharbor_node_core::pty_resume::TerminateReason::Revoked,
+                            )
+                            .await;
+                        });
                     }
 
                     if let Some((sink, grant_id, caller)) = &ctx.activity {
@@ -529,7 +656,7 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
         }
 
         WireFrame::Attach(attach) => {
-            if ctx.via_service || !resume_enabled_globally() {
+            if !resume_enabled_globally() {
                 let _ = send_wire(
                     &ctx.handle,
                     ctx.channel,
@@ -642,6 +769,538 @@ pub async fn run_subsystem(mut ctx: SubsystemContext, mut in_rx: mpsc::Receiver<
     }
 }
 
+async fn handle_open_v2(
+    mut ctx: SubsystemContext,
+    in_rx: mpsc::Receiver<Vec<u8>>,
+    decoder: FrameDecoder,
+    server_nonce: [u8; 32],
+    open: OpenRequestV2,
+) {
+    if ctx.resume_only.is_some() {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy {
+                detail: "resume-only connection may only Attach to an existing session".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+    let Some(auth) = ctx.open_auth.take() else {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy {
+                detail: "no open session entitlement".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    };
+    if !resume_enabled_globally()
+        || !(auth.key_list_auth || auth.resume_allowed == Some(true))
+    {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy {
+                detail: "resumable SSH is disabled by policy on this device".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+    if open.mode != SessionMode::Pty {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy {
+                detail: "only interactive PTY mode is currently enabled".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    let run_as = match auth.run_as {
+        Ok(r) => r,
+        Err(why) => {
+            let _ = send_wire(
+                &ctx.handle,
+                ctx.channel,
+                &WireFrame::Refused(RefuseReason::Policy { detail: why }),
+            )
+            .await;
+            let _ = ctx.handle.close(ctx.channel).await;
+            return;
+        }
+    };
+
+    if let Some(sentinel) = &auth.consent_sentinel
+        && let Err(why) = await_subsystem_consent(
+            &auth.asker,
+            &auth.caller_label,
+            sentinel,
+            "open a durable SSH v2 interactive shell",
+        )
+        .await
+    {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy { detail: why }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    let sid = open.session_id.unwrap_or_else(SessionId::generate);
+    let now = now_unix_ms();
+    let effective_ttl = if ctx.shared_lease_cancel.is_some() {
+        let cap = auth.session_secs.max(1);
+        match resolve_session_ttl(open.ttl) {
+            SessionTtl::Forever => SessionTtl::DurationSecs(cap),
+            SessionTtl::DurationSecs(s) => SessionTtl::DurationSecs(s.min(cap)),
+        }
+    } else {
+        resolve_session_ttl(open.ttl)
+    };
+    let (deadline_ms, detach_ttl_ms, orphan_ttl_ms) = match effective_ttl {
+        SessionTtl::Forever => (u64::MAX, u64::MAX, u64::MAX),
+        SessionTtl::DurationSecs(secs) => {
+            let ms = secs.saturating_mul(1000);
+            let dl = now.saturating_add(ms);
+            let rem = SessionTtl::remaining_detach_ttl_ms(Some(dl), now);
+            let orphan = SessionTtl::orphan_ttl_ms(rem).unwrap_or(ms);
+            (dl, ms, orphan)
+        }
+    };
+
+    let cmd_digest = open
+        .command
+        .as_ref()
+        .map(|c| hex::encode(Sha256::digest(c.as_bytes())));
+    let run_as_desc = match &run_as {
+        crate::exec::RunAs::Daemon => RunAsDescriptor::Daemon,
+        crate::exec::RunAs::ConsoleUser => RunAsDescriptor::ConsoleUser,
+        crate::exec::RunAs::Named(u) => RunAsDescriptor::Named {
+            username: u.clone(),
+            uid: None,
+            gid: None,
+        },
+    };
+    let two_factor_at_ms = if meshharbor_node_core::two_factor::active() {
+        Some(now)
+    } else {
+        None
+    };
+    let policy_digest = compute_live_policy_digest(auth.key_list_auth);
+
+    let descriptor = SessionDescriptor {
+        sid,
+        org_id: ctx.org_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        principal: auth.principal.clone(),
+        grant_id: auth.grant_id.clone(),
+        client_key_fp: ctx.client_key_fp.clone(),
+        host_key_fp: ctx.host_key_fp.clone(),
+        run_as: run_as_desc.clone(),
+        mode: open.mode,
+        cmd_digest,
+        created_ms: now,
+        deadline_ms,
+        detach_ttl_ms,
+        orphan_ttl_ms,
+        two_factor_at_ms,
+        offline_iat_ms: None,
+        offline_exp_ms: None,
+        via_service: ctx.via_service,
+        key_list_auth: auth.key_list_auth,
+        policy_digest,
+        epoch: 1,
+    };
+
+    let v2_opts = SpawnV2Options {
+        name: open.name.clone(),
+        tags: open.tags.clone(),
+        ttl: Some(effective_ttl),
+        desired_carrier: open.desired_carrier,
+        shell_or_cmd: open.command.clone(),
+        host_name: None,
+    };
+
+    let (eff_ram, _) = catalog_ops::probe_effective_ram_and_avail();
+    let tier_ring = meshharbor_node_core::pty_resume::v2::SessionWarningThresholds::for_effective_ram(
+        eff_ram,
+    )
+    .ring_bytes as u32;
+
+    let spec = SpawnSpec {
+        mode: open.mode,
+        term: if open.term.is_empty() {
+            "xterm-256color".into()
+        } else {
+            open.term.clone()
+        },
+        cols: open.cols,
+        rows: open.rows,
+        command: open.command.clone(),
+        env: meshharbor_node_core::pty_resume::filter_open_env(&open.env),
+        run_as: run_as_desc,
+        ring_bytes: tier_ring,
+    };
+
+    if crate::ssh::is_grant_or_principal_revoked(
+        &ctx.org_id,
+        auth.grant_id.as_deref(),
+        &auth.principal,
+        &auth.caller_label,
+    ) {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Revoked {
+                detail: "session revoked by administrator".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    let spawn_outcome = match spawn_session_idempotent_v2(
+        descriptor,
+        spec,
+        open.open_request_id,
+        v2_opts,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(reason) => {
+            let _ = send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason)).await;
+            let _ = ctx.handle.close(ctx.channel).await;
+            return;
+        }
+    };
+
+    match spawn_outcome {
+        IdempotentSpawnOutcome::Fresh(spawned) => {
+            if crate::ssh::is_grant_or_principal_revoked(
+                &ctx.org_id,
+                auth.grant_id.as_deref(),
+                &auth.principal,
+                &auth.caller_label,
+            ) {
+                let _ = super::terminate_session_in_org(
+                    &ctx.org_id,
+                    &spawned.entry.sid.to_hex(),
+                    meshharbor_node_core::pty_resume::TerminateReason::Revoked,
+                )
+                .await;
+                let _ = send_wire(
+                    &ctx.handle,
+                    ctx.channel,
+                    &WireFrame::Refused(RefuseReason::Revoked {
+                        detail: "session revoked by administrator".into(),
+                    }),
+                )
+                .await;
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+            let attach_gen = spawned.attach_gen;
+            let opened_v2 = OpenedV2 {
+                session_id: spawned.entry.sid,
+                resume_secret: *spawned.resume_secret,
+                persist: spawned.entry.persist.clone(),
+                meta: spawned.entry.meta.clone(),
+                epoch: 1,
+                ring_bytes: tier_ring,
+                detached_count_on_host: spawned.detached_count_on_host,
+                warnings: spawned.warnings.clone(),
+            };
+            if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_OPENED, &opened_v2)
+                .await
+                .is_err()
+            {
+                mark_detached(&spawned.entry.sid, attach_gen);
+                return;
+            }
+            if spawned.entry.persist.survives_restart {
+                crate::ssh::release_classic_connection_slot(&ctx.classic_counted);
+            }
+            if let Some(shared_cancel) = ctx.shared_lease_cancel.clone() {
+                let org_clone = ctx.org_id.clone();
+                let sid_hex = spawned.entry.sid.to_hex();
+                tokio::spawn(async move {
+                    shared_cancel.cancelled().await;
+                    let _ = super::terminate_session_in_org(
+                        &org_clone,
+                        &sid_hex,
+                        meshharbor_node_core::pty_resume::TerminateReason::Revoked,
+                    )
+                    .await;
+                });
+            }
+            if let Some((sink, grant_id, caller)) = &ctx.activity {
+                sink.report(
+                    grant_id.clone(),
+                    caller,
+                    SshActivityKind::Shell,
+                    Some(format!("persistent-v2 sid={}", spawned.entry.sid.short_hex())),
+                    None,
+                    true,
+                );
+            }
+
+            let server_proof = compute_server_proof(
+                &spawned.resume_secret,
+                &spawned.entry.sid,
+                &open.client_nonce,
+                &server_nonce,
+            );
+            let mut stream = spawned.stream;
+            let ipc_ok = IpcFrame::Wire(WireFrame::Hello(HelloFrame {
+                proto_max: PROTO_VERSION,
+                server_nonce,
+                caps: Vec::new(),
+            }))
+            .write_to(&mut stream)
+            .await
+            .is_ok()
+                && IpcFrame::Wire(WireFrame::Attach(AttachFrame {
+                    session_id: spawned.entry.sid,
+                    client_nonce: open.client_nonce,
+                    proof: [0u8; 32],
+                    last_rx: 0,
+                    last_rx_stderr: 0,
+                    c2s_next: 0,
+                    cols: open.cols,
+                    rows: open.rows,
+                    xpixel: open.xpixel,
+                    ypixel: open.ypixel,
+                }))
+                .write_to(&mut stream)
+                .await
+                .is_ok()
+                && IpcFrame::AttachStart(AttachStartFrame {
+                    last_rx: 0,
+                    c2s_next_client: 0,
+                    cols: open.cols,
+                    rows: open.rows,
+                    snapshot_allowed: snapshot_enabled_globally(),
+                    server_proof,
+                })
+                .write_to(&mut stream)
+                .await
+                .is_ok();
+            if !ipc_ok {
+                mark_detached(&spawned.entry.sid, attach_gen);
+                let _ = ctx.handle.close(ctx.channel).await;
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(2), IpcFrame::read_from(&mut stream))
+                .await
+            {
+                Ok(Ok(Some(IpcFrame::Wire(WireFrame::Attached(_))))) => {}
+                _ => {
+                    mark_detached(&spawned.entry.sid, attach_gen);
+                    let _ = ctx.handle.close(ctx.channel).await;
+                    return;
+                }
+            }
+            relay_loop_ex(
+                spawned.entry.sid,
+                attach_gen,
+                spawned.entry.host_supports_resize_px,
+                false,
+                stream,
+                in_rx,
+                decoder,
+                ctx,
+            )
+            .await;
+        }
+        IdempotentSpawnOutcome::AlreadyStarted(existing_sid) => {
+            let mut client_nonce = open.client_nonce;
+            if client_nonce == [0u8; 32] {
+                rand::rng().fill_bytes(&mut client_nonce);
+            }
+            let (attached, resume_secret) = match attach_started_session(
+                &ctx.org_id,
+                &existing_sid,
+                &server_nonce,
+                &client_nonce,
+                &ctx.client_key_fp,
+                ctx.client_key_in_authorized_list,
+                open.cols,
+                open.rows,
+                open.xpixel,
+                open.ypixel,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(reason) => {
+                    let _ = send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason)).await;
+                    let _ = ctx.handle.close(ctx.channel).await;
+                    return;
+                }
+            };
+            let warnings = catalog_ops::evaluate_live_host_warnings(
+                Some(&ctx.org_id),
+                Some(&attached.entry.descriptor.principal),
+            );
+            let opened_v2 = OpenedV2 {
+                session_id: existing_sid,
+                resume_secret: *resume_secret,
+                persist: attached.entry.persist.clone(),
+                meta: attached.entry.meta.clone(),
+                epoch: 1,
+                ring_bytes: attached.entry.meta.ring_bytes,
+                detached_count_on_host: 0,
+                warnings,
+            };
+            if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_OPENED, &opened_v2)
+                .await
+                .is_err()
+            {
+                mark_detached(&existing_sid, attached.attach_gen);
+                return;
+            }
+            if attached.entry.persist.survives_restart {
+                crate::ssh::release_classic_connection_slot(&ctx.classic_counted);
+            }
+            relay_loop_ex(
+                existing_sid,
+                attached.attach_gen,
+                attached.entry.host_supports_resize_px,
+                false,
+                attached.stream,
+                in_rx,
+                decoder,
+                ctx,
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_attach_v2(
+    ctx: SubsystemContext,
+    in_rx: mpsc::Receiver<Vec<u8>>,
+    decoder: FrameDecoder,
+    server_nonce: [u8; 32],
+    attach: AttachRequestV2,
+) {
+    if !resume_enabled_globally() {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::Policy {
+                detail: "resumable SSH is disabled by policy on this device".into(),
+            }),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+    if let Some(ResumeLookup::Tombstone { reason, .. }) = &ctx.resume_only {
+        let _ = send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason.clone())).await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+    if let Some(ResumeLookup::Live(bound_sid)) = ctx.resume_only
+        && bound_sid != attach.session_id
+    {
+        let _ = send_wire(
+            &ctx.handle,
+            ctx.channel,
+            &WireFrame::Refused(RefuseReason::BadProof),
+        )
+        .await;
+        let _ = ctx.handle.close(ctx.channel).await;
+        return;
+    }
+
+    let attached = match verify_and_attach_v2(
+        &ctx.org_id,
+        &attach.session_id,
+        attach.role,
+        attach.epoch,
+        attach.candidate_id,
+        &server_nonce,
+        &attach.client_nonce,
+        &attach.proof,
+        &ctx.host_key_fp,
+        &ctx.client_key_fp,
+        ctx.client_key_in_authorized_list,
+        attach.last_rx,
+        attach.c2s_next,
+        attach.cols,
+        attach.rows,
+        attach.xpixel,
+        attach.ypixel,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(reason) => {
+            let _ = send_wire(&ctx.handle, ctx.channel, &WireFrame::Refused(reason)).await;
+            let _ = ctx.handle.close(ctx.channel).await;
+            return;
+        }
+    };
+
+    let attached_wire = AttachedV2 {
+        server_proof: attached.attached_host.server_proof,
+        replay: attached.attached_host.replay,
+        replay_base_seq: attached.attached_host.replay_base_seq,
+        s2c_head: attached.attached_host.s2c_head,
+        gap_bytes: attached.attached_host.gap_bytes,
+        c2s_acked: attached.attached_host.c2s_acked,
+        epoch: attached.attached_host.epoch,
+        role: attached.attached_host.role,
+        meta: attached.entry.meta.clone(),
+        warnings: attached.warnings.clone(),
+    };
+    let is_watcher = attach.role == AttachRole::Watch;
+    if send_raw_json(&ctx.handle, ctx.channel, WIRE_V2_ATTACHED, &attached_wire)
+        .await
+        .is_err()
+    {
+        if is_watcher {
+            mark_watcher_detached(&attach.session_id);
+        } else {
+            mark_detached(&attach.session_id, attached.attach_gen);
+        }
+        return;
+    }
+
+    if attached.entry.persist.survives_restart {
+        crate::ssh::release_classic_connection_slot(&ctx.classic_counted);
+    }
+
+    relay_loop_ex(
+        attach.session_id,
+        attached.attach_gen,
+        attached.entry.host_supports_resize_px,
+        is_watcher,
+        attached.stream,
+        in_rx,
+        decoder,
+        ctx,
+    )
+    .await;
+}
+
 /// Translate client wire frames when relaying to an adopted older v1 PTY host
 /// that does not understand `0x16 ResizePx` (preventing `FrameError::UnknownType`).
 pub(crate) fn translate_wire_for_host(wf: WireFrame, host_supports_resize_px: bool) -> WireFrame {
@@ -658,17 +1317,54 @@ async fn relay_loop(
     attach_gen: u64,
     host_supports_resize_px: bool,
     stream: HostIpcStream,
+    in_rx: mpsc::Receiver<Vec<u8>>,
+    decoder: FrameDecoder,
+    ctx: SubsystemContext,
+) {
+    relay_loop_ex(
+        sid,
+        attach_gen,
+        host_supports_resize_px,
+        false,
+        stream,
+        in_rx,
+        decoder,
+        ctx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_loop_ex(
+    sid: SessionId,
+    attach_gen: u64,
+    host_supports_resize_px: bool,
+    is_watcher: bool,
+    stream: HostIpcStream,
     mut in_rx: mpsc::Receiver<Vec<u8>>,
     mut decoder: FrameDecoder,
     ctx: SubsystemContext,
 ) {
+    enum RelayIpcMsg {
+        Frame(IpcFrame),
+        MetaPush(HostStateRespV2),
+    }
+
     let (mut ipc_rd, mut ipc_wr) = tokio::io::split(stream);
-    // Dedicated reader task makes `tokio::select!` 100% cancel-safe (partial
-    // `IpcFrame::read_from` reads can NEVER be cancelled mid-frame!).
-    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcFrame>(128);
+    let (ipc_tx, mut ipc_rx) = mpsc::channel::<RelayIpcMsg>(128);
     let ipc_reader = tokio::spawn(async move {
-        while let Ok(Some(frame)) = IpcFrame::read_from(&mut ipc_rd).await {
-            if ipc_tx.send(frame).await.is_err() {
+        while let Ok(Some((ty, body))) = read_raw_frame(&mut ipc_rd).await {
+            if ty == IPC_V2_META_PUSH {
+                if let Ok(hs) = serde_json::from_slice::<HostStateRespV2>(&body)
+                    && ipc_tx.send(RelayIpcMsg::MetaPush(hs)).await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            if let Ok(frame) = IpcFrame::decode_parts(ty, &body)
+                && ipc_tx.send(RelayIpcMsg::Frame(frame)).await.is_err()
+            {
                 break;
             }
         }
@@ -685,9 +1381,21 @@ async fn relay_loop(
             let is_detach = matches!(wf, WireFrame::Detach);
             let is_term = matches!(wf, WireFrame::Terminate);
             let is_exit_ack = matches!(wf, WireFrame::ExitAck);
+            // Read-only watchers may only send Ping/Pong/Ack/Detach!
+            if is_watcher
+                && !matches!(
+                    wf,
+                    WireFrame::Ping { .. }
+                        | WireFrame::Pong { .. }
+                        | WireFrame::Ack { .. }
+                        | WireFrame::Detach
+                )
+            {
+                continue;
+            }
             let wf = translate_wire_for_host(wf, host_supports_resize_px);
             let ipc_write_res = IpcFrame::Wire(wf).write_to(&mut ipc_wr).await;
-            if is_exit_ack {
+            if is_exit_ack && !is_watcher {
                 if let Some(st) = pending_exit.take() {
                     mark_ended(&sid, st);
                     terminated_or_exited = true;
@@ -698,24 +1406,22 @@ async fn relay_loop(
                 break 'outer;
             }
             if is_detach {
-                debug!(sid = %sid.short_hex(), "ssh-persist: client detached cleanly");
+                debug!(sid = %sid.short_hex(), is_watcher, "ssh-persist: client detached cleanly");
                 break 'outer;
             }
-            if is_term {
-                // Wait briefly for the host to confirm child termination with
-                // `WireFrame::Exited` so `mh ssh --kill` / `~.` get confirmed exit.
+            if is_term && !is_watcher {
                 let wait_until = tokio::time::Instant::now() + Duration::from_secs(3);
                 while tokio::time::Instant::now() < wait_until {
                     let rem = wait_until.saturating_duration_since(tokio::time::Instant::now());
                     match tokio::time::timeout(rem, ipc_rx.recv()).await {
-                        Ok(Some(IpcFrame::Wire(WireFrame::Exited(st)))) => {
+                        Ok(Some(RelayIpcMsg::Frame(IpcFrame::Wire(WireFrame::Exited(st))))) => {
                             mark_ended(&sid, st.clone());
                             terminated_or_exited = true;
                             let _ =
                                 send_wire(&ctx.handle, ctx.channel, &WireFrame::Exited(st)).await;
                             break;
                         }
-                        Ok(Some(IpcFrame::Wire(other))) => {
+                        Ok(Some(RelayIpcMsg::Frame(IpcFrame::Wire(other)))) => {
                             let _ = send_wire(&ctx.handle, ctx.channel, &other).await;
                         }
                         Ok(Some(_)) => continue,
@@ -728,9 +1434,6 @@ async fn relay_loop(
 
         tokio::select! {
             _ = ctx.cancel.cancelled() => {
-                // Daemon shutting down or session generation cancelled.
-                // Do NOT kill the host here — CloseAccess explicitly calls
-                // `ssh_persist::terminate_all`, while restart/update leaves hosts alive!
                 break;
             }
             _ = async {
@@ -739,8 +1442,6 @@ async fn relay_loop(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                // Bounded ExitAck linger expired: leave session detached so client
-                // can still reconnect and recover final output + exit status.
                 break;
             }
             chunk = in_rx.recv() => {
@@ -751,9 +1452,22 @@ async fn relay_loop(
                     None => break,
                 }
             }
-            frame = ipc_rx.recv() => {
-                match frame {
-                    Some(IpcFrame::Wire(wf)) => {
+            msg = ipc_rx.recv() => {
+                match msg {
+                    Some(RelayIpcMsg::MetaPush(hs)) => {
+                        if let Some(meta) = catalog_ops::sync_host_state_into_registry(&sid, &hs)
+                            && ctx.protocol_v2
+                        {
+                            let _ = send_raw_json(
+                                &ctx.handle,
+                                ctx.channel,
+                                WIRE_V2_META_UPDATE,
+                                &meta,
+                            )
+                            .await;
+                        }
+                    }
+                    Some(RelayIpcMsg::Frame(IpcFrame::Wire(wf))) => {
                         let superseded = matches!(
                             wf,
                             WireFrame::Notice(meshharbor_node_core::pty_resume::NoticeKind::Superseded)
@@ -764,16 +1478,9 @@ async fn relay_loop(
                             None
                         };
                         if send_wire(&ctx.handle, ctx.channel, &wf).await.is_err() {
-                            // Do NOT mark_ended before `Exited` actually wrote
-                            // to the SSH channel — a drop right here leaves the
-                            // session replayable so the client can reconnect and
-                            // receive its final output + exit status.
                             break;
                         }
-                        if let Some(st) = exited_status {
-                            // Enter bounded ExitedPendingAck linger: keep the
-                            // session live until the client explicitly ACKs
-                            // receipt of final stdout + Exited (`WireFrame::ExitAck`).
+                        if let Some(st) = exited_status && !is_watcher {
                             pending_exit = Some(st);
                             pending_exit_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_secs(15));
@@ -783,7 +1490,7 @@ async fn relay_loop(
                             break;
                         }
                     }
-                    Some(_) => {}
+                    Some(RelayIpcMsg::Frame(_)) => {}
                     None => break,
                 }
             }
@@ -791,25 +1498,38 @@ async fn relay_loop(
     }
 
     ipc_reader.abort();
-    if !terminated_or_exited && !superseded_flag {
+    if is_watcher {
+        mark_watcher_detached(&sid);
+    } else if !terminated_or_exited && !superseded_flag {
         mark_detached(&sid, attach_gen);
     }
     let _ = ctx.handle.close(ctx.channel).await;
 }
 
-async fn read_next_wire(
+async fn read_next_raw(
     in_rx: &mut mpsc::Receiver<Vec<u8>>,
     decoder: &mut FrameDecoder,
-) -> Result<Option<WireFrame>, String> {
+) -> Result<Option<(u8, Vec<u8>)>, String> {
     loop {
-        if let Some(frame) = decoder.next_wire().map_err(|e| e.to_string())? {
-            return Ok(Some(frame));
+        if let Some(raw) = decoder.next_raw().map_err(|e| e.to_string())? {
+            return Ok(Some(raw));
         }
         match in_rx.recv().await {
             Some(chunk) => decoder.push(&chunk),
             None => return Ok(None),
         }
     }
+}
+
+async fn send_raw_json<T: serde::Serialize>(
+    handle: &russh::server::Handle,
+    channel: ChannelId,
+    frame_type: u8,
+    val: &T,
+) -> Result<(), ()> {
+    let body = serde_json::to_vec(val).map_err(|_| ())?;
+    let raw = encode_raw(frame_type, &body).map_err(|_| ())?;
+    handle.data(channel, raw).await.map_err(|_| ())
 }
 
 async fn send_wire(
@@ -945,6 +1665,8 @@ mod tests {
             client_key_in_authorized_list: false,
             classic_counted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             via_service: false,
+            protocol_v2: false,
+            shared_lease_cancel: None,
             peer: "127.0.0.1:12345".parse().unwrap(),
             open_auth: None,
             resume_only: None,

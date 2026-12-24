@@ -2929,6 +2929,12 @@ where
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                if truncated {
+                    // Drain-past-cap: keep draining the pipe to EOF instead of
+                    // closing the read end, so the child NEVER dies with SIGPIPE
+                    // when stdout/stderr exceeds the capture cap.
+                    continue;
+                }
                 // Claim from the shared budget; whatever we can't claim is
                 // the truncation point.
                 let allowed = loop {
@@ -2946,16 +2952,1218 @@ where
                         break take as usize;
                     }
                 };
-                collected.extend_from_slice(&chunk[..allowed]);
+                if allowed > 0 {
+                    collected.extend_from_slice(&chunk[..allowed]);
+                }
                 if allowed < n {
                     truncated = true;
-                    break;
                 }
             }
             Err(_) => break,
         }
     }
     (collected, truncated)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Durable `mh exec` v2 Jobs & Outbox Replay
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Lifecycle state of a durable `mh exec` v2 job (`Starting -> Running ->
+/// Exited | Cancelled | Unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecJobState {
+    Starting,
+    Running,
+    Exited,
+    Cancelled,
+    Unknown,
+}
+
+impl ExecJobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Exited | Self::Cancelled | Self::Unknown)
+    }
+}
+
+/// Default per-job retained log ring cap (2 MiB on normal hosts, 256 KiB on
+/// constrained hosts). Child output past this cap is still drained to EOF
+/// (drain-past-cap) and rolled cleanly through the ring with monotonic offsets.
+const DEFAULT_JOB_LOG_CAP: usize = 2 * 1024 * 1024;
+const DEFAULT_JOB_LOG_CAP_CONSTRAINED: usize = 256 * 1024;
+/// Maximum number of tracked jobs kept in memory / persisted catalog.
+const MAX_RETAINED_JOBS: usize = 128;
+/// Maximum single `ExecJobLogs` read window.
+const MAX_LOG_READ_BYTES: usize = 1024 * 1024;
+/// Bounded outbox capacity for completion results & streaming chunks across WS drops.
+const OUTBOX_MAX_RESULTS: usize = 64;
+const OUTBOX_MAX_CHUNKS: usize = 256;
+const OUTBOX_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn default_job_log_cap() -> usize {
+    if tunnel_core::tcp_perf::is_constrained() {
+        DEFAULT_JOB_LOG_CAP_CONSTRAINED
+    } else {
+        DEFAULT_JOB_LOG_CAP
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Bounded rolling log ring tracking monotonic absolute byte offsets.
+#[derive(Debug, Clone)]
+struct JobLogRing {
+    cap_bytes: usize,
+    base_offset: u64,
+    buf: std::collections::VecDeque<u8>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    truncated: bool,
+}
+
+impl JobLogRing {
+    fn new(cap_bytes: usize) -> Self {
+        let cap = cap_bytes.max(1024);
+        Self {
+            cap_bytes: cap,
+            base_offset: 0,
+            buf: std::collections::VecDeque::new(),
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn restore(
+        cap_bytes: usize,
+        base_offset: u64,
+        bytes: Vec<u8>,
+        stdout_bytes: u64,
+        stderr_bytes: u64,
+        truncated: bool,
+    ) -> Self {
+        let cap = cap_bytes.max(1024);
+        let mut ring = Self {
+            cap_bytes: cap,
+            base_offset,
+            buf: std::collections::VecDeque::new(),
+            stdout_bytes,
+            stderr_bytes,
+            truncated,
+        };
+        if bytes.len() > cap {
+            let skip = bytes.len() - cap;
+            ring.base_offset = ring.base_offset.saturating_add(skip as u64);
+            ring.buf.extend(&bytes[skip..]);
+            ring.truncated = true;
+        } else {
+            ring.buf.extend(bytes);
+        }
+        ring
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.base_offset.saturating_add(self.buf.len() as u64)
+    }
+
+    fn append(&mut self, stream: OutStream, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match stream {
+            OutStream::Stdout => {
+                self.stdout_bytes = self.stdout_bytes.saturating_add(bytes.len() as u64);
+            }
+            OutStream::Stderr => {
+                self.stderr_bytes = self.stderr_bytes.saturating_add(bytes.len() as u64);
+            }
+        }
+        if bytes.len() >= self.cap_bytes {
+            let drop_total = self.buf.len() + (bytes.len() - self.cap_bytes);
+            self.base_offset = self.base_offset.saturating_add(drop_total as u64);
+            self.buf.clear();
+            self.buf.extend(&bytes[bytes.len() - self.cap_bytes..]);
+            self.truncated = true;
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(self.cap_bytes);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.base_offset = self.base_offset.saturating_add(overflow as u64);
+            self.truncated = true;
+        }
+        self.buf.extend(bytes);
+    }
+
+    /// Read up to `max_bytes` starting at `offset` (clamped up to `base_offset`
+    /// if older bytes already rolled off the ring), avoiding splitting trailing
+    /// multi-byte UTF-8 sequences across incremental chunk boundaries.
+    fn read_chunk(&self, offset: u64, max_bytes: usize) -> (u64, u64, String) {
+        let cap = max_bytes.clamp(1, MAX_LOG_READ_BYTES);
+        let end_abs = self.total_bytes();
+        let start_abs = offset.max(self.base_offset).min(end_abs);
+        let rel_start = (start_abs - self.base_offset) as usize;
+        let avail = self.buf.len().saturating_sub(rel_start);
+        if avail == 0 {
+            return (start_abs, start_abs, String::new());
+        }
+        let take = avail.min(cap);
+        let mut raw = Vec::with_capacity(take);
+        let (s1, s2) = self.buf.as_slices();
+        if rel_start < s1.len() {
+            let first = (s1.len() - rel_start).min(take);
+            raw.extend_from_slice(&s1[rel_start..rel_start + first]);
+            if first < take {
+                let rem = take - first;
+                raw.extend_from_slice(&s2[..rem]);
+            }
+        } else {
+            let off2 = rel_start - s1.len();
+            raw.extend_from_slice(&s2[off2..off2 + take]);
+        }
+
+        // If more bytes follow immediately in the ring, avoid cutting a
+        // multi-byte UTF-8 sequence in half at the chunk boundary.
+        if take < avail && raw.len() > 4 {
+            let cut = trim_incomplete_utf8_tail(&raw);
+            if cut > 0 {
+                raw.truncate(cut);
+            }
+        }
+
+        let next_offset = start_abs.saturating_add(raw.len() as u64);
+        let data = String::from_utf8_lossy(&raw).into_owned();
+        (start_abs, next_offset, data)
+    }
+
+    fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.buf.len());
+        let (s1, s2) = self.buf.as_slices();
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+        out
+    }
+}
+
+/// If `bytes` ends with a truncated (incomplete) UTF-8 multi-byte sequence,
+/// return the index of its lead byte so incremental streaming leaves those
+/// 1..=3 bytes for the next chunk.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    // Inspect at most the last 3 bytes for an unfinished 2-, 3-, or 4-byte lead.
+    let start = len.saturating_sub(3);
+    for idx in (start..len).rev() {
+        let b = bytes[idx];
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected_len = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            return len;
+        };
+        if idx + expected_len > len {
+            return idx;
+        }
+        return len;
+    }
+    len
+}
+
+/// Persisted metadata row for one durable `mh exec` job.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedJobMeta {
+    job_id: String,
+    node: String,
+    command: String,
+    state: ExecJobState,
+    detached: bool,
+    exit_code: Option<i32>,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    base_offset: u64,
+    truncated: bool,
+    error: Option<String>,
+}
+
+/// Callback invoked when a remote job is cancelled (e.g., forwarding `RpcCancel`).
+/// The `bool` parameter indicates `force`.
+pub type RemoteCancelHook = Arc<dyn Fn(bool) + Send + Sync + 'static>;
+
+struct ManagedJob {
+    job_id: String,
+    node: String,
+    command: String,
+    state: ExecJobState,
+    detached: bool,
+    exit_code: Option<i32>,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    error: Option<String>,
+    logs: JobLogRing,
+    cancel_token: tokio_util::sync::CancellationToken,
+    force_cancel: Arc<AtomicBool>,
+    remote_cancel: Option<RemoteCancelHook>,
+    state_tx: tokio::sync::watch::Sender<ExecJobState>,
+}
+
+impl ManagedJob {
+    fn view(&self) -> tunnel_core::localapi::ExecJobView {
+        tunnel_core::localapi::ExecJobView {
+            job_id: self.job_id.clone(),
+            node: self.node.clone(),
+            command: self.command.clone(),
+            state: self.state.as_str().to_string(),
+            detached: self.detached,
+            exit_code: self.exit_code,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            stdout_bytes: self.logs.stdout_bytes,
+            stderr_bytes: self.logs.stderr_bytes,
+            truncated: self.logs.truncated,
+            error: self.error.clone(),
+        }
+    }
+
+    fn persisted_meta(&self) -> PersistedJobMeta {
+        PersistedJobMeta {
+            job_id: self.job_id.clone(),
+            node: self.node.clone(),
+            command: self.command.clone(),
+            state: self.state,
+            detached: self.detached,
+            exit_code: self.exit_code,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            stdout_bytes: self.logs.stdout_bytes,
+            stderr_bytes: self.logs.stderr_bytes,
+            base_offset: self.logs.base_offset,
+            truncated: self.logs.truncated,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// One queued completion result waiting to be replayed after a WS reconnect.
+#[derive(Debug, Clone)]
+pub struct OutboxResult {
+    pub request_id: String,
+    pub outcome: ExecOutcome,
+    pub enqueued_at: std::time::Instant,
+}
+
+/// One queued streaming log chunk waiting to be replayed after a WS reconnect.
+#[derive(Debug, Clone)]
+pub struct OutboxLogChunk {
+    pub job_id: String,
+    pub offset: u64,
+    pub stream: OutStream,
+    pub bytes: Vec<u8>,
+    pub enqueued_at: std::time::Instant,
+}
+
+/// Bounded outbox for replaying `rc:rpc.result` completions and streaming log
+/// chunks across WebSocket disconnects without losing job output.
+#[derive(Default)]
+pub struct ExecOutbox {
+    results: std::sync::Mutex<std::collections::VecDeque<OutboxResult>>,
+    chunks: std::sync::Mutex<std::collections::VecDeque<OutboxLogChunk>>,
+}
+
+impl ExecOutbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue a completed `ExecOutcome` for replay on WS reconnect. Replaces any
+    /// older queued entry for the same `request_id` and enforces FIFO bounds.
+    pub fn enqueue_result(&self, request_id: String, outcome: ExecOutcome) {
+        let now = std::time::Instant::now();
+        let mut q = self.results.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|e| {
+            e.request_id != request_id && now.saturating_duration_since(e.enqueued_at) < OUTBOX_TTL
+        });
+        while q.len() >= OUTBOX_MAX_RESULTS {
+            q.pop_front();
+        }
+        q.push_back(OutboxResult {
+            request_id,
+            outcome,
+            enqueued_at: now,
+        });
+    }
+
+    /// Queue a streaming log chunk for replay on WS reconnect.
+    pub fn enqueue_log_chunk(
+        &self,
+        job_id: String,
+        offset: u64,
+        stream: OutStream,
+        bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut q = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|e| now.saturating_duration_since(e.enqueued_at) < OUTBOX_TTL);
+        while q.len() >= OUTBOX_MAX_CHUNKS {
+            q.pop_front();
+        }
+        q.push_back(OutboxLogChunk {
+            job_id,
+            offset,
+            stream,
+            bytes,
+            enqueued_at: now,
+        });
+    }
+
+    pub fn pending_results(&self) -> usize {
+        self.results.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn pending_chunks(&self) -> usize {
+        self.chunks.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Replay queued completion results in FIFO order using `send`. Entries
+    /// are popped ONLY when `send` returns `Ok(())`; on the first failure
+    /// replay pauses so remaining entries survive for the next reconnect.
+    pub async fn replay_results<F, Fut>(&self, mut send: F) -> usize
+    where
+        F: FnMut(OutboxResult) -> Fut,
+        Fut: std::future::Future<Output = Result<(), ()>>,
+    {
+        let mut replayed = 0;
+        loop {
+            let next = {
+                let now = std::time::Instant::now();
+                let mut q = self.results.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(front) = q.front() {
+                    if now.saturating_duration_since(front.enqueued_at) >= OUTBOX_TTL {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                q.front().cloned()
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if send(item.clone()).await.is_err() {
+                break;
+            }
+            let mut q = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            if q.front()
+                .is_some_and(|front| front.request_id == item.request_id)
+            {
+                q.pop_front();
+            }
+            replayed += 1;
+        }
+        replayed
+    }
+
+    /// Replay queued log chunks in FIFO order using `send`. Stops on first
+    /// send error and preserves all unsent chunks.
+    pub async fn replay_chunks<F, Fut>(&self, mut send: F) -> usize
+    where
+        F: FnMut(OutboxLogChunk) -> Fut,
+        Fut: std::future::Future<Output = Result<(), ()>>,
+    {
+        let mut replayed = 0;
+        loop {
+            let next = {
+                let now = std::time::Instant::now();
+                let mut q = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(front) = q.front() {
+                    if now.saturating_duration_since(front.enqueued_at) >= OUTBOX_TTL {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                q.front().cloned()
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if send(item.clone()).await.is_err() {
+                break;
+            }
+            let mut q = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            if q.front()
+                .is_some_and(|front| front.job_id == item.job_id && front.offset == item.offset)
+            {
+                q.pop_front();
+            }
+            replayed += 1;
+        }
+        replayed
+    }
+}
+
+static SHARED_OUTBOX: std::sync::OnceLock<ExecOutbox> = std::sync::OnceLock::new();
+
+/// Process-wide outbox for replaying `rc:rpc.result` / streaming job chunks
+/// across control-WS reconnects.
+pub fn shared_outbox() -> &'static ExecOutbox {
+    SHARED_OUTBOX.get_or_init(ExecOutbox::new)
+}
+
+/// Durable `mh exec` v2 job supervisor & bounded rolling log store.
+///
+/// Tracks both local durable jobs (spawned through [`ExecEngine`] with
+/// drain-past-cap streaming) and remote jobs originated by this daemon's
+/// LocalAPI (`ExecJobStart`, `ExecJobList`, `ExecJobStatus`, `ExecJobLogs`,
+/// `ExecJobCancel`).
+pub struct ExecJobManager {
+    inner: Arc<ExecJobManagerInner>,
+}
+
+struct ExecJobManagerInner {
+    jobs: Mutex<HashMap<String, ManagedJob>>,
+    store_dir: Option<std::path::PathBuf>,
+    log_cap_bytes: usize,
+    outbox: ExecOutbox,
+}
+
+impl Clone for ExecJobManager {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Default for ExecJobManager {
+    fn default() -> Self {
+        Self::new_in_memory()
+    }
+}
+
+impl ExecJobManager {
+    pub fn new_in_memory() -> Self {
+        Self::new_in_memory_with_cap(default_job_log_cap())
+    }
+
+    pub fn new_in_memory_with_cap(log_cap_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(ExecJobManagerInner {
+                jobs: Mutex::new(HashMap::new()),
+                store_dir: None,
+                log_cap_bytes: log_cap_bytes.max(1024),
+                outbox: ExecOutbox::new(),
+            }),
+        }
+    }
+
+    /// Open (or initialize) a disk-persisted durable job store in `store_dir`.
+    /// Any previously persisted `Starting` or `Running` job from a crashed
+    /// daemon run is transitioned cleanly to [`ExecJobState::Unknown`].
+    pub fn open(store_dir: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::open_with_cap(store_dir, default_job_log_cap())
+    }
+
+    pub fn open_with_cap(
+        store_dir: std::path::PathBuf,
+        log_cap_bytes: usize,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&store_dir)?;
+        let cap = log_cap_bytes.max(1024);
+        let mut loaded: HashMap<String, ManagedJob> = HashMap::new();
+        let meta_path = store_dir.join("jobs.json");
+        let mut dirty = false;
+
+        if let Ok(raw) = std::fs::read_to_string(&meta_path)
+            && let Ok(rows) = serde_json::from_str::<Vec<PersistedJobMeta>>(&raw)
+        {
+            for mut row in rows {
+                if !row.state.is_terminal() {
+                    row.state = ExecJobState::Unknown;
+                    if row.finished_at_ms.is_none() {
+                        row.finished_at_ms = Some(now_unix_ms());
+                    }
+                    if row.error.is_none() {
+                        row.error =
+                            Some("daemon restarted while job was in flight; state unknown".into());
+                    }
+                    dirty = true;
+                }
+                let log_bytes = std::fs::read(Self::log_file_path(&store_dir, &row.job_id))
+                    .unwrap_or_default();
+                let logs = JobLogRing::restore(
+                    cap,
+                    row.base_offset,
+                    log_bytes,
+                    row.stdout_bytes,
+                    row.stderr_bytes,
+                    row.truncated,
+                );
+                let (state_tx, _) = tokio::sync::watch::channel(row.state);
+                loaded.insert(
+                    row.job_id.clone(),
+                    ManagedJob {
+                        job_id: row.job_id,
+                        node: row.node,
+                        command: row.command,
+                        state: row.state,
+                        detached: row.detached,
+                        exit_code: row.exit_code,
+                        started_at_ms: row.started_at_ms,
+                        finished_at_ms: row.finished_at_ms,
+                        error: row.error,
+                        logs,
+                        cancel_token: tokio_util::sync::CancellationToken::new(),
+                        force_cancel: Arc::new(AtomicBool::new(false)),
+                        remote_cancel: None,
+                        state_tx,
+                    },
+                );
+            }
+        }
+
+        if dirty {
+            Self::persist_catalog_to_dir(&store_dir, &loaded);
+        }
+        let mgr = Self {
+            inner: Arc::new(ExecJobManagerInner {
+                jobs: Mutex::new(loaded),
+                store_dir: Some(store_dir),
+                log_cap_bytes: cap,
+                outbox: ExecOutbox::new(),
+            }),
+        };
+        Ok(mgr)
+    }
+
+    pub fn outbox(&self) -> &ExecOutbox {
+        &self.inner.outbox
+    }
+
+    fn log_file_path(dir: &std::path::Path, job_id: &str) -> std::path::PathBuf {
+        let safe: String = job_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(64)
+            .collect();
+        dir.join(format!("{safe}.log"))
+    }
+
+    fn persist_catalog_locked(&self, jobs: &HashMap<String, ManagedJob>) {
+        if let Some(ref dir) = self.inner.store_dir {
+            Self::persist_catalog_to_dir(dir, jobs);
+        }
+    }
+
+    fn persist_catalog_to_dir(dir: &std::path::Path, jobs: &HashMap<String, ManagedJob>) {
+        let rows: Vec<PersistedJobMeta> = jobs.values().map(ManagedJob::persisted_meta).collect();
+        let Ok(json) = serde_json::to_vec_pretty(&rows) else {
+            return;
+        };
+        let target = dir.join("jobs.json");
+        let tmp = dir.join(format!("jobs.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+
+    fn persist_job_log(&self, job_id: &str, bytes: &[u8]) {
+        let Some(ref dir) = self.inner.store_dir else {
+            return;
+        };
+        let path = Self::log_file_path(dir, job_id);
+        let tmp = dir.join(format!(
+            "{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("job.log"),
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn prune_if_needed_locked(&self, jobs: &mut HashMap<String, ManagedJob>) {
+        while jobs.len() > MAX_RETAINED_JOBS {
+            let victim = jobs
+                .values()
+                .filter(|j| j.state.is_terminal())
+                .min_by_key(|j| j.finished_at_ms.unwrap_or(j.started_at_ms))
+                .map(|j| j.job_id.clone());
+            let Some(id) = victim else {
+                break;
+            };
+            jobs.remove(&id);
+            if let Some(ref dir) = self.inner.store_dir {
+                let _ = std::fs::remove_file(Self::log_file_path(dir, &id));
+            }
+        }
+    }
+
+    /// Pre-commit a remote job in `Starting` state BEFORE dispatching it over WS.
+    pub async fn register_remote_job(
+        &self,
+        job_id: String,
+        node: String,
+        command: String,
+        detached: bool,
+    ) -> tunnel_core::localapi::ExecJobView {
+        let mut jobs = self.inner.jobs.lock().await;
+        let (state_tx, _) = tokio::sync::watch::channel(ExecJobState::Starting);
+        let job = ManagedJob {
+            job_id: job_id.clone(),
+            node,
+            command,
+            state: ExecJobState::Starting,
+            detached,
+            exit_code: None,
+            started_at_ms: now_unix_ms(),
+            finished_at_ms: None,
+            error: None,
+            logs: JobLogRing::new(self.inner.log_cap_bytes),
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            force_cancel: Arc::new(AtomicBool::new(false)),
+            remote_cancel: None,
+            state_tx,
+        };
+        let view = job.view();
+        jobs.insert(job_id, job);
+        self.prune_if_needed_locked(&mut jobs);
+        self.persist_catalog_locked(&jobs);
+        view
+    }
+
+    /// Transition a job from `Starting` -> `Running`.
+    pub async fn mark_running(&self, job_id: &str) -> bool {
+        let mut jobs = self.inner.jobs.lock().await;
+        let Some(job) = jobs.get_mut(job_id) else {
+            return false;
+        };
+        if job.state == ExecJobState::Starting {
+            job.state = ExecJobState::Running;
+            let _ = job.state_tx.send(ExecJobState::Running);
+            self.persist_catalog_locked(&jobs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Attach a remote cancellation callback (invoked by [`Self::cancel_job`]
+    /// to forward `RpcCancel` to the target device).
+    pub async fn set_remote_cancel_hook(&self, job_id: &str, hook: RemoteCancelHook) {
+        let mut jobs = self.inner.jobs.lock().await;
+        if let Some(job) = jobs.get_mut(job_id) {
+            job.remote_cancel = Some(hook);
+        }
+    }
+
+    /// Append output bytes to a job's rolling ring buffer (and persist if
+    /// disk-backed).
+    pub async fn append_output(&self, job_id: &str, stream: OutStream, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let snapshot = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let Some(job) = jobs.get_mut(job_id) else {
+                return false;
+            };
+            job.logs.append(stream, bytes);
+            if self.inner.store_dir.is_some() {
+                Some(job.logs.snapshot_bytes())
+            } else {
+                None
+            }
+        };
+        if let Some(raw) = snapshot {
+            self.persist_job_log(job_id, &raw);
+        }
+        true
+    }
+
+    /// Settle a job with its final [`ExecOutcome`], preserving any already
+    /// streamed bytes if non-empty or ingesting `outcome.stdout`/`stderr`.
+    pub async fn complete_job(
+        &self,
+        job_id: &str,
+        outcome: &ExecOutcome,
+    ) -> Option<tunnel_core::localapi::ExecJobView> {
+        let (view, log_snapshot) = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let job = jobs.get_mut(job_id)?;
+            if job.logs.total_bytes() == 0 {
+                if !outcome.stdout_bytes.is_empty() {
+                    job.logs.append(OutStream::Stdout, &outcome.stdout_bytes);
+                } else if !outcome.stdout.is_empty() {
+                    job.logs
+                        .append(OutStream::Stdout, outcome.stdout.as_bytes());
+                }
+                if !outcome.stderr_bytes.is_empty() {
+                    job.logs.append(OutStream::Stderr, &outcome.stderr_bytes);
+                } else if !outcome.stderr.is_empty() {
+                    job.logs
+                        .append(OutStream::Stderr, outcome.stderr.as_bytes());
+                }
+            }
+            if outcome.truncated {
+                job.logs.truncated = true;
+            }
+            let was_cancelled = job.state == ExecJobState::Cancelled
+                || job.cancel_token.is_cancelled()
+                || outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("cancelled"));
+            job.state = if was_cancelled {
+                ExecJobState::Cancelled
+            } else {
+                ExecJobState::Exited
+            };
+            job.exit_code = outcome.exit_code;
+            job.error = outcome.error.clone();
+            job.finished_at_ms = Some(now_unix_ms());
+            let _ = job.state_tx.send(job.state);
+            let snap = self
+                .inner
+                .store_dir
+                .is_some()
+                .then(|| job.logs.snapshot_bytes());
+            let view = job.view();
+            self.persist_catalog_locked(&jobs);
+            (view, snap)
+        };
+        if let Some(raw) = log_snapshot {
+            self.persist_job_log(job_id, &raw);
+        }
+        Some(view)
+    }
+
+    /// Transition an in-flight job to `Unknown` (e.g., WS dropped before a
+    /// final outcome arrived and state cannot be proven).
+    pub async fn mark_unknown(
+        &self,
+        job_id: &str,
+        reason: String,
+    ) -> Option<tunnel_core::localapi::ExecJobView> {
+        let mut jobs = self.inner.jobs.lock().await;
+        let (changed, view) = {
+            let job = jobs.get_mut(job_id)?;
+            let changed = if !job.state.is_terminal() {
+                job.state = ExecJobState::Unknown;
+                job.finished_at_ms = Some(now_unix_ms());
+                job.error = Some(reason);
+                let _ = job.state_tx.send(ExecJobState::Unknown);
+                true
+            } else {
+                false
+            };
+            (changed, job.view())
+        };
+        if changed {
+            self.persist_catalog_locked(&jobs);
+        }
+        Some(view)
+    }
+
+    /// Start a local durable job backed by [`ExecEngine`] with drain-past-cap
+    /// streaming into the bounded rolling log ring (zero `SIGPIPE` even when
+    /// stdout/stderr vastly exceeds the ring cap).
+    pub async fn start_local_job(
+        &self,
+        engine: Arc<ExecEngine>,
+        req: ExecRequest,
+        redactor: Redactor,
+        detached: bool,
+        timeout_secs: Option<u64>,
+    ) -> tunnel_core::localapi::ExecJobView {
+        let job_id = if req.request_id.trim().is_empty() {
+            meshharbor_id::ObjectId::new().to_hex()
+        } else {
+            req.request_id.clone()
+        };
+        let mut req = req;
+        req.request_id = job_id.clone();
+
+        let (view, cancel_token, force_cancel) = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let (state_tx, _) = tokio::sync::watch::channel(ExecJobState::Starting);
+            let cancel_token = tokio_util::sync::CancellationToken::new();
+            let force_cancel = Arc::new(AtomicBool::new(false));
+            let job = ManagedJob {
+                job_id: job_id.clone(),
+                node: "local".to_string(),
+                command: req.command.clone(),
+                state: ExecJobState::Starting,
+                detached,
+                exit_code: None,
+                started_at_ms: now_unix_ms(),
+                finished_at_ms: None,
+                error: None,
+                logs: JobLogRing::new(self.inner.log_cap_bytes),
+                cancel_token: cancel_token.clone(),
+                force_cancel: Arc::clone(&force_cancel),
+                remote_cancel: None,
+                state_tx,
+            };
+            let view = job.view();
+            jobs.insert(job_id.clone(), job);
+            self.prune_if_needed_locked(&mut jobs);
+            self.persist_catalog_locked(&jobs);
+            (view, cancel_token, force_cancel)
+        };
+
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Chunk>(16);
+            let mgr_pump = mgr.clone();
+            let jid_pump = job_id.clone();
+            let pump = tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    mgr_pump
+                        .append_output(&jid_pump, chunk.stream, &chunk.bytes)
+                        .await;
+                }
+            });
+
+            mgr.mark_running(&job_id).await;
+
+            // Optional wall-clock timeout drives the same cancellation token
+            // so process-tree kill is uniform across timeout and explicit cancel.
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let timeout_guard = timeout_secs.filter(|&s| s > 0).map(|secs| {
+                let tok = cancel_token.clone();
+                let flag = Arc::clone(&timed_out);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                    flag.store(true, Ordering::SeqCst);
+                    tok.cancel();
+                })
+            });
+
+            let streamed = engine
+                .run_streamed(req, &redactor, None, tx, cancel_token.clone())
+                .await;
+            if let Some(tg) = timeout_guard {
+                tg.abort();
+            }
+            let _ = pump.await;
+
+            let error = if timed_out.load(Ordering::SeqCst) {
+                Some(format!(
+                    "timed out after {}s",
+                    timeout_secs.unwrap_or_default()
+                ))
+            } else if cancel_token.is_cancelled() {
+                let force = force_cancel.load(Ordering::SeqCst);
+                Some(if force {
+                    "force-cancelled by the caller".to_string()
+                } else {
+                    "cancelled by the caller".to_string()
+                })
+            } else {
+                streamed.error
+            };
+
+            let outcome = ExecOutcome {
+                exit_code: streamed.exit_code,
+                duration_ms: streamed.duration_ms,
+                error,
+                ..Default::default()
+            };
+            mgr.complete_job(&job_id, &outcome).await;
+        });
+
+        view
+    }
+
+    /// Orchestrate a remote durable job for LocalAPI `Request::ExecJobStart`:
+    /// commits `Starting` durably BEFORE calling `dispatch(job_id)`, wires the
+    /// remote `RpcCancel` hook, and either returns immediately (`detach || stream`)
+    /// or awaits completion (synchronous foreground run).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_remote_job_with<F, Fut, C>(
+        &self,
+        node: &str,
+        command: &str,
+        detach: bool,
+        stream: bool,
+        timeout_secs: Option<u64>,
+        dispatch: F,
+        on_cancel: C,
+    ) -> tunnel_core::localapi::Response
+    where
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ExecOutcome> + Send + 'static,
+        C: Fn(bool) + Send + Sync + 'static,
+    {
+        if command.trim().is_empty() {
+            return tunnel_core::localapi::Response::ExecJobStatus {
+                job: tunnel_core::localapi::ExecJobView::default(),
+                error: Some("command must not be empty".into()),
+            };
+        }
+        let job_id = meshharbor_id::ObjectId::new().to_hex();
+        let initial = self
+            .register_remote_job(
+                job_id.clone(),
+                node.to_string(),
+                command.to_string(),
+                detach,
+            )
+            .await;
+        self.set_remote_cancel_hook(&job_id, Arc::new(on_cancel))
+            .await;
+
+        let mgr = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            mgr.mark_running(&jid).await;
+            let outcome = dispatch(jid.clone()).await;
+            mgr.complete_job(&jid, &outcome).await;
+        });
+
+        if detach || stream {
+            return tunnel_core::localapi::Response::ExecJobStatus {
+                job: initial,
+                error: None,
+            };
+        }
+
+        let wait_limit = timeout_secs
+            .filter(|&s| s > 0)
+            .map(|s| std::time::Duration::from_secs(s.saturating_add(30)));
+        let final_view = self
+            .wait_for_job(&job_id, wait_limit)
+            .await
+            .unwrap_or(initial);
+        let err = final_view.error.clone();
+        tunnel_core::localapi::Response::ExecJobStatus {
+            job: final_view,
+            error: err,
+        }
+    }
+
+    /// Wait until `job_id` reaches a terminal state (`Exited | Cancelled | Unknown`)
+    /// or `timeout` elapses. Returns the latest [`ExecJobView`].
+    pub async fn wait_for_job(
+        &self,
+        job_id: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Option<tunnel_core::localapi::ExecJobView> {
+        let mut rx = {
+            let jobs = self.inner.jobs.lock().await;
+            let job = jobs.get(job_id)?;
+            if job.state.is_terminal() {
+                return Some(job.view());
+            }
+            job.state_tx.subscribe()
+        };
+        let wait_fut = async {
+            while !rx.borrow().is_terminal() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        match timeout {
+            Some(dur) => {
+                let _ = tokio::time::timeout(dur, wait_fut).await;
+            }
+            None => wait_fut.await,
+        }
+        let jobs = self.inner.jobs.lock().await;
+        jobs.get(job_id).map(ManagedJob::view)
+    }
+
+    /// LocalAPI `ExecJobList`: list tracked jobs, optionally filtered by `node`
+    /// and excluding finished jobs unless `include_finished` is true.
+    pub async fn list_jobs(
+        &self,
+        node: Option<&str>,
+        include_finished: bool,
+    ) -> Vec<tunnel_core::localapi::ExecJobView> {
+        let filter_node = node.map(str::trim).filter(|s| !s.is_empty());
+        let jobs = self.inner.jobs.lock().await;
+        let mut out: Vec<tunnel_core::localapi::ExecJobView> = jobs
+            .values()
+            .filter(|j| include_finished || !j.state.is_terminal())
+            .filter(|j| filter_node.is_none_or(|n| j.node.eq_ignore_ascii_case(n)))
+            .map(ManagedJob::view)
+            .collect();
+        out.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        out
+    }
+
+    /// LocalAPI `ExecJobStatus`: inspect one job by ID (or unique prefix).
+    pub async fn job_status(
+        &self,
+        job_id: &str,
+    ) -> (tunnel_core::localapi::ExecJobView, Option<String>) {
+        let jobs = self.inner.jobs.lock().await;
+        match Self::resolve_job_locked(&jobs, job_id) {
+            Ok(job) => (job.view(), None),
+            Err(err) => (tunnel_core::localapi::ExecJobView::default(), Some(err)),
+        }
+    }
+
+    /// LocalAPI `ExecJobLogs`: read incremental bounded logs from `offset`.
+    pub async fn job_logs(
+        &self,
+        job_id: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> tunnel_core::localapi::Response {
+        let jobs = self.inner.jobs.lock().await;
+        match Self::resolve_job_locked(&jobs, job_id) {
+            Ok(job) => {
+                let (actual_offset, next_offset, data) = job.logs.read_chunk(offset, max_bytes);
+                let eof = job.state.is_terminal() && next_offset >= job.logs.total_bytes();
+                tunnel_core::localapi::Response::ExecJobLogs {
+                    job_id: job.job_id.clone(),
+                    offset: actual_offset,
+                    next_offset,
+                    data,
+                    eof,
+                    state: job.state.as_str().to_string(),
+                    error: None,
+                }
+            }
+            Err(err) => tunnel_core::localapi::Response::ExecJobLogs {
+                job_id: job_id.to_string(),
+                offset,
+                next_offset: offset,
+                data: String::new(),
+                eof: true,
+                state: "unknown".to_string(),
+                error: Some(err),
+            },
+        }
+    }
+
+    /// LocalAPI `ExecJobCancel`: cancel a running local or remote job (sending
+    /// `RpcCancel` via its registered cancel hook when remote).
+    pub async fn cancel_job(
+        &self,
+        job_id: &str,
+        force: bool,
+    ) -> (tunnel_core::localapi::ExecJobView, Option<String>) {
+        let (view, cancel_token, remote_hook) = {
+            let mut jobs = self.inner.jobs.lock().await;
+            let resolved_id = match Self::resolve_job_locked(&jobs, job_id) {
+                Ok(job) => job.job_id.clone(),
+                Err(err) => return (tunnel_core::localapi::ExecJobView::default(), Some(err)),
+            };
+            let (changed, view, token, hook) = {
+                let job = jobs.get_mut(&resolved_id).expect("just resolved");
+                if force {
+                    job.force_cancel.store(true, Ordering::SeqCst);
+                }
+                let was_terminal = job.state.is_terminal();
+                if !was_terminal {
+                    job.state = ExecJobState::Cancelled;
+                    job.finished_at_ms = Some(now_unix_ms());
+                    job.error = Some(if force {
+                        "force-cancelled by the caller".to_string()
+                    } else {
+                        "cancelled by the caller".to_string()
+                    });
+                    let _ = job.state_tx.send(ExecJobState::Cancelled);
+                }
+                let hook = if !was_terminal {
+                    job.remote_cancel.clone()
+                } else {
+                    None
+                };
+                (!was_terminal, job.view(), job.cancel_token.clone(), hook)
+            };
+            if changed {
+                self.persist_catalog_locked(&jobs);
+            }
+            (view, token, hook)
+        };
+        cancel_token.cancel();
+        if let Some(hook) = remote_hook {
+            hook(force);
+        }
+        (view, None)
+    }
+
+    fn resolve_job_locked<'a>(
+        jobs: &'a HashMap<String, ManagedJob>,
+        query: &str,
+    ) -> Result<&'a ManagedJob, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Err("job_id must not be empty".into());
+        }
+        if let Some(exact) = jobs.get(q) {
+            return Ok(exact);
+        }
+        let matches: Vec<&ManagedJob> = jobs
+            .values()
+            .filter(|j| j.job_id.starts_with(q))
+            .collect();
+        match matches.len() {
+            0 => Err(format!("no exec job matching {q:?}")),
+            1 => Ok(matches[0]),
+            n => Err(format!("job prefix {q:?} is ambiguous ({n} matches)")),
+        }
+    }
+}
+
+static SHARED_JOBS: std::sync::OnceLock<ExecJobManager> = std::sync::OnceLock::new();
+
+/// Process-wide durable `mh exec` job manager (backed by the node's state dir
+/// when writable, falling back to bounded in-memory storage).
+pub fn shared_jobs() -> &'static ExecJobManager {
+    SHARED_JOBS.get_or_init(|| {
+        meshharbor_node_core::appdirs::project_dirs()
+            .and_then(|d| ExecJobManager::open(d.data_local_dir().join("exec-jobs")).ok())
+            .unwrap_or_else(ExecJobManager::new_in_memory)
+    })
 }
 
 /// Kill the child AND everything it spawned. A diagnostic that shells out
@@ -4604,6 +5812,280 @@ mod tests {
         assert_ne!(a.output_sha256(), b.output_sha256());
         assert_eq!(a.output_sha256().len(), 64);
     }
+
+    // ─── Durable `mh exec` v2: drain-past-cap, ExecJobManager & Outbox ───
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn buffered_read_capped_drains_past_cap_without_sigpipe() {
+        // Emit >2 MiB stdout into a 4 KiB capture cap, followed by an explicit
+        // exit 0. Before drain-past-cap, closing the pipe at 4 KiB sent SIGPIPE
+        // (exit_code = None / 141) to the child!
+        let mut r = req("dd if=/dev/zero bs=65536 count=40 2>/dev/null | tr '\\0' 'A'; exit 0");
+        r.max_output_bytes = 4096;
+        let out = engine().run(r, &Redactor::default()).await;
+        assert_eq!(out.error, None, "unexpected error: {:?}", out.error);
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "child must exit 0 cleanly without SIGPIPE (drain-past-cap)"
+        );
+        assert!(out.truncated, "output exceeding cap must set truncated=true");
+        assert!(
+            out.output_bytes() <= 4096,
+            "captured {} bytes > 4096 cap",
+            out.output_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_job_manager_handles_over_2mib_without_sigpipe_and_streams_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use a 128 KiB ring cap so a >2.5 MiB stdout stream exercises rolling
+        // drain-past-cap AND monotonic offset pagination.
+        let mgr = ExecJobManager::open_with_cap(dir.path().to_path_buf(), 128 * 1024).unwrap();
+        let eng = Arc::new(engine());
+
+        let mut r = req(
+            "dd if=/dev/zero bs=65536 count=40 2>/dev/null | tr '\\0' 'B'; printf 'TAIL-MARKER-OK\\n'",
+        );
+        r.request_id = "job-big-stdout-1".into();
+        let started = mgr
+            .start_local_job(eng, r, Redactor::default(), true, Some(30))
+            .await;
+        assert_eq!(started.job_id, "job-big-stdout-1");
+        assert!(matches!(started.state.as_str(), "starting" | "running"));
+
+        let finished = mgr
+            .wait_for_job("job-big-stdout-1", Some(std::time::Duration::from_secs(20)))
+            .await
+            .expect("job must exist");
+        assert_eq!(finished.state, "exited", "unexpected state: {finished:?}");
+        assert_eq!(
+            finished.exit_code,
+            Some(0),
+            "job producing >2.5 MiB stdout must exit 0 without SIGPIPE"
+        );
+        assert!(
+            finished.stdout_bytes > 2 * 1024 * 1024,
+            "expected >2 MiB total stdout_bytes, got {}",
+            finished.stdout_bytes
+        );
+        assert!(
+            finished.truncated,
+            "ring rollover must report truncated=true"
+        );
+
+        // Stream logs incrementally in 16 KiB chunks from offset 0; ring
+        // clamps offset to retained base_offset and delivers every retained
+        // byte cleanly up to EOF.
+        let mut cursor = 0u64;
+        let mut assembled = String::new();
+        let mut chunks = 0usize;
+        loop {
+            match mgr.job_logs("job-big-stdout-1", cursor, 16 * 1024).await {
+                tunnel_core::localapi::Response::ExecJobLogs {
+                    offset,
+                    next_offset,
+                    data,
+                    eof,
+                    state,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(error, None);
+                    assert_eq!(state, "exited");
+                    assert!(next_offset >= offset);
+                    assembled.push_str(&data);
+                    cursor = next_offset;
+                    chunks += 1;
+                    if eof {
+                        break;
+                    }
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(chunks < 128, "incremental log pagination did not reach EOF");
+        }
+        assert!(
+            assembled.ends_with("TAIL-MARKER-OK\n"),
+            "retained tail missing marker (len={})",
+            assembled.len()
+        );
+        assert!(chunks >= 8, "expected multiple incremental reads, got {chunks}");
+
+        // Reloading from disk preserves finished job metadata and retained log tail.
+        let reopened = ExecJobManager::open_with_cap(dir.path().to_path_buf(), 128 * 1024).unwrap();
+        let (reloaded, err) = reopened.job_status("job-big-stdout-1").await;
+        assert_eq!(err, None);
+        assert_eq!(reloaded.state, "exited");
+        assert_eq!(reloaded.exit_code, Some(0));
+        match reopened.job_logs("job-big-stdout-1", 0, 256 * 1024).await {
+            tunnel_core::localapi::Response::ExecJobLogs { data, eof, .. } => {
+                assert!(eof);
+                assert!(data.ends_with("TAIL-MARKER-OK\n"));
+            }
+            other => panic!("unexpected response after reload: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_job_manager_state_transitions_cancel_and_crash_unknown_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ExecJobManager::open_with_cap(dir.path().to_path_buf(), 64 * 1024).unwrap();
+
+        // 1. Running local job transitions Starting -> Running -> Cancelled.
+        let eng = Arc::new(engine());
+        let mut r = req(if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "echo started; sleep 30"
+        });
+        r.request_id = "job-cancel-1".into();
+        let _ = mgr
+            .start_local_job(eng, r, Redactor::default(), true, Some(30))
+            .await;
+
+        // Wait until Running.
+        for _ in 0..50 {
+            let (st, _) = mgr.job_status("job-cancel-1").await;
+            if st.state == "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (cancelled, err) = mgr.cancel_job("job-cancel-1", true).await;
+        assert_eq!(err, None);
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(
+            cancelled
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("force-cancelled")
+        );
+
+        // 2. Remote job triggers RpcCancel hook on cancel_job (Ctrl-C -> RpcCancel path).
+        let cancel_fired = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancel_fired);
+        let resp = mgr
+            .start_remote_job_with(
+                "gpu-box",
+                "train.py",
+                true,
+                false,
+                Some(60),
+                |_jid| async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    ExecOutcome::default()
+                },
+                move |_force| {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+        let remote_id = match resp {
+            tunnel_core::localapi::Response::ExecJobStatus { job, error } => {
+                assert_eq!(error, None);
+                job.job_id
+            }
+            other => panic!("expected ExecJobStatus, got {other:?}"),
+        };
+        let (st_c, err_c) = mgr.cancel_job(&remote_id, false).await;
+        assert_eq!(err_c, None);
+        assert_eq!(st_c.state, "cancelled");
+        assert!(
+            cancel_fired.load(Ordering::SeqCst),
+            "remote cancel hook must be triggered for RpcCancel"
+        );
+
+        // 3. Simulated daemon crash while a job is in-flight transitions to Unknown on reopen.
+        let _ = mgr
+            .register_remote_job("job-crashed-1".into(), "node-b".into(), "long".into(), true)
+            .await;
+        mgr.mark_running("job-crashed-1").await;
+        drop(mgr);
+
+        let reopened = ExecJobManager::open_with_cap(dir.path().to_path_buf(), 64 * 1024).unwrap();
+        let (st_unk, err_unk) = reopened.job_status("job-crashed-1").await;
+        assert_eq!(err_unk, None);
+        assert_eq!(st_unk.state, "unknown");
+        assert!(
+            st_unk
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("daemon restarted")
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_outbox_replays_results_and_chunks_in_order_across_disconnects() {
+        let outbox = ExecOutbox::new();
+        outbox.enqueue_result(
+            "r1".into(),
+            ExecOutcome {
+                exit_code: Some(0),
+                stdout: "first".into(),
+                ..Default::default()
+            },
+        );
+        outbox.enqueue_result(
+            "r2".into(),
+            ExecOutcome {
+                exit_code: Some(2),
+                stderr: "second".into(),
+                ..Default::default()
+            },
+        );
+        outbox.enqueue_log_chunk("j1".into(), 0, OutStream::Stdout, b"chunk-a".to_vec());
+        outbox.enqueue_log_chunk("j1".into(), 7, OutStream::Stdout, b"chunk-b".to_vec());
+        assert_eq!(outbox.pending_results(), 2);
+        assert_eq!(outbox.pending_chunks(), 2);
+
+        // First replay attempt succeeds on r1, then WS drops on r2 -> r2 must stay queued!
+        let mut delivered = Vec::new();
+        let sent = outbox
+            .replay_results(|item| {
+                let id = item.request_id.clone();
+                let allow = id == "r1";
+                if allow {
+                    delivered.push(id);
+                }
+                async move { if allow { Ok(()) } else { Err(()) } }
+            })
+            .await;
+        assert_eq!(sent, 1);
+        assert_eq!(delivered, vec!["r1"]);
+        assert_eq!(outbox.pending_results(), 1);
+
+        // Second replay after reconnect delivers r2 cleanly.
+        let sent2 = outbox
+            .replay_results(|item| {
+                delivered.push(item.request_id);
+                async { Ok(()) }
+            })
+            .await;
+        assert_eq!(sent2, 1);
+        assert_eq!(delivered, vec!["r1", "r2"]);
+        assert_eq!(outbox.pending_results(), 0);
+
+        // Log chunks replay in order.
+        let mut chunks = Vec::new();
+        let c_sent = outbox
+            .replay_chunks(|ch| {
+                chunks.push((ch.offset, String::from_utf8_lossy(&ch.bytes).into_owned()));
+                async { Ok(()) }
+            })
+            .await;
+        assert_eq!(c_sent, 2);
+        assert_eq!(
+            chunks,
+            vec![(0, "chunk-a".to_string()), (7, "chunk-b".to_string())]
+        );
+        assert_eq!(outbox.pending_chunks(), 0);
+    }
 }
 
 /// Running a command as the signed-in console user (meshharbor SSH P5b).
@@ -4822,11 +6304,46 @@ mod win_console {
                 Output::Buffered { max_output } => {
                     let budget = Arc::new(AtomicU64::new(max_output));
                     let budget_err = budget.clone();
+                    // Drain-past-cap via `read_pipe_streamed`: once the shared
+                    // capture budget reaches 0 we return `false` so
+                    // `read_pipe_streamed` discards the remaining bytes to EOF
+                    // without closing the pipe handle (zero broken-pipe abort).
+                    let drain_buffered =
+                        |pipe: supervisor::OwnedHandle, cap: Arc<AtomicU64>| -> (Vec<u8>, bool) {
+                            let mut collected = Vec::new();
+                            let mut truncated = false;
+                            supervisor::read_pipe_streamed(&pipe, |chunk| {
+                                let n = chunk.len();
+                                let allowed = loop {
+                                    let left = cap.load(std::sync::atomic::Ordering::Relaxed);
+                                    let take = (n as u64).min(left);
+                                    if cap
+                                        .compare_exchange_weak(
+                                            left,
+                                            left - take,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                    {
+                                        break take as usize;
+                                    }
+                                };
+                                if allowed > 0 {
+                                    collected.extend_from_slice(&chunk[..allowed]);
+                                }
+                                if allowed < n {
+                                    truncated = true;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            (collected, truncated)
+                        };
                     (
-                        std::thread::spawn(move || supervisor::read_pipe_to_end(&stdout, &budget)),
-                        std::thread::spawn(move || {
-                            supervisor::read_pipe_to_end(&stderr, &budget_err)
-                        }),
+                        std::thread::spawn(move || drain_buffered(stdout, budget)),
+                        std::thread::spawn(move || drain_buffered(stderr, budget_err)),
                     )
                 }
                 // `blocking_send` is legal here — these are plain threads,

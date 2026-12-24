@@ -695,6 +695,10 @@ pub fn spawn_health_watch() {
 /// Ring the service for `request_id`. `Ok` = the service claimed the command
 /// and will post its result to the server itself. `Err` names why nothing
 /// runs, for the worker to report as the command's answer.
+///
+/// Transient named-pipe / SCM restart hiccups are retried with bounded backoff;
+/// the service's [`ExecServiceJournal`] enforces strict idempotency per
+/// `request_id` so a retry never duplicates or orphans execution.
 pub async fn ring(request_id: &str) -> Result<(), String> {
     if !valid_object_id(request_id) {
         return Err("a malformed request id".into());
@@ -705,7 +709,13 @@ pub async fn ring(request_id: &str) -> Result<(), String> {
             request_id: request_id.to_string(),
         };
         // The service claims over HTTPS before it answers.
-        match win::ask(&req, std::time::Duration::from_secs(30)).await? {
+        let reply = retry_doorbell_with_backoff(
+            4,
+            std::time::Duration::from_millis(100),
+            || win::ask(&req, std::time::Duration::from_secs(30)),
+        )
+        .await?;
+        match reply {
             DoorbellReply::Rang { claimed: true, .. } => Ok(()),
             DoorbellReply::Rang { error, .. } => {
                 Err(error
@@ -718,6 +728,436 @@ pub async fn ring(request_id: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("only a Windows device runs commands through a SYSTEM service".into())
+    }
+}
+
+/// Whether a doorbell / SCM transport error looks transient (pipe busy, pipe
+/// reset, brief SCM restart) and is safe to retry against an idempotent
+/// [`ExecServiceJournal`]. Security refusals (e.g. non-SYSTEM pipe owner) and
+/// protocol rejections are NEVER retried.
+pub fn is_transient_doorbell_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("not owned by system")
+        || low.contains("refusing it")
+        || low.contains("cannot be trusted")
+        || low.contains("malformed")
+    {
+        return false;
+    }
+    low.contains("stayed busy")
+        || low.contains("pipe busy")
+        || low.contains("broken pipe")
+        || low.contains("closed the doorbell")
+        || low.contains("connection reset")
+        || low.contains("os error 231")
+        || low.contains("os error 232")
+        || low.contains("os error 233")
+        || low.contains("os error 109")
+        || low.contains("no system service doorbell")
+}
+
+/// Retry a doorbell RPC across transient SCM / named-pipe hiccups with bounded
+/// exponential backoff. Stops immediately on non-transient errors.
+pub async fn retry_doorbell_with_backoff<T, F, Fut>(
+    max_attempts: usize,
+    base_delay: std::time::Duration,
+    mut op: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let retryable = is_transient_doorbell_error(&e);
+                last_err = e;
+                if !retryable || attempt + 1 >= attempts {
+                    return Err(last_err);
+                }
+                let factor = 1u32.checked_shl(attempt.min(4) as u32).unwrap_or(16);
+                let delay = base_delay
+                    .saturating_mul(factor)
+                    .min(std::time::Duration::from_secs(2));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Journaled Idempotency & Result-Post Retry Store (cross-platform tested)
+// ────────────────────────────────────────────────────────────────────────────
+
+const MAX_JOURNAL_ENTRIES: usize = 256;
+const JOURNAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const JOURNAL_MAX_POST_ATTEMPTS: u32 = 12;
+
+fn journal_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Lifecycle of one SYSTEM-service execution inside [`ExecServiceJournal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalEntryState {
+    Claimed,
+    Running,
+    CompletedPendingPost,
+    Posted,
+    PermanentlyFailed,
+}
+
+/// Serializable snapshot of [`crate::exec::ExecOutcome`] stored in the journal
+/// so a service restart or transient server outage never orphans a completed
+/// command's result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedExecOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+impl From<&crate::exec::ExecOutcome> for PersistedExecOutcome {
+    fn from(o: &crate::exec::ExecOutcome) -> Self {
+        Self {
+            exit_code: o.exit_code,
+            stdout: o.stdout.clone(),
+            stderr: o.stderr.clone(),
+            truncated: o.truncated,
+            duration_ms: o.duration_ms,
+            error: o.error.clone(),
+        }
+    }
+}
+
+impl PersistedExecOutcome {
+    pub fn to_exec_outcome(&self) -> crate::exec::ExecOutcome {
+        crate::exec::ExecOutcome {
+            exit_code: self.exit_code,
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+            stdout_bytes: self.stdout.as_bytes().to_vec(),
+            stderr_bytes: self.stderr.as_bytes().to_vec(),
+            truncated: self.truncated,
+            duration_ms: self.duration_ms,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// One persisted journal entry for a `request_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub request_id: String,
+    pub state: JournalEntryState,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub ran_as: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<PersistedExecOutcome>,
+    #[serde(default)]
+    pub post_attempts: u32,
+    #[serde(default)]
+    pub next_retry_at_ms: u64,
+}
+
+/// Idempotency decision returned by [`ExecServiceJournal::begin_request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalBeginDecision {
+    /// Fresh `request_id`, atomically recorded as `Claimed`. Proceed to claim
+    /// and run the command.
+    Proceed,
+    /// Duplicate ring for a command already claimed or running. Do NOT spawn a
+    /// second copy.
+    AlreadyInFlight,
+    /// Command already finished locally and its outcome is waiting to be posted
+    /// to the server — replay the persisted outcome without re-running.
+    ReplayPendingPost {
+        outcome: PersistedExecOutcome,
+        ran_as: Option<String>,
+    },
+    /// Command already finished and was posted (or definitively rejected).
+    AlreadyFinished,
+}
+
+/// Bounded exponential backoff (1s -> 2s -> 4s -> 8s -> 15s -> 30s) for
+/// re-posting journaled SYSTEM-service command outcomes.
+pub fn journal_retry_backoff_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        4 => 15_000,
+        _ => 30_000,
+    }
+}
+
+/// Crash-safe, idempotent execution journal for the Windows SYSTEM exec
+/// service. Prevents duplicate spawns on retried rings and guarantees completed
+/// outcomes are retried across transient server/network failures or restarts.
+pub struct ExecServiceJournal {
+    path: Option<std::path::PathBuf>,
+    entries: std::sync::Mutex<std::collections::HashMap<String, JournalEntry>>,
+}
+
+impl ExecServiceJournal {
+    /// Open or create a journal backed by `path` (or purely in-memory if
+    /// `None`). Any entry left in `Claimed` or `Running` from a previous
+    /// crashed service process is transitioned to `CompletedPendingPost` with
+    /// an explicit restart error outcome so callers are never orphaned.
+    pub fn open(path: Option<std::path::PathBuf>) -> Self {
+        let now = journal_now_ms();
+        let mut entries = std::collections::HashMap::new();
+        let mut dirty = false;
+
+        if let Some(ref p) = path
+            && let Ok(raw) = std::fs::read_to_string(p)
+            && let Ok(list) = serde_json::from_str::<Vec<JournalEntry>>(&raw)
+        {
+            for mut entry in list {
+                if now.saturating_sub(entry.updated_at_ms) > JOURNAL_TTL_MS {
+                    dirty = true;
+                    continue;
+                }
+                if matches!(
+                    entry.state,
+                    JournalEntryState::Claimed | JournalEntryState::Running
+                ) {
+                    entry.state = JournalEntryState::CompletedPendingPost;
+                    entry.updated_at_ms = now;
+                    entry.next_retry_at_ms = now;
+                    entry.outcome = Some(PersistedExecOutcome {
+                        error: Some(
+                            "the SYSTEM service restarted while this command was in flight".into(),
+                        ),
+                        ..Default::default()
+                    });
+                    dirty = true;
+                }
+                entries.insert(entry.request_id.clone(), entry);
+            }
+        }
+
+        let journal = Self {
+            path,
+            entries: std::sync::Mutex::new(entries),
+        };
+        if dirty {
+            let g = journal.entries.lock().unwrap_or_else(|e| e.into_inner());
+            journal.persist_locked(&g);
+        }
+        journal
+    }
+
+    fn persist_locked(&self, map: &std::collections::HashMap<String, JournalEntry>) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let rows: Vec<&JournalEntry> = map.values().collect();
+        let Ok(bytes) = serde_json::to_vec_pretty(&rows) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn prune_locked(map: &mut std::collections::HashMap<String, JournalEntry>, now_ms: u64) {
+        map.retain(|_, e| {
+            !matches!(
+                e.state,
+                JournalEntryState::Posted | JournalEntryState::PermanentlyFailed
+            ) || now_ms.saturating_sub(e.updated_at_ms) <= JOURNAL_TTL_MS
+        });
+        while map.len() > MAX_JOURNAL_ENTRIES {
+            let victim = map
+                .values()
+                .filter(|e| {
+                    matches!(
+                        e.state,
+                        JournalEntryState::Posted | JournalEntryState::PermanentlyFailed
+                    )
+                })
+                .min_by_key(|e| e.updated_at_ms)
+                .map(|e| e.request_id.clone());
+            let Some(id) = victim else {
+                break;
+            };
+            map.remove(&id);
+        }
+    }
+
+    /// Check idempotency for `request_id` and atomically claim a fresh slot.
+    pub fn begin_request(&self, request_id: &str) -> JournalBeginDecision {
+        let now = journal_now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(request_id) {
+            return match existing.state {
+                JournalEntryState::Claimed | JournalEntryState::Running => {
+                    JournalBeginDecision::AlreadyInFlight
+                }
+                JournalEntryState::CompletedPendingPost => {
+                    JournalBeginDecision::ReplayPendingPost {
+                        outcome: existing.outcome.clone().unwrap_or_default(),
+                        ran_as: existing.ran_as.clone(),
+                    }
+                }
+                JournalEntryState::Posted | JournalEntryState::PermanentlyFailed => {
+                    JournalBeginDecision::AlreadyFinished
+                }
+            };
+        }
+        map.insert(
+            request_id.to_string(),
+            JournalEntry {
+                request_id: request_id.to_string(),
+                state: JournalEntryState::Claimed,
+                created_at_ms: now,
+                updated_at_ms: now,
+                ran_as: None,
+                outcome: None,
+                post_attempts: 0,
+                next_retry_at_ms: 0,
+            },
+        );
+        Self::prune_locked(&mut map, now);
+        self.persist_locked(&map);
+        JournalBeginDecision::Proceed
+    }
+
+    /// Roll back a `Claimed` slot when the server refused the claim before any
+    /// command ever ran (e.g., transient server error before execution started).
+    pub fn abort_unclaimed(&self, request_id: &str) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(request_id)
+            .is_some_and(|e| e.state == JournalEntryState::Claimed)
+        {
+            map.remove(request_id);
+            self.persist_locked(&map);
+        }
+    }
+
+    /// Transition `Claimed` -> `Running` right before spawning the child.
+    pub fn mark_running(&self, request_id: &str, ran_as: &str) {
+        let now = journal_now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(request_id) {
+            entry.state = JournalEntryState::Running;
+            entry.ran_as = Some(ran_as.to_string());
+            entry.updated_at_ms = now;
+            self.persist_locked(&map);
+        }
+    }
+
+    /// Persist the finished outcome as `CompletedPendingPost` BEFORE attempting
+    /// the HTTP result POST so a crash or network blip never loses the result.
+    pub fn record_completed(
+        &self,
+        request_id: &str,
+        outcome: &crate::exec::ExecOutcome,
+        ran_as: Option<&str>,
+    ) {
+        let now = journal_now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(request_id.to_string())
+            .or_insert_with(|| JournalEntry {
+                request_id: request_id.to_string(),
+                state: JournalEntryState::CompletedPendingPost,
+                created_at_ms: now,
+                updated_at_ms: now,
+                ran_as: None,
+                outcome: None,
+                post_attempts: 0,
+                next_retry_at_ms: now,
+            });
+        entry.state = JournalEntryState::CompletedPendingPost;
+        entry.outcome = Some(PersistedExecOutcome::from(outcome));
+        if let Some(who) = ran_as {
+            entry.ran_as = Some(who.to_string());
+        }
+        entry.updated_at_ms = now;
+        entry.next_retry_at_ms = now;
+        self.persist_locked(&map);
+    }
+
+    /// Record a transient result-post failure and compute the next exponential
+    /// retry timestamp (or mark `PermanentlyFailed` after max attempts).
+    pub fn record_post_retry(&self, request_id: &str, now_ms: u64) -> Option<u64> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_mut(request_id)?;
+        entry.post_attempts = entry.post_attempts.saturating_add(1);
+        entry.updated_at_ms = now_ms;
+        if entry.post_attempts >= JOURNAL_MAX_POST_ATTEMPTS {
+            entry.state = JournalEntryState::PermanentlyFailed;
+            self.persist_locked(&map);
+            return None;
+        }
+        let backoff = journal_retry_backoff_ms(entry.post_attempts.saturating_sub(1));
+        entry.next_retry_at_ms = now_ms.saturating_add(backoff);
+        self.persist_locked(&map);
+        Some(backoff)
+    }
+
+    /// Mark an entry as durably posted to the server (`2xx`).
+    pub fn mark_posted(&self, request_id: &str) {
+        let now = journal_now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(request_id) {
+            entry.state = JournalEntryState::Posted;
+            entry.updated_at_ms = now;
+            self.persist_locked(&map);
+        }
+    }
+
+    /// Mark an entry as permanently failed (e.g., server returned `4xx`).
+    pub fn mark_permanently_failed(&self, request_id: &str) {
+        let now = journal_now_ms();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(request_id) {
+            entry.state = JournalEntryState::PermanentlyFailed;
+            entry.updated_at_ms = now;
+            self.persist_locked(&map);
+        }
+    }
+
+    /// Return all `CompletedPendingPost` entries whose retry backoff has elapsed.
+    pub fn due_pending_posts(&self, now_ms: u64) -> Vec<JournalEntry> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|e| {
+                e.state == JournalEntryState::CompletedPendingPost && now_ms >= e.next_retry_at_ms
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn get(&self, request_id: &str) -> Option<JournalEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .cloned()
     }
 }
 
@@ -928,16 +1368,30 @@ mod svc {
     use tracing::{error, info, warn};
 
     use super::{
-        Anchor, Claimed, DoorbellReply, DoorbellRequest, Posted, RingLimiter, load_anchor,
-        renewal_due, run_as_of, token_expiry, valid_object_id,
+        Anchor, Claimed, DoorbellReply, DoorbellRequest, ExecServiceJournal, JournalBeginDecision,
+        Posted, RingLimiter, journal_now_ms, load_anchor, renewal_due, run_as_of, token_expiry,
+        valid_object_id,
     };
 
     /// Connections handled at once; the accept loop waits beyond it.
     const MAX_CONNECTIONS: usize = 16;
     /// How often the service checks whether its credential needs renewing.
     const RENEW_CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+    /// How often the service replays any `CompletedPendingPost` journal rows.
+    const JOURNAL_REPLAY_EVERY: Duration = Duration::from_secs(5);
+
+    fn shared_journal() -> &'static ExecServiceJournal {
+        static JOURNAL: std::sync::OnceLock<ExecServiceJournal> = std::sync::OnceLock::new();
+        JOURNAL.get_or_init(|| {
+            ExecServiceJournal::open(Some(super::anchor_dir().join("exec-journal.json")))
+        })
+    }
 
     pub async fn run() {
+        // Initialize journal immediately so any entries orphaned by a prior
+        // service crash are recovered and queued for result replay.
+        let _ = shared_journal();
+        tokio::spawn(journal_replay_loop());
         tokio::spawn(renew_loop());
         // FR-105 — the SSH pipe and the endpoint publisher, beside the
         // doorbell. They serve nothing until an administrator turns the
@@ -1153,9 +1607,48 @@ mod svc {
             Ok(epoch) => epoch,
             Err(error) => return refused(error),
         };
+        let journal = shared_journal();
+        match journal.begin_request(&request_id) {
+            JournalBeginDecision::Proceed => {}
+            JournalBeginDecision::AlreadyInFlight => {
+                info!(
+                    %request_id,
+                    "exec-service: duplicate ring ignored (command already claimed/running)"
+                );
+                return DoorbellReply::Rang {
+                    claimed: true,
+                    error: None,
+                };
+            }
+            JournalBeginDecision::ReplayPendingPost { outcome, ran_as } => {
+                info!(
+                    %request_id,
+                    "exec-service: duplicate ring triggered journaled result replay"
+                );
+                let out = outcome.to_exec_outcome();
+                tokio::spawn(async move {
+                    post_result(&anchor, &request_id, &out, ran_as.as_deref()).await;
+                });
+                return DoorbellReply::Rang {
+                    claimed: true,
+                    error: None,
+                };
+            }
+            JournalBeginDecision::AlreadyFinished => {
+                info!(
+                    %request_id,
+                    "exec-service: duplicate ring ignored (command already posted)"
+                );
+                return DoorbellReply::Rang {
+                    claimed: true,
+                    error: None,
+                };
+            }
+        }
         let claimed = match claim(&anchor, &request_id).await {
             Ok(c) => c,
             Err(e) => {
+                journal.abort_unclaimed(&request_id);
                 warn!(%request_id, %e, "exec-service: claim refused");
                 return refused(e);
             }
@@ -1164,7 +1657,9 @@ mod svc {
             Ok(v) => v,
             Err(e) => {
                 // Claimed, so the server waits for THIS service's answer.
-                post_result(&anchor, &request_id, &failed(&e), None).await;
+                let fail_out = failed(&e);
+                journal.record_completed(&request_id, &fail_out, None);
+                post_result(&anchor, &request_id, &fail_out, None).await;
                 return DoorbellReply::Rang {
                     claimed: true,
                     error: None,
@@ -1251,13 +1746,17 @@ mod svc {
         ran_as: &'static str,
         epoch: u64,
     ) {
+        let journal = shared_journal();
         if let Err(error) = super::accept_claim_epoch(epoch) {
-            post_result(&anchor, &claimed.request_id, &failed(&error), None).await;
+            let fail_out = failed(&error);
+            journal.record_completed(&claimed.request_id, &fail_out, None);
+            post_result(&anchor, &claimed.request_id, &fail_out, None).await;
             return;
         }
         // Masked out of whatever the command prints, as the agent token is.
         crate::exec::register_secret(&anchor.service_token);
         let request_id = claimed.request_id.clone();
+        journal.mark_running(&request_id, ran_as);
         let req = crate::exec::ExecRequest {
             request_id: claimed.request_id,
             shell: claimed.shell,
@@ -1273,17 +1772,22 @@ mod svc {
         let outcome = crate::exec::shared()
             .run(req, &crate::exec::redactor())
             .await;
+        // Persist completed outcome BEFORE attempting HTTP POST so a crash or
+        // network outage never loses the execution result.
+        journal.record_completed(&request_id, &outcome, Some(ran_as));
         post_result(&anchor, &request_id, &outcome, Some(ran_as)).await;
     }
 
-    /// Post the outcome, retrying a network failure: the caller waits on it.
-    /// A 4xx is final (the row is gone, or the credential is).
+    /// Post the outcome, updating [`ExecServiceJournal`] so transient network
+    /// failures continue retrying via [`journal_replay_loop`] instead of
+    /// silently dropping the result after 3 tries. A 4xx is final.
     async fn post_result(
         anchor: &Anchor,
         request_id: &str,
         outcome: &crate::exec::ExecOutcome,
         ran_as: Option<&str>,
     ) {
+        let journal = shared_journal();
         let body = Posted {
             exit_code: outcome.exit_code,
             stdout: &outcome.stdout,
@@ -1296,7 +1800,8 @@ mod svc {
         let client = match client(POST_TIMEOUT) {
             Ok(c) => c,
             Err(e) => {
-                error!(%request_id, %e, "exec-service: cannot post the result");
+                error!(%request_id, %e, "exec-service: cannot build HTTP client to post result");
+                let _ = journal.record_post_retry(request_id, journal_now_ms());
                 return;
             }
         };
@@ -1312,10 +1817,12 @@ mod svc {
                 .await;
             match sent {
                 Ok(r) if r.status().is_success() => {
+                    journal.mark_posted(request_id);
                     info!(%request_id, exit_code = ?outcome.exit_code, "exec-service: result posted");
                     return;
                 }
                 Ok(r) if r.status().is_client_error() => {
+                    journal.mark_permanently_failed(request_id);
                     error!(%request_id, status = %r.status(), "exec-service: the server refused the result");
                     return;
                 }
@@ -1328,7 +1835,37 @@ mod svc {
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
             }
         }
-        error!(%request_id, "exec-service: the result never reached the server");
+        let next_backoff = journal.record_post_retry(request_id, journal_now_ms());
+        warn!(
+            %request_id,
+            next_backoff_ms = ?next_backoff,
+            "exec-service: result post deferred to journal replay worker"
+        );
+    }
+
+    /// Background replay loop flushing any `CompletedPendingPost` entries from
+    /// [`ExecServiceJournal`] across transient outages or service restarts.
+    async fn journal_replay_loop() {
+        loop {
+            tokio::time::sleep(JOURNAL_REPLAY_EVERY).await;
+            let due = shared_journal().due_pending_posts(journal_now_ms());
+            if due.is_empty() {
+                continue;
+            }
+            let Ok(Some(anchor)) = load_anchor() else {
+                continue;
+            };
+            for entry in due {
+                let outcome = entry.outcome.unwrap_or_default().to_exec_outcome();
+                post_result(
+                    &anchor,
+                    &entry.request_id,
+                    &outcome,
+                    entry.ran_as.as_deref(),
+                )
+                .await;
+            }
+        }
     }
 
     /// Renew the credential well before it expires, under the same anchor.
@@ -2546,6 +3083,147 @@ mod tests {
 
     fn never(why: &str) -> DoorbellReply {
         panic!("{why}")
+    }
+
+    #[test]
+    fn journal_enforces_idempotent_at_most_once_execution_and_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec-journal.json");
+        let journal = ExecServiceJournal::open(Some(path.clone()));
+
+        // First ring proceeds and records Claimed; duplicate ring is suppressed.
+        let req_a = "6ace07367d06cf41e19e54b1";
+        assert_eq!(journal.begin_request(req_a), JournalBeginDecision::Proceed);
+        assert_eq!(
+            journal.begin_request(req_a),
+            JournalBeginDecision::AlreadyInFlight
+        );
+        journal.mark_running(req_a, "system");
+        assert_eq!(
+            journal.begin_request(req_a),
+            JournalBeginDecision::AlreadyInFlight
+        );
+
+        // Once completed, duplicate ring replays persisted result without re-running.
+        let out = crate::exec::ExecOutcome {
+            exit_code: Some(0),
+            stdout: "system-ok".into(),
+            duration_ms: 42,
+            ..Default::default()
+        };
+        journal.record_completed(req_a, &out, Some("system"));
+        match journal.begin_request(req_a) {
+            JournalBeginDecision::ReplayPendingPost { outcome, ran_as } => {
+                assert_eq!(outcome.exit_code, Some(0));
+                assert_eq!(outcome.stdout, "system-ok");
+                assert_eq!(ran_as.as_deref(), Some("system"));
+            }
+            other => panic!("expected ReplayPendingPost, got {other:?}"),
+        }
+
+        // Start a second command and simulate a service crash while it is Running.
+        let req_b = "6ace07367d06cf41e19e54b2";
+        assert_eq!(journal.begin_request(req_b), JournalBeginDecision::Proceed);
+        journal.mark_running(req_b, "system");
+        drop(journal);
+
+        // Reloading after crash preserves req_a's completed outcome AND converts
+        // req_b's orphaned Running entry into a CompletedPendingPost restart error!
+        let reloaded = ExecServiceJournal::open(Some(path));
+        let entry_a = reloaded.get(req_a).expect("req_a persisted");
+        assert_eq!(entry_a.state, JournalEntryState::CompletedPendingPost);
+        assert_eq!(
+            entry_a.outcome.as_ref().unwrap().stdout.as_str(),
+            "system-ok"
+        );
+
+        let entry_b = reloaded.get(req_b).expect("req_b recovered");
+        assert_eq!(entry_b.state, JournalEntryState::CompletedPendingPost);
+        assert!(
+            entry_b
+                .outcome
+                .as_ref()
+                .and_then(|o| o.error.as_deref())
+                .unwrap_or_default()
+                .contains("restarted"),
+            "orphaned Running entry must emit restart error outcome: {entry_b:?}"
+        );
+
+        // Marking req_a posted suppresses all future re-runs permanently.
+        reloaded.mark_posted(req_a);
+        assert_eq!(
+            reloaded.begin_request(req_a),
+            JournalBeginDecision::AlreadyFinished
+        );
+    }
+
+    #[test]
+    fn journal_exponential_backoff_and_due_post_replay() {
+        let journal = ExecServiceJournal::open(None);
+        let req = "6ace07367d06cf41e19e54b3";
+        assert_eq!(journal.begin_request(req), JournalBeginDecision::Proceed);
+        journal.record_completed(
+            req,
+            &crate::exec::ExecOutcome {
+                exit_code: Some(0),
+                stdout: "ok".into(),
+                ..Default::default()
+            },
+            Some("system"),
+        );
+
+        let base = 1_000_000u64;
+        assert_eq!(journal.record_post_retry(req, base), Some(1_000));
+        assert!(journal.due_pending_posts(base + 999).is_empty());
+        assert_eq!(journal.due_pending_posts(base + 1_000).len(), 1);
+
+        assert_eq!(journal.record_post_retry(req, base + 1_000), Some(2_000));
+        assert_eq!(journal.record_post_retry(req, base + 3_000), Some(4_000));
+        assert_eq!(journal.record_post_retry(req, base + 7_000), Some(8_000));
+        assert_eq!(journal.record_post_retry(req, base + 15_000), Some(15_000));
+        assert_eq!(journal.record_post_retry(req, base + 30_000), Some(30_000));
+    }
+
+    #[tokio::test]
+    async fn transient_doorbell_retry_recovers_without_retrying_permanent_errors() {
+        assert!(is_transient_doorbell_error(
+            "the SYSTEM service's doorbell stayed busy"
+        ));
+        assert!(is_transient_doorbell_error(
+            "no SYSTEM service doorbell: The system cannot find the file specified. (os error 2)"
+        ));
+        assert!(!is_transient_doorbell_error(
+            "the doorbell pipe is not owned by SYSTEM: refusing it"
+        ));
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a1 = std::sync::Arc::clone(&attempts);
+        let ok = retry_doorbell_with_backoff(4, std::time::Duration::from_millis(1), move || {
+            let n = a1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err("the SYSTEM service's doorbell stayed busy".to_string())
+                } else {
+                    Ok("claimed")
+                }
+            }
+        })
+        .await
+        .expect("should recover on 3rd attempt");
+        assert_eq!(ok, "claimed");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Permanent security refusal must stop on attempt 1.
+        let perm_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1 = std::sync::Arc::clone(&perm_attempts);
+        let err = retry_doorbell_with_backoff(4, std::time::Duration::from_millis(1), move || {
+            p1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err::<(), String>("the doorbell pipe is not owned by SYSTEM: refusing it".into()) }
+        })
+        .await
+        .expect_err("permanent refusal must fail immediately");
+        assert!(err.contains("not owned by SYSTEM"));
+        assert_eq!(perm_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// `%ProgramData%` lets a standard user create folders, so an anchor

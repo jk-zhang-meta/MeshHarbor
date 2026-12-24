@@ -59,7 +59,9 @@ use crate::files_dir;
 /// 2 GiB. SCTP DCs in webrtc-rs can carry larger payloads in theory
 /// but per-transfer >2 GB is outside the "drop a file" use case and
 /// would need chunk-resume which this MVP doesn't implement.
-const MAX_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum file transfer size (1 TiB — supports >2 GiB streaming chunked transfers
+/// with 64-bit offsets and zero whole-file RAM buffering).
+pub const MAX_TRANSFER_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 /// X14 — per-child `files` DataChannel outgoing buffer ceiling (1 MiB).
 pub const CHILD_OUTGOING_BUFFER_HIGH_BYTES: usize = 1024 * 1024;
@@ -789,6 +791,22 @@ pub fn lookup_x14_committed_receipt_matching(
             return None;
         }
         g.remove(&key);
+    }
+    // Cross-reconnect lookup: if the browser's parent WebRTC session reconnected with a new
+    // `session_id` right after the host committed, still replay the exact matching receipt
+    // strictly bound to `(transfer_id, expected_size, expected_sha256, name, rel_path, dest_path)`.
+    let sha_norm = expected_sha256.trim().to_ascii_lowercase();
+    for ((_, tid), r) in g.iter() {
+        if tid == transfer_id
+            && now.duration_since(r.committed_at) <= COMMITTED_RECEIPT_TTL
+            && r.bytes == expected_size
+            && r.sha256 == sha_norm
+            && r.name == name
+            && r.rel_path.as_deref() == rel_path
+            && r.dest_path.as_deref() == dest_path
+        {
+            return Some((r.path.clone(), r.bytes, r.sha256.clone()));
+        }
     }
     None
 }
@@ -2887,23 +2905,151 @@ fn set_hidden(_path: &std::path::Path) {
     // Unix relies on the dot-prefix; nothing to do.
 }
 
-/// Walk the Downloads folder's `.meshharbor-partial/` dir at agent
-/// startup, deleting any per-id subdir whose `meta.json` is older
-/// than [`PARTIAL_ORPHAN_TTL_SECS`] and registering the survivors in
-/// [`PARTIAL_REGISTRY`]. Returns the count of (kept, swept) pairs.
-///
-/// Called synchronously from `main.rs::run_cmd` BEFORE the signaling
-/// task spawns, so no DC can carry a `files:resume` message until
-/// the registry is populated. This closes the B1 race documented in
-/// the plan.
-///
-/// **Coverage limitation**: this v1 sweep only walks Downloads. For
-/// uploads with explicit `dest_path` to arbitrary locations, the
-/// in-memory [`PARTIAL_REGISTRY`] populated at begin time covers
-/// same-process resume. After agent restart those partials are
-/// undiscoverable and the browser falls back to a fresh `files:begin`
-/// with a new id; the orphan dirs are left on disk until the operator
-/// cleans them (no automated cleanup for non-Downloads in v1).
+/// Persistent index of custom `dest_path` roots where `.meshharbor-partial/` or
+/// `.meshharbor-x14-upload-*.part` files were staged so `sweep_orphans()` cleans
+/// abandoned custom-directory stages across restarts without touching active uploads.
+static CUSTOM_PARTIAL_ROOTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn custom_partial_roots_index_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("MESHHARBORD_CUSTOM_STAGE_INDEX")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Some(pd) = crate::appdirs::project_dirs() {
+        return pd
+            .data_local_dir()
+            .join("transfer-ledger-rx")
+            .join("rc-custom-stage-roots.json");
+    }
+    std::env::temp_dir()
+        .join("meshharbor-rc-stage")
+        .join("rc-custom-stage-roots.json")
+}
+
+/// Record a custom `dest_path` root in memory + persistent JSON index for orphan `.stage` GC.
+pub fn register_custom_partial_root(root: &std::path::Path) {
+    let mut roots_snapshot: Vec<String> = {
+        let mut g = CUSTOM_PARTIAL_ROOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !g.insert(root.to_path_buf()) {
+            return;
+        }
+        g.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    };
+    roots_snapshot.sort();
+    let idx_path = custom_partial_roots_index_path();
+    if let Some(parent) = idx_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&roots_snapshot) {
+        let tmp = idx_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &idx_path);
+        }
+    }
+}
+
+fn load_registered_custom_partial_roots() -> Vec<PathBuf> {
+    let mut set = CUSTOM_PARTIAL_ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let idx_path = custom_partial_roots_index_path();
+    if let Ok(raw) = std::fs::read(&idx_path)
+        && let Ok(list) = serde_json::from_slice::<Vec<String>>(&raw)
+    {
+        for p in list {
+            if !p.trim().is_empty() {
+                set.insert(PathBuf::from(p));
+            }
+        }
+    }
+    set.iter().cloned().collect()
+}
+
+/// Sweep orphaned `.meshharbor-partial` directories AND expired `.meshharbor-x14-upload-*.part`
+/// staging files inside an explicit list of custom `dest_path` roots, respecting `ttl_secs`.
+pub async fn sweep_orphans_with_custom_roots(
+    roots: &[PathBuf],
+    ttl_secs: u64,
+) -> (usize, usize) {
+    let mut kept = 0usize;
+    let mut swept = 0usize;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for root in roots {
+        let (k, s) = sweep_orphans_dir_as(&FsAs::Daemon, root.join(".meshharbor-partial")).await;
+        kept += k;
+        swept += s;
+        // Also sweep orphaned `.meshharbor-x14-upload-*.part` files inside custom `dest_path`
+        // roots older than `ttl_secs` (skipping symlinks & currently active uploads).
+        let root_c = root.clone();
+        let active_temps: std::collections::HashSet<PathBuf> = {
+            let sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+            let mut set = std::collections::HashSet::new();
+            for arc in sessions.values() {
+                if let Ok(s) = arc.try_lock() {
+                    set.insert(s.temp_path.clone());
+                }
+            }
+            set
+        };
+        if let Ok((xk, xs)) = tokio::task::spawn_blocking(move || {
+            let mut xk = 0usize;
+            let mut xs = 0usize;
+            let Ok(rd) = std::fs::read_dir(&root_c) else {
+                return (0, 0);
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(ns) = name.to_str() else { continue };
+                if !(ns.starts_with(".meshharbor-x14-upload-") && ns.ends_with(".part")) {
+                    continue;
+                }
+                let p = ent.path();
+                if active_temps.contains(&p) {
+                    xk += 1;
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(now);
+                if now.saturating_sub(mtime) >= ttl_secs {
+                    if std::fs::remove_file(&p).is_ok() {
+                        xs += 1;
+                    }
+                } else {
+                    xk += 1;
+                }
+            }
+            (xk, xs)
+        })
+        .await
+        {
+            kept += xk;
+            swept += xs;
+        }
+    }
+    (kept, swept)
+}
+
+/// Walk the Downloads folder's `.meshharbor-partial/` dir AND all registered custom
+/// `dest_path` partial roots at agent startup, deleting expired orphans while
+/// registering fresh resumable survivors in [`PARTIAL_REGISTRY`].
 pub async fn sweep_orphans() -> (usize, usize) {
     // rc.22 — when always-PROGRAMDATA staging is active, the sweep
     // scans `staging_root_windows()` DIRECTLY (no `.meshharbor-partial/`
@@ -2913,25 +3059,28 @@ pub async fn sweep_orphans() -> (usize, usize) {
     {
         if stage_in_programdata() {
             let root = staging_root_windows();
-            return sweep_orphans_root(&root).await;
+            let (mut k, mut s) = sweep_orphans_root(&root).await;
+            let custom_roots = load_registered_custom_partial_roots();
+            if !custom_roots.is_empty() {
+                let (ck, cs) = sweep_orphans_with_custom_roots(
+                    &custom_roots,
+                    PARTIAL_ORPHAN_TTL_SECS.max(0) as u64,
+                )
+                .await;
+                k += ck;
+                s += cs;
+            }
+            return (k, s);
         }
     }
-    // FR-84 D4 — a partial lives next to the folder its transfer targeted:
-    // walk the default folder AND the configured one (when set, usable and
-    // different), so a `files_dir` change strands no resumable upload.
-    // FR-97 P3d — for, and as, whoever a drop would be written as now: on a
-    // Linux system install, the person at seat0, in their own folder.
     let who = FsAs::now();
     let w = who.clone();
-    let roots = who
+    let mut roots = who
         .run(move || {
             let mut roots: Vec<PathBuf> = Vec::new();
             if let Ok(d) = default_download_dir_as(&w, false) {
                 roots.push(d);
             }
-            // Only a folder that still passes for this writer — the sweep
-            // deletes, so it must never walk a configured value the
-            // placement rule refuses.
             if let Ok(Some(c)) = configured_folder_without_creating(&w)
                 && !roots.contains(&c)
             {
@@ -2944,6 +3093,11 @@ pub async fn sweep_orphans() -> (usize, usize) {
             tracing::warn!(%e, "sweep_orphans: could not resolve the drop folders as their writer");
             Vec::new()
         });
+    for cr in load_registered_custom_partial_roots() {
+        if !roots.contains(&cr) {
+            roots.push(cr);
+        }
+    }
     if roots.is_empty() {
         tracing::debug!("sweep_orphans: Downloads dir not resolvable; skipping");
         return (0, 0);
@@ -2953,6 +3107,16 @@ pub async fn sweep_orphans() -> (usize, usize) {
         let (k, s) = sweep_orphans_dir_as(&who, root.join(".meshharbor-partial")).await;
         kept += k;
         swept += s;
+    }
+    let custom_roots = load_registered_custom_partial_roots();
+    if !custom_roots.is_empty() {
+        let (ck, cs) = sweep_orphans_with_custom_roots(
+            &custom_roots,
+            PARTIAL_ORPHAN_TTL_SECS.max(0) as u64,
+        )
+        .await;
+        kept += ck;
+        swept += cs;
     }
     (kept, swept)
 }
@@ -3929,7 +4093,10 @@ impl FilesHandler {
         };
         let target_dir = match dest_path {
             Some(dp) => match resolve_dest_path_as(&who, dp).await {
-                Ok(d) => d,
+                Ok(d) => {
+                    register_custom_partial_root(&d);
+                    d
+                }
                 // T7-2 — a shared session's upload lands where its operator
                 // picked, or nowhere: a folder the share account cannot use is
                 // refused, never quietly swapped for the account's Downloads
@@ -7770,6 +7937,196 @@ fn validate_and_resolve_child_upload_dir_here(
     Ok((sub_dir, leaf_name))
 }
 
+/// One regular file entry inside a manifest-based resumable folder download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderManifestEntry {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub size: u64,
+    pub mtime_unix: i64,
+    pub etag: String,
+}
+
+/// Deterministic manifest for resumable per-file folder downloads (supports >2 GiB files
+/// and survives WebRTC reconnects without re-downloading an entire streaming zip).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderDownloadManifest {
+    pub root_path: String,
+    pub root_name: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub entries: Vec<FolderManifestEntry>,
+}
+
+/// Walk `path` (refusing symlinks and protected agent state dirs) and build a deterministic
+/// [`FolderDownloadManifest`] for resumable per-file folder downloads.
+pub async fn build_folder_download_manifest(path: &str) -> Result<FolderDownloadManifest> {
+    let who = FsAs::now();
+    let input = path.to_string();
+    who.run(move || {
+        let canonical = validate_outgoing_path(&input).context("validating folder manifest path")?;
+        let meta = std::fs::symlink_metadata(&canonical)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(anyhow!(
+                "folder manifest path is not a regular directory: {}",
+                canonical.display()
+            ));
+        }
+        let root_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("folder")
+            .to_string();
+
+        let mut stack: Vec<(PathBuf, String)> = vec![(canonical.clone(), String::new())];
+        let mut entries = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        while let Some((dir, rel_prefix)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<_> = rd.flatten().collect();
+            children.sort_by_key(|e| e.file_name());
+            for child in children {
+                let p = child.path();
+                let Ok(m) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                let name = child.file_name().to_string_lossy().into_owned();
+                let rel = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                if m.is_dir() {
+                    if agent_state_run(&p).is_some() {
+                        continue;
+                    }
+                    stack.push((p, rel));
+                } else if m.is_file() {
+                    let size = m.len();
+                    let mtime_unix = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let mtime_ns = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let etag = format!("{size:x}-{mtime_ns:x}");
+                    total_bytes = total_bytes.saturating_add(size);
+                    entries.push(FolderManifestEntry {
+                        rel_path: rel,
+                        abs_path: p.to_string_lossy().into_owned(),
+                        size,
+                        mtime_unix,
+                        etag,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(FolderDownloadManifest {
+            root_path: canonical.to_string_lossy().into_owned(),
+            root_name,
+            total_files: entries.len(),
+            total_bytes,
+            entries,
+        })
+    })
+    .await
+}
+
+/// X14 resumable upload checkpoint snapshot returned when a browser reconnects with a fresh
+/// parent WebRTC `session_id` and negotiates remaining stripe offsets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X14UploadResumeState {
+    pub transfer_id: String,
+    pub total_size: u64,
+    pub stripe_count: u8,
+    pub completed_stripes: Vec<u8>,
+    pub stripe_acked_bytes: std::collections::BTreeMap<u8, u64>,
+}
+
+/// Query resumable stripe checkpoint offsets for an in-flight X14 upload (matching strictly
+/// on `transfer_id`, `expected_size`, and `expected_sha256` even across WebRTC `session_id`
+/// reconnects!).
+pub async fn query_x14_upload_resume_state(
+    session_id: meshharbor_id::ObjectId,
+    transfer_id: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Option<X14UploadResumeState> {
+    let sha_norm = expected_sha256.trim().to_ascii_lowercase();
+    let sessions = CHILD_UPLOAD_SESSIONS.lock().await;
+    let found = sessions
+        .get(&(session_id, transfer_id.to_string()))
+        .cloned()
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|((_, tid), _)| tid == transfer_id)
+                .map(|(_, v)| v.clone())
+        })?;
+    drop(sessions);
+    let sess = found.lock().await;
+    if sess.expired
+        || sess.committed
+        || sess.committing
+        || sess.expected_size != expected_size
+        || sess.expected_sha256 != sha_norm
+    {
+        return None;
+    }
+    let mut completed_stripes = Vec::new();
+    let mut stripe_acked_bytes = std::collections::BTreeMap::new();
+    for (&idx, &acked) in &sess.stripe_checkpoints {
+        stripe_acked_bytes.insert(idx, acked);
+    }
+    for s in sess.stripes.values() {
+        stripe_acked_bytes.insert(s.stripe_index, s.written_bytes);
+        if s.eof_seen && s.written_bytes == s.length {
+            completed_stripes.push(s.stripe_index);
+        }
+    }
+    completed_stripes.sort_unstable();
+    completed_stripes.dedup();
+    Some(X14UploadResumeState {
+        transfer_id: transfer_id.to_string(),
+        total_size: sess.expected_size,
+        stripe_count: sess.stripe_count,
+        completed_stripes,
+        stripe_acked_bytes,
+    })
+}
+
+/// Validate a 64-bit chunked transfer byte range (`offset + length <= total_size <= MAX_TRANSFER_BYTES`)
+/// with overflow-checked arithmetic for >2 GiB streaming transfers.
+pub fn validate_streaming_range(offset: u64, length: u64, total_size: u64) -> Result<()> {
+    if total_size > MAX_TRANSFER_BYTES {
+        return Err(anyhow!(
+            "transfer size {total_size} exceeds {MAX_TRANSFER_BYTES} B ceiling"
+        ));
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| anyhow!("chunk range overflow ({offset} + {length})"))?;
+    if end > total_size {
+        return Err(anyhow!(
+            "chunk range [{offset}, {end}) exceeds total size {total_size}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct ChildUploadStripeState {
     stripe_index: u8,
@@ -7799,6 +8156,8 @@ struct ChildUploadSession {
     file: Option<Arc<std::fs::File>>,
     stripes: std::collections::HashMap<String, ChildUploadStripeState>,
     retired_stripes: std::collections::HashSet<String>,
+    /// Durable per-stripe verified written byte checkpoints preserved across X14 reconnects.
+    stripe_checkpoints: std::collections::HashMap<u8, u64>,
     total_received: u64,
     /// Number of positioned stripe writes currently executing on blocking
     /// threads (prevents the idle sweeper from reaping a slow healthy write).
@@ -7956,6 +8315,80 @@ pub async fn begin_child_upload_stripe(
     dest_path: Option<String>,
     parent_under_load: bool,
 ) -> Result<ChildUploadBeginGrant> {
+    begin_child_upload_stripe_inner(
+        session_id,
+        transfer_id,
+        stripe_id,
+        stripe_index,
+        stripe_count,
+        offset,
+        length,
+        name,
+        size,
+        sha256,
+        rel_path,
+        dest_path,
+        parent_under_load,
+        false,
+    )
+    .await
+}
+
+/// Resumable variant of [`begin_child_upload_stripe`] that preserves verified per-stripe
+/// `acked_bytes` across X14 child DC drops and parent WebRTC `session_id` reconnects so
+/// callers resume directly at `offset + grant.acked_bytes`!
+#[allow(clippy::too_many_arguments)]
+pub async fn begin_child_upload_stripe_resumable(
+    session_id: meshharbor_id::ObjectId,
+    transfer_id: String,
+    stripe_id: String,
+    stripe_index: u8,
+    stripe_count: u8,
+    offset: u64,
+    length: u64,
+    name: String,
+    size: u64,
+    sha256: String,
+    rel_path: Option<String>,
+    dest_path: Option<String>,
+    parent_under_load: bool,
+) -> Result<ChildUploadBeginGrant> {
+    begin_child_upload_stripe_inner(
+        session_id,
+        transfer_id,
+        stripe_id,
+        stripe_index,
+        stripe_count,
+        offset,
+        length,
+        name,
+        size,
+        sha256,
+        rel_path,
+        dest_path,
+        parent_under_load,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn begin_child_upload_stripe_inner(
+    session_id: meshharbor_id::ObjectId,
+    transfer_id: String,
+    stripe_id: String,
+    stripe_index: u8,
+    stripe_count: u8,
+    offset: u64,
+    length: u64,
+    name: String,
+    size: u64,
+    sha256: String,
+    rel_path: Option<String>,
+    dest_path: Option<String>,
+    parent_under_load: bool,
+    resume_stripe_progress: bool,
+) -> Result<ChildUploadBeginGrant> {
     if transfer_id.is_empty()
         || transfer_id.len() > 128
         || transfer_id.chars().any(char::is_control)
@@ -8001,6 +8434,34 @@ pub async fn begin_child_upload_stripe(
         }
         if let Some(existing) = sessions.get(&key) {
             existing.clone()
+        } else if let Some(old_key) = {
+            // Decouple X14 striped uploads from transient WebRTC parent `session_id`:
+            // if a prior active upload matches `(transfer_id, name, size, sha256, stripe_count,
+            // rel_path, dest_path)` under an older `session_id`, seamlessly rebind it to the
+            // new `session_id` without losing any completed or checkpointed stripes!
+            let mut matched_key = None;
+            for (k, arc) in sessions.iter() {
+                if k.1 == transfer_id
+                    && let Ok(s) = arc.try_lock()
+                    && !s.expired
+                    && !s.committed
+                    && !s.committing
+                    && s.name == name
+                    && s.expected_size == size
+                    && s.expected_sha256 == sha256_norm
+                    && s.stripe_count == stripe_count
+                    && s.rel_path == rel_path
+                    && s.dest_path == dest_path
+                {
+                    matched_key = Some(k.clone());
+                    break;
+                }
+            }
+            matched_key
+        } {
+            let rebound = sessions.remove(&old_key).expect("matched old X14 session");
+            sessions.insert(key.clone(), rebound.clone());
+            rebound
         } else {
             let who = FsAs::now();
             let who_for_init = who.clone();
@@ -8106,6 +8567,10 @@ pub async fn begin_child_upload_stripe(
                                 .context(format!("creating temp file {}", temp_path.display())));
                         }
                     };
+                    let final_parent_for_reg = final_parent_dir.clone();
+                    if dest_for_init.as_deref().is_some_and(|p| !p.is_empty()) {
+                        register_custom_partial_root(&final_parent_for_reg);
+                    }
                     Ok((
                         final_parent_dir,
                         filename,
@@ -8132,6 +8597,7 @@ pub async fn begin_child_upload_stripe(
                 file: Some(Arc::new(file)),
                 stripes: std::collections::HashMap::new(),
                 retired_stripes: std::collections::HashSet::new(),
+                stripe_checkpoints: std::collections::HashMap::new(),
                 total_received: 0,
                 active_writes: 0,
                 committing: false,
@@ -8242,6 +8708,7 @@ pub async fn begin_child_upload_stripe(
             stripe_index
         ));
     }
+    let mut resumed_written: u64 = 0;
     let retry_superseded_key = sess
         .stripes
         .iter()
@@ -8250,7 +8717,13 @@ pub async fn begin_child_upload_stripe(
     if let Some(old_id) = retry_superseded_key
         && let Some(removed) = sess.stripes.remove(&old_id)
     {
-        sess.total_received = sess.total_received.saturating_sub(removed.written_bytes);
+        if resume_stripe_progress {
+            resumed_written = removed.written_bytes.min(length);
+            sess.stripe_checkpoints.insert(stripe_index, resumed_written);
+        } else {
+            sess.total_received = sess.total_received.saturating_sub(removed.written_bytes);
+            sess.stripe_checkpoints.remove(&stripe_index);
+        }
         sess.retired_stripes.insert(old_id);
         let io_rwlock = sess.io_rwlock.clone();
         drop(sess);
@@ -8259,6 +8732,10 @@ pub async fn begin_child_upload_stripe(
         if sess.expired || sess.committed || sess.committing {
             return Err(anyhow!("child upload {} ended during stripe drain", transfer_id));
         }
+    } else if resume_stripe_progress
+        && let Some(&ckpt) = sess.stripe_checkpoints.get(&stripe_index)
+    {
+        resumed_written = ckpt.min(length);
     }
     if sess
         .stripes
@@ -8318,7 +8795,8 @@ pub async fn begin_child_upload_stripe(
     } else {
         UPLOAD_CREDIT_INITIAL_BYTES
     };
-    let credit_bytes = length.min(initial_window);
+    let rem_len = length.saturating_sub(resumed_written);
+    let credit_bytes = rem_len.min(initial_window);
     sess.last_activity = std::time::Instant::now();
     sess.stripes.insert(
         stripe_id.clone(),
@@ -8326,11 +8804,11 @@ pub async fn begin_child_upload_stripe(
             stripe_index,
             offset,
             length,
-            received: 0,
-            written_bytes: 0,
-            last_credit_acked: 0,
+            received: resumed_written,
+            written_bytes: resumed_written,
+            last_credit_acked: resumed_written,
             credit_window: initial_window,
-            allowed_bytes: credit_bytes,
+            allowed_bytes: resumed_written.saturating_add(credit_bytes),
             window_halvings: 0,
             eof_seen: false,
         },
@@ -8339,7 +8817,7 @@ pub async fn begin_child_upload_stripe(
     Ok(ChildUploadBeginGrant {
         transfer_id,
         stripe_id,
-        acked_bytes: 0,
+        acked_bytes: resumed_written,
         credit_bytes,
         chunk_bytes: UPLOAD_CREDIT_CHUNK_BYTES,
         window_halvings: 0,
@@ -13811,5 +14289,183 @@ mod x14_child_upload_tests {
 
         let _ = FilesHandler::new().cancel_incoming(&id).await;
         let _ = tokio::fs::remove_dir_all(&dest).await;
+    }
+
+    #[tokio::test]
+    async fn over_2gib_offset_math_x14_reconnect_resume_custom_gc_and_folder_manifest() {
+        // 1. >2 GiB (5 GiB) 64-bit streaming offset math & MAX_TRANSFER_BYTES support!
+        let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+        assert!(MAX_TRANSFER_BYTES >= five_gib);
+        validate_streaming_range(3 * 1024 * 1024 * 1024, 64 * 1024 * 1024, five_gib).unwrap();
+        assert!(validate_streaming_range(five_gib - 10, 20, five_gib).is_err());
+        assert!(validate_streaming_range(u64::MAX - 5, 10, five_gib).is_err());
+
+        // 2. X14 cross-session reconnect rebind + stripe resume checkpointing + receipt replay!
+        let _lock = FILES_DIR_TEST_LOCK.lock().await;
+        set_remote_browse_enabled(true);
+        let tmp = test_upload_tempdir();
+        let dest_dir = tmp.path().join("x14-custom");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let dest_str = dest_dir.to_string_lossy().into_owned();
+        let stripe_len = 64 * 1024usize;
+        let mut payload = vec![0u8; stripe_len * 2];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 23) % 251) as u8;
+        }
+        let expected_sha = hex::encode(ring::digest::digest(&ring::digest::SHA256, &payload));
+        let sid1 = meshharbor_id::ObjectId::new();
+        let sid2 = meshharbor_id::ObjectId::new();
+        let tid = format!("x14-rebind-{}", sid1.to_hex());
+
+        // Session 1 completes stripe 0 AND writes half of stripe 1 before WebRTC reconnect!
+        begin_child_upload_stripe_resumable(
+            sid1,
+            tid.clone(),
+            format!("{tid}-s0"),
+            0,
+            2,
+            0,
+            stripe_len as u64,
+            "movie.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        write_child_upload_chunk(sid1, &tid, &format!("{tid}-s0"), &payload[..stripe_len], false)
+            .await
+            .unwrap();
+        let out0 = finish_child_upload_stripe(sid1, &tid, &format!("{tid}-s0"), stripe_len as u64)
+            .await
+            .unwrap();
+        assert!(matches!(out0, ChildUploadEofOutcome::StripeWaiting { .. }));
+
+        begin_child_upload_stripe_resumable(
+            sid1,
+            tid.clone(),
+            format!("{tid}-s1"),
+            1,
+            2,
+            stripe_len as u64,
+            stripe_len as u64,
+            "movie.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let half = 32 * 1024usize;
+        write_child_upload_chunk(
+            sid1,
+            &tid,
+            &format!("{tid}-s1"),
+            &payload[stripe_len..stripe_len + half],
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Parent WebRTC reconnects with a BRAND NEW `session_id = sid2`!
+        let resume_state = query_x14_upload_resume_state(
+            sid2,
+            &tid,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .await
+        .expect("reconnected session must see in-flight X14 checkpoints");
+        assert_eq!(resume_state.completed_stripes, vec![0]);
+        assert_eq!(resume_state.stripe_acked_bytes.get(&1), Some(&(half as u64)));
+
+        // Reconnect resumes stripe 1 under `sid2` -> negotiates `acked_bytes == half`!
+        let grant = begin_child_upload_stripe_resumable(
+            sid2,
+            tid.clone(),
+            format!("{tid}-s1-reconn"),
+            1,
+            2,
+            stripe_len as u64,
+            stripe_len as u64,
+            "movie.bin".into(),
+            payload.len() as u64,
+            expected_sha.clone(),
+            None,
+            Some(dest_str.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant.acked_bytes, half as u64);
+
+        // Send ONLY the remaining second half of stripe 1 and commit!
+        write_child_upload_chunk(
+            sid2,
+            &tid,
+            &format!("{tid}-s1-reconn"),
+            &payload[stripe_len + half..],
+            false,
+        )
+        .await
+        .unwrap();
+        let done = finish_child_upload_stripe(
+            sid2,
+            &tid,
+            &format!("{tid}-s1-reconn"),
+            stripe_len as u64,
+        )
+        .await
+        .unwrap();
+        match done {
+            ChildUploadEofOutcome::Completed {
+                final_path,
+                bytes,
+                sha256,
+                ..
+            } => {
+                assert_eq!(bytes, payload.len() as u64);
+                assert_eq!(sha256, expected_sha);
+                assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+            }
+            other => panic!("expected Completed after X14 reconnect resume, got {other:?}"),
+        }
+
+        // Post-commit reconnect under a THIRD `session_id` still replays committed receipt!
+        let sid3 = meshharbor_id::ObjectId::new();
+        let rcpt = lookup_x14_committed_receipt_matching(
+            sid3,
+            &tid,
+            payload.len() as u64,
+            &expected_sha,
+            "movie.bin",
+            None,
+            Some(&dest_str),
+        )
+        .expect("committed X14 receipt must match across reconnect session_id");
+        assert_eq!(rcpt.1, payload.len() as u64);
+        assert_eq!(rcpt.2, expected_sha);
+
+        // 3. Custom-dir `.stage` GC sweeps expired custom-dir orphan `.part` while keeping fresh ones!
+        let orphan_x14 = dest_dir.join(".meshharbor-x14-upload-deadbeef-1234.part");
+        std::fs::write(&orphan_x14, b"stale").unwrap();
+        let (_k, swept) = sweep_orphans_with_custom_roots(&[dest_dir.clone()], 0).await;
+        assert!(swept >= 1);
+        assert!(!orphan_x14.exists());
+
+        // 4. Manifest-based resumable folder download enumerates nested files deterministically!
+        let sub = dest_dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("b.txt"), b"hello-manifest").unwrap();
+        let manifest = build_folder_download_manifest(&dest_str).await.unwrap();
+        assert_eq!(manifest.total_files, 2);
+        assert_eq!(manifest.entries[0].rel_path, "movie.bin");
+        assert_eq!(manifest.entries[1].rel_path, "nested/b.txt");
+        assert_eq!(manifest.entries[1].size, 14);
+        assert!(!manifest.entries[1].etag.is_empty());
     }
 }

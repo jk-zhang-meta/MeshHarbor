@@ -25,12 +25,14 @@
 //! `crates/remote_control/src/signaling.rs` (`CloseReason` taxonomy).
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use meshharbor_remote_control::signaling::CloseReason;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::{debug, info, trace, warn};
@@ -40,6 +42,10 @@ use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use quinn::{RecvStream, SendStream};
 
 use crate::mux;
+use crate::stream_v2_transport::{
+    DetectedStream, DynCarrierIo, PrefixedStream, QuicBiStreamIo, STREAM_V2_MAGIC,
+    StreamV2SessionHub, detect_stream_v2_server,
+};
 
 /// Threshold above which the pump pauses TCP reads. 4 MiB.
 pub const HIGH_WATER_MARK_BYTES: usize = 4 * 1024 * 1024;
@@ -1421,6 +1427,412 @@ async fn pump_dc_to_tcp(
     }
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// `meshharbor-stream@v2` resumable TCP flow integration (QUIC & WebRTC-DC)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Maximum wait window when peeking for [`STREAM_V2_MAGIC`] if neither side
+/// speaks immediately (server-first legacy backends trigger immediately without
+/// waiting for this cap).
+const STREAM_V2_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Bidirectional `AsyncRead + AsyncWrite` byte stream adapter over a single
+/// WebRTC DataChannel `flow_id`. Lets `meshharbor-stream@v2` ride WebRTC-DC
+/// carriers identically to QUIC streams.
+pub struct DcFlowStreamIo {
+    inner: tokio::io::DuplexStream,
+    _pump: crate::driver::AbortOnDrop<()>,
+}
+
+impl DcFlowStreamIo {
+    /// Bridge an accepted DC flow (`dc`, `flow_id`, `from_dc`) onto an
+    /// in-process `AsyncRead + AsyncWrite` carrier stream with event-driven
+    /// backpressure and clean half-close propagation.
+    pub fn new(
+        dc: Arc<RTCDataChannel>,
+        flow_id: u32,
+        mut from_dc: mpsc::Receiver<Bytes>,
+        on_local_eof: HalfCloseSink,
+        stats: Arc<FlowStats>,
+        cancel: FlowCancel,
+    ) -> Self {
+        let (outer, inner) = tokio::io::duplex(256 * 1024);
+        let (mut bridge_rx, mut bridge_tx) = tokio::io::split(inner);
+
+        let pump = crate::driver::AbortOnDrop::new(tokio::spawn(async move {
+            let _gauge = stats.session.clone().map(FlowGauge::new);
+            dc.set_buffered_amount_low_threshold(LOW_WATER_MARK_BYTES)
+                .await;
+            let resume = Arc::new(Notify::new());
+            let resume_h = Arc::clone(&resume);
+            dc.on_buffered_amount_low(Box::new(move || {
+                let resume = Arc::clone(&resume_h);
+                Box::pin(async move {
+                    resume.notify_waiters();
+                })
+            }))
+            .await;
+
+            let dc_send = Arc::clone(&dc);
+            let stats_send = Arc::clone(&stats);
+            let eof_cb = Arc::clone(&on_local_eof);
+            let to_dc = async move {
+                let max_payload = CHUNK_BYTES - mux::FLOW_ID_HEADER_BYTES;
+                let mut buf = vec![0u8; CHUNK_BYTES];
+                buf[..mux::FLOW_ID_HEADER_BYTES].copy_from_slice(&flow_id.to_le_bytes());
+                loop {
+                    while dc_send.buffered_amount().await > HIGH_WATER_MARK_BYTES {
+                        let notified = resume.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if dc_send.buffered_amount().await <= HIGH_WATER_MARK_BYTES {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            notified,
+                        )
+                        .await;
+                    }
+                    match bridge_rx.read(&mut buf[mux::FLOW_ID_HEADER_BYTES..mux::FLOW_ID_HEADER_BYTES + max_payload]).await {
+                        Ok(0) => {
+                            let hc = Bytes::from(mux::encode(flow_id, HALF_CLOSE_MAGIC));
+                            let _ = dc_send.send(&hc).await;
+                            eof_cb(flow_id);
+                            break;
+                        }
+                        Ok(n) => {
+                            stats_send.tcp_read_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            stats_send.add_session_out(n as u64);
+                            let framed = Bytes::copy_from_slice(&buf[..mux::FLOW_ID_HEADER_BYTES + n]);
+                            let flen = framed.len() as u64;
+                            if dc_send.send(&framed).await.is_err() {
+                                break;
+                            }
+                            stats_send.dc_send_bytes.fetch_add(flen, Ordering::Relaxed);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            let stats_recv = Arc::clone(&stats);
+            let from_dc_fut = async move {
+                while let Some(chunk) = from_dc.recv().await {
+                    let n = chunk.len() as u64;
+                    if bridge_tx.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    stats_recv.tcp_write_bytes.fetch_add(n, Ordering::Relaxed);
+                    stats_recv.add_session_in(n);
+                }
+                let _ = bridge_tx.shutdown().await;
+            };
+
+            tokio::select! {
+                _ = async { tokio::join!(to_dc, from_dc_fut); } => {}
+                _ = cancel.cancelled() => {}
+            }
+        }));
+
+        Self {
+            inner: outer,
+            _pump: pump,
+        }
+    }
+}
+
+impl AsyncRead for DcFlowStreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DcFlowStreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Inspect a newly accepted tunnel carrier (`carrier_io`) concurrently with a
+/// server-first read on `backend_tcp`:
+/// - If the client presents [`STREAM_V2_MAGIC`] + `Open`/`Resume`, hands the
+///   carrier off to `hub` (`StreamV2SessionHub`) so active TCP streams survive
+///   transient tunnel drops via bounded replay rings (`Open` adopts
+///   `backend_tcp` preserving any early server-first bytes; `Resume` attaches
+///   to the already-live session and drops the unused `backend_tcp`).
+/// - If the client speaks legacy raw bytes OR `backend_tcp` speaks first
+///   (e.g. legacy SSH/MySQL banner), transitions immediately into raw
+///   bidirectional pumping with ZERO added wait and ZERO byte loss.
+pub async fn run_flow_stream_v2_or_raw<C, B>(
+    mut carrier_io: C,
+    mut backend_io: B,
+    hub: &Arc<StreamV2SessionHub>,
+    flow_id: u32,
+) -> CloseReason
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut magic_buf = Vec::with_capacity(STREAM_V2_MAGIC.len());
+    let mut c_byte = [0u8; 1];
+    let mut backend_prefix = Vec::new();
+    let mut b_buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + STREAM_V2_PEEK_TIMEOUT;
+
+    let mut is_legacy_raw = false;
+
+    while magic_buf.len() < STREAM_V2_MAGIC.len() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            is_legacy_raw = true;
+            break;
+        }
+        tokio::select! {
+            biased;
+            read_c = carrier_io.read(&mut c_byte) => {
+                match read_c {
+                    Ok(0) => {
+                        if magic_buf.is_empty() && backend_prefix.is_empty() {
+                            return CloseReason::Eof;
+                        }
+                        is_legacy_raw = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        let idx = magic_buf.len();
+                        magic_buf.push(c_byte[0]);
+                        if c_byte[0] != STREAM_V2_MAGIC[idx] {
+                            is_legacy_raw = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(flow_id, %e, "stream_v2 detect: carrier read error");
+                        return CloseReason::IoError;
+                    }
+                }
+            }
+            read_b = backend_io.read(&mut b_buf), if backend_prefix.is_empty() => {
+                match read_b {
+                    Ok(0) => {
+                        is_legacy_raw = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        backend_prefix.extend_from_slice(&b_buf[..n]);
+                        // If client has sent 0 bytes so far and backend already emitted
+                        // a server-first banner, immediately enter legacy raw copy ONLY
+                        // if no magic prefix bytes have been seen yet; if the client is
+                        // stream_v2 it sends magic immediately in parallel, so give it
+                        // a brief 5ms window only when backend spoke first.
+                        if magic_buf.is_empty() {
+                            let short_wait = std::time::Duration::from_millis(5);
+                            match detect_stream_v2_server(carrier_io, short_wait).await {
+                                Ok(DetectedStream::StreamV2 { first_frame, io }) => {
+                                    let dyn_carrier: DynCarrierIo = Box::new(io);
+                                    let prefixed_backend = PrefixedStream::new(backend_io, backend_prefix);
+                                    return attach_to_stream_v2_hub(
+                                        hub,
+                                        first_frame,
+                                        dyn_carrier,
+                                        prefixed_backend,
+                                        flow_id,
+                                    )
+                                    .await;
+                                }
+                                Ok(DetectedStream::LegacyRaw { mut io }) => {
+                                    let mut backend_wrapped =
+                                        PrefixedStream::new(backend_io, backend_prefix);
+                                    return match crate::tcp_perf::copy_bidirectional_adaptive(
+                                        &mut io,
+                                        &mut backend_wrapped,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => CloseReason::Eof,
+                                        Err(_) => CloseReason::IoError,
+                                    };
+                                }
+                                Ok(DetectedStream::Closed) => return CloseReason::Eof,
+                                Err(_) => return CloseReason::IoError,
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        is_legacy_raw = true;
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(rem) => {
+                is_legacy_raw = true;
+                break;
+            }
+        }
+    }
+
+    if is_legacy_raw {
+        let mut carrier_wrapped = PrefixedStream::new(carrier_io, magic_buf);
+        let mut backend_wrapped = PrefixedStream::new(backend_io, backend_prefix);
+        return match crate::tcp_perf::copy_bidirectional_adaptive(
+            &mut carrier_wrapped,
+            &mut backend_wrapped,
+        )
+        .await
+        {
+            Ok(_) => CloseReason::Eof,
+            Err(_) => CloseReason::IoError,
+        };
+    }
+
+    match crate::stream_v2_transport::StreamFrame::read_from(&mut carrier_io).await {
+        Ok(Some(first_frame)) => {
+            let dyn_carrier: DynCarrierIo = Box::new(carrier_io);
+            let backend_wrapped = PrefixedStream::new(backend_io, backend_prefix);
+            attach_to_stream_v2_hub(hub, first_frame, dyn_carrier, backend_wrapped, flow_id).await
+        }
+        Ok(None) => CloseReason::Eof,
+        Err(e) => {
+            debug!(flow_id, %e, "stream_v2 initial frame read failed");
+            CloseReason::IoError
+        }
+    }
+}
+
+async fn attach_to_stream_v2_hub<B>(
+    hub: &Arc<StreamV2SessionHub>,
+    first_frame: crate::stream_v2_transport::StreamFrame,
+    carrier: DynCarrierIo,
+    backend: B,
+    flow_id: u32,
+) -> CloseReason
+where
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut backend_opt = Some(backend);
+    match hub
+        .handle_initial_frame(first_frame, carrier, move |_target, _kind| async move {
+            let b = backend_opt
+                .take()
+                .ok_or_else(|| std::io::Error::other("backend already consumed"))?;
+            Ok(tokio::io::split(b))
+        })
+        .await
+    {
+        Ok(stream_id) => {
+            debug!(flow_id, %stream_id, "tunnel flow handed off to stream_v2 hub");
+            CloseReason::Eof
+        }
+        Err(e) => {
+            debug!(flow_id, %e, "tunnel flow stream_v2 hub attach failed");
+            CloseReason::IoError
+        }
+    }
+}
+
+struct StatsQuicIo {
+    inner: QuicBiStreamIo,
+    stats: Arc<FlowStats>,
+}
+
+impl AsyncRead for StatsQuicIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = (buf.filled().len() - before) as u64;
+            if n > 0 {
+                self.stats.dc_recv_bytes.fetch_add(n, Ordering::Relaxed);
+                self.stats.tcp_write_bytes.fetch_add(n, Ordering::Relaxed);
+                self.stats.add_session_in(n);
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for StatsQuicIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            let bytes = *n as u64;
+            self.stats.tcp_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.stats.dc_send_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.stats.add_session_out(bytes);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Target-side QUIC flow driver supporting transparent `meshharbor-stream@v2`
+/// resumable streams with zero-overhead legacy fallback.
+pub async fn run_flow_quic_with_stream_v2(
+    tcp: TcpStream,
+    send: SendStream,
+    recv: RecvStream,
+    flow_id: u32,
+    stats: Arc<FlowStats>,
+    hub: &Arc<StreamV2SessionHub>,
+) -> CloseReason {
+    let _gauge = stats.session.clone().map(FlowGauge::new);
+    let quic_io = StatsQuicIo {
+        inner: QuicBiStreamIo::new(send, recv),
+        stats,
+    };
+    run_flow_stream_v2_or_raw(quic_io, tcp, hub, flow_id).await
+}
+
+/// Target-side WebRTC-DC flow driver supporting transparent
+/// `meshharbor-stream@v2` resumable streams with zero-overhead legacy fallback.
+pub async fn run_flow_dc_with_stream_v2(
+    tcp: TcpStream,
+    dc: Arc<RTCDataChannel>,
+    flow_id: u32,
+    from_dc: mpsc::Receiver<Bytes>,
+    on_local_eof: HalfCloseSink,
+    stats: Arc<FlowStats>,
+    cancel: FlowCancel,
+    hub: &Arc<StreamV2SessionHub>,
+) -> CloseReason {
+    let dc_io = DcFlowStreamIo::new(dc, flow_id, from_dc, on_local_eof, stats, cancel);
+    run_flow_stream_v2_or_raw(dc_io, tcp, hub, flow_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2191,5 +2603,126 @@ mod tests {
             "per-flow worst-case inbox bytes too high: {}",
             cap * CHUNK_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn stream_v2_flow_detect_preserves_legacy_server_first_and_upgrades_v2_resumable() {
+        use crate::stream_v2_transport::{
+            StreamKind, StreamV2BridgeConfig, StreamV2Client, StreamV2SessionHub,
+        };
+
+        let hub = Arc::new(StreamV2SessionHub::new(
+            8,
+            StreamV2BridgeConfig {
+                reconnect_backoff_min: Duration::from_millis(10),
+                reconnect_backoff_max: Duration::from_millis(40),
+                ack_coalesce_delay: Duration::from_millis(5),
+                ..Default::default()
+            },
+        ));
+
+        // 1. Legacy server-first peer (e.g. sshd sending banner immediately).
+        let (mut cli_raw, srv_carrier) = tokio::io::duplex(4096);
+        let (backend_end, mut sshd_end) = tokio::io::duplex(4096);
+        let sshd_task = tokio::spawn(async move {
+            sshd_end.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
+            let mut got = [0u8; 4];
+            sshd_end.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"PING");
+            sshd_end.write_all(b"PONG").await.unwrap();
+            sshd_end.shutdown().await.unwrap();
+        });
+        let hub_legacy = Arc::clone(&hub);
+        let pump_legacy = tokio::spawn(async move {
+            run_flow_stream_v2_or_raw(srv_carrier, backend_end, &hub_legacy, 1).await
+        });
+
+        let mut banner = [0u8; 21];
+        cli_raw.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.6\r\n");
+        cli_raw.write_all(b"PING").await.unwrap();
+        cli_raw.shutdown().await.unwrap();
+        let mut pong = Vec::new();
+        cli_raw.read_to_end(&mut pong).await.unwrap();
+        assert_eq!(pong, b"PONG");
+        assert_eq!(pump_legacy.await.unwrap(), CloseReason::Eof);
+        sshd_task.await.unwrap();
+
+        // 2. Upgraded stream_v2 client: survives mid-stream carrier drop without
+        //    disconnecting the live backend echo stream!
+        let (backend_live, mut echo_srv) = tokio::io::duplex(32 * 1024);
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = echo_srv.read(&mut buf).await {
+                if n == 0 || echo_srv.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = echo_srv.shutdown().await;
+        });
+
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let kill_rx = Arc::new(Mutex::new(Some(kill_rx)));
+        let backend_slot = Arc::new(Mutex::new(Some(backend_live)));
+        let (app_io, bridge_io) = tokio::io::duplex(32 * 1024);
+        let (mut app_rx, mut app_tx) = tokio::io::split(app_io);
+        let (bridge_rx, bridge_tx) = tokio::io::split(bridge_io);
+
+        let v2_client: StreamV2Client<tokio::io::DuplexStream> =
+            StreamV2Client::new(StreamKind::TcpForward, "echo:5432", hub.config().clone());
+        let hub_v2 = Arc::clone(&hub);
+        let cli_task = tokio::spawn(async move {
+            v2_client
+                .run(bridge_rx, bridge_tx, move |attempt| {
+                    let hub = Arc::clone(&hub_v2);
+                    let kill_rx = Arc::clone(&kill_rx);
+                    let backend_slot = Arc::clone(&backend_slot);
+                    async move {
+                        let (cli_c, srv_c) = tokio::io::duplex(16 * 1024);
+                        if attempt == 0 {
+                            let (mut a, b) = tokio::io::duplex(16 * 1024);
+                            let mut outer = srv_c;
+                            let krx = kill_rx.lock().await.take().unwrap();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = tokio::io::copy_bidirectional(&mut outer, &mut a) => {}
+                                    _ = krx => {}
+                                }
+                            });
+                            let backend = backend_slot.lock().await.take().unwrap();
+                            tokio::spawn(async move {
+                                let _ = run_flow_stream_v2_or_raw(b, backend, &hub, 10).await;
+                            });
+                        } else {
+                            // Replacement carrier reattaches to existing session in hub (dummy backend dropped).
+                            let (unused_backend, _drop_peer) = tokio::io::duplex(64);
+                            tokio::spawn(async move {
+                                let _ = run_flow_stream_v2_or_raw(srv_c, unused_backend, &hub, 11)
+                                    .await;
+                            });
+                        }
+                        Ok(cli_c)
+                    }
+                })
+                .await
+        });
+
+        app_tx.write_all(b"query-part-1").await.unwrap();
+        let mut r1 = [0u8; 12];
+        app_rx.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"query-part-1");
+
+        let _ = kill_tx.send(());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        app_tx.write_all(b"query-part-2-survived-drop").await.unwrap();
+        app_tx.shutdown().await.unwrap();
+        let mut r2 = Vec::new();
+        app_rx.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"query-part-2-survived-drop");
+
+        let stats = cli_task.await.unwrap().expect("resumable flow clean close");
+        assert!(stats.reconnects >= 1);
+        echo_task.await.unwrap();
     }
 }
