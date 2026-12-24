@@ -479,10 +479,16 @@ async fn handle_reality_conn(
             if ct != 0x16 || plain.len() < 4 || plain[0] != 0x14 {
                 bail!("expected Client Finished handshake message");
             }
+            let fin_len = ((plain[1] as usize) << 16)
+                | ((plain[2] as usize) << 8)
+                | (plain[3] as usize);
+            if plain.len() < 4 + fin_len {
+                bail!("truncated Client Finished handshake message");
+            }
             let c_fin_key =
                 suite.hkdf_expand_label(&c_hs_sec, b"finished", &[], suite.hash_len())?;
             let expected_c_mac = suite.hmac_verify_data(&c_fin_key, &sf_hash)?;
-            if !bool::from(expected_c_mac.as_slice().ct_eq(&plain[4..])) {
+            if !bool::from(expected_c_mac.as_slice().ct_eq(&plain[4..4 + fin_len])) {
                 bail!("REALITY Client Finished MAC mismatch");
             }
             return Ok::<(), anyhow::Error>(());
@@ -516,12 +522,17 @@ async fn handle_reality_conn(
     };
     let initial_require_direct = router.is_exit_only();
     let (user, mut revoke) = auth_table
-        .authenticate_vless_uuid_checked(&uuid, initial_exit, initial_require_direct)
+        .authenticate_vless_uuid_for_peer(&uuid, initial_exit, initial_require_direct, client_ip)
         .map_err(|st| anyhow!("VLESS UUID auth failed ({st:?})"))?;
 
     // Resolve per-flow Entry->Exit transit vs direct Exit egress policy (enforcing allow_direct_exit!)
-    let (effective_exit, require_direct) =
-        router.resolve_public_flow_policy(&user, cfg.default_exit_id.as_deref(), &target)?;
+    let peer_is_transit = auth_table.is_authorized_public_transit_peer(&user.user_id, client_ip);
+    let (effective_exit, require_direct) = router.resolve_public_flow_policy_for_peer(
+        &user,
+        cfg.default_exit_id.as_deref(),
+        &target,
+        peer_is_transit,
+    )?;
     revoke.narrow_scope(effective_exit, require_direct);
     if !revoke.is_valid() {
         bail!("VLESS flow rejected by direct-exit or exit-grant policy");

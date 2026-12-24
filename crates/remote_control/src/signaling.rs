@@ -12874,6 +12874,7 @@ mod fr130_wire_tests {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: crate::models::CarrierBillingMode::EgressOnly,
                 carrier_hard_remaining_bytes: Some(50_000_000),
                 carrier_hard_exhausted: false,

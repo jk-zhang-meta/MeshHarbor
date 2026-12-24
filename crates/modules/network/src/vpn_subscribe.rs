@@ -12,7 +12,7 @@
 //! - sing-box JSON (`shadowsocks` 2022 + `vless` REALITY/Vision)
 //! - Native MeshHarbor Matrix JSON
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     extract::{Path, Query, State},
@@ -25,7 +25,8 @@ use meshharbor_db::models::vpn::{
     DEFAULT_TRAFFIC_RESET_DAY, VpnCell, VpnExit, VpnExitObservation, VpnLine, VpnPermissionGroup,
     VpnSubscription, VpnUserGrant,
 };
-use meshharbor_id::now_ms_truncated;
+use meshharbor_id::{ObjectId, now_ms_truncated};
+use meshharbor_remote_control::models::OverlayNode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -215,6 +216,76 @@ pub struct CanonicalSubscription {
     pub limits: VpnAccountLimitsView,
     pub nodes: Vec<CanonicalProxyNode>,
     pub confirmed_ip_groups: Vec<ConfirmedExitIpGroup>,
+}
+
+/// Enforce single source of truth per Exit node: overlay each Exit node's canonical
+/// SS2022 server iPSK (`vpn_node_secret_config.ss2022_server_psk` or reported `ss2022`
+/// endpoint) and live reported `vless_reality` (`public_key`, `short_id`, `sni`) onto
+/// every cell targeting that Exit so multi-line cells sharing an Exit never drift.
+pub fn reconcile_cells_with_exit_nodes(
+    exits: &[VpnExit],
+    cells: &mut [VpnCell],
+    live_nodes: &[OverlayNode],
+) {
+    let node_by_id: HashMap<ObjectId, &OverlayNode> = live_nodes
+        .iter()
+        .filter(|n| n.deleted_at.is_none())
+        .filter_map(|n| n.id.map(|id| (id, n)))
+        .collect();
+    let exit_node_by_exit_id: HashMap<ObjectId, &OverlayNode> = exits
+        .iter()
+        .filter_map(|e| {
+            let eid = e.id?;
+            let node = *node_by_id.get(&e.node_id)?;
+            Some((eid, node))
+        })
+        .collect();
+
+    for cell in cells.iter_mut() {
+        let Some(&node) = exit_node_by_exit_id.get(&cell.exit_id) else {
+            continue;
+        };
+        if cell.protocols.iter().any(|p| p == "ss2022") {
+            let canonical_psk = node
+                .vpn_node_secret_config
+                .as_ref()
+                .and_then(|s| s.ss2022_server_psk.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    node.vpn_endpoints.iter().find_map(|ep| {
+                        ep.protocol
+                            .eq_ignore_ascii_case("ss2022")
+                            .then(|| ep.public_key.as_deref())
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                });
+            if let Some(psk) = canonical_psk {
+                cell.ss2022_server_psk_b64 = Some(psk.to_string());
+            }
+        }
+        if cell
+            .protocols
+            .iter()
+            .any(|p| p == "vless-reality" || p == "vless-reality-vision")
+            && let Some(ep) = node
+                .vpn_endpoints
+                .iter()
+                .find(|ep| ep.protocol.eq_ignore_ascii_case("vless_reality"))
+        {
+            if let Some(pbk) = ep.public_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cell.reality_public_key = Some(pbk.to_string());
+            }
+            if let Some(sid) = ep.short_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cell.reality_short_id = Some(sid.to_string());
+            }
+            if let Some(sni) = ep.sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cell.sni = Some(sni.to_string());
+            }
+        }
+    }
 }
 
 /// Build the canonical subscription model from DB entities and an injectable `now` timestamp.
@@ -959,7 +1030,7 @@ async fn serve_subscription_for_raw_token(
         }
     };
 
-    let (lines, exits, cells) = match load_tenant_matrix(&state.db, sub.tenant_id).await {
+    let (lines, exits, mut cells) = match load_tenant_matrix(&state.db, sub.tenant_id).await {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -970,6 +1041,9 @@ async fn serve_subscription_for_raw_token(
                 .into_response();
         }
     };
+    if let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(sub.tenant_id).await {
+        reconcile_cells_with_exit_nodes(&exits, &mut cells, &live_nodes);
+    }
     let groups = load_tenant_groups(&state.db, sub.tenant_id)
         .await
         .unwrap_or_default();
@@ -1641,5 +1715,104 @@ mod tests {
 
         let sr = render_shadowrocket(&canonical);
         assert!(sr.contains("@[2001:db8::10]:24001#"));
+    }
+
+    #[test]
+    fn reconcile_cells_with_exit_nodes_unifies_ss2022_and_reality_keys_per_exit() {
+        use meshharbor_remote_control::models::{
+            AgentStatus, NodeRef, VpnIngressEndpointSpec, VpnNodeRole, VpnNodeSecretConfig,
+        };
+        let mut fx = build_fixture();
+        // Add a second SS2022 cell targeting the same Tokyo exit with a stale PSK
+        let mut cell_gz_tokyo_2 = fx.cells[0].clone();
+        cell_gz_tokyo_2.id = Some(ObjectId::new());
+        cell_gz_tokyo_2.line_id = fx.lines[1].id.unwrap();
+        cell_gz_tokyo_2.ss2022_server_psk_b64 = Some("STALE_DRIFTED_PSK".to_string());
+        fx.cells.push(cell_gz_tokyo_2);
+
+        let canonical_psk = "CANONICAL_EXIT_SS2022_PSK_32B_OK===========";
+        let exit_node = OverlayNode {
+            supports_invite_deadlines: true,
+            personal_access_owner_id: None,
+            id: Some(fx.exits[0].node_id),
+            tenant_id: fx.sub.tenant_id,
+            node_ref: NodeRef::Agent {
+                agent_id: ObjectId::new(),
+            },
+            network_id: ObjectId::new(),
+            machine_id: "m-tokyo-home".into(),
+            name: "tokyo-home".into(),
+            overlay_ip: "100.65.72.27".into(),
+            wg_public_key: "pub".into(),
+            key_epoch: 0,
+            retired_wg_keys: vec![],
+            key_issued_at: Some(fx.now),
+            key_ttl_secs: None,
+            key_expires_at: None,
+            key_revoked_at: None,
+            reauth_required: false,
+            endpoints: vec![],
+            lan_endpoints: vec![],
+            srflx_endpoints: vec![],
+            srflx_nat: None,
+            caps: None,
+            caps_measured_at: None,
+            udp_dialer_ok: None,
+            relay_home: None,
+            warm_relay_endpoint: None,
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: true,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_p2pctl: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            routes_zone: None,
+            is_exit_node: false,
+            route_offer_withheld: None,
+            applied_auth_revision: 0,
+            applied_netmap_epoch: 0,
+            applied_auth_at: None,
+            vpn_role: VpnNodeRole::Exit,
+            vpn_region: Some("JP".into()),
+            vpn_region_label: Some("Japan".into()),
+            vpn_public_host: Some("219.62.10.238".into()),
+            vpn_flow_port: Some(18443),
+            vpn_endpoints: vec![VpnIngressEndpointSpec {
+                protocol: "vless_reality".into(),
+                port: 14443,
+                public_key: Some("LIVE_REALITY_PUBKEY".into()),
+                short_id: Some("0123456789abcdef".into()),
+                sni: Some("www.cloudflare.com".into()),
+                obfs: None,
+                obfs_password: None,
+                cipher: None,
+            }],
+            vpn_node_secret_config: Some(VpnNodeSecretConfig {
+                ss2022_server_psk: Some(canonical_psk.into()),
+                ..Default::default()
+            }),
+            vpn_traffic_multiplier: 1.0,
+            status: AgentStatus::Online,
+            last_seen_at: fx.now,
+            created_at: fx.now,
+            updated_at: fx.now,
+            temporary: None,
+            deleted_at: None,
+        };
+
+        reconcile_cells_with_exit_nodes(&fx.exits, &mut fx.cells, &[exit_node]);
+        assert_eq!(fx.cells[0].ss2022_server_psk_b64.as_deref(), Some(canonical_psk));
+        assert_eq!(
+            fx.cells.last().unwrap().ss2022_server_psk_b64.as_deref(),
+            Some(canonical_psk)
+        );
+        assert_eq!(fx.cells[1].reality_public_key.as_deref(), Some("LIVE_REALITY_PUBKEY"));
+        assert_eq!(fx.cells[1].reality_short_id.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(fx.cells[1].sni.as_deref(), Some("www.cloudflare.com"));
     }
 }

@@ -398,15 +398,29 @@ impl IngressRouter {
         explicit_exit_id: Option<&str>,
         target: &TargetAddr,
     ) -> Result<(Option<String>, bool)> {
+        self.resolve_public_flow_policy_for_peer(user, explicit_exit_id, target, false)
+    }
+
+    /// Resolve effective `(exit_id, require_direct_exit)` for an authenticated flow on a
+    /// public ingress listener, allowing `allow_direct_exit == false` users when
+    /// `peer_is_authorized_transit` confirms arrival via an authorized Entry/HarborFabric hop.
+    pub fn resolve_public_flow_policy_for_peer(
+        &self,
+        user: &AuthenticatedUser,
+        explicit_exit_id: Option<&str>,
+        target: &TargetAddr,
+        peer_is_authorized_transit: bool,
+    ) -> Result<(Option<String>, bool)> {
         if let Some(exit_id) = explicit_exit_id {
             if !user.allowed_exit_ids.contains(exit_id) {
                 bail!("user '{}' is not granted exit '{exit_id}'", user.user_id);
             }
             if self.exit_node_id() == Some(exit_id) {
-                if !user.allow_direct_exit {
+                let require_direct = !peer_is_authorized_transit;
+                if require_direct && !user.allow_direct_exit {
                     bail!("direct exit access disabled; connect via an authorized entry node");
                 }
-                return Ok((Some(exit_id.to_string()), true));
+                return Ok((Some(exit_id.to_string()), require_direct));
             }
             return Ok((Some(exit_id.to_string()), false));
         }
@@ -433,10 +447,11 @@ impl IngressRouter {
             if !user.allowed_exit_ids.contains(my_id) {
                 bail!("user '{}' is not granted exit '{my_id}'", user.user_id);
             }
-            if !user.allow_direct_exit {
+            let require_direct = !peer_is_authorized_transit;
+            if require_direct && !user.allow_direct_exit {
                 bail!("direct exit access disabled; connect via an authorized entry node");
             }
-            return Ok((Some(my_id.to_string()), true));
+            return Ok((Some(my_id.to_string()), require_direct));
         }
 
         bail!("Entry-only node only permits transit to authorized exit endpoints")

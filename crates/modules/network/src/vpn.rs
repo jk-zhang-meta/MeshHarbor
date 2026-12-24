@@ -600,6 +600,7 @@ pub fn build_demoted_empty_node_auth_table(
         entries: Vec::new(),
         node_secret_config: None,
         transit_routes: Vec::new(),
+        transit_relay_ips: Vec::new(),
         carrier_billing_mode: CarrierBillingMode::default(),
         carrier_hard_remaining_bytes: None,
         carrier_hard_exhausted: false,
@@ -3347,6 +3348,26 @@ pub fn build_node_auth_table_pure_with_carrier(
         caps_by_agent,
         policies,
     );
+    let mut transit_relay_ip_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for n in live_nodes {
+        if n.deleted_at.is_some()
+            || is_node_temporary(n, temporary_agent_ids)
+            || !n.vpn_role.is_entry()
+        {
+            continue;
+        }
+        let ov = n.overlay_ip.trim();
+        if ov.parse::<std::net::IpAddr>().is_ok() {
+            transit_relay_ip_set.insert(ov.to_string());
+        }
+        if let Some(pub_host) = n.vpn_public_host.as_deref().map(str::trim)
+            && pub_host.parse::<std::net::IpAddr>().is_ok()
+        {
+            transit_relay_ip_set.insert(pub_host.to_string());
+        }
+    }
+    let transit_relay_ips: Vec<String> = transit_relay_ip_set.into_iter().collect();
 
     let capacity = node_carrier_config(target_node);
     let cur_period_start = billing_period_start_ms(now_ms as i64, capacity.quota_reset_day);
@@ -3373,6 +3394,7 @@ pub fn build_node_auth_table_pure_with_carrier(
         entries,
         node_secret_config: target_node.vpn_node_secret_config.clone(),
         transit_routes,
+        transit_relay_ips,
         carrier_billing_mode: capacity.billing_mode,
         carrier_hard_remaining_bytes,
         carrier_hard_exhausted,

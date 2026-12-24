@@ -890,23 +890,59 @@ pub(crate) fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Build a minimal X.509 DER temporary Ed25519 leaf certificate whose signature
-/// carries the REALITY proof `HMAC-SHA512(auth_key, ed25519_pubkey)`.
+/// Build a valid RFC 5280 v3 X.509 DER temporary Ed25519 leaf certificate whose
+/// signature carries the REALITY proof `HMAC-SHA512(auth_key, ed25519_pubkey)`.
 #[cfg(any(test, feature = "ingress-servers"))]
 pub(crate) fn build_reality_temp_cert(ed_pubkey: &[u8; 32], hmac_sig: &[u8; 64]) -> Vec<u8> {
-    let mut spki_body = vec![0x06, 0x03, 0x2B, 0x65, 0x70];
-    let mut pk_bits = vec![0x00];
+    const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
+    let ed25519_alg_id = der_wrap(0x30, ED25519_OID);
+
+    // version: [0] EXPLICIT INTEGER 2 (X.509 v3)
+    let version = der_wrap(0xA0, &der_wrap(0x02, &[0x02]));
+
+    // serialNumber: strictly positive 8-byte minimal DER INTEGER (MSB=0, non-zero first byte)
+    let mut serial = [0u8; 8];
+    serial.copy_from_slice(&ed_pubkey[..8]);
+    serial[0] = (serial[0] & 0x7F).max(0x01);
+    let serial_tlv = der_wrap(0x02, &serial);
+
+    // issuer & subject: CN=REALITY (non-empty RFC 5280 RDNSequence)
+    let mut cn_attr = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+    cn_attr.extend_from_slice(&der_wrap(0x0C, b"REALITY"));
+    let name_tlv = der_wrap(0x30, &der_wrap(0x31, &der_wrap(0x30, &cn_attr)));
+
+    // validity: UTCTime 2024-01-01..2049-12-31 UTC (valid RFC 5280 §4.1.2.5.1)
+    let mut validity_body = der_wrap(0x17, b"240101000000Z");
+    validity_body.extend_from_slice(&der_wrap(0x17, b"491231235959Z"));
+    let validity_tlv = der_wrap(0x30, &validity_body);
+
+    // subjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier(Ed25519), BIT STRING(0x00 || pubkey) }
+    let mut pk_bits = Vec::with_capacity(33);
+    pk_bits.push(0x00);
     pk_bits.extend_from_slice(ed_pubkey);
+    let mut spki_body = Vec::with_capacity(ed25519_alg_id.len() + 35);
+    spki_body.extend_from_slice(&ed25519_alg_id);
     spki_body.extend_from_slice(&der_wrap(0x03, &pk_bits));
-    let tbs = der_wrap(0x30, &spki_body);
-    let sig_alg = der_wrap(0x30, &[0x06, 0x03, 0x2B, 0x65, 0x70]);
-    let mut sig_bits = vec![0x00];
+    let spki_tlv = der_wrap(0x30, &spki_body);
+
+    let mut tbs_body = Vec::with_capacity(192);
+    tbs_body.extend_from_slice(&version);
+    tbs_body.extend_from_slice(&serial_tlv);
+    tbs_body.extend_from_slice(&ed25519_alg_id);
+    tbs_body.extend_from_slice(&name_tlv);
+    tbs_body.extend_from_slice(&validity_tlv);
+    tbs_body.extend_from_slice(&name_tlv);
+    tbs_body.extend_from_slice(&spki_tlv);
+    let tbs = der_wrap(0x30, &tbs_body);
+
+    let mut sig_bits = Vec::with_capacity(65);
+    sig_bits.push(0x00);
     sig_bits.extend_from_slice(hmac_sig);
     let sig_tlv = der_wrap(0x03, &sig_bits);
 
-    let mut cert_inner = Vec::new();
+    let mut cert_inner = Vec::with_capacity(tbs.len() + ed25519_alg_id.len() + sig_tlv.len());
     cert_inner.extend_from_slice(&tbs);
-    cert_inner.extend_from_slice(&sig_alg);
+    cert_inner.extend_from_slice(&ed25519_alg_id);
     cert_inner.extend_from_slice(&sig_tlv);
     der_wrap(0x30, &cert_inner)
 }
@@ -1014,15 +1050,27 @@ pub fn verify_reality_cert_hmac(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<
     let cert_sig = &sig_bits[1..65];
 
     const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
-    let oid_pos = tbs
-        .windows(ED25519_OID.len())
-        .position(|w| w == ED25519_OID)
-        .ok_or_else(|| {
-            anyhow!("REALITY server cert missing Ed25519 public key OID (fallback/MITM rejected)")
-        })?;
-    let after_oid = &tbs[oid_pos + ED25519_OID.len()..];
+    let mut cur = tbs;
+    if cur.first() == Some(&0xA0) {
+        let (_, rest) = parse_der_tlv(cur, 0xA0).context("X.509 tbsCertificate.version")?;
+        cur = rest;
+    }
+    let (_, cur) = parse_der_tlv(cur, 0x02).context("X.509 tbsCertificate.serialNumber")?;
+    let (_, cur) = parse_der_tlv(cur, 0x30).context("X.509 tbsCertificate.signature")?;
+    let (_, cur) = parse_der_tlv(cur, 0x30).context("X.509 tbsCertificate.issuer")?;
+    let (_, cur) = parse_der_tlv(cur, 0x30).context("X.509 tbsCertificate.validity")?;
+    let (_, cur) = parse_der_tlv(cur, 0x30).context("X.509 tbsCertificate.subject")?;
+    let (spki, _) =
+        parse_der_tlv(cur, 0x30).context("X.509 tbsCertificate.subjectPublicKeyInfo")?;
+    let (spki_alg, after_alg) =
+        parse_der_tlv(spki, 0x30).context("X.509 SubjectPublicKeyInfo.algorithm")?;
+    if spki_alg != ED25519_OID {
+        bail!(
+            "REALITY server cert SubjectPublicKeyInfo is not Ed25519 (fallback/MITM rejected)"
+        );
+    }
     let (pk_bits, _) =
-        parse_der_tlv(after_oid, 0x03).context("Ed25519 SubjectPublicKey BIT STRING")?;
+        parse_der_tlv(after_alg, 0x03).context("Ed25519 SubjectPublicKey BIT STRING")?;
     if pk_bits.len() != 33 || pk_bits[0] != 0x00 {
         bail!("invalid Ed25519 public key length in REALITY cert");
     }
@@ -1810,5 +1858,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HMAC-SHA512"));
+    }
+
+    #[test]
+    fn reality_temp_cert_is_valid_rfc5280_v3_der_and_verifies_hmac() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let auth_key = [0x99u8; 32];
+        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&auth_key).unwrap();
+        mac.update(&pk);
+        let hmac_sig: [u8; 64] = mac.finalize().into_bytes().into();
+
+        let der = build_reality_temp_cert(&pk, &hmac_sig);
+        let (cert_body, trail) = parse_der_tlv(&der, 0x30).unwrap();
+        assert!(trail.is_empty());
+        let (tbs, rest) = parse_der_tlv(cert_body, 0x30).unwrap();
+        let (sig_alg, rest) = parse_der_tlv(rest, 0x30).unwrap();
+        let (sig_bits, rest) = parse_der_tlv(rest, 0x03).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(sig_alg, &[0x06, 0x03, 0x2B, 0x65, 0x70]);
+        assert_eq!(sig_bits.len(), 65);
+
+        let (ver, cur) = parse_der_tlv(tbs, 0xA0).unwrap();
+        assert_eq!(ver, &[0x02, 0x01, 0x02]);
+        let (serial, cur) = parse_der_tlv(cur, 0x02).unwrap();
+        assert_eq!(serial.len(), 8);
+        assert!(serial[0] > 0 && serial[0] < 0x80, "positive minimal DER serial");
+        let (tbs_sig_alg, cur) = parse_der_tlv(cur, 0x30).unwrap();
+        assert_eq!(tbs_sig_alg, sig_alg);
+        let (issuer, cur) = parse_der_tlv(cur, 0x30).unwrap();
+        assert!(!issuer.is_empty());
+        let (validity, cur) = parse_der_tlv(cur, 0x30).unwrap();
+        let (not_before, rem) = parse_der_tlv(validity, 0x17).unwrap();
+        let (not_after, rem) = parse_der_tlv(rem, 0x17).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(not_before, b"240101000000Z");
+        assert_eq!(not_after, b"491231235959Z");
+        let (subject, cur) = parse_der_tlv(cur, 0x30).unwrap();
+        assert_eq!(subject, issuer);
+        let (_spki, rem) = parse_der_tlv(cur, 0x30).unwrap();
+        assert!(rem.is_empty());
+
+        let vk = verify_reality_cert_hmac(&der, &auth_key).unwrap();
+        assert_eq!(vk.to_bytes(), pk);
+
+        let mut bad_key = auth_key;
+        bad_key[0] ^= 0xFF;
+        assert!(verify_reality_cert_hmac(&der, &bad_key).is_err());
     }
 }

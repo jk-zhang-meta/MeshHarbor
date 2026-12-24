@@ -8443,6 +8443,10 @@ pub struct VpnNodeAuthTablePayload {
     /// Server-compiled multi-hop transit routes authorized for this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transit_routes: Vec<VpnCompiledTransitRoute>,
+    /// Overlay and public IPs of active Entry/Both transit relay nodes authorized to
+    /// deliver L4 HarborFabric-forwarded public ingress flows to this Exit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transit_relay_ips: Vec<String>,
     /// Carrier billing mode configured on this Entry/Exit VPS node.
     #[serde(default)]
     pub carrier_billing_mode: CarrierBillingMode,

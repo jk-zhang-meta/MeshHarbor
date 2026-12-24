@@ -859,6 +859,10 @@ struct AuthSnapshot {
     transit_routes: HashMap<TransitRouteKey, VpnCompiledTransitRoute>,
     /// `true` once `set_transit_routes` has been called (enabling fail-closed revocation).
     has_transit_routes_table: bool,
+    /// Trusted HarborFabric / Entry transit relay IPs (overlay + public IPs of active
+    /// tenant Entry/Both nodes) allowed to deliver L4-forwarded public ingress traffic
+    /// to an Exit for users with `allow_direct_exit == false` who hold an Entry grant.
+    transit_relay_ips: HashSet<IpAddr>,
 }
 
 impl AuthSnapshot {
@@ -980,6 +984,23 @@ impl AuthSnapshot {
             require_direct_exit,
             now_ms,
         )
+    }
+
+    fn is_authorized_public_transit_peer(&self, user_id: &str, peer_ip: IpAddr) -> bool {
+        let norm = canonical_ip(peer_ip);
+        if let Some(allowed) = self.authorized_entry_ips_by_user.get(user_id) {
+            if allowed.contains(&norm) {
+                return true;
+            }
+            if allowed.is_empty() {
+                return false;
+            }
+            return self.transit_relay_ips.contains(&norm);
+        }
+        if self.has_per_user_entry_ips {
+            return false;
+        }
+        self.transit_relay_ips.contains(&norm)
     }
 }
 
@@ -1311,6 +1332,25 @@ impl NodeAuthTable {
             .unwrap_or(true)
     }
 
+    /// Configure trusted HarborFabric / Entry transit relay IPs (overlay + public IPs
+    /// of active tenant Entry/Both nodes) for L4-forwarded public ingress flows.
+    pub fn set_transit_relay_ips(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let _g = self.write_lock.lock();
+        let mut next = (**self.snapshot.load()).clone();
+        next.transit_relay_ips = ips.into_iter().map(canonical_ip).collect();
+        next.table_version = next.table_version.saturating_add(1);
+        self.snapshot.store(Arc::new(next));
+        self.wake_watchers();
+    }
+
+    /// Returns `true` when `peer_ip` is an authorized Entry or managed HarborFabric
+    /// transit relay IP for `user_id` on a public ingress listener (SS2022/REALITY/Hy2).
+    pub fn is_authorized_public_transit_peer(&self, user_id: &str, peer_ip: IpAddr) -> bool {
+        self.snapshot
+            .load()
+            .is_authorized_public_transit_peer(user_id, peer_ip)
+    }
+
     /// Configure the authorized Entry node overlay IPs for a single user (useful for tests).
     pub fn set_user_authorized_entry_ips(
         &self,
@@ -1393,6 +1433,7 @@ impl NodeAuthTable {
             can_forward_by_user: HashMap::new(),
             transit_routes: prev.transit_routes.clone(),
             has_transit_routes_table: prev.has_transit_routes_table,
+            transit_relay_ips: prev.transit_relay_ips.clone(),
         };
 
         let mut stale_users: HashSet<String> = HashSet::new();
@@ -1599,7 +1640,35 @@ impl NodeAuthTable {
         let Some(&token_hash) = snap.by_vless_uuid.get(uuid) else {
             return Err(MhvfStatus::Unauthorized);
         };
-        self.authenticate_by_hash(&snap, token_hash, required_exit_id, require_direct_exit)
+        self.authenticate_by_hash_with_peer(
+            &snap,
+            token_hash,
+            required_exit_id,
+            require_direct_exit,
+            None,
+        )
+    }
+
+    /// Authenticate a VLESS UUID from `peer_ip`, waiving `require_direct_exit` ONLY when
+    /// `peer_ip` is an authorized Entry/HarborFabric transit relay for that user.
+    pub fn authenticate_vless_uuid_for_peer(
+        self: &Arc<Self>,
+        uuid: &[u8; 16],
+        required_exit_id: Option<&str>,
+        require_direct_exit: bool,
+        peer_ip: IpAddr,
+    ) -> std::result::Result<(AuthenticatedUser, FlowRevokeWatch), MhvfStatus> {
+        let snap = self.snapshot.load();
+        let Some(&token_hash) = snap.by_vless_uuid.get(uuid) else {
+            return Err(MhvfStatus::Unauthorized);
+        };
+        self.authenticate_by_hash_with_peer(
+            &snap,
+            token_hash,
+            required_exit_id,
+            require_direct_exit,
+            Some(peer_ip),
+        )
     }
 
     /// Authenticate a Hysteria2 `Hysteria-Auth` token against the rev-fenced table.
@@ -1623,7 +1692,36 @@ impl NodeAuthTable {
         let Some(&token_hash) = snap.by_hy2_hash.get(&h) else {
             return Err(MhvfStatus::Unauthorized);
         };
-        self.authenticate_by_hash(&snap, token_hash, required_exit_id, require_direct_exit)
+        self.authenticate_by_hash_with_peer(
+            &snap,
+            token_hash,
+            required_exit_id,
+            require_direct_exit,
+            None,
+        )
+    }
+
+    /// Authenticate a Hysteria2 token from `peer_ip`, waiving `require_direct_exit` ONLY when
+    /// `peer_ip` is an authorized Entry/HarborFabric transit relay for that user.
+    pub fn authenticate_hy2_token_for_peer(
+        self: &Arc<Self>,
+        auth_token: &str,
+        required_exit_id: Option<&str>,
+        require_direct_exit: bool,
+        peer_ip: IpAddr,
+    ) -> std::result::Result<(AuthenticatedUser, FlowRevokeWatch), MhvfStatus> {
+        let snap = self.snapshot.load();
+        let h = hash_str_token(auth_token);
+        let Some(&token_hash) = snap.by_hy2_hash.get(&h) else {
+            return Err(MhvfStatus::Unauthorized);
+        };
+        self.authenticate_by_hash_with_peer(
+            &snap,
+            token_hash,
+            required_exit_id,
+            require_direct_exit,
+            Some(peer_ip),
+        )
     }
 
     /// Authenticate a Shadowsocks-2022 multi-user EIH identity hash (`BLAKE3(uPSK)[0..16]`).
@@ -1647,11 +1745,12 @@ impl NodeAuthTable {
         let Some(&token_hash) = snap.by_ss2022_eih.get(eih_hash) else {
             return Err(MhvfStatus::Unauthorized);
         };
-        let (user, watch) = self.authenticate_by_hash(
+        let (user, watch) = self.authenticate_by_hash_with_peer(
             &snap,
             token_hash,
             required_exit_id,
             require_direct_exit,
+            None,
         )?;
         let upsk = snap
             .by_token_hash
@@ -1661,12 +1760,41 @@ impl NodeAuthTable {
         Ok((user, upsk, watch))
     }
 
-    fn authenticate_by_hash(
+    /// Authenticate a Shadowsocks-2022 EIH hash from `peer_ip`, waiving `require_direct_exit`
+    /// ONLY when `peer_ip` is an authorized Entry/HarborFabric transit relay for that user.
+    pub fn authenticate_ss2022_eih_for_peer(
+        self: &Arc<Self>,
+        eih_hash: &[u8; 16],
+        required_exit_id: Option<&str>,
+        require_direct_exit: bool,
+        peer_ip: IpAddr,
+    ) -> std::result::Result<(AuthenticatedUser, [u8; 32], FlowRevokeWatch), MhvfStatus> {
+        let snap = self.snapshot.load();
+        let Some(&token_hash) = snap.by_ss2022_eih.get(eih_hash) else {
+            return Err(MhvfStatus::Unauthorized);
+        };
+        let (user, watch) = self.authenticate_by_hash_with_peer(
+            &snap,
+            token_hash,
+            required_exit_id,
+            require_direct_exit,
+            Some(peer_ip),
+        )?;
+        let upsk = snap
+            .by_token_hash
+            .get(&token_hash)
+            .and_then(|g| g.ss2022_user_psk)
+            .ok_or(MhvfStatus::Unauthorized)?;
+        Ok((user, upsk, watch))
+    }
+
+    fn authenticate_by_hash_with_peer(
         self: &Arc<Self>,
         snap: &AuthSnapshot,
         token_hash: [u8; 32],
         required_exit_id: Option<&str>,
         require_direct_exit: bool,
+        peer_ip: Option<IpAddr>,
     ) -> std::result::Result<(AuthenticatedUser, FlowRevokeWatch), MhvfStatus> {
         if self.carrier.is_carrier_hard_exhausted() {
             return Err(MhvfStatus::DialFailed);
@@ -1674,13 +1802,19 @@ impl NodeAuthTable {
         let Some(existing) = snap.by_token_hash.get(&token_hash) else {
             return Err(MhvfStatus::Unauthorized);
         };
+        let effective_require_direct = if require_direct_exit {
+            !peer_ip
+                .is_some_and(|ip| snap.is_authorized_public_transit_peer(&existing.user_id, ip))
+        } else {
+            false
+        };
         let cred_rev = existing.credential_rev;
         let now = now_unix_ms();
         let grant = snap.is_grant_valid(
             &token_hash,
             cred_rev,
             required_exit_id,
-            require_direct_exit,
+            effective_require_direct,
             now,
         )?;
         if let Err(reason) = self.quota.check_user_allowed(&grant.user_id, now) {
@@ -1705,7 +1839,7 @@ impl NodeAuthTable {
             user_id: grant.user_id.clone(),
             cred_rev,
             required_exit_id: required_exit_id.map(str::to_string),
-            require_direct_exit,
+            require_direct_exit: effective_require_direct,
             required_chain_route: None,
         };
         Ok((user, watch))
@@ -2205,5 +2339,103 @@ mod tests {
         let (n2, got_t2) = sock.recv_from(&mut out).await.unwrap();
         assert_eq!(got_t2, target2);
         assert_eq!(&out[..n2], b"second-frame");
+    }
+
+    #[test]
+    fn public_transit_relay_peer_enforces_entry_grant_and_blocks_direct_bypass() {
+        let auth = NodeAuthTable::new();
+        let mut exits = HashSet::new();
+        exits.insert("exit-houston".to_string());
+
+        let token_transit = [0x11u8; 32];
+        let token_zero_entry = [0x22u8; 32];
+        let upsk_transit = derive_ss2022_user_psk(&token_transit);
+        let eih_transit = compute_ss2022_eih_hash(&upsk_transit);
+        let uuid_transit = derive_vless_uuid(&token_transit);
+        let upsk_zero = derive_ss2022_user_psk(&token_zero_entry);
+        let eih_zero = compute_ss2022_eih_hash(&upsk_zero);
+
+        let entry_ip: IpAddr = "100.65.72.12".parse().unwrap();
+        let relay_ip: IpAddr = "38.240.55.68".parse().unwrap();
+        let attacker_ip: IpAddr = "198.51.100.9".parse().unwrap();
+
+        let mut granted_entries = HashSet::new();
+        granted_entries.insert(entry_ip);
+
+        auth.replace_all_with_limits_and_entries(vec![
+            (
+                hash_user_token(&token_transit),
+                None,
+                UserVpnGrant {
+                    user_id: "zhida".into(),
+                    credential_rev: 1,
+                    allowed_exit_ids: exits.clone(),
+                    allow_direct_exit: false,
+                    expires_at_ms: now_unix_ms() + 60_000,
+                    vless_uuid: Some(uuid_transit),
+                    ss2022_user_psk: Some(upsk_transit),
+                    hy2_auth_token: None,
+                },
+                crate::quota::UserQuotaLimits::default(),
+                granted_entries,
+            ),
+            (
+                hash_user_token(&token_zero_entry),
+                None,
+                UserVpnGrant {
+                    user_id: "no-entry-user".into(),
+                    credential_rev: 1,
+                    allowed_exit_ids: exits,
+                    allow_direct_exit: false,
+                    expires_at_ms: now_unix_ms() + 60_000,
+                    vless_uuid: None,
+                    ss2022_user_psk: Some(upsk_zero),
+                    hy2_auth_token: None,
+                },
+                crate::quota::UserQuotaLimits::default(),
+                HashSet::new(),
+            ),
+        ]);
+        auth.set_transit_relay_ips([relay_ip]);
+
+        // 1. Authorized HarborFabric transit relay IP succeeds for user with Entry grant
+        assert!(auth.is_authorized_public_transit_peer("zhida", relay_ip));
+        assert!(auth.is_authorized_public_transit_peer("zhida", entry_ip));
+        assert!(
+            auth.authenticate_ss2022_eih_for_peer(&eih_transit, Some("exit-houston"), true, relay_ip)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate_vless_uuid_for_peer(&uuid_transit, Some("exit-houston"), true, relay_ip)
+                .is_ok()
+        );
+
+        // 2. Unentitled Exit still fails closed even via trusted transit relay IP
+        assert_eq!(
+            auth.authenticate_ss2022_eih_for_peer(&eih_transit, Some("exit-sg"), true, relay_ip)
+                .unwrap_err(),
+            MhvfStatus::ExitDenied
+        );
+
+        // 3. Direct public IP bypassing Entry MUST fail closed when allow_direct_exit == false
+        assert!(!auth.is_authorized_public_transit_peer("zhida", attacker_ip));
+        assert_eq!(
+            auth.authenticate_ss2022_eih_for_peer(
+                &eih_transit,
+                Some("exit-houston"),
+                true,
+                attacker_ip,
+            )
+            .unwrap_err(),
+            MhvfStatus::Unauthorized
+        );
+
+        // 4. User with ZERO entry grants and allow_direct_exit == false MUST fail closed even via relay IP
+        assert!(!auth.is_authorized_public_transit_peer("no-entry-user", relay_ip));
+        assert_eq!(
+            auth.authenticate_ss2022_eih_for_peer(&eih_zero, Some("exit-houston"), true, relay_ip)
+                .unwrap_err(),
+            MhvfStatus::Unauthorized
+        );
     }
 }

@@ -2599,6 +2599,12 @@ mod runtime {
                     })
                     .collect();
                 self.auth_table.set_transit_routes(core_routes);
+                self.auth_table.set_transit_relay_ips(
+                    payload
+                        .transit_relay_ips
+                        .iter()
+                        .filter_map(|s| s.trim().parse::<IpAddr>().ok()),
+                );
                 // Push node-level physical VPS carrier quota policy so every Entry & Exit
                 // enforces its 95% hard circuit breaker locally in real time (combined via OR
                 // with any local HarborFabric `fabricd` shared VPS hard-exhausted breaker).
@@ -7951,6 +7957,7 @@ mod runtime {
                     carrier_config: None,
                 }),
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8010,6 +8017,7 @@ mod runtime {
                     entries: vec![],
                     node_secret_config: None,
                     transit_routes: vec![],
+                transit_relay_ips: vec![],
                     carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                     carrier_hard_remaining_bytes: None,
                     carrier_hard_exhausted: false,
@@ -8173,6 +8181,7 @@ mod runtime {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8261,6 +8270,7 @@ mod runtime {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8321,6 +8331,7 @@ mod runtime {
                 entries: vec![],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8454,6 +8465,7 @@ mod runtime {
                     carrier_config: None,
                 }),
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8601,6 +8613,7 @@ mod runtime {
                     next_overlay_addr: Some("100.64.0.10:18443".into()),
                     is_final_exit: false,
                 }],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -8626,6 +8639,7 @@ mod runtime {
                     entries: vec![],
                     node_secret_config: None,
                     transit_routes: vec![],
+                transit_relay_ips: vec![],
                     carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                     carrier_hard_remaining_bytes: None,
                     carrier_hard_exhausted: false,
@@ -8947,6 +8961,7 @@ mod runtime {
                 entries: vec![],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::EgressOnly,
                 carrier_hard_remaining_bytes: Some(10_000),
                 carrier_hard_exhausted: false,
@@ -9895,6 +9910,7 @@ mod runtime {
                 entries: vec![],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
@@ -10263,6 +10279,7 @@ mod runtime {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: Some(500_000),
                 carrier_hard_exhausted: false,
@@ -10455,6 +10472,7 @@ mod runtime {
                     }],
                     node_secret_config: None,
                     transit_routes: vec![],
+                transit_relay_ips: vec![],
                     carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                     carrier_hard_remaining_bytes: None,
                     carrier_hard_exhausted: false,
@@ -10842,6 +10860,7 @@ mod runtime {
                 }],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: WireCarrierBillingMode::Bidirectional2x,
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,

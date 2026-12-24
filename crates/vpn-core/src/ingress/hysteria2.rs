@@ -263,16 +263,18 @@ async fn handle_hy2_connection(
     let (_st, hdrs) = decode_qpack_response_headers(&hbuf)?;
     let auth_token = hdrs.get("hysteria-auth").map(String::as_str).unwrap_or("");
 
+    let client_ip = conn.remote_address().ip();
     let initial_exit = if router.is_exit_only() {
         default_exit_id.as_deref().or_else(|| router.node_id())
     } else {
         default_exit_id.as_deref()
     };
     let initial_require_direct = router.is_exit_only();
-    let (user, mut revoke) = match auth_table.authenticate_hy2_token_checked(
+    let (user, mut revoke) = match auth_table.authenticate_hy2_token_for_peer(
         auth_token,
         initial_exit,
         initial_require_direct,
+        client_ip,
     ) {
         Ok(pair) => pair,
         Err(status) => {
@@ -291,7 +293,6 @@ async fn handle_hy2_connection(
         }
     };
 
-    let client_ip = conn.remote_address().ip();
     let _device_guard = match auth_table
         .quota()
         .register_device_connection(&user.user_id, client_ip)
@@ -440,10 +441,12 @@ async fn handle_hy2_tcp_stream(
         return Ok(());
     };
 
-    let (effective_exit, require_direct) = match router.resolve_public_flow_policy(
+    let peer_is_transit = auth_table.is_authorized_public_transit_peer(&user.user_id, client_ip);
+    let (effective_exit, require_direct) = match router.resolve_public_flow_policy_for_peer(
         &user,
         default_exit_id.as_deref(),
         &target,
+        peer_is_transit,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -656,11 +659,15 @@ async fn run_hy2_udp_loop(
         children.spawn(async move {
             let _guard = flow_guard;
             let permit = quota_permit;
-            let (effective_exit, require_direct) = match router_c.resolve_public_flow_policy(
-                &user_c,
-                exit_c.as_deref(),
-                &init_target,
-            ) {
+            let peer_is_transit =
+                auth_c.is_authorized_public_transit_peer(&user_c.user_id, client_ip);
+            let (effective_exit, require_direct) = match router_c
+                .resolve_public_flow_policy_for_peer(
+                    &user_c,
+                    exit_c.as_deref(),
+                    &init_target,
+                    peer_is_transit,
+                ) {
                 Ok(pair) => pair,
                 Err(e) => {
                     tracing::debug!(

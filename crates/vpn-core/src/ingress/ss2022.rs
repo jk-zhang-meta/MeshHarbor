@@ -228,7 +228,7 @@ async fn handle_ss2022_tcp(
     };
     let initial_require_direct = router.is_exit_only();
     let (user, user_psk, mut revoke) = auth_table
-        .authenticate_ss2022_eih_checked(&user_hash, initial_exit, initial_require_direct)
+        .authenticate_ss2022_eih_for_peer(&user_hash, initial_exit, initial_require_direct, client_ip)
         .map_err(|st| anyhow!("SS2022 EIH auth failed ({st:?})"))?;
     let mut permit = auth_table
         .check_and_acquire_flow(&user.user_id, Some(client_ip))
@@ -277,8 +277,13 @@ async fn handle_ss2022_tcp(
     let init_payload = var[init_payload_off..].to_vec();
 
     // Enforce per-flow Entry->Exit transit vs direct Exit egress policy (including allow_direct_exit!)
-    let (effective_exit, require_direct) =
-        router.resolve_public_flow_policy(&user, cfg.default_exit_id.as_deref(), &target)?;
+    let peer_is_transit = auth_table.is_authorized_public_transit_peer(&user.user_id, client_ip);
+    let (effective_exit, require_direct) = router.resolve_public_flow_policy_for_peer(
+        &user,
+        cfg.default_exit_id.as_deref(),
+        &target,
+        peer_is_transit,
+    )?;
     revoke.narrow_scope(effective_exit, require_direct);
     if !revoke.is_valid() {
         bail!("SS2022 TCP flow rejected by direct-exit or exit-grant policy");
@@ -611,10 +616,11 @@ async fn run_ss2022_udp(
             cfg.default_exit_id.as_deref()
         };
         let initial_require_direct = router.is_exit_only();
-        let (user, user_psk, mut revoke) = match auth_table.authenticate_ss2022_eih_checked(
+        let (user, user_psk, mut revoke) = match auth_table.authenticate_ss2022_eih_for_peer(
             &user_hash,
             initial_exit,
             initial_require_direct,
+            peer.ip(),
         ) {
             Ok(v) => v,
             Err(status) => {
@@ -690,11 +696,15 @@ async fn run_ss2022_udp(
         let cancel_worker = listener_cancel.clone();
         children.spawn(async move {
             let _guard = flow_guard;
-            let (effective_exit, require_direct) = match router_c.resolve_public_flow_policy(
-                &user,
-                default_exit_id.as_deref(),
-                &target0,
-            ) {
+            let peer_is_transit =
+                auth_c.is_authorized_public_transit_peer(&user.user_id, peer.ip());
+            let (effective_exit, require_direct) = match router_c
+                .resolve_public_flow_policy_for_peer(
+                    &user,
+                    default_exit_id.as_deref(),
+                    &target0,
+                    peer_is_transit,
+                ) {
                 Ok(pair) => pair,
                 Err(e) => {
                     tracing::debug!(

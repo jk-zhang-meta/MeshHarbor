@@ -13263,6 +13263,7 @@ mod ice_zone_gate_tests {
                 entries: vec![],
                 node_secret_config: None,
                 transit_routes: vec![],
+                transit_relay_ips: vec![],
                 carrier_billing_mode: Default::default(),
                 carrier_hard_remaining_bytes: None,
                 carrier_hard_exhausted: false,
