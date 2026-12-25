@@ -37,6 +37,7 @@ struct LogBufferInner {
     capacity: usize,
     next_seq: u64,
     dropped_before_seq: u64,
+    stream_generation: u64,
     connected: bool,
     stream_error: Option<String>,
     entries: VecDeque<LocalVpnLogEntry>,
@@ -66,6 +67,7 @@ impl MihomoLogBuffer {
                 capacity: cap,
                 next_seq: 1,
                 dropped_before_seq: 0,
+                stream_generation: now_unix_ms().max(1),
                 connected: false,
                 stream_error: None,
                 entries: VecDeque::with_capacity(cap.min(1024)),
@@ -147,31 +149,32 @@ impl MihomoLogBuffer {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
             .map(level_severity_rank)
             .unwrap_or(0);
-        let after = since_seq.unwrap_or(0);
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_after = match since_seq {
+            Some(after) if after >= inner.next_seq => 0,
+            Some(after) => after,
+            None => 0,
+        };
         let max_items = limit.unwrap_or(DEFAULT_LOGS_LIMIT).clamp(1, inner.capacity);
 
         let matching: Vec<LocalVpnLogEntry> = inner
             .entries
             .iter()
-            .filter(|e| e.seq > after && level_severity_rank(&e.level) >= min_rank)
+            .filter(|e| e.seq > effective_after && level_severity_rank(&e.level) >= min_rank)
             .cloned()
             .collect();
 
-        // When no cursor was supplied (`since_seq == 0`), return the most recent `max_items`;
-        // when polling incrementally (`since_seq > 0`), return the oldest unread entries in order.
+        // When no cursor was supplied (or cursor reset after daemon restart), return the
+        // most recent `max_items`; when polling incrementally, return oldest unread in order.
         let entries = if matching.len() <= max_items {
             matching
-        } else if after == 0 {
+        } else if effective_after == 0 {
             matching[matching.len() - max_items..].to_vec()
         } else {
             matching[..max_items].to_vec()
         };
 
-        let next_seq = entries
-            .last()
-            .map(|e| e.seq.saturating_add(1))
-            .unwrap_or(inner.next_seq);
+        let next_seq = entries.last().map(|e| e.seq).unwrap_or(effective_after);
 
         LocalVpnLogsPage {
             entries,
@@ -180,16 +183,19 @@ impl MihomoLogBuffer {
             capacity: inner.capacity,
             connected: inner.connected,
             stream_error: inner.stream_error.clone(),
+            stream_generation: inner.stream_generation,
         }
     }
 
-    /// Clear all buffered entries while preserving monotonic sequence numbers.
+    /// Clear all buffered entries while preserving monotonic sequence numbers
+    /// and bumping `stream_generation` so cursors detect resets cleanly.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = inner.entries.back() {
             inner.dropped_before_seq = inner.dropped_before_seq.max(last.seq);
         }
         inner.entries.clear();
+        inner.stream_generation = inner.stream_generation.wrapping_add(1).max(1);
     }
 }
 
@@ -679,26 +685,96 @@ mod tests {
         assert_eq!(all.entries.len(), 4);
         assert_eq!(all.entries[0].seq, 2);
         assert_eq!(all.entries[3].seq, 5);
-        assert_eq!(all.next_seq, 6);
+        assert_eq!(all.next_seq, 5);
+        assert!(all.stream_generation > 0);
+        let gen_before_clear = all.stream_generation;
 
         let warn_up = buf.query(Some("warning"), None, None);
         assert_eq!(warn_up.entries.len(), 2);
         assert_eq!(warn_up.entries[0].level, "warning");
         assert_eq!(warn_up.entries[1].level, "error");
+        assert_eq!(warn_up.next_seq, 4);
 
-        let inc = buf.query(None, Some(3), Some(1));
-        assert_eq!(inc.entries.len(), 1);
-        assert_eq!(inc.entries[0].seq, 4);
-        assert_eq!(inc.next_seq, 5);
+        // Sequential paginated polls MUST NOT drop seq 5 (no +1 off-by-one!)
+        let p1 = buf.query(None, Some(3), Some(1));
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].seq, 4);
+        assert_eq!(p1.next_seq, 4);
+
+        let p2 = buf.query(None, Some(p1.next_seq), Some(1));
+        assert_eq!(p2.entries.len(), 1);
+        assert_eq!(p2.entries[0].seq, 5);
+        assert_eq!(p2.next_seq, 5);
+
+        // Empty poll keeps cursor pinned at 5 instead of advancing past it.
+        let empty = buf.query(None, Some(p2.next_seq), Some(10));
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.next_seq, 5);
 
         buf.clear();
         let after_clear = buf.query(None, None, None);
         assert!(after_clear.entries.is_empty());
         assert_eq!(after_clear.dropped_before_seq, 5);
-        assert_eq!(after_clear.next_seq, 6);
+        assert_eq!(after_clear.next_seq, 0);
+        assert_ne!(after_clear.stream_generation, gen_before_clear);
 
         let next = buf.push("info", "after-clear");
         assert_eq!(next, 6);
+        let resumed = buf.query(None, Some(p2.next_seq), Some(10));
+        assert_eq!(resumed.entries.len(), 1);
+        assert_eq!(resumed.entries[0].seq, 6);
+        assert_eq!(resumed.next_seq, 6);
+    }
+
+    #[test]
+    fn sequential_pagination_empty_polls_and_daemon_restart_drop_zero_entries() {
+        let buf = MihomoLogBuffer::with_capacity(32);
+        for i in 1..=10 {
+            buf.push("info", &format!("line-{i}"));
+        }
+
+        // Paginate 3 at a time from cursor 0: must collect every seq 1..=10 with zero gaps.
+        let first = buf.query(None, Some(0), Some(10));
+        assert_eq!(first.entries.len(), 10);
+        let mut cursor = 1u64;
+        let mut seen = vec![1u64];
+        loop {
+            let page = buf.query(None, Some(cursor), Some(3));
+            if page.entries.is_empty() {
+                assert_eq!(page.next_seq, cursor);
+                break;
+            }
+            for e in &page.entries {
+                seen.push(e.seq);
+            }
+            cursor = page.next_seq;
+        }
+        assert_eq!(seen, (1..=10).collect::<Vec<_>>());
+
+        // Empty poll when filtered by level MUST NOT skip unread lower-level entries later.
+        let err_empty = buf.query(Some("error"), Some(cursor), Some(5));
+        assert!(err_empty.entries.is_empty());
+        assert_eq!(err_empty.next_seq, cursor);
+
+        buf.push("info", "line-11");
+        let after_empty = buf.query(None, Some(err_empty.next_seq), Some(5));
+        assert_eq!(after_empty.entries.len(), 1);
+        assert_eq!(after_empty.entries[0].seq, 11);
+        assert_eq!(after_empty.next_seq, 11);
+
+        // Simulate daemon restart: fresh buffer with next_seq == 1 while client holds cursor 11.
+        let restarted = MihomoLogBuffer::with_capacity(32);
+        let empty_restart = restarted.query(None, Some(after_empty.next_seq), Some(5));
+        assert!(empty_restart.entries.is_empty());
+        assert_eq!(empty_restart.next_seq, 0);
+
+        restarted.push("info", "new-1");
+        restarted.push("info", "new-2");
+        let after_restart = restarted.query(None, Some(after_empty.next_seq), Some(5));
+        assert_eq!(after_restart.entries.len(), 2);
+        assert_eq!(after_restart.entries[0].seq, 1);
+        assert_eq!(after_restart.entries[1].seq, 2);
+        assert_eq!(after_restart.next_seq, 2);
     }
 
     #[test]

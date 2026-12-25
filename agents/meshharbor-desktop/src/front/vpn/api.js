@@ -28,7 +28,8 @@
       (msg.includes('command') && msg.includes('not found')) ||
       msg.includes('unknown command') ||
       msg.includes('unregistered command') ||
-      msg.includes('not implemented in bridge')
+      msg.includes('not implemented in bridge') ||
+      msg.includes('unknown variant')
     );
   }
 
@@ -201,18 +202,27 @@
         upload_speed_bps: Math.max(0, Number(raw.upload_speed_bps ?? raw.tx_bps ?? 0) || 0),
         download_speed_bps: Math.max(0, Number(raw.download_speed_bps ?? raw.rx_bps ?? 0) || 0),
         memory_bytes: Math.max(0, Number(raw.memory_bytes ?? raw.memory ?? 0) || 0),
+        truncated: Boolean(raw.truncated),
+        total_active: Math.max(0, Number(raw.total_active ?? raw.connections.length) || 0),
+        runtime_generation: Math.max(0, Number(raw.runtime_generation || 0) || 0),
         from_fast_api: true,
       };
     }
+    // Omitted `connections` field (`raw.connections === undefined`) or fallback status
+    // cannot distinguish an empty active set from a legacy/partial payload -> `truncated = true`.
     const st = fallbackStatus && typeof fallbackStatus === 'object' ? fallbackStatus : raw;
     if (st && typeof st === 'object') {
+      const conns = Array.isArray(st.live_connections) ? st.live_connections : [];
       return {
-        connections: Array.isArray(st.live_connections) ? st.live_connections : [],
-        upload_total: Math.max(0, Number(st.bytes_tx ?? 0) || 0),
-        download_total: Math.max(0, Number(st.bytes_rx ?? 0) || 0),
-        upload_speed_bps: Math.max(0, Number(st.tx_bps ?? 0) || 0),
-        download_speed_bps: Math.max(0, Number(st.rx_bps ?? 0) || 0),
-        memory_bytes: Math.max(0, Number(st.memory_bytes ?? 0) || 0),
+        connections: conns,
+        upload_total: Math.max(0, Number(st.upload_total ?? st.bytes_tx ?? 0) || 0),
+        download_total: Math.max(0, Number(st.download_total ?? st.bytes_rx ?? 0) || 0),
+        upload_speed_bps: Math.max(0, Number(st.upload_speed_bps ?? st.tx_bps ?? 0) || 0),
+        download_speed_bps: Math.max(0, Number(st.download_speed_bps ?? st.rx_bps ?? 0) || 0),
+        memory_bytes: Math.max(0, Number(st.memory_bytes ?? st.memory ?? 0) || 0),
+        truncated: true,
+        total_active: Math.max(0, Number(st.total_active ?? conns.length) || 0),
+        runtime_generation: Math.max(0, Number(st.runtime_generation || 0) || 0),
         from_fast_api: false,
       };
     }
@@ -223,6 +233,9 @@
       upload_speed_bps: 0,
       download_speed_bps: 0,
       memory_bytes: 0,
+      truncated: true,
+      total_active: 0,
+      runtime_generation: 0,
       from_fast_api: false,
     };
   }
@@ -233,16 +246,20 @@
         entries: [],
         next_seq: Math.max(0, Number(fallbackSinceSeq || 0) || 0),
         dropped: 0,
+        dropped_before_seq: 0,
+        stream_generation: 0,
+        connected: false,
+        stream_error: null,
         unsupported: false,
       };
     }
     const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
     const entries = [];
-    let maxSeq = Math.max(0, Number(fallbackSinceSeq || 0) || 0);
+    let maxEntrySeq = 0;
     for (const item of rawEntries) {
       if (!item || typeof item !== 'object') continue;
       const seq = Math.max(0, Number(item.seq ?? 0) || 0);
-      if (seq > maxSeq) maxSeq = seq;
+      if (seq > maxEntrySeq) maxEntrySeq = seq;
       const tsMs = typeof item.ts_ms === 'number' && Number.isFinite(item.ts_ms)
         ? item.ts_ms
         : Date.now();
@@ -250,11 +267,49 @@
       const payload = String(item.payload ?? item.message ?? '');
       entries.push({ seq, ts_ms: tsMs, level, payload });
     }
-    const nextSeq = typeof raw.next_seq === 'number' && Number.isFinite(raw.next_seq)
-      ? Math.max(maxSeq, raw.next_seq)
-      : maxSeq;
-    const dropped = Math.max(0, Number(raw.dropped ?? raw.dropped_before_seq ?? 0) || 0);
-    return { entries, next_seq: nextSeq, dropped, unsupported: Boolean(raw.unsupported) };
+    // Preserve exact `raw.next_seq` without adding +1 and without clamping up across stream_generation resets.
+    const hasRawNextSeq = typeof raw.next_seq === 'number' && Number.isFinite(raw.next_seq);
+    const nextSeq = hasRawNextSeq
+      ? Math.max(0, Math.floor(raw.next_seq))
+      : Math.max(maxEntrySeq, Math.max(0, Number(fallbackSinceSeq || 0) || 0));
+    const droppedBeforeSeq = Math.max(0, Number(raw.dropped_before_seq ?? raw.dropped ?? 0) || 0);
+    const streamGeneration = typeof raw.stream_generation === 'number' && Number.isFinite(raw.stream_generation)
+      ? Math.max(0, Math.floor(raw.stream_generation))
+      : 0;
+    return {
+      entries,
+      next_seq: nextSeq,
+      dropped: droppedBeforeSeq,
+      dropped_before_seq: droppedBeforeSeq,
+      stream_generation: streamGeneration,
+      connected: raw.connected !== false,
+      stream_error: raw.stream_error ? String(raw.stream_error) : null,
+      unsupported: Boolean(raw.unsupported),
+    };
+  }
+
+  function normalizeActionResult(raw, defaultStatus) {
+    if (raw && typeof raw === 'object') {
+      const status = typeof raw.status === 'string' && raw.status.trim()
+        ? raw.status.trim().toLowerCase()
+        : (raw.ok === false ? 'failed' : (defaultStatus || 'ok'));
+      return {
+        ok: raw.ok !== false && status !== 'failed' && status !== 'unsupported',
+        status,
+        detail: raw.detail ? String(raw.detail) : null,
+        core_restarted: Boolean(raw.core_restarted),
+        unsupported: status === 'unsupported',
+        unknownCommand: false,
+      };
+    }
+    return {
+      ok: true,
+      status: defaultStatus || 'ok',
+      detail: null,
+      core_restarted: false,
+      unsupported: false,
+      unknownCommand: false,
+    };
   }
 
   function createVpnApi(invokeFn) {
@@ -408,6 +463,10 @@
               entries: [],
               next_seq: Math.max(0, Number(sinceSeq || 0) || 0),
               dropped: 0,
+              dropped_before_seq: 0,
+              stream_generation: 0,
+              connected: false,
+              stream_error: null,
               unsupported: true,
             };
           }
@@ -426,6 +485,63 @@
           throw err;
         }
       },
+
+      async flushFakeIp() {
+        try {
+          const res = await invokeFn('cmd_vpn_flush_fakeip');
+          return normalizeActionResult(res, 'flushed');
+        } catch (err) {
+          if (isUnknownCommandError(err)) {
+            return {
+              ok: false,
+              status: 'unsupported',
+              detail: errMessage(err),
+              core_restarted: false,
+              unsupported: true,
+              unknownCommand: true,
+            };
+          }
+          throw err;
+        }
+      },
+
+      async updateGeodata() {
+        try {
+          const res = await invokeFn('cmd_vpn_update_geodata');
+          return normalizeActionResult(res, 'updated');
+        } catch (err) {
+          if (isUnknownCommandError(err)) {
+            return {
+              ok: false,
+              status: 'unsupported',
+              detail: errMessage(err),
+              core_restarted: false,
+              unsupported: true,
+              unknownCommand: true,
+            };
+          }
+          throw err;
+        }
+      },
+
+      async restartCore() {
+        try {
+          const res = await invokeFn('cmd_vpn_restart_core');
+          return normalizeActionResult(res, 'restarted');
+        } catch (err) {
+          if (isUnknownCommandError(err)) {
+            return {
+              ok: false,
+              status: 'unsupported',
+              detail: errMessage(err),
+              core_restarted: false,
+              unsupported: true,
+              unknownCommand: true,
+            };
+          }
+          throw err;
+        }
+      },
     };
   }
 
@@ -439,6 +555,7 @@
     normalizeSubscriptionsView,
     normalizeFastConnectionsPayload,
     normalizeLogsPayload,
+    normalizeActionResult,
   };
 
   if (root && typeof root === 'object') {

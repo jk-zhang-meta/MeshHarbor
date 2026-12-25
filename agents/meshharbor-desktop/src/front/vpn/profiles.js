@@ -12,6 +12,7 @@
 
   const LEGACY_SUB_PROFILES_KEY = 'mh_vpn_sub_profiles';
   const LEGACY_MIGRATION_DISMISSED_KEY = 'mh_vpn_sub_profiles_migration_done';
+  const GLOBAL_OVERRIDES_PROFILE_ID = '__global__';
   const INTERVAL_PRESETS = [
     { secs: 0, i18nKey: 'vpn.profiles.intervalManual', fallback: 'Manual' },
     { secs: 3600, i18nKey: 'vpn.profiles.interval1h', fallback: 'Every 1 hour' },
@@ -538,17 +539,23 @@
       if (!isPersonalReady()) return false;
       const seq = ++pState.editorSeq;
       const epoch = currentAuthEpoch();
+      const targetId = String(profileId || 'auto');
+      const isGlobal = targetId === GLOBAL_OVERRIDES_PROFILE_ID;
       pState.editor.open = true;
-      pState.editor.profileId = String(profileId || 'auto');
-      pState.editor.profileName = String(profileName || profileId || 'auto');
-      pState.editor.tab = initialTab === 'override' || initialTab === 'preview' ? initialTab : 'raw';
+      pState.editor.profileId = targetId;
+      pState.editor.profileName = String(
+        profileName || (isGlobal ? t('vpn.profiles.globalOverridesTitle', null, 'Global Overrides') : targetId),
+      );
+      pState.editor.tab = isGlobal
+        ? (initialTab === 'preview' ? 'preview' : 'override')
+        : (initialTab === 'override' || initialTab === 'preview' ? initialTab : 'raw');
       pState.editor.loading = true;
       pState.editor.saving = false;
       pState.editor.error = null;
       pState.editor.rawYaml = '';
       pState.editor.overrideYaml = '';
       pState.editor.compiledPreviewYaml = '';
-      pState.editor.editable = profileId !== 'auto';
+      pState.editor.editable = !isGlobal && targetId !== 'auto';
       renderEditorModal();
       try {
         const doc = await api.profileDocGet(pState.editor.profileId);
@@ -556,9 +563,11 @@
         pState.editor.rawYaml = doc.raw_yaml;
         pState.editor.overrideYaml = doc.override_yaml;
         pState.editor.compiledPreviewYaml = doc.compiled_preview_yaml;
-        pState.editor.editable = doc.editable;
+        pState.editor.editable = isGlobal ? false : doc.editable;
         pState.editor.error = doc.error;
-        if (!doc.editable && pState.editor.tab === 'raw' && initialTab !== 'raw') {
+        if (isGlobal && pState.editor.tab === 'raw') {
+          pState.editor.tab = 'override';
+        } else if (!doc.editable && pState.editor.tab === 'raw' && initialTab !== 'raw') {
           pState.editor.tab = 'override';
         }
         return true;
@@ -584,7 +593,9 @@
     }
 
     function setEditorTab(tab) {
-      const next = tab === 'override' || tab === 'preview' ? tab : 'raw';
+      const isGlobal = pState.editor.profileId === GLOBAL_OVERRIDES_PROFILE_ID;
+      let next = tab === 'override' || tab === 'preview' ? tab : 'raw';
+      if (isGlobal && next === 'raw') next = 'override';
       pState.editor.tab = next;
       renderEditorModal();
     }
@@ -637,6 +648,11 @@
       modal.hidden = !pState.editor.open;
       if (!pState.editor.open) return;
 
+      const isGlobal = pState.editor.profileId === GLOBAL_OVERRIDES_PROFILE_ID;
+      if (isGlobal && pState.editor.tab === 'raw') {
+        pState.editor.tab = 'override';
+      }
+
       const titleEl = $('vpn-profile-editor-title');
       if (titleEl) titleEl.textContent = pState.editor.profileName || pState.editor.profileId || '';
 
@@ -646,7 +662,9 @@
       if (errBox) errBox.hidden = !pState.editor.error;
 
       document.querySelectorAll('#vpn-profile-editor-tabs .vpn-seg-btn').forEach((btn) => {
-        const active = btn.dataset.vpnEditorTab === pState.editor.tab;
+        const hideRaw = isGlobal && btn.dataset.vpnEditorTab === 'raw';
+        btn.hidden = hideRaw;
+        const active = !hideRaw && btn.dataset.vpnEditorTab === pState.editor.tab;
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
       });
@@ -655,10 +673,11 @@
       const ovrEl = $('vpn-profile-editor-override');
       const prevEl = $('vpn-profile-editor-preview');
       const roHint = $('vpn-profile-editor-ro-hint');
+      const globalHint = $('vpn-profile-editor-global-hint');
 
       if (rawEl) {
-        rawEl.hidden = pState.editor.tab !== 'raw';
-        rawEl.readOnly = !pState.editor.editable || pState.editor.loading;
+        rawEl.hidden = isGlobal || pState.editor.tab !== 'raw';
+        rawEl.readOnly = isGlobal || !pState.editor.editable || pState.editor.loading;
         if (typeof document === 'undefined' || document.activeElement !== rawEl) {
           rawEl.value = pState.editor.loading ? t('vpn.state.loading', null, 'Loading…') : pState.editor.rawYaml;
         }
@@ -676,7 +695,10 @@
         prevEl.value = pState.editor.loading ? t('vpn.state.loading', null, 'Loading…') : pState.editor.compiledPreviewYaml;
       }
       if (roHint) {
-        roHint.hidden = !(pState.editor.tab === 'raw' && !pState.editor.editable);
+        roHint.hidden = isGlobal || !(pState.editor.tab === 'raw' && !pState.editor.editable);
+      }
+      if (globalHint) {
+        globalHint.hidden = !isGlobal;
       }
 
       const saveBtn = $('vpn-profile-editor-save');
@@ -1044,6 +1066,17 @@
         });
       }
 
+      const globalOverridesBtn = $('vpn-btn-profiles-global-overrides');
+      if (globalOverridesBtn) {
+        globalOverridesBtn.addEventListener('click', () => {
+          void openEditor(
+            GLOBAL_OVERRIDES_PROFILE_ID,
+            t('vpn.profiles.globalOverridesTitle', null, 'Global Overrides'),
+            'override',
+          );
+        });
+      }
+
       const refreshListBtn = $('vpn-btn-profiles-refresh-all');
       if (refreshListBtn) {
         refreshListBtn.addEventListener('click', () => void syncProfile(pState.view.active_profile_id || 'auto'));
@@ -1227,6 +1260,7 @@
   const exported = {
     LEGACY_SUB_PROFILES_KEY,
     LEGACY_MIGRATION_DISMISSED_KEY,
+    GLOBAL_OVERRIDES_PROFILE_ID,
     INTERVAL_PRESETS,
     readLegacyLocalStorageProfiles,
     clearLegacyLocalStorageProfiles,

@@ -3,26 +3,36 @@
 //! OpenWrt / Linux Router `Mix` Transparent LAN Gateway controller.
 //!
 //! Architecture:
+//! - Dual-backend Linux firewall support:
+//!   - OpenWrt `fw4` native `nftables` (`table ip mh_vpn_mix`, preflight-validated via
+//!     `nft -c -f` and applied atomically via `nft -f`).
+//!   - Legacy OpenWrt `fw3` / Linux `iptables` (`mh_vpn_tcp`, `mh_vpn_udp`, `mh_vpn_dns`).
 //! - TCP: `LinuxRedirectTcpServer` (`127.0.0.1:7892` / `0.0.0.0:7892`) fed by
-//!   idempotent `iptables -t nat` chain `mh_vpn_tcp` (`REDIRECT --to-ports 7892`).
-//! - UDP: `LinuxTproxyUdpServer` (`127.0.0.1:7893`) fed by idempotent
-//!   `iptables -t mangle` chain `mh_vpn_udp` (`TPROXY --on-ip 127.0.0.1 --on-port 7893
-//!   --tproxy-mark 0x1ed4/0x1ed4`) + `ip rule fwmark 0x1ed4 lookup 100` +
-//!   `ip route replace local 0.0.0.0/0 dev lo table 100`.
-//! - DNS: `LocalDnsServer` (`127.0.0.1:1053` / `0.0.0.0:1053`) fed by `mh_vpn_dns`
-//!   redirecting non-local `:53` queries to `:1053`, preserving OpenWrt's existing
-//!   `dnsmasq` for LAN DHCP leases and `.lan` hostnames.
+//!   `REDIRECT --to-ports 7892` (`nat/PREROUTING`).
+//! - UDP: `LinuxTproxyUdpServer` (`127.0.0.1:7893`) fed by `TPROXY` (`mangle/PREROUTING`)
+//!   + `ip rule fwmark 0x1ed4 lookup 100` + `ip route replace local 0.0.0.0/0 dev lo table 100`,
+//!   installed ONLY when `cfg.udp_tproxy_enabled` is `true` so a degraded UDP listener never
+//!   blackholes LAN UDP traffic.
+//! - DNS: `LocalDnsServer` (`127.0.0.1:1053` / `0.0.0.0:1053`) fed by optional LAN `:53`
+//!   interception (`cfg.dns_hijack`) placed BEFORE `fib daddr type local` so LAN queries
+//!   addressed to the router's own LAN IP are intercepted while `SO_MARK 0x1ed8`, loopback,
+//!   DHCP, SSH, and bypassed LAN clients never loop.
+//! - ShellCrash LAN Client Policy (`All` / `Bypass` / `ProxyOnly`) with uniform OR semantics
+//!   across MAC addresses and source IPv4 CIDRs across TCP, UDP, and DNS chains, plus mandatory
+//!   `lan_interfaces` scoping (auto-detecting `br-lan` / UCI `network.lan.device` when unset,
+//!   failing closed otherwise) so WAN/overlay ingress is never hijacked.
 //! - Loop prevention: all outbound sockets created by `meshharbord` carry
-//!   `SO_MARK 0x1ed8` (`UnixMarkBinder`), which all `mh_vpn_*` chains `RETURN` early.
+//!   `SO_MARK 0x1ed8` (`UnixMarkBinder`), which all chains `RETURN` early.
 //! - Hard safety bypasses: loopback, RFC1918, `100.64.0.0/10` overlay CGNAT,
-//!   multicast/broadcast, control-plane & Entry/Exit transport IPs, and optional
-//!   `ipset mh_cn_ip` CN bypass (matching `meshharbor_vpn_core::geoip_cn`).
+//!   multicast/broadcast, control-plane & Entry/Exit transport IPs, DHCP (`udp 67/68`),
+//!   SSH (`tcp 22`), and optional `mh_cn_ip` CN bypass (matching `meshharbor_vpn_core::geoip_cn`).
 //! - `AvailabilityFirst` recovery (Codex P0): writes `/tmp/meshharbor/gateway-reconcile.sh`
-//!   (called by `boot.sh` on `fw3` reload even when `meshharbord` is already running) and
+//!   (called by `boot.sh` on `fw3`/`fw4` reload even when `meshharbord` is already running) and
 //!   `/tmp/meshharbor/gateway-cleanup.sh` (called on stop, crash, OOM-kill, and uninstall).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
@@ -39,6 +49,58 @@ pub const FIREWALL_LOCK_DIR: &str = "/tmp/meshharbor/gateway-fw.lock";
 pub const NFT_TABLE_NAME: &str = "mh_vpn_mix";
 pub const NFT_STAGED_PATH: &str = "/tmp/meshharbor/gateway-staged.nft";
 
+#[cfg(any(target_os = "linux", test))]
+const NFT_BIN_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+#[cfg(target_os = "linux")]
+const IPTABLES_BIN_CANDIDATES: &[&str] = &[
+    "/usr/sbin/iptables",
+    "/sbin/iptables",
+    "/usr/bin/iptables",
+    "/bin/iptables",
+];
+
+/// Selected Linux firewall backend for `router_mix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirewallBackend {
+    #[default]
+    Auto,
+    Nftables,
+    Iptables,
+}
+
+impl FirewallBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nftables => "nftables",
+            Self::Iptables => "iptables",
+        }
+    }
+}
+
+/// ShellCrash-compatible LAN client eligibility policy for transparent proxying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LanDevicePolicy {
+    /// Proxy all eligible LAN clients.
+    #[default]
+    All,
+    /// Proxy all LAN clients EXCEPT those matching any configured MAC or source CIDR.
+    Bypass,
+    /// ONLY proxy LAN clients matching any configured MAC or source CIDR.
+    /// When both lists are empty, ZERO clients are proxied (fail-closed `return`).
+    ProxyOnly,
+}
+
+impl LanDevicePolicy {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bypass" | "bypass_list" => Self::Bypass,
+            "proxy_only" | "proxy-only" | "allowlist" | "whitelist" => Self::ProxyOnly,
+            _ => Self::All,
+        }
+    }
+}
+
 /// Result of running `nft -c -f <staged.nft>` preflight validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NftPreflightOutcome {
@@ -48,35 +110,381 @@ pub enum NftPreflightOutcome {
     SkippedNoNftBinary,
 }
 
-/// Render an atomic `fw4`/`nftables` ruleset for OpenWrt `router_mix` preflight validation
-/// (`nft -c -f <staged.nft>`) and future fw4 native application.
+#[cfg(any(target_os = "linux", test))]
+fn find_nft_binary() -> Option<&'static Path> {
+    NFT_BIN_CANDIDATES
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn detect_firewall_backend_opt() -> Option<FirewallBackend> {
+    let has_fw4 = Path::new("/sbin/fw4").exists();
+    let has_nft = find_nft_binary().is_some();
+    let has_iptables = IPTABLES_BIN_CANDIDATES
+        .iter()
+        .map(Path::new)
+        .any(|p| p.is_file());
+    if has_fw4 || (has_nft && !has_iptables) {
+        Some(FirewallBackend::Nftables)
+    } else if has_iptables {
+        Some(FirewallBackend::Iptables)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_firewall_backend_opt() -> Option<FirewallBackend> {
+    None
+}
+
+/// Detect the active host firewall backend (`Nftables` on OpenWrt `fw4` or `nft`-only hosts,
+/// `Iptables` when `iptables` is present without `fw4`, or `Auto` if neither is installed).
+pub fn detect_firewall_backend() -> FirewallBackend {
+    detect_firewall_backend_opt().unwrap_or(FirewallBackend::Auto)
+}
+
+/// Human-readable name of the detected host firewall backend: `"nftables"`, `"iptables"`, or `"none"`.
+pub fn detected_backend_name() -> &'static str {
+    match detect_firewall_backend_opt() {
+        Some(FirewallBackend::Nftables) => "nftables",
+        Some(FirewallBackend::Iptables) => "iptables",
+        Some(FirewallBackend::Auto) | None => "none",
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+fn resolve_firewall_backend(cfg: &OpenWrtMixConfig) -> anyhow::Result<FirewallBackend> {
+    match cfg.backend {
+        FirewallBackend::Nftables => Ok(FirewallBackend::Nftables),
+        FirewallBackend::Iptables => Ok(FirewallBackend::Iptables),
+        FirewallBackend::Auto => detect_firewall_backend_opt().ok_or_else(|| {
+            anyhow::anyhow!("no supported Linux firewall backend (`nft` or `iptables`) found")
+        }),
+    }
+}
+
+fn sanitize_lan_interfaces(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for item in raw {
+        let s = item.trim();
+        if s.is_empty()
+            || s.len() > 15
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            continue;
+        }
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+const EMPTY_LAN_IFACES_ERROR: &str = "router_lan_interfaces is empty and no LAN bridge (e.g. br-lan) was detected; configure router_lan_interfaces explicitly to avoid intercepting WAN/overlay traffic";
+
+fn resolve_lan_interfaces_with_probes(
+    configured: &[String],
+    br_lan_exists: bool,
+    uci_output: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let has_nonempty_input = configured.iter().any(|s| !s.trim().is_empty());
+    let sanitized = sanitize_lan_interfaces(configured);
+    if !sanitized.is_empty() {
+        return Ok(sanitized);
+    }
+    if has_nonempty_input {
+        anyhow::bail!("router_lan_interfaces contains no valid Linux interface names");
+    }
+    if br_lan_exists {
+        return Ok(vec!["br-lan".to_string()]);
+    }
+    if let Some(raw_uci) = uci_output {
+        let tokens: Vec<String> = raw_uci
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let detected = sanitize_lan_interfaces(&tokens);
+        if !detected.is_empty() {
+            return Ok(detected);
+        }
+    }
+    anyhow::bail!("{EMPTY_LAN_IFACES_ERROR}")
+}
+
+/// Resolve concrete LAN ingress interfaces for transparent interception:
+/// 1. Explicit non-empty `configured` list (sanitized).
+/// 2. `/sys/class/net/br-lan` if present on Linux.
+/// 3. `uci get network.lan.device` (falling back to `network.lan.ifname`) if `/sbin/uci` exists.
+/// 4. Fail-closed error so WAN/overlay traffic is never silently intercepted.
+pub fn resolve_lan_interfaces_for_host(configured: &[String]) -> anyhow::Result<Vec<String>> {
+    let has_nonempty_input = configured.iter().any(|s| !s.trim().is_empty());
+    let sanitized = sanitize_lan_interfaces(configured);
+    if !sanitized.is_empty() {
+        return Ok(sanitized);
+    }
+    if has_nonempty_input {
+        anyhow::bail!("router_lan_interfaces contains no valid Linux interface names");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let br_lan_exists = Path::new("/sys/class/net/br-lan").exists();
+        if br_lan_exists {
+            return resolve_lan_interfaces_with_probes(configured, true, None);
+        }
+        let uci_bin = Path::new("/sbin/uci");
+        let uci_output = if uci_bin.is_file() {
+            ["network.lan.device", "network.lan.ifname"]
+                .iter()
+                .find_map(|key| {
+                    let out = std::process::Command::new(uci_bin)
+                        .arg("get")
+                        .arg(key)
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    (!txt.is_empty()).then_some(txt)
+                })
+        } else {
+            None
+        };
+        resolve_lan_interfaces_with_probes(configured, false, uci_output.as_deref())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        resolve_lan_interfaces_with_probes(configured, false, None)
+    }
+}
+
+/// Validate an [`OpenWrtMixConfig`] before applying firewall rules.
+/// Fails closed if `lan_interfaces` is empty or unsupported IPv6 device CIDRs are present.
+pub fn validate_mix_config_for_apply(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
+    if sanitize_lan_interfaces(&cfg.lan_interfaces).is_empty() {
+        anyhow::bail!("{EMPTY_LAN_IFACES_ERROR}");
+    }
+    if !cfg.device_ipv6_cidrs.is_empty() {
+        anyhow::bail!(
+            "IPv6 router device CIDRs ({}) are not yet supported by IPv4 router firewall rules",
+            cfg.device_ipv6_cidrs.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn sanitize_macs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for item in raw {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let norm = s.replace('-', ":").to_ascii_lowercase();
+        let parts: Vec<&str> = norm.split(':').collect();
+        if parts.len() != 6
+            || !parts
+                .iter()
+                .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn sanitize_ipv4_cidrs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::new();
+    for item in raw {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let norm = if let Some((ip_s, pfx_s)) = s.split_once('/') {
+            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            let Ok(pfx) = pfx_s.parse::<u8>() else {
+                continue;
+            };
+            if pfx > 32 {
+                continue;
+            }
+            format!("{ip}/{pfx}")
+        } else {
+            let Ok(ip) = s.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            format!("{ip}/32")
+        };
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn emit_nft_nat_payload(
+    s: &mut String,
+    cfg: &OpenWrtMixConfig,
+    has_cn_set: bool,
+    indent: &str,
+) {
+    // Intercept LAN DNS (:53) BEFORE `fib daddr type local return` so queries directed
+    // to the router's own LAN IP are served by Mihomo/LocalDnsServer without looping
+    // (`SO_MARK 0x1ed8`, `lo`, `127.0.0.0/8`, DHCP, SSH, and client policy ran earlier).
+    if cfg.dns_hijack {
+        let _ = writeln!(s, "{indent}udp dport 53 redirect to :{}", cfg.dns_port);
+        let _ = writeln!(s, "{indent}tcp dport 53 redirect to :{}", cfg.dns_port);
+    }
+    let _ = writeln!(s, "{indent}fib daddr type local return");
+    for cidr in HARD_BYPASS_CIDRS {
+        let _ = writeln!(s, "{indent}ip daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V4(v4) = ip {
+            let _ = writeln!(s, "{indent}ip daddr {v4}/32 return");
+        }
+    }
+    if has_cn_set {
+        let _ = writeln!(s, "{indent}ip daddr @mh_cn_ip return");
+    }
+    let _ = writeln!(
+        s,
+        "{indent}meta l4proto tcp redirect to :{}",
+        cfg.tcp_redirect_port
+    );
+}
+
+fn emit_nft_mangle_payload(
+    s: &mut String,
+    cfg: &OpenWrtMixConfig,
+    has_cn_set: bool,
+    indent: &str,
+) {
+    let _ = writeln!(s, "{indent}fib daddr type local return");
+    let _ = writeln!(s, "{indent}udp dport 53 return");
+    for cidr in HARD_BYPASS_CIDRS {
+        let _ = writeln!(s, "{indent}ip daddr {cidr} return");
+    }
+    for ip in &cfg.bypass_ips {
+        if let IpAddr::V4(v4) = ip {
+            let _ = writeln!(s, "{indent}ip daddr {v4}/32 return");
+        }
+    }
+    if has_cn_set {
+        let _ = writeln!(s, "{indent}ip daddr @mh_cn_ip return");
+    }
+    let _ = writeln!(
+        s,
+        "{indent}meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set 0x{TPROXY_FWMARK:x}",
+        cfg.udp_tproxy_port
+    );
+}
+
+fn format_nft_iifname_set(ifaces: &[String]) -> String {
+    let mut buf = String::from("{ ");
+    for (idx, iface) in ifaces.iter().enumerate() {
+        if idx > 0 {
+            buf.push_str(", ");
+        }
+        let _ = write!(buf, "\"{iface}\"");
+    }
+    buf.push_str(" }");
+    buf
+}
+
+/// Render an atomic `fw4`/`nftables` ruleset for OpenWrt `router_mix` validation
+/// (`nft -c -f <staged.nft>`) and native `nft -f` application.
 ///
 /// Safety invariants:
-/// - Installs `SO_MARK 0x1ed8` loop-prevention, loopback/RFC1918/LAN/overlay (`100.64.0.0/10`),
-///   DHCP (UDP 67/68), and SSH (`tcp dport 22`) management exemptions FIRST.
+/// - Canonical atomic table replacement header (`add table ip mh_vpn_mix` +
+///   `delete table ip mh_vpn_mix` + `table ip mh_vpn_mix { ... }`) so reloads drop and recreate
+///   all named sets (`mh_dev_mac`, `mh_dev_ipv4`, `mh_cn_ip`) and chains cleanly with zero stale
+///   members across policy transitions or rollbacks.
+/// - Installs `SO_MARK 0x1ed8` loop-prevention, `lo`/`127.0.0.0/8`, mandatory `lan_interfaces`
+///   scoping (empty `lan_interfaces` fails closed by immediately `return`ing and intercepting
+///   ZERO interfaces), DHCP (UDP 67/68), SSH (`tcp dport 22`), and LAN client policy (`All` /
+///   `Bypass` / `ProxyOnly`) FIRST.
+/// - When `ProxyOnly` has empty MACs and empty CIDRs, immediately `return`s (proxies ZERO
+///   clients, never silently expanding to all clients).
+/// - When `cfg.dns_hijack` is `true`, redirects LAN `:53` BEFORE `fib daddr type local return`
+///   so router-LAN-IP DNS queries are intercepted safely; when `false`, omits `:53` redirect.
+/// - Only emits `prerouting_mangle` UDP TPROXY rules when `cfg.udp_tproxy_enabled` is `true`.
 /// - Deliberately EXCLUDES Fake-IP `198.18.0.0/15` from bypass so Fake-IP flows intercept cleanly.
 pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
+    let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
+    let macs = sanitize_macs(&cfg.device_macs);
+    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let no_lan_ifaces = lan_ifaces.is_empty();
+    let empty_proxy_only =
+        cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
+    let intercept_disabled = no_lan_ifaces || empty_proxy_only;
+    let needs_device_sets = !intercept_disabled
+        && matches!(cfg.device_policy, LanDevicePolicy::Bypass | LanDevicePolicy::ProxyOnly)
+        && (!macs.is_empty() || !cidrs.is_empty());
+    let has_cn_set = !intercept_disabled && cfg.cn_bypass && cn_ipv4_cidrs().next().is_some();
+
     let mut s = String::with_capacity(4096);
-    let _ = writeln!(s, "# MeshHarbor Smart VPN Router Mix nftables ruleset (fw4 preflight)");
+    let _ = writeln!(s, "# MeshHarbor Smart VPN Router Mix nftables ruleset (fw4)");
+    let _ = writeln!(s, "add table ip {NFT_TABLE_NAME}");
+    let _ = writeln!(s, "delete table ip {NFT_TABLE_NAME}");
     let _ = writeln!(s, "table ip {NFT_TABLE_NAME} {{");
 
-    if cfg.cn_bypass {
-        let mut cidrs = cn_ipv4_cidrs().peekable();
-        if cidrs.peek().is_some() {
-            let _ = writeln!(s, "    set mh_cn_ip {{");
-            let _ = writeln!(s, "        type ipv4_addr");
-            let _ = writeln!(s, "        flags interval");
-            let _ = writeln!(s, "        auto-merge");
-            let _ = write!(s, "        elements = {{ ");
-            let mut first = true;
-            for (net, prefix) in cidrs {
-                if !first {
-                    let _ = write!(s, ", ");
-                }
-                let _ = write!(s, "{net}/{prefix}");
-                first = false;
+    if has_cn_set {
+        let _ = writeln!(s, "    set mh_cn_ip {{");
+        let _ = writeln!(s, "        type ipv4_addr");
+        let _ = writeln!(s, "        flags interval");
+        let _ = writeln!(s, "        auto-merge");
+        let _ = write!(s, "        elements = {{ ");
+        let mut first = true;
+        for (net, prefix) in cn_ipv4_cidrs() {
+            if !first {
+                let _ = write!(s, ", ");
             }
-            let _ = writeln!(s, " }}");
+            let _ = write!(s, "{net}/{prefix}");
+            first = false;
+        }
+        let _ = writeln!(s, " }}");
+        let _ = writeln!(s, "    }}");
+    }
+
+    if needs_device_sets && !macs.is_empty() {
+        let _ = writeln!(s, "    set mh_dev_mac {{");
+        let _ = writeln!(s, "        type ether_addr");
+        let _ = writeln!(s, "        elements = {{ {} }}", macs.join(", "));
+        let _ = writeln!(s, "    }}");
+    }
+    if needs_device_sets && !cidrs.is_empty() {
+        let _ = writeln!(s, "    set mh_dev_ipv4 {{");
+        let _ = writeln!(s, "        type ipv4_addr");
+        let _ = writeln!(s, "        flags interval");
+        let _ = writeln!(s, "        auto-merge");
+        let _ = writeln!(s, "        elements = {{ {} }}", cidrs.join(", "));
+        let _ = writeln!(s, "    }}");
+    }
+
+    // Sub-chains for ProxyOnly OR semantics across MAC + IPv4 CIDR
+    if cfg.device_policy == LanDevicePolicy::ProxyOnly && !intercept_disabled {
+        let _ = writeln!(s, "    chain prerouting_nat_apply {{");
+        emit_nft_nat_payload(&mut s, cfg, has_cn_set, "        ");
+        let _ = writeln!(s, "    }}");
+        if cfg.udp_tproxy_enabled {
+            let _ = writeln!(s, "    chain prerouting_mangle_apply {{");
+            emit_nft_mangle_payload(&mut s, cfg, has_cn_set, "        ");
             let _ = writeln!(s, "    }}");
         }
     }
@@ -85,50 +493,230 @@ pub fn render_nftables_rules(cfg: &OpenWrtMixConfig) -> String {
     let _ = writeln!(s, "    chain prerouting_nat {{");
     let _ = writeln!(s, "        type nat hook prerouting priority dstnat; policy accept;");
     let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
-    let _ = writeln!(s, "        fib daddr type local return");
-    let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
-    let _ = writeln!(s, "        tcp dport 22 return");
-    let _ = writeln!(s, "        udp dport 53 redirect to :{}", cfg.dns_port);
-    let _ = writeln!(s, "        tcp dport 53 redirect to :{}", cfg.dns_port);
-    for cidr in HARD_BYPASS_CIDRS {
-        let _ = writeln!(s, "        ip daddr {cidr} return");
-    }
-    for ip in &cfg.bypass_ips {
-        if let IpAddr::V4(v4) = ip {
-            let _ = writeln!(s, "        ip daddr {v4}/32 return");
+    let _ = writeln!(s, "        iifname \"lo\" return");
+    let _ = writeln!(s, "        ip daddr 127.0.0.0/8 return");
+    if no_lan_ifaces {
+        let _ = writeln!(
+            s,
+            "        # lan_interfaces is empty: fail-closed (intercept zero interfaces)"
+        );
+        let _ = writeln!(s, "        return");
+    } else {
+        let _ = writeln!(
+            s,
+            "        iifname != {} return",
+            format_nft_iifname_set(&lan_ifaces)
+        );
+        let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
+        let _ = writeln!(s, "        tcp dport 22 return");
+        match cfg.device_policy {
+            LanDevicePolicy::All => {
+                emit_nft_nat_payload(&mut s, cfg, has_cn_set, "        ");
+            }
+            LanDevicePolicy::Bypass => {
+                if !macs.is_empty() {
+                    let _ = writeln!(s, "        ether saddr @mh_dev_mac return");
+                }
+                if !cidrs.is_empty() {
+                    let _ = writeln!(s, "        ip saddr @mh_dev_ipv4 return");
+                }
+                emit_nft_nat_payload(&mut s, cfg, has_cn_set, "        ");
+            }
+            LanDevicePolicy::ProxyOnly => {
+                if empty_proxy_only {
+                    let _ = writeln!(
+                        s,
+                        "        # ProxyOnly allowlist is empty: proxy zero clients"
+                    );
+                    let _ = writeln!(s, "        return");
+                } else {
+                    if !macs.is_empty() {
+                        let _ =
+                            writeln!(s, "        ether saddr @mh_dev_mac goto prerouting_nat_apply");
+                    }
+                    if !cidrs.is_empty() {
+                        let _ =
+                            writeln!(s, "        ip saddr @mh_dev_ipv4 goto prerouting_nat_apply");
+                    }
+                    let _ = writeln!(s, "        return");
+                }
+            }
         }
     }
-    if cfg.cn_bypass && cn_ipv4_cidrs().next().is_some() {
-        let _ = writeln!(s, "        ip daddr @mh_cn_ip return");
-    }
-    let _ = writeln!(s, "        meta l4proto tcp redirect to :{}", cfg.tcp_redirect_port);
     let _ = writeln!(s, "    }}");
 
-    // 2. MANGLE PREROUTING (UDP TPROXY)
-    let _ = writeln!(s, "    chain prerouting_mangle {{");
-    let _ = writeln!(s, "        type filter hook prerouting priority mangle; policy accept;");
-    let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
-    let _ = writeln!(s, "        fib daddr type local return");
-    let _ = writeln!(s, "        udp dport 53 return");
-    let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
-    for cidr in HARD_BYPASS_CIDRS {
-        let _ = writeln!(s, "        ip daddr {cidr} return");
-    }
-    for ip in &cfg.bypass_ips {
-        if let IpAddr::V4(v4) = ip {
-            let _ = writeln!(s, "        ip daddr {v4}/32 return");
+    // 2. MANGLE PREROUTING (UDP TPROXY) — ONLY emitted when udp_tproxy_enabled is true!
+    if cfg.udp_tproxy_enabled {
+        let _ = writeln!(s, "    chain prerouting_mangle {{");
+        let _ = writeln!(s, "        type filter hook prerouting priority mangle; policy accept;");
+        let _ = writeln!(s, "        meta mark 0x{BYPASS_SO_MARK:x} return");
+        let _ = writeln!(s, "        iifname \"lo\" return");
+        let _ = writeln!(s, "        ip daddr 127.0.0.0/8 return");
+        if no_lan_ifaces {
+            let _ = writeln!(
+                s,
+                "        # lan_interfaces is empty: fail-closed (intercept zero interfaces)"
+            );
+            let _ = writeln!(s, "        return");
+        } else {
+            let _ = writeln!(
+                s,
+                "        iifname != {} return",
+                format_nft_iifname_set(&lan_ifaces)
+            );
+            let _ = writeln!(s, "        udp sport {{ 67, 68 }} udp dport {{ 67, 68 }} return");
+            match cfg.device_policy {
+                LanDevicePolicy::All => {
+                    emit_nft_mangle_payload(&mut s, cfg, has_cn_set, "        ");
+                }
+                LanDevicePolicy::Bypass => {
+                    if !macs.is_empty() {
+                        let _ = writeln!(s, "        ether saddr @mh_dev_mac return");
+                    }
+                    if !cidrs.is_empty() {
+                        let _ = writeln!(s, "        ip saddr @mh_dev_ipv4 return");
+                    }
+                    emit_nft_mangle_payload(&mut s, cfg, has_cn_set, "        ");
+                }
+                LanDevicePolicy::ProxyOnly => {
+                    if empty_proxy_only {
+                        let _ = writeln!(
+                            s,
+                            "        # ProxyOnly allowlist is empty: proxy zero clients"
+                        );
+                        let _ = writeln!(s, "        return");
+                    } else {
+                        if !macs.is_empty() {
+                            let _ = writeln!(
+                                s,
+                                "        ether saddr @mh_dev_mac goto prerouting_mangle_apply"
+                            );
+                        }
+                        if !cidrs.is_empty() {
+                            let _ = writeln!(
+                                s,
+                                "        ip saddr @mh_dev_ipv4 goto prerouting_mangle_apply"
+                            );
+                        }
+                        let _ = writeln!(s, "        return");
+                    }
+                }
+            }
         }
+        let _ = writeln!(s, "    }}");
     }
-    if cfg.cn_bypass && cn_ipv4_cidrs().next().is_some() {
-        let _ = writeln!(s, "        ip daddr @mh_cn_ip return");
-    }
+
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Render a lock-serialized POSIX `/bin/sh` reconciler for OpenWrt `fw4` native `nftables`.
+pub fn render_nftables_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
+    let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
+    let macs = sanitize_macs(&cfg.device_macs);
+    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let empty_proxy_only =
+        cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
+    let install_udp_policy_route =
+        cfg.udp_tproxy_enabled && !lan_ifaces.is_empty() && !empty_proxy_only;
+    let nft_rules = render_nftables_rules(cfg);
+
+    let mut s = String::with_capacity(nft_rules.len() + 2048);
+    let _ = writeln!(s, "#!/bin/sh");
     let _ = writeln!(
         s,
-        "        meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set 0x{TPROXY_FWMARK:x}",
-        cfg.udp_tproxy_port
+        "# MeshHarbor Smart VPN Router Mix nftables reconciler (fw4, idempotent, lock-serialized)."
     );
-    let _ = writeln!(s, "    }}");
-    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "set -eu");
+    let _ = writeln!(s, "CLEANUP=\"{CLEANUP_SCRIPT_PATH}\"");
+    let _ = writeln!(s, "RECONCILE=\"{RECONCILE_SCRIPT_PATH}\"");
+    let _ = writeln!(s, "LOCK_DIR=\"{FIREWALL_LOCK_DIR}\"");
+
+    if cfg.availability_first {
+        let _ = writeln!(
+            s,
+            "if ! pidof meshharbord >/dev/null 2>&1; then\n    if [ -x \"$CLEANUP\" ]; then\n        \"$CLEANUP\"\n        exit $?\n    fi\n    exit 0\nfi"
+        );
+    }
+
+    let _ = writeln!(
+        s,
+        "command -v nft >/dev/null 2>&1 || {{ echo 'nft not found' >&2; exit 1; }}"
+    );
+    if install_udp_policy_route {
+        let _ = writeln!(
+            s,
+            "command -v ip >/dev/null 2>&1 || {{ echo 'ip not found' >&2; exit 1; }}"
+        );
+    }
+
+    let _ = writeln!(
+        s,
+        r#"mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+LOCK_HELD=0
+_i=0
+while [ "$_i" -lt 40 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+        LOCK_HELD=1
+        break
+    fi
+    if [ -f "$LOCK_DIR/pid" ]; then
+        _holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            continue
+        fi
+    fi
+    sleep 1 2>/dev/null || true
+    _i=$((_i + 1))
+done
+if [ "$LOCK_HELD" -ne 1 ]; then
+    echo "meshharbor reconcile: timed out waiting for firewall lock $LOCK_DIR" >&2
+    exit 1
+fi
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+if [ ! -e "$RECONCILE" ]; then
+    exit 0
+fi"#
+    );
+
+    // Apply atomic nftables ruleset
+    let _ = writeln!(s, "nft -f - <<'MH_NFT_EOF'");
+    s.push_str(&nft_rules);
+    if !nft_rules.ends_with('\n') {
+        s.push('\n');
+    }
+    let _ = writeln!(s, "MH_NFT_EOF");
+
+    // Policy routing table 100 ONLY when UDP TPROXY is active
+    if install_udp_policy_route {
+        let _ = writeln!(
+            s,
+            "ip rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "ip rule add fwmark 0x{TPROXY_FWMARK:x} lookup {TPROXY_ROUTE_TABLE}"
+        );
+        let _ = writeln!(
+            s,
+            "ip route replace local 0.0.0.0/0 dev lo table {TPROXY_ROUTE_TABLE}"
+        );
+    } else {
+        let _ = writeln!(s, "if command -v ip >/dev/null 2>&1; then");
+        let _ = writeln!(
+            s,
+            "    ip rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "    ip route flush table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(s, "fi");
+    }
+
+    let _ = writeln!(s, "exit 0");
     s
 }
 
@@ -169,7 +757,13 @@ pub fn preflight_validate_nftables_with_bin(
         .arg("-f")
         .arg(&staged_path)
         .output()
-        .with_context(|| format!("execute {} -c -f {}", nft_bin.display(), staged_path.display()))?;
+        .with_context(|| {
+            format!(
+                "execute {} -c -f {}",
+                nft_bin.display(),
+                staged_path.display()
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -193,11 +787,7 @@ pub fn preflight_validate_nftables_rules(
     cfg: &OpenWrtMixConfig,
     stage_dir: &Path,
 ) -> anyhow::Result<NftPreflightOutcome> {
-    let nft_bin = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]
-        .iter()
-        .map(Path::new)
-        .find(|p| p.is_file());
-    let Some(bin) = nft_bin else {
+    let Some(bin) = find_nft_binary() else {
         return Ok(NftPreflightOutcome::SkippedNoNftBinary);
     };
     let script = render_nftables_rules(cfg);
@@ -239,6 +829,15 @@ pub struct OpenWrtMixConfig {
     pub cn_bypass: bool,
     pub availability_first: bool,
     pub bypass_ips: Vec<IpAddr>,
+    pub lan_interfaces: Vec<String>,
+    pub device_policy: LanDevicePolicy,
+    pub device_macs: Vec<String>,
+    pub device_ipv4_cidrs: Vec<String>,
+    pub device_ipv6_cidrs: Vec<String>,
+    pub dns_hijack: bool,
+    pub udp_tproxy_enabled: bool,
+    pub strict_udp: bool,
+    pub backend: FirewallBackend,
 }
 
 impl Default for OpenWrtMixConfig {
@@ -250,15 +849,26 @@ impl Default for OpenWrtMixConfig {
             cn_bypass: true,
             availability_first: true,
             bypass_ips: Vec::new(),
+            lan_interfaces: Vec::new(),
+            device_policy: LanDevicePolicy::All,
+            device_macs: Vec::new(),
+            device_ipv4_cidrs: Vec::new(),
+            device_ipv6_cidrs: Vec::new(),
+            dns_hijack: true,
+            udp_tproxy_enabled: true,
+            strict_udp: false,
+            backend: FirewallBackend::Auto,
         }
     }
 }
 
-/// Detect whether this host is an OpenWrt router environment.
+/// Detect whether this host is an OpenWrt router environment (`fw3` or `fw4`).
 pub fn is_openwrt_host() -> bool {
     #[cfg(target_os = "linux")]
     {
-        Path::new("/etc/openwrt_release").exists() || Path::new("/sbin/fw3").exists()
+        Path::new("/etc/openwrt_release").exists()
+            || Path::new("/sbin/fw3").exists()
+            || Path::new("/sbin/fw4").exists()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -266,20 +876,22 @@ pub fn is_openwrt_host() -> bool {
     }
 }
 
-/// Render an idempotent POSIX `/bin/sh` cleanup script that flushes all
-/// `mh_vpn_*` iptables chains, policy routing rules, and `mh_cn_ip` ipset so
-/// household LAN Internet recovers immediately.
+/// Render an idempotent POSIX `/bin/sh` cleanup script that removes BOTH `nftables`
+/// (`table ip mh_vpn_mix`) AND `iptables` (`mh_vpn_*` chains + `mh_vpn_*_apply` chains),
+/// policy routing rules (`table 100`), and `mh_cn_ip` ipset so household LAN Internet
+/// recovers immediately on either backend.
 ///
 /// Hardened for CodexAudit-4 `P0-3`:
-/// - Serializes against concurrent `fw3` reload / `gateway-reconcile.sh` via atomic lockdir.
+/// - Serializes against concurrent `fw3`/`fw4` reload / `gateway-reconcile.sh` via atomic lockdir.
 /// - Distinguishes already-absent (`ENOENT` / no chain / bad rule) from operational errors.
 /// - Retries transient lock/busy failures instead of treating failure as success.
-/// - Verifies postcondition absence of all `mh_vpn_*` jumps/chains and fwmark rules
+/// - Handles interface-scoped (`-i <iface>`) PREROUTING jumps as well as bare jumps.
+/// - Verifies postcondition absence of nft table, all `mh_vpn_*` jumps/chains, and fwmark rules
 ///   before exiting `0` (so recovery scripts are NEVER deleted after partial cleanup!).
 pub fn render_cleanup_script() -> String {
     format!(
         r#"#!/bin/sh
-# MeshHarbor Smart VPN Router Mix firewall cleanup (idempotent, postcondition-verified).
+# MeshHarbor Smart VPN Router Mix firewall cleanup (dual nftables + iptables, postcondition-verified).
 set -u
 LOCK_DIR="{lock_dir}"
 mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
@@ -342,10 +954,27 @@ run_cmd_retry() {{
     return 1
 }}
 
+if command -v nft >/dev/null 2>&1; then
+    if nft list table ip {nft_table} >/dev/null 2>&1; then
+        run_cmd_retry nft delete table ip {nft_table}; [ $? -eq 1 ] && RC=1
+    fi
+    if nft list table ip {nft_table} >/dev/null 2>&1; then
+        RC=1
+    fi
+fi
+
 if command -v iptables >/dev/null 2>&1; then
     _del_jump_all() {{
         _tbl="$1"
         _chn="$2"
+        _rules=$(iptables -t "$_tbl" -S PREROUTING 2>/dev/null | grep -E " -j ${{_chn}}(\$|[[:space:]])" || true)
+        if [ -n "$_rules" ]; then
+            printf '%s\n' "$_rules" | while IFS= read -r _rule; do
+                _del=$(printf '%s' "$_rule" | sed 's/^-A /-D /')
+                # shellcheck disable=SC2086
+                iptables -t "$_tbl" $_del 2>/dev/null || true
+            done
+        fi
         _n=0
         while [ "$_n" -lt 16 ]; do
             run_cmd_retry iptables -t "$_tbl" -D PREROUTING -j "$_chn"
@@ -367,18 +996,29 @@ if command -v iptables >/dev/null 2>&1; then
 
     run_cmd_retry iptables -t nat -F mh_vpn_tcp; [ $? -eq 1 ] && RC=1
     run_cmd_retry iptables -t nat -X mh_vpn_tcp; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -F mh_vpn_tcp_apply; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -X mh_vpn_tcp_apply; [ $? -eq 1 ] && RC=1
     run_cmd_retry iptables -t nat -F mh_vpn_dns; [ $? -eq 1 ] && RC=1
     run_cmd_retry iptables -t nat -X mh_vpn_dns; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -F mh_vpn_dns_apply; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t nat -X mh_vpn_dns_apply; [ $? -eq 1 ] && RC=1
     run_cmd_retry iptables -t mangle -F mh_vpn_udp; [ $? -eq 1 ] && RC=1
     run_cmd_retry iptables -t mangle -X mh_vpn_udp; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t mangle -F mh_vpn_udp_apply; [ $? -eq 1 ] && RC=1
+    run_cmd_retry iptables -t mangle -X mh_vpn_udp_apply; [ $? -eq 1 ] && RC=1
 
     # Postcondition verification: none of our jumps or chains may remain installed.
+    if iptables -t nat -S PREROUTING 2>/dev/null | grep -qE ' -j mh_vpn_(tcp|dns)($|[[:space:]])'; then RC=1; fi
+    if iptables -t mangle -S PREROUTING 2>/dev/null | grep -qE ' -j mh_vpn_udp($|[[:space:]])'; then RC=1; fi
     if iptables -t nat -C PREROUTING -j mh_vpn_tcp 2>/dev/null; then RC=1; fi
     if iptables -t nat -C PREROUTING -j mh_vpn_dns 2>/dev/null; then RC=1; fi
     if iptables -t mangle -C PREROUTING -j mh_vpn_udp 2>/dev/null; then RC=1; fi
     if iptables -t nat -S mh_vpn_tcp >/dev/null 2>&1; then RC=1; fi
     if iptables -t nat -S mh_vpn_dns >/dev/null 2>&1; then RC=1; fi
     if iptables -t mangle -S mh_vpn_udp >/dev/null 2>&1; then RC=1; fi
+    if iptables -t nat -S mh_vpn_tcp_apply >/dev/null 2>&1; then RC=1; fi
+    if iptables -t nat -S mh_vpn_dns_apply >/dev/null 2>&1; then RC=1; fi
+    if iptables -t mangle -S mh_vpn_udp_apply >/dev/null 2>&1; then RC=1; fi
 fi
 
 if command -v ip >/dev/null 2>&1; then
@@ -411,19 +1051,111 @@ fi
 exit "$RC"
 "#,
         lock_dir = FIREWALL_LOCK_DIR,
+        nft_table = NFT_TABLE_NAME,
         fwmark = TPROXY_FWMARK,
         table = TPROXY_ROUTE_TABLE,
     )
 }
 
-/// Render an idempotent POSIX `/bin/sh` reconcile script written to
+fn emit_iptables_prerouting_jumps(
+    s: &mut String,
+    table: &str,
+    chain: &str,
+    lan_ifaces: &[String],
+    insert_first: bool,
+) {
+    let _ = writeln!(s, "_flush_jumps {table} {chain}");
+    if lan_ifaces.is_empty() {
+        let _ = writeln!(
+            s,
+            "# lan_interfaces is empty: fail-closed (intercept zero interfaces)"
+        );
+        return;
+    }
+    for iface in lan_ifaces {
+        if insert_first {
+            let _ = writeln!(
+                s,
+                "iptables -t {table} -C PREROUTING -i {iface} -j {chain} 2>/dev/null || iptables -t {table} -I PREROUTING 1 -i {iface} -j {chain}"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "iptables -t {table} -C PREROUTING -i {iface} -j {chain} 2>/dev/null || iptables -t {table} -A PREROUTING -i {iface} -j {chain}"
+            );
+        }
+    }
+}
+
+fn emit_iptables_device_filter(
+    s: &mut String,
+    table: &str,
+    chain: &str,
+    apply_chain: &str,
+    policy: LanDevicePolicy,
+    macs: &[String],
+    cidrs: &[String],
+) -> bool {
+    match policy {
+        LanDevicePolicy::All => true,
+        LanDevicePolicy::Bypass => {
+            for mac in macs {
+                let _ = writeln!(
+                    s,
+                    "iptables -t {table} -A {chain} -m mac --mac-source {mac} -j RETURN"
+                );
+            }
+            for cidr in cidrs {
+                let _ = writeln!(s, "iptables -t {table} -A {chain} -s {cidr} -j RETURN");
+            }
+            true
+        }
+        LanDevicePolicy::ProxyOnly => {
+            if macs.is_empty() && cidrs.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "# ProxyOnly allowlist is empty: proxy zero clients"
+                );
+                let _ = writeln!(s, "iptables -t {table} -A {chain} -j RETURN");
+                false
+            } else {
+                for mac in macs {
+                    let _ = writeln!(
+                        s,
+                        "iptables -t {table} -A {chain} -m mac --mac-source {mac} -g {apply_chain}"
+                    );
+                }
+                for cidr in cidrs {
+                    let _ = writeln!(
+                        s,
+                        "iptables -t {table} -A {chain} -s {cidr} -g {apply_chain}"
+                    );
+                }
+                let _ = writeln!(s, "iptables -t {table} -A {chain} -j RETURN");
+                true
+            }
+        }
+    }
+}
+
+/// Render an idempotent POSIX `/bin/sh` iptables reconcile script written to
 /// `/tmp/meshharbor/gateway-reconcile.sh` and re-invoked on OpenWrt `fw3` reloads.
 pub fn render_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
+    let lan_ifaces = sanitize_lan_interfaces(&cfg.lan_interfaces);
+    let macs = sanitize_macs(&cfg.device_macs);
+    let cidrs = sanitize_ipv4_cidrs(&cfg.device_ipv4_cidrs);
+    let no_lan_ifaces = lan_ifaces.is_empty();
+    let empty_proxy_only =
+        cfg.device_policy == LanDevicePolicy::ProxyOnly && macs.is_empty() && cidrs.is_empty();
+    let use_apply_subchain =
+        !no_lan_ifaces && cfg.device_policy == LanDevicePolicy::ProxyOnly && !empty_proxy_only;
+    let install_udp = cfg.udp_tproxy_enabled && !no_lan_ifaces && !empty_proxy_only;
+
     let mut s = String::with_capacity(8192);
     let _ = writeln!(s, "#!/bin/sh");
     let _ = writeln!(
         s,
-        "# MeshHarbor Smart VPN Router Mix firewall reconciler (idempotent, lock-serialized)."
+        "# MeshHarbor Smart VPN Router Mix iptables reconciler (fw3, idempotent, lock-serialized)."
     );
     let _ = writeln!(s, "set -eu");
     let _ = writeln!(s, "CLEANUP=\"{CLEANUP_SCRIPT_PATH}\"");
@@ -442,8 +1174,14 @@ pub fn render_reconcile_script(cfg: &OpenWrtMixConfig) -> String {
     // Fail explicitly if required firewall utilities are absent (P0-3).
     let _ = writeln!(
         s,
-        "command -v iptables >/dev/null 2>&1 || {{ echo 'iptables not found' >&2; exit 1; }}\ncommand -v ip >/dev/null 2>&1 || {{ echo 'ip not found' >&2; exit 1; }}"
+        "command -v iptables >/dev/null 2>&1 || {{ echo 'iptables not found' >&2; exit 1; }}"
     );
+    if install_udp {
+        let _ = writeln!(
+            s,
+            "command -v ip >/dev/null 2>&1 || {{ echo 'ip not found' >&2; exit 1; }}"
+        );
+    }
 
     // Serialize against concurrent teardown / fw3 reload via shared lockdir (P0-3).
     let _ = writeln!(
@@ -475,11 +1213,24 @@ trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
 # If teardown removed this script while we waited for the lock, exit cleanly without re-installing.
 if [ ! -e "$RECONCILE" ]; then
     exit 0
-fi"#
+fi
+
+_flush_jumps() {{
+    _tbl="$1"
+    _chn="$2"
+    _rules=$(iptables -t "$_tbl" -S PREROUTING 2>/dev/null | grep -E " -j ${{_chn}}(\$|[[:space:]])" || true)
+    if [ -n "$_rules" ]; then
+        printf '%s\n' "$_rules" | while IFS= read -r _rule; do
+            _del=$(printf '%s' "$_rule" | sed 's/^-A /-D /')
+            # shellcheck disable=SC2086
+            iptables -t "$_tbl" $_del 2>/dev/null || true
+        done
+    fi
+}}"#
     );
 
     // Optional ipset mh_cn_ip for fast CN bypass
-    if cfg.cn_bypass {
+    if cfg.cn_bypass && !no_lan_ifaces && !empty_proxy_only {
         let _ = writeln!(s, "HAS_CN_IPSET=0");
         let _ = writeln!(s, "if command -v ipset >/dev/null 2>&1; then");
         let _ = writeln!(
@@ -499,114 +1250,261 @@ fi"#
     // 1. TCP REDIRECT chain (nat/PREROUTING)
     let _ = writeln!(s, "iptables -t nat -N mh_vpn_tcp 2>/dev/null || true");
     let _ = writeln!(s, "iptables -t nat -F mh_vpn_tcp");
+    if use_apply_subchain {
+        let _ = writeln!(s, "iptables -t nat -N mh_vpn_tcp_apply 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -F mh_vpn_tcp_apply");
+    } else {
+        let _ = writeln!(s, "iptables -t nat -F mh_vpn_tcp_apply 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -X mh_vpn_tcp_apply 2>/dev/null || true");
+    }
     let _ = writeln!(
         s,
         "iptables -t nat -A mh_vpn_tcp -m mark --mark 0x{:x} -j RETURN",
         BYPASS_SO_MARK
     );
-    for cidr in HARD_BYPASS_CIDRS {
-        let _ = writeln!(s, "iptables -t nat -A mh_vpn_tcp -d {cidr} -j RETURN");
-    }
-    for ip in &cfg.bypass_ips {
-        if let IpAddr::V4(v4) = ip {
-            let _ = writeln!(s, "iptables -t nat -A mh_vpn_tcp -d {v4}/32 -j RETURN");
-        }
-    }
-    if cfg.cn_bypass {
+    let _ = writeln!(s, "iptables -t nat -A mh_vpn_tcp -i lo -j RETURN");
+    let _ = writeln!(
+        s,
+        "iptables -t nat -A mh_vpn_tcp -p udp --sport 67:68 --dport 67:68 -j RETURN"
+    );
+    let _ = writeln!(
+        s,
+        "iptables -t nat -A mh_vpn_tcp -p tcp --dport 22 -j RETURN"
+    );
+    if no_lan_ifaces {
         let _ = writeln!(
             s,
-            "if [ \"$HAS_CN_IPSET\" = 1 ]; then\n    iptables -t nat -A mh_vpn_tcp -m set --match-set mh_cn_ip dst -j RETURN\nfi"
+            "# lan_interfaces is empty: fail-closed (intercept zero interfaces)"
         );
-    }
-    let _ = writeln!(
-        s,
-        "iptables -t nat -A mh_vpn_tcp -p tcp -j REDIRECT --to-ports {}",
-        cfg.tcp_redirect_port
-    );
-    let _ = writeln!(
-        s,
-        "iptables -t nat -C PREROUTING -j mh_vpn_tcp 2>/dev/null || iptables -t nat -A PREROUTING -j mh_vpn_tcp"
-    );
-
-    // 2. UDP TPROXY chain (mangle/PREROUTING) + policy routing table 100
-    let _ = writeln!(
-        s,
-        "ip rule del fwmark 0x{:x} table {} 2>/dev/null || true",
-        TPROXY_FWMARK, TPROXY_ROUTE_TABLE
-    );
-    let _ = writeln!(
-        s,
-        "ip rule add fwmark 0x{:x} lookup {}",
-        TPROXY_FWMARK, TPROXY_ROUTE_TABLE
-    );
-    let _ = writeln!(
-        s,
-        "ip route replace local 0.0.0.0/0 dev lo table {}",
-        TPROXY_ROUTE_TABLE
-    );
-    let _ = writeln!(s, "iptables -t mangle -N mh_vpn_udp 2>/dev/null || true");
-    let _ = writeln!(s, "iptables -t mangle -F mh_vpn_udp");
-    let _ = writeln!(
-        s,
-        "iptables -t mangle -A mh_vpn_udp -m mark --mark 0x{:x} -j RETURN",
-        BYPASS_SO_MARK
-    );
-    // Non-local DNS (:53) is handled by mh_vpn_dns; skip it in TPROXY UDP.
-    let _ = writeln!(
-        s,
-        "iptables -t mangle -A mh_vpn_udp -p udp --dport 53 -j RETURN"
-    );
-    for cidr in HARD_BYPASS_CIDRS {
-        let _ = writeln!(s, "iptables -t mangle -A mh_vpn_udp -d {cidr} -j RETURN");
-    }
-    for ip in &cfg.bypass_ips {
-        if let IpAddr::V4(v4) = ip {
-            let _ = writeln!(s, "iptables -t mangle -A mh_vpn_udp -d {v4}/32 -j RETURN");
+        let _ = writeln!(s, "iptables -t nat -A mh_vpn_tcp -j RETURN");
+    } else {
+        let emit_tcp_payload = emit_iptables_device_filter(
+            &mut s,
+            "nat",
+            "mh_vpn_tcp",
+            "mh_vpn_tcp_apply",
+            cfg.device_policy,
+            &macs,
+            &cidrs,
+        );
+        if emit_tcp_payload {
+            let tcp_target = if use_apply_subchain {
+                "mh_vpn_tcp_apply"
+            } else {
+                "mh_vpn_tcp"
+            };
+            let _ = writeln!(
+                s,
+                "iptables -t nat -A {tcp_target} -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null || true"
+            );
+            for cidr in HARD_BYPASS_CIDRS {
+                let _ = writeln!(s, "iptables -t nat -A {tcp_target} -d {cidr} -j RETURN");
+            }
+            for ip in &cfg.bypass_ips {
+                if let IpAddr::V4(v4) = ip {
+                    let _ = writeln!(s, "iptables -t nat -A {tcp_target} -d {v4}/32 -j RETURN");
+                }
+            }
+            if cfg.cn_bypass {
+                let _ = writeln!(
+                    s,
+                    "if [ \"$HAS_CN_IPSET\" = 1 ]; then\n    iptables -t nat -A {tcp_target} -m set --match-set mh_cn_ip dst -j RETURN\nfi"
+                );
+            }
+            let _ = writeln!(
+                s,
+                "iptables -t nat -A {tcp_target} -p tcp -j REDIRECT --to-ports {}",
+                cfg.tcp_redirect_port
+            );
         }
     }
-    if cfg.cn_bypass {
+    emit_iptables_prerouting_jumps(&mut s, "nat", "mh_vpn_tcp", &lan_ifaces, false);
+
+    // 2. UDP TPROXY chain (mangle/PREROUTING) + policy routing table 100 — ONLY when udp_tproxy_enabled!
+    if install_udp {
         let _ = writeln!(
             s,
-            "if [ \"$HAS_CN_IPSET\" = 1 ]; then\n    iptables -t mangle -A mh_vpn_udp -m set --match-set mh_cn_ip dst -j RETURN\nfi"
+            "ip rule del fwmark 0x{:x} table {} 2>/dev/null || true",
+            TPROXY_FWMARK, TPROXY_ROUTE_TABLE
         );
+        let _ = writeln!(
+            s,
+            "ip rule add fwmark 0x{:x} lookup {}",
+            TPROXY_FWMARK, TPROXY_ROUTE_TABLE
+        );
+        let _ = writeln!(
+            s,
+            "ip route replace local 0.0.0.0/0 dev lo table {}",
+            TPROXY_ROUTE_TABLE
+        );
+        let _ = writeln!(s, "iptables -t mangle -N mh_vpn_udp 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t mangle -F mh_vpn_udp");
+        if use_apply_subchain {
+            let _ = writeln!(
+                s,
+                "iptables -t mangle -N mh_vpn_udp_apply 2>/dev/null || true"
+            );
+            let _ = writeln!(s, "iptables -t mangle -F mh_vpn_udp_apply");
+        } else {
+            let _ = writeln!(
+                s,
+                "iptables -t mangle -F mh_vpn_udp_apply 2>/dev/null || true"
+            );
+            let _ = writeln!(
+                s,
+                "iptables -t mangle -X mh_vpn_udp_apply 2>/dev/null || true"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "iptables -t mangle -A mh_vpn_udp -m mark --mark 0x{:x} -j RETURN",
+            BYPASS_SO_MARK
+        );
+        let _ = writeln!(s, "iptables -t mangle -A mh_vpn_udp -i lo -j RETURN");
+        let _ = writeln!(
+            s,
+            "iptables -t mangle -A mh_vpn_udp -p udp --sport 67:68 --dport 67:68 -j RETURN"
+        );
+        // DNS (:53) is handled by mh_vpn_dns (or skipped when dns_hijack=false); never TPROXY UDP 53.
+        let _ = writeln!(
+            s,
+            "iptables -t mangle -A mh_vpn_udp -p udp --dport 53 -j RETURN"
+        );
+        let emit_udp_payload = emit_iptables_device_filter(
+            &mut s,
+            "mangle",
+            "mh_vpn_udp",
+            "mh_vpn_udp_apply",
+            cfg.device_policy,
+            &macs,
+            &cidrs,
+        );
+        if emit_udp_payload {
+            let udp_target = if use_apply_subchain {
+                "mh_vpn_udp_apply"
+            } else {
+                "mh_vpn_udp"
+            };
+            let _ = writeln!(
+                s,
+                "iptables -t mangle -A {udp_target} -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null || true"
+            );
+            for cidr in HARD_BYPASS_CIDRS {
+                let _ = writeln!(s, "iptables -t mangle -A {udp_target} -d {cidr} -j RETURN");
+            }
+            for ip in &cfg.bypass_ips {
+                if let IpAddr::V4(v4) = ip {
+                    let _ = writeln!(s, "iptables -t mangle -A {udp_target} -d {v4}/32 -j RETURN");
+                }
+            }
+            if cfg.cn_bypass {
+                let _ = writeln!(
+                    s,
+                    "if [ \"$HAS_CN_IPSET\" = 1 ]; then\n    iptables -t mangle -A {udp_target} -m set --match-set mh_cn_ip dst -j RETURN\nfi"
+                );
+            }
+            let _ = writeln!(
+                s,
+                "iptables -t mangle -A {udp_target} -p udp -j TPROXY --on-ip 127.0.0.1 --on-port {} --tproxy-mark 0x{:x}/0x{:x}",
+                cfg.udp_tproxy_port, TPROXY_FWMARK, TPROXY_FWMARK
+            );
+        }
+        emit_iptables_prerouting_jumps(&mut s, "mangle", "mh_vpn_udp", &lan_ifaces, false);
+    } else {
+        // UDP disabled or empty ProxyOnly: clean up any previously installed UDP chain/policy route
+        // without installing any UDP interception rules.
+        let _ = writeln!(s, "_flush_jumps mangle mh_vpn_udp");
+        let _ = writeln!(s, "iptables -t mangle -F mh_vpn_udp 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t mangle -X mh_vpn_udp 2>/dev/null || true");
+        let _ = writeln!(
+            s,
+            "iptables -t mangle -F mh_vpn_udp_apply 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "iptables -t mangle -X mh_vpn_udp_apply 2>/dev/null || true"
+        );
+        let _ = writeln!(s, "if command -v ip >/dev/null 2>&1; then");
+        let _ = writeln!(
+            s,
+            "    ip rule del fwmark 0x{TPROXY_FWMARK:x} table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(
+            s,
+            "    ip route flush table {TPROXY_ROUTE_TABLE} 2>/dev/null || true"
+        );
+        let _ = writeln!(s, "fi");
     }
-    let _ = writeln!(
-        s,
-        "iptables -t mangle -A mh_vpn_udp -p udp -j TPROXY --on-ip 127.0.0.1 --on-port {} --tproxy-mark 0x{:x}/0x{:x}",
-        cfg.udp_tproxy_port, TPROXY_FWMARK, TPROXY_FWMARK
-    );
-    let _ = writeln!(
-        s,
-        "iptables -t mangle -C PREROUTING -j mh_vpn_udp 2>/dev/null || iptables -t mangle -A PREROUTING -j mh_vpn_udp"
-    );
 
-    // 3. DNS hijack for non-local :53 -> :dns_port (preserves dnsmasq on router LAN IP)
-    let _ = writeln!(s, "iptables -t nat -N mh_vpn_dns 2>/dev/null || true");
-    let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns");
-    let _ = writeln!(
-        s,
-        "iptables -t nat -A mh_vpn_dns -m mark --mark 0x{:x} -j RETURN",
-        BYPASS_SO_MARK
-    );
-    let _ = writeln!(s, "iptables -t nat -A mh_vpn_dns -d 127.0.0.0/8 -j RETURN");
-    let _ = writeln!(
-        s,
-        "iptables -t nat -A mh_vpn_dns -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null || true"
-    );
-    let _ = writeln!(
-        s,
-        "iptables -t nat -A mh_vpn_dns -p udp --dport 53 -j REDIRECT --to-ports {}",
-        cfg.dns_port
-    );
-    let _ = writeln!(
-        s,
-        "iptables -t nat -A mh_vpn_dns -p tcp --dport 53 -j REDIRECT --to-ports {}",
-        cfg.dns_port
-    );
-    let _ = writeln!(
-        s,
-        "iptables -t nat -C PREROUTING -j mh_vpn_dns 2>/dev/null || iptables -t nat -I PREROUTING 1 -j mh_vpn_dns"
-    );
+    // 3. DNS hijack for LAN :53 -> :dns_port (including router LAN IP queries; omitted when dns_hijack=false)
+    if cfg.dns_hijack {
+        let _ = writeln!(s, "iptables -t nat -N mh_vpn_dns 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns");
+        if use_apply_subchain {
+            let _ = writeln!(s, "iptables -t nat -N mh_vpn_dns_apply 2>/dev/null || true");
+            let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns_apply");
+        } else {
+            let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns_apply 2>/dev/null || true");
+            let _ = writeln!(s, "iptables -t nat -X mh_vpn_dns_apply 2>/dev/null || true");
+        }
+        let _ = writeln!(
+            s,
+            "iptables -t nat -A mh_vpn_dns -m mark --mark 0x{:x} -j RETURN",
+            BYPASS_SO_MARK
+        );
+        let _ = writeln!(s, "iptables -t nat -A mh_vpn_dns -i lo -j RETURN");
+        let _ = writeln!(s, "iptables -t nat -A mh_vpn_dns -d 127.0.0.0/8 -j RETURN");
+        let _ = writeln!(
+            s,
+            "iptables -t nat -A mh_vpn_dns -p udp --sport 67:68 --dport 67:68 -j RETURN"
+        );
+        let _ = writeln!(
+            s,
+            "iptables -t nat -A mh_vpn_dns -p tcp --dport 22 -j RETURN"
+        );
+        if no_lan_ifaces {
+            let _ = writeln!(
+                s,
+                "# lan_interfaces is empty: fail-closed (intercept zero interfaces)"
+            );
+            let _ = writeln!(s, "iptables -t nat -A mh_vpn_dns -j RETURN");
+        } else {
+            let emit_dns_payload = emit_iptables_device_filter(
+                &mut s,
+                "nat",
+                "mh_vpn_dns",
+                "mh_vpn_dns_apply",
+                cfg.device_policy,
+                &macs,
+                &cidrs,
+            );
+            if emit_dns_payload {
+                let dns_target = if use_apply_subchain {
+                    "mh_vpn_dns_apply"
+                } else {
+                    "mh_vpn_dns"
+                };
+                let _ = writeln!(
+                    s,
+                    "iptables -t nat -A {dns_target} -p udp --dport 53 -j REDIRECT --to-ports {}",
+                    cfg.dns_port
+                );
+                let _ = writeln!(
+                    s,
+                    "iptables -t nat -A {dns_target} -p tcp --dport 53 -j REDIRECT --to-ports {}",
+                    cfg.dns_port
+                );
+            }
+        }
+        emit_iptables_prerouting_jumps(&mut s, "nat", "mh_vpn_dns", &lan_ifaces, true);
+    } else {
+        let _ = writeln!(s, "_flush_jumps nat mh_vpn_dns");
+        let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -X mh_vpn_dns 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -F mh_vpn_dns_apply 2>/dev/null || true");
+        let _ = writeln!(s, "iptables -t nat -X mh_vpn_dns_apply 2>/dev/null || true");
+    }
+
     let _ = writeln!(s, "exit 0");
     s
 }
@@ -628,9 +1526,33 @@ fn write_executable_script(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "vpn-client"))]
+fn write_atomic_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("create temp file {}", tmp.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("fsync temp file {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}", tmp.display(), path.display())
+    })?;
+    Ok(())
+}
+
 /// Synchronous crash-recovery hook called by [`crate::purge_exit_routes`].
 /// Executes `/tmp/meshharbor/gateway-cleanup.sh` if present so no stale `mh_vpn_*`
-/// iptables rules survive an unclean daemon exit; preserves scripts if cleanup fails (P0-3).
+/// nftables or iptables rules survive an unclean daemon exit; preserves scripts if cleanup fails (P0-3).
 pub fn purge_firewall_rules() {
     #[cfg(target_os = "linux")]
     {
@@ -643,6 +1565,7 @@ pub fn purge_firewall_rules() {
             if ok {
                 let _ = std::fs::remove_file(RECONCILE_SCRIPT_PATH);
                 let _ = std::fs::remove_file(CLEANUP_SCRIPT_PATH);
+                let _ = std::fs::remove_file(NFT_STAGED_PATH);
             }
         }
     }
@@ -651,22 +1574,39 @@ pub fn purge_firewall_rules() {
 /// Execute firewall script apply synchronously (MUST be called from `spawn_blocking`,
 /// NEVER while holding an async state mutex!).
 ///
-/// Preflight-validates rendered `nftables` rules (`nft -c -f`) whenever `nft` is installed
-/// on fw4-capable hosts BEFORE applying live firewall rules.
+/// Applies the EXACT resolved backend (`Nftables` via `nft -c -f` preflight + atomic `nft -f`,
+/// or `Iptables` via `render_reconcile_script`).
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
 pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
-    let stage_dir = Path::new(NFT_STAGED_PATH)
-        .parent()
-        .unwrap_or_else(|| Path::new("/tmp/meshharbor"));
-    if Path::new("/sbin/fw4").exists() {
-        preflight_validate_nftables_rules(cfg, stage_dir)?;
+    let mut effective_cfg = cfg.clone();
+    if sanitize_lan_interfaces(&effective_cfg.lan_interfaces).is_empty() {
+        effective_cfg.lan_interfaces =
+            resolve_lan_interfaces_for_host(&effective_cfg.lan_interfaces)?;
     }
-
+    validate_mix_config_for_apply(&effective_cfg)?;
+    let cfg = &effective_cfg;
+    let resolved = resolve_firewall_backend(cfg)?;
     let reconcile_path = Path::new(RECONCILE_SCRIPT_PATH);
     let cleanup_path = Path::new(CLEANUP_SCRIPT_PATH);
     let cleanup_script = render_cleanup_script();
-    let reconcile_script = render_reconcile_script(cfg);
     write_executable_script(cleanup_path, &cleanup_script)?;
+
+    let reconcile_script = match resolved {
+        FirewallBackend::Nftables => {
+            let nft_bin = find_nft_binary().ok_or_else(|| {
+                anyhow::anyhow!("nftables backend resolved but `nft` binary was not found")
+            })?;
+            let stage_dir = Path::new(NFT_STAGED_PATH)
+                .parent()
+                .unwrap_or_else(|| Path::new("/tmp/meshharbor"));
+            let nft_script = render_nftables_rules(cfg);
+            preflight_validate_nftables_with_bin(nft_bin, &nft_script, stage_dir)?;
+            write_atomic_file(Path::new(NFT_STAGED_PATH), &nft_script)?;
+            render_nftables_reconcile_script(cfg)
+        }
+        FirewallBackend::Iptables => render_reconcile_script(cfg),
+        FirewallBackend::Auto => unreachable!("resolve_firewall_backend always resolves backend"),
+    };
     write_executable_script(reconcile_path, &reconcile_script)?;
 
     let status = std::process::Command::new("/bin/sh")
@@ -675,11 +1615,15 @@ pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
     match status {
         Ok(st) if st.success() => {
             tracing::info!(
+                backend = resolved.as_str(),
                 tcp_port = cfg.tcp_redirect_port,
                 udp_port = cfg.udp_tproxy_port,
+                udp_tproxy_enabled = cfg.udp_tproxy_enabled,
                 dns_port = cfg.dns_port,
+                dns_hijack = cfg.dns_hijack,
                 cn_bypass = cfg.cn_bypass,
-                "openwrt_mix: applied transparent firewall chains"
+                device_policy = ?cfg.device_policy,
+                "openwrt_mix: applied transparent firewall rules"
             );
             Ok(())
         }
@@ -689,7 +1633,10 @@ pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
                     .arg(cleanup_path)
                     .status();
             }
-            anyhow::bail!("gateway-reconcile.sh exited with {st}")
+            anyhow::bail!(
+                "gateway-reconcile.sh ({}) exited with {st}",
+                resolved.as_str()
+            )
         }
         Err(e) => {
             if cfg.availability_first {
@@ -697,7 +1644,10 @@ pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
                     .arg(cleanup_path)
                     .status();
             }
-            Err(anyhow::anyhow!("failed to execute gateway-reconcile.sh: {e}"))
+            Err(anyhow::anyhow!(
+                "failed to execute gateway-reconcile.sh ({}): {e}",
+                resolved.as_str()
+            ))
         }
     }
 }
@@ -709,8 +1659,9 @@ pub fn apply_firewall_blocking(cfg: &OpenWrtMixConfig) -> anyhow::Result<()> {
 pub fn teardown_firewall_blocking() -> anyhow::Result<()> {
     let reconcile_path = Path::new(RECONCILE_SCRIPT_PATH);
     let cleanup_path = Path::new(CLEANUP_SCRIPT_PATH);
-    // Ensure a fresh postcondition-verified cleanup script exists even if only reconcile existed.
-    if !cleanup_path.is_file() && reconcile_path.is_file() {
+    let nft_staged_path = Path::new(NFT_STAGED_PATH);
+    // Ensure a fresh postcondition-verified cleanup script exists if any state artifact exists.
+    if !cleanup_path.is_file() && (reconcile_path.is_file() || nft_staged_path.is_file()) {
         let _ = write_executable_script(cleanup_path, &render_cleanup_script());
     }
     if cleanup_path.is_file() {
@@ -748,6 +1699,7 @@ pub fn teardown_firewall_blocking() -> anyhow::Result<()> {
     // Only remove recovery scripts AFTER postcondition-verified cleanup succeeded!
     let _ = std::fs::remove_file(reconcile_path);
     let _ = std::fs::remove_file(cleanup_path);
+    let _ = std::fs::remove_file(nft_staged_path);
     Ok(())
 }
 
@@ -790,7 +1742,7 @@ struct FirewallWorkerInner {
 }
 
 /// Serialized background firewall reconciler (`CodexDesign-4` P1.9 + `CodexAudit-4` P0-2):
-/// - Never runs blocking `iptables`/`ipset`/`ip` subprocesses while holding the async state mutex.
+/// - Never runs blocking `nft`/`iptables`/`ipset`/`ip` subprocesses while holding the async state mutex.
 /// - Tags every waiter with its requested target kind (`Apply` vs `Teardown`) so a `Teardown`
 ///   waiter is NEVER satisfied by a superseding `Apply` result!
 /// - Fences fire-and-forget topology refreshes against `lifecycle_epoch` and active teardowns.
@@ -961,6 +1913,22 @@ impl Drop for OpenWrtFirewallWorker {
     }
 }
 
+#[cfg(any(all(target_os = "linux", feature = "vpn-client"), test))]
+fn listener_health_matches(
+    ports_match: bool,
+    tcp_ok: bool,
+    udp_ok: bool,
+    udp_present: bool,
+    dns_ok: bool,
+    cfg: &OpenWrtMixConfig,
+) -> bool {
+    if cfg.strict_udp && cfg.udp_tproxy_enabled && !udp_ok {
+        return false;
+    }
+    let udp_alive = !udp_present || udp_ok;
+    ports_match && tcp_ok && udp_alive && dns_ok
+}
+
 /// Live OpenWrt / Linux Router `Mix` gateway async listeners (`REDIRECT` TCP, `TPROXY` UDP,
 /// and `LocalDnsServer`). Firewall subprocess execution is decoupled onto [`OpenWrtFirewallWorker`].
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
@@ -975,16 +1943,30 @@ pub struct OpenWrtMixController {
 
 #[cfg(all(target_os = "linux", feature = "vpn-client"))]
 impl OpenWrtMixController {
+    /// Report live transparent listener health as `(tcp_ok, udp_ok, dns_ok)`.
+    pub fn listener_health(&self) -> (bool, bool, bool) {
+        let tcp_ok = self.redirect_tcp.as_ref().is_some_and(|h| !h.is_finished());
+        let udp_ok = self.tproxy_udp.as_ref().is_some_and(|h| !h.is_finished());
+        let dns_ok = self.local_dns.as_ref().is_some_and(|h| !h.is_finished());
+        (tcp_ok, udp_ok, dns_ok)
+    }
+
     /// Returns `true` if the effective listener ports match `cfg` and all owned listeners are
     /// still alive, allowing unchanged reloads to preserve established LAN sessions (P1-4).
+    /// Under `strict_udp`, degraded startup without a healthy UDP TPROXY listener is rejected.
     pub fn matches_listener_ports(&self, cfg: &OpenWrtMixConfig) -> bool {
         let ports_match = self.tcp_redirect_port == cfg.tcp_redirect_port
             && self.udp_tproxy_port == cfg.udp_tproxy_port
             && self.dns_port == cfg.dns_port;
-        let tcp_alive = self.redirect_tcp.as_ref().is_some_and(|h| !h.is_finished());
-        let udp_alive = self.tproxy_udp.as_ref().is_none_or(|h| !h.is_finished());
-        let dns_alive = self.local_dns.as_ref().is_some_and(|h| !h.is_finished());
-        ports_match && tcp_alive && udp_alive && dns_alive
+        let (tcp_ok, udp_ok, dns_ok) = self.listener_health();
+        listener_health_matches(
+            ports_match,
+            tcp_ok,
+            udp_ok,
+            self.tproxy_udp.is_some(),
+            dns_ok,
+            cfg,
+        )
     }
 
     pub async fn start_listeners(
@@ -996,7 +1978,7 @@ impl OpenWrtMixController {
             LocalDnsServer,
             linux_transparent::{LinuxRedirectTcpServer, LinuxTproxyUdpServer},
         };
-        use std::net::{Ipv4Addr, SocketAddr};
+        use std::net::SocketAddr;
 
         let deps = engine.local_proxy_deps();
         let tcp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.tcp_redirect_port);
@@ -1006,12 +1988,22 @@ impl OpenWrtMixController {
         let redirect_tcp = LinuxRedirectTcpServer::start(tcp_addr, deps.clone())
             .await
             .context("start LinuxRedirectTcpServer")?;
-        let tproxy_udp = match LinuxTproxyUdpServer::start(udp_addr, deps).await {
-            Ok(h) => Some(h),
-            Err(e) => {
-                tracing::warn!(%e, "openwrt_mix: LinuxTproxyUdpServer unavailable (CAP_NET_ADMIN required?); continuing TCP+DNS");
-                None
+        let tproxy_udp = if cfg.udp_tproxy_enabled {
+            match LinuxTproxyUdpServer::start(udp_addr, deps).await {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    if cfg.strict_udp {
+                        redirect_tcp.stop_and_wait().await;
+                        return Err(
+                            anyhow::Error::from(e).context("strict_vpn requires UDP TPROXY listener")
+                        );
+                    }
+                    tracing::warn!(%e, "openwrt_mix: LinuxTproxyUdpServer unavailable (CAP_NET_ADMIN required?); continuing TCP+DNS without UDP TPROXY");
+                    None
+                }
             }
+        } else {
+            None
         };
         // Explicit rollback guard on partial startup failure so bound TCP/UDP listeners are
         // stopped & joined cleanly instead of leaking occupied ports (P1-3).
@@ -1055,8 +2047,32 @@ impl OpenWrtMixController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "vpn-client")]
-    use std::net::Ipv4Addr;
+
+    #[test]
+    fn lan_device_policy_parses_lossily() {
+        assert_eq!(LanDevicePolicy::from_str_lossy(""), LanDevicePolicy::All);
+        assert_eq!(LanDevicePolicy::from_str_lossy("all"), LanDevicePolicy::All);
+        assert_eq!(
+            LanDevicePolicy::from_str_lossy("BYPASS"),
+            LanDevicePolicy::Bypass
+        );
+        assert_eq!(
+            LanDevicePolicy::from_str_lossy("bypass_list"),
+            LanDevicePolicy::Bypass
+        );
+        assert_eq!(
+            LanDevicePolicy::from_str_lossy("proxy_only"),
+            LanDevicePolicy::ProxyOnly
+        );
+        assert_eq!(
+            LanDevicePolicy::from_str_lossy("allowlist"),
+            LanDevicePolicy::ProxyOnly
+        );
+        assert_eq!(
+            LanDevicePolicy::from_str_lossy("unknown"),
+            LanDevicePolicy::All
+        );
+    }
 
     #[test]
     fn reconcile_and_cleanup_scripts_contain_required_chains_and_safety_bypasses() {
@@ -1067,37 +2083,178 @@ mod tests {
             cn_bypass: true,
             availability_first: true,
             bypass_ips: vec!["203.0.113.10".parse().unwrap()],
+            lan_interfaces: vec!["br-lan".into()],
+            ..Default::default()
         };
         let rec = render_reconcile_script(&cfg);
         assert!(rec.contains("mh_vpn_tcp"));
         assert!(rec.contains("mh_vpn_udp"));
         assert!(rec.contains("mh_vpn_dns"));
         assert!(rec.contains("REDIRECT --to-ports 7892"));
-        assert!(rec.contains("TPROXY --on-ip 127.0.0.1 --on-port 7893 --tproxy-mark 0x1ed4/0x1ed4"));
+        assert!(rec.contains("REDIRECT --to-ports 1053"));
+        assert!(
+            rec.contains("TPROXY --on-ip 127.0.0.1 --on-port 7893 --tproxy-mark 0x1ed4/0x1ed4")
+        );
         assert!(rec.contains("ip rule add fwmark 0x1ed4 lookup 100"));
         assert!(rec.contains("--mark 0x1ed8 -j RETURN"));
+        assert!(rec.contains("--sport 67:68 --dport 67:68 -j RETURN"));
+        assert!(rec.contains("-p tcp --dport 22 -j RETURN"));
         assert!(rec.contains("100.64.0.0/10"));
         assert!(rec.contains("192.168.0.0/16"));
         assert!(rec.contains("203.0.113.10/32"));
         assert!(rec.contains("ipset create mh_cn_ip hash:net -exist"));
         assert!(rec.contains("pidof meshharbord"));
+        // DNS hijack MUST intercept router LAN IP queries (no LOCAL dst-type return in mh_vpn_dns)
+        let dns_section = rec.split("mh_vpn_dns").skip(1).collect::<Vec<_>>().join("");
+        assert!(!dns_section.contains("--dst-type LOCAL"));
         // Fake-IP range MUST NOT be bypassed!
         assert!(!rec.contains("198.18.0.0/15"));
 
         let clean = render_cleanup_script();
+        assert!(clean.contains("nft delete table ip mh_vpn_mix"));
         assert!(clean.contains("iptables -t nat -X mh_vpn_tcp"));
         assert!(clean.contains("iptables -t mangle -X mh_vpn_udp"));
         assert!(clean.contains("iptables -t nat -X mh_vpn_dns"));
+        assert!(clean.contains("iptables -t nat -X mh_vpn_tcp_apply"));
         assert!(clean.contains("ip rule del fwmark 0x1ed4 table 100"));
         assert!(clean.contains("ip route flush table 100"));
-        // P0-3: Cleanup script distinguishes already-absent errors from operational failures,
-        // retries transient busy errors, and verifies postcondition absence before exit 0.
         assert!(clean.contains("is_absent_err"));
         assert!(clean.contains("is_busy_err"));
         assert!(clean.contains("iptables -t nat -S mh_vpn_tcp"));
         assert!(clean.contains("ip rule show"));
         assert!(clean.contains("exit \"$RC\""));
         assert!(rec.contains("exit 1"));
+    }
+
+    #[test]
+    fn dual_backends_support_bypass_mac_and_cidr_or_semantics() {
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::Bypass,
+            device_macs: vec!["AA-BB-CC-DD-EE-FF".into()],
+            device_ipv4_cidrs: vec!["192.168.1.50".into(), "192.168.1.64/26".into()],
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("set mh_dev_mac"));
+        assert!(nft.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(nft.contains("set mh_dev_ipv4"));
+        assert!(nft.contains("192.168.1.50/32, 192.168.1.64/26"));
+        // Bypass returns early on EITHER MAC or IPv4 CIDR in BOTH nat & mangle
+        assert_eq!(nft.matches("ether saddr @mh_dev_mac return").count(), 2);
+        assert_eq!(nft.matches("ip saddr @mh_dev_ipv4 return").count(), 2);
+        // Bypass checks MUST appear BEFORE DNS redirect so bypassed clients aren't DNS-hijacked
+        let pos_bypass = nft.find("ether saddr @mh_dev_mac return").unwrap();
+        let pos_dns = nft.find("udp dport 53 redirect to :1053").unwrap();
+        let pos_local = nft.find("fib daddr type local return").unwrap();
+        assert!(pos_bypass < pos_dns);
+        assert!(pos_dns < pos_local);
+
+        let ipt = render_reconcile_script(&cfg);
+        assert_eq!(
+            ipt.matches("-m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN")
+                .count(),
+            3
+        );
+        assert_eq!(ipt.matches("-s 192.168.1.50/32 -j RETURN").count(), 3);
+        assert_eq!(ipt.matches("-s 192.168.1.64/26 -j RETURN").count(), 3);
+    }
+
+    #[test]
+    fn dual_backends_support_proxy_only_mac_and_cidr_or_semantics() {
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::ProxyOnly,
+            device_macs: vec!["11:22:33:44:55:66".into()],
+            device_ipv4_cidrs: vec!["192.168.2.10/32".into()],
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("chain prerouting_nat_apply"));
+        assert!(nft.contains("chain prerouting_mangle_apply"));
+        assert!(nft.contains("ether saddr @mh_dev_mac goto prerouting_nat_apply"));
+        assert!(nft.contains("ip saddr @mh_dev_ipv4 goto prerouting_nat_apply"));
+        assert!(nft.contains("ether saddr @mh_dev_mac goto prerouting_mangle_apply"));
+        assert!(nft.contains("ip saddr @mh_dev_ipv4 goto prerouting_mangle_apply"));
+        assert!(nft.contains("redirect to :7892"));
+        assert!(nft.contains("tproxy ip to 127.0.0.1:7893"));
+
+        let ipt = render_reconcile_script(&cfg);
+        assert!(ipt.contains("-m mac --mac-source 11:22:33:44:55:66 -g mh_vpn_tcp_apply"));
+        assert!(ipt.contains("-s 192.168.2.10/32 -g mh_vpn_tcp_apply"));
+        assert!(ipt.contains("-m mac --mac-source 11:22:33:44:55:66 -g mh_vpn_udp_apply"));
+        assert!(ipt.contains("-s 192.168.2.10/32 -g mh_vpn_udp_apply"));
+        assert!(ipt.contains("-m mac --mac-source 11:22:33:44:55:66 -g mh_vpn_dns_apply"));
+        assert!(ipt.contains("-s 192.168.2.10/32 -g mh_vpn_dns_apply"));
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_tcp -j RETURN"));
+        assert!(ipt.contains("iptables -t mangle -A mh_vpn_udp -j RETURN"));
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_dns -j RETURN"));
+    }
+
+    #[test]
+    fn empty_proxy_only_proxies_zero_clients_on_both_backends() {
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::ProxyOnly,
+            device_macs: Vec::new(),
+            device_ipv4_cidrs: Vec::new(),
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("proxy zero clients"));
+        assert!(!nft.contains("redirect to :"));
+        assert!(!nft.contains("tproxy ip to"));
+        assert!(!nft.contains("prerouting_nat_apply"));
+
+        let nft_rec = render_nftables_reconcile_script(&cfg);
+        assert!(!nft_rec.contains("ip rule add"));
+
+        let ipt = render_reconcile_script(&cfg);
+        assert!(ipt.contains("proxy zero clients"));
+        assert!(!ipt.contains("REDIRECT --to-ports"));
+        assert!(!ipt.contains("TPROXY"));
+        assert!(!ipt.contains("ip rule add"));
+    }
+
+    #[test]
+    fn dual_backends_scope_lan_interfaces_and_respect_dns_hijack_and_udp_tproxy_flags() {
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into(), "eth1.10".into()],
+            dns_hijack: false,
+            udp_tproxy_enabled: false,
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("iifname != { \"br-lan\", \"eth1.10\" } return"));
+        assert!(!nft.contains("dport 53 redirect"));
+        assert!(!nft.contains("prerouting_mangle"));
+        assert!(!nft.contains("tproxy ip to"));
+        assert!(nft.contains("meta l4proto tcp redirect to :7892"));
+        assert!(nft.contains("udp sport { 67, 68 } udp dport { 67, 68 } return"));
+        assert!(nft.contains("tcp dport 22 return"));
+        assert!(nft.contains("meta mark 0x1ed8 return"));
+
+        let nft_rec = render_nftables_reconcile_script(&cfg);
+        assert!(!nft_rec.contains("ip rule add"));
+
+        let ipt = render_reconcile_script(&cfg);
+        assert!(ipt.contains("PREROUTING -i br-lan -j mh_vpn_tcp"));
+        assert!(ipt.contains("PREROUTING -i eth1.10 -j mh_vpn_tcp"));
+        assert!(!ipt.contains("TPROXY"));
+        assert!(!ipt.contains("ip rule add"));
+        assert!(!ipt.contains("--dport 53 -j REDIRECT"));
+        assert!(ipt.contains("REDIRECT --to-ports 7892"));
+        assert!(ipt.contains("--sport 67:68 --dport 67:68 -j RETURN"));
+        assert!(ipt.contains("-p tcp --dport 22 -j RETURN"));
+        assert!(ipt.contains("--mark 0x1ed8 -j RETURN"));
     }
 
     #[cfg(all(target_os = "linux", feature = "vpn-client"))]
@@ -1151,16 +2308,31 @@ mod tests {
             cn_bypass: false,
             availability_first: true,
             bypass_ips: vec!["203.0.113.55".parse().unwrap()],
+            lan_interfaces: vec!["br-lan".into()],
+            ..Default::default()
         };
         let nft = render_nftables_rules(&cfg);
-        assert!(nft.contains("table ip mh_vpn_mix"));
+        let add_pos = nft.find("add table ip mh_vpn_mix").unwrap();
+        let del_pos = nft.find("delete table ip mh_vpn_mix").unwrap();
+        let tbl_pos = nft.find("table ip mh_vpn_mix {").unwrap();
+        assert!(add_pos < del_pos && del_pos < tbl_pos);
+        assert!(
+            !nft.contains("flush table ip mh_vpn_mix"),
+            "must use atomic add+delete table replacement instead of flush table"
+        );
         assert!(nft.contains("meta mark 0x1ed8 return"));
         assert!(nft.contains("fib daddr type local return"));
         assert!(nft.contains("tcp dport 22 return"));
+        assert!(nft.contains("udp sport { 67, 68 } udp dport { 67, 68 } return"));
         assert!(nft.contains("ip daddr 100.64.0.0/10 return"));
         assert!(nft.contains("ip daddr 203.0.113.55/32 return"));
         assert!(nft.contains("redirect to :7892"));
         assert!(nft.contains("tproxy ip to 127.0.0.1:7893 meta mark set 0x1ed4"));
+        // DNS redirect MUST precede `fib daddr type local return` so router-IP DNS queries intercept!
+        assert!(
+            nft.find("udp dport 53 redirect to :1053").unwrap()
+                < nft.find("fib daddr type local return").unwrap()
+        );
         // Fake-IP 198.18.0.0/15 MUST NOT be bypassed!
         assert!(!nft.contains("198.18.0.0/15"));
 
@@ -1176,7 +2348,8 @@ mod tests {
                 "#!/bin/sh\n[ \"$1\" = \"-c\" ] && [ \"$2\" = \"-f\" ] && [ -f \"$3\" ] && exit 0\nexit 2\n",
             )
             .unwrap();
-            std::fs::set_permissions(&fake_nft_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_nft_ok, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
             preflight_validate_nftables_with_bin(&fake_nft_ok, &nft, &stage_dir)
                 .expect("valid staged nft script must pass nft -c -f");
             assert!(stage_dir.join("staged.nft").is_file());
@@ -1189,9 +2362,175 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&fake_nft_bad, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
-            let err = preflight_validate_nftables_with_bin(&fake_nft_bad, "invalid nft", &stage_dir)
-                .expect_err("invalid nft script MUST fail closed");
+            let err =
+                preflight_validate_nftables_with_bin(&fake_nft_bad, "invalid nft", &stage_dir)
+                    .expect_err("invalid nft script MUST fail closed");
             assert!(err.to_string().contains("syntax error"));
         }
+    }
+
+    #[test]
+    fn nftables_atomic_table_replacement_drops_stale_sets_across_policy_a_b_a_transitions() {
+        let cfg_a = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::Bypass,
+            device_macs: vec!["aa:bb:cc:dd:ee:01".into()],
+            device_ipv4_cidrs: vec!["192.168.1.10/32".into()],
+            cn_bypass: false,
+            ..Default::default()
+        };
+        let cfg_b = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::ProxyOnly,
+            device_macs: vec!["aa:bb:cc:dd:ee:02".into()],
+            device_ipv4_cidrs: vec!["192.168.1.20/32".into()],
+            cn_bypass: false,
+            ..Default::default()
+        };
+        let cfg_all = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_policy: LanDevicePolicy::All,
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let rules_a1 = render_nftables_rules(&cfg_a);
+        let rules_b = render_nftables_rules(&cfg_b);
+        let rules_all = render_nftables_rules(&cfg_all);
+        let rules_a2 = render_nftables_rules(&cfg_a);
+
+        for (label, rules) in [
+            ("A1", &rules_a1),
+            ("B", &rules_b),
+            ("All", &rules_all),
+            ("A2", &rules_a2),
+        ] {
+            let add_p = rules
+                .find("add table ip mh_vpn_mix")
+                .unwrap_or_else(|| panic!("{label}: missing add table"));
+            let del_p = rules
+                .find("delete table ip mh_vpn_mix")
+                .unwrap_or_else(|| panic!("{label}: missing delete table"));
+            let tbl_p = rules
+                .find("table ip mh_vpn_mix {")
+                .unwrap_or_else(|| panic!("{label}: missing table block"));
+            assert!(add_p < del_p && del_p < tbl_p, "{label}: bad header order");
+            assert!(
+                !rules.contains("flush table ip mh_vpn_mix"),
+                "{label}: must not emit flush table"
+            );
+        }
+
+        // A -> B: B contains only B members, zero stale A members.
+        assert!(rules_a1.contains("aa:bb:cc:dd:ee:01"));
+        assert!(rules_a1.contains("192.168.1.10/32"));
+        assert!(rules_b.contains("aa:bb:cc:dd:ee:02"));
+        assert!(rules_b.contains("192.168.1.20/32"));
+        assert!(!rules_b.contains("aa:bb:cc:dd:ee:01"));
+        assert!(!rules_b.contains("192.168.1.10/32"));
+
+        // B -> All: delete table drops obsolete device sets completely.
+        assert!(!rules_all.contains("set mh_dev_mac"));
+        assert!(!rules_all.contains("set mh_dev_ipv4"));
+
+        // Back to A: exact deterministic membership restoration.
+        assert_eq!(rules_a1, rules_a2);
+    }
+
+    #[test]
+    fn empty_lan_interfaces_intercepts_zero_interfaces_and_fails_validation() {
+        let cfg = OpenWrtMixConfig {
+            lan_interfaces: Vec::new(),
+            cn_bypass: false,
+            ..Default::default()
+        };
+
+        let err = validate_mix_config_for_apply(&cfg)
+            .expect_err("empty lan_interfaces MUST fail validate_mix_config_for_apply");
+        assert!(err.to_string().contains("router_lan_interfaces is empty"));
+
+        let nft = render_nftables_rules(&cfg);
+        assert!(nft.contains("intercept zero interfaces"));
+        assert!(nft.contains("return"));
+        assert!(!nft.contains("redirect to :"));
+        assert!(!nft.contains("tproxy ip to"));
+        assert!(!nft.contains("prerouting_nat_apply"));
+
+        let nft_rec = render_nftables_reconcile_script(&cfg);
+        assert!(!nft_rec.contains("ip rule add"));
+
+        let ipt = render_reconcile_script(&cfg);
+        assert!(ipt.contains("intercept zero interfaces"));
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_tcp -j RETURN"));
+        assert!(ipt.contains("iptables -t nat -A mh_vpn_dns -j RETURN"));
+        assert!(!ipt.contains("REDIRECT --to-ports"));
+        assert!(!ipt.contains("TPROXY"));
+        assert!(!ipt.contains("ip rule add"));
+        assert!(!ipt.contains("-A PREROUTING"));
+        assert!(!ipt.contains("-I PREROUTING"));
+    }
+
+    #[test]
+    fn resolve_lan_interfaces_and_validate_reject_ipv6_and_missing_bridge() {
+        // Explicit configured interfaces win.
+        assert_eq!(
+            resolve_lan_interfaces_with_probes(&["eth1".into(), "br-lan".into()], false, None)
+                .unwrap(),
+            vec!["eth1", "br-lan"]
+        );
+        // Auto-detects br-lan when /sys/class/net/br-lan exists.
+        assert_eq!(
+            resolve_lan_interfaces_with_probes(&[], true, None).unwrap(),
+            vec!["br-lan"]
+        );
+        // Falls back to UCI output when br-lan does not exist.
+        assert_eq!(
+            resolve_lan_interfaces_with_probes(&[], false, Some("br-guest eth2\n")).unwrap(),
+            vec!["br-guest", "eth2"]
+        );
+        // Fails closed when neither configured nor detected.
+        let err = resolve_lan_interfaces_with_probes(&[], false, None).unwrap_err();
+        assert!(err.to_string().contains("router_lan_interfaces is empty"));
+        assert!(err.to_string().contains("WAN/overlay"));
+
+        // Explicit non-empty config rejects IPv6 device CIDRs fail-closed (#19).
+        let ipv6_cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_ipv6_cidrs: vec!["fd00::/64".into()],
+            ..Default::default()
+        };
+        let v6_err = validate_mix_config_for_apply(&ipv6_cfg).unwrap_err();
+        assert!(v6_err.to_string().contains("IPv6"));
+        assert!(v6_err.to_string().contains("not yet supported"));
+
+        // Valid IPv4 config passes validation.
+        let ok_cfg = OpenWrtMixConfig {
+            lan_interfaces: vec!["br-lan".into()],
+            device_ipv4_cidrs: vec!["192.168.1.50/32".into()],
+            ..Default::default()
+        };
+        validate_mix_config_for_apply(&ok_cfg).unwrap();
+    }
+
+    #[test]
+    fn strict_udp_rejects_degraded_udp_listener_reuse() {
+        let strict_cfg = OpenWrtMixConfig {
+            udp_tproxy_enabled: true,
+            strict_udp: true,
+            ..Default::default()
+        };
+        let avail_cfg = OpenWrtMixConfig {
+            udp_tproxy_enabled: true,
+            strict_udp: false,
+            ..Default::default()
+        };
+        // Degraded controller (no UDP listener): rejected under strict_udp, allowed under AvailabilityFirst.
+        assert!(!listener_health_matches(true, true, false, false, true, &strict_cfg));
+        assert!(listener_health_matches(true, true, false, false, true, &avail_cfg));
+        // Healthy UDP listener: accepted under strict_udp.
+        assert!(listener_health_matches(true, true, true, true, true, &strict_cfg));
+        // Crashed UDP listener: rejected under both policies.
+        assert!(!listener_health_matches(true, true, false, true, true, &strict_cfg));
+        assert!(!listener_health_matches(true, true, false, true, true, &avail_cfg));
     }
 }

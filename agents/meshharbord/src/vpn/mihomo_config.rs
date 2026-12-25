@@ -37,6 +37,7 @@ pub const DEFAULT_REDIR_PORT: u16 = 7892;
 pub const DEFAULT_TPROXY_PORT: u16 = 7893;
 
 const DEFAULT_TEST_URL: &str = DEFAULT_PROBE_URL;
+const GROUP_SHARED_AUTH: &str = "🔐 共享认证";
 
 /// Exact 50 pinned `rule-providers` mirrored verbatim from XBoard `custom.clashmeta.smart.yaml`.
 const DEFAULT_XBOARD_RULE_PROVIDERS: &[(&str, &str, &str, &str, u64, &str)] = &[
@@ -470,6 +471,24 @@ pub struct MihomoConfigInput<'a> {
     pub extra_exclude_ips: &'a [String],
 }
 
+/// Compact group summary carried on [`MihomoRenderedConfig`] so offline status previews
+/// and startup smart-default selection share the exact rendered proxy-groups model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedGroupSummary {
+    pub name: String,
+    pub kind: &'static str,
+    pub proxies: Vec<String>,
+    pub default_selected: Option<String>,
+}
+
+/// Compact native/bridge outbound summary carried on [`MihomoRenderedConfig`] matching
+/// `mihomo_api::MihomoProxiesSnapshot::to_localapi_groups_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedOutboundSummary {
+    pub name: String,
+    pub protocol: String,
+}
+
 /// Output of [`render_mihomo_config`].
 #[derive(Debug, Clone)]
 pub struct MihomoRenderedConfig {
@@ -478,9 +497,99 @@ pub struct MihomoRenderedConfig {
     pub effective_rules: Vec<String>,
     pub proxy_names: Vec<String>,
     pub group_names: Vec<String>,
+    pub rendered_groups: Vec<RenderedGroupSummary>,
+    pub rendered_outbounds: Vec<RenderedOutboundSummary>,
     /// `true` only when falling back to the legacy loopback SmartExitBridge (`mhvf1`).
     /// `false` when rendering native direct subscription proxies (the primary path).
     pub uses_legacy_bridge: bool,
+}
+
+impl MihomoRenderedConfig {
+    /// Produce the same `{ "groups": [...], "outbounds": [...] }` LocalAPI JSON shape as
+    /// live `MihomoProxiesSnapshot::to_localapi_groups_json`, enabling accurate offline
+    /// subscription previews in CLI and Desktop before Mihomo starts.
+    pub fn to_localapi_groups_json(
+        &self,
+        group_selections: &BTreeMap<String, String>,
+    ) -> serde_json::Value {
+        let groups_json: Vec<serde_json::Value> = self
+            .rendered_groups
+            .iter()
+            .map(|g| {
+                let selected = group_selections
+                    .get(&g.name)
+                    .filter(|want| g.proxies.iter().any(|m| m == *want))
+                    .map(String::as_str)
+                    .or_else(|| {
+                        if g.kind == "select" {
+                            g.default_selected
+                                .as_deref()
+                                .filter(|want| g.proxies.iter().any(|m| m == *want))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| g.proxies.first().map(String::as_str));
+                let members: Vec<serde_json::Value> = g
+                    .proxies
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "name": m,
+                            "rtt_ms": serde_json::Value::Null,
+                            "error": serde_json::Value::Null,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "name": g.name,
+                    "type": g.kind,
+                    "selected": selected,
+                    "members": members,
+                })
+            })
+            .collect();
+
+        let mut outbounds: Vec<serde_json::Value> = self
+            .rendered_outbounds
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "name": o.name,
+                    "type": o.protocol,
+                    "rtt_ms": serde_json::Value::Null,
+                })
+            })
+            .collect();
+        outbounds.sort_by(|a, b| {
+            a.get("name")
+                .and_then(serde_json::Value::as_str)
+                .cmp(&b.get("name").and_then(serde_json::Value::as_str))
+        });
+
+        serde_json::json!({
+            "groups": groups_json,
+            "outbounds": outbounds,
+        })
+    }
+}
+
+fn protocol_display_name(transport: &RenderedProxyTransport) -> String {
+    match transport {
+        RenderedProxyTransport::LegacyBridge { .. } => "MHVF".to_string(),
+        RenderedProxyTransport::Native { protocol, .. } => match protocol {
+            NormalizedProxyProtocol::Ss2022 { .. } | NormalizedProxyProtocol::Shadowsocks { .. } => {
+                "Shadowsocks".to_string()
+            }
+            NormalizedProxyProtocol::VlessReality { .. } | NormalizedProxyProtocol::Vless { .. } => {
+                "Vless".to_string()
+            }
+            NormalizedProxyProtocol::Vmess { .. } => "Vmess".to_string(),
+            NormalizedProxyProtocol::Trojan { .. } => "Trojan".to_string(),
+            NormalizedProxyProtocol::Hysteria2 { .. } => "Hysteria2".to_string(),
+            NormalizedProxyProtocol::GenericClash { proxy_type, .. } => proxy_type.clone(),
+        },
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -509,6 +618,7 @@ struct RenderedGroup {
     name: String,
     kind: &'static str,
     proxies: Vec<String>,
+    default_selected: Option<String>,
     url: Option<String>,
     interval: Option<u32>,
     tolerance: Option<u32>,
@@ -1010,23 +1120,26 @@ pub fn preflight_validate_rendered_mihomo_yaml(
 /// Enforces: `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
 /// mandatory mesh/control-plane bypasses & terminal `MATCH` rule.
 pub fn compile_candidate(input: &MihomoConfigInput<'_>) -> Result<MihomoRenderedConfig, String> {
-    compile_candidate_with_options(input, None, None)
+    compile_candidate_with_options(input, None, None, None)
 }
 
-/// [`compile_candidate`] with optional persisted advanced tuning settings and
-/// per-profile declarative overrides (`prepend/append` proxies, groups, rules).
+/// [`compile_candidate`] with optional persisted advanced tuning settings,
+/// global (`__global__`) override, and per-profile declarative overrides
+/// (`prepend/append` proxies, groups, rules).
 ///
 /// Strictly enforces `verify_tls_fallback_invariant()` AFTER all overrides are composed.
 pub fn compile_candidate_with_options(
     input: &MihomoConfigInput<'_>,
     tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
     profile_override: Option<&ParsedProfileOverride>,
 ) -> Result<MihomoRenderedConfig, String> {
     let preset_trim = input.template_preset.trim();
     let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
         || preset_trim.eq_ignore_ascii_case("minimal")
         || preset_trim.eq_ignore_ascii_case("single"));
-    let rendered = render_mihomo_config_with_options(input, tuning, profile_override);
+    let rendered =
+        render_mihomo_config_with_options(input, tuning, global_override, profile_override);
     preflight_validate_rendered_mihomo_yaml(&rendered, smart_routing_enabled)?;
     Ok(rendered)
 }
@@ -1045,6 +1158,7 @@ pub fn tun_stack_for_gateway_mode(gateway_mode: &str) -> &'static str {
 fn build_tun_exclude_cidrs(
     topology: Option<&VpnTopologySnapshot>,
     subscription_profile: Option<&ResolvedSubscriptionProfile>,
+    overrides: &[Option<&ParsedProfileOverride>],
     extra_exclude_ips: &[String],
 ) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
@@ -1103,6 +1217,11 @@ fn build_tun_exclude_cidrs(
             add_ip_or_cidr(&node.server);
         }
     }
+    for ov in overrides.iter().flatten() {
+        for node in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
+            add_ip_or_cidr(&node.server);
+        }
+    }
     for ip in extra_exclude_ips {
         add_ip_or_cidr(ip);
     }
@@ -1113,6 +1232,8 @@ fn build_tun_exclude_cidrs(
 fn build_fake_ip_filters(
     topology: Option<&VpnTopologySnapshot>,
     subscription_profile: Option<&ResolvedSubscriptionProfile>,
+    overrides: &[Option<&ParsedProfileOverride>],
+    user_extra_filters: Option<&[String]>,
 ) -> Vec<String> {
     let mut filters = vec![
         "+.itachi.fans".to_string(),
@@ -1149,7 +1270,56 @@ fn build_fake_ip_filters(
             push_host(&node.server);
         }
     }
+    for ov in overrides.iter().flatten() {
+        for node in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
+            push_host(&node.server);
+        }
+    }
+    if let Some(extra) = user_extra_filters {
+        for raw in extra {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !filters.iter().any(|f| f.eq_ignore_ascii_case(trimmed))
+            {
+                filters.push(trimmed.to_string());
+            }
+        }
+    }
     filters
+}
+
+/// Resolve the proxy group appended as `#<group>` to DNS fallback DoH URLs AFTER
+/// all proxy and group overrides have been composed and validated:
+/// - Priority 1: `GROUP_AUTO_SELECT` (`♻️ 自动选择`) ONLY when it exists in `groups`
+///   and EVERY member in its `proxies` is a real proxy leaf (never `DIRECT`/`REJECT`/empty/group).
+/// - Priority 2: `GROUP_NODE_SELECT` (`🚀 节点选择`) when it exists in `groups` and
+///   contains at least one real proxy leaf.
+/// - Priority 3: `None` (keep fallback URLs bare).
+fn resolve_dns_fallback_proxy_group<'a>(
+    groups: &'a [RenderedGroup],
+    proxy_names_set: &HashSet<String>,
+) -> Option<&'a str> {
+    if proxy_names_set.is_empty() {
+        return None;
+    }
+    if let Some(auto_g) = groups.iter().find(|g| g.name == GROUP_AUTO_SELECT)
+        && !auto_g.proxies.is_empty()
+        && auto_g
+            .proxies
+            .iter()
+            .all(|m| proxy_names_set.contains(m.as_str()))
+    {
+        return Some(auto_g.name.as_str());
+    }
+    if let Some(sel_g) = groups.iter().find(|g| g.name == GROUP_NODE_SELECT)
+        && sel_g
+            .proxies
+            .iter()
+            .any(|m| proxy_names_set.contains(m.as_str()))
+    {
+        return Some(sel_g.name.as_str());
+    }
+    None
 }
 
 /// Remove any cycle edges across policy groups using DFS, guaranteeing a strict DAG
@@ -1430,6 +1600,7 @@ fn convert_override_group(g: &OverrideProxyGroup) -> RenderedGroup {
         name: g.name.clone(),
         kind: g.kind,
         proxies: g.proxies.clone(),
+        default_selected: None,
         url: g
             .url
             .clone()
@@ -1447,12 +1618,13 @@ fn convert_override_group(g: &OverrideProxyGroup) -> RenderedGroup {
 }
 
 pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConfig {
-    render_mihomo_config_with_options(input, None, None)
+    render_mihomo_config_with_options(input, None, None, None)
 }
 
 pub fn render_mihomo_config_with_options(
     input: &MihomoConfigInput<'_>,
     tuning: Option<&AdvancedVpnSettings>,
+    global_override: Option<&ParsedProfileOverride>,
     profile_override: Option<&ParsedProfileOverride>,
 ) -> MihomoRenderedConfig {
     let preset_trim = input.template_preset.trim();
@@ -1469,14 +1641,24 @@ pub fn render_mihomo_config_with_options(
 
     let (base_proxies, uses_legacy_bridge) =
         build_proxies(input.subscription_profile, input.topology);
-    let mut proxies: Vec<RenderedProxy> = Vec::with_capacity(
-        base_proxies.len()
-            + profile_override
-                .map(|o| o.prepend_proxies.len() + o.append_proxies.len())
-                .unwrap_or(0),
-    );
+    let extra_proxy_cap = global_override
+        .map(|o| o.prepend_proxies.len() + o.append_proxies.len())
+        .unwrap_or(0)
+        + profile_override
+            .map(|o| o.prepend_proxies.len() + o.append_proxies.len())
+            .unwrap_or(0);
+    let mut proxies: Vec<RenderedProxy> = Vec::with_capacity(base_proxies.len() + extra_proxy_cap);
     let mut used_proxy_names: HashSet<String> = HashSet::new();
+    // Deterministic composition order: global override applied before per-profile override,
+    // so per-profile prepends sit ahead of global prepends and per-profile appends follow global.
     if let Some(ov) = profile_override {
+        for node in &ov.prepend_proxies {
+            if let Some(rp) = build_native_proxy(node, &mut used_proxy_names) {
+                proxies.push(rp);
+            }
+        }
+    }
+    if let Some(ov) = global_override {
         for node in &ov.prepend_proxies {
             if let Some(rp) = build_native_proxy(node, &mut used_proxy_names) {
                 proxies.push(rp);
@@ -1496,6 +1678,13 @@ pub fn render_mihomo_config_with_options(
                     break;
                 }
                 idx += 1;
+            }
+        }
+    }
+    if let Some(ov) = global_override {
+        for node in &ov.append_proxies {
+            if let Some(rp) = build_native_proxy(node, &mut used_proxy_names) {
+                proxies.push(rp);
             }
         }
     }
@@ -1542,6 +1731,7 @@ pub fn render_mihomo_config_with_options(
                         name: gname.to_string(),
                         kind: "url-test",
                         proxies: members,
+                        default_selected: None,
                         url: Some(DEFAULT_TEST_URL.to_string()),
                         interval: Some(300),
                         tolerance: Some(50),
@@ -1588,6 +1778,10 @@ pub fn render_mihomo_config_with_options(
         groups.push(RenderedGroup {
             name: GROUP_NODE_SELECT.to_string(),
             kind: "select",
+            default_selected: node_select_members
+                .iter()
+                .find(|m| m.as_str() == GROUP_AUTO_SELECT)
+                .cloned(),
             proxies: node_select_members,
             url: None,
             interval: None,
@@ -1599,6 +1793,7 @@ pub fn render_mihomo_config_with_options(
             name: GROUP_AUTO_SELECT.to_string(),
             kind: "url-test",
             proxies: exits_or_direct.clone(),
+            default_selected: None,
             url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: Some(50),
@@ -1670,6 +1865,7 @@ pub fn render_mihomo_config_with_options(
                     name: canonical_name.to_string(),
                     kind: "url-test",
                     proxies: members.clone(),
+                    default_selected: None,
                     url: Some(DEFAULT_TEST_URL.to_string()),
                     interval: Some(300),
                     tolerance: Some(50),
@@ -1684,6 +1880,7 @@ pub fn render_mihomo_config_with_options(
                     name: rname.clone(),
                     kind: "url-test",
                     proxies: members.clone(),
+                    default_selected: None,
                     url: Some(DEFAULT_TEST_URL.to_string()),
                     interval: Some(300),
                     tolerance: Some(50),
@@ -1717,6 +1914,7 @@ pub fn render_mihomo_config_with_options(
                             name: cname.clone(),
                             kind: "url-test",
                             proxies: members.clone(),
+                            default_selected: None,
                             url: Some(DEFAULT_TEST_URL.to_string()),
                             interval: Some(300),
                             tolerance: Some(50),
@@ -1765,14 +1963,19 @@ pub fn render_mihomo_config_with_options(
             };
 
         // Section 1: Top selectors (`🚀 节点选择`, `♻️ 自动选择`, `🔄 故障转移`, `⚖️ 负载均衡`)
+        let node_sel_proxies = build_ranked_select_members(
+            &[GROUP_LOAD_BALANCE, GROUP_FAILOVER, GROUP_AUTO_SELECT],
+            true,
+            false,
+        );
         groups.push(RenderedGroup {
             name: GROUP_NODE_SELECT.to_string(),
             kind: "select",
-            proxies: build_ranked_select_members(
-                &[GROUP_LOAD_BALANCE, GROUP_FAILOVER, GROUP_AUTO_SELECT],
-                true,
-                false,
-            ),
+            default_selected: node_sel_proxies
+                .iter()
+                .find(|m| m.as_str() == GROUP_AUTO_SELECT)
+                .cloned(),
+            proxies: node_sel_proxies,
             url: None,
             interval: None,
             tolerance: None,
@@ -1783,6 +1986,7 @@ pub fn render_mihomo_config_with_options(
             name: GROUP_AUTO_SELECT.to_string(),
             kind: "url-test",
             proxies: exits_or_direct.clone(),
+            default_selected: None,
             url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: Some(50),
@@ -1793,6 +1997,7 @@ pub fn render_mihomo_config_with_options(
             name: GROUP_FAILOVER.to_string(),
             kind: "fallback",
             proxies: exits_or_direct.clone(),
+            default_selected: None,
             url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: None,
@@ -1803,6 +2008,7 @@ pub fn render_mihomo_config_with_options(
             name: GROUP_LOAD_BALANCE.to_string(),
             kind: "load-balance",
             proxies: exits_or_direct.clone(),
+            default_selected: None,
             url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: None,
@@ -1863,7 +2069,8 @@ pub fn render_mihomo_config_with_options(
             valid_targets.insert(GROUP_FINAL.to_string());
             valid_targets.insert(GROUP_ADBLOCK.to_string());
 
-            let mut ordered_biz: Vec<(usize, String, bool, bool, bool, Vec<String>)> = Vec::new();
+            let mut ordered_biz: Vec<(usize, String, bool, bool, bool, String, Vec<String>)> =
+                Vec::new();
             for (orig_idx, g) in tpl.groups.iter().enumerate() {
                 let norm = normalize_group_name(&g.name);
                 if norm.is_empty()
@@ -1882,11 +2089,14 @@ pub fn render_mihomo_config_with_options(
                     g.offer_direct,
                     g.offer_reject,
                     g.manual_only,
+                    g.default_target.clone(),
                     g.preferred_candidates.clone(),
                 ));
             }
-            ordered_biz.sort_by_key(|(rank, _, _, _, _, _)| *rank);
-            for (_, name, offer_direct, offer_reject, manual_only, preferred) in ordered_biz {
+            ordered_biz.sort_by_key(|(rank, _, _, _, _, _, _)| *rank);
+            for (_, name, offer_direct, offer_reject, manual_only, default_target, preferred) in
+                ordered_biz
+            {
                 if !emitted_names.insert(name.clone()) {
                     continue;
                 }
@@ -1925,10 +2135,23 @@ pub fn render_mihomo_config_with_options(
                     }
                     members
                 };
+                let default_selected = if name == GROUP_SHARED_AUTH {
+                    None
+                } else {
+                    let norm_default = normalize_group_name(&default_target);
+                    if !norm_default.is_empty() && proxies.iter().any(|m| m == &norm_default) {
+                        Some(norm_default)
+                    } else if proxies.iter().any(|m| m == GROUP_NODE_SELECT) {
+                        Some(GROUP_NODE_SELECT.to_string())
+                    } else {
+                        None
+                    }
+                };
                 groups.push(RenderedGroup {
                     name,
                     kind: "select",
                     proxies,
+                    default_selected,
                     url: None,
                     interval: None,
                     tolerance: None,
@@ -1943,7 +2166,7 @@ pub fn render_mihomo_config_with_options(
                 if !emitted_names.insert(name.to_string()) {
                     continue;
                 }
-                let proxies = if name == "🔐 共享认证" {
+                let proxies = if name == GROUP_SHARED_AUTH {
                     build_manual_only_members(&[], &empty_targets, name, offer_direct, false)
                 } else {
                     build_ranked_select_members(
@@ -1952,10 +2175,19 @@ pub fn render_mihomo_config_with_options(
                         false,
                     )
                 };
+                let default_selected = if name == GROUP_SHARED_AUTH {
+                    None
+                } else {
+                    proxies
+                        .iter()
+                        .find(|m| m.as_str() == GROUP_NODE_SELECT)
+                        .cloned()
+                };
                 groups.push(RenderedGroup {
                     name: name.to_string(),
                     kind: "select",
                     proxies,
+                    default_selected,
                     url: None,
                     interval: None,
                     tolerance: None,
@@ -1967,15 +2199,19 @@ pub fn render_mihomo_config_with_options(
 
         // Section 5: Fixed bottom groups in exact XBoard / router ShellCrash order:
         // `🧭 国内优先` -> `🐟 漏网之鱼` -> `🛡 广告拦截`
-        let domestic_members = if input.cn_bypass {
-            vec!["DIRECT".to_string()]
+        let (domestic_members, domestic_default) = if input.cn_bypass {
+            (vec!["DIRECT".to_string()], Some("DIRECT".to_string()))
         } else {
-            vec![GROUP_NODE_SELECT.to_string(), "DIRECT".to_string()]
+            (
+                vec![GROUP_NODE_SELECT.to_string(), "DIRECT".to_string()],
+                Some(GROUP_NODE_SELECT.to_string()),
+            )
         };
         groups.push(RenderedGroup {
             name: GROUP_DOMESTIC.to_string(),
             kind: "select",
             proxies: domestic_members,
+            default_selected: domestic_default,
             url: None,
             interval: None,
             tolerance: None,
@@ -1984,14 +2220,19 @@ pub fn render_mihomo_config_with_options(
         });
 
         // `🐟 漏网之鱼`: full `$choiceRank` candidates ending in `DIRECT` for `tls-fallback` (`direct-race-proxies`)!
+        let final_proxies = build_ranked_select_members(
+            &[GROUP_NODE_SELECT, GROUP_AUTO_SELECT],
+            true,
+            false,
+        );
         groups.push(RenderedGroup {
             name: GROUP_FINAL.to_string(),
             kind: "select",
-            proxies: build_ranked_select_members(
-                &[GROUP_NODE_SELECT, GROUP_AUTO_SELECT],
-                true,
-                false,
-            ),
+            default_selected: final_proxies
+                .iter()
+                .find(|m| m.as_str() == GROUP_NODE_SELECT)
+                .cloned(),
+            proxies: final_proxies,
             url: None,
             interval: None,
             tolerance: None,
@@ -1999,15 +2240,22 @@ pub fn render_mihomo_config_with_options(
             lazy: false,
         });
 
-        let adblock_members = if input.adblock_enabled {
-            vec!["REJECT".to_string(), "DIRECT".to_string()]
+        let (adblock_members, adblock_default) = if input.adblock_enabled {
+            (
+                vec!["REJECT".to_string(), "DIRECT".to_string()],
+                Some("REJECT".to_string()),
+            )
         } else {
-            vec!["DIRECT".to_string(), "REJECT".to_string()]
+            (
+                vec!["DIRECT".to_string(), "REJECT".to_string()],
+                Some("DIRECT".to_string()),
+            )
         };
         groups.push(RenderedGroup {
             name: GROUP_ADBLOCK.to_string(),
             kind: "select",
             proxies: adblock_members,
+            default_selected: adblock_default,
             url: None,
             interval: None,
             tolerance: None,
@@ -2016,9 +2264,9 @@ pub fn render_mihomo_config_with_options(
         });
     }
 
-    // Compose per-profile declarative proxy-groups overrides (prepend / append),
-    // deduplicating names and enforcing acyclic/valid member references.
-    if let Some(ov) = profile_override {
+    // Compose global (`__global__`) then per-profile declarative proxy-groups overrides
+    // (prepend / append), deduplicating names and enforcing acyclic/valid member references.
+    for ov in [global_override, profile_override].into_iter().flatten() {
         if !ov.prepend_proxy_groups.is_empty() {
             let mut prepended: Vec<RenderedGroup> = ov
                 .prepend_proxy_groups
@@ -2040,6 +2288,17 @@ pub fn render_mihomo_config_with_options(
     }
 
     enforce_acyclic_valid_groups(&mut groups, &proxy_names_set);
+
+    // Re-validate each group's `default_selected` against final `g.proxies` after overrides & cycle breaking.
+    for g in &mut groups {
+        if g.kind != "select" {
+            g.default_selected = None;
+        } else if let Some(ref want) = g.default_selected
+            && !g.proxies.iter().any(|m| m == want)
+        {
+            g.default_selected = None;
+        }
+    }
 
     let group_names_vec: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
     let mut valid_targets: HashSet<String> = HashSet::new();
@@ -2140,7 +2399,7 @@ pub fn render_mihomo_config_with_options(
             }
         }
     }
-    if let Some(ov) = profile_override {
+    for ov in [global_override, profile_override].into_iter().flatten() {
         for node in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
             let h = node.server.trim();
             if h.is_empty() || h.eq_ignore_ascii_case("itachi.fans") || h.ends_with(".itachi.fans")
@@ -2158,10 +2417,11 @@ pub fn render_mihomo_config_with_options(
         }
     }
 
-    // Per-profile override prepend-rules (immediately after mandatory safety bypasses).
+    // Override prepend-rules (immediately after mandatory safety bypasses):
+    // per-profile prepend-rules precede global prepend-rules so per-profile wins first-match.
     let mut custom_match_rule: Option<String> = None;
     let mut saw_match = false;
-    if let Some(ov) = profile_override {
+    for ov in [profile_override, global_override].into_iter().flatten() {
         for raw in &ov.prepend_rules {
             for translated in translate_rule_for_mihomo(
                 raw,
@@ -2184,7 +2444,7 @@ pub fn render_mihomo_config_with_options(
         }
     }
 
-    // User custom rules (highest precedence after safety bypasses and profile prepend-rules).
+    // User custom rules (highest precedence after safety bypasses and override prepend-rules).
     // Capture the first custom terminal rule (`MATCH` / normalized `FINAL`) so it
     // replaces the default catch-all `MATCH` instead of being silently dropped.
     for raw in input.custom_rules {
@@ -2212,6 +2472,29 @@ pub fn render_mihomo_config_with_options(
 
     let push_override_append_rules =
         |push_rule: &mut dyn FnMut(String), custom_match_rule: &mut Option<String>| {
+            let mut global_append_match: Option<String> = None;
+            if let Some(ov) = global_override {
+                for raw in &ov.append_rules {
+                    for translated in translate_rule_for_mihomo(
+                        raw,
+                        &valid_targets,
+                        &available_providers,
+                        GROUP_NODE_SELECT,
+                        input.adblock_enabled,
+                        input.cn_bypass,
+                        is_single_mode,
+                        true,
+                    ) {
+                        if translated.starts_with("MATCH,") {
+                            if global_append_match.is_none() {
+                                global_append_match = Some(translated);
+                            }
+                            continue;
+                        }
+                        push_rule(translated);
+                    }
+                }
+            }
             if let Some(ov) = profile_override {
                 for raw in &ov.append_rules {
                     for translated in translate_rule_for_mihomo(
@@ -2233,6 +2516,9 @@ pub fn render_mihomo_config_with_options(
                         push_rule(translated);
                     }
                 }
+            }
+            if custom_match_rule.is_none() {
+                *custom_match_rule = global_append_match;
             }
         };
 
@@ -2388,11 +2674,14 @@ pub fn render_mihomo_config_with_options(
         "profile:\n  store-selected: true\n  store-fake-ip: {is_fake_ip}\n"
     ));
 
+    let overrides_slice = [global_override, profile_override];
+
     // TUN section ONLY when gateway_mode == "tun".
     if input.gateway_mode.eq_ignore_ascii_case("tun") {
         let excludes = build_tun_exclude_cidrs(
             input.topology,
             input.subscription_profile,
+            &overrides_slice,
             input.extra_exclude_ips,
         );
         yaml.push_str("tun:\n");
@@ -2412,7 +2701,12 @@ pub fn render_mihomo_config_with_options(
     }
 
     // DNS section (Fake-IP or Redir-Host with MeshHarbor control-plane / internal filters).
-    let fake_ip_filters = build_fake_ip_filters(input.topology, input.subscription_profile);
+    let fake_ip_filters = build_fake_ip_filters(
+        input.topology,
+        input.subscription_profile,
+        &overrides_slice,
+        tuning.and_then(|t| t.dns_fake_ip_filter.as_deref()),
+    );
     yaml.push_str("dns:\n");
     yaml.push_str("  enable: true\n");
     if input.gateway_mode.eq_ignore_ascii_case("router_mix") && input.dns_port > 0 {
@@ -2429,21 +2723,67 @@ pub fn render_mihomo_config_with_options(
     yaml.push_str("  default-nameserver:\n");
     yaml.push_str("    - 223.5.5.5\n");
     yaml.push_str("    - 119.29.29.29\n");
+    // Proxy server hostnames ALWAYS resolve via independently reachable CN DoH
+    // (`doh.pub` / `alidns`) so proxy-routed fallback DNS never forms a bootstrap cycle.
     yaml.push_str("  proxy-server-nameserver:\n");
     yaml.push_str("    - \"https://doh.pub/dns-query\"\n");
     yaml.push_str("    - \"https://dns.alidns.com/dns-query\"\n");
     yaml.push_str("  nameserver:\n");
-    yaml.push_str("    - \"https://doh.pub/dns-query\"\n");
-    yaml.push_str("    - \"https://dns.alidns.com/dns-query\"\n");
-    yaml.push_str("  fallback:\n");
-    yaml.push_str("    - \"https://1.1.1.1/dns-query\"\n");
-    yaml.push_str("    - \"https://8.8.8.8/dns-query\"\n");
-    yaml.push_str("  fallback-filter:\n");
-    yaml.push_str("    geoip: true\n");
-    yaml.push_str("    geoip-code: CN\n");
-    yaml.push_str("    ipcidr:\n");
-    yaml.push_str("      - 240.0.0.0/4\n");
-    yaml.push_str("      - 0.0.0.0/32\n");
+    if let Some(custom_ns) = tuning
+        .and_then(|t| t.dns_nameservers.as_deref())
+        .filter(|list| !list.is_empty())
+    {
+        for ns in custom_ns {
+            yaml.push_str(&format!("    - {}\n", yaml_str(ns)));
+        }
+    } else {
+        yaml.push_str("    - \"https://doh.pub/dns-query\"\n");
+        yaml.push_str("    - \"https://dns.alidns.com/dns-query\"\n");
+    }
+    // Resolve fallback proxy selector AFTER all proxy & group overrides are composed/validated.
+    let fallback_proxy_group = resolve_dns_fallback_proxy_group(&groups, &proxy_names_set);
+    let effective_fallback: Option<Vec<String>> =
+        match tuning.and_then(|t| t.dns_fallback.as_ref()) {
+            Some(list) if list.is_empty() => None,
+            Some(list) => Some(
+                list.iter()
+                    .map(|url| {
+                        let u = url.trim();
+                        if u.contains('#') {
+                            u.to_string()
+                        } else if let Some(pg) = fallback_proxy_group {
+                            format!("{u}#{pg}")
+                        } else {
+                            u.to_string()
+                        }
+                    })
+                    .collect(),
+            ),
+            None => Some(
+                [
+                    "https://1.1.1.1/dns-query",
+                    "https://8.8.8.8/dns-query",
+                ]
+                .into_iter()
+                .map(|u| match fallback_proxy_group {
+                    Some(pg) => format!("{u}#{pg}"),
+                    None => u.to_string(),
+                })
+                .collect(),
+            ),
+        };
+    if let Some(fb_urls) = effective_fallback {
+        yaml.push_str("  fallback:\n");
+        for url in fb_urls {
+            yaml.push_str(&format!("    - {}\n", yaml_str(&url)));
+        }
+        yaml.push_str("  fallback-filter:\n");
+        yaml.push_str("    geoip: true\n");
+        yaml.push_str("    geoip-code: CN\n");
+        yaml.push_str("    ipcidr:\n");
+        yaml.push_str("      - 240.0.0.0/4\n");
+        yaml.push_str("      - 0.0.0.0/32\n");
+    }
     if is_fake_ip {
         yaml.push_str("  fake-ip-filter:\n");
         for pat in fake_ip_filters {
@@ -2507,12 +2847,31 @@ pub fn render_mihomo_config_with_options(
         yaml.push_str(&format!("  - {}\n", yaml_str(r)));
     }
 
+    let rendered_groups: Vec<RenderedGroupSummary> = groups
+        .iter()
+        .map(|g| RenderedGroupSummary {
+            name: g.name.clone(),
+            kind: g.kind,
+            proxies: g.proxies.clone(),
+            default_selected: g.default_selected.clone(),
+        })
+        .collect();
+    let rendered_outbounds: Vec<RenderedOutboundSummary> = proxies
+        .iter()
+        .map(|p| RenderedOutboundSummary {
+            name: p.name.clone(),
+            protocol: protocol_display_name(&p.transport),
+        })
+        .collect();
+
     MihomoRenderedConfig {
         yaml,
         tls_fallback_enabled,
         effective_rules,
         proxy_names: proxy_names_vec,
         group_names: group_names_vec,
+        rendered_groups,
+        rendered_outbounds,
         uses_legacy_bridge,
     }
 }
@@ -4076,6 +4435,7 @@ tls-fallback:
             tcp_concurrent: false,
             log_level: "debug".into(),
             keep_core_running: true,
+            ..Default::default()
         };
         let ov_yaml = r#"
 tls-fallback:
@@ -4129,6 +4489,7 @@ append-rules:
                 extra_exclude_ips: &[],
             },
             Some(&tuning),
+            None,
             Some(&parsed_ov),
         )
         .expect("compile_candidate_with_options must succeed");
@@ -4156,6 +4517,304 @@ append-rules:
             rendered.effective_rules.last().map(String::as_str),
             Some("MATCH,🐟 漏网之鱼")
         );
+        verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
+    }
+
+    #[test]
+    fn dns_fallback_selector_priorities_and_custom_dns_settings() {
+        let topo = sample_topo();
+        let base_input = |topology| MihomoConfigInput {
+            gateway_mode: "proxy",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology,
+            subscription_profile: None,
+            template: None,
+            bridge_port: 41234,
+            bridge_secret: "secret-bridge",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        };
+
+        // Priority 1: `♻️ 自动选择` has only real proxy leaves -> fallback routes through `♻️ 自动选择`.
+        let p1 = compile_candidate_with_options(&base_input(Some(&topo)), None, None, None).unwrap();
+        assert!(p1.yaml.contains(&format!("\"https://1.1.1.1/dns-query#{GROUP_AUTO_SELECT}\"")));
+        assert!(p1.yaml.contains(&format!("\"https://8.8.8.8/dns-query#{GROUP_AUTO_SELECT}\"")));
+        assert!(p1.yaml.contains("proxy-server-nameserver:\n    - \"https://doh.pub/dns-query\"\n"));
+
+        // Priority 2: override pollutes `♻️ 自动选择` with `DIRECT` -> falls back to `🚀 节点选择`.
+        let pollute_auto = super::super::profile_overrides::parse_profile_override_yaml(
+            "proxy-groups:\n  - name: \"♻️ 自动选择\"\n    type: url-test\n    proxies:\n      - \"HK-BGP-01\"\n      - \"DIRECT\"\n",
+        )
+        .unwrap();
+        let p2 = compile_candidate_with_options(
+            &base_input(Some(&topo)),
+            None,
+            None,
+            Some(&pollute_auto),
+        )
+        .unwrap();
+        assert!(p2.yaml.contains(&format!("\"https://1.1.1.1/dns-query#{GROUP_NODE_SELECT}\"")));
+        assert!(!p2.yaml.contains(&format!("#{GROUP_AUTO_SELECT}")));
+
+        // Priority 3: zero proxies -> bare fallback URLs (no `#` fragment).
+        let p3 = compile_candidate_with_options(&base_input(None), None, None, None).unwrap();
+        assert!(p3.yaml.contains("    - \"https://1.1.1.1/dns-query\"\n"));
+        assert!(!p3.yaml.contains(&format!("#{GROUP_AUTO_SELECT}")));
+        assert!(!p3.yaml.contains(&format!("#{GROUP_NODE_SELECT}")));
+
+        // Custom DNS: custom nameservers, custom fallback (preserving explicit `#` & appending auto to bare),
+        // and custom fake-ip-filter retaining mandatory entries!
+        let custom_dns = AdvancedVpnSettings {
+            dns_nameservers: Some(vec!["https://223.5.5.5/dns-query".into()]),
+            dns_fallback: Some(vec![
+                "https://9.9.9.9/dns-query".into(),
+                "https://1.0.0.1/dns-query#DIRECT".into(),
+            ]),
+            dns_fake_ip_filter: Some(vec!["+.corp.example".into()]),
+            ..Default::default()
+        };
+        let rendered_custom = compile_candidate_with_options(
+            &base_input(Some(&topo)),
+            Some(&custom_dns),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered_custom.yaml.contains("nameserver:\n    - \"https://223.5.5.5/dns-query\"\n"));
+        assert!(rendered_custom.yaml.contains(&format!("\"https://9.9.9.9/dns-query#{GROUP_AUTO_SELECT}\"")));
+        assert!(rendered_custom.yaml.contains("\"https://1.0.0.1/dns-query#DIRECT\""));
+        assert!(rendered_custom.yaml.contains("\"+.corp.example\""));
+        assert!(rendered_custom.yaml.contains("\"+.itachi.fans\""));
+        assert!(rendered_custom.yaml.contains("\"*.mh.internal\""));
+        assert!(rendered_custom.yaml.contains("proxy-server-nameserver:\n    - \"https://doh.pub/dns-query\"\n"));
+
+        // `dns_fallback: Some(vec![])` explicitly disables BOTH `fallback:` and `fallback-filter:`.
+        let disable_fb = AdvancedVpnSettings {
+            dns_fallback: Some(Vec::new()),
+            dns_fake_ip_filter: Some(Vec::new()),
+            ..Default::default()
+        };
+        let rendered_no_fb = compile_candidate_with_options(
+            &base_input(Some(&topo)),
+            Some(&disable_fb),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!rendered_no_fb.yaml.contains("  fallback:\n"));
+        assert!(!rendered_no_fb.yaml.contains("  fallback-filter:\n"));
+        assert!(!rendered_no_fb.yaml.contains("\"+.corp.example\""));
+        assert!(rendered_no_fb.yaml.contains("\"+.itachi.fans\""));
+
+        // `dns_fallback: None` inherits default proxy-routed fallback (`#♻️ 自动选择`) & `fallback-filter:`.
+        let inherited = AdvancedVpnSettings {
+            dns_nameservers: None,
+            dns_fallback: None,
+            dns_fake_ip_filter: None,
+            ..Default::default()
+        };
+        let rendered_inherited = compile_candidate_with_options(
+            &base_input(Some(&topo)),
+            Some(&inherited),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rendered_inherited.yaml.contains("nameserver:\n    - \"https://doh.pub/dns-query\"\n"));
+        assert!(rendered_inherited.yaml.contains(&format!("\"https://1.1.1.1/dns-query#{GROUP_AUTO_SELECT}\"")));
+        assert!(rendered_inherited.yaml.contains("  fallback-filter:\n"));
+    }
+
+    #[test]
+    fn default_selected_respects_cn_bypass_adblock_template_target_and_shared_auth() {
+        let topo = sample_topo();
+        let tpl = sample_xboard_template();
+        let rendered = compile_candidate_with_options(
+            &MihomoConfigInput {
+                gateway_mode: "proxy",
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: DEFAULT_REDIR_PORT,
+                tproxy_port: DEFAULT_TPROXY_PORT,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: false,
+                adblock_enabled: false,
+                template_preset: "xboard",
+                custom_rules: &[],
+                topology: Some(&topo),
+                subscription_profile: None,
+                template: Some(&tpl),
+                bridge_port: 41234,
+                bridge_secret: "secret-bridge",
+                ctrl_port: 49090,
+                ctrl_secret: "secret-ctrl",
+                extra_exclude_ips: &[],
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let by_name: HashMap<&str, &RenderedGroupSummary> = rendered
+            .rendered_groups
+            .iter()
+            .map(|g| (g.name.as_str(), g))
+            .collect();
+        assert_eq!(
+            by_name[GROUP_NODE_SELECT].default_selected.as_deref(),
+            Some(GROUP_AUTO_SELECT)
+        );
+        assert_eq!(by_name[GROUP_AUTO_SELECT].default_selected, None);
+        assert_eq!(by_name[GROUP_FAILOVER].default_selected, None);
+        assert_eq!(by_name[GROUP_LOAD_BALANCE].default_selected, None);
+        assert_eq!(
+            by_name["OpenAI · ChatGPT"].default_selected.as_deref(),
+            Some("🇺🇸 美国")
+        );
+        assert_eq!(by_name[GROUP_SHARED_AUTH].default_selected, None);
+        assert_eq!(
+            by_name[GROUP_DOMESTIC].default_selected.as_deref(),
+            Some(GROUP_NODE_SELECT)
+        );
+        assert_eq!(
+            by_name[GROUP_ADBLOCK].default_selected.as_deref(),
+            Some("DIRECT")
+        );
+
+        let localapi = rendered.to_localapi_groups_json(&BTreeMap::new());
+        let groups_arr = localapi["groups"].as_array().unwrap();
+        let dom = groups_arr.iter().find(|g| g["name"] == GROUP_DOMESTIC).unwrap();
+        let ad = groups_arr.iter().find(|g| g["name"] == GROUP_ADBLOCK).unwrap();
+        let oai = groups_arr.iter().find(|g| g["name"] == "OpenAI · ChatGPT").unwrap();
+        assert_eq!(dom["selected"], GROUP_NODE_SELECT);
+        assert_eq!(ad["selected"], "DIRECT");
+        assert_eq!(oai["selected"], "🇺🇸 美国");
+    }
+
+    #[test]
+    fn composes_global_override_before_per_profile_override_deterministically() {
+        let topo = sample_topo();
+        let global_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            r#"
+prepend-proxies:
+  - name: "Global-Node"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-256-gcm
+    password: global-password
+prepend-proxy-groups:
+  - name: "Shared-Group"
+    type: select
+    proxies:
+      - "Global-Node"
+      - "DIRECT"
+prepend-rules:
+  - "DOMAIN,conflict.example.com,Global-Node"
+  - "DOMAIN,global-only.example.com,Global-Node"
+append-rules:
+  - "DOMAIN,tail-global.example.com,DIRECT"
+"#,
+        )
+        .unwrap();
+        let profile_ov = super::super::profile_overrides::parse_profile_override_yaml(
+            r#"
+prepend-proxies:
+  - name: "Profile-Node"
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: aes-256-gcm
+    password: profile-password
+append-proxy-groups:
+  - name: "Shared-Group"
+    type: select
+    proxies:
+      - "Profile-Node"
+      - "Global-Node"
+prepend-rules:
+  - "DOMAIN,conflict.example.com,Profile-Node"
+append-rules:
+  - "DOMAIN,tail-profile.example.com,Profile-Node"
+"#,
+        )
+        .unwrap();
+
+        let rendered = compile_candidate_with_options(
+            &MihomoConfigInput {
+                gateway_mode: "proxy",
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: DEFAULT_REDIR_PORT,
+                tproxy_port: DEFAULT_TPROXY_PORT,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: true,
+                adblock_enabled: true,
+                template_preset: "xboard",
+                custom_rules: &[],
+                topology: Some(&topo),
+                subscription_profile: None,
+                template: None,
+                bridge_port: 41234,
+                bridge_secret: "secret-bridge",
+                ctrl_port: 49090,
+                ctrl_secret: "secret-ctrl",
+                extra_exclude_ips: &[],
+            },
+            None,
+            Some(&global_ov),
+            Some(&profile_ov),
+        )
+        .unwrap();
+
+        // Both global & per-profile proxies exist, with safety bypasses for both!
+        assert!(rendered.proxy_names.contains(&"Global-Node".to_string()));
+        assert!(rendered.proxy_names.contains(&"Profile-Node".to_string()));
+        assert!(rendered.effective_rules.contains(&"IP-CIDR,198.51.100.10/32,DIRECT,no-resolve".to_string()));
+        assert!(rendered.effective_rules.contains(&"IP-CIDR,198.51.100.11/32,DIRECT,no-resolve".to_string()));
+
+        // Per-profile group definition wins over global group with same name.
+        let shared = rendered
+            .rendered_groups
+            .iter()
+            .find(|g| g.name == "Shared-Group")
+            .unwrap();
+        assert_eq!(shared.proxies, vec!["Profile-Node", "Global-Node"]);
+
+        // Per-profile prepend-rule precedes global prepend-rule (first-match wins!).
+        let idx_prof = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "DOMAIN,conflict.example.com,Profile-Node")
+            .unwrap();
+        let idx_glob = rendered
+            .effective_rules
+            .iter()
+            .position(|r| r == "DOMAIN,conflict.example.com,Global-Node")
+            .unwrap();
+        assert!(idx_prof < idx_glob);
+        assert!(rendered.effective_rules.contains(&"DOMAIN,global-only.example.com,Global-Node".to_string()));
+        assert!(rendered.effective_rules.contains(&"DOMAIN,tail-global.example.com,DIRECT".to_string()));
+        assert!(rendered.effective_rules.contains(&"DOMAIN,tail-profile.example.com,Profile-Node".to_string()));
         verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
     }
 }

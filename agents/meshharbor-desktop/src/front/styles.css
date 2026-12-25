@@ -6123,6 +6123,12 @@ input.vpn-conn-search-inline {
 .vpn-live-conn-row:not(.is-head):hover {
   background: var(--tbl-hover);
 }
+.vpn-live-conn-row.is-clickable {
+  cursor: pointer;
+}
+.vpn-live-conn-row.is-closed {
+  opacity: 0.84;
+}
 .vpn-live-conn-row:last-child {
   border-bottom: none;
 }
@@ -8070,6 +8076,91 @@ input.vpn-admin-grants-search {
   min-height: 30px;
   font-size: 12.5px;
   padding: 4px 8px;
+}
+
+/* Direct-mode info banner in Proxies tab */
+.vpn-proxies-direct-banner {
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+
+/* Connection Detail Modal */
+.vpn-conn-detail-card {
+  width: min(620px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vpn-conn-detail-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 58vh;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+}
+.vpn-conn-detail-row {
+  display: grid;
+  grid-template-columns: 126px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--separator);
+}
+.vpn-conn-detail-row:last-child {
+  border-bottom: none;
+}
+.vpn-conn-detail-key {
+  color: var(--fg-muted);
+  font-weight: 500;
+}
+.vpn-conn-detail-val {
+  color: var(--fg);
+  word-break: break-word;
+}
+
+/* Collapsible Custom DNS settings */
+.vpn-settings-details {
+  border-top: 1px solid var(--separator);
+  padding: 10px 0 4px;
+}
+.vpn-settings-details-summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  padding: 4px 0;
+  user-select: none;
+}
+.vpn-custom-dns-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 0 6px;
+}
+.vpn-custom-dns-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vpn-dns-textarea {
+  min-height: 52px;
+  font-size: 12px;
+}
+.vpn-custom-dns-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 /* Dedicated Live Mihomo Logs Tab */

@@ -11161,6 +11161,69 @@ pub async fn cmd_vpn_logs_clear() -> Result<VpnLogsClearResp, String> {
     .map_err(|e| gui_io_err(SURFACE, &e))?
 }
 
+/// Smart Mesh VPN — flush the live Mihomo Fake-IP DNS cache via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_flush_fakeip() -> Result<localapi::LocalVpnActionResult, String> {
+    const SURFACE: &str = "vpn_flush_fakeip";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_flush_fakeip().await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — refresh GeoIP and GeoSite databases independently of core binary sync.
+#[tauri::command]
+pub async fn cmd_vpn_update_geodata() -> Result<localapi::LocalVpnActionResult, String> {
+    const SURFACE: &str = "vpn_update_geodata";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_update_geodata().await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — explicitly restart the managed Mihomo core process via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_restart_core() -> Result<localapi::LocalVpnActionResult, String> {
+    const SURFACE: &str = "vpn_restart_core";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_restart_core().await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct VpnEvalRuleReq {

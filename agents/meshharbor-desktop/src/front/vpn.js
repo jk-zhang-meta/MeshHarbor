@@ -36,6 +36,7 @@
   const DEFAULT_VPN_NODE_HARD_LIMIT_PCT = 95;
   const MIN_VPN_NODE_MONTHLY_QUOTA_BYTES = 1048576;
   const DEFAULT_SYSTEM_PROXY_BYPASS = 'localhost;127.*;10.*;192.168.*;*.local;*.itachi.fans';
+  const DEFAULT_SYSTEM_PROXY_GUARD_INTERVAL_SECS = 30;
   const DEFAULT_TUN_STACK = 'mixed';
   const DEFAULT_TUN_MTU = 1500;
   const DEFAULT_DNS_MODE = 'fake-ip';
@@ -85,6 +86,7 @@
   ];
   const DEFAULT_TEMPLATE_PRESET = 'xboard';
   const NONE_TEMPLATE_PRESET = 'none';
+  const GROUP_GLOBAL = 'GLOBAL';
   const GROUP_NODE_SELECT = '🚀 节点选择';
   const GROUP_AUTO_SELECT = '♻️ 自动选择';
   const GROUP_FAILOVER = '🔄 故障转移';
@@ -101,6 +103,9 @@
     'listen_port',
     'listen_port_input',
     'system_proxy',
+    'system_proxy_guard',
+    'system_proxy_guard_interval_secs',
+    'system_proxy_guard_interval_input',
     'system_proxy_bypass',
     'allow_lan',
     'tun_stack',
@@ -108,12 +113,17 @@
     'tun_mtu',
     'tun_mtu_input',
     'dns_enhanced_mode',
+    'dns_nameservers',
+    'dns_fallback_mode',
+    'dns_fallback',
+    'dns_fake_ip_filter',
     'unified_delay',
     'tcp_concurrent',
     'ipv6_policy',
     'cn_bypass',
     'adblock_enabled',
     'log_level',
+    'keep_core_running',
     'latency_test_url',
     'latency_timeout_ms',
     'template_preset',
@@ -127,15 +137,23 @@
     'listen_port_input',
     'allow_lan',
     'system_proxy',
+    'system_proxy_guard',
+    'system_proxy_guard_interval_secs',
+    'system_proxy_guard_interval_input',
     'system_proxy_bypass',
     'tun_stack',
     'tun_strict_route',
     'tun_mtu',
     'tun_mtu_input',
     'dns_enhanced_mode',
+    'dns_nameservers',
+    'dns_fallback_mode',
+    'dns_fallback',
+    'dns_fake_ip_filter',
     'unified_delay',
     'tcp_concurrent',
     'log_level',
+    'keep_core_running',
     'latency_test_url',
     'latency_timeout_ms',
   ];
@@ -261,6 +279,94 @@
     return 'off';
   }
 
+  function normalizeRouteMode(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'global' || s === 'direct') return s;
+    return 'rule';
+  }
+
+  function primaryGroupNameForMode(routeMode, groups) {
+    const mode = normalizeRouteMode(routeMode);
+    if (mode === 'direct') return 'DIRECT';
+    const list = Array.isArray(groups) ? groups : [];
+    if (mode === 'global') {
+      if (list.some((g) => g && g.name === GROUP_GLOBAL)) return GROUP_GLOBAL;
+      return GROUP_NODE_SELECT;
+    }
+    return GROUP_NODE_SELECT;
+  }
+
+  function filterGroupsForRouteMode(groups, routeMode) {
+    const list = Array.isArray(groups) ? groups : [];
+    const mode = normalizeRouteMode(routeMode);
+    if (mode === 'global') {
+      const globalIdx = list.findIndex((g) => g && g.name === GROUP_GLOBAL);
+      if (globalIdx > 0) {
+        const copy = list.slice();
+        const [globalGrp] = copy.splice(globalIdx, 1);
+        copy.unshift(globalGrp);
+        return copy;
+      }
+      return list.slice();
+    }
+    return list.filter((g) => g && g.name !== GROUP_GLOBAL);
+  }
+
+  function parseStrictGuardInterval(raw) {
+    if (typeof raw === 'number') {
+      return Number.isInteger(raw) && raw >= 10 && raw <= 300 ? raw : null;
+    }
+    const s = String(raw == null ? '' : raw).trim();
+    if (!/^\d+$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n >= 10 && n <= 300 ? n : null;
+  }
+
+  const DNS_INHERIT_SENTINEL = '__inherit__';
+
+  function isDnsInheritSentinelList(raw) {
+    return (
+      Array.isArray(raw) &&
+      raw.length === 1 &&
+      String(raw[0] == null ? '' : raw[0]).trim() === DNS_INHERIT_SENTINEL
+    );
+  }
+
+  function normalizeDnsFallbackMode(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'custom' || s === 'disabled') return s;
+    return 'inherit';
+  }
+
+  function dnsFallbackModeFromStatusValue(val) {
+    if (val == null || isDnsInheritSentinelList(val)) return 'inherit';
+    if (Array.isArray(val)) {
+      return parseDnsListInput(val).length > 0 ? 'custom' : 'disabled';
+    }
+    return 'inherit';
+  }
+
+  function parseDnsListInput(raw) {
+    if (Array.isArray(raw)) {
+      const out = [];
+      for (const item of raw) {
+        const s = String(item == null ? '' : item).trim();
+        if (s && s !== DNS_INHERIT_SENTINEL && !out.includes(s)) out.push(s);
+      }
+      return out;
+    }
+    const out = [];
+    for (const part of String(raw == null ? '' : raw).split(/[,;\n\r]+/)) {
+      const s = part.trim();
+      if (s && s !== DNS_INHERIT_SENTINEL && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+
+  function formatDnsListValue(list) {
+    return Array.isArray(list) ? list.filter(Boolean).join('\n') : '';
+  }
+
   function parseStrictPort(raw) {
     if (typeof raw === 'number') {
       return Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : null;
@@ -313,10 +419,15 @@
 
   const DEFAULT_EXPANDED_GROUP_LIMIT = 1;
 
-  function computeDefaultExpandedGroups(groups) {
+  function computeDefaultExpandedGroups(groups, routeMode) {
     const out = Object.create(null);
     const list = Array.isArray(groups) ? groups : [];
+    const mode = normalizeRouteMode(routeMode);
     let count = 0;
+    if (mode === 'global' && list.some((g) => g && g.name === GROUP_GLOBAL) && count < DEFAULT_EXPANDED_GROUP_LIMIT) {
+      out[GROUP_GLOBAL] = true;
+      count += 1;
+    }
     if (list.some((g) => g && g.name === GROUP_NODE_SELECT) && count < DEFAULT_EXPANDED_GROUP_LIMIT) {
       out[GROUP_NODE_SELECT] = true;
       count += 1;
@@ -738,16 +849,27 @@
     if (validatedUrl === LEGACY_DEFAULT_LATENCY_TEST_URL) {
       writeStorageJson(CLIENT_PREFS_STORAGE_KEY, Object.assign({}, s, { latency_test_url: DEFAULT_LATENCY_TEST_URL }));
     }
+    const guardInterval = parseStrictGuardInterval(s.system_proxy_guard_interval_secs) || DEFAULT_SYSTEM_PROXY_GUARD_INTERVAL_SECS;
     return {
       system_proxy_bypass: typeof s.system_proxy_bypass === 'string' ? s.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+      system_proxy_guard: Boolean(s.system_proxy_guard),
+      system_proxy_guard_interval_secs: guardInterval,
+      system_proxy_guard_interval_input: String(guardInterval),
       tun_stack: normalizeTunStack(s.tun_stack),
       tun_strict_route: typeof s.tun_strict_route === 'boolean' ? s.tun_strict_route : true,
       tun_mtu: mtu,
       tun_mtu_input: String(mtu),
       dns_enhanced_mode: normalizeDnsMode(s.dns_enhanced_mode),
+      dns_nameservers: parseDnsListInput(s.dns_nameservers),
+      dns_fallback_mode: typeof s.dns_fallback_mode === 'string'
+        ? normalizeDnsFallbackMode(s.dns_fallback_mode)
+        : (parseDnsListInput(s.dns_fallback).length > 0 ? 'custom' : 'inherit'),
+      dns_fallback: parseDnsListInput(s.dns_fallback),
+      dns_fake_ip_filter: parseDnsListInput(s.dns_fake_ip_filter),
       unified_delay: typeof s.unified_delay === 'boolean' ? s.unified_delay : true,
       tcp_concurrent: typeof s.tcp_concurrent === 'boolean' ? s.tcp_concurrent : true,
       log_level: normalizeLogLevel(s.log_level),
+      keep_core_running: typeof s.keep_core_running === 'boolean' ? s.keep_core_running : true,
       latency_test_url: latencyTestUrl,
       latency_timeout_ms: latencyTimeout,
     };
@@ -756,19 +878,27 @@
   function saveStoredClientPrefs(draft) {
     if (!draft || typeof draft !== 'object') return;
     const mtu = parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU;
+    const guardInterval = parseStrictGuardInterval(draft.system_proxy_guard_interval_secs) || DEFAULT_SYSTEM_PROXY_GUARD_INTERVAL_SECS;
     const rawTimeout = draft.latency_timeout_ms != null ? Number(draft.latency_timeout_ms) : NaN;
     const latencyTimeout = Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 60000
       ? Math.round(rawTimeout)
       : DEFAULT_DELAY_TIMEOUT_MS;
     writeStorageJson(CLIENT_PREFS_STORAGE_KEY, {
       system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+      system_proxy_guard: Boolean(draft.system_proxy_guard),
+      system_proxy_guard_interval_secs: guardInterval,
       tun_stack: normalizeTunStack(draft.tun_stack),
       tun_strict_route: Boolean(draft.tun_strict_route),
       tun_mtu: mtu,
       dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
+      dns_nameservers: parseDnsListInput(draft.dns_nameservers),
+      dns_fallback_mode: normalizeDnsFallbackMode(draft.dns_fallback_mode),
+      dns_fallback: parseDnsListInput(draft.dns_fallback),
+      dns_fake_ip_filter: parseDnsListInput(draft.dns_fake_ip_filter),
       unified_delay: Boolean(draft.unified_delay),
       tcp_concurrent: Boolean(draft.tcp_concurrent),
       log_level: normalizeLogLevel(draft.log_level),
+      keep_core_running: draft.keep_core_running !== false,
       latency_test_url: normalizeLatencyTestUrl(draft.latency_test_url),
       latency_timeout_ms: latencyTimeout,
     });
@@ -1010,11 +1140,52 @@
     return [];
   }
 
+  function extractLocalCompiledOutbounds(localStatus) {
+    if (!localStatus || typeof localStatus !== 'object') return [];
+    if (localStatus.groups && Array.isArray(localStatus.groups.outbounds)) {
+      return localStatus.groups.outbounds;
+    }
+    return [];
+  }
+
+  function normalizeGroupsSource(localStatus) {
+    if (!localStatus || typeof localStatus !== 'object') return '';
+    const raw = typeof localStatus.groups_source === 'string' ? localStatus.groups_source.trim().toLowerCase() : '';
+    if (raw === 'mihomo' || raw === 'subscription_preview' || raw === 'legacy' || raw === 'unavailable') {
+      return raw;
+    }
+    return '';
+  }
+
+  // Explicit daemon provenance check (`groups_source`):
+  //   - `'unavailable'` => never fall back to stale legacy `topology.exits`
+  //   - `'mihomo' | 'subscription_preview'` => authoritative daemon groups unless user has an
+  //     unsaved pending `template_preset` draft change
+  //   - absent (older daemon) => backward-compatible fallback on `groups.outbounds` or custom sub ID
+  function hasAuthoritativeSubscriptionGroups(localStatus, opts) {
+    if (!localStatus || typeof localStatus !== 'object') return false;
+    const hasPendingPresetDraft = Boolean(opts && opts.hasPendingTemplatePresetDraft);
+    const src = normalizeGroupsSource(localStatus);
+    if (src === 'unavailable' || src === 'legacy') return false;
+    if (src === 'mihomo' || src === 'subscription_preview') {
+      if (hasPendingPresetDraft) return false;
+      return extractLocalCompiledGroups(localStatus).length > 0;
+    }
+    const rawGroups = extractLocalCompiledGroups(localStatus);
+    if (!rawGroups.length) return false;
+    if (extractLocalCompiledOutbounds(localStatus).length > 0) return true;
+    const activeSubId = String(localStatus.active_subscription_id || '').trim();
+    return Boolean(activeSubId && activeSubId !== 'auto');
+  }
+
   function extractLocalGroupSelections(localStatus) {
     const out = {};
     for (const g of extractLocalCompiledGroups(localStatus)) {
       if (!g || typeof g.name !== 'string' || !g.name) continue;
-      if (typeof g.selected === 'string' && g.selected) out[g.name] = g.selected;
+      const sel = typeof g.selected === 'string' && g.selected
+        ? g.selected
+        : (typeof g.now === 'string' && g.now ? g.now : '');
+      if (sel) out[g.name] = sel;
     }
     return out;
   }
@@ -1115,16 +1286,20 @@
     return { exits, regions };
   }
 
-  function buildGroupsFromLocalStatus(localStatus, selections) {
+  function buildGroupsFromLocalStatus(localStatus, selections, opts) {
     const rawGroups = extractLocalCompiledGroups(localStatus);
     if (!rawGroups.length) return [];
     const selMap = selections && typeof selections === 'object' ? selections : {};
+    const dirtyMap = opts && opts.dirtyGroups && typeof opts.dirtyGroups === 'object' ? opts.dirtyGroups : null;
+    const pendingMap = opts && opts.pendingGroups && typeof opts.pendingGroups === 'object' ? opts.pendingGroups : null;
+    const enforceDirtyOrPending = Boolean(dirtyMap || pendingMap);
     const allGroupNames = new Set(rawGroups.map((g) => (g && typeof g.name === 'string' ? g.name : '')).filter(Boolean));
     const regionNames = new Set();
     for (const g of rawGroups) {
       if (!g || typeof g.name !== 'string' || !g.name) continue;
-      if (META_GROUP_NAMES.has(g.name) || BASE_GROUP_NAMES.has(g.name) || g.name.startsWith('📍 ')) continue;
-      const mNames = Array.isArray(g.members) ? g.members.map(extractMemberName).filter(Boolean) : [];
+      if (g.name === GROUP_GLOBAL || META_GROUP_NAMES.has(g.name) || BASE_GROUP_NAMES.has(g.name) || g.name.startsWith('📍 ')) continue;
+      const rawMembers = Array.isArray(g.members) ? g.members : (Array.isArray(g.all) ? g.all : []);
+      const mNames = rawMembers.map(extractMemberName).filter(Boolean);
       if (isFlagPrefixedRegionName(g.name) || (mNames.length > 0 && mNames.every((o) => o.startsWith('📍 ')))) {
         regionNames.add(g.name);
       }
@@ -1134,15 +1309,25 @@
     for (const g of rawGroups) {
       if (!g || typeof g.name !== 'string' || !g.name) continue;
       const kind = normalizeGroupKind(g.type || g.kind);
+      const rawMembers = Array.isArray(g.members) ? g.members : (Array.isArray(g.all) ? g.all : []);
       const rawOpts = [];
-      for (const m of Array.isArray(g.members) ? g.members : []) {
+      for (const m of rawMembers) {
         pushUnique(rawOpts, extractMemberName(m));
       }
-      const chosen = selMap[g.name] || g.selected || '';
-      const defaultSelected = chosen && rawOpts.includes(chosen) ? chosen : (rawOpts[0] || chosen || 'DIRECT');
-      const opts = sortGroupMembersXboardOrder(rawOpts, sortCtx);
+      const allowDraftOverride = !enforceDirtyOrPending || Boolean((dirtyMap && dirtyMap[g.name]) || (pendingMap && pendingMap[g.name]));
+      const draftChoice = allowDraftOverride && typeof selMap[g.name] === 'string' ? selMap[g.name] : '';
+      const liveChoice = typeof g.selected === 'string' && g.selected
+        ? g.selected
+        : (typeof g.now === 'string' && g.now ? g.now : '');
+      const defaultSelected =
+        (draftChoice && rawOpts.includes(draftChoice))
+          ? draftChoice
+          : (liveChoice && rawOpts.includes(liveChoice))
+            ? liveChoice
+            : (rawOpts[0] || liveChoice || draftChoice || 'DIRECT');
+      const optsSorted = sortGroupMembersXboardOrder(rawOpts, sortCtx);
       let category = 'service';
-      if (META_GROUP_NAMES.has(g.name)) category = 'meta';
+      if (g.name === GROUP_GLOBAL || META_GROUP_NAMES.has(g.name)) category = 'meta';
       else if (BASE_GROUP_NAMES.has(g.name)) category = 'base';
       else if (g.name.startsWith('📍 ')) category = 'city';
       else if (regionNames.has(g.name)) category = 'region';
@@ -1150,9 +1335,9 @@
         name: g.name,
         category,
         kind,
-        editable: kind === 'select' && opts.length > 0,
+        editable: kind === 'select' && optsSorted.length > 0,
         manualOnly: g.name === GROUP_SHARED_AUTH,
-        options: opts,
+        options: optsSorted,
         selected: defaultSelected,
       });
     }
@@ -1163,20 +1348,30 @@
     const map = new Map();
     for (const g of extractLocalCompiledGroups(localStatus)) {
       if (!g || typeof g.name !== 'string' || !g.name) continue;
-      const members = Array.isArray(g.members) ? g.members.map(extractMemberName).filter(Boolean) : [];
+      const rawMembers = Array.isArray(g.members) ? g.members : (Array.isArray(g.all) ? g.all : []);
+      const members = rawMembers.map(extractMemberName).filter(Boolean);
+      const sel = typeof g.selected === 'string' && g.selected
+        ? g.selected
+        : (typeof g.now === 'string' && g.now ? g.now : null);
       map.set(g.name, {
         kind: normalizeGroupKind(g.type || g.kind),
-        selected: typeof g.selected === 'string' && g.selected ? g.selected : null,
+        selected: sel,
         members,
       });
     }
     return map;
   }
 
-  function buildVisibleTemplateGroups(topology, templateOrPreset, selections, localStatus) {
+  function buildVisibleTemplateGroups(topology, templateOrPreset, selections, localStatus, opts) {
     const isPayload = Boolean(templateOrPreset && typeof templateOrPreset === 'object' && Array.isArray(templateOrPreset.groups));
     const normPreset = isPayload ? normalizeTemplatePreset(templateOrPreset.id) : normalizeTemplatePreset(templateOrPreset);
     let selMap = selections && typeof selections === 'object' ? selections : {};
+    if (normalizeGroupsSource(localStatus) === 'unavailable') {
+      return [];
+    }
+    if (hasAuthoritativeSubscriptionGroups(localStatus, opts)) {
+      return buildGroupsFromLocalStatus(localStatus, selMap, opts);
+    }
     let effectiveTopo = topology;
     const localGroupByName = indexLocalCompiledGroups(localStatus);
 
@@ -1925,6 +2120,9 @@
       listen_port: 7890,
       listen_port_input: '7890',
       system_proxy: false,
+      system_proxy_guard: prefs.system_proxy_guard,
+      system_proxy_guard_interval_secs: prefs.system_proxy_guard_interval_secs,
+      system_proxy_guard_interval_input: prefs.system_proxy_guard_interval_input,
       system_proxy_bypass: prefs.system_proxy_bypass,
       allow_lan: false,
       tun_stack: prefs.tun_stack,
@@ -1932,12 +2130,17 @@
       tun_mtu: prefs.tun_mtu,
       tun_mtu_input: prefs.tun_mtu_input,
       dns_enhanced_mode: prefs.dns_enhanced_mode,
+      dns_nameservers: prefs.dns_nameservers,
+      dns_fallback_mode: prefs.dns_fallback_mode,
+      dns_fallback: prefs.dns_fallback,
+      dns_fake_ip_filter: prefs.dns_fake_ip_filter,
       unified_delay: prefs.unified_delay,
       tcp_concurrent: prefs.tcp_concurrent,
       ipv6_policy: 'prefer_ipv4',
       cn_bypass: true,
       adblock_enabled: true,
       log_level: prefs.log_level,
+      keep_core_running: prefs.keep_core_running,
       latency_test_url: prefs.latency_test_url,
       latency_timeout_ms: prefs.latency_timeout_ms,
       template_preset: DEFAULT_TEMPLATE_PRESET,
@@ -2774,12 +2977,11 @@
     if (!raw || typeof raw !== 'object') return null;
     const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
     const id = String(raw.id || '').trim();
+    const dstIp = String(raw.dst_ip || raw.destination_ip || meta.destinationIP || '').trim();
     const host = String(
       raw.host ||
       meta.host ||
-      raw.dst_ip ||
-      raw.destination_ip ||
-      meta.destinationIP ||
+      dstIp ||
       meta.remoteDestination ||
       '',
     ).trim();
@@ -2791,6 +2993,14 @@
       ? (port ? (host.includes(':') && !host.startsWith('[') ? '[' + host + ']:' + port : host + ':' + port) : host)
       : (port ? ':' + port : '—');
     const network = String(raw.network || meta.network || '').trim().toUpperCase();
+    const connType = String(raw.conn_type || raw.type || meta.type || '').trim();
+    const sniffHost = String(raw.sniff_host || raw.sniffHost || meta.sniffHost || '').trim();
+    const sourceIp = String(raw.source_ip || raw.sourceIP || meta.sourceIP || '').trim();
+    const sourcePortRaw = raw.source_port ?? raw.sourcePort ?? meta.sourcePort ?? '';
+    const sourcePort = sourcePortRaw !== '' && sourcePortRaw !== null && sourcePortRaw !== undefined && Number(sourcePortRaw) !== 0
+      ? String(sourcePortRaw).trim()
+      : '';
+    const processPath = String(raw.process_path || raw.processPath || meta.processPath || '').trim();
     const rule = String(raw.rule || '').trim();
     const rulePayload = String(raw.rule_payload ?? raw.rulePayload ?? '').trim();
     let chains = [];
@@ -2807,9 +3017,16 @@
     return {
       id,
       host,
+      dst_ip: dstIp,
+      dst_port: port,
       port,
       hostPort,
       network,
+      conn_type: connType,
+      sniff_host: sniffHost,
+      source_ip: sourceIp,
+      source_port: sourcePort,
+      process_path: processPath,
       rule,
       rulePayload,
       ruleText: rule ? (rulePayload ? rule + ' · ' + rulePayload : rule) : (rulePayload || '—'),
@@ -3023,6 +3240,7 @@
       REGION_PRESETS,
       CARRIER_TRAFFIC_POLICIES,
       CARRIER_BILLING_MODES,
+      GROUP_GLOBAL,
       GROUP_NODE_SELECT,
       GROUP_AUTO_SELECT,
       GROUP_FAILOVER,
@@ -3034,8 +3252,17 @@
       normalizeTemplatePreset,
       normalizeIpv6Policy,
       normalizeGatewayMode,
+      normalizeRouteMode,
+      primaryGroupNameForMode,
+      filterGroupsForRouteMode,
       parseStrictPort,
       parseStrictMtu,
+      parseStrictGuardInterval,
+      DNS_INHERIT_SENTINEL,
+      normalizeDnsFallbackMode,
+      dnsFallbackModeFromStatusValue,
+      parseDnsListInput,
+      formatDnsListValue,
       normalizeTunStack,
       normalizeDnsMode,
       normalizeLogLevel,
@@ -3061,8 +3288,11 @@
       sortGroupsRouterOrder,
       filterAndSortProxyMembers,
       regionLabelForCode,
+      normalizeGroupsSource,
+      hasAuthoritativeSubscriptionGroups,
       extractLocalGroupSelections,
       deriveFallbackTopologyFromStatus,
+      buildGroupsFromLocalStatus,
       buildVisibleTemplateGroups,
       filterVisibleGroups,
       ruleTypeClass,
@@ -3170,6 +3400,7 @@
     tab: 'home',
     adminSubTab: 'nodes',
     homeQuickGroup: GROUP_NODE_SELECT,
+    homeQuickGroupMode: 'rule',
     subActiveProfileId: 'auto',
     subCustomProfiles: [],
     subAddOpen: false,
@@ -3217,6 +3448,7 @@
     hasTopology: false,
     initialLoadSettled: false,
     hydrating: false,
+    customDnsDirty: false,
     statusUpdatedAt: 0,
     topologyUpdatedAt: 0,
     lastNonOffGatewayMode: 'proxy',
@@ -3297,6 +3529,7 @@
     probing: false,
     syncingCore: false,
     updatingGeo: false,
+    flushingFakeIp: false,
     restartingCore: false,
     closingConns: false,
     statusLoadError: null,
@@ -3346,19 +3579,94 @@
       },
       async connectionsFast() {
         const status = await invoke('cmd_vpn_status');
+        const conns = (status && status.live_connections) || [];
         return {
-          connections: (status && status.live_connections) || [],
+          connections: conns,
           upload_total: (status && status.bytes_tx) || 0,
           download_total: (status && status.bytes_rx) || 0,
           upload_speed_bps: (status && status.tx_bps) || 0,
           download_speed_bps: (status && status.rx_bps) || 0,
           memory_bytes: 0,
+          truncated: true,
+          total_active: conns.length,
+          runtime_generation: 0,
           from_fast_api: false,
           fallbackStatus: status,
         };
       },
-      async logsFetch() { return { entries: [], next_seq: 0, dropped: 0, unsupported: true }; },
+      async logsFetch() {
+        return {
+          entries: [],
+          next_seq: 0,
+          dropped: 0,
+          dropped_before_seq: 0,
+          stream_generation: 0,
+          connected: false,
+          stream_error: null,
+          unsupported: true,
+        };
+      },
       async logsClear() { return { ok: true, unsupported: true }; },
+      async flushFakeIp() {
+        try {
+          const res = await invoke('cmd_vpn_flush_fakeip');
+          const status = res && typeof res.status === 'string' ? res.status.toLowerCase() : 'flushed';
+          return {
+            ok: res ? res.ok !== false && status !== 'failed' && status !== 'unsupported' : true,
+            status,
+            detail: res && res.detail ? String(res.detail) : null,
+            core_restarted: Boolean(res && res.core_restarted),
+            unsupported: status === 'unsupported',
+            unknownCommand: false,
+          };
+        } catch (err) {
+          const msg = String((err && err.message) || err || '').toLowerCase();
+          if ((msg.includes('command') && msg.includes('not found')) || msg.includes('unknown command') || msg.includes('unknown variant')) {
+            return { ok: false, status: 'unsupported', detail: String((err && err.message) || err || ''), core_restarted: false, unsupported: true, unknownCommand: true };
+          }
+          throw err;
+        }
+      },
+      async updateGeodata() {
+        try {
+          const res = await invoke('cmd_vpn_update_geodata');
+          const status = res && typeof res.status === 'string' ? res.status.toLowerCase() : 'updated';
+          return {
+            ok: res ? res.ok !== false && status !== 'failed' && status !== 'unsupported' : true,
+            status,
+            detail: res && res.detail ? String(res.detail) : null,
+            core_restarted: Boolean(res && res.core_restarted),
+            unsupported: status === 'unsupported',
+            unknownCommand: false,
+          };
+        } catch (err) {
+          const msg = String((err && err.message) || err || '').toLowerCase();
+          if ((msg.includes('command') && msg.includes('not found')) || msg.includes('unknown command') || msg.includes('unknown variant')) {
+            return { ok: false, status: 'unsupported', detail: String((err && err.message) || err || ''), core_restarted: false, unsupported: true, unknownCommand: true };
+          }
+          throw err;
+        }
+      },
+      async restartCore() {
+        try {
+          const res = await invoke('cmd_vpn_restart_core');
+          const status = res && typeof res.status === 'string' ? res.status.toLowerCase() : 'restarted';
+          return {
+            ok: res ? res.ok !== false && status !== 'failed' && status !== 'unsupported' : true,
+            status,
+            detail: res && res.detail ? String(res.detail) : null,
+            core_restarted: Boolean(res && res.core_restarted),
+            unsupported: status === 'unsupported',
+            unknownCommand: false,
+          };
+        } catch (err) {
+          const msg = String((err && err.message) || err || '').toLowerCase();
+          if ((msg.includes('command') && msg.includes('not found')) || msg.includes('unknown command') || msg.includes('unknown variant')) {
+            return { ok: false, status: 'unsupported', detail: String((err && err.message) || err || ''), core_restarted: false, unsupported: true, unknownCommand: true };
+          }
+          throw err;
+        }
+      },
     };
   }
 
@@ -3714,6 +4022,37 @@
       if (typeof ls.log_level === 'string' && ls.log_level.trim()) {
         fields.log_level = normalizeLogLevel(ls.log_level);
       }
+      if (typeof ls.keep_core_running === 'boolean') {
+        fields.keep_core_running = ls.keep_core_running;
+      }
+      if (typeof ls.system_proxy_guard === 'boolean') {
+        fields.system_proxy_guard = ls.system_proxy_guard;
+      }
+      if (ls.system_proxy_guard_interval_secs != null) {
+        const parsedGuard = parseStrictGuardInterval(ls.system_proxy_guard_interval_secs);
+        if (parsedGuard !== null) {
+          fields.system_proxy_guard_interval_secs = parsedGuard;
+          fields.system_proxy_guard_interval_input = String(parsedGuard);
+        }
+      }
+      if (ls.dns_nameservers == null || isDnsInheritSentinelList(ls.dns_nameservers)) {
+        fields.dns_nameservers = [];
+      } else if (Array.isArray(ls.dns_nameservers)) {
+        fields.dns_nameservers = parseDnsListInput(ls.dns_nameservers);
+      }
+      if (ls.dns_fallback == null || isDnsInheritSentinelList(ls.dns_fallback)) {
+        fields.dns_fallback_mode = 'inherit';
+        fields.dns_fallback = [];
+      } else if (Array.isArray(ls.dns_fallback)) {
+        const parsedFb = parseDnsListInput(ls.dns_fallback);
+        fields.dns_fallback_mode = parsedFb.length > 0 ? 'custom' : 'disabled';
+        fields.dns_fallback = parsedFb;
+      }
+      if (ls.dns_fake_ip_filter == null || isDnsInheritSentinelList(ls.dns_fake_ip_filter)) {
+        fields.dns_fake_ip_filter = [];
+      } else if (Array.isArray(ls.dns_fake_ip_filter)) {
+        fields.dns_fake_ip_filter = parseDnsListInput(ls.dns_fake_ip_filter);
+      }
     }
     if (prof || ls) {
       fields.route_mode = (ls && ls.route_mode) || (prof && prof.route_mode) || 'rule';
@@ -3749,6 +4088,14 @@
     const prof = st.topology && st.topology.profile ? st.topology.profile : null;
     if (!ls && !prof) return;
     const serverFields = deriveStatusDraftFields(ls, prof);
+    if (force) {
+      st.customDnsDirty = false;
+    } else if (st.customDnsDirty) {
+      delete serverFields.dns_nameservers;
+      delete serverFields.dns_fallback_mode;
+      delete serverFields.dns_fallback;
+      delete serverFields.dns_fake_ip_filter;
+    }
     drafts.hydrate('local', serverFields, Boolean(force));
   }
 
@@ -3804,6 +4151,39 @@
     }
     if (typeof status.log_level === 'string' && status.log_level.trim()) {
       fields.log_level = normalizeLogLevel(status.log_level);
+    }
+    if (typeof status.keep_core_running === 'boolean') {
+      fields.keep_core_running = status.keep_core_running;
+    }
+    if (typeof status.system_proxy_guard === 'boolean') {
+      fields.system_proxy_guard = status.system_proxy_guard;
+    }
+    if (status.system_proxy_guard_interval_secs != null) {
+      const parsedGuard = parseStrictGuardInterval(status.system_proxy_guard_interval_secs);
+      if (parsedGuard !== null) {
+        fields.system_proxy_guard_interval_secs = parsedGuard;
+        fields.system_proxy_guard_interval_input = String(parsedGuard);
+      }
+    }
+    if (!st.customDnsDirty) {
+      if (status.dns_nameservers == null || isDnsInheritSentinelList(status.dns_nameservers)) {
+        fields.dns_nameservers = [];
+      } else if (Array.isArray(status.dns_nameservers)) {
+        fields.dns_nameservers = parseDnsListInput(status.dns_nameservers);
+      }
+      if (status.dns_fallback == null || isDnsInheritSentinelList(status.dns_fallback)) {
+        fields.dns_fallback_mode = 'inherit';
+        fields.dns_fallback = [];
+      } else if (Array.isArray(status.dns_fallback)) {
+        const parsedFb = parseDnsListInput(status.dns_fallback);
+        fields.dns_fallback_mode = parsedFb.length > 0 ? 'custom' : 'disabled';
+        fields.dns_fallback = parsedFb;
+      }
+      if (status.dns_fake_ip_filter == null || isDnsInheritSentinelList(status.dns_fake_ip_filter)) {
+        fields.dns_fake_ip_filter = [];
+      } else if (Array.isArray(status.dns_fake_ip_filter)) {
+        fields.dns_fake_ip_filter = parseDnsListInput(status.dns_fake_ip_filter);
+      }
     }
     if (status.route_mode) fields.route_mode = status.route_mode;
     if (status.ipv6_policy) fields.ipv6_policy = normalizeIpv6Policy(status.ipv6_policy);
@@ -3923,11 +4303,15 @@
     }
     const syncCoreBtn = $('vpn-btn-sync-core');
     if (syncCoreBtn) {
-      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || locked;
+      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || st.flushingFakeIp || st.restartingCore || locked;
     }
     const updateGeoBtn = $('vpn-btn-update-geo');
     if (updateGeoBtn) {
-      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || locked;
+      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || st.flushingFakeIp || st.restartingCore || locked;
+    }
+    const flushFakeIpBtn = $('vpn-btn-flush-fakeip');
+    if (flushFakeIpBtn) {
+      flushFakeIpBtn.disabled = st.flushingFakeIp || st.syncingCore || st.updatingGeo || st.restartingCore || locked;
     }
   }
 
@@ -4400,27 +4784,71 @@
     }
   }
 
+  function buildLocalGroupResolutionOpts(draft) {
+    const d = draft || drafts.get('local');
+    return {
+      dirtyGroups: (d && d.dirtyGroups) || {},
+      pendingGroups: (d && d.pendingGroups) || {},
+      hasPendingTemplatePresetDraft: Boolean(d && d.dirtyFields && d.dirtyFields.template_preset),
+    };
+  }
+
   function renderHomeQuickSelectors() {
     const groupSel = $('vpn-home-quick-group');
     const nodeSel = $('vpn-home-quick-node');
     if (!groupSel && !nodeSel) return;
 
     const draft = drafts.get('local');
+    const routeMode = normalizeRouteMode(draft.route_mode);
     const norm = normalizeTemplatePreset(draft.template_preset);
     const tpl = activeTemplatePayload();
-    const allGroups = buildVisibleTemplateGroups(
+    const rawGroups = buildVisibleTemplateGroups(
       st.topology,
       tpl || norm,
       draft.group_selections || {},
       st.localStatus,
+      buildLocalGroupResolutionOpts(draft),
     );
-    const editableGroups = allGroups.filter((g) => g.editable && g.options.length > 0);
-    const pool = editableGroups.length ? editableGroups : allGroups;
     const locked = !isHydratedForSave() || isUnsupportedRuntime();
+
+    if (routeMode === 'direct') {
+      st.homeQuickGroupMode = 'direct';
+      if (groupSel) {
+        groupSel.replaceChildren();
+        const o = document.createElement('option');
+        o.value = 'DIRECT';
+        o.textContent = 'DIRECT';
+        o.selected = true;
+        groupSel.appendChild(o);
+        groupSel.value = 'DIRECT';
+        groupSel.disabled = true;
+      }
+      if (nodeSel) {
+        nodeSel.replaceChildren();
+        const o = document.createElement('option');
+        o.value = 'DIRECT';
+        o.textContent = 'DIRECT';
+        o.selected = true;
+        nodeSel.appendChild(o);
+        nodeSel.value = 'DIRECT';
+        nodeSel.disabled = true;
+      }
+      return;
+    }
+
+    const modeGroups = filterGroupsForRouteMode(rawGroups, routeMode);
+    const editableGroups = modeGroups.filter((g) => g.editable && g.options.length > 0);
+    const pool = editableGroups.length ? editableGroups : modeGroups;
+    const primaryName = primaryGroupNameForMode(routeMode, pool);
+
+    if (st.homeQuickGroupMode !== routeMode) {
+      st.homeQuickGroupMode = routeMode;
+      st.homeQuickGroup = primaryName;
+    }
 
     let chosenGroup = pool.find((g) => g.name === st.homeQuickGroup) || null;
     if (!chosenGroup) {
-      chosenGroup = pool.find((g) => g.name === GROUP_NODE_SELECT) || pool[0] || null;
+      chosenGroup = pool.find((g) => g.name === primaryName) || pool[0] || null;
     }
     if (chosenGroup) st.homeQuickGroup = chosenGroup.name;
 
@@ -4479,13 +4907,20 @@
     const isAdmin = isAdminTopology(st.topology);
     const entries = isAdmin ? ((st.topology && st.topology.entries) || []) : [];
     const ls = st.localStatus;
+    const routeMode = normalizeRouteMode((ls && ls.route_mode) || drafts.get('local').route_mode);
 
     const firstPath = ls && Array.isArray(ls.active_paths) && ls.active_paths[0]
       ? ls.active_paths[0]
       : (ls && ls.active_path ? ls.active_path : null);
     if (exitEl) {
       const active = Boolean(ls && ls.running && normalizeGatewayMode(ls.gateway_mode) !== 'off');
-      if (firstPath) {
+      if (active && routeMode === 'direct') {
+        exitEl.textContent = 'DIRECT';
+      } else if (active && routeMode === 'global') {
+        const localSel = extractLocalGroupSelections(ls);
+        const primary = primaryGroupNameForMode('global', extractLocalCompiledGroups(ls));
+        exitEl.textContent = localSel[primary] || localSel[GROUP_NODE_SELECT] || (firstPath && (firstPath.target || firstPath.exit_id)) || '—';
+      } else if (firstPath) {
         exitEl.textContent = firstPath.target || firstPath.exit_id || firstPath.exit_node_id || '—';
       } else if (active) {
         const localSel = extractLocalGroupSelections(ls);
@@ -4851,14 +5286,20 @@
     if (!ls || !ls.running) return null;
     const mode = normalizeGatewayMode(ls.gateway_mode);
     if (mode === 'off') return null;
-    const routeMode = String(ls.route_mode || 'rule').trim().toLowerCase();
+    const routeMode = normalizeRouteMode(ls.route_mode);
     const firstPath = Array.isArray(ls.active_paths) && ls.active_paths[0]
       ? ls.active_paths[0]
       : (ls.active_path || null);
     const pathTarget = firstPath ? String(firstPath.target || firstPath.exit_id || firstPath.exit_node_id || '') : '';
     const localSel = extractLocalGroupSelections(ls);
-    const draftSel = (drafts.get('local').group_selections || {})[GROUP_NODE_SELECT] || '';
-    const mainSel = String(localSel[GROUP_NODE_SELECT] || draftSel || '');
+    const draftSel = drafts.get('local').group_selections || {};
+    let mainSel = '';
+    if (routeMode === 'direct') {
+      mainSel = 'DIRECT';
+    } else {
+      const primaryName = primaryGroupNameForMode(routeMode, extractLocalCompiledGroups(ls));
+      mainSel = String(localSel[primaryName] || draftSel[primaryName] || localSel[GROUP_NODE_SELECT] || draftSel[GROUP_NODE_SELECT] || '');
+    }
     return mode + '|' + routeMode + '|' + pathTarget + '|' + mainSel;
   }
 
@@ -5069,6 +5510,87 @@
       bypassEl.disabled = locked;
     }
 
+    const guardEl = $('vpn-system-proxy-guard');
+    if (guardEl) {
+      guardEl.checked = Boolean(draft.system_proxy_guard);
+      guardEl.disabled = locked;
+    }
+
+    const guardIntervalEl = $('vpn-system-proxy-guard-interval');
+    if (guardIntervalEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== guardIntervalEl) {
+        guardIntervalEl.value = draft.system_proxy_guard_interval_input != null
+          ? String(draft.system_proxy_guard_interval_input)
+          : String(draft.system_proxy_guard_interval_secs || DEFAULT_SYSTEM_PROXY_GUARD_INTERVAL_SECS);
+      }
+      guardIntervalEl.disabled = locked || !draft.system_proxy_guard;
+    }
+
+    const keepCoreEl = $('vpn-keep-core-running');
+    if (keepCoreEl) {
+      keepCoreEl.checked = draft.keep_core_running !== false;
+      keepCoreEl.disabled = locked;
+    }
+
+    const dnsNsEl = $('vpn-dns-nameservers');
+    if (dnsNsEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== dnsNsEl) {
+        dnsNsEl.value = formatDnsListValue(draft.dns_nameservers);
+      }
+      dnsNsEl.disabled = locked;
+    }
+
+    const dnsFbMode = normalizeDnsFallbackMode(draft.dns_fallback_mode);
+    const dnsFbModeEl = $('vpn-dns-fallback-mode');
+    if (dnsFbModeEl) {
+      dnsFbModeEl.value = dnsFbMode;
+      dnsFbModeEl.disabled = locked;
+    }
+
+    const dnsFbEl = $('vpn-dns-fallback');
+    if (dnsFbEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== dnsFbEl) {
+        dnsFbEl.value = dnsFbMode === 'custom' ? formatDnsListValue(draft.dns_fallback) : '';
+      }
+      dnsFbEl.disabled = locked || dnsFbMode !== 'custom';
+      if (dnsFbMode === 'inherit') {
+        dnsFbEl.placeholder = t(
+          'vpn.settings.dnsFallbackInheritPlaceholder',
+          null,
+          'Inheriting profile / daemon default fallback DNS servers',
+        );
+      } else if (dnsFbMode === 'disabled') {
+        dnsFbEl.placeholder = t(
+          'vpn.settings.dnsFallbackDisabledPlaceholder',
+          null,
+          'Fallback DNS disabled (no fallback resolvers)',
+        );
+      } else {
+        dnsFbEl.placeholder = t(
+          'vpn.settings.dnsFallbackPlaceholder',
+          null,
+          'https://1.1.1.1/dns-query, tls://8.8.8.8:853',
+        );
+      }
+    }
+
+    const dnsFipEl = $('vpn-dns-fake-ip-filter');
+    if (dnsFipEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== dnsFipEl) {
+        dnsFipEl.value = formatDnsListValue(draft.dns_fake_ip_filter);
+      }
+      dnsFipEl.disabled = locked;
+    }
+
+    const dnsApplyBtn = $('vpn-btn-dns-custom-apply');
+    if (dnsApplyBtn) {
+      dnsApplyBtn.disabled = locked || st.saving;
+    }
+
     const tunStackEl = $('vpn-tun-stack');
     if (tunStackEl) {
       tunStackEl.value = normalizeTunStack(draft.tun_stack);
@@ -5160,21 +5682,28 @@
     }
     const syncCoreBtn = $('vpn-btn-sync-core');
     if (syncCoreBtn) {
-      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || locked;
+      syncCoreBtn.disabled = st.syncingCore || st.updatingGeo || st.flushingFakeIp || st.restartingCore || locked;
       syncCoreBtn.textContent = st.syncingCore
         ? t('vpn.settings.syncingCore', null, 'Updating Core…')
         : t('vpn.settings.syncCore', null, 'Check / Update Core');
     }
     const updateGeoBtn = $('vpn-btn-update-geo');
     if (updateGeoBtn) {
-      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || st.restartingCore || locked;
+      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || st.flushingFakeIp || st.restartingCore || locked;
       updateGeoBtn.textContent = st.updatingGeo
         ? t('vpn.settings.updatingGeo', null, 'Updating GeoData…')
         : t('vpn.settings.updateGeo', null, 'Update GeoData');
     }
+    const flushFakeIpBtn = $('vpn-btn-flush-fakeip');
+    if (flushFakeIpBtn) {
+      flushFakeIpBtn.disabled = st.flushingFakeIp || st.restartingCore || st.syncingCore || st.updatingGeo || locked;
+      flushFakeIpBtn.textContent = st.flushingFakeIp
+        ? t('vpn.settings.flushingFakeIp', null, 'Flushing…')
+        : t('vpn.settings.flushFakeIp', null, 'Flush Fake-IP Cache');
+    }
     const restartCoreBtn = $('vpn-btn-restart-core');
     if (restartCoreBtn) {
-      restartCoreBtn.disabled = st.restartingCore || st.syncingCore || st.updatingGeo || locked;
+      restartCoreBtn.disabled = st.restartingCore || st.flushingFakeIp || st.syncingCore || st.updatingGeo || locked;
       restartCoreBtn.textContent = st.restartingCore
         ? t('vpn.settings.restartingCore', null, 'Restarting…')
         : t('vpn.settings.restartCore', null, 'Restart Core');
@@ -6445,8 +6974,13 @@
     st.pollSeq += 1;
     clearPollTimer();
     drafts.patch('local', { route_mode: mode });
+    if (mode === 'global') {
+      st.expandedGroups[GROUP_GLOBAL] = true;
+    }
     renderControls();
     renderHeaderChrome();
+    if (st.tab === 'proxies') renderGroupsGrid();
+    else if (st.tab === 'home') renderSmartRouteAndEntries();
 
     try {
       const res = await vpnApi.setMode(mode);
@@ -6464,6 +6998,8 @@
       setActionError(null);
       renderControls();
       renderHeaderChrome();
+      if (st.tab === 'proxies') renderGroupsGrid();
+      else if (st.tab === 'home') renderSmartRouteAndEntries();
       void syncProfileSelectionsInBackground(epoch, { route_mode: mode });
       return true;
     } catch (err) {
@@ -6472,6 +7008,8 @@
       setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
       renderControls();
       renderHeaderChrome();
+      if (st.tab === 'proxies') renderGroupsGrid();
+      else if (st.tab === 'home') renderSmartRouteAndEntries();
       return false;
     } finally {
       if (seq === st.routeModeSeq && isSessionStillValid(epoch)) {
@@ -6481,7 +7019,7 @@
   }
 
   async function restartVpnCore() {
-    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || st.restartingCore || st.syncingCore || st.updatingGeo) {
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || st.restartingCore || st.flushingFakeIp || st.syncingCore || st.updatingGeo) {
       return false;
     }
     st.restartingCore = true;
@@ -6492,41 +7030,97 @@
     setNotice(null);
     renderControls();
     try {
-      const draft = drafts.get('local');
-      const normPreset = normalizeTemplatePreset(draft.template_preset);
-      const req = {
-        enabled: true,
-        gateway_mode: draft.gateway_mode === 'tun' ? 'tun' : 'proxy',
-        route_mode: draft.route_mode || 'rule',
-        listen_port: parseStrictPort(draft.listen_port) || 7890,
-        allow_lan: Boolean(draft.allow_lan),
-        system_proxy: draft.gateway_mode === 'tun' ? false : Boolean(draft.system_proxy),
-        system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
-        tun_stack: normalizeTunStack(draft.tun_stack),
-        tun_strict_route: draft.tun_strict_route !== false,
-        tun_mtu: parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU,
-        dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
-        unified_delay: draft.unified_delay !== false,
-        tcp_concurrent: draft.tcp_concurrent !== false,
-        log_level: normalizeLogLevel(draft.log_level),
-        keep_core_running: true,
-        template_preset: normPreset,
-        force_template_sync: true,
-      };
-      const status = await invoke('cmd_vpn_apply', { req });
+      const res = await vpnApi.restartCore();
       if (!isSessionStillValid(epoch)) return false;
-      reconcileFromReturnedStatus(status, 0);
+      if (res && res.unknownCommand) {
+        // Older bridge/daemon fallback: force reload via cmd_vpn_apply.
+        const draft = drafts.get('local');
+        const normPreset = normalizeTemplatePreset(draft.template_preset);
+        const req = {
+          enabled: true,
+          gateway_mode: draft.gateway_mode === 'tun' ? 'tun' : 'proxy',
+          route_mode: draft.route_mode || 'rule',
+          listen_port: parseStrictPort(draft.listen_port) || 7890,
+          allow_lan: Boolean(draft.allow_lan),
+          system_proxy: draft.gateway_mode === 'tun' ? false : Boolean(draft.system_proxy),
+          system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+          tun_stack: normalizeTunStack(draft.tun_stack),
+          tun_strict_route: draft.tun_strict_route !== false,
+          tun_mtu: parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU,
+          dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
+          unified_delay: draft.unified_delay !== false,
+          tcp_concurrent: draft.tcp_concurrent !== false,
+          log_level: normalizeLogLevel(draft.log_level),
+          keep_core_running: draft.keep_core_running !== false,
+          template_preset: normPreset,
+          force_template_sync: true,
+        };
+        const status = await invoke('cmd_vpn_apply', { req });
+        if (!isSessionStillValid(epoch)) return false;
+        reconcileFromReturnedStatus(status, 0);
+        setNotice(t('vpn.notice.coreRestarted', null, 'Mihomo core reloaded cleanly.'));
+        renderActiveTab(false);
+        return true;
+      }
+      if (res && res.status === 'unsupported') {
+        setActionError(
+          res.detail || t('vpn.err.restartCoreUnsupported', null, 'Restarting core is not supported by this daemon version.'),
+        );
+        return false;
+      }
+      if (!res || !res.ok || res.status === 'failed') {
+        const detail = (res && res.detail) || t('vpn.err.unknown', null, 'Unknown error');
+        setActionError(t('vpn.err.restartCoreFailed', { err: detail }, 'Core restart failed: ' + detail));
+        return false;
+      }
       setNotice(t('vpn.notice.coreRestarted', null, 'Mihomo core reloaded cleanly.'));
-      renderActiveTab(false);
+      void refreshLive(false);
       return true;
     } catch (err) {
       if (!isSessionStillValid(epoch)) return false;
-      setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+      setActionError(t('vpn.err.restartCoreFailed', { err: parseErr(err) }, 'Core restart failed: ' + parseErr(err)));
       return false;
     } finally {
       st.restartingCore = false;
       renderControls();
       if (isSessionStillValid(epoch)) scheduleNextPoll();
+    }
+  }
+
+  async function flushVpnFakeIp() {
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || st.flushingFakeIp || st.restartingCore || st.syncingCore || st.updatingGeo) {
+      return false;
+    }
+    st.flushingFakeIp = true;
+    const epoch = currentAuthEpoch();
+    setActionError(null);
+    setNotice(null);
+    renderControls();
+    try {
+      const res = await vpnApi.flushFakeIp();
+      if (!isSessionStillValid(epoch)) return false;
+      if (res && (res.status === 'unsupported' || res.unsupported)) {
+        setActionError(
+          res.detail && !res.unknownCommand
+            ? res.detail
+            : t('vpn.err.flushFakeIpUnsupported', null, 'Flushing Fake-IP cache is not supported by this daemon version.'),
+        );
+        return false;
+      }
+      if (!res || !res.ok || res.status === 'failed') {
+        const detail = (res && res.detail) || t('vpn.err.unknown', null, 'Unknown error');
+        setActionError(t('vpn.err.flushFakeIpFailed', { err: detail }, 'Failed to flush Fake-IP cache: ' + detail));
+        return false;
+      }
+      setNotice(t('vpn.notice.fakeIpFlushed', null, 'Fake-IP DNS cache flushed.'));
+      return true;
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return false;
+      setActionError(t('vpn.err.flushFakeIpFailed', { err: parseErr(err) }, 'Failed to flush Fake-IP cache: ' + parseErr(err)));
+      return false;
+    } finally {
+      st.flushingFakeIp = false;
+      renderControls();
     }
   }
 
@@ -6665,6 +7259,19 @@
       exitMetaByOpt.set('📍 ' + ex.name, ex);
       exitMetaByOpt.set(ex.name, ex);
     }
+    for (const ob of extractLocalCompiledOutbounds(st.localStatus)) {
+      if (!ob || typeof ob.name !== 'string' || !ob.name) continue;
+      if (!exitMetaByOpt.has(ob.name)) {
+        const meta = {
+          name: ob.name,
+          endpoints: ob.type ? [{ protocol: String(ob.type) }] : [],
+        };
+        if (typeof ob.online === 'boolean') {
+          meta.online = ob.online;
+        }
+        exitMetaByOpt.set(ob.name, meta);
+      }
+    }
     return exitMetaByOpt;
   }
 
@@ -6690,11 +7297,15 @@
     }
     if ((st.groupSearch || '').trim()) {
       const draft = drafts.get('local');
-      const allGroups = getCachedVisibleTemplateGroups(
-        st.topology,
-        activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
-        draft.group_selections || {},
-        st.localStatus,
+      const allGroups = filterGroupsForRouteMode(
+        getCachedVisibleTemplateGroups(
+          st.topology,
+          activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+          draft.group_selections || {},
+          st.localStatus,
+          buildLocalGroupResolutionOpts(draft),
+        ),
+        draft.route_mode,
       );
       const visible = filterVisibleGroups(allGroups, st.groupSearch);
       if (!visible.some((g) => g.name === groupName)) {
@@ -6749,26 +7360,54 @@
     }, LOCATE_HIGHLIGHT_MS);
   }
 
-  function getCachedVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus) {
+  function getCachedVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus, opts) {
+    const resOpts = opts || buildLocalGroupResolutionOpts();
+    const hasPendingPreset = Boolean(resOpts && resOpts.hasPendingTemplatePresetDraft);
+    const dirtyMap = (resOpts && resOpts.dirtyGroups) || {};
+    const pendingMap = (resOpts && resOpts.pendingGroups) || {};
+    const authoritative = hasAuthoritativeSubscriptionGroups(localStatus, resOpts);
     const c = st._visibleGroupsCache;
-    if (c && c.topo === topo && c.tplOrNorm === tplOrNorm && c.localStatus === localStatus) {
-      if (c.groupSelections === groupSelections) {
-        return c.groups;
-      }
-      // Only `group_selections` changed: patch `.selected` in O(G) instead of re-sorting G*N options!
+    if (
+      c &&
+      c.topo === topo &&
+      c.tplOrNorm === tplOrNorm &&
+      c.localStatus === localStatus &&
+      c.hasPendingPreset === hasPendingPreset &&
+      c.authoritative === authoritative
+    ) {
       const selMap = groupSelections && typeof groupSelections === 'object' ? groupSelections : {};
+      const liveSel = authoritative ? extractLocalGroupSelections(localStatus) : null;
       const patched = c.groups.map((g) => {
-        const want = selMap[g.name];
+        const allowDraft = !authoritative || Boolean(dirtyMap[g.name] || pendingMap[g.name]);
+        const want = allowDraft && typeof selMap[g.name] === 'string' && selMap[g.name]
+          ? selMap[g.name]
+          : (liveSel && typeof liveSel[g.name] === 'string' && liveSel[g.name] ? liveSel[g.name] : g.selected);
         if (want && want !== g.selected && g.options.includes(want)) {
           return Object.assign({}, g, { selected: want });
         }
         return g;
       });
-      st._visibleGroupsCache = { topo, tplOrNorm, groupSelections, localStatus, groups: patched };
+      st._visibleGroupsCache = {
+        topo,
+        tplOrNorm,
+        groupSelections,
+        localStatus,
+        hasPendingPreset,
+        authoritative,
+        groups: patched,
+      };
       return patched;
     }
-    const groups = buildVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus);
-    st._visibleGroupsCache = { topo, tplOrNorm, groupSelections, localStatus, groups };
+    const groups = buildVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus, resOpts);
+    st._visibleGroupsCache = {
+      topo,
+      tplOrNorm,
+      groupSelections,
+      localStatus,
+      hasPendingPreset,
+      authoritative,
+      groups,
+    };
     return groups;
   }
 
@@ -6776,17 +7415,23 @@
     const options = opts || {};
     const skipPrepareAll = Boolean(options.skipPrepareAll);
     const draft = drafts.get('local');
+    const routeMode = normalizeRouteMode(draft.route_mode);
     const norm = normalizeTemplatePreset(draft.template_preset);
     const locked = !isHydratedForSave() || isUnsupportedRuntime();
     const tpl = activeTemplatePayload();
-    const allGroups = getCachedVisibleTemplateGroups(
+    const rawAllGroups = getCachedVisibleTemplateGroups(
       st.topology,
       tpl || norm,
       draft.group_selections || {},
       st.localStatus,
+      buildLocalGroupResolutionOpts(draft),
     );
+    const allGroups = filterGroupsForRouteMode(rawAllGroups, routeMode);
+    if (routeMode === 'global' && allGroups.some((g) => g && g.name === GROUP_GLOBAL) && !Object.prototype.hasOwnProperty.call(st.expandedGroups, GROUP_GLOBAL)) {
+      st.expandedGroups[GROUP_GLOBAL] = true;
+    }
     if (!st.userTouchedExpandedGroups && allGroups.length > 0) {
-      const defaults = computeDefaultExpandedGroups(allGroups);
+      const defaults = computeDefaultExpandedGroups(allGroups, routeMode);
       for (const g of allGroups) {
         if (!g || !g.name) continue;
         if (Object.prototype.hasOwnProperty.call(st.expandedGroups, g.name)) continue;
@@ -7000,6 +7645,7 @@
 
     const vd = buildProxiesViewData();
     const { tpl, allGroups, visible, preparedGroups, groupByName, regionNames, exitMetaByOpt, timeoutMs, delayMap, sortingFrozen } = vd;
+    const routeMode = normalizeRouteMode(draft.route_mode);
     const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
     const shaEl = $('vpn-proxies-tpl-sha');
     const sha = norm === NONE_TEMPLATE_PRESET
@@ -7009,6 +7655,14 @@
     if (shaEl) {
       shaEl.hidden = !cleanSha;
       shaEl.textContent = cleanSha ? '#' + cleanSha : '';
+    }
+    const staleChip = $('vpn-proxies-stale-chip');
+    if (staleChip) {
+      staleChip.hidden = !(st.localStatus && st.localStatus.groups_stale === true);
+    }
+    const directBanner = $('vpn-proxies-direct-banner');
+    if (directBanner) {
+      directBanner.hidden = routeMode !== 'direct';
     }
     if (sub) {
       sub.textContent = t(
@@ -7024,9 +7678,12 @@
       st._lastGroupsRenderKey = '';
       st._lastGroupsDelaySnapshot = Object.create(null);
       const trimmedSearch = (st.groupSearch || '').trim();
+      const groupsUnavailable = normalizeGroupsSource(st.localStatus) === 'unavailable';
       const emptyMsg = trimmedSearch
         ? t('vpn.groups.searchEmpty', { query: trimmedSearch }, 'No policy groups or nodes match “' + trimmedSearch + '”.')
-        : t('vpn.groups.empty', null, 'No policy groups loaded yet.');
+        : groupsUnavailable
+          ? t('vpn.groups.unavailable', null, 'Policy groups are temporarily unavailable — waiting for core sync…')
+          : t('vpn.groups.empty', null, 'No policy groups loaded yet.');
       if (proxiesEngine) {
         proxiesEngine.syncEmpty(grid, emptyMsg);
       } else {
@@ -7071,6 +7728,7 @@
     if (proxiesEngine) {
       const renderKey = [
         norm,
+        routeMode,
         cleanSha,
         locked ? '1' : '0',
         (st.groupSearch || '').trim(),
@@ -7154,6 +7812,7 @@
 
     const renderKey = [
       norm,
+      routeMode,
       cleanSha,
       locked ? '1' : '0',
       (st.groupSearch || '').trim(),
@@ -7646,7 +8305,7 @@
   }
 
   async function updateVpnGeoData() {
-    if (!isPersonalReady() || st.updatingGeo || st.syncingCore || !isHydratedForSave() || isUnsupportedRuntime()) return;
+    if (!isPersonalReady() || st.updatingGeo || st.syncingCore || st.flushingFakeIp || st.restartingCore || !isHydratedForSave() || isUnsupportedRuntime()) return false;
     st.updatingGeo = true;
     st.pollSeq += 1;
     clearPollTimer();
@@ -7659,26 +8318,41 @@
       btn.textContent = t('vpn.settings.updatingGeo', null, 'Updating GeoData…');
     }
     try {
-      const nextStatus = await invoke('cmd_vpn_sync_core');
-      if (!isSessionStillValid(epoch)) return;
-      if (nextStatus && typeof nextStatus === 'object' && Object.prototype.hasOwnProperty.call(nextStatus, 'running')) {
-        st.localStatus = nextStatus;
-        st.hasStatus = true;
-        st.statusUpdatedAt = Date.now();
-        recordTrafficSample(nextStatus, st.statusUpdatedAt);
-        updateRuntimeErrorFromStatus();
+      const res = await vpnApi.updateGeodata();
+      if (!isSessionStillValid(epoch)) return false;
+      if (res && (res.status === 'unsupported' || res.unsupported)) {
+        setActionError(
+          res.detail && !res.unknownCommand
+            ? res.detail
+            : t('vpn.err.geoUnsupported', null, 'GeoData updates are not supported by this daemon version.'),
+        );
+        return false;
       }
-      setNotice(t('vpn.notice.geoUpdated', null, 'GeoIP & GeoSite databases refreshed.'));
-      renderActiveTab(false);
+      if (!res || !res.ok || res.status === 'failed') {
+        const detail = (res && res.detail) || t('vpn.err.unknown', null, 'Unknown error');
+        setActionError(t('vpn.err.geoFailed', { err: detail }, 'GeoData update failed: ' + detail));
+        return false;
+      }
+      if (res.status === 'already_current') {
+        setNotice(t('vpn.notice.geoAlreadyCurrent', null, 'GeoIP & GeoSite databases are already up to date.'));
+      } else {
+        setNotice(t('vpn.notice.geoUpdated', null, 'GeoIP & GeoSite databases refreshed.'));
+      }
+      if (res.core_restarted || res.status === 'updated') {
+        void refreshLive(false);
+      }
+      return true;
     } catch (err) {
-      if (!isSessionStillValid(epoch)) return;
-      setActionError(t('vpn.err.syncCore', { err: parseErr(err) }, 'Core update failed: ' + parseErr(err)));
+      if (!isSessionStillValid(epoch)) return false;
+      setActionError(t('vpn.err.geoFailed', { err: parseErr(err) }, 'GeoData update failed: ' + parseErr(err)));
+      return false;
     } finally {
       st.updatingGeo = false;
       if (btn) {
         btn.textContent = t('vpn.settings.updateGeo', null, 'Update GeoData');
       }
       renderSaveButtonState();
+      renderControls();
       if (isSessionStillValid(epoch)) scheduleNextPoll();
     }
   }
@@ -7724,6 +8398,7 @@
       activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
       draft.group_selections || {},
       ls,
+      buildLocalGroupResolutionOpts(draft),
     );
     for (const g of visibleGroups) {
       if (g && g.name) allowedLabels.add(String(g.name).trim().toLowerCase());
@@ -8019,7 +8694,10 @@
     arr.textContent = '→';
     const tgt = document.createElement('span');
     tgt.className = 'chip ' + (res.action === 'REJECT' ? 'chip-warn' : 'chip-ok');
-    tgt.textContent = res.target || res.action || GROUP_FINAL;
+    const targetBase = res.target || res.action || GROUP_FINAL;
+    tgt.textContent = res.resolved_outbound && res.resolved_outbound !== targetBase
+      ? targetBase + ' → ' + res.resolved_outbound
+      : targetBase;
     testEl.append(qSpan, arr, tgt);
 
     const srcChip = document.createElement('span');
@@ -8027,6 +8705,11 @@
     const srcName = ruleSourceLabel(res.rule_source || (res.rule && res.rule.source) || 'default');
     srcChip.textContent = res.matched_rule ? (srcName + ' · ' + res.matched_rule) : srcName;
     testEl.appendChild(srcChip);
+
+    const previewChip = document.createElement('span');
+    previewChip.className = 'chip chip-muted vpn-compact-chip';
+    previewChip.textContent = t('vpn.rules.localPreviewBadge', null, 'Local Preview');
+    testEl.appendChild(previewChip);
   }
 
   async function runRuleTestEval() {
@@ -8041,10 +8724,23 @@
     }
 
     const draft = drafts.get('local');
+    const routeMode = normalizeRouteMode(draft.route_mode);
     const customRules = Array.isArray(draft.custom_rules) ? draft.custom_rules.slice() : [];
     const tpl = activeTemplatePayload();
     const tplRules = resolveTemplateRulesForDisplay(tpl, st.localStatus, draft.template_preset);
     const normPreset = normalizeTemplatePreset(draft.template_preset);
+    const allGroups = getCachedVisibleTemplateGroups(
+      st.topology,
+      tpl || normPreset,
+      draft.group_selections || {},
+      st.localStatus,
+      buildLocalGroupResolutionOpts(draft),
+    );
+    const primaryGroupName = primaryGroupNameForMode(routeMode, allGroups);
+    const primaryGroupObj = allGroups.find((g) => g && g.name === primaryGroupName) || null;
+    const resolvedGlobalOutbound = routeMode === 'global' && primaryGroupObj && primaryGroupObj.selected
+      ? primaryGroupObj.selected
+      : null;
 
     const transportBypassIps = [];
     if (st.topology) {
@@ -8063,8 +8759,8 @@
       const resp = await invoke('cmd_vpn_eval_rule', {
         req: {
           query: rawQuery,
-          route_mode: draft.route_mode || 'rule',
-          active_group: GROUP_NODE_SELECT,
+          route_mode: routeMode,
+          active_group: primaryGroupName,
           adblock_enabled: Boolean(draft.adblock_enabled),
           template_preset: normPreset,
           template_rules: tplRules,
@@ -8087,10 +8783,13 @@
 
     if (!evalObj) {
       evalObj = evaluateVpnRuleMatch(rawQuery, customRules, tplRules, {
-        route_mode: draft.route_mode || 'rule',
-        active_group: GROUP_NODE_SELECT,
+        route_mode: routeMode,
+        active_group: primaryGroupName,
         adblock_enabled: Boolean(draft.adblock_enabled),
       });
+    }
+    if (evalObj && routeMode === 'global' && resolvedGlobalOutbound && evalObj.action !== 'DIRECT' && evalObj.action !== 'REJECT') {
+      evalObj = Object.assign({}, evalObj, { resolved_outbound: resolvedGlobalOutbound });
     }
 
     st.ruleTestLoading = false;
@@ -11066,6 +11765,14 @@
       setActionError(t('vpn.err.invalidMtu', null, 'TUN MTU must be an integer between 576 and 9000.'));
       return;
     }
+    const guardSource = draft.system_proxy_guard_interval_input != null
+      ? draft.system_proxy_guard_interval_input
+      : draft.system_proxy_guard_interval_secs;
+    const validGuardInterval = parseStrictGuardInterval(guardSource);
+    if (validGuardInterval === null) {
+      setActionError(t('vpn.err.invalidGuardInterval', null, 'Guard interval must be an integer between 10 and 300 seconds.'));
+      return;
+    }
 
     st.saving = true;
     syncVpnDraftLease();
@@ -11172,6 +11879,8 @@
         listen_port: validPort,
         allow_lan: Boolean(draft.allow_lan),
         system_proxy: effectiveSysProxy,
+        system_proxy_guard: Boolean(draft.system_proxy_guard),
+        system_proxy_guard_interval_secs: validGuardInterval,
         system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
         tun_stack: normalizeTunStack(draft.tun_stack),
         tun_strict_route: draft.tun_strict_route !== false,
@@ -11180,7 +11889,7 @@
         unified_delay: draft.unified_delay !== false,
         tcp_concurrent: draft.tcp_concurrent !== false,
         log_level: normalizeLogLevel(draft.log_level),
-        keep_core_running: effectiveEnabled,
+        keep_core_running: effectiveEnabled ? (draft.keep_core_running !== false) : false,
         template_preset: normPreset,
         group_selections: applySelections,
         custom_rules: (draft.custom_rules || []).slice(),
@@ -11188,7 +11897,10 @@
         adblock_enabled: Boolean(draft.adblock_enabled),
         ipv6_policy: effectiveIpv6,
       };
-      saveStoredClientPrefs(Object.assign({}, draft, { tun_mtu: validMtu }));
+      // Unrelated Settings saves must NEVER send Custom DNS (`dns_nameservers`,
+      // `dns_fallback`, `dns_fake_ip_filter`); those are committed exclusively via
+      // Apply DNS Settings with explicit inherit/custom/disabled semantics.
+      saveStoredClientPrefs(Object.assign({}, draft, { tun_mtu: validMtu, system_proxy_guard_interval_secs: validGuardInterval }));
       if (needTplSync) applyReq.force_template_sync = true;
       if (normPreset !== NONE_TEMPLATE_PRESET && isValidTemplatePayload(tplPayload)) {
         applyReq.template_payload_json = tplPayload;
@@ -11270,12 +11982,15 @@
 
   function collectProbeTargets(targetGroup) {
     const draft = drafts.get('local');
-    const allGroups = getCachedVisibleTemplateGroups(
+    const groupOpts = buildLocalGroupResolutionOpts(draft);
+    const rawAllGroups = getCachedVisibleTemplateGroups(
       st.topology,
       activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
       draft.group_selections || {},
       st.localStatus,
+      groupOpts,
     );
+    const allGroups = filterGroupsForRouteMode(rawAllGroups, draft.route_mode);
     const byName = new Map(allGroups.map((g) => [g.name, g]));
     const targets = [];
     const seen = new Set();
@@ -11303,9 +12018,9 @@
       return { targets, allGroups };
     }
 
-    // Test All: start with 🚀 节点选择 and ♻️ 自动选择, then ALL visible groups
-    // (including collapsed groups so Yacd-meta dot strips stream live!), plus authorized exits.
-    const primary = byName.get(GROUP_NODE_SELECT) || null;
+    // Test All: start with primary group for active route_mode and ♻️ 自动选择, then ALL visible groups.
+    const primaryName = primaryGroupNameForMode(draft.route_mode, allGroups);
+    const primary = byName.get(primaryName) || byName.get(GROUP_NODE_SELECT) || null;
     if (primary) {
       addGroupMembers(primary);
       for (const opt of primary.options || []) {
@@ -11324,20 +12039,25 @@
     for (const g of visible) {
       addGroupMembers(g);
     }
-    // Include any authorized exit nodes not already covered.
-    for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
-      if (!ex || !ex.name) continue;
-      const opt = '📍 ' + ex.name;
-      const key = canonicalDelayKey(opt);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      targets.push({ group: GROUP_NODE_SELECT, member: opt });
+    // Include authorized legacy exits ONLY when daemon groups are NOT authoritative subscription groups
+    // (and NOT unavailable). Never inject unrelated legacy topology exits into subscription-driven Test All!
+    const authoritativeGroups = hasAuthoritativeSubscriptionGroups(st.localStatus, groupOpts);
+    const unavailableGroups = normalizeGroupsSource(st.localStatus) === 'unavailable';
+    if (!authoritativeGroups && !unavailableGroups) {
+      for (const ex of (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : []) {
+        if (!ex || !ex.name) continue;
+        const opt = '📍 ' + ex.name;
+        const key = canonicalDelayKey(opt);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        targets.push({ group: GROUP_NODE_SELECT, member: opt });
+      }
     }
     if (!targets.length) {
       for (const g of allGroups) addGroupMembers(g);
     }
-    if (!targets.length) {
-      targets.push({ group: GROUP_NODE_SELECT, member: null });
+    if (!targets.length && !unavailableGroups) {
+      targets.push({ group: primaryName !== 'DIRECT' ? primaryName : GROUP_NODE_SELECT, member: null });
     }
     return { targets, allGroups };
   }
@@ -12290,6 +13010,7 @@
     st.hasTopology = false;
     st.initialLoadSettled = false;
     st.hydrating = false;
+    st.customDnsDirty = false;
     st.statusUpdatedAt = 0;
     st.topologyUpdatedAt = 0;
     st.lastNonOffGatewayMode = 'proxy';
@@ -12618,11 +13339,15 @@
           onProbeGroup: (gName) => void runProbe(gName),
           onLocateGroup: (gName) => {
             const draft = drafts.get('local');
-            const allGroups = getCachedVisibleTemplateGroups(
-              st.topology,
-              activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
-              draft.group_selections || {},
-              st.localStatus,
+            const allGroups = filterGroupsForRouteMode(
+              getCachedVisibleTemplateGroups(
+                st.topology,
+                activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+                draft.group_selections || {},
+                st.localStatus,
+                buildLocalGroupResolutionOpts(draft),
+              ),
+              draft.route_mode,
             );
             const g = allGroups.find((x) => x && x.name === gName);
             if (g) locateActiveNodeInGroup(g.name, g.selected);
@@ -12672,6 +13397,9 @@
         formatTrafficBytes,
         formatSpeedBps,
         closeVpnConnections,
+        copyText: R && typeof R.copyText === 'function' ? R.copyText : null,
+        setNotice,
+        setActionError,
       });
       connectionsCtrl.wire();
     }
@@ -12711,6 +13439,9 @@
 
     const closeAllConnsBtn = $('vpn-btn-close-all-conns');
     if (closeAllConnsBtn) closeAllConnsBtn.addEventListener('click', () => void closeVpnConnections(null));
+
+    const flushFakeIpBtn = $('vpn-btn-flush-fakeip');
+    if (flushFakeIpBtn) flushFakeIpBtn.addEventListener('click', () => void flushVpnFakeIp());
 
     const restartCoreBtn = $('vpn-btn-restart-core');
     if (restartCoreBtn) restartCoreBtn.addEventListener('click', () => void restartVpnCore());
@@ -12834,36 +13565,49 @@
       btn.addEventListener('click', () => switchAdminSubTab(btn.dataset.vpnAdminSub));
     });
 
-    // Decoupled System Proxy & TUN toggles (`keep_core_running: true`):
-    // turning off System Proxy or TUN keeps the local mixed-port core alive unless user clicks Stop!
+    // Decoupled System Proxy & TUN toggles honoring `keep_core_running`:
+    // when `keep_core_running` is ON (default), turning off System Proxy or TUN keeps the
+    // local mixed-port core alive unless user clicks Stop!
     const toggleSystemProxy = (nextOn) => {
+      const keepCore = drafts.get('local').keep_core_running !== false;
       if (nextOn) {
         st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'proxy', system_proxy: true },
-          { enabled: true, gateway_mode: 'proxy', system_proxy: true, keep_core_running: true },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: true, keep_core_running: keepCore },
         );
-      } else {
+      } else if (keepCore) {
         st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'proxy', system_proxy: false },
           { enabled: true, gateway_mode: 'proxy', system_proxy: false, keep_core_running: true },
+        );
+      } else {
+        void applyQuickVpnPatch(
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false, keep_core_running: false },
         );
       }
     };
 
     const toggleTunMode = (nextOn) => {
+      const keepCore = drafts.get('local').keep_core_running !== false;
       if (nextOn) {
         st.lastNonOffGatewayMode = 'tun';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'tun', system_proxy: false },
-          { enabled: true, gateway_mode: 'tun', system_proxy: false, keep_core_running: true },
+          { enabled: true, gateway_mode: 'tun', system_proxy: false, keep_core_running: keepCore },
         );
-      } else {
+      } else if (keepCore) {
         st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'proxy', system_proxy: false },
           { enabled: true, gateway_mode: 'proxy', system_proxy: false, keep_core_running: true },
+        );
+      } else {
+        void applyQuickVpnPatch(
+          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false, keep_core_running: false },
         );
       }
     };
@@ -12985,6 +13729,115 @@
     bindInstantSetting('vpn-unified-delay', 'unified_delay', null, { persistClientPrefs: true });
     bindInstantSetting('vpn-tcp-concurrent', 'tcp_concurrent', null, { persistClientPrefs: true });
     bindInstantSetting('vpn-log-level', 'log_level', normalizeLogLevel, { persistClientPrefs: true });
+    bindInstantSetting('vpn-keep-core-running', 'keep_core_running', null, { persistClientPrefs: true });
+    bindInstantSetting('vpn-system-proxy-guard', 'system_proxy_guard', null, {
+      persistClientPrefs: true,
+      onChanged: () => renderControls(),
+    });
+
+    const guardIntervalEl = $('vpn-system-proxy-guard-interval');
+    if (guardIntervalEl) {
+      guardIntervalEl.addEventListener('input', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const raw = guardIntervalEl.value;
+        const parsed = parseStrictGuardInterval(raw);
+        const patch = { system_proxy_guard_interval_input: raw };
+        if (parsed !== null) {
+          patch.system_proxy_guard_interval_secs = parsed;
+          setActionError(null);
+        }
+        drafts.patch('local', patch);
+      });
+      bindValidatedCommit(guardIntervalEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const parsed = parseStrictGuardInterval(guardIntervalEl.value);
+        if (parsed === null) {
+          setActionError(t('vpn.err.invalidGuardInterval', null, 'Guard interval must be an integer between 10 and 300 seconds.'));
+          return;
+        }
+        setActionError(null);
+        saveStoredClientPrefs(Object.assign({}, drafts.get('local'), { system_proxy_guard_interval_secs: parsed }));
+        void applyQuickVpnPatch(
+          { system_proxy_guard_interval_secs: parsed, system_proxy_guard_interval_input: String(parsed) },
+          { system_proxy_guard_interval_secs: parsed },
+        );
+      });
+    }
+
+    const dnsFbModeEl = $('vpn-dns-fallback-mode');
+    if (dnsFbModeEl) {
+      dnsFbModeEl.addEventListener('change', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const mode = normalizeDnsFallbackMode(dnsFbModeEl.value);
+        st.customDnsDirty = true;
+        setActionError(null);
+        const patch = mode === 'custom'
+          ? { dns_fallback_mode: 'custom' }
+          : { dns_fallback_mode: mode, dns_fallback: [] };
+        drafts.patch('local', patch);
+        renderControls();
+      });
+    }
+
+    for (const [id, field] of [
+      ['vpn-dns-nameservers', 'dns_nameservers'],
+      ['vpn-dns-fallback', 'dns_fallback'],
+      ['vpn-dns-fake-ip-filter', 'dns_fake_ip_filter'],
+    ]) {
+      const el = $(id);
+      if (!el) continue;
+      el.addEventListener('input', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        st.customDnsDirty = true;
+        drafts.patch('local', { [field]: parseDnsListInput(el.value) });
+      });
+    }
+
+    const customDnsApplyBtn = $('vpn-btn-dns-custom-apply');
+    if (customDnsApplyBtn) {
+      customDnsApplyBtn.addEventListener('click', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) return;
+        const curDraft = drafts.get('local');
+        const nsEl = $('vpn-dns-nameservers');
+        const fbModeEl = $('vpn-dns-fallback-mode');
+        const fbEl = $('vpn-dns-fallback');
+        const fipEl = $('vpn-dns-fake-ip-filter');
+        const nsList = parseDnsListInput(nsEl ? nsEl.value : curDraft.dns_nameservers);
+        const fbMode = normalizeDnsFallbackMode(fbModeEl ? fbModeEl.value : curDraft.dns_fallback_mode);
+        const fbList = parseDnsListInput(fbEl ? fbEl.value : curDraft.dns_fallback);
+        const fipList = parseDnsListInput(fipEl ? fipEl.value : curDraft.dns_fake_ip_filter);
+
+        if (fbMode === 'custom' && fbList.length === 0) {
+          setActionError(
+            t(
+              'vpn.err.emptyCustomFallbackDns',
+              null,
+              'Enter at least one fallback DNS server, or select Inherit Default / Disabled.',
+            ),
+          );
+          return;
+        }
+
+        const draftPatch = {
+          dns_nameservers: nsList,
+          dns_fallback_mode: fbMode,
+          dns_fallback: fbMode === 'custom' ? fbList : [],
+          dns_fake_ip_filter: fipList,
+        };
+        const reqPatch = {
+          dns_nameservers: nsList.length > 0 ? nsList : [DNS_INHERIT_SENTINEL],
+          dns_fallback:
+            fbMode === 'inherit'
+              ? [DNS_INHERIT_SENTINEL]
+              : (fbMode === 'disabled' ? [] : fbList),
+          dns_fake_ip_filter: fipList.length > 0 ? fipList : [DNS_INHERIT_SENTINEL],
+        };
+        st.customDnsDirty = false;
+        setActionError(null);
+        saveStoredClientPrefs(Object.assign({}, curDraft, draftPatch));
+        void applyQuickVpnPatch(draftPatch, reqPatch);
+      });
+    }
 
     const bypassEl = $('vpn-system-bypass');
     if (bypassEl) {
@@ -13117,11 +13970,15 @@
     if (expandAllBtn) {
       expandAllBtn.addEventListener('click', () => {
         const draft = drafts.get('local');
-        const allGroups = getCachedVisibleTemplateGroups(
-          st.topology,
-          activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
-          draft.group_selections || {},
-          st.localStatus,
+        const allGroups = filterGroupsForRouteMode(
+          getCachedVisibleTemplateGroups(
+            st.topology,
+            activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+            draft.group_selections || {},
+            st.localStatus,
+            buildLocalGroupResolutionOpts(draft),
+          ),
+          draft.route_mode,
         );
         const visible = filterVisibleGroups(allGroups, st.groupSearch);
         st.userTouchedExpandedGroups = true;
@@ -13302,6 +14159,11 @@
       if (st.tab === 'profiles' && profilesCtrl && profilesCtrl.isEditorOpen()) {
         if (typeof e.preventDefault === 'function') e.preventDefault();
         profilesCtrl.closeEditor();
+        return;
+      }
+      if (st.tab === 'connections' && connectionsCtrl && connectionsCtrl.isDetailOpen()) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        connectionsCtrl.closeDetail();
         return;
       }
       if (st.tab !== 'admin') return;
@@ -13527,6 +14389,7 @@
       saveLocalSettings,
       applyRouteModeFast,
       restartVpnCore,
+      flushVpnFakeIp,
       syncServerTemplates,
       onTemplatePresetSelected,
       copyProxyEnv,

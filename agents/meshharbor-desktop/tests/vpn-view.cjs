@@ -375,6 +375,7 @@ function checkStaticContracts() {
     'vpn-tun-strict-route',
     'vpn-tun-mtu',
     'vpn-dns-mode',
+    'vpn-dns-fallback-mode',
     'vpn-unified-delay',
     'vpn-tcp-concurrent',
     'vpn-ipv6-policy',
@@ -489,6 +490,9 @@ function checkStaticContracts() {
     'cmd_vpn_connections_fast',
     'cmd_vpn_logs',
     'cmd_vpn_logs_clear',
+    'cmd_vpn_flush_fakeip',
+    'cmd_vpn_update_geodata',
+    'cmd_vpn_restart_core',
     'cmd_vpn_eval_rule',
     'cmd_vpn_site_test',
     'cmd_vpn_ip_info',
@@ -1325,6 +1329,11 @@ function createHarness(opts = {}) {
       id === 'vpn-profile-editor-close' ||
       id === 'vpn-profile-editor-cancel' ||
       id === 'vpn-profile-editor-save' ||
+      id === 'vpn-conn-detail-close' ||
+      id === 'vpn-conn-detail-copy-host' ||
+      id === 'vpn-conn-detail-copy-rule' ||
+      id === 'vpn-conn-detail-close-conn' ||
+      id === 'vpn-conn-detail-done' ||
       id === 'vpn-subs-add-confirm' ||
       id === 'vpn-subs-add-cancel'
     ) {
@@ -1337,6 +1346,7 @@ function createHarness(opts = {}) {
       id === 'vpn-conn-sort' ||
       id === 'vpn-tun-stack' ||
       id === 'vpn-dns-mode' ||
+      id === 'vpn-dns-fallback-mode' ||
       id === 'vpn-log-level' ||
       id === 'vpn-transit-exit' ||
       id === 'vpn-transit-user' ||
@@ -1347,12 +1357,17 @@ function createHarness(opts = {}) {
       id === 'vpn-profiles-local-yaml' ||
       id === 'vpn-profile-editor-raw' ||
       id === 'vpn-profile-editor-override' ||
-      id === 'vpn-profile-editor-preview'
+      id === 'vpn-profile-editor-preview' ||
+      id === 'vpn-dns-nameservers' ||
+      id === 'vpn-dns-fallback' ||
+      id === 'vpn-dns-fake-ip-filter'
     ) {
       tag = 'textarea';
     } else if (
       id === 'vpn-system-proxy' ||
       id === 'vpn-system-proxy-quick' ||
+      id === 'vpn-system-proxy-guard' ||
+      id === 'vpn-keep-core-running' ||
       id === 'vpn-tun-mode-quick' ||
       id === 'vpn-allow-lan' ||
       id === 'vpn-allow-lan-quick' ||
@@ -1365,6 +1380,7 @@ function createHarness(opts = {}) {
       tag = 'input';
     } else if (
       id === 'vpn-listen-port' ||
+      id === 'vpn-system-proxy-guard-interval' ||
       id === 'vpn-system-bypass' ||
       id === 'vpn-tun-mtu' ||
       id === 'vpn-delay-test-url' ||
@@ -1393,6 +1409,8 @@ function createHarness(opts = {}) {
       [
         'vpn-system-proxy',
         'vpn-system-proxy-quick',
+        'vpn-system-proxy-guard',
+        'vpn-keep-core-running',
         'vpn-tun-mode-quick',
         'vpn-allow-lan',
         'vpn-allow-lan-quick',
@@ -1405,6 +1423,8 @@ function createHarness(opts = {}) {
     ) {
       el.type = 'checkbox';
     }
+    if (id === 'vpn-keep-core-running') el.checked = true;
+    if (id === 'vpn-system-proxy-guard-interval') el.value = '30';
     if (id === 'vpn-transit-no-udp') {
       el.className = 'vpn-ios-switch';
       el.setAttribute('role', 'switch');
@@ -1415,6 +1435,7 @@ function createHarness(opts = {}) {
     if (id === 'vpn-tun-stack') el.value = 'mixed';
     if (id === 'vpn-tun-mtu') el.value = '1500';
     if (id === 'vpn-dns-mode') el.value = 'fake-ip';
+    if (id === 'vpn-dns-fallback-mode') el.value = 'inherit';
     if (id === 'vpn-log-level') el.value = 'info';
     if (id === 'vpn-ipv6-policy') el.value = 'prefer_ipv4';
     if (id === 'vpn-transit-mode') el.value = 'auto';
@@ -3493,6 +3514,7 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   const probeCalls = [];
   const applyReqs = [];
   let syncCoreCalls = 0;
+  let updateGeoCalls = 0;
   let isAdminResp = false;
 
   const h = createHarness({
@@ -3614,6 +3636,10 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
       if (cmd === 'cmd_vpn_sync_core') {
         syncCoreCalls += 1;
         return defaultStatus({ core_engine: 'mihomo-itachi', core_version: 'v1.19.32', core_installed: true });
+      }
+      if (cmd === 'cmd_vpn_update_geodata') {
+        updateGeoCalls += 1;
+        return { ok: true, status: 'updated', detail: 'GeoIP & GeoSite refreshed', core_restarted: false };
       }
       if (cmd === 'cmd_vpn_profile_save') return payload.profile;
       if (cmd === 'cmd_vpn_apply') {
@@ -3825,10 +3851,11 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   assert.equal(lastApply.tcp_concurrent, false);
   assert.equal(lastApply.log_level, 'debug');
 
-  // Update GeoData button invokes cmd_vpn_sync_core & shows refreshed notice!
+  // Update GeoData button invokes dedicated cmd_vpn_update_geodata (NEVER cmd_vpn_sync_core)!
   h.byId.get('vpn-btn-update-geo').click();
   await flushMicrotasks();
-  assert.equal(syncCoreCalls, 1);
+  assert.equal(updateGeoCalls, 1, 'Update GeoData must invoke cmd_vpn_update_geodata');
+  assert.equal(syncCoreCalls, 0, 'Update GeoData must NEVER invoke cmd_vpn_sync_core');
   assert.ok(h.byId.get('vpn-notice-msg').textContent.includes('GeoIP'));
 
   // 4. Live Connections chain privacy (P1) + Multi-Zone Entry Grouping for Admins vs complete hiding for Ordinary Users!
@@ -6624,6 +6651,359 @@ async function checkDesktopSubscriptionsAndProfilesManager() {
   assert.equal(h.clock.activeCount(), 0);
 }
 
+async function checkClashVerge1to1ProvenanceGlobalModeAndMaintenance() {
+  // 1. Pure provenance + Draft-vs-Live selection + empty rules array fidelity
+  const legacyTopo = {
+    is_admin: false,
+    exits: [
+      { node_id: 'legacy-1', name: 'legacy-hk', region: 'HK', online: true },
+      { node_id: 'legacy-2', name: 'legacy-jp', region: 'JP', online: true },
+    ],
+  };
+
+  // groups_source === 'unavailable' MUST return [] and NEVER fall back to stale legacy topology.exits!
+  const unavailGroups = vpnMod.buildVisibleTemplateGroups(
+    legacyTopo,
+    'xboard',
+    {},
+    { groups_source: 'unavailable', groups: { groups: [] } },
+  );
+  assert.deepEqual(unavailGroups, [], 'groups_source=unavailable must return [] without falling back to legacy exits');
+
+  // groups_source === 'mihomo' uses live daemon selection unless that specific group is dirty/pending!
+  const liveMihomoStatus = {
+    groups_source: 'mihomo',
+    groups_stale: false,
+    groups: {
+      groups: [
+        { name: '🚀 节点选择', type: 'select', selected: 'JP-Sub-01', members: [{ name: 'HK-Sub-01' }, { name: 'JP-Sub-01' }] },
+        { name: 'GLOBAL', type: 'select', selected: 'HK-Sub-01', members: [{ name: 'HK-Sub-01' }, { name: 'JP-Sub-01' }, { name: 'DIRECT' }] },
+      ],
+      outbounds: [
+        { name: 'HK-Sub-01', type: 'vless' },
+        { name: 'JP-Sub-01', type: 'hysteria2' },
+      ],
+    },
+  };
+  const liveGroupsClean = vpnMod.buildVisibleTemplateGroups(
+    legacyTopo,
+    'xboard',
+    { '🚀 节点选择': 'HK-Sub-01', GLOBAL: 'JP-Sub-01' },
+    liveMihomoStatus,
+    { dirtyGroups: {}, pendingGroups: {} },
+  );
+  assert.equal(liveGroupsClean.find((g) => g.name === '🚀 节点选择').selected, 'JP-Sub-01', 'Clean draft must NOT override live Tray/daemon selection');
+  assert.equal(liveGroupsClean.find((g) => g.name === 'GLOBAL').selected, 'HK-Sub-01', 'Clean draft must NOT override live GLOBAL selection');
+
+  // Active in-flight/dirty group DOES override live selection optimistically
+  const liveGroupsPending = vpnMod.buildVisibleTemplateGroups(
+    legacyTopo,
+    'xboard',
+    { '🚀 节点选择': 'HK-Sub-01', GLOBAL: 'JP-Sub-01' },
+    liveMihomoStatus,
+    { dirtyGroups: {}, pendingGroups: { '🚀 节点选择': 3 } },
+  );
+  assert.equal(liveGroupsPending.find((g) => g.name === '🚀 节点选择').selected, 'HK-Sub-01', 'In-flight pending group must reflect optimistic choice');
+  assert.equal(liveGroupsPending.find((g) => g.name === 'GLOBAL').selected, 'HK-Sub-01', 'Non-pending group must still follow live selection');
+
+  // groups_source === 'subscription_preview' uses daemon-compiled preview groups cleanly
+  const previewGroups = vpnMod.buildVisibleTemplateGroups(
+    legacyTopo,
+    'xboard',
+    {},
+    Object.assign({}, liveMihomoStatus, { groups_source: 'subscription_preview' }),
+    { dirtyGroups: {}, pendingGroups: {} },
+  );
+  assert.ok(previewGroups.some((g) => g.name === '🚀 节点选择' && g.options.includes('HK-Sub-01')));
+  assert.ok(!previewGroups.some((g) => g.options.includes('📍 legacy-hk')), 'Authoritative subscription preview must not mix legacy exits');
+
+  // resolveTemplateRulesForDisplay must preserve intentionally empty template rules array (NO active_rules shadowing!)
+  const emptyTplRules = vpnMod.resolveTemplateRulesForDisplay(
+    { id: 'custom', rules: [] },
+    { active_rules: ['DOMAIN,stale.example.com,DIRECT', 'MATCH,🐟 漏网之鱼'] },
+    'xboard',
+  );
+  assert.deepEqual(emptyTplRules, [], 'Intentionally empty template rules array must not be shadowed by stale active_rules');
+
+  // primaryGroupNameForMode & filterGroupsForRouteMode
+  assert.equal(vpnMod.primaryGroupNameForMode('global', liveGroupsClean), 'GLOBAL');
+  assert.equal(vpnMod.primaryGroupNameForMode('global', [{ name: '🚀 节点选择' }]), '🚀 节点选择');
+  assert.equal(vpnMod.primaryGroupNameForMode('direct', liveGroupsClean), 'DIRECT');
+  assert.equal(vpnMod.primaryGroupNameForMode('rule', liveGroupsClean), '🚀 节点选择');
+  assert.equal(vpnMod.filterGroupsForRouteMode(liveGroupsClean, 'global')[0].name, 'GLOBAL');
+  assert.ok(vpnMod.filterGroupsForRouteMode(liveGroupsClean, 'rule').every((g) => g.name !== 'GLOBAL'));
+
+  // 2. End-to-end harness: GLOBAL mode pinning, Direct banner, Stale chip, Test All exclusion,
+  //    GeoData / Flush Fake-IP / Restart Core / Keep Core / System Proxy Guard / Custom DNS!
+  let geoMode = 'updated';
+  let geoCalls = 0;
+  let syncCoreCalls = 0;
+  let flushCalls = 0;
+  let restartCalls = 0;
+  let evalReqs = [];
+  let probeTargetsSeen = [];
+  let applyReqs = [];
+  let curStatus = {
+    running: true,
+    gateway_mode: 'proxy',
+    route_mode: 'rule',
+    listen_addr: '127.0.0.1:7890',
+    system_proxy_enabled: true,
+    keep_core_running: true,
+    system_proxy_guard: false,
+    system_proxy_guard_interval_secs: 30,
+    dns_nameservers: null,
+    dns_fallback: null,
+    dns_fake_ip_filter: null,
+    apply_state: 'applied',
+    groups_source: 'mihomo',
+    groups_stale: true,
+    groups: liveMihomoStatus.groups,
+  };
+
+  const h = createHarness({
+    i18n: i18nMod,
+    initialView: 'vpn',
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_topology') {
+        return {
+          is_admin: false,
+          exits: legacyTopo.exits,
+          entries: [],
+          profile: { route_mode: curStatus.route_mode, template_preset: 'xboard', group_selections: { '🚀 节点选择': 'HK-Sub-01' }, custom_rules: [] },
+        };
+      }
+      if (cmd === 'cmd_vpn_status') return Object.assign({}, curStatus);
+      if (cmd === 'cmd_vpn_template_get') return { id: 'xboard', sha256: 'sha1', groups: [], rules: ['MATCH,🐟 漏网之鱼'] };
+      if (cmd === 'cmd_vpn_set_mode') {
+        curStatus.route_mode = args.mode;
+        return { ok: true, mode: args.mode, applied: true };
+      }
+      if (cmd === 'cmd_vpn_probe_group') {
+        throw new Error('Command cmd_vpn_probe_group not found');
+      }
+      if (cmd === 'cmd_vpn_probe') {
+        if (args.proxy) probeTargetsSeen.push(args.proxy);
+        return [{ target: args.proxy || 'HK-Sub-01', ok: true, rtt_ms: 42 }];
+      }
+      if (cmd === 'cmd_vpn_eval_rule') {
+        evalReqs.push(args.req);
+        if (args.req.route_mode === 'direct') {
+          return { query: args.req.query, action: 'DIRECT', target: 'DIRECT', matched_rule: null, rule_source: 'route_mode' };
+        }
+        if (args.req.route_mode === 'global') {
+          return { query: args.req.query, action: 'TARGET', target: args.req.active_group, matched_rule: null, rule_source: 'route_mode' };
+        }
+        return { query: args.req.query, action: 'TARGET', target: '🐟 漏网之鱼', matched_rule: 'MATCH,🐟 漏网之鱼', rule_source: 'template' };
+      }
+      if (cmd === 'cmd_vpn_sync_core') {
+        syncCoreCalls += 1;
+        return Object.assign({}, curStatus);
+      }
+      if (cmd === 'cmd_vpn_update_geodata') {
+        geoCalls += 1;
+        if (geoMode === 'already_current') return { ok: true, status: 'already_current', detail: null, core_restarted: false };
+        if (geoMode === 'unsupported') return { ok: false, status: 'unsupported', detail: 'Not supported', core_restarted: false };
+        return { ok: true, status: 'updated', detail: null, core_restarted: false };
+      }
+      if (cmd === 'cmd_vpn_flush_fakeip') {
+        flushCalls += 1;
+        return { ok: true, status: 'flushed', detail: null, core_restarted: false };
+      }
+      if (cmd === 'cmd_vpn_restart_core') {
+        restartCalls += 1;
+        return { ok: true, status: 'restarted', detail: null, core_restarted: true };
+      }
+      if (cmd === 'cmd_vpn_apply') {
+        applyReqs.push(args.req);
+        if (args.req.keep_core_running !== undefined) curStatus.keep_core_running = args.req.keep_core_running;
+        if (args.req.system_proxy_guard !== undefined) curStatus.system_proxy_guard = args.req.system_proxy_guard;
+        if (args.req.system_proxy_guard_interval_secs !== undefined) curStatus.system_proxy_guard_interval_secs = args.req.system_proxy_guard_interval_secs;
+        const applyDnsField = (val) => (
+          Array.isArray(val) && val.length === 1 && val[0] === '__inherit__' ? null : val
+        );
+        if (args.req.dns_nameservers !== undefined) curStatus.dns_nameservers = applyDnsField(args.req.dns_nameservers);
+        if (args.req.dns_fallback !== undefined) curStatus.dns_fallback = applyDnsField(args.req.dns_fallback);
+        if (args.req.dns_fake_ip_filter !== undefined) curStatus.dns_fake_ip_filter = applyDnsField(args.req.dns_fake_ip_filter);
+        return Object.assign({}, curStatus);
+      }
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  // Proxies tab in Rule mode: GLOBAL hidden, stale indicator visible!
+  h.api.switchTab('proxies');
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-proxies-stale-chip').hidden, false, 'groups_stale=true must show reconnecting indicator');
+  assert.equal(h.byId.get('vpn-proxies-direct-banner').hidden, true, 'Rule mode must hide Direct banner');
+  const ruleCards = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-card'));
+  assert.ok(ruleCards.every((el) => el.dataset.vpnGroupName !== 'GLOBAL'), 'Rule mode must hide GLOBAL group');
+
+  // Test All must NOT inject unrelated legacy topology exits when authoritative subscription groups are active!
+  probeTargetsSeen = [];
+  const probeP = h.api.runProbe();
+  for (let i = 0; i < 6; i++) {
+    h.clock.advance(100);
+    await flushMicrotasks();
+  }
+  await probeP;
+  assert.ok(!probeTargetsSeen.some((t) => t.includes('legacy-hk') || t.includes('legacy-jp')), 'Test All must NOT append unrelated legacy exits');
+  assert.ok(probeTargetsSeen.includes('HK-Sub-01') && probeTargetsSeen.includes('JP-Sub-01'));
+
+  // Switch to GLOBAL mode -> GLOBAL pinned at index 0 & expanded by default!
+  await h.api.applyRouteModeFast('global');
+  await flushMicrotasks();
+  const globalCards = findElements(h.byId.get('vpn-groups-grid'), (el) => el.classList.contains('clash-group-card'));
+  assert.equal(globalCards[0].dataset.vpnGroupName, 'GLOBAL', 'GLOBAL mode must pin GLOBAL at very top');
+  assert.equal(globalCards[0].classList.contains('is-open'), true, 'GLOBAL must be expanded by default in GLOBAL mode');
+
+  // Home tab in GLOBAL mode selects GLOBAL!
+  h.api.switchTab('home');
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-home-quick-group').value, 'GLOBAL', 'Home quick group must default to GLOBAL in Global mode');
+  assert.equal(h.byId.get('vpn-home-quick-node').value, 'HK-Sub-01');
+
+  // Rules tester in GLOBAL mode passes GLOBAL & displays resolved outbound + Local Preview badge!
+  h.api.switchTab('rules');
+  const ruleTestEl = h.byId.get('vpn-rule-test-input');
+  ruleTestEl.value = 'claude.ai';
+  ruleTestEl.dispatchEvent('input');
+  h.clock.advance(200);
+  await flushMicrotasks();
+  assert.equal(evalReqs[evalReqs.length - 1].route_mode, 'global');
+  assert.equal(evalReqs[evalReqs.length - 1].active_group, 'GLOBAL');
+  const globalBannerText = collectText(h.byId.get('vpn-rule-test-result'));
+  assert.ok(globalBannerText.includes('GLOBAL → HK-Sub-01'), 'Global rule tester must show GLOBAL and its selected outbound: ' + globalBannerText);
+  assert.ok(globalBannerText.includes('Local Preview'), 'Rule tester must label itself as Local Preview');
+
+  // Switch to DIRECT mode -> Direct banner in Proxies, DIRECT in Home & Rule tester!
+  await h.api.applyRouteModeFast('direct');
+  await flushMicrotasks();
+  h.api.switchTab('proxies');
+  assert.equal(h.byId.get('vpn-proxies-direct-banner').hidden, false, 'Direct mode must show Direct info banner');
+  h.api.switchTab('home');
+  assert.equal(h.byId.get('vpn-home-quick-group').value, 'DIRECT');
+  assert.equal(h.byId.get('vpn-home-quick-node').disabled, true);
+  h.api.switchTab('rules');
+  await h.api.runRuleTestEval();
+  assert.ok(collectText(h.byId.get('vpn-rule-test-result')).includes('DIRECT'));
+
+  // Maintenance & Settings 1:1 checks
+  h.api.switchTab('settings');
+  geoMode = 'updated';
+  await h.api.updateVpnGeoData();
+  assert.equal(geoCalls, 1);
+  assert.equal(syncCoreCalls, 0, 'updateVpnGeoData must NEVER call cmd_vpn_sync_core');
+  assert.ok(h.byId.get('vpn-notice-msg').textContent.includes('GeoIP'));
+
+  geoMode = 'already_current';
+  await h.api.updateVpnGeoData();
+  assert.ok(h.byId.get('vpn-notice-msg').textContent.toLowerCase().includes('up to date'));
+
+  geoMode = 'unsupported';
+  await h.api.updateVpnGeoData();
+  assert.equal(h.byId.get('vpn-error').hidden, false);
+
+  await h.api.flushVpnFakeIp();
+  assert.equal(flushCalls, 1, 'Flush Fake-IP must invoke cmd_vpn_flush_fakeip');
+  assert.ok(h.byId.get('vpn-notice-msg').textContent.includes('Fake-IP'));
+
+  await h.api.restartVpnCore();
+  assert.equal(restartCalls, 1, 'Restart Core must invoke cmd_vpn_restart_core');
+
+  // Keep Core Running toggle + System Proxy Guard + Guard Interval + 3-state Custom DNS (inherit / custom / disabled)
+  assert.equal(h.byId.get('vpn-dns-fallback-mode').value, 'inherit', 'status.dns_fallback == null must hydrate as inherit');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, true, 'inherit fallback mode must disable custom fallback textarea');
+
+  const keepEl = h.byId.get('vpn-keep-core-running');
+  keepEl.checked = false;
+  keepEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs[applyReqs.length - 1].keep_core_running, false);
+  assert.equal(applyReqs[applyReqs.length - 1].dns_nameservers, undefined);
+  assert.equal(applyReqs[applyReqs.length - 1].dns_fallback, undefined);
+  assert.equal(applyReqs[applyReqs.length - 1].dns_fake_ip_filter, undefined);
+
+  const guardEl = h.byId.get('vpn-system-proxy-guard');
+  guardEl.checked = true;
+  guardEl.dispatchEvent('change');
+  await flushMicrotasks();
+  assert.equal(applyReqs[applyReqs.length - 1].system_proxy_guard, true);
+
+  const guardIntEl = h.byId.get('vpn-system-proxy-guard-interval');
+  guardIntEl.value = '45';
+  guardIntEl.dispatchEvent('blur');
+  await flushMicrotasks();
+  assert.equal(applyReqs[applyReqs.length - 1].system_proxy_guard_interval_secs, 45);
+
+  // Unrelated full Settings save (`saveLocalSettings`) MUST NEVER send Custom DNS fields!
+  await h.api.saveLocalSettings();
+  await flushMicrotasks();
+  const unrelatedSaveReq = applyReqs[applyReqs.length - 1];
+  assert.equal(unrelatedSaveReq.dns_nameservers, undefined, 'saveLocalSettings must NEVER send dns_nameservers');
+  assert.equal(unrelatedSaveReq.dns_fallback, undefined, 'saveLocalSettings must NEVER send dns_fallback');
+  assert.equal(unrelatedSaveReq.dns_fake_ip_filter, undefined, 'saveLocalSettings must NEVER send dns_fake_ip_filter');
+
+  // Switch Fallback DNS to custom: enables textarea; empty custom Apply is rejected cleanly (never disables!).
+  const fbModeEl = h.byId.get('vpn-dns-fallback-mode');
+  fbModeEl.value = 'custom';
+  fbModeEl.dispatchEvent('change');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, false, 'custom fallback mode must enable fallback textarea');
+  const applyCountBeforeEmptyCustom = applyReqs.length;
+  h.byId.get('vpn-dns-fallback').value = '';
+  h.byId.get('vpn-btn-dns-custom-apply').click();
+  await flushMicrotasks();
+  assert.equal(applyReqs.length, applyCountBeforeEmptyCustom, 'Empty custom fallback DNS must not call cmd_vpn_apply');
+  assert.equal(h.byId.get('vpn-error').hidden, false, 'Empty custom fallback DNS must surface validation error');
+
+  // Apply custom servers for all 3 DNS fields
+  h.byId.get('vpn-dns-nameservers').value = 'https://dns.alidns.com/dns-query, 223.5.5.5';
+  h.byId.get('vpn-dns-fallback').value = 'https://1.1.1.1/dns-query\ntls://8.8.8.8:853';
+  h.byId.get('vpn-dns-fake-ip-filter').value = '*.lan, time.*.com';
+  h.byId.get('vpn-btn-dns-custom-apply').click();
+  await flushMicrotasks();
+  const dnsApply = applyReqs[applyReqs.length - 1];
+  assert.deepEqual(Array.from(dnsApply.dns_nameservers), ['https://dns.alidns.com/dns-query', '223.5.5.5']);
+  assert.deepEqual(Array.from(dnsApply.dns_fallback), ['https://1.1.1.1/dns-query', 'tls://8.8.8.8:853']);
+  assert.deepEqual(Array.from(dnsApply.dns_fake_ip_filter), ['*.lan', 'time.*.com']);
+  assert.equal(h.byId.get('vpn-dns-fallback-mode').value, 'custom');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, false);
+
+  // Switch Fallback DNS to disabled -> sends `dns_fallback: []` and hydrates back as disabled
+  fbModeEl.value = 'disabled';
+  fbModeEl.dispatchEvent('change');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, true, 'disabled fallback mode must disable textarea');
+  h.byId.get('vpn-btn-dns-custom-apply').click();
+  await flushMicrotasks();
+  const dnsDisableApply = applyReqs[applyReqs.length - 1];
+  assert.deepEqual(Array.from(dnsDisableApply.dns_fallback), [], 'disabled fallback mode must send empty array []');
+  assert.equal(h.byId.get('vpn-dns-fallback-mode').value, 'disabled', 'status.dns_fallback=[] must hydrate as disabled');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, true);
+
+  // Switch Fallback DNS back to inherit & clear nameservers/fake-ip-filter -> sends ["__inherit__"] for all 3!
+  fbModeEl.value = 'inherit';
+  fbModeEl.dispatchEvent('change');
+  h.byId.get('vpn-dns-nameservers').value = '';
+  h.byId.get('vpn-dns-fake-ip-filter').value = '';
+  h.byId.get('vpn-btn-dns-custom-apply').click();
+  await flushMicrotasks();
+  const dnsInheritApply = applyReqs[applyReqs.length - 1];
+  assert.deepEqual(Array.from(dnsInheritApply.dns_nameservers), ['__inherit__'], 'empty nameservers must send ["__inherit__"]');
+  assert.deepEqual(Array.from(dnsInheritApply.dns_fallback), ['__inherit__'], 'inherit fallback mode must send ["__inherit__"]');
+  assert.deepEqual(Array.from(dnsInheritApply.dns_fake_ip_filter), ['__inherit__'], 'empty fake-ip filter must send ["__inherit__"]');
+  assert.equal(curStatus.dns_nameservers, null);
+  assert.equal(curStatus.dns_fallback, null);
+  assert.equal(curStatus.dns_fake_ip_filter, null);
+  assert.equal(h.byId.get('vpn-dns-fallback-mode').value, 'inherit', 'status.dns_fallback=null must hydrate back as inherit');
+  assert.equal(h.byId.get('vpn-dns-fallback').disabled, true);
+
+  h.setView('overview');
+  assert.equal(h.clock.activeCount(), 0);
+}
+
 async function main() {
   checkStaticContracts();
   checkPureHelpers();
@@ -6648,6 +7028,7 @@ async function main() {
   await checkAdminGrantsAndTransitAppleNativeRedesign();
   await checkV72DesktopCodexAuditFixes();
   await checkDesktopSubscriptionsAndProfilesManager();
+  await checkClashVerge1to1ProvenanceGlobalModeAndMaintenance();
   console.log('vpn-view.cjs: all assertions passed');
 }
 

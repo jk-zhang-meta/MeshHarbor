@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! Crash-safe, truthful OS Desktop System Proxy guard.
+//! Crash-safe, truthful OS Desktop System Proxy guard with transactional ownership
+//! and Clash Verge Rev-grade System Proxy Guard / roaming reconciliation.
 //!
 //! Before configuring `127.0.0.1:<port>` as the OS HTTP/HTTPS/SOCKS system proxy,
-//! the FULL prior OS proxy settings — including original bypass domains on macOS
-//! (`networksetup -getproxybypassdomains`), Windows (`ProxyOverride`), and GNOME
-//! (`ignore-hosts`) — are saved atomically to a JSON snapshot file.
+//! the FULL prior OS proxy settings — including original server/port values and bypass
+//! domains on macOS (`networksetup`), Windows (`Internet Settings`), and GNOME
+//! (`gsettings`) — are saved atomically to a JSON snapshot file.
 //!
 //! Reliability & Truthfulness Invariants:
-//! - Every OS write command (`networksetup`, `reg.exe`, `gsettings`) checks its exit status.
-//! - Effective OS proxy state is read back and verified after writing.
+//! - Active macOS target services are discovered ONCE per enable/reconcile operation
+//!   (eliminating the capture/apply ownership race) and NEVER blindly broadened to
+//!   disconnected USB/Thunderbolt services.
+//! - Original pre-VPN backup entries are captured ONLY for services not yet backed up
+//!   and persisted atomically BEFORE mutating any service (never overwriting an
+//!   already-captured original backup entry).
+//! - Every OS write command (`networksetup`, `reg.exe`, `gsettings`) checks its exit status,
+//!   and effective OS proxy state is read back and verified after writing.
 //! - Caller-supplied bypass lists are validated and merged with mandatory loopback bypasses.
-//! - Failed or partial apply/restore returns honest errors, retains the recovery snapshot,
-//!   sets `recovery_pending = true`, and NEVER falsely reports disabled while restore failed.
+//! - On partial apply failure, just-modified services are immediately rolled back best-effort
+//!   to their pre-operation state; if any rollback fails, the durable pre-VPN recovery
+//!   snapshot is retained with `recovery_pending = true`.
+//! - On `disable()` / crash recovery, EVERY service ever recorded in the backup snapshot
+//!   (including macOS services that have since become inactive/unplugged) is restored
+//!   — server, port, enabled flag, and bypass domains — and verified via readback.
 //! - Redundant OS calls are skipped when the desired effective target is unchanged.
 //! - [`AsyncSystemProxyController`] executes all blocking OS subprocesses inside
 //!   `tokio::task::spawn_blocking` outside any async runtime state mutex.
@@ -55,7 +66,8 @@ pub fn default_system_proxy_bypass() -> Vec<String> {
 /// loopback bypasses (`127.0.0.1`, `localhost`, `::1`) while preserving order
 /// and deduplicating case-insensitively.
 pub fn normalize_system_proxy_bypass_strict(raw_entries: &[String]) -> Result<Vec<String>> {
-    let mut out: Vec<String> = Vec::with_capacity(raw_entries.len() + MANDATORY_LOOPBACK_BYPASSES.len());
+    let mut out: Vec<String> =
+        Vec::with_capacity(raw_entries.len() + MANDATORY_LOOPBACK_BYPASSES.len());
     let mut seen: HashSet<String> = HashSet::new();
 
     for &mandatory in MANDATORY_LOOPBACK_BYPASSES {
@@ -154,6 +166,48 @@ pub struct SystemProxyBackup {
     pub linux_gnome: Option<LinuxGnomeProxyState>,
 }
 
+impl SystemProxyBackup {
+    fn empty_for_platform(platform: &str, host: &str, port: u16) -> Self {
+        Self {
+            platform: platform.to_string(),
+            applied_host: host.to_string(),
+            applied_port: port,
+            windows: None,
+            macos: Vec::new(),
+            linux_gnome: None,
+        }
+    }
+
+    fn contains_target(&self, platform: &str, target: &str) -> bool {
+        match platform {
+            "macos" => self.macos.iter().any(|s| s.service == target),
+            "windows" => self.windows.is_some(),
+            "linux" => self.linux_gnome.is_some(),
+            _ => false,
+        }
+    }
+
+    fn insert_target_if_absent(&mut self, state: TargetPreOpState) {
+        match state {
+            TargetPreOpState::Macos(svc) => {
+                if !self.macos.iter().any(|s| s.service == svc.service) {
+                    self.macos.push(svc);
+                }
+            }
+            TargetPreOpState::Windows(win) => {
+                if self.windows.is_none() {
+                    self.windows = Some(win);
+                }
+            }
+            TargetPreOpState::LinuxGnome(g) => {
+                if self.linux_gnome.is_none() {
+                    self.linux_gnome = Some(g);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowsProxyState {
@@ -195,6 +249,16 @@ pub struct LinuxGnomeProxyState {
     pub ignore_hosts: Option<String>,
 }
 
+/// Snapshot of a single target's pre-operation OS proxy state, used both to extend
+/// durable pre-VPN backups and to roll back just-modified targets on partial failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+enum TargetPreOpState {
+    Macos(MacosServiceProxyState),
+    Windows(WindowsProxyState),
+    LinuxGnome(LinuxGnomeProxyState),
+}
+
 /// Effective target state tracked to skip redundant OS proxy invocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedSystemProxyTarget {
@@ -212,32 +276,146 @@ pub struct SystemProxySnapshot {
     pub effective_bypass: Vec<String>,
 }
 
-/// Internal abstraction allowing deterministic unit tests of partial/failed OS writes,
-/// bypass capture/restore, recovery retention, and idempotent skip on every platform.
+/// Internal transactional backend abstraction allowing deterministic cross-platform
+/// unit tests of single-shot discovery, transactional backup extension, roaming,
+/// external drift detection/guard re-apply, partial apply rollback, and full restore.
 trait SysProxyBackend: Send + Sync + std::fmt::Debug {
+    fn platform_name(&self) -> &'static str;
     fn is_supported(&self) -> bool;
-    fn capture(&self, host: &str, port: u16) -> Result<SystemProxyBackup>;
-    fn apply(&self, host: &str, port: u16, bypass: &[String]) -> Result<()>;
-    fn restore(&self, backup: &SystemProxyBackup) -> Result<()>;
+    fn discover_active_targets(&self, allow_empty: bool) -> Result<Vec<String>>;
+    fn read_target_state(&self, target: &str) -> Result<TargetPreOpState>;
+    fn apply_target(&self, target: &str, host: &str, port: u16, bypass: &[String]) -> Result<()>;
+    fn restore_target_state(&self, state: &TargetPreOpState) -> Result<()>;
+    fn restore_all(&self, backup: &SystemProxyBackup) -> Result<()>;
 }
 
 #[derive(Debug, Default)]
 struct OsSysProxyBackend;
 
 impl SysProxyBackend for OsSysProxyBackend {
+    fn platform_name(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "macos"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "windows"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "linux"
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            "other"
+        }
+    }
+
     fn is_supported(&self) -> bool {
         desktop_system_proxy_supported()
     }
 
-    fn capture(&self, host: &str, port: u16) -> Result<SystemProxyBackup> {
-        capture_os_proxy_state(host, port)
+    fn discover_active_targets(&self, allow_empty: bool) -> Result<Vec<String>> {
+        #[cfg(target_os = "macos")]
+        {
+            if allow_empty {
+                discover_macos_active_services_once()
+            } else {
+                discover_macos_target_services()
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = allow_empty;
+            Ok(vec!["windows".to_string()])
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = allow_empty;
+            Ok(vec!["linux_gnome".to_string()])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = allow_empty;
+            bail!("OS system proxy is unsupported on this platform")
+        }
     }
 
-    fn apply(&self, host: &str, port: u16, bypass: &[String]) -> Result<()> {
-        apply_os_proxy(host, port, bypass)
+    fn read_target_state(&self, target: &str) -> Result<TargetPreOpState> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(TargetPreOpState::Macos(macos_read_service_state(target)?))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = target;
+            Ok(TargetPreOpState::Windows(read_windows_proxy_state()?))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = target;
+            Ok(TargetPreOpState::LinuxGnome(read_linux_gnome_proxy_state()?))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = target;
+            bail!("OS system proxy is unsupported on this platform")
+        }
     }
 
-    fn restore(&self, backup: &SystemProxyBackup) -> Result<()> {
+    fn apply_target(&self, target: &str, host: &str, port: u16, bypass: &[String]) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_apply_service_state(target, host, port, bypass)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = target;
+            apply_windows_proxy_state(host, port, bypass)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = target;
+            apply_linux_gnome_proxy_state(host, port, bypass)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (target, host, port, bypass);
+            bail!("OS system proxy is unsupported on this platform")
+        }
+    }
+
+    fn restore_target_state(&self, state: &TargetPreOpState) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            match state {
+                TargetPreOpState::Macos(svc) => macos_restore_service_state(svc),
+                _ => bail!("unexpected non-macOS proxy state on macOS backend"),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match state {
+                TargetPreOpState::Windows(win) => restore_windows_proxy_state(win),
+                _ => bail!("unexpected non-Windows proxy state on Windows backend"),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match state {
+                TargetPreOpState::LinuxGnome(g) => restore_linux_gnome_proxy_state(g),
+                _ => bail!("unexpected non-Linux GNOME proxy state on Linux backend"),
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = state;
+            Ok(())
+        }
+    }
+
+    fn restore_all(&self, backup: &SystemProxyBackup) -> Result<()> {
         restore_os_proxy(backup)
     }
 }
@@ -366,12 +544,94 @@ impl SystemProxyGuard {
         }
     }
 
-    /// Save prior OS proxy settings (if not already backed up) and point the OS proxy
-    /// at `host:port` with `bypass` merged with mandatory loopback bypasses.
+    /// Reconcile the on-disk backup file after a partial apply failure and rollback.
     ///
-    /// Returns `Ok(true)` when OS settings were updated and verified, `Ok(false)` when
-    /// the desired effective target was already active (skipping redundant OS calls),
-    /// or `Err(...)` when capture, write, or post-write readback verification failed.
+    /// - If every touched target rolled back cleanly (`failed_restore_names.is_empty()`),
+    ///   restores the exact pre-call `prev_backup` (deleting the backup file on a fresh
+    ///   `enable()`, or rewriting `prev_backup` atomically on an incremental call so both
+    ///   cleanly rolled-back AND untouched newly discovered targets are removed).
+    /// - If any rollback failed (`!failed_restore_names.is_empty()`), retains `prev_backup`
+    ///   entries plus ONLY newly discovered entries whose names are in `failed_restore_names`
+    ///   (never retaining untouched or cleanly rolled-back newly discovered services).
+    ///
+    /// Returns `true` if updating/removing the backup file on disk failed or left a file
+    /// behind when none was expected.
+    fn persist_backup_after_rollback(
+        &self,
+        desired: &AppliedSystemProxyTarget,
+        prev_backup: Option<&SystemProxyBackup>,
+        new_entries: &[(String, TargetPreOpState)],
+        failed_restore_names: &HashSet<String>,
+        backup_written: bool,
+    ) -> bool {
+        let platform = self.backend.platform_name();
+        if failed_restore_names.is_empty() {
+            match prev_backup {
+                None => {
+                    if backup_written
+                        && let Err(rm_err) = std::fs::remove_file(&self.backup_path)
+                        && rm_err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            %rm_err,
+                            path = %self.backup_path.display(),
+                            "vpn: rolled back failed system proxy apply but could not delete backup file"
+                        );
+                    }
+                    self.backup_path.exists()
+                }
+                Some(prev) => {
+                    if backup_written
+                        && let Err(w_err) = write_backup_atomic(&self.backup_path, prev)
+                    {
+                        tracing::warn!(
+                            %w_err,
+                            path = %self.backup_path.display(),
+                            "vpn: failed to restore prior system proxy backup after clean rollback; retaining snapshot"
+                        );
+                        return true;
+                    }
+                    false
+                }
+            }
+        } else {
+            let mut retained = prev_backup.cloned().unwrap_or_else(|| {
+                SystemProxyBackup::empty_for_platform(platform, &desired.host, desired.port)
+            });
+            let mut inserted_new = false;
+            for (name, orig_state) in new_entries {
+                if failed_restore_names.contains(name) {
+                    retained.insert_target_if_absent(orig_state.clone());
+                    inserted_new = true;
+                }
+            }
+            if inserted_new {
+                retained.applied_host = desired.host.clone();
+                retained.applied_port = desired.port;
+            }
+            if backup_written && let Err(w_err) = write_backup_atomic(&self.backup_path, &retained)
+            {
+                tracing::warn!(
+                    %w_err,
+                    path = %self.backup_path.display(),
+                    "vpn: failed to narrow recovery backup after partial rollback; retaining pre-apply snapshot"
+                );
+                return true;
+            }
+            false
+        }
+    }
+
+    /// Transactionally discover active OS network target(s) ONCE, capture original pre-VPN
+    /// settings for any target not yet backed up, persist the backup atomically BEFORE
+    /// modifying any service, then apply and verify `(host, port, bypass)` on ONLY that
+    /// exact target set.
+    ///
+    /// - Returns `Ok(true)` when OS settings were updated and verified.
+    /// - Returns `Ok(false)` when the desired effective target was already active and clean.
+    /// - On partial apply failure, immediately attempts best-effort rollback of just-modified
+    ///   targets back to their pre-operation state, retaining the durable pre-VPN recovery
+    ///   snapshot (`recovery_pending = true`) if any rollback fails.
     pub fn enable(&mut self, host: &str, port: u16, bypass: &[String]) -> Result<bool> {
         if port == 0 {
             bail!("cannot enable system proxy on port 0");
@@ -392,64 +652,426 @@ impl SystemProxyGuard {
         // Skip redundant OS invocations when effective OS proxy state is unchanged and clean.
         if self.enabled
             && !self.recovery_pending
+            && self.last_error.is_none()
             && self.backup_path.exists()
             && self.applied_target.as_ref() == Some(&desired)
         {
             return Ok(false);
         }
 
-        // Preserve original pre-VPN settings across port/bypass updates so we never
-        // overwrite the recovery snapshot with our own loopback proxy.
-        let created_backup = if !self.backup_path.exists() {
-            let snapshot = self.backend.capture(host, port)?;
-            write_backup_atomic(&self.backup_path, &snapshot)?;
-            true
+        let was_enabled = self.enabled;
+        let prev_applied_target = self.applied_target.clone();
+        let prev_recovery_pending = self.recovery_pending;
+        let had_existing_backup = self.backup_path.exists();
+        let platform = self.backend.platform_name();
+
+        // 1. Discover active target services ONCE for this entire operation (fixes capture/apply race).
+        let targets = match self.backend.discover_active_targets(false) {
+            Ok(t) => t,
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                return Err(e);
+            }
+        };
+        if targets.is_empty() {
+            let msg = if platform == "macos" {
+                "no active macOS network services found"
+            } else {
+                "no active OS network services found"
+            };
+            self.last_error = Some(msg.to_string());
+            bail!("{msg}");
+        }
+
+        // 2. Snapshot pre-call durable backup (never overwriting already-captured original entries)
+        //    before extending it with newly discovered targets.
+        let prev_backup = if had_existing_backup {
+            match load_backup(&self.backup_path) {
+                Some(b) if b.platform == platform => Some(b),
+                Some(b) => {
+                    tracing::warn!(
+                        existing_platform = %b.platform,
+                        current_platform = platform,
+                        "vpn: ignoring cross-platform system proxy backup; creating fresh backup"
+                    );
+                    None
+                }
+                None => {
+                    let msg = format!(
+                        "existing system proxy backup {} is unreadable; refusing to overwrite recovery snapshot",
+                        self.backup_path.display()
+                    );
+                    self.recovery_pending = true;
+                    self.last_error = Some(msg.clone());
+                    bail!("{msg}");
+                }
+            }
         } else {
-            false
+            None
+        };
+        let mut backup = prev_backup
+            .clone()
+            .unwrap_or_else(|| SystemProxyBackup::empty_for_platform(platform, host, port));
+
+        // 3. Read pre-operation state for each discovered target; extend `backup` ONLY for
+        //    targets not yet backed up and commit backup atomically BEFORE mutating any target.
+        let mut pre_op_states: Vec<(String, TargetPreOpState)> = Vec::with_capacity(targets.len());
+        let mut new_entries: Vec<(String, TargetPreOpState)> = Vec::new();
+        for target in &targets {
+            let already_backed_up = backup.contains_target(platform, target);
+            let live_state = match self.backend.read_target_state(target) {
+                Ok(st) => st,
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            };
+            if !already_backed_up {
+                backup.insert_target_if_absent(live_state.clone());
+                new_entries.push((target.clone(), live_state.clone()));
+            }
+            pre_op_states.push((target.clone(), live_state));
+        }
+
+        let backup_written = prev_backup.is_none() || !new_entries.is_empty();
+        if backup_written {
+            backup.applied_host = host.to_string();
+            backup.applied_port = port;
+            if let Err(e) = write_backup_atomic(&self.backup_path, &backup) {
+                self.last_error = Some(e.to_string());
+                return Err(e);
+            }
+        }
+
+        // 4. Apply ONLY to the exact captured target set, with immediate best-effort rollback
+        //    on partial failure.
+        let mut touched: Vec<(String, TargetPreOpState)> = Vec::with_capacity(pre_op_states.len());
+        let mut apply_failure: Option<(String, anyhow::Error)> = None;
+
+        for (target, pre_op) in pre_op_states {
+            touched.push((target.clone(), pre_op));
+            if let Err(e) = self
+                .backend
+                .apply_target(&target, host, port, &normalized_bypass)
+            {
+                apply_failure = Some((target, e));
+                break;
+            }
+        }
+
+        let Some((failed_target, err)) = apply_failure else {
+            self.enabled = true;
+            self.applied_target = Some(desired);
+            self.recovery_pending = false;
+            self.last_error = None;
+            tracing::info!(
+                host,
+                port,
+                targets = ?targets,
+                bypass_count = normalized_bypass.len(),
+                "vpn: desktop system proxy enabled and verified"
+            );
+            return Ok(true);
         };
 
-        match self.backend.apply(host, port, &normalized_bypass) {
-            Ok(()) => {
-                self.enabled = true;
-                self.applied_target = Some(desired);
-                self.recovery_pending = false;
-                self.last_error = None;
-                tracing::info!(
-                    host,
-                    port,
-                    bypass_count = normalized_bypass.len(),
-                    "vpn: desktop system proxy enabled and verified"
-                );
-                Ok(true)
+        // Immediately roll back every touched target (in reverse order) to its pre-operation state.
+        let mut rollback_failures: Vec<String> = Vec::new();
+        let mut failed_restore_names: HashSet<String> = HashSet::new();
+        for (target, pre_op) in touched.into_iter().rev() {
+            if let Err(rb_err) = self.backend.restore_target_state(&pre_op) {
+                rollback_failures.push(format!("{target}: {rb_err}"));
+                failed_restore_names.insert(target);
             }
-            Err(e) => {
-                let msg = e.to_string();
+        }
+
+        let backup_dirty = self.persist_backup_after_rollback(
+            &desired,
+            prev_backup.as_ref(),
+            &new_entries,
+            &failed_restore_names,
+            backup_written,
+        );
+
+        if failed_restore_names.is_empty() {
+            if prev_backup.is_none() {
+                // Fresh enable failed and all touched targets rolled back cleanly to pre-VPN state.
                 self.enabled = false;
                 self.applied_target = None;
-                // Retain the backup snapshot so partial writes (e.g. 1 of 2 macOS services)
-                // can still be cleanly restored on disable or retry.
-                self.recovery_pending = self.backup_path.exists();
-                self.last_error = Some(msg.clone());
-                tracing::warn!(
-                    host,
-                    port,
-                    created_backup,
-                    recovery_pending = self.recovery_pending,
-                    error = %msg,
-                    "vpn: failed to apply or verify OS system proxy"
-                );
-                Err(e)
+                self.recovery_pending = backup_dirty;
+            } else {
+                // Existing backup predated this call: exact `prev_backup` was restored to disk,
+                // dropping both cleanly rolled-back and untouched newly discovered targets.
+                self.enabled = was_enabled;
+                self.applied_target = if was_enabled {
+                    prev_applied_target
+                } else {
+                    None
+                };
+                self.recovery_pending = prev_recovery_pending || !was_enabled || backup_dirty;
             }
+            let msg = format!("{failed_target}: {err} (rolled back modified services cleanly)");
+            self.last_error = Some(msg.clone());
+            tracing::warn!(
+                host,
+                port,
+                %failed_target,
+                recovery_pending = self.recovery_pending,
+                error = %msg,
+                "vpn: failed to apply or verify OS system proxy; rolled back cleanly"
+            );
+            Err(anyhow::anyhow!(msg))
+        } else {
+            // Rollback failed on at least one target: retain ONLY previously owned backup
+            // entries plus newly discovered targets whose rollback failed (never untouched
+            // or cleanly rolled-back services).
+            let msg = format!(
+                "{failed_target}: {err}; rollback incomplete (recovery snapshot retained): {}",
+                rollback_failures.join("; ")
+            );
+            self.enabled = was_enabled;
+            self.applied_target = None;
+            self.recovery_pending = true;
+            self.last_error = Some(msg.clone());
+            tracing::warn!(
+                host,
+                port,
+                %failed_target,
+                recovery_pending = true,
+                error = %msg,
+                "vpn: failed to apply OS system proxy and rollback was incomplete; retaining recovery snapshot"
+            );
+            Err(anyhow::anyhow!(msg))
         }
     }
 
-    /// Restore prior OS proxy settings from the backup file, removing the snapshot ONLY
-    /// once restoration succeeds and is verified.
+    /// Reconcile active OS network services and live proxy state while system proxy is
+    /// enabled (Clash Verge Rev System Proxy Guard + macOS Wi-Fi/Ethernet roaming).
+    ///
+    /// - If `!self.is_enabled()`: returns `Ok(false)` immediately with ZERO OS calls.
+    /// - Discovers active target services once; captures original state for any newly active
+    ///   service not yet in the durable backup, extends and persists the backup atomically
+    ///   BEFORE mutating, then applies and verifies the proxy on the new service.
+    /// - Checks actual live OS proxy state on already-owned services for external drift:
+    ///   - `force_reapply_drift == true`: re-applies `(host, port, bypass)` and verifies.
+    ///   - `force_reapply_drift == false`: records a truthful drift warning in `last_error`
+    ///     without stomping external user intent.
+    /// - Returns `Ok(true)` if any OS mutation occurred, `Ok(false)` if already clean.
+    pub fn reconcile_if_enabled(
+        &mut self,
+        host: &str,
+        port: u16,
+        bypass: &[String],
+        force_reapply_drift: bool,
+    ) -> Result<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        if port == 0 {
+            bail!("cannot reconcile system proxy on port 0");
+        }
+        if !self.backend.is_supported() {
+            return Ok(false);
+        }
+
+        let normalized_bypass = normalize_system_proxy_bypass_strict(bypass)?;
+        let desired = AppliedSystemProxyTarget {
+            host: host.to_string(),
+            port,
+            bypass: normalized_bypass.clone(),
+        };
+        let platform = self.backend.platform_name();
+
+        // 1. Discover active target services ONCE.
+        let active_targets = match self.backend.discover_active_targets(true) {
+            Ok(t) => t,
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                return Err(e);
+            }
+        };
+        if active_targets.is_empty() {
+            tracing::debug!("vpn: system proxy reconcile skipped (no active network services)");
+            return Ok(false);
+        }
+
+        // 2. Snapshot pre-call durable backup (never overwriting already-captured original entries)
+        //    before extending it with newly discovered targets.
+        let had_existing_backup = self.backup_path.exists();
+        let prev_backup = if had_existing_backup {
+            match load_backup(&self.backup_path) {
+                Some(b) if b.platform == platform => Some(b),
+                Some(_) => None,
+                None => {
+                    let msg = format!(
+                        "existing system proxy backup {} is unreadable during reconcile",
+                        self.backup_path.display()
+                    );
+                    self.recovery_pending = true;
+                    self.last_error = Some(msg.clone());
+                    bail!("{msg}");
+                }
+            }
+        } else {
+            None
+        };
+        let mut backup = prev_backup
+            .clone()
+            .unwrap_or_else(|| SystemProxyBackup::empty_for_platform(platform, host, port));
+
+        // 3. Classify active targets into newly active vs already-owned, reading each target ONCE.
+        let mut to_apply: Vec<(String, TargetPreOpState)> = Vec::new();
+        let mut new_entries: Vec<(String, TargetPreOpState)> = Vec::new();
+        let mut unremediated_drifts: Vec<String> = Vec::new();
+
+        for target in &active_targets {
+            let already_backed_up = backup.contains_target(platform, target);
+            if !already_backed_up {
+                let orig = match self.backend.read_target_state(target) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        self.last_error = Some(e.to_string());
+                        return Err(e);
+                    }
+                };
+                backup.insert_target_if_absent(orig.clone());
+                new_entries.push((target.clone(), orig.clone()));
+                to_apply.push((target.clone(), orig));
+            } else {
+                let live = match self.backend.read_target_state(target) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        self.last_error = Some(e.to_string());
+                        return Err(e);
+                    }
+                };
+                if let Some(drift_reason) =
+                    describe_target_drift(&live, host, port, &normalized_bypass)
+                {
+                    if force_reapply_drift {
+                        tracing::info!(
+                            target = %target,
+                            drift = %drift_reason,
+                            "vpn: system proxy guard detected drift; re-applying configured proxy"
+                        );
+                        to_apply.push((target.clone(), live));
+                    } else {
+                        unremediated_drifts.push(drift_reason);
+                    }
+                }
+            }
+        }
+
+        // 4. Atomically extend durable backup BEFORE modifying any newly active service.
+        let backup_written = prev_backup.is_none() || !new_entries.is_empty();
+        if backup_written {
+            backup.applied_host = host.to_string();
+            backup.applied_port = port;
+            if let Err(e) = write_backup_atomic(&self.backup_path, &backup) {
+                self.last_error = Some(e.to_string());
+                return Err(e);
+            }
+        }
+
+        // 5. Nothing to mutate: report truthful drift warning (if any) or clear stale warning.
+        if to_apply.is_empty() {
+            if !unremediated_drifts.is_empty() {
+                let warning = format!(
+                    "system proxy drift detected (guard disabled): {}",
+                    unremediated_drifts.join("; ")
+                );
+                tracing::warn!(
+                    %warning,
+                    "vpn: external OS system proxy drift detected without System Proxy Guard"
+                );
+                self.last_error = Some(warning);
+            } else if !self.recovery_pending {
+                self.last_error = None;
+            }
+            return Ok(false);
+        }
+
+        // 6. Apply to newly active and/or drifted targets with immediate best-effort rollback
+        //    on partial failure.
+        let mut touched: Vec<(String, TargetPreOpState)> = Vec::with_capacity(to_apply.len());
+        let mut apply_failure: Option<(String, anyhow::Error)> = None;
+
+        for (target, pre_op) in to_apply {
+            touched.push((target.clone(), pre_op));
+            if let Err(e) = self
+                .backend
+                .apply_target(&target, host, port, &normalized_bypass)
+            {
+                apply_failure = Some((target, e));
+                break;
+            }
+        }
+
+        if let Some((failed_target, err)) = apply_failure {
+            let mut rollback_failures: Vec<String> = Vec::new();
+            let mut failed_restore_names: HashSet<String> = HashSet::new();
+            for (target, pre_op) in touched.into_iter().rev() {
+                if let Err(rb_err) = self.backend.restore_target_state(&pre_op) {
+                    rollback_failures.push(format!("{target}: {rb_err}"));
+                    failed_restore_names.insert(target);
+                }
+            }
+            let backup_dirty = self.persist_backup_after_rollback(
+                &desired,
+                prev_backup.as_ref(),
+                &new_entries,
+                &failed_restore_names,
+                backup_written,
+            );
+            if failed_restore_names.is_empty() {
+                if backup_dirty {
+                    self.recovery_pending = true;
+                }
+                let msg = format!(
+                    "system proxy reconcile failed on {failed_target}: {err} (rolled back modified services cleanly)"
+                );
+                self.last_error = Some(msg.clone());
+                return Err(anyhow::anyhow!(msg));
+            } else {
+                let msg = format!(
+                    "system proxy reconcile failed on {failed_target}: {err}; rollback incomplete (recovery snapshot retained): {}",
+                    rollback_failures.join("; ")
+                );
+                self.recovery_pending = true;
+                self.last_error = Some(msg.clone());
+                return Err(anyhow::anyhow!(msg));
+            }
+        }
+
+        if unremediated_drifts.is_empty() {
+            self.applied_target = Some(desired);
+            if !self.recovery_pending {
+                self.last_error = None;
+            }
+        } else {
+            self.last_error = Some(format!(
+                "system proxy drift detected (guard disabled): {}",
+                unremediated_drifts.join("; ")
+            ));
+        }
+
+        let added_targets: Vec<&str> = new_entries.iter().map(|(name, _)| name.as_str()).collect();
+        tracing::info!(
+            host,
+            port,
+            ?added_targets,
+            force_reapply_drift,
+            "vpn: desktop system proxy reconciled and verified"
+        );
+        Ok(true)
+    }
+
+    /// Restore prior OS proxy settings for EVERY service recorded in the backup file,
+    /// removing the snapshot ONLY once restoration succeeds and is verified.
     ///
     /// On restoration failure, returns `Err(...)`, retains the backup snapshot on disk,
     /// sets `recovery_pending = true`, and does NOT falsely mark the proxy disabled.
     pub fn disable(&mut self) -> Result<()> {
-        let Some(backup) = load_backup(&self.backup_path) else {
+        if !self.backup_path.exists() {
             if !self.enabled && !self.recovery_pending && self.last_error.is_none() {
                 return Ok(());
             }
@@ -458,9 +1080,20 @@ impl SystemProxyGuard {
             self.recovery_pending = false;
             self.last_error = None;
             return Ok(());
+        }
+
+        let Some(backup) = load_backup(&self.backup_path) else {
+            let msg = format!(
+                "system proxy restore failed (recovery snapshot retained): backup {} is unreadable",
+                self.backup_path.display()
+            );
+            self.enabled = true;
+            self.recovery_pending = true;
+            self.last_error = Some(msg.clone());
+            bail!("{msg}");
         };
 
-        match self.backend.restore(&backup) {
+        match self.backend.restore_all(&backup) {
             Ok(()) => {
                 tracing::info!("vpn: restored and verified prior OS system proxy settings");
                 if let Err(rm_err) = std::fs::remove_file(&self.backup_path) {
@@ -510,6 +1143,17 @@ impl AsyncSystemProxyController {
         }
     }
 
+    #[cfg(test)]
+    fn with_backend(backup_path: PathBuf, backend: Arc<dyn SysProxyBackend>) -> Self {
+        Self {
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            guard: Arc::new(std::sync::Mutex::new(SystemProxyGuard::with_backend(
+                backup_path,
+                backend,
+            ))),
+        }
+    }
+
     pub fn snapshot_sync(&self) -> SystemProxySnapshot {
         self.guard
             .lock()
@@ -539,6 +1183,43 @@ impl AsyncSystemProxyController {
                 (
                     Err(anyhow::anyhow!(
                         "system proxy enable task panicked: {join_err}"
+                    )),
+                    snap,
+                )
+            }
+        }
+    }
+
+    pub async fn reconcile_if_enabled(
+        &self,
+        host: String,
+        port: u16,
+        bypass: Vec<String>,
+        force_reapply_drift: bool,
+    ) -> (Result<bool>, SystemProxySnapshot) {
+        let _serial = self.op_lock.lock().await;
+        // Fast path: zero OS calls and no blocking-pool dispatch when system proxy is disabled.
+        {
+            let g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.is_enabled() {
+                return (Ok(false), g.snapshot());
+            }
+        }
+        let guard = Arc::clone(&self.guard);
+        match tokio::task::spawn_blocking(move || {
+            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            let res = g.reconcile_if_enabled(&host, port, &bypass, force_reapply_drift);
+            let snap = g.snapshot();
+            (res, snap)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(join_err) => {
+                let snap = self.snapshot_sync();
+                (
+                    Err(anyhow::anyhow!(
+                        "system proxy reconcile task panicked: {join_err}"
                     )),
                     snap,
                 )
@@ -596,7 +1277,248 @@ pub fn purge_system_proxy() {
     }
 }
 
-// ─────────────────────── Platform Output Parsers (Cross-Platform Tested) ───────────────────────
+// ─────────────── Platform Output Parsers & Drift Verification (Cross-Platform Tested) ───────────────
+
+fn is_macos_utun_interface(iface: &str) -> bool {
+    iface
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("utun"))
+}
+
+fn normalize_bypass_set(entries: &[String]) -> HashSet<String> {
+    entries
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Compare two macOS bypass-domain lists using a case-insensitive, trimmed set match so
+/// OS-reordered or case-normalized bypass lists do not false-fail while missing or rogue
+/// entries still fail.
+pub fn macos_bypass_domains_match(actual: &[String], expected: &[String]) -> bool {
+    normalize_bypass_set(actual) == normalize_bypass_set(expected)
+}
+
+fn windows_proxy_override_matches(actual: &str, expected: &str) -> bool {
+    let to_set = |raw: &str| -> HashSet<String> {
+        raw.split(';')
+            .map(|part| part.trim().to_ascii_lowercase())
+            .filter(|part| !part.is_empty())
+            .collect()
+    };
+    to_set(actual) == to_set(expected)
+}
+
+fn gnome_ignore_hosts_match(actual: &str, expected: &str) -> bool {
+    let to_set = |raw: &str| -> HashSet<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "@as []" || trimmed == "[]" {
+            return HashSet::new();
+        }
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        inner
+            .split(',')
+            .map(|item| {
+                item.trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|item| !item.is_empty())
+            .collect()
+    };
+    to_set(actual) == to_set(expected)
+}
+
+fn describe_macos_service_drift(
+    actual: &MacosServiceProxyState,
+    host: &str,
+    port: u16,
+    bypass: &[String],
+) -> Option<String> {
+    let mut mismatches = Vec::new();
+    if !actual.web_enabled || actual.web_server != host || actual.web_port != port {
+        mismatches.push(format!(
+            "web=({}, {}:{})",
+            actual.web_enabled, actual.web_server, actual.web_port
+        ));
+    }
+    if !actual.secure_enabled || actual.secure_server != host || actual.secure_port != port {
+        mismatches.push(format!(
+            "secure=({}, {}:{})",
+            actual.secure_enabled, actual.secure_server, actual.secure_port
+        ));
+    }
+    if !actual.socks_enabled || actual.socks_server != host || actual.socks_port != port {
+        mismatches.push(format!(
+            "socks=({}, {}:{})",
+            actual.socks_enabled, actual.socks_server, actual.socks_port
+        ));
+    }
+    if !macos_bypass_domains_match(&actual.bypass_domains, bypass) {
+        mismatches.push(format!(
+            "bypass mismatch (got {} entries, expected {})",
+            actual.bypass_domains.len(),
+            bypass.len()
+        ));
+    }
+    if mismatches.is_empty() {
+        None
+    } else {
+        Some(format!("{}: {}", actual.service, mismatches.join(", ")))
+    }
+}
+
+fn describe_windows_drift(
+    actual: &WindowsProxyState,
+    host: &str,
+    port: u16,
+    bypass: &[String],
+) -> Option<String> {
+    let expected_server = format!("{host}:{port}");
+    let expected_override = format_windows_proxy_override(bypass);
+    let mut mismatches = Vec::new();
+    if actual.proxy_enable != 1 {
+        mismatches.push(format!("ProxyEnable={}", actual.proxy_enable));
+    }
+    if actual.proxy_server.as_deref() != Some(expected_server.as_str()) {
+        mismatches.push(format!("ProxyServer={:?}", actual.proxy_server));
+    }
+    let actual_override = actual.proxy_override.as_deref().unwrap_or("");
+    if !windows_proxy_override_matches(actual_override, &expected_override) {
+        mismatches.push("ProxyOverride mismatch".to_string());
+    }
+    if mismatches.is_empty() {
+        None
+    } else {
+        Some(format!("windows: {}", mismatches.join(", ")))
+    }
+}
+
+fn describe_linux_gnome_drift(
+    actual: &LinuxGnomeProxyState,
+    host: &str,
+    port: u16,
+    bypass: &[String],
+) -> Option<String> {
+    let expected_ignore = format_gnome_ignore_hosts(bypass);
+    let mut mismatches = Vec::new();
+    if actual.mode != "manual" {
+        mismatches.push(format!("mode={:?}", actual.mode));
+    }
+    if actual.http_host != host || actual.http_port != port {
+        mismatches.push(format!("http={}:{}", actual.http_host, actual.http_port));
+    }
+    if actual.https_host != host || actual.https_port != port {
+        mismatches.push(format!("https={}:{}", actual.https_host, actual.https_port));
+    }
+    if actual.socks_host != host || actual.socks_port != port {
+        mismatches.push(format!("socks={}:{}", actual.socks_host, actual.socks_port));
+    }
+    let actual_ignore = actual.ignore_hosts.as_deref().unwrap_or("");
+    if !gnome_ignore_hosts_match(actual_ignore, &expected_ignore) {
+        mismatches.push("ignore-hosts mismatch".to_string());
+    }
+    if mismatches.is_empty() {
+        None
+    } else {
+        Some(format!("linux_gnome: {}", mismatches.join(", ")))
+    }
+}
+
+fn describe_target_drift(
+    state: &TargetPreOpState,
+    host: &str,
+    port: u16,
+    bypass: &[String],
+) -> Option<String> {
+    match state {
+        TargetPreOpState::Macos(st) => describe_macos_service_drift(st, host, port, bypass),
+        TargetPreOpState::Windows(st) => describe_windows_drift(st, host, port, bypass),
+        TargetPreOpState::LinuxGnome(st) => describe_linux_gnome_drift(st, host, port, bypass),
+    }
+}
+
+/// Verify that a restored macOS service readback matches its saved pre-VPN state
+/// (checking enabled flags, original server/port values when configured, and normalized bypass).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn verify_macos_service_restored(
+    actual: &MacosServiceProxyState,
+    expected: &MacosServiceProxyState,
+) -> Result<()> {
+    let mut mismatches = Vec::new();
+    let check_proto = |label: &str,
+                       act_en: bool,
+                       act_srv: &str,
+                       act_port: u16,
+                       exp_en: bool,
+                       exp_srv: &str,
+                       exp_port: u16,
+                       out: &mut Vec<String>| {
+        if act_en != exp_en {
+            out.push(format!("{label} enabled={act_en} vs expected {exp_en}"));
+        }
+        if (exp_en || (!exp_srv.is_empty() && exp_port > 0))
+            && (act_srv != exp_srv || act_port != exp_port)
+        {
+            out.push(format!(
+                "{label} target={act_srv}:{act_port} vs expected {exp_srv}:{exp_port}"
+            ));
+        }
+    };
+
+    check_proto(
+        "web",
+        actual.web_enabled,
+        &actual.web_server,
+        actual.web_port,
+        expected.web_enabled,
+        &expected.web_server,
+        expected.web_port,
+        &mut mismatches,
+    );
+    check_proto(
+        "secure",
+        actual.secure_enabled,
+        &actual.secure_server,
+        actual.secure_port,
+        expected.secure_enabled,
+        &expected.secure_server,
+        expected.secure_port,
+        &mut mismatches,
+    );
+    check_proto(
+        "socks",
+        actual.socks_enabled,
+        &actual.socks_server,
+        actual.socks_port,
+        expected.socks_enabled,
+        &expected.socks_server,
+        expected.socks_port,
+        &mut mismatches,
+    );
+
+    if !macos_bypass_domains_match(&actual.bypass_domains, &expected.bypass_domains) {
+        mismatches.push(format!(
+            "bypass domains mismatch (got {:?}, expected {:?})",
+            actual.bypass_domains, expected.bypass_domains
+        ));
+    }
+
+    if !mismatches.is_empty() {
+        bail!(
+            "{}: restore verification mismatch: {}",
+            expected.service,
+            mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
 
 /// Parse `networksetup -getwebproxy / -getsecurewebproxy / -getsocksfirewallproxy` output.
 pub fn parse_macos_proxy_output(text: &str) -> (bool, String, u16) {
@@ -625,8 +1547,12 @@ pub fn parse_macos_bypass_domains_output(text: &str) -> (Vec<String>, bool) {
         if line.is_empty() {
             continue;
         }
-        if line.to_ascii_lowercase().starts_with("there aren't any bypass domains")
-            || line.to_ascii_lowercase().starts_with("there are no bypass domains")
+        if line
+            .to_ascii_lowercase()
+            .starts_with("there aren't any bypass domains")
+            || line
+                .to_ascii_lowercase()
+                .starts_with("there are no bypass domains")
         {
             return (Vec::new(), true);
         }
@@ -634,6 +1560,109 @@ pub fn parse_macos_bypass_domains_output(text: &str) -> (Vec<String>, bool) {
     }
     let was_empty = domains.is_empty();
     (domains, was_empty)
+}
+
+/// Parse `networksetup -listnetworkserviceorder` into `(service_name, bsd_device)` pairs,
+/// skipping disabled (`*`) services.
+pub fn parse_macos_service_order_output(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current_service: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('(') {
+            if let Some(idx) = rest.find(')') {
+                let prefix = rest[..idx].trim();
+                let after = rest[idx + 1..].trim();
+                if prefix == "*" {
+                    current_service = None;
+                    continue;
+                }
+                if prefix.chars().all(|c| c.is_ascii_digit())
+                    && !prefix.is_empty()
+                    && !after.is_empty()
+                {
+                    current_service = Some(after.to_string());
+                    continue;
+                }
+            }
+            if let Some(dev_idx) = line.find("Device:")
+                && let Some(svc) = current_service.take()
+            {
+                let dev_part = &line[dev_idx + "Device:".len()..];
+                let dev = dev_part.split([')', ',']).next().unwrap_or("").trim();
+                if !dev.is_empty() {
+                    out.push((svc, dev.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `route -n get default` output to extract the primary default-route BSD interface.
+pub fn parse_macos_default_interface(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(val) = line.strip_prefix("interface:") {
+            let iface = val.trim();
+            if !iface.is_empty() {
+                return Some(iface.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse `ifconfig` output to collect BSD interfaces that explicitly report `status: active`,
+/// ignoring virtual `utun*` interfaces and disconnected interfaces carrying static IPs.
+pub fn parse_macos_active_devices_from_ifconfig(text: &str) -> HashSet<String> {
+    let mut active = HashSet::new();
+    let mut cur: Option<&str> = None;
+    for line in text.lines() {
+        if !line.starts_with('\t') && !line.starts_with(' ') {
+            cur = line
+                .split(':')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            continue;
+        }
+        let Some(iface) = cur else { continue };
+        if is_macos_utun_interface(iface) {
+            continue;
+        }
+        if line.trim().eq_ignore_ascii_case("status: active") {
+            active.insert(iface.to_string());
+        }
+    }
+    active
+}
+
+/// Filter ordered macOS `(service, bsd_device)` pairs to those matching a non-`utun*`
+/// default-route interface or an active BSD interface, skipping unplugged USB/Thunderbolt
+/// gadgets and virtual `utun*` interfaces. Returns `[]` when nothing is active (NEVER
+/// broadens to all services).
+pub fn select_macos_target_services(
+    ordered: &[(String, String)],
+    default_iface: Option<&str>,
+    active_ifaces: &HashSet<String>,
+) -> Vec<String> {
+    let effective_default = default_iface.filter(|d| !is_macos_utun_interface(d));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (svc, dev) in ordered {
+        if is_macos_utun_interface(dev) {
+            continue;
+        }
+        let is_default = effective_default.is_some_and(|d| d == dev);
+        if (is_default || active_ifaces.contains(dev)) && seen.insert(svc.as_str()) {
+            out.push(svc.clone());
+        }
+    }
+    out
 }
 
 /// Parse a `reg.exe query <KEY> /v <NAME>` output block for value `<NAME>`.
@@ -688,7 +1717,10 @@ fn reg_query_value(name: &str) -> Result<Option<String>> {
     let out = run_reg(&["query", KEY, "/v", name])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("unable to find") || stderr.contains("cannot find") || out.status.code() == Some(1) {
+        if stderr.contains("unable to find")
+            || stderr.contains("cannot find")
+            || out.status.code() == Some(1)
+        {
             return Ok(None);
         }
         bail!("reg query {name} failed ({}): {}", out.status, stderr.trim());
@@ -711,70 +1743,105 @@ fn parse_reg_dword(raw: Option<String>) -> u32 {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_os_proxy_state(host: &str, port: u16) -> Result<SystemProxyBackup> {
+fn read_windows_proxy_state() -> Result<WindowsProxyState> {
     let proxy_enable = parse_reg_dword(reg_query_value("ProxyEnable")?);
     let proxy_server = reg_query_value("ProxyServer")?;
     let proxy_override = reg_query_value("ProxyOverride")?;
-    Ok(SystemProxyBackup {
-        platform: "windows".into(),
-        applied_host: host.into(),
-        applied_port: port,
-        windows: Some(WindowsProxyState {
-            proxy_enable,
-            proxy_server,
-            proxy_override,
-        }),
-        macos: Vec::new(),
-        linux_gnome: None,
+    Ok(WindowsProxyState {
+        proxy_enable,
+        proxy_server,
+        proxy_override,
     })
 }
 
 #[cfg(target_os = "windows")]
-fn apply_os_proxy(host: &str, port: u16, bypass: &[String]) -> Result<()> {
+fn apply_windows_proxy_state(host: &str, port: u16, bypass: &[String]) -> Result<()> {
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     let bypass_str = format_windows_proxy_override(bypass);
     let server = format!("{host}:{port}");
     run_reg_checked(
-        &["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"],
+        &[
+            "add",
+            KEY,
+            "/v",
+            "ProxyEnable",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ],
         "reg add ProxyEnable",
     )?;
     run_reg_checked(
-        &["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &server, "/f"],
+        &[
+            "add",
+            KEY,
+            "/v",
+            "ProxyServer",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &server,
+            "/f",
+        ],
         "reg add ProxyServer",
     )?;
     run_reg_checked(
-        &["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &bypass_str, "/f"],
+        &[
+            "add",
+            KEY,
+            "/v",
+            "ProxyOverride",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &bypass_str,
+            "/f",
+        ],
         "reg add ProxyOverride",
     )?;
 
     // Read back effective Windows registry state to confirm write succeeded.
-    let actual_enable = parse_reg_dword(reg_query_value("ProxyEnable")?);
-    let actual_server = reg_query_value("ProxyServer")?.unwrap_or_default();
-    let actual_override = reg_query_value("ProxyOverride")?.unwrap_or_default();
-    if actual_enable != 1 || actual_server != server || actual_override != bypass_str {
-        bail!(
-            "Windows system proxy verification mismatch after write (enable={actual_enable}, server={actual_server:?}, override_matches={})",
-            actual_override == bypass_str
-        );
+    let actual = read_windows_proxy_state()?;
+    if let Some(drift) = describe_windows_drift(&actual, host, port, bypass) {
+        bail!("Windows system proxy verification mismatch after write ({drift})");
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
+fn restore_windows_proxy_state(win: &WindowsProxyState) -> Result<()> {
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let Some(ref win) = backup.windows else {
-        return Ok(());
-    };
     let enable = win.proxy_enable.to_string();
     run_reg_checked(
-        &["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", &enable, "/f"],
+        &[
+            "add",
+            KEY,
+            "/v",
+            "ProxyEnable",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            &enable,
+            "/f",
+        ],
         "reg add ProxyEnable restore",
     )?;
     match &win.proxy_server {
         Some(s) => {
             run_reg_checked(
-                &["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", s, "/f"],
+                &[
+                    "add",
+                    KEY,
+                    "/v",
+                    "ProxyServer",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    s,
+                    "/f",
+                ],
                 "reg add ProxyServer restore",
             )?;
         }
@@ -790,7 +1857,17 @@ fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
     match &win.proxy_override {
         Some(s) => {
             run_reg_checked(
-                &["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", s, "/f"],
+                &[
+                    "add",
+                    KEY,
+                    "/v",
+                    "ProxyOverride",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    s,
+                    "/f",
+                ],
                 "reg add ProxyOverride restore",
             )?;
         }
@@ -805,19 +1882,26 @@ fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
     }
 
     // Verify restored Windows registry state.
-    let actual_enable = parse_reg_dword(reg_query_value("ProxyEnable")?);
-    let actual_server = reg_query_value("ProxyServer")?;
-    let actual_override = reg_query_value("ProxyOverride")?;
-    if actual_enable != win.proxy_enable
-        || actual_server != win.proxy_server
-        || actual_override != win.proxy_override
+    let actual = read_windows_proxy_state()?;
+    if actual.proxy_enable != win.proxy_enable
+        || actual.proxy_server != win.proxy_server
+        || actual.proxy_override != win.proxy_override
     {
         bail!(
-            "Windows system proxy restore verification mismatch (enable={actual_enable} vs {})",
+            "Windows system proxy restore verification mismatch (enable={} vs {})",
+            actual.proxy_enable,
             win.proxy_enable
         );
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
+    let Some(ref win) = backup.windows else {
+        return Ok(());
+    };
+    restore_windows_proxy_state(win)
 }
 
 #[cfg(target_os = "macos")]
@@ -841,18 +1925,6 @@ fn run_networksetup_checked(args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_list_services() -> Result<Vec<String>> {
-    let stdout = run_networksetup_checked(&["-listallnetworkservices"])?;
-    Ok(stdout
-        .lines()
-        .skip(1)
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('*'))
-        .map(str::to_string)
-        .collect())
-}
-
-#[cfg(target_os = "macos")]
 fn macos_get_proxy(flag: &str, service: &str) -> Result<(bool, String, u16)> {
     let stdout = run_networksetup_checked(&[flag, service])?;
     Ok(parse_macos_proxy_output(&stdout))
@@ -865,21 +1937,80 @@ fn macos_get_bypass_domains(service: &str) -> Result<(Vec<String>, bool)> {
 }
 
 #[cfg(target_os = "macos")]
-fn capture_os_proxy_state(host: &str, port: u16) -> Result<SystemProxyBackup> {
-    let services = macos_list_services()?;
-    if services.is_empty() {
+fn discover_macos_active_services_once() -> Result<Vec<String>> {
+    // Run service-order listing, default route lookup, and ifconfig concurrently so
+    // discovery stays fast (~100ms) and never broadens to disconnected USB/Thunderbolt ports.
+    let (order_res, default_iface, active_ifaces) = std::thread::scope(|s| {
+        let t_order = s.spawn(|| run_networksetup_checked(&["-listnetworkserviceorder"]));
+        let t_route = s.spawn(|| {
+            std::process::Command::new("/sbin/route")
+                .args(["-n", "get", "default"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_macos_default_interface(&String::from_utf8_lossy(&o.stdout)))
+        });
+        let t_ifcfg = s.spawn(|| {
+            std::process::Command::new("/sbin/ifconfig")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    parse_macos_active_devices_from_ifconfig(&String::from_utf8_lossy(&o.stdout))
+                })
+                .unwrap_or_default()
+        });
+        let order_res = t_order
+            .join()
+            .map_err(|_| anyhow::anyhow!("macos -listnetworkserviceorder thread panicked"))
+            .and_then(|r| r);
+        (
+            order_res,
+            t_route.join().ok().flatten(),
+            t_ifcfg.join().unwrap_or_default(),
+        )
+    });
+
+    let order_out = order_res?;
+    let ordered = parse_macos_service_order_output(&order_out);
+    Ok(select_macos_target_services(
+        &ordered,
+        default_iface.as_deref(),
+        &active_ifaces,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn discover_macos_target_services() -> Result<Vec<String>> {
+    let targeted = discover_macos_active_services_once()?;
+    if targeted.is_empty() {
         bail!("no active macOS network services found");
     }
-    let mut saved = Vec::with_capacity(services.len());
-    for svc in services {
-        let (web_enabled, web_server, web_port) = macos_get_proxy("-getwebproxy", &svc)?;
-        let (secure_enabled, secure_server, secure_port) =
-            macos_get_proxy("-getsecurewebproxy", &svc)?;
-        let (socks_enabled, socks_server, socks_port) =
-            macos_get_proxy("-getsocksfirewallproxy", &svc)?;
-        let (bypass_domains, bypass_was_empty) = macos_get_bypass_domains(&svc)?;
-        saved.push(MacosServiceProxyState {
-            service: svc,
+    Ok(targeted)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_read_service_state(svc: &str) -> Result<MacosServiceProxyState> {
+    std::thread::scope(|s| {
+        let t_web = s.spawn(|| macos_get_proxy("-getwebproxy", svc));
+        let t_sec = s.spawn(|| macos_get_proxy("-getsecurewebproxy", svc));
+        let t_socks = s.spawn(|| macos_get_proxy("-getsocksfirewallproxy", svc));
+        let t_bypass = s.spawn(|| macos_get_bypass_domains(svc));
+
+        let (web_enabled, web_server, web_port) = t_web
+            .join()
+            .map_err(|_| anyhow::anyhow!("macos -getwebproxy thread panicked"))??;
+        let (secure_enabled, secure_server, secure_port) = t_sec
+            .join()
+            .map_err(|_| anyhow::anyhow!("macos -getsecurewebproxy thread panicked"))??;
+        let (socks_enabled, socks_server, socks_port) = t_socks
+            .join()
+            .map_err(|_| anyhow::anyhow!("macos -getsocksfirewallproxy thread panicked"))??;
+        let (bypass_domains, bypass_was_empty) = t_bypass
+            .join()
+            .map_err(|_| anyhow::anyhow!("macos -getproxybypassdomains thread panicked"))??;
+        Ok(MacosServiceProxyState {
+            service: svc.to_string(),
             web_enabled,
             web_server,
             web_port,
@@ -891,196 +2022,154 @@ fn capture_os_proxy_state(host: &str, port: u16) -> Result<SystemProxyBackup> {
             socks_port,
             bypass_domains,
             bypass_was_empty,
-        });
-    }
-    Ok(SystemProxyBackup {
-        platform: "macos".into(),
-        applied_host: host.into(),
-        applied_port: port,
-        windows: None,
-        macos: saved,
-        linux_gnome: None,
+        })
     })
 }
 
 #[cfg(target_os = "macos")]
-fn apply_os_proxy(host: &str, port: u16, bypass: &[String]) -> Result<()> {
+fn macos_apply_service_state(svc: &str, host: &str, port: u16, bypass: &[String]) -> Result<()> {
     let port_s = port.to_string();
-    let services = macos_list_services()?;
-    if services.is_empty() {
-        bail!("no active macOS network services found");
+    // Keep writes sequential per service so SystemConfiguration preferences.plist lock never
+    // contends, and keep explicit `-set*proxystate on` for guaranteed macOS compatibility.
+    run_networksetup_checked(&["-setwebproxy", svc, host, &port_s])?;
+    run_networksetup_checked(&["-setwebproxystate", svc, "on"])?;
+    run_networksetup_checked(&["-setsecurewebproxy", svc, host, &port_s])?;
+    run_networksetup_checked(&["-setsecurewebproxystate", svc, "on"])?;
+    run_networksetup_checked(&["-setsocksfirewallproxy", svc, host, &port_s])?;
+    run_networksetup_checked(&["-setsocksfirewallproxystate", svc, "on"])?;
+
+    let mut bypass_args: Vec<&str> = Vec::with_capacity(bypass.len() + 2);
+    bypass_args.push("-setproxybypassdomains");
+    bypass_args.push(svc);
+    if bypass.is_empty() {
+        bypass_args.push("Empty");
+    } else {
+        for b in bypass {
+            bypass_args.push(b.as_str());
+        }
+    }
+    run_networksetup_checked(&bypass_args)?;
+
+    // Read back all 4 settings concurrently via `std::thread::scope` to guarantee truthfulness.
+    let actual = macos_read_service_state(svc)
+        .with_context(|| format!("{svc}: post-apply readback failed"))?;
+    if let Some(drift) = describe_macos_service_drift(&actual, host, port, bypass) {
+        bail!("post-apply verification failed: {drift}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_restore_proto(
+    service: &str,
+    set_flag: &str,
+    state_flag: &str,
+    enabled: bool,
+    server: &str,
+    port: u16,
+    failures: &mut Vec<String>,
+) {
+    if !server.is_empty() && port > 0 {
+        let p = port.to_string();
+        if let Err(e) = run_networksetup_checked(&[set_flag, service, server, &p]) {
+            failures.push(format!("{service}: {e}"));
+        }
+        let state = if enabled { "on" } else { "off" };
+        if let Err(e) = run_networksetup_checked(&[state_flag, service, state]) {
+            failures.push(format!("{service}: {e}"));
+        }
+    } else if enabled {
+        if let Err(e) = run_networksetup_checked(&[state_flag, service, "on"]) {
+            failures.push(format!("{service}: {e}"));
+        }
+    } else {
+        // Best-effort clear of stale loopback server/port before explicitly disabling so
+        // System Settings does not leave stale `127.0.0.1:<port>` values behind.
+        let _ = run_networksetup(&[set_flag, service, "", "0"]);
+        if let Err(e) = run_networksetup_checked(&[state_flag, service, "off"]) {
+            failures.push(format!("{service}: {e}"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_restore_service_state(svc: &MacosServiceProxyState) -> Result<()> {
+    let mut failures = Vec::new();
+    macos_restore_proto(
+        &svc.service,
+        "-setwebproxy",
+        "-setwebproxystate",
+        svc.web_enabled,
+        &svc.web_server,
+        svc.web_port,
+        &mut failures,
+    );
+    macos_restore_proto(
+        &svc.service,
+        "-setsecurewebproxy",
+        "-setsecurewebproxystate",
+        svc.secure_enabled,
+        &svc.secure_server,
+        svc.secure_port,
+        &mut failures,
+    );
+    macos_restore_proto(
+        &svc.service,
+        "-setsocksfirewallproxy",
+        "-setsocksfirewallproxystate",
+        svc.socks_enabled,
+        &svc.socks_server,
+        svc.socks_port,
+        &mut failures,
+    );
+
+    // Restore original bypass domains (passing `Empty` when original list was empty).
+    if svc.bypass_was_empty || svc.bypass_domains.is_empty() {
+        if let Err(e) =
+            run_networksetup_checked(&["-setproxybypassdomains", &svc.service, "Empty"])
+        {
+            failures.push(format!("{}: {e}", svc.service));
+        }
+    } else {
+        let mut args: Vec<&str> = Vec::with_capacity(svc.bypass_domains.len() + 2);
+        args.push("-setproxybypassdomains");
+        args.push(&svc.service);
+        for d in &svc.bypass_domains {
+            args.push(d.as_str());
+        }
+        if let Err(e) = run_networksetup_checked(&args) {
+            failures.push(format!("{}: {e}", svc.service));
+        }
     }
 
-    let mut applied_services: Vec<String> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
-
-    for svc in &services {
-        let mut svc_errs: Vec<String> = Vec::new();
-        for cmd in [
-            vec!["-setwebproxy", svc.as_str(), host, port_s.as_str()],
-            vec!["-setwebproxystate", svc.as_str(), "on"],
-            vec!["-setsecurewebproxy", svc.as_str(), host, port_s.as_str()],
-            vec!["-setsecurewebproxystate", svc.as_str(), "on"],
-            vec!["-setsocksfirewallproxy", svc.as_str(), host, port_s.as_str()],
-            vec!["-setsocksfirewallproxystate", svc.as_str(), "on"],
-        ] {
-            if let Err(e) = run_networksetup_checked(&cmd) {
-                svc_errs.push(e.to_string());
+    // Verify restored state concurrently via readback (enabled flags, server/port, bypass).
+    match macos_read_service_state(&svc.service) {
+        Ok(actual) => {
+            if let Err(e) = verify_macos_service_restored(&actual, svc) {
+                failures.push(e.to_string());
             }
         }
-
-        let mut bypass_args: Vec<&str> = Vec::with_capacity(bypass.len() + 2);
-        bypass_args.push("-setproxybypassdomains");
-        bypass_args.push(svc.as_str());
-        if bypass.is_empty() {
-            bypass_args.push("Empty");
-        } else {
-            for b in bypass {
-                bypass_args.push(b.as_str());
-            }
-        }
-        if let Err(e) = run_networksetup_checked(&bypass_args) {
-            svc_errs.push(e.to_string());
-        }
-
-        // Read back effective OS proxy state for this service to guarantee truthfulness.
-        if svc_errs.is_empty() {
-            let verify_res = (|| -> Result<()> {
-                let (w_en, w_host, w_port) = macos_get_proxy("-getwebproxy", svc)?;
-                if !w_en || w_host != host || w_port != port {
-                    bail!("web proxy readback mismatch ({w_en}, {w_host}:{w_port})");
-                }
-                let (s_en, s_host, s_port) = macos_get_proxy("-getsecurewebproxy", svc)?;
-                if !s_en || s_host != host || s_port != port {
-                    bail!("secure web proxy readback mismatch ({s_en}, {s_host}:{s_port})");
-                }
-                let (k_en, k_host, k_port) = macos_get_proxy("-getsocksfirewallproxy", svc)?;
-                if !k_en || k_host != host || k_port != port {
-                    bail!("socks proxy readback mismatch ({k_en}, {k_host}:{k_port})");
-                }
-                let (actual_bypass, _) = macos_get_bypass_domains(svc)?;
-                if actual_bypass != bypass {
-                    bail!(
-                        "bypass domains readback mismatch (got {} entries, expected {})",
-                        actual_bypass.len(),
-                        bypass.len()
-                    );
-                }
-                Ok(())
-            })();
-            match verify_res {
-                Ok(()) => applied_services.push(svc.clone()),
-                Err(e) => svc_errs.push(format!("verification failed: {e}")),
-            }
-        }
-
-        if !svc_errs.is_empty() {
-            failures.push(format!("{svc}: {}", svc_errs.join("; ")));
-        }
+        Err(e) => failures.push(format!("{}: proxy restore readback failed: {e}", svc.service)),
     }
 
     if !failures.is_empty() {
-        if !applied_services.is_empty() {
-            bail!(
-                "partial macOS system proxy apply (succeeded on {applied_services:?}; failed on {}): {}",
-                failures.len(),
-                failures.join(" | ")
-            );
-        }
-        bail!("macOS system proxy apply failed: {}", failures.join(" | "));
+        bail!("networksetup restore failed: {}", failures.join("; "));
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
+    // Restore EVERY service ever recorded in `backup.macos`, including services that have
+    // since become inactive or unplugged.
     let mut failures = Vec::new();
     for svc in &backup.macos {
-        let mut run = |args: &[&str]| {
-            if let Err(e) = run_networksetup_checked(args) {
-                failures.push(format!("{}: {e}", svc.service));
-            }
-        };
-
-        if svc.web_enabled && !svc.web_server.is_empty() && svc.web_port > 0 {
-            let p = svc.web_port.to_string();
-            run(&["-setwebproxy", &svc.service, &svc.web_server, &p]);
-            run(&["-setwebproxystate", &svc.service, "on"]);
-        } else {
-            run(&["-setwebproxystate", &svc.service, "off"]);
-        }
-        if svc.secure_enabled && !svc.secure_server.is_empty() && svc.secure_port > 0 {
-            let p = svc.secure_port.to_string();
-            run(&["-setsecurewebproxy", &svc.service, &svc.secure_server, &p]);
-            run(&["-setsecurewebproxystate", &svc.service, "on"]);
-        } else {
-            run(&["-setsecurewebproxystate", &svc.service, "off"]);
-        }
-        if svc.socks_enabled && !svc.socks_server.is_empty() && svc.socks_port > 0 {
-            let p = svc.socks_port.to_string();
-            run(&["-setsocksfirewallproxy", &svc.service, &svc.socks_server, &p]);
-            run(&["-setsocksfirewallproxystate", &svc.service, "on"]);
-        } else {
-            run(&["-setsocksfirewallproxystate", &svc.service, "off"]);
-        }
-
-        // Restore original bypass domains (passing `Empty` when original list was empty).
-        if svc.bypass_was_empty || svc.bypass_domains.is_empty() {
-            run(&["-setproxybypassdomains", &svc.service, "Empty"]);
-        } else {
-            let mut args: Vec<&str> = Vec::with_capacity(svc.bypass_domains.len() + 2);
-            args.push("-setproxybypassdomains");
-            args.push(&svc.service);
-            for d in &svc.bypass_domains {
-                args.push(d.as_str());
-            }
-            run(&args);
-        }
-
-        // Verify restored state via readback.
-        match macos_get_proxy("-getwebproxy", &svc.service) {
-            Ok((w_en, _, _)) if w_en != svc.web_enabled => {
-                failures.push(format!(
-                    "{}: web proxy restore verification mismatch (enabled={w_en} vs {})",
-                    svc.service, svc.web_enabled
-                ));
-            }
-            Err(e) => failures.push(format!("{}: web proxy readback failed: {e}", svc.service)),
-            _ => {}
-        }
-        match macos_get_proxy("-getsecurewebproxy", &svc.service) {
-            Ok((s_en, _, _)) if s_en != svc.secure_enabled => {
-                failures.push(format!(
-                    "{}: secure web proxy restore verification mismatch (enabled={s_en} vs {})",
-                    svc.service, svc.secure_enabled
-                ));
-            }
-            Err(e) => failures.push(format!("{}: secure proxy readback failed: {e}", svc.service)),
-            _ => {}
-        }
-        match macos_get_proxy("-getsocksfirewallproxy", &svc.service) {
-            Ok((k_en, _, _)) if k_en != svc.socks_enabled => {
-                failures.push(format!(
-                    "{}: socks proxy restore verification mismatch (enabled={k_en} vs {})",
-                    svc.service, svc.socks_enabled
-                ));
-            }
-            Err(e) => failures.push(format!("{}: socks proxy readback failed: {e}", svc.service)),
-            _ => {}
-        }
-        match macos_get_bypass_domains(&svc.service) {
-            Ok((actual_bypass, _)) if actual_bypass != svc.bypass_domains => {
-                failures.push(format!(
-                    "{}: bypass domains restore verification mismatch",
-                    svc.service
-                ));
-            }
-            Err(e) => failures.push(format!("{}: bypass readback failed: {e}", svc.service)),
-            _ => {}
+        if let Err(e) = macos_restore_service_state(svc) {
+            failures.push(e.to_string());
         }
     }
     if !failures.is_empty() {
-        bail!("networksetup restore failed: {}", failures.join("; "));
+        bail!("{}", failures.join(" | "));
     }
     Ok(())
 }
@@ -1099,10 +2188,8 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn gsettings_get_unquoted(schema: &str, key: &str) -> String {
-    gsettings_get(schema, key)
-        .map(|s| s.trim_matches('\'').to_string())
-        .unwrap_or_default()
+fn gsettings_get_unquoted(schema: &str, key: &str) -> Result<String> {
+    gsettings_get(schema, key).map(|s| s.trim_matches('\'').to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -1119,42 +2206,38 @@ fn gsettings_set(schema: &str, key: &str, val: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn capture_os_proxy_state(host: &str, port: u16) -> Result<SystemProxyBackup> {
-    let mode = gsettings_get_unquoted("org.gnome.system.proxy", "mode");
-    let http_host = gsettings_get_unquoted("org.gnome.system.proxy.http", "host");
-    let http_port = gsettings_get_unquoted("org.gnome.system.proxy.http", "port")
+fn read_linux_gnome_proxy_state() -> Result<LinuxGnomeProxyState> {
+    if find_in_path("gsettings").is_none() {
+        bail!("gsettings not found in PATH");
+    }
+    let mode = gsettings_get_unquoted("org.gnome.system.proxy", "mode")?;
+    let http_host = gsettings_get_unquoted("org.gnome.system.proxy.http", "host")?;
+    let http_port = gsettings_get_unquoted("org.gnome.system.proxy.http", "port")?
         .parse()
         .unwrap_or(0);
-    let https_host = gsettings_get_unquoted("org.gnome.system.proxy.https", "host");
-    let https_port = gsettings_get_unquoted("org.gnome.system.proxy.https", "port")
+    let https_host = gsettings_get_unquoted("org.gnome.system.proxy.https", "host")?;
+    let https_port = gsettings_get_unquoted("org.gnome.system.proxy.https", "port")?
         .parse()
         .unwrap_or(0);
-    let socks_host = gsettings_get_unquoted("org.gnome.system.proxy.socks", "host");
-    let socks_port = gsettings_get_unquoted("org.gnome.system.proxy.socks", "port")
+    let socks_host = gsettings_get_unquoted("org.gnome.system.proxy.socks", "host")?;
+    let socks_port = gsettings_get_unquoted("org.gnome.system.proxy.socks", "port")?
         .parse()
         .unwrap_or(0);
     let ignore_hosts = gsettings_get("org.gnome.system.proxy", "ignore-hosts").ok();
-    Ok(SystemProxyBackup {
-        platform: "linux".into(),
-        applied_host: host.into(),
-        applied_port: port,
-        windows: None,
-        macos: Vec::new(),
-        linux_gnome: Some(LinuxGnomeProxyState {
-            mode: if mode.is_empty() { "none".into() } else { mode },
-            http_host,
-            http_port,
-            https_host,
-            https_port,
-            socks_host,
-            socks_port,
-            ignore_hosts,
-        }),
+    Ok(LinuxGnomeProxyState {
+        mode: if mode.is_empty() { "none".into() } else { mode },
+        http_host,
+        http_port,
+        https_host,
+        https_port,
+        socks_host,
+        socks_port,
+        ignore_hosts,
     })
 }
 
 #[cfg(target_os = "linux")]
-fn apply_os_proxy(host: &str, port: u16, bypass: &[String]) -> Result<()> {
+fn apply_linux_gnome_proxy_state(host: &str, port: u16, bypass: &[String]) -> Result<()> {
     let host_q = format!("'{host}'");
     let port_s = port.to_string();
     let ignore_hosts = format_gnome_ignore_hosts(bypass);
@@ -1168,15 +2251,71 @@ fn apply_os_proxy(host: &str, port: u16, bypass: &[String]) -> Result<()> {
     gsettings_set("org.gnome.system.proxy", "mode", "'manual'")?;
 
     // Verify readback.
-    let actual_mode = gsettings_get_unquoted("org.gnome.system.proxy", "mode");
-    let actual_http_host = gsettings_get_unquoted("org.gnome.system.proxy.http", "host");
-    let actual_http_port: u16 = gsettings_get_unquoted("org.gnome.system.proxy.http", "port")
-        .parse()
-        .unwrap_or(0);
-    if actual_mode != "manual" || actual_http_host != host || actual_http_port != port {
+    let actual = read_linux_gnome_proxy_state()?;
+    if let Some(drift) = describe_linux_gnome_drift(&actual, host, port, bypass) {
+        bail!("GNOME system proxy verification mismatch after write ({drift})");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn restore_linux_gnome_proxy_state(g: &LinuxGnomeProxyState) -> Result<()> {
+    if find_in_path("gsettings").is_none() {
+        bail!("gsettings not found in PATH; cannot verify GNOME proxy restore");
+    }
+    gsettings_set("org.gnome.system.proxy", "mode", &format!("'{}'", g.mode))?;
+    gsettings_set(
+        "org.gnome.system.proxy.http",
+        "host",
+        &format!("'{}'", g.http_host),
+    )?;
+    gsettings_set(
+        "org.gnome.system.proxy.http",
+        "port",
+        &g.http_port.to_string(),
+    )?;
+    gsettings_set(
+        "org.gnome.system.proxy.https",
+        "host",
+        &format!("'{}'", g.https_host),
+    )?;
+    gsettings_set(
+        "org.gnome.system.proxy.https",
+        "port",
+        &g.https_port.to_string(),
+    )?;
+    gsettings_set(
+        "org.gnome.system.proxy.socks",
+        "host",
+        &format!("'{}'", g.socks_host),
+    )?;
+    gsettings_set(
+        "org.gnome.system.proxy.socks",
+        "port",
+        &g.socks_port.to_string(),
+    )?;
+    if let Some(ref ignore) = g.ignore_hosts
+        && !ignore.trim().is_empty()
+    {
+        gsettings_set("org.gnome.system.proxy", "ignore-hosts", ignore)?;
+    }
+    let actual = read_linux_gnome_proxy_state()?;
+    if actual.mode != g.mode {
         bail!(
-            "GNOME system proxy verification mismatch after write (mode={actual_mode}, http={actual_http_host}:{actual_http_port})"
+            "GNOME system proxy restore verification mismatch (mode={} vs {})",
+            actual.mode,
+            g.mode
         );
+    }
+    if g.mode == "manual"
+        && (actual.http_host != g.http_host
+            || actual.http_port != g.http_port
+            || actual.https_host != g.https_host
+            || actual.https_port != g.https_port
+            || actual.socks_host != g.socks_host
+            || actual.socks_port != g.socks_port)
+    {
+        bail!("GNOME system proxy restore verification mismatch on manual host/port");
     }
     Ok(())
 }
@@ -1186,46 +2325,7 @@ fn restore_os_proxy(backup: &SystemProxyBackup) -> Result<()> {
     let Some(ref g) = backup.linux_gnome else {
         return Ok(());
     };
-    if find_in_path("gsettings").is_none() {
-        bail!("gsettings not found in PATH; cannot verify GNOME proxy restore");
-    }
-    gsettings_set("org.gnome.system.proxy", "mode", &format!("'{}'", g.mode))?;
-    gsettings_set("org.gnome.system.proxy.http", "host", &format!("'{}'", g.http_host))?;
-    gsettings_set("org.gnome.system.proxy.http", "port", &g.http_port.to_string())?;
-    gsettings_set("org.gnome.system.proxy.https", "host", &format!("'{}'", g.https_host))?;
-    gsettings_set("org.gnome.system.proxy.https", "port", &g.https_port.to_string())?;
-    gsettings_set("org.gnome.system.proxy.socks", "host", &format!("'{}'", g.socks_host))?;
-    gsettings_set("org.gnome.system.proxy.socks", "port", &g.socks_port.to_string())?;
-    if let Some(ref ignore) = g.ignore_hosts
-        && !ignore.trim().is_empty()
-    {
-        gsettings_set("org.gnome.system.proxy", "ignore-hosts", ignore)?;
-    }
-    let actual_mode = gsettings_get_unquoted("org.gnome.system.proxy", "mode");
-    if actual_mode != g.mode {
-        bail!(
-            "GNOME system proxy restore verification mismatch (mode={actual_mode} vs {})",
-            g.mode
-        );
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn capture_os_proxy_state(host: &str, port: u16) -> Result<SystemProxyBackup> {
-    Ok(SystemProxyBackup {
-        platform: "other".into(),
-        applied_host: host.into(),
-        applied_port: port,
-        windows: None,
-        macos: Vec::new(),
-        linux_gnome: None,
-    })
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn apply_os_proxy(_host: &str, _port: u16, _bypass: &[String]) -> Result<()> {
-    bail!("OS system proxy is unsupported on this platform")
+    restore_linux_gnome_proxy_state(g)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -1236,48 +2336,36 @@ fn restore_os_proxy(_backup: &SystemProxyBackup) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// Stateful mock macOS backend supporting multi-service discovery, live OS state
+    /// mutation, external drift injection, per-service apply/restore fault injection,
+    /// and call-count assertions across Linux and macOS test hosts.
     #[derive(Debug)]
-    struct MockBackend {
+    struct MockMacosBackend {
         supported: bool,
-        fail_apply: AtomicBool,
-        fail_restore: AtomicBool,
-        capture_calls: AtomicUsize,
+        active_services: Mutex<Vec<String>>,
+        live_states: Mutex<HashMap<String, MacosServiceProxyState>>,
+        fail_apply_services: Mutex<HashSet<String>>,
+        fail_restore_services: Mutex<HashSet<String>>,
+        fail_restore_all: AtomicBool,
+        discover_calls: AtomicUsize,
+        read_calls: AtomicUsize,
         apply_calls: AtomicUsize,
-        restore_calls: AtomicUsize,
-        last_applied_bypass: std::sync::Mutex<Vec<String>>,
-        restored_backup: std::sync::Mutex<Option<SystemProxyBackup>>,
+        restore_target_calls: AtomicUsize,
+        restore_all_calls: AtomicUsize,
+        last_applied_bypass: Mutex<Vec<String>>,
+        restored_backup: Mutex<Option<SystemProxyBackup>>,
     }
 
-    impl MockBackend {
-        fn new() -> Self {
-            Self {
-                supported: true,
-                fail_apply: AtomicBool::new(false),
-                fail_restore: AtomicBool::new(false),
-                capture_calls: AtomicUsize::new(0),
-                apply_calls: AtomicUsize::new(0),
-                restore_calls: AtomicUsize::new(0),
-                last_applied_bypass: std::sync::Mutex::new(Vec::new()),
-                restored_backup: std::sync::Mutex::new(None),
-            }
-        }
-    }
-
-    impl SysProxyBackend for MockBackend {
-        fn is_supported(&self) -> bool {
-            self.supported
-        }
-
-        fn capture(&self, host: &str, port: u16) -> Result<SystemProxyBackup> {
-            self.capture_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(SystemProxyBackup {
-                platform: "macos".into(),
-                applied_host: host.into(),
-                applied_port: port,
-                windows: None,
-                macos: vec![MacosServiceProxyState {
+    impl MockMacosBackend {
+        fn new_wifi_only() -> Self {
+            let mut live = HashMap::new();
+            live.insert(
+                "Wi-Fi".to_string(),
+                MacosServiceProxyState {
                     service: "Wi-Fi".into(),
                     web_enabled: false,
                     web_server: String::new(),
@@ -1290,24 +2378,155 @@ mod tests {
                     socks_port: 0,
                     bypass_domains: vec!["*.corp.internal".into(), "10.0.0.0/8".into()],
                     bypass_was_empty: false,
-                }],
-                linux_gnome: None,
-            })
+                },
+            );
+            Self {
+                supported: true,
+                active_services: Mutex::new(vec!["Wi-Fi".into()]),
+                live_states: Mutex::new(live),
+                fail_apply_services: Mutex::new(HashSet::new()),
+                fail_restore_services: Mutex::new(HashSet::new()),
+                fail_restore_all: AtomicBool::new(false),
+                discover_calls: AtomicUsize::new(0),
+                read_calls: AtomicUsize::new(0),
+                apply_calls: AtomicUsize::new(0),
+                restore_target_calls: AtomicUsize::new(0),
+                restore_all_calls: AtomicUsize::new(0),
+                last_applied_bypass: Mutex::new(Vec::new()),
+                restored_backup: Mutex::new(None),
+            }
         }
 
-        fn apply(&self, _host: &str, _port: u16, bypass: &[String]) -> Result<()> {
+        fn set_active(&self, services: &[&str]) {
+            *self.active_services.lock().unwrap() =
+                services.iter().map(|s| (*s).to_string()).collect();
+        }
+
+        fn insert_service(&self, state: MacosServiceProxyState) {
+            self.live_states
+                .lock()
+                .unwrap()
+                .insert(state.service.clone(), state);
+        }
+
+        fn live_state(&self, svc: &str) -> MacosServiceProxyState {
+            self.live_states.lock().unwrap().get(svc).unwrap().clone()
+        }
+
+        fn mutate_live<F: FnOnce(&mut MacosServiceProxyState)>(&self, svc: &str, f: F) {
+            let mut map = self.live_states.lock().unwrap();
+            let entry = map.get_mut(svc).expect("service exists in mock");
+            f(entry);
+        }
+    }
+
+    impl SysProxyBackend for MockMacosBackend {
+        fn platform_name(&self) -> &'static str {
+            "macos"
+        }
+
+        fn is_supported(&self) -> bool {
+            self.supported
+        }
+
+        fn discover_active_targets(&self, allow_empty: bool) -> Result<Vec<String>> {
+            self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active_services.lock().unwrap().clone();
+            if active.is_empty() && !allow_empty {
+                bail!("no active macOS network services found");
+            }
+            Ok(active)
+        }
+
+        fn read_target_state(&self, target: &str) -> Result<TargetPreOpState> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            let map = self.live_states.lock().unwrap();
+            let st = map
+                .get(target)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown mock service {target}"))?;
+            Ok(TargetPreOpState::Macos(st))
+        }
+
+        fn apply_target(
+            &self,
+            target: &str,
+            host: &str,
+            port: u16,
+            bypass: &[String],
+        ) -> Result<()> {
             self.apply_calls.fetch_add(1, Ordering::SeqCst);
             *self.last_applied_bypass.lock().unwrap() = bypass.to_vec();
-            if self.fail_apply.load(Ordering::SeqCst) {
-                bail!("partial macOS system proxy apply: Ethernet failed with exit code 4");
+            if self.fail_apply_services.lock().unwrap().contains(target) {
+                // Simulate partial mutation before failure (e.g., web proxy written before error).
+                if let Some(st) = self.live_states.lock().unwrap().get_mut(target) {
+                    st.web_enabled = true;
+                    st.web_server = host.to_string();
+                    st.web_port = port;
+                }
+                bail!("networksetup apply failed on {target} with exit code 4");
             }
+            let mut map = self.live_states.lock().unwrap();
+            let st = map
+                .get_mut(target)
+                .ok_or_else(|| anyhow::anyhow!("unknown mock service {target}"))?;
+            st.web_enabled = true;
+            st.web_server = host.to_string();
+            st.web_port = port;
+            st.secure_enabled = true;
+            st.secure_server = host.to_string();
+            st.secure_port = port;
+            st.socks_enabled = true;
+            st.socks_server = host.to_string();
+            st.socks_port = port;
+            st.bypass_domains = bypass.to_vec();
+            st.bypass_was_empty = bypass.is_empty();
             Ok(())
         }
 
-        fn restore(&self, backup: &SystemProxyBackup) -> Result<()> {
-            self.restore_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_restore.load(Ordering::SeqCst) {
+        fn restore_target_state(&self, state: &TargetPreOpState) -> Result<()> {
+            self.restore_target_calls.fetch_add(1, Ordering::SeqCst);
+            let TargetPreOpState::Macos(svc) = state else {
+                bail!("expected macOS state");
+            };
+            if self
+                .fail_restore_services
+                .lock()
+                .unwrap()
+                .contains(&svc.service)
+            {
+                bail!("networksetup rollback failed on {}", svc.service);
+            }
+            self.live_states
+                .lock()
+                .unwrap()
+                .insert(svc.service.clone(), svc.clone());
+            Ok(())
+        }
+
+        fn restore_all(&self, backup: &SystemProxyBackup) -> Result<()> {
+            self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_restore_all.load(Ordering::SeqCst) {
                 bail!("networksetup -setproxybypassdomains Wi-Fi exited 1");
+            }
+            let mut failures = Vec::new();
+            for svc in &backup.macos {
+                if self
+                    .fail_restore_services
+                    .lock()
+                    .unwrap()
+                    .contains(&svc.service)
+                {
+                    failures.push(format!("{}: restore failed", svc.service));
+                    continue;
+                }
+                self.live_states
+                    .lock()
+                    .unwrap()
+                    .insert(svc.service.clone(), svc.clone());
+            }
+            if !failures.is_empty() {
+                bail!("{}", failures.join("; "));
             }
             *self.restored_backup.lock().unwrap() = Some(backup.clone());
             Ok(())
@@ -1378,7 +2597,8 @@ mod tests {
 
     #[test]
     fn parses_macos_and_windows_os_proxy_outputs_accurately() {
-        let mac_proxy = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
+        let mac_proxy =
+            "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
         assert_eq!(
             parse_macos_proxy_output(mac_proxy),
             (true, "127.0.0.1".into(), 7890)
@@ -1415,32 +2635,248 @@ mod tests {
     }
 
     #[test]
+    fn macos_service_order_default_route_and_ifconfig_parsers_ignore_utun_and_disconnected_static_ip()
+    {
+        let service_order = "\
+An asterisk (*) denotes that a network service is disabled.
+(1) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(2) Thunderbolt Bridge
+(Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+(3) USB 10/100/1000 LAN (Dock)
+(Hardware Port: USB 10/100/1000 LAN (Dock), Device: en5)
+
+(*) Disabled Ethernet
+(Hardware Port: Ethernet, Device: en6)
+
+(4) iPhone USB
+(Hardware Port: iPhone USB, Device: en7)
+
+(5) MeshHarbor TUN
+(Hardware Port: utun, Device: utun0)
+";
+        let ordered = parse_macos_service_order_output(service_order);
+        assert_eq!(
+            ordered,
+            vec![
+                ("Wi-Fi".to_string(), "en0".to_string()),
+                ("Thunderbolt Bridge".to_string(), "bridge0".to_string()),
+                ("USB 10/100/1000 LAN (Dock)".to_string(), "en5".to_string()),
+                ("iPhone USB".to_string(), "en7".to_string()),
+                ("MeshHarbor TUN".to_string(), "utun0".to_string()),
+            ]
+        );
+
+        let route_wifi = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        assert_eq!(
+            parse_macos_default_interface(route_wifi).as_deref(),
+            Some("en0")
+        );
+        let route_tun = "   route to: default\n  interface: utun0\n";
+        assert_eq!(
+            parse_macos_default_interface(route_tun).as_deref(),
+            Some("utun0")
+        );
+        assert_eq!(parse_macos_default_interface("route: not in table\n"), None);
+
+        // `en5` has a static IPv4 & IPv6 configured while cable is unplugged (`status: inactive`),
+        // `en6` has a static IP with no `status: active`, and `utun0` is a virtual tunnel even if
+        // marked active. ONLY `en0` (physical `status: active`) must be returned!
+        let ifconfig = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+\tmedia: autoselect
+\tstatus: active
+en5: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.20.30.40 netmask 0xffffff00 broadcast 10.20.30.255
+\tinet6 fd00::5 prefixlen 64
+\tmedia: autoselect (none)
+\tstatus: inactive
+en6: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 172.16.0.5 netmask 0xffffff00 broadcast 172.16.0.255
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: inactive
+utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000
+\tstatus: active
+";
+        let active = parse_macos_active_devices_from_ifconfig(ifconfig);
+        assert_eq!(active, HashSet::from(["en0".to_string()]));
+        assert!(!active.contains("utun0"));
+        assert!(!active.contains("en5"));
+        assert!(!active.contains("en6"));
+        assert!(!active.contains("bridge0"));
+    }
+
+    #[test]
+    fn select_macos_target_services_selects_only_wifi_from_nine_service_macbook_and_never_broadens_empty()
+    {
+        let macbook_nine_services = vec![
+            ("Wi-Fi".to_string(), "en0".to_string()),
+            ("Thunderbolt 1".to_string(), "en1".to_string()),
+            ("Thunderbolt 2".to_string(), "en2".to_string()),
+            ("Thunderbolt 3".to_string(), "en3".to_string()),
+            ("Thunderbolt 4".to_string(), "en4".to_string()),
+            ("USB 10/100/1000 LAN".to_string(), "en5".to_string()),
+            ("iPhone USB".to_string(), "en7".to_string()),
+            ("AX88179A".to_string(), "en8".to_string()),
+            ("Thunderbolt Bridge".to_string(), "bridge0".to_string()),
+            ("MeshHarbor TUN".to_string(), "utun4".to_string()),
+        ];
+
+        // Normal Wi-Fi active MacBook -> selects ONLY ["Wi-Fi"].
+        let active_wifi = HashSet::from(["en0".to_string()]);
+        assert_eq!(
+            select_macos_target_services(&macbook_nine_services, Some("en0"), &active_wifi),
+            vec!["Wi-Fi".to_string()]
+        );
+
+        // When a TUN interface (`utun4`) owns the default route, ignore `utun4` and still select ONLY Wi-Fi.
+        assert_eq!(
+            select_macos_target_services(&macbook_nine_services, Some("utun4"), &active_wifi),
+            vec!["Wi-Fi".to_string()]
+        );
+
+        // Empty active set -> MUST return [] (NEVER all 9 unplugged services!).
+        let empty: HashSet<String> = HashSet::new();
+        assert!(select_macos_target_services(&macbook_nine_services, None, &empty).is_empty());
+        assert!(
+            select_macos_target_services(&macbook_nine_services, Some("utun4"), &empty).is_empty()
+        );
+    }
+
+    #[test]
+    fn macos_bypass_domains_match_is_case_insensitive_and_order_independent_yet_catches_missing() {
+        let expected = vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+            "::1".to_string(),
+            "*.Corp.Local".to_string(),
+        ];
+        // Reordered + different casing + surrounding whitespace -> matches!
+        let reordered = vec![
+            "*.corp.local".to_string(),
+            " ::1 ".to_string(),
+            "LOCALHOST".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        assert!(macos_bypass_domains_match(&reordered, &expected));
+
+        // Missing entry -> MUST fail!
+        let missing = vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+            "::1".to_string(),
+        ];
+        assert!(!macos_bypass_domains_match(&missing, &expected));
+
+        // Rogue extra entry -> MUST fail!
+        let extra = vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+            "::1".to_string(),
+            "*.corp.local".to_string(),
+            "*.bypassed.example".to_string(),
+        ];
+        assert!(!macos_bypass_domains_match(&extra, &expected));
+
+        // Empty lists match cleanly.
+        assert!(macos_bypass_domains_match(&[], &[]));
+        assert!(!macos_bypass_domains_match(&["127.0.0.1".to_string()], &[]));
+    }
+
+    #[test]
+    fn macos_restore_verification_checks_server_port_and_bypass_not_just_flags() {
+        let expected = MacosServiceProxyState {
+            service: "Wi-Fi".into(),
+            web_enabled: true,
+            web_server: "proxy.corp.local".into(),
+            web_port: 8080,
+            secure_enabled: false,
+            secure_server: "sec.corp.local".into(),
+            secure_port: 8443,
+            socks_enabled: false,
+            socks_server: String::new(),
+            socks_port: 0,
+            bypass_domains: vec!["*.corp.local".into(), "10.0.0.0/8".into()],
+            bypass_was_empty: false,
+        };
+
+        // Reordered/case-normalized bypass + matching server/port/flags -> passes!
+        let mut ok_actual = expected.clone();
+        ok_actual.bypass_domains = vec!["10.0.0.0/8".into(), "*.CORP.LOCAL".into()];
+        verify_macos_service_restored(&ok_actual, &expected).unwrap();
+
+        // Matching enabled flags, but wrong server/port on disabled saved corporate proxy -> fails!
+        let mut wrong_saved_server = expected.clone();
+        wrong_saved_server.secure_server = "127.0.0.1".into();
+        wrong_saved_server.secure_port = 7890;
+        assert!(verify_macos_service_restored(&wrong_saved_server, &expected).is_err());
+
+        // Matching enabled flags, wrong web port -> fails!
+        let mut wrong_web_port = expected.clone();
+        wrong_web_port.web_port = 7890;
+        assert!(verify_macos_service_restored(&wrong_web_port, &expected).is_err());
+    }
+
+    #[test]
+    fn enable_fails_cleanly_when_no_active_macos_services_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BACKUP_FILE_NAME);
+        let backend = Arc::new(MockMacosBackend::new_wifi_only());
+        backend.set_active(&[]);
+        let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+
+        let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
+        assert!(err.to_string().contains("no active macOS network services found"));
+        assert!(!guard.is_enabled());
+        assert!(!guard.recovery_pending());
+        assert!(!path.exists());
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn guard_skips_redundant_apply_preserves_original_bypass_and_reports_failed_restore_honestly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BACKUP_FILE_NAME);
-        let backend = Arc::new(MockBackend::new());
+        let backend = Arc::new(MockMacosBackend::new_wifi_only());
         let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
 
-        // 1. Initial apply captures original bypass & writes OS proxy.
+        // 1. Initial apply captures original bypass & writes OS proxy (discovers ONCE).
         let changed = guard
             .enable("127.0.0.1", 7890, &["*.custom.local".into()])
             .unwrap();
         assert!(changed);
         assert!(guard.is_enabled());
         assert!(!guard.recovery_pending());
-        assert_eq!(backend.capture_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
-        assert!(backend
-            .last_applied_bypass
-            .lock()
-            .unwrap()
-            .contains(&"*.custom.local".to_string()));
+        assert!(
+            backend
+                .last_applied_bypass
+                .lock()
+                .unwrap()
+                .contains(&"*.custom.local".to_string())
+        );
 
         // 2. Identical apply skips redundant OS calls completely!
         let changed_again = guard
             .enable("127.0.0.1", 7890, &["*.custom.local".into()])
             .unwrap();
         assert!(!changed_again);
+        assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
 
         // 3. Changing bypass re-applies WITHOUT overwriting the original pre-VPN backup!
@@ -1448,11 +2884,16 @@ mod tests {
             .enable("127.0.0.1", 7890, &["*.updated.local".into()])
             .unwrap();
         assert!(changed_bypass);
-        assert_eq!(backend.capture_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+        let backup_on_disk = load_backup(&path).unwrap();
+        assert_eq!(backup_on_disk.macos.len(), 1);
+        assert_eq!(
+            backup_on_disk.macos[0].bypass_domains,
+            vec!["*.corp.internal".to_string(), "10.0.0.0/8".to_string()]
+        );
 
         // 4. Failed restore MUST NOT mark disabled, MUST set recovery_pending, MUST retain backup!
-        backend.fail_restore.store(true, Ordering::SeqCst);
+        backend.fail_restore_all.store(true, Ordering::SeqCst);
         let err = guard.disable().unwrap_err();
         assert!(err.to_string().contains("recovery snapshot retained"));
         assert!(
@@ -1463,7 +2904,7 @@ mod tests {
         assert!(path.exists(), "backup file must remain on disk for retry");
 
         // 5. Retry restore succeeds, restores original macOS bypass domains, clears state & backup!
-        backend.fail_restore.store(false, Ordering::SeqCst);
+        backend.fail_restore_all.store(false, Ordering::SeqCst);
         guard.disable().unwrap();
         assert!(!guard.is_enabled());
         assert!(!guard.recovery_pending());
@@ -1476,29 +2917,556 @@ mod tests {
         );
 
         // 6. Calling disable again when already clean makes ZERO OS calls.
-        let calls_before = backend.restore_calls.load(Ordering::SeqCst);
+        let calls_before = backend.restore_all_calls.load(Ordering::SeqCst);
         guard.disable().unwrap();
-        assert_eq!(backend.restore_calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(
+            backend.restore_all_calls.load(Ordering::SeqCst),
+            calls_before
+        );
     }
 
     #[test]
-    fn guard_partial_apply_failure_reports_error_and_retains_recovery_snapshot() {
+    fn roaming_reconcile_captures_new_ethernet_without_overwriting_wifi_backup_and_disables_both() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BACKUP_FILE_NAME);
-        let backend = Arc::new(MockBackend::new());
-        backend.fail_apply.store(true, Ordering::SeqCst);
+        let backend = Arc::new(MockMacosBackend::new_wifi_only());
+
+        // Original Wi-Fi had an enabled corporate HTTP proxy; Ethernet starts unplugged with a
+        // saved-but-disabled HTTPS proxy and distinct bypass domains.
+        let wifi_orig = MacosServiceProxyState {
+            service: "Wi-Fi".into(),
+            web_enabled: true,
+            web_server: "corp-wifi.local".into(),
+            web_port: 8080,
+            secure_enabled: false,
+            secure_server: String::new(),
+            secure_port: 0,
+            socks_enabled: false,
+            socks_server: String::new(),
+            socks_port: 0,
+            bypass_domains: vec!["*.wifi.corp".into()],
+            bypass_was_empty: false,
+        };
+        let eth_orig = MacosServiceProxyState {
+            service: "Ethernet".into(),
+            web_enabled: false,
+            web_server: String::new(),
+            web_port: 0,
+            secure_enabled: false,
+            secure_server: "corp-eth.local".into(),
+            secure_port: 8443,
+            socks_enabled: false,
+            socks_server: String::new(),
+            socks_port: 0,
+            bypass_domains: vec!["*.eth.corp".into()],
+            bypass_was_empty: false,
+        };
+        backend.insert_service(wifi_orig.clone());
+        backend.insert_service(eth_orig.clone());
+        backend.set_active(&["Wi-Fi"]);
+
         let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
 
-        let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
-        assert!(err.to_string().contains("partial macOS system proxy apply"));
-        assert!(!guard.is_enabled());
-        assert!(guard.recovery_pending());
-        assert!(path.exists(), "backup must be retained for partial-apply recovery");
+        // 1. Enable while ONLY Wi-Fi is active.
+        assert!(
+            guard
+                .enable("127.0.0.1", 7890, &["*.custom.local".into()])
+                .unwrap()
+        );
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.live_state("Wi-Fi").web_port, 7890);
+        assert_eq!(backend.live_state("Ethernet"), eth_orig);
+        assert_eq!(load_backup(&path).unwrap().macos, vec![wifi_orig.clone()]);
 
-        // Recovery via disable restores the saved backup and cleans up.
+        // 2. Ethernet is plugged in -> reconcile captures Ethernet into backup WITHOUT overwriting
+        //    Wi-Fi's original pre-VPN backup, and applies proxy ONLY to Ethernet.
+        backend.set_active(&["Wi-Fi", "Ethernet"]);
+        let mutated = guard
+            .reconcile_if_enabled("127.0.0.1", 7890, &["*.custom.local".into()], false)
+            .unwrap();
+        assert!(mutated);
+        assert_eq!(
+            backend.apply_calls.load(Ordering::SeqCst),
+            2,
+            "must apply only to newly active Ethernet, not redundantly to clean Wi-Fi"
+        );
+        assert_eq!(backend.live_state("Ethernet").web_server, "127.0.0.1");
+        assert_eq!(backend.live_state("Ethernet").web_port, 7890);
+        assert!(backend.live_state("Ethernet").socks_enabled);
+
+        let extended_backup = load_backup(&path).unwrap();
+        assert_eq!(extended_backup.macos.len(), 2);
+        assert_eq!(
+            extended_backup.macos[0], wifi_orig,
+            "Wi-Fi original pre-VPN backup must NEVER be overwritten"
+        );
+        assert_eq!(extended_backup.macos[1], eth_orig);
+
+        // 3. Calling reconcile again when both are clean performs ZERO mutations.
+        let mutated_again = guard
+            .reconcile_if_enabled("127.0.0.1", 7890, &["*.custom.local".into()], true)
+            .unwrap();
+        assert!(!mutated_again);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Ethernet is unplugged BEFORE disable() — disable() MUST still restore BOTH
+        //    Wi-Fi AND Ethernet back to their exact original pre-VPN states!
+        backend.set_active(&["Wi-Fi"]);
         guard.disable().unwrap();
+        assert!(!guard.is_enabled());
         assert!(!guard.recovery_pending());
         assert!(!path.exists());
+        assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+        assert_eq!(backend.live_state("Ethernet"), eth_orig);
+    }
+
+    #[test]
+    fn reconcile_drift_reports_without_stomping_when_guard_off_and_reapplies_when_guard_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BACKUP_FILE_NAME);
+        let backend = Arc::new(MockMacosBackend::new_wifi_only());
+        let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+
+        // Disabled guard makes ZERO OS calls during reconcile.
+        assert!(!guard.reconcile_if_enabled("127.0.0.1", 7890, &[], true).unwrap());
+        assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 0);
+
+        guard.enable("127.0.0.1", 7890, &[]).unwrap();
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate external user / macOS SSID switch disabling web proxy & changing SOCKS port.
+        backend.mutate_live("Wi-Fi", |st| {
+            st.web_enabled = false;
+            st.socks_port = 1080;
+        });
+
+        // Guard OFF (`force_reapply_drift = false`): truthfully reports drift without stomping!
+        let mutated = guard
+            .reconcile_if_enabled("127.0.0.1", 7890, &[], false)
+            .unwrap();
+        assert!(!mutated);
+        assert_eq!(
+            backend.apply_calls.load(Ordering::SeqCst),
+            1,
+            "must NOT stomp external user proxy changes when guard is disabled"
+        );
+        assert!(!backend.live_state("Wi-Fi").web_enabled);
+        let err = guard.last_error().expect("drift warning recorded");
+        assert!(err.contains("drift"), "unexpected drift warning: {err}");
+        assert!(err.contains("Wi-Fi"));
+
+        // Guard ON (`force_reapply_drift = true`): re-applies cleanly and clears drift warning!
+        let mutated = guard
+            .reconcile_if_enabled("127.0.0.1", 7890, &[], true)
+            .unwrap();
+        assert!(mutated);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+        assert!(backend.live_state("Wi-Fi").web_enabled);
+        assert_eq!(backend.live_state("Wi-Fi").socks_port, 7890);
+        assert!(guard.last_error().is_none());
+
+        // Subsequent guard tick when clean returns Ok(false) with zero extra writes.
+        let mutated_clean = guard
+            .reconcile_if_enabled("127.0.0.1", 7890, &[], true)
+            .unwrap();
+        assert!(!mutated_clean);
+        assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn partial_apply_failure_rolls_back_cleanly_and_sets_recovery_pending_if_rollback_fails() {
+        let wifi_orig = MacosServiceProxyState {
+            service: "Wi-Fi".into(),
+            web_enabled: false,
+            web_server: "old-wifi.local".into(),
+            web_port: 3128,
+            bypass_domains: vec!["*.wifi.local".into()],
+            ..Default::default()
+        };
+        let eth_orig = MacosServiceProxyState {
+            service: "Ethernet".into(),
+            web_enabled: false,
+            bypass_domains: vec!["*.eth.local".into()],
+            ..Default::default()
+        };
+
+        // Part 1: Partial apply fails on Ethernet, immediate rollback succeeds cleanly!
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.set_active(&["Wi-Fi", "Ethernet"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rolled back"));
+            assert!(!guard.is_enabled());
+            assert!(
+                !guard.recovery_pending(),
+                "clean rollback of fresh enable must clear recovery_pending"
+            );
+            assert!(
+                !path.exists(),
+                "clean rollback of fresh enable must delete temporary backup file"
+            );
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.restore_target_calls.load(Ordering::SeqCst), 2);
+        }
+
+        // Part 2: Partial apply fails on Ethernet AND rollback fails on Wi-Fi -> retains
+        // durable pre-VPN backup with recovery_pending = true until disable() recovers!
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.set_active(&["Wi-Fi", "Ethernet"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+            backend
+                .fail_restore_services
+                .lock()
+                .unwrap()
+                .insert("Wi-Fi".into());
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
+            assert!(err.to_string().contains("rollback incomplete"));
+            assert!(!guard.is_enabled());
+            assert!(
+                guard.recovery_pending(),
+                "failed rollback MUST set recovery_pending = true"
+            );
+            assert!(
+                path.exists(),
+                "durable pre-VPN backup must be retained when rollback fails"
+            );
+            // Ethernet rolled back cleanly, so only failed-rollback Wi-Fi remains in backup.
+            assert_eq!(load_backup(&path).unwrap().macos, vec![wifi_orig.clone()]);
+
+            // Once OS recovers, disable() restores Wi-Fi from retained backup (Ethernet was
+            // already cleanly rolled back to `eth_orig`).
+            backend.fail_restore_services.lock().unwrap().clear();
+            guard.disable().unwrap();
+            assert!(!guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert!(guard.last_error().is_none());
+            assert!(!path.exists());
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+        }
+    }
+
+    #[test]
+    fn fresh_enable_partial_rollback_never_retains_untouched_or_rolled_back_services() {
+        let wifi_orig = MacosServiceProxyState {
+            service: "Wi-Fi".into(),
+            web_enabled: false,
+            web_server: "old-wifi.local".into(),
+            web_port: 3128,
+            bypass_domains: vec!["*.wifi.local".into()],
+            ..Default::default()
+        };
+        let eth_orig = MacosServiceProxyState {
+            service: "Ethernet".into(),
+            web_enabled: false,
+            web_server: "old-eth.local".into(),
+            web_port: 8080,
+            bypass_domains: vec!["*.eth.local".into()],
+            ..Default::default()
+        };
+        let tb_orig = MacosServiceProxyState {
+            service: "Thunderbolt".into(),
+            web_enabled: true,
+            web_server: "corp-tb.local".into(),
+            web_port: 8443,
+            bypass_domains: vec!["*.tb.local".into()],
+            ..Default::default()
+        };
+
+        // Case 1: Fresh multi-service enable fails on Ethernet (after Wi-Fi applied, before
+        // Thunderbolt is touched), and rollback of Wi-Fi & Ethernet succeeds -> backup file is
+        // removed completely (`recovery_pending == false`), zero lingering Thunderbolt ownership.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.insert_service(tb_orig.clone());
+            backend.set_active(&["Wi-Fi", "Ethernet", "Thunderbolt"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rolled back"));
+            assert!(!guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert!(
+                !path.exists(),
+                "clean rollback of fresh multi-service enable must remove backup file completely"
+            );
+            assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.restore_target_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.live_state("Thunderbolt"), tb_orig);
+        }
+
+        // Case 2: Fresh multi-service enable fails on Ethernet AND rollback of Ethernet fails
+        // while Wi-Fi rolls back cleanly -> retained backup contains ONLY Ethernet (NOT
+        // untouched Thunderbolt, NOT rolled-back Wi-Fi), and `recovery_pending == true`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.insert_service(tb_orig.clone());
+            backend.set_active(&["Wi-Fi", "Ethernet", "Thunderbolt"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+            backend
+                .fail_restore_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            let err = guard.enable("127.0.0.1", 7890, &[]).unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rollback incomplete"));
+            assert!(!guard.is_enabled());
+            assert!(guard.recovery_pending());
+            assert!(path.exists());
+            assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.restore_target_calls.load(Ordering::SeqCst), 2);
+
+            let retained = load_backup(&path).unwrap();
+            assert_eq!(
+                retained.macos,
+                vec![eth_orig.clone()],
+                "retained backup must contain ONLY Ethernet (not rolled-back Wi-Fi or untouched Thunderbolt)"
+            );
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Thunderbolt"), tb_orig);
+            assert_ne!(backend.live_state("Ethernet"), eth_orig);
+
+            // Prove zero lingering ownership of Thunderbolt and Wi-Fi when disable() recovers:
+            // external changes on untouched Thunderbolt are never clobbered.
+            backend.mutate_live("Thunderbolt", |st| {
+                st.web_port = 9999;
+            });
+            backend.fail_restore_services.lock().unwrap().clear();
+            guard.disable().unwrap();
+            assert!(!guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert!(!path.exists());
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Thunderbolt").web_port, 9999);
+        }
+    }
+
+    #[test]
+    fn reconcile_and_incremental_enable_partial_rollback_never_retain_untouched_services() {
+        let wifi_orig = MacosServiceProxyState {
+            service: "Wi-Fi".into(),
+            web_enabled: true,
+            web_server: "corp-wifi.local".into(),
+            web_port: 8080,
+            bypass_domains: vec!["*.wifi.corp".into()],
+            ..Default::default()
+        };
+        let eth_orig = MacosServiceProxyState {
+            service: "Ethernet".into(),
+            web_enabled: false,
+            web_server: "corp-eth.local".into(),
+            web_port: 3128,
+            bypass_domains: vec!["*.eth.corp".into()],
+            ..Default::default()
+        };
+        let tb_orig = MacosServiceProxyState {
+            service: "Thunderbolt".into(),
+            web_enabled: true,
+            web_server: "corp-tb.local".into(),
+            web_port: 8443,
+            bypass_domains: vec!["*.tb.corp".into()],
+            ..Default::default()
+        };
+
+        // Case 1: Incremental reconcile_if_enabled() already owning Wi-Fi newly discovers
+        // Ethernet + Thunderbolt, fails on Ethernet with clean rollback -> backup.macos reverts
+        // to exact ["Wi-Fi"] (neither Ethernet nor untouched Thunderbolt retained).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.insert_service(tb_orig.clone());
+            backend.set_active(&["Wi-Fi"]);
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            guard
+                .enable("127.0.0.1", 7890, &["*.custom.local".into()])
+                .unwrap();
+            assert_eq!(load_backup(&path).unwrap().macos, vec![wifi_orig.clone()]);
+
+            backend.set_active(&["Wi-Fi", "Ethernet", "Thunderbolt"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+
+            let err = guard
+                .reconcile_if_enabled("127.0.0.1", 7890, &["*.custom.local".into()], false)
+                .unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rolled back"));
+            assert!(guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert_eq!(
+                load_backup(&path).unwrap().macos,
+                vec![wifi_orig.clone()],
+                "clean rollback during reconcile must revert backup.macos to exact [\"Wi-Fi\"]"
+            );
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.live_state("Thunderbolt"), tb_orig);
+            assert_eq!(backend.live_state("Wi-Fi").web_port, 7890);
+
+            // Incremental enable() with a new bypass while already owning Wi-Fi also reverts
+            // to exact ["Wi-Fi"] when Ethernet fails and rolls back cleanly.
+            let err = guard
+                .enable("127.0.0.1", 7890, &["*.updated.local".into()])
+                .unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rolled back"));
+            assert!(guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert_eq!(
+                load_backup(&path).unwrap().macos,
+                vec![wifi_orig.clone()],
+                "clean rollback during incremental enable must revert backup.macos to exact [\"Wi-Fi\"]"
+            );
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.live_state("Thunderbolt"), tb_orig);
+        }
+
+        // Case 2: Incremental reconcile_if_enabled() already owning Wi-Fi newly discovers
+        // Ethernet + Thunderbolt, fails on Ethernet with failed rollback on Ethernet ->
+        // backup.macos contains ONLY ["Wi-Fi", "Ethernet"] (NOT untouched Thunderbolt).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(BACKUP_FILE_NAME);
+            let backend = Arc::new(MockMacosBackend::new_wifi_only());
+            backend.insert_service(wifi_orig.clone());
+            backend.insert_service(eth_orig.clone());
+            backend.insert_service(tb_orig.clone());
+            backend.set_active(&["Wi-Fi"]);
+
+            let mut guard = SystemProxyGuard::with_backend(path.clone(), backend.clone());
+            guard
+                .enable("127.0.0.1", 7890, &["*.custom.local".into()])
+                .unwrap();
+
+            backend.set_active(&["Wi-Fi", "Ethernet", "Thunderbolt"]);
+            backend
+                .fail_apply_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+            backend
+                .fail_restore_services
+                .lock()
+                .unwrap()
+                .insert("Ethernet".into());
+
+            let err = guard
+                .reconcile_if_enabled("127.0.0.1", 7890, &["*.custom.local".into()], false)
+                .unwrap_err();
+            assert!(err.to_string().contains("Ethernet"));
+            assert!(err.to_string().contains("rollback incomplete"));
+            assert!(guard.is_enabled());
+            assert!(guard.recovery_pending());
+            assert_eq!(
+                load_backup(&path).unwrap().macos,
+                vec![wifi_orig.clone(), eth_orig.clone()],
+                "failed rollback on Ethernet during reconcile must retain ONLY [\"Wi-Fi\", \"Ethernet\"]"
+            );
+            assert_eq!(backend.live_state("Thunderbolt"), tb_orig);
+
+            // Prove zero lingering ownership of untouched Thunderbolt when disable() recovers.
+            backend.mutate_live("Thunderbolt", |st| {
+                st.web_port = 9999;
+            });
+            backend.fail_restore_services.lock().unwrap().clear();
+            guard.disable().unwrap();
+            assert!(!guard.is_enabled());
+            assert!(!guard.recovery_pending());
+            assert!(!path.exists());
+            assert_eq!(backend.live_state("Wi-Fi"), wifi_orig);
+            assert_eq!(backend.live_state("Ethernet"), eth_orig);
+            assert_eq!(backend.live_state("Thunderbolt").web_port, 9999);
+        }
+    }
+
+    #[tokio::test]
+    async fn async_controller_reconcile_if_enabled_skips_when_disabled_and_reconciles_when_enabled()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BACKUP_FILE_NAME);
+        let backend = Arc::new(MockMacosBackend::new_wifi_only());
+        let ctrl = AsyncSystemProxyController::with_backend(path.clone(), backend.clone());
+
+        // Disabled -> immediate Ok(false) with zero OS calls.
+        let (res, snap) = ctrl
+            .reconcile_if_enabled("127.0.0.1".into(), 7890, vec![], true)
+            .await;
+        assert!(!res.unwrap());
+        assert!(!snap.enabled);
+        assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 0);
+
+        // Enable, inject drift, reconcile with guard enabled.
+        let (en_res, en_snap) = ctrl.enable("127.0.0.1".into(), 7890, vec![]).await;
+        assert!(en_res.unwrap());
+        assert!(en_snap.enabled);
+
+        backend.mutate_live("Wi-Fi", |st| {
+            st.secure_enabled = false;
+        });
+
+        let (rec_res, rec_snap) = ctrl
+            .reconcile_if_enabled("127.0.0.1".into(), 7890, vec![], true)
+            .await;
+        assert!(rec_res.unwrap());
+        assert!(rec_snap.enabled);
+        assert!(rec_snap.error.is_none());
+        assert!(backend.live_state("Wi-Fi").secure_enabled);
     }
 
     #[cfg(target_os = "linux")]

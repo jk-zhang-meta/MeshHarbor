@@ -5,104 +5,104 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>MeshHarbor VPN · Local Panel</title>
 <style>
-:root{
-  --bg:#f5f5f7;--surface:#ffffff;--surface-2:#f2f2f7;--border:rgba(0,0,0,.09);
-  --text:#1d1d1f;--muted:#6e6e73;--accent:#007aff;--accent-bg:rgba(0,122,255,.11);
-  --green:#28a745;--green-bg:rgba(52,199,89,.14);--orange:#d97706;--orange-bg:rgba(255,149,0,.15);
-  --red:#dc2626;--red-bg:rgba(255,59,48,.13);--radius:14px;--shadow:0 1px 3px rgba(0,0,0,.06);
-  --bar:rgba(245,245,247,.84);
-}
-@media(prefers-color-scheme:dark){
-  :root{
-    --bg:#000000;--surface:#1c1c1e;--surface-2:#2c2c2e;--border:rgba(255,255,255,.12);
-    --text:#f5f5f7;--muted:#98989d;--accent:#0a84ff;--accent-bg:rgba(10,132,255,.18);
-    --green:#30d158;--green-bg:rgba(48,209,88,.18);--orange:#ff9f0a;--orange-bg:rgba(255,159,10,.18);
-    --red:#ff453a;--red-bg:rgba(255,69,58,.18);--shadow:0 1px 3px rgba(0,0,0,.45);
-    --bar:rgba(28,28,30,.82);
-  }
-}
+:root{--bg:#f5f5f7;--sf:#fff;--sf2:#f2f2f7;--bd:rgba(0,0,0,.09);--tx:#1d1d1f;--mu:#6e6e73;--ac:#007aff;--acbg:rgba(0,122,255,.11);--gn:#248a3d;--gnbg:rgba(52,199,89,.15);--or:#c96a00;--orbg:rgba(255,149,0,.16);--rd:#d70015;--rdbg:rgba(255,59,48,.13);--r:14px;--sh:0 1px 3px rgba(0,0,0,.06);--bar:rgba(245,245,247,.84)}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--sf:#1c1c1e;--sf2:#2c2c2e;--bd:rgba(255,255,255,.12);--tx:#f5f5f7;--mu:#98989d;--ac:#0a84ff;--acbg:rgba(10,132,255,.18);--gn:#30d158;--gnbg:rgba(48,209,88,.18);--or:#ff9f0a;--orbg:rgba(255,159,10,.18);--rd:#ff453a;--rdbg:rgba(255,69,58,.18);--sh:0 1px 3px rgba(0,0,0,.45);--bar:rgba(28,28,30,.82)}}
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
-button,input,select{font:inherit;color:inherit}
-.topbar{position:sticky;top:0;z-index:20;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(18px);backdrop-filter:saturate(180%) blur(18px);border-bottom:1px solid var(--border)}
-.topbar-in{max-width:1120px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
-.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
-.dot.on{background:var(--green);box-shadow:0 0 0 3px var(--green-bg)}
-.dot.warn{background:var(--orange)}
-.seg{display:inline-flex;background:var(--surface-2);padding:3px;border-radius:10px;gap:2px;flex-wrap:wrap}
-.seg button{border:0;background:transparent;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:500;color:var(--muted);transition:background .12s,color .12s}
-.seg button.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
-.top-actions{display:flex;align-items:center;gap:8px}
-.wrap{max-width:1120px;margin:0 auto;padding:18px 16px 48px}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+.topbar{position:sticky;top:0;z-index:20;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(18px);backdrop-filter:saturate(180%) blur(18px);border-bottom:1px solid var(--bd)}
+.topbar-in{max-width:1180px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15px;letter-spacing:-.01em}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--mu);flex:none}
+.dot.on{background:var(--gn);box-shadow:0 0 0 3px var(--gnbg)}
+.seg{display:inline-flex;background:var(--sf2);padding:3px;border-radius:10px;gap:2px;flex-wrap:wrap}
+.seg button{border:0;background:transparent;padding:5px 11px;border-radius:8px;cursor:pointer;font-weight:500;font-size:13px;color:var(--mu);transition:background .12s,color .12s}
+.seg button.active{background:var(--sf);color:var(--tx);box-shadow:var(--sh)}
+.wrap{max-width:1180px;margin:0 auto;padding:16px 16px 52px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:14px}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:14px}
-.card h2,.card h3{margin:0 0 10px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin-bottom:14px}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:15px;box-shadow:var(--sh);margin-bottom:14px}
+.card h2,.card h3{margin:0 0 8px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.banner{border:1px solid var(--or);background:var(--orbg);border-radius:var(--r);padding:12px 15px;margin-bottom:14px;display:none}
+.banner.show{display:block}
+.binfo{border:1px solid var(--bd);background:var(--acbg);border-radius:var(--r);padding:11px 14px;margin-bottom:12px;font-size:13px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:4px}
-.v{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums;word-break:break-word}
-.sub{font-size:12px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;word-break:break-word}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--surface-2);color:var(--muted);font-variant-numeric:tabular-nums}
-.pill.ok{background:var(--green-bg);color:var(--green)}
-.pill.warn{background:var(--orange-bg);color:var(--orange)}
-.pill.err{background:var(--red-bg);color:var(--red)}
-.pill.accent{background:var(--accent-bg);color:var(--accent)}
-.btn{border:1px solid var(--border);background:var(--surface);padding:7px 13px;border-radius:9px;cursor:pointer;font-weight:500;font-size:13px;transition:background .12s,border-color .12s}
-.btn:hover{background:var(--surface-2)}
-.btn.primary{background:var(--accent);border-color:transparent;color:#fff}
-.btn.primary:hover{filter:brightness(1.06)}
-.btn.danger{color:var(--red);border-color:var(--red-bg);background:var(--red-bg)}
+.srow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.k{font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;font-weight:600}
+.v{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;word-break:break-word}
+.sub{font-size:12px;color:var(--mu);margin-top:4px;font-variant-numeric:tabular-nums;word-break:break-word}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--sf2);color:var(--mu);font-variant-numeric:tabular-nums}
+.pill.ok{background:var(--gnbg);color:var(--gn)}.pill.warn{background:var(--orbg);color:var(--or)}.pill.err{background:var(--rdbg);color:var(--rd)}.pill.ac{background:var(--acbg);color:var(--ac)}
+.btn{border:1px solid var(--bd);background:var(--sf);padding:7px 12px;border-radius:9px;cursor:pointer;font-weight:500;font-size:13px;transition:background .12s}
+.btn:hover{background:var(--sf2)}
+.btn.pri{background:var(--ac);border-color:transparent;color:#fff}.btn.pri:hover{filter:brightness(1.06)}
+.btn.ok{background:var(--gn);border-color:transparent;color:#fff}
+.btn.dan{color:var(--rd);border-color:var(--rdbg);background:var(--rdbg)}
 .btn.sm{padding:4px 9px;font-size:12px;border-radius:7px}
 .btn:disabled{opacity:.5;cursor:not-allowed}
-.input{border:1px solid var(--border);background:var(--surface-2);padding:7px 11px;border-radius:9px;outline:none;min-width:0}
-.input:focus{border-color:var(--accent);background:var(--surface)}
-.bar-track{height:7px;background:var(--surface-2);border-radius:999px;overflow:hidden;margin-top:8px}
-.bar-fill{height:100%;background:var(--accent);border-radius:999px;transition:width .2s}
+.inp,.sel,.ta{border:1px solid var(--bd);background:var(--sf2);padding:7px 10px;border-radius:9px;outline:none;min-width:0}
+.inp:focus,.sel:focus,.ta:focus{border-color:var(--ac);background:var(--sf)}
+.ta{width:100%;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45}
+.track{height:7px;background:var(--sf2);border-radius:999px;overflow:hidden;margin-top:8px}
+.fill{height:100%;background:var(--ac);border-radius:999px;transition:width .2s}
 .panel{display:none}.panel.active{display:block}
-.group-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:10px;overflow:hidden}
-.group-head{width:100%;border:0;background:transparent;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
-.group-head:hover{background:var(--surface-2)}
-.group-title{font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.group-body{padding:0 12px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
-.group-card.collapsed .group-body{display:none}
-.node-tile{border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:9px 11px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;text-align:left;min-height:42px;transition:border-color .12s,background .12s}
-.node-tile:hover{border-color:var(--accent)}
-.node-tile.selected{border-color:var(--accent);background:var(--accent-bg);box-shadow:inset 0 0 0 1px var(--accent)}
-.node-name{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rtt{font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;flex:none}
-.rtt.fast{color:var(--green)}.rtt.mid{color:var(--orange)}.rtt.slow{color:var(--red)}.rtt.none{color:var(--muted)}
-.table-wrap{overflow-x:auto}
+.gcard{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);margin-bottom:10px;overflow:hidden}
+.ghead{width:100%;border:0;background:transparent;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
+.ghead:hover{background:var(--sf2)}
+.gtitle{font-weight:600;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.gbody{padding:0 12px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:8px}
+.gcard.collapsed .gbody{display:none}
+.ntile{border:1px solid var(--bd);background:var(--sf2);border-radius:10px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;min-height:42px;user-select:none;transition:border-color .12s,background .12s}
+.ntile:hover{border-color:var(--ac)}
+.ntile.selected{border-color:var(--ac);background:var(--acbg);box-shadow:inset 0 0 0 1px var(--ac)}
+.nname{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.rttb{border:1px solid var(--bd);background:var(--sf);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;flex:none;cursor:pointer}
+.rttb:hover{border-color:var(--ac)}
+.rttb.fast{color:var(--gn)}.rttb.mid{color:var(--or)}.rttb.slow{color:var(--rd)}.rttb.none{color:var(--mu)}
+.twrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
-th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
-th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);font-weight:600}
-.rule-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-bottom:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
-.toast{position:fixed;right:16px;bottom:16px;z-index:50;padding:10px 14px;border-radius:10px;background:var(--text);color:var(--bg);font-size:13px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.22);display:none;max-width:90vw}
+th,td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mu);font-weight:600}
+tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
+.ritem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-bottom:1px solid var(--bd);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
+.lbox{background:var(--sf2);border:1px solid var(--bd);border-radius:10px;padding:8px;max-height:480px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.lrow{display:flex;gap:8px;padding:3px 4px;border-bottom:1px solid var(--bd);align-items:flex-start;word-break:break-word}
+.lrow:last-child{border-bottom:0}
+.lts{color:var(--mu);flex:none}
+.llvl{flex:none;font-weight:600;text-transform:uppercase;font-size:11px;padding:1px 6px;border-radius:6px;background:var(--sf)}
+.llvl.debug{color:var(--mu)}.llvl.info{color:var(--ac)}.llvl.warning{color:var(--or)}.llvl.error{color:var(--rd)}
+.lmsg{flex:1;min-width:0;white-space:pre-wrap}
+.fld{margin-bottom:10px}.fld label{display:block;font-size:12px;font-weight:600;color:var(--mu);margin-bottom:4px}
+.chk{display:flex;align-items:center;gap:8px;padding:5px 0;font-size:13px;cursor:pointer}
+.chk input{width:16px;height:16px;accent-color:var(--ac);cursor:pointer}
+.kv{display:grid;grid-template-columns:125px 1fr;gap:7px 12px;font-size:13px;margin-top:10px}
+.kvk{color:var(--mu);font-weight:500}.kvv{word-break:break-all}
+.toast{position:fixed;right:16px;bottom:16px;z-index:60;padding:10px 14px;border-radius:10px;background:var(--tx);color:var(--bg);font-size:13px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.22);display:none;max-width:90vw}
 .toast.show{display:block}
-.modal-bg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
-.modal-bg.show{display:flex}
-.modal{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.3)}
-.form-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.form-row .input{flex:1;min-width:160px}
+.mbg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
+.mbg.show{display:flex}
+.mdl{width:100%;max-width:420px;max-height:90vh;overflow:auto;background:var(--sf);border:1px solid var(--bd);border-radius:16px;padding:18px;box-shadow:0 16px 40px rgba(0,0,0,.3)}
+.mdl.wide{max-width:760px}
+.frow{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.frow .inp{flex:1;min-width:155px}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.switch-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pre{background:var(--sf2);border:1px solid var(--bd);border-radius:9px;padding:10px;max-height:210px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre;margin-top:8px}
+.w100{width:100%}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}
 </style>
 </head>
 <body>
 <header class="topbar">
   <div class="topbar-in">
-    <div class="brand">
-      <span id="hdr-dot" class="dot"></span>
-      <span>MeshHarbor VPN</span>
-      <span id="hdr-central" class="pill">Local</span>
-    </div>
+    <div class="brand"><span id="hdr-dot" class="dot"></span><span>MeshHarbor VPN</span><span id="hdr-central" class="pill">Local</span></div>
     <nav class="seg" id="tabs" role="tablist">
       <button type="button" data-tab="overview" class="active">Overview</button>
-      <button type="button" data-tab="groups">Groups</button>
-      <button type="button" data-tab="subs">Subscriptions</button>
-      <button type="button" data-tab="conns">Connections</button>
+      <button type="button" data-tab="proxies">Proxies</button>
+      <button type="button" data-tab="profiles">Profiles</button>
+      <button type="button" data-tab="connections">Connections</button>
       <button type="button" data-tab="rules">Rules</button>
+      <button type="button" data-tab="logs">Logs</button>
+      <button type="button" data-tab="settings">Settings</button>
     </nav>
-    <div class="top-actions">
+    <div class="srow">
       <button type="button" id="btn-refresh" class="btn sm">Refresh</button>
       <button type="button" id="btn-logout" class="btn sm" style="display:none">Lock</button>
     </div>
@@ -110,158 +110,224 @@ th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mute
 </header>
 
 <main class="wrap">
+  <div id="rollback-banner" class="banner" role="alert">
+    <div class="row">
+      <div>
+        <div style="font-weight:600;color:var(--or)">Pending Router Change — Auto-Rollback Active</div>
+        <div id="rollback-countdown" class="sub" style="color:var(--tx)">Reverting automatically unless confirmed...</div>
+      </div>
+      <div class="srow">
+        <button type="button" id="btn-confirm-keep" class="btn ok sm">Confirm Keep</button>
+        <button type="button" id="btn-rollback-now" class="btn dan sm">Rollback Now</button>
+      </div>
+    </div>
+  </div>
+
   <section id="tab-overview" class="panel active">
     <div class="card">
       <div class="row">
-        <div>
-          <h2 id="ov-title">VPN Gateway</h2>
-          <div id="ov-sub" class="sub">Loading local gateway status...</div>
-        </div>
-        <div class="switch-row">
-          <button type="button" id="btn-toggle" class="btn primary">Start VPN</button>
+        <div><h2 id="ov-title">VPN Gateway</h2><div id="ov-sub" class="sub">Loading local gateway status...</div></div>
+        <div class="srow">
+          <button type="button" id="btn-toggle" class="btn pri">Start VPN</button>
           <button type="button" id="btn-rollback" class="btn">Rollback LKG</button>
         </div>
       </div>
-      <div class="row" style="margin-top:14px">
-        <div class="switch-row">
-          <span class="k" style="margin:0">Route</span>
-          <div class="seg" id="route-seg">
-            <button type="button" data-route="rule">Rule</button>
-            <button type="button" data-route="global">Global</button>
-            <button type="button" data-route="direct">Direct</button>
-          </div>
-        </div>
-        <div class="switch-row">
-          <span class="k" style="margin:0">Gateway</span>
-          <div class="seg" id="gw-seg">
-            <button type="button" data-gw="proxy">Proxy</button>
-            <button type="button" data-gw="tun">TUN</button>
-            <button type="button" data-gw="router_mix">RouterMix</button>
-          </div>
-        </div>
-        <div class="switch-row">
-          <button type="button" id="btn-cn" class="btn sm">CN Bypass: On</button>
-          <button type="button" id="btn-ad" class="btn sm">AdBlock: Off</button>
-        </div>
+      <div class="row mt12">
+        <div class="srow"><span class="k" style="margin:0">Route</span><div class="seg" id="route-seg"><button type="button" data-route="rule">Rule</button><button type="button" data-route="global">Global</button><button type="button" data-route="direct">Direct</button></div></div>
+        <div class="srow"><span class="k" style="margin:0">Gateway</span><div class="seg" id="gw-seg"><button type="button" data-gw="proxy">Proxy</button><button type="button" data-gw="tun">TUN</button><button type="button" data-gw="router_mix">RouterMix</button></div></div>
+        <div class="srow"><button type="button" id="btn-cn" class="btn sm">CN Bypass: On</button><button type="button" id="btn-ad" class="btn sm">AdBlock: Off</button></div>
       </div>
     </div>
-
     <div class="grid">
-      <div class="card">
-        <div class="k">Core Engine</div>
-        <div id="m-core" class="v">—</div>
-        <div id="m-tls" class="sub">Smart TLS fallback: —</div>
-      </div>
-      <div class="card">
-        <div class="k">Active Subscription</div>
-        <div id="m-sub" class="v">—</div>
-        <div id="m-quota" class="sub">—</div>
-        <div class="bar-track"><div id="m-quota-bar" class="bar-fill" style="width:0%"></div></div>
-      </div>
-      <div class="card">
-        <div class="k">Live Throughput</div>
-        <div id="m-speed" class="v">↑0 B/s · ↓0 B/s</div>
-        <div id="m-traffic" class="sub">Total: ↑0 B / ↓0 B · 0 flows</div>
-      </div>
-      <div class="card">
-        <div class="k">Local Access</div>
-        <div id="m-listen" class="v">—</div>
-        <div id="m-urls" class="sub">—</div>
-      </div>
+      <div class="card"><div class="k">Core &amp; TLS-Fallback</div><div id="m-core" class="v">—</div><div id="m-tls" class="sub">Smart TLS-Fallback (🐟 漏网之鱼): —</div></div>
+      <div class="card"><div class="k">Active Subscription &amp; Quota</div><div id="m-sub" class="v">—</div><div id="m-quota" class="sub">—</div><div class="track"><div id="m-quota-bar" class="fill" style="width:0%"></div></div></div>
+      <div class="card"><div class="k">Live Throughput</div><div id="m-speed" class="v">↑0 B/s · ↓0 B/s</div><div id="m-traffic" class="sub">Total: ↑0 B / ↓0 B · 0 flows</div></div>
+      <div class="card"><div class="k">Firewall &amp; Listener Health</div><div id="m-fw-backend" class="v">—</div><div id="m-health-pills" class="srow mt8"></div><div id="m-urls" class="sub">—</div></div>
     </div>
-    <div id="ov-err-card" class="card" style="display:none;border-color:var(--red)">
-      <div class="k" style="color:var(--red)">Last Notice / Error</div>
-      <div id="ov-err" class="mono"></div>
-    </div>
+    <div id="ov-err-card" class="card" style="display:none;border-color:var(--rd)"><div class="k" style="color:var(--rd)">Last Notice / Error</div><div id="ov-err" class="mono"></div></div>
   </section>
 
-  <section id="tab-groups" class="panel">
+  <section id="tab-proxies" class="panel">
+    <div id="proxy-direct-notice" class="binfo" style="display:none">Direct mode is active — traffic bypasses proxy groups. Switch Route to Rule or Global on Overview to steer through proxies.</div>
     <div class="card">
       <div class="row">
-        <input id="group-filter" class="input" type="search" placeholder="Filter groups or nodes..." style="flex:1;min-width:180px">
-        <div class="switch-row">
+        <input id="group-filter" class="inp" type="search" placeholder="Filter groups or nodes..." style="flex:1;min-width:170px">
+        <div class="srow">
+          <span id="groups-prov" class="pill" style="display:none"></span>
           <button type="button" id="btn-expand-all" class="btn sm">Expand All</button>
           <button type="button" id="btn-collapse-all" class="btn sm">Collapse All</button>
-          <button type="button" id="btn-probe-main" class="btn sm primary">Test Latency</button>
+          <button type="button" id="btn-probe-main" class="btn sm pri">Test Latency</button>
         </div>
       </div>
     </div>
     <div id="groups-container"></div>
   </section>
 
-  <section id="tab-subs" class="panel">
+  <section id="tab-profiles" class="panel">
     <div class="card">
       <div class="row">
-        <div>
-          <h2>Subscriptions</h2>
-          <div id="sub-summary" class="sub">Assigned MeshHarbor VPN + external feeds</div>
+        <div><h2>Profiles &amp; Overrides</h2><div id="sub-summary" class="sub">Assigned MeshHarbor VPN, external URLs, and local YAML profiles</div></div>
+        <div class="srow">
+          <button type="button" id="btn-global-overrides" class="btn sm">Global Overrides</button>
+          <button type="button" id="btn-import-local-yaml" class="btn sm">Import Local YAML</button>
+          <button type="button" id="btn-sub-sync-all" class="btn pri sm">Sync All</button>
         </div>
-        <button type="button" id="btn-sub-sync-all" class="btn primary sm">Sync All</button>
       </div>
-      <div id="sub-list" style="margin-top:12px"></div>
+      <div id="sub-list" class="mt12"></div>
     </div>
     <div class="card">
-      <h3>Add External Subscription</h3>
-      <form id="form-add-sub" class="form-row">
-        <input id="sub-name" class="input" type="text" placeholder="Profile name (e.g. Airport)" required maxlength="128">
-        <input id="sub-url" class="input" type="url" placeholder="https://example.com/subscribe" required maxlength="2048" style="flex:2">
-        <input id="sub-interval" class="input" type="number" min="1" max="168" value="12" style="max-width:96px" title="Auto-refresh interval (hours)">
-        <button type="submit" class="btn primary">Add</button>
+      <h3>Import External Subscription URL</h3>
+      <form id="form-add-sub" class="frow">
+        <input id="sub-name" class="inp" type="text" placeholder="Profile name" required maxlength="128">
+        <input id="sub-url" class="inp" type="url" placeholder="Subscription URL" required maxlength="2048" style="flex:2">
+        <input id="sub-interval" class="inp" type="number" min="1" max="168" value="12" style="max-width:92px" title="Auto-refresh interval (hours)">
+        <button type="submit" class="btn pri">Add</button>
       </form>
     </div>
   </section>
 
-  <section id="tab-conns" class="panel">
+  <section id="tab-connections" class="panel">
     <div class="card">
       <div class="row">
-        <input id="conn-filter" class="input" type="search" placeholder="Filter host, rule, chain, or process..." style="flex:1;min-width:180px">
-        <div class="switch-row">
+        <div class="srow">
+          <div class="seg" id="conn-view-seg"><button type="button" data-cview="active" class="active">Active</button><button type="button" data-cview="closed">Closed</button></div>
           <span id="conn-count" class="pill">0 live</span>
-          <button type="button" id="btn-close-all-conns" class="btn danger sm">Close All</button>
+          <span id="conn-trunc-pill" class="pill warn" style="display:none"></span>
+        </div>
+        <div class="srow" style="flex:1;justify-content:flex-end">
+          <input id="conn-filter" class="inp" type="search" placeholder="Filter host, sniff, IP, rule, chain..." style="flex:1;max-width:290px;min-width:140px">
+          <button type="button" id="btn-conn-pause" class="btn sm">Pause</button>
+          <button type="button" id="btn-close-all-conns" class="btn dan sm">Close All</button>
         </div>
       </div>
-      <div class="table-wrap" style="margin-top:10px">
-        <table>
-          <thead><tr><th>Net</th><th>Host</th><th>Rule</th><th>Chain</th><th>Traffic</th><th></th></tr></thead>
-          <tbody id="conn-tbody"></tbody>
-        </table>
-      </div>
+      <div class="twrap mt10"><table><thead><tr><th>Net</th><th>Host</th><th>Rule</th><th>Chain</th><th>Traffic</th><th></th></tr></thead><tbody id="conn-tbody"></tbody></table></div>
     </div>
   </section>
 
   <section id="tab-rules" class="panel">
     <div class="card">
-      <div class="row">
-        <div>
-          <h2>Custom Routing Rules</h2>
-          <div id="rules-meta" class="sub">Evaluated ahead of template rules</div>
-        </div>
-      </div>
-      <form id="form-add-rule" class="form-row">
-        <input id="rule-input" class="input mono" type="text" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" required maxlength="256">
-        <button type="submit" class="btn primary">Add Rule</button>
-      </form>
-      <div id="custom-rules-list" style="margin-top:10px"></div>
+      <h2>Custom Routing Rules</h2><div id="rules-meta" class="sub">Evaluated ahead of template rules</div>
+      <form id="form-add-rule" class="frow"><input id="rule-input" class="inp mono" type="text" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" required maxlength="256"><button type="submit" class="btn pri">Add Rule</button></form>
+      <div id="custom-rules-list" class="mt10"></div>
     </div>
     <div class="card">
+      <div class="row"><div><h3>Rule Providers</h3><div id="rp-meta" class="sub">Rule sets loaded by core</div></div><button type="button" id="btn-rp-refresh-all" class="btn pri sm">Update All</button></div>
+      <div class="twrap mt10"><table><thead><tr><th>Name</th><th>Behavior</th><th>Format</th><th>Vehicle</th><th>Rules</th><th>Updated</th><th></th></tr></thead><tbody id="rp-tbody"></tbody></table></div>
+    </div>
+    <div class="card">
+      <div class="row"><h3>Active Compiled Rules</h3><input id="active-rule-filter" class="inp" type="search" placeholder="Search active rules..." style="max-width:250px"></div>
+      <div id="active-rules-list" class="mt8" style="max-height:360px;overflow:auto"></div>
+    </div>
+  </section>
+
+  <section id="tab-logs" class="panel">
+    <div class="card">
       <div class="row">
-        <h3>Active Compiled Rules</h3>
-        <input id="active-rule-filter" class="input" type="search" placeholder="Search active rules..." style="max-width:260px">
+        <div class="srow">
+          <select id="log-level" class="sel" title="Minimum log level"><option value="all">All Levels</option><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warn</option><option value="error">Error</option></select>
+          <span id="log-conn-pill" class="pill">Idle</span>
+        </div>
+        <div class="srow" style="flex:1;justify-content:flex-end">
+          <input id="log-filter" class="inp" type="search" placeholder="Search logs..." style="flex:1;max-width:270px;min-width:130px">
+          <button type="button" id="btn-log-pause" class="btn sm">Pause</button>
+          <button type="button" id="btn-log-copy" class="btn sm">Copy</button>
+          <button type="button" id="btn-log-clear" class="btn dan sm">Clear</button>
+        </div>
       </div>
-      <div id="active-rules-list" style="margin-top:8px;max-height:360px;overflow:auto"></div>
+      <div id="log-dropped-note" class="sub" style="color:var(--or);display:none"></div>
+      <div id="log-box" class="lbox mt10"></div>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="panel">
+    <div class="grid2">
+      <div class="card">
+        <div class="row"><h2>Core &amp; Proxy</h2><button type="button" id="btn-settings-reset" class="btn sm">Reload</button></div>
+        <div class="fld"><label for="set-port">Mixed Port</label><input id="set-port" class="inp w100" type="number" min="1024" max="65535" value="7890"></div>
+        <div class="fld"><label for="set-ipv6">IPv6 Policy</label><select id="set-ipv6" class="sel w100"><option value="disable">Disable</option><option value="prefer_ipv4">Prefer IPv4</option><option value="dual_stack">Dual Stack</option></select></div>
+        <div class="fld"><label for="set-log-level">Core Log Level</label><select id="set-log-level" class="sel w100"><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option><option value="silent">Silent</option></select></div>
+        <label class="chk"><input id="set-allow-lan" type="checkbox"><span>Allow LAN Clients</span></label>
+        <label class="chk"><input id="set-cn-bypass" type="checkbox"><span>CN Direct Bypass</span></label>
+        <label class="chk"><input id="set-adblock" type="checkbox"><span>AdBlock Rules</span></label>
+        <label class="chk"><input id="set-unified-delay" type="checkbox"><span>Unified Delay Measurement</span></label>
+        <label class="chk"><input id="set-tcp-concurrent" type="checkbox"><span>TCP Concurrent Dial</span></label>
+        <div class="mt10"><button type="button" id="btn-save-core" class="btn pri">Save Core Settings</button></div>
+      </div>
+      <div class="card">
+        <h2>DNS Configuration</h2>
+        <div class="fld"><label for="set-dns-mode">DNS Mode</label><select id="set-dns-mode" class="sel w100"><option value="fake-ip">fake-ip (Fastest · Recommended)</option><option value="redir-host">redir-host (Real IP Mapping)</option></select></div>
+        <div class="fld"><label for="set-dns-ns">Custom Nameservers (line/comma; blank = inherit default)</label><textarea id="set-dns-ns" class="ta" rows="3" placeholder="223.5.5.5, 119.29.29.29, tls://dns.alidns.com"></textarea></div>
+        <div class="fld"><label for="set-dns-fb-mode">Fallback DNS Mode</label><select id="set-dns-fb-mode" class="sel w100"><option value="inherit">Inherit Default (Auto via Proxy)</option><option value="custom">Custom Servers</option><option value="disabled">Disabled</option></select></div>
+        <div class="fld"><label for="set-dns-fb">Fallback Nameservers (line/comma)</label><textarea id="set-dns-fb" class="ta" rows="2" placeholder="Default proxy-routed fallback" disabled></textarea></div>
+        <div class="fld"><label for="set-dns-filter">Fake-IP Filter Patterns (line/comma; blank = inherit default)</label><textarea id="set-dns-filter" class="ta" rows="3" placeholder="*.lan, +.local, +.ntp.org"></textarea></div>
+        <div class="mt10"><button type="button" id="btn-save-dns" class="btn pri">Save DNS (60s Rollback Guard)</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row"><div><h2>Router Firewall &amp; LAN Device Control</h2><div class="sub">Dual fw4 nftables / fw3 iptables LAN policy with 60s auto-rollback protection</div></div><span id="set-fw-pill" class="pill">Backend: —</span></div>
+      <div class="grid2 mt10" style="margin-bottom:0">
+        <div>
+          <div class="fld"><label for="set-lan-ifaces">LAN Interfaces (blank = auto br-lan; e.g. br-lan)</label><input id="set-lan-ifaces" class="inp mono w100" type="text" placeholder="br-lan, eth1"></div>
+          <div class="fld"><label for="set-dev-policy">LAN Client Policy</label><select id="set-dev-policy" class="sel w100"><option value="all">All LAN Clients</option><option value="bypass">Bypass List (Exclude MACs / CIDRs)</option><option value="proxy_only">Proxy Only (Allowlist; empty proxies zero clients)</option></select></div>
+          <label class="chk"><input id="set-dns-hijack" type="checkbox"><span>DNS Port-53 Hijack (Intercept LAN &amp; Router-IP :53)</span></label>
+        </div>
+        <div>
+          <div class="fld"><label for="set-dev-macs">Device MAC Addresses (aa:bb:cc:dd:ee:ff)</label><textarea id="set-dev-macs" class="ta" rows="2" placeholder="aa:bb:cc:dd:ee:ff"></textarea></div>
+          <div class="fld"><label for="set-dev-cidrs">Device IP / CIDRs (line/comma)</label><textarea id="set-dev-cidrs" class="ta" rows="2" placeholder="192.168.1.50, 192.168.1.64/26"></textarea></div>
+        </div>
+      </div>
+      <div class="row mt8"><div class="sub">Armed with 60s rollback watchdog to protect router reachability.</div><button type="button" id="btn-save-router" class="btn pri">Apply Firewall Policy (60s Rollback Guard)</button></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div><h2>Core Maintenance</h2><div class="sub">Runtime actions without modifying saved preferences</div></div>
+        <div class="srow">
+          <button type="button" id="btn-flush-fakeip" class="btn">Flush Fake-IP</button>
+          <button type="button" id="btn-update-geodata" class="btn">Update GeoIP &amp; GeoSite</button>
+          <button type="button" id="btn-restart-core" class="btn dan">Restart Core</button>
+        </div>
+      </div>
+      <div id="maint-result" class="sub mt8"></div>
     </div>
   </section>
 </main>
 
-<div id="auth-modal" class="modal-bg" role="dialog" aria-modal="true">
-  <div class="modal">
+<div id="auth-modal" class="mbg" role="dialog" aria-modal="true">
+  <div class="mdl">
     <h2>Local Panel Sign-In</h2>
     <div class="sub">Enter the configured local panel secret to manage this gateway.</div>
-    <form id="form-auth" style="margin-top:12px">
-      <input id="auth-secret" class="input" type="password" placeholder="Access secret" required style="width:100%">
-      <div id="auth-err" class="sub" style="color:var(--red);min-height:18px;margin-top:6px"></div>
-      <button type="submit" class="btn primary" style="width:100%;margin-top:8px">Unlock Panel</button>
+    <form id="form-auth" class="mt12">
+      <input id="auth-secret" class="inp w100" type="password" placeholder="Access secret" required>
+      <div id="auth-err" class="sub" style="color:var(--rd);min-height:18px"></div>
+      <button type="submit" class="btn pri w100 mt8">Unlock Panel</button>
     </form>
+  </div>
+</div>
+
+<div id="profile-modal" class="mbg" role="dialog" aria-modal="true">
+  <div class="mdl wide">
+    <div class="row"><h2 id="pm-title">Profile Editor</h2><button type="button" id="pm-close" class="btn sm">Close</button></div>
+    <div id="pm-sub" class="sub"></div>
+    <div id="pm-name-wrap" class="fld mt10" style="display:none"><label for="pm-name">Profile Name</label><input id="pm-name" class="inp w100" type="text" placeholder="My Local Profile"></div>
+    <div id="pm-raw-wrap" class="fld mt10" style="display:none"><label for="pm-raw">Source YAML (Clash / Mihomo Profile)</label><textarea id="pm-raw" class="ta" rows="8" placeholder="proxies:&#10;  - name: ..."></textarea></div>
+    <div id="pm-ov-wrap" class="fld mt10"><label for="pm-ov">Override YAML (prepend/append proxies, proxy-groups, rules)</label><textarea id="pm-ov" class="ta" rows="8" placeholder="prepend-rules:&#10;  - DOMAIN-SUFFIX,example.com,DIRECT"></textarea></div>
+    <label class="chk"><input id="pm-activate" type="checkbox" checked><span>Activate &amp; apply immediately on save</span></label>
+    <div id="pm-msg" class="sub" style="min-height:18px"></div>
+    <div id="pm-preview-wrap" style="display:none"><div class="k mt8">Validated Effective YAML Preview</div><div id="pm-preview" class="pre"></div></div>
+    <div class="row mt12">
+      <button type="button" id="pm-validate" class="btn">Validate &amp; Preview</button>
+      <div class="srow"><button type="button" id="pm-cancel" class="btn">Cancel</button><button type="button" id="pm-save" class="btn pri">Save &amp; Apply</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="conn-modal" class="mbg" role="dialog" aria-modal="true">
+  <div class="mdl wide">
+    <div class="row"><h2>Connection Detail</h2><button type="button" id="cm-close" class="btn sm">Done</button></div>
+    <div id="cm-grid" class="kv"></div>
+    <div class="row mt12"><button type="button" id="cm-copy-host" class="btn">Copy Host</button><button type="button" id="cm-kill" class="btn dan" style="display:none">Close Connection</button></div>
   </div>
 </div>
 
@@ -271,669 +337,680 @@ th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mute
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const state = {
-    tab: 'overview',
-    status: null,
-    subs: null,
-    groups: [],
-    conns: [],
-    customRules: [],
-    activeRules: [],
-    collapsed: new Set(),
-    delayMap: new Map(),
-    authRequired: false,
-    pollTimer: null
+  const on = (id, ev, fn) => $(id).addEventListener(ev, fn);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
+  const btn = (cls, text, data) => { const b = el('button', cls, text); b.type = 'button'; if (data) for (const [k, v] of Object.entries(data)) b.dataset[k] = v; return b; };
+  const clr = (n) => { while (n.firstChild) n.removeChild(n.firstChild); };
+  const add = (p, ...cs) => { for (const c of cs) if (c) p.appendChild(c); return p; };
+
+  const S = {
+    tab: 'overview', status: null, subs: null, groups: [], gMeta: {},
+    conns: [], closed: [], cView: 'active', cPaused: false,
+    cPrev: null, cPrevGen: 0, cPrevTrunc: false,
+    cMeta: { truncated: false, total_active: 0, runtime_generation: 0 },
+    selConn: null, cRules: [], aRules: [], rProvs: [],
+    logs: [], logSeq: 0, logGen: 0, logDropped: 0, logPaused: false,
+    dnsBase: { ns: null, fb: null, flt: null },
+    collapsed: new Set(), delays: new Map(), authReq: false, dirty: false,
+    pendingId: null, rbExp: null, ed: { pid: null, ro: true }
   };
 
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text !== undefined && text !== null) n.textContent = String(text);
-    return n;
-  }
+  let tmr = null;
+  const toast = (m) => { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(tmr); tmr = setTimeout(() => t.classList.remove('show'), 2900); };
+  const fmtB = (b) => { const n = Number(b || 0); return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GiB' : n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KiB' : n + ' B'; };
+  const fmtExp = (s) => { const n = Number(s || 0); if (n <= 0) return 'never'; try { return new Date(n * 1000).toISOString().slice(0, 10) + ' UTC'; } catch (_) { return String(n); } };
+  const fmtTs = (ms) => { const n = Number(ms || 0); if (!n) return '--:--:--'; try { return new Date(n).toISOString().slice(11, 23); } catch (_) { return String(ms); } };
+  const splitL = (raw) => String(raw || '').split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean);
+  const rttCls = (ms) => ms == null ? 'none' : ms < 0 ? 'slow' : ms < 120 ? 'fast' : ms < 300 ? 'mid' : 'slow';
 
-  function clear(node) {
-    while (node.firstChild) node.removeChild(node.firstChild);
-  }
-
-  let toastTimer = null;
-  function toast(msg) {
-    const t = $('toast');
-    t.textContent = msg;
-    t.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
-  }
-
-  function fmtBytes(b) {
-    const n = Number(b || 0);
-    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
-    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MiB';
-    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
-    return n + ' B';
-  }
-
-  function fmtExpire(sec) {
-    const s = Number(sec || 0);
-    if (s <= 0) return 'never';
-    try { return new Date(s * 1000).toISOString().slice(0, 10) + ' UTC'; }
-    catch (_) { return String(s); }
+  async function copyTxt(txt, lbl) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+      else { const ta = el('textarea'); ta.value = txt; ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); }
+      toast((lbl || 'Text') + ' copied');
+    } catch (_) { toast('Copy failed'); }
   }
 
   async function api(method, path, body) {
-    const opts = { method, credentials: 'same-origin', headers: {} };
-    if (body !== undefined) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
-    const res = await fetch(path, opts);
+    const o = { method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+    const res = await fetch(path, o);
     let data = null;
     try { data = await res.json(); } catch (_) {}
-    if (res.status === 401) {
-      $('auth-modal').classList.add('show');
-      $('auth-secret').focus();
-      throw new Error((data && data.error) || 'Authentication required');
-    }
-    if (!res.ok) {
-      throw new Error((data && data.error) || ('HTTP ' + res.status));
-    }
+    if (res.status === 401) { $('auth-modal').classList.add('show'); $('auth-secret').focus(); throw new Error((data && data.error) || 'Authentication required'); }
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
     return data;
   }
 
+  function updateBanner() {
+    const b = $('rollback-banner');
+    if (S.pendingId == null) { b.classList.remove('show'); return; }
+    b.classList.add('show');
+    if (S.rbExp) {
+      const rem = Math.max(0, Math.ceil((S.rbExp - Date.now()) / 1000));
+      $('rollback-countdown').textContent = rem > 0
+        ? ('Change #' + S.pendingId + ' will auto-revert in ' + rem + 's unless confirmed.')
+        : ('Deadline reached for #' + S.pendingId + '; refreshing status...');
+    } else {
+      $('rollback-countdown').textContent = 'Change #' + S.pendingId + ' is awaiting confirmation.';
+    }
+  }
+
+  function syncRb(st, fbId, fbExp) {
+    S.pendingId = (st && st.rollback_pending_apply_id != null) ? st.rollback_pending_apply_id : (fbId ?? null);
+    S.rbExp = (st && st.rollback_expires_at_ms != null) ? st.rollback_expires_at_ms : (fbExp ?? null);
+    updateBanner();
+  }
+
+  const healthPill = (l, v) => el('span', 'pill ' + (v === true ? 'ok' : v === false ? 'err' : ''), l + ': ' + (v === true ? 'OK' : v === false ? 'Degraded' : 'Off'));
+
   function renderOverview(d) {
     const st = d.status || {};
-    state.status = st;
-    state.authRequired = Boolean(d.auth_required);
-    $('btn-logout').style.display = state.authRequired ? '' : 'none';
+    S.status = st;
+    S.authReq = Boolean(d.auth_required);
+    $('btn-logout').style.display = S.authReq ? '' : 'none';
+    syncRb(st);
 
-    const dot = $('hdr-dot');
-    dot.className = 'dot ' + (st.running ? 'on' : '');
-    const central = $('hdr-central');
-    if (d.central_server_online) {
-      central.textContent = 'Central Online';
-      central.className = 'pill ok';
-    } else {
-      central.textContent = 'Offline · Local Mode';
-      central.className = 'pill warn';
-    }
+    $('hdr-dot').className = 'dot ' + (st.running ? 'on' : '');
+    const hc = $('hdr-central');
+    hc.textContent = d.central_server_online ? 'Central Online' : 'Offline · Local Mode';
+    hc.className = 'pill ' + (d.central_server_online ? 'ok' : 'warn');
 
     $('ov-title').textContent = st.running ? 'VPN Running' : 'VPN Stopped';
-    $('ov-sub').textContent =
-      'Gateway: ' + (st.gateway_mode || 'off') +
-      ' · Route: ' + (st.route_mode || 'rule') +
-      ' · Template: ' + (st.template_preset || 'xboard') +
-      ' · Rev ' + (st.applied_rev || 0);
+    $('ov-sub').textContent = 'Gateway: ' + (st.gateway_mode || 'off') + ' · Route: ' + (st.route_mode || 'rule') + ' · Template: ' + (st.template_preset || 'xboard') + ' · Rev ' + (st.applied_rev || 0);
+    const tg = $('btn-toggle');
+    tg.textContent = st.running ? 'Stop VPN' : 'Start VPN';
+    tg.className = st.running ? 'btn dan' : 'btn pri';
 
-    const toggle = $('btn-toggle');
-    toggle.textContent = st.running ? 'Stop VPN' : 'Start VPN';
-    toggle.className = st.running ? 'btn danger' : 'btn primary';
-
-    document.querySelectorAll('#route-seg button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.route === (st.route_mode || 'rule'));
-    });
-    document.querySelectorAll('#gw-seg button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.gw === (st.gateway_mode || 'off'));
-    });
+    document.querySelectorAll('#route-seg button').forEach((b) => b.classList.toggle('active', b.dataset.route === (st.route_mode || 'rule')));
+    document.querySelectorAll('#gw-seg button').forEach((b) => b.classList.toggle('active', b.dataset.gw === (st.gateway_mode || 'off')));
     $('btn-cn').textContent = 'CN Bypass: ' + (st.cn_bypass ? 'On' : 'Off');
     $('btn-ad').textContent = 'AdBlock: ' + (st.adblock_enabled ? 'On' : 'Off');
 
-    $('m-core').textContent = (st.core_version || st.core_engine || 'Mihomo');
-    $('m-tls').textContent = 'Smart TLS fallback (🐟 漏网之鱼): ' + (st.tls_fallback_enabled ? 'Active' : 'Off');
-
-    const profName = st.active_profile_name || 'MeshHarbor VPN';
-    const subId = st.active_subscription_id || 'auto';
-    $('m-sub').textContent = profName + ' (' + subId + ')';
+    $('m-core').textContent = st.core_version || st.core_engine || 'Mihomo';
+    $('m-tls').textContent = 'Smart TLS-Fallback (🐟 漏网之鱼): ' + (st.tls_fallback_enabled ? 'Active' : 'Off');
+    $('m-sub').textContent = (st.active_profile_name || 'MeshHarbor VPN') + ' (' + (st.active_subscription_id || 'auto') + ')';
     const ui = st.subscription_userinfo;
     if (ui) {
-      const used = (ui.upload || 0) + (ui.download || 0);
-      const total = ui.total || 0;
-      const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
-      $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · ' +
-        fmtBytes(used) + (total > 0 ? ' / ' + fmtBytes(total) : ' / unlimited') +
-        ' · exp ' + fmtExpire(ui.expire);
-      $('m-quota-bar').style.width = pct.toFixed(1) + '%';
+      const used = (ui.upload || 0) + (ui.download || 0), tot = ui.total || 0;
+      $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · ' + fmtB(used) + (tot > 0 ? ' / ' + fmtB(tot) : ' / unlimited') + ' · exp ' + fmtExp(ui.expire);
+      $('m-quota-bar').style.width = (tot > 0 ? Math.min(100, (used / tot) * 100) : 0).toFixed(1) + '%';
     } else {
       $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · rev ' + (st.subscription_revision || 0);
       $('m-quota-bar').style.width = '0%';
     }
+    $('m-speed').textContent = '↑' + fmtB(st.tx_bps) + '/s · ↓' + fmtB(st.rx_bps) + '/s';
+    $('m-traffic').textContent = 'Total: ↑' + fmtB(st.bytes_tx) + ' / ↓' + fmtB(st.bytes_rx) + ' · ' + ((st.active_flows_tcp || 0) + (st.active_flows_udp || 0)) + ' flows';
 
-    $('m-speed').textContent = '↑' + fmtBytes(st.tx_bps) + '/s · ↓' + fmtBytes(st.rx_bps) + '/s';
-    $('m-traffic').textContent = 'Total: ↑' + fmtBytes(st.bytes_tx) + ' / ↓' + fmtBytes(st.bytes_rx) +
-      ' · ' + ((st.active_flows_tcp || 0) + (st.active_flows_udp || 0)) + ' flows';
+    $('m-fw-backend').textContent = (st.firewall_backend || 'none') + (st.listen_addr ? ' · ' + st.listen_addr : '');
+    const hp = $('m-health-pills');
+    clr(hp);
+    add(hp,
+      healthPill('TCP', st.running ? true : null),
+      healthPill('UDP', st.udp_tproxy_healthy ?? null),
+      healthPill('DNS', st.dns_listener_healthy ?? null),
+      el('span', 'pill ac', 'Policy: ' + (st.router_device_policy || 'all'))
+    );
+    $('m-urls').textContent = (d.lan_urls && d.lan_urls.length) ? d.lan_urls.join(' · ') : (st.web_ui_listen || 'Local');
 
-    $('m-listen').textContent = st.listen_addr || 'Stopped';
-    const urls = (d.lan_urls && d.lan_urls.length) ? d.lan_urls.join(' · ') : (st.web_ui_listen || 'Local');
-    $('m-urls').textContent = urls;
-
-    const errText = st.apply_error || st.subscription_last_error || st.last_error || '';
-    $('ov-err-card').style.display = errText ? '' : 'none';
-    $('ov-err').textContent = errText;
+    const err = st.apply_error || st.subscription_last_error || st.last_error || '';
+    $('ov-err-card').style.display = err ? '' : 'none';
+    $('ov-err').textContent = err;
+    if (!S.dirty) hydrateSettings(st);
   }
 
-  function rttClass(ms) {
-    if (ms === null || ms === undefined) return 'none';
-    if (ms < 120) return 'fast';
-    if (ms < 300) return 'mid';
-    return 'slow';
+  function orderedGroups() {
+    const m = String((S.status && S.status.route_mode) || S.gMeta.route_mode || 'rule').toLowerCase();
+    if (m === 'rule') return S.groups.filter((g) => String(g.name || '').toUpperCase() !== 'GLOBAL');
+    if (m === 'global') return S.groups.filter((g) => String(g.name || '').toUpperCase() === 'GLOBAL').concat(S.groups.filter((g) => String(g.name || '').toUpperCase() !== 'GLOBAL'));
+    return S.groups;
   }
 
   function renderGroups() {
-    const container = $('groups-container');
-    clear(container);
+    const mode = String((S.status && S.status.route_mode) || S.gMeta.route_mode || 'rule').toLowerCase();
+    $('proxy-direct-notice').style.display = mode === 'direct' ? '' : 'none';
+    const prov = $('groups-prov');
+    if (S.gMeta.groups_source) {
+      prov.style.display = '';
+      prov.textContent = S.gMeta.groups_source + (S.gMeta.groups_stale ? ' · stale' : '');
+      prov.className = 'pill ' + (S.gMeta.groups_stale ? 'warn' : 'ok');
+    } else prov.style.display = 'none';
+
+    const box = $('groups-container');
+    clr(box);
     const q = ($('group-filter').value || '').trim().toLowerCase();
     const frag = document.createDocumentFragment();
     let shown = 0;
 
-    for (const g of state.groups) {
-      const members = Array.isArray(g.members) ? g.members : [];
-      const groupMatch = !q || g.name.toLowerCase().includes(q);
-      const filteredMembers = groupMatch
-        ? members
-        : members.filter((m) => ((m && m.name) || String(m)).toLowerCase().includes(q));
-      if (!groupMatch && filteredMembers.length === 0) continue;
+    for (const g of orderedGroups()) {
+      const mems = Array.isArray(g.members) ? g.members : [];
+      const gOk = !q || g.name.toLowerCase().includes(q);
+      const list = gOk ? mems : mems.filter((m) => ((m && m.name) || String(m)).toLowerCase().includes(q));
+      if (!gOk && !list.length) continue;
       shown++;
 
-      const card = el('div', 'group-card' + (state.collapsed.has(g.name) ? ' collapsed' : ''));
-      card.dataset.group = g.name;
+      const card = el('div', 'gcard' + (S.collapsed.has(g.name) ? ' collapsed' : ''));
+      const head = btn('ghead', null, { action: 'toggle-group', group: g.name });
+      const left = add(el('div', 'gtitle'), el('span', '', g.name), el('span', 'pill', g.type || g.kind || 'select'), g.selected ? el('span', 'pill ac', g.selected) : null);
+      const right = add(el('div', 'srow'), el('span', 'sub', list.length + ' nodes'), btn('btn sm', 'Probe', { action: 'probe-group', group: g.name }));
+      add(head, left, right);
 
-      const head = el('button', 'group-head');
-      head.type = 'button';
-      head.dataset.action = 'toggle-group';
-      head.dataset.group = g.name;
-
-      const left = el('div', 'group-title');
-      left.appendChild(el('span', '', g.name));
-      left.appendChild(el('span', 'pill', g.type || g.kind || 'select'));
-      if (g.selected) left.appendChild(el('span', 'pill accent', g.selected));
-
-      const right = el('div', 'switch-row');
-      right.appendChild(el('span', 'sub', filteredMembers.length + ' nodes'));
-      const probeBtn = el('button', 'btn sm', 'Probe');
-      probeBtn.type = 'button';
-      probeBtn.dataset.action = 'probe-group';
-      probeBtn.dataset.group = g.name;
-      right.appendChild(probeBtn);
-
-      head.appendChild(left);
-      head.appendChild(right);
-      card.appendChild(head);
-
-      const body = el('div', 'group-body');
-      for (const m of filteredMembers) {
-        const mName = (typeof m === 'string') ? m : (m.name || '');
-        const rtt = state.delayMap.has(mName) ? state.delayMap.get(mName) : (m && m.rtt_ms);
-        const tile = el('button', 'node-tile' + (g.selected === mName ? ' selected' : ''));
-        tile.type = 'button';
-        tile.dataset.action = 'select-node';
-        tile.dataset.group = g.name;
-        tile.dataset.member = mName;
-        tile.title = mName;
-        tile.appendChild(el('span', 'node-name', mName));
-        const rttLabel = (rtt === null || rtt === undefined) ? '—' : (rtt === -1 ? 'timeout' : rtt + 'ms');
-        tile.appendChild(el('span', 'rtt ' + (rtt === -1 ? 'slow' : rttClass(rtt)), rttLabel));
+      const body = el('div', 'gbody');
+      for (const m of list) {
+        const mn = typeof m === 'string' ? m : (m.name || '');
+        const rtt = S.delays.has(mn) ? S.delays.get(mn) : (m && m.rtt_ms);
+        const tile = el('div', 'ntile' + (g.selected === mn ? ' selected' : ''));
+        tile.setAttribute('role', 'button'); tile.tabIndex = 0; tile.title = mn;
+        tile.dataset.action = 'select-node'; tile.dataset.group = g.name; tile.dataset.member = mn;
+        const rb = btn('rttb ' + rttCls(rtt), rtt == null ? 'Test' : (rtt === -1 ? 'timeout' : rtt + 'ms'), { action: 'probe-node', group: g.name, proxy: mn });
+        rb.title = 'Test latency for ' + mn;
+        add(tile, el('span', 'nname', mn), rb);
         body.appendChild(tile);
       }
-      card.appendChild(body);
+      add(card, head, body);
       frag.appendChild(card);
     }
-
-    if (shown === 0) {
-      frag.appendChild(el('div', 'card sub', 'No policy groups available.'));
-    }
-    container.appendChild(frag);
+    if (!shown) frag.appendChild(el('div', 'card sub', 'No policy groups available.'));
+    box.appendChild(frag);
   }
 
   function renderSubs(view) {
-    state.subs = view;
-    const active = view.active_subscription_id || 'auto';
-    $('sub-summary').textContent = 'Active: ' + (view.applied_profile_name || active) +
-      ' · Subscription rev ' + (view.applied_revision || 0) + ' · Prefs rev ' + (view.prefs_revision || 0);
-
+    S.subs = view;
+    const act = view.active_subscription_id || 'auto';
+    $('sub-summary').textContent = 'Active: ' + (view.applied_profile_name || act) + ' · Subscription rev ' + (view.applied_revision || 0) + ' · Prefs rev ' + (view.prefs_revision || 0);
     const list = $('sub-list');
-    clear(list);
+    clr(list);
     const frag = document.createDocumentFragment();
 
-    // Assigned MeshHarbor VPN (auto)
-    const auto = view.auto_profile;
-    const autoCard = el('div', 'card');
-    const autoRow = el('div', 'row');
-    const autoInfo = el('div');
-    const autoTitle = el('div', 'group-title');
-    autoTitle.appendChild(el('span', '', (auto && auto.label) || 'MeshHarbor VPN'));
-    autoTitle.appendChild(el('span', 'pill accent', 'auto'));
-    if (active === 'auto') autoTitle.appendChild(el('span', 'pill ok', 'Active'));
-    if (auto && !auto.allowed) autoTitle.appendChild(el('span', 'pill err', 'Denied: ' + (auto.deny_reason || 'blocked')));
-    autoInfo.appendChild(autoTitle);
-    const autoDetail = auto
-      ? ((auto.node_count || 0) + ' nodes · ' + (auto.confirmed_ip_group_count || 0) + ' verified IP groups' +
-         (auto.userinfo ? ' · ' + fmtBytes((auto.userinfo.upload || 0) + (auto.userinfo.download || 0)) +
-         (auto.userinfo.total > 0 ? ' / ' + fmtBytes(auto.userinfo.total) : '') + ' · exp ' + fmtExpire(auto.userinfo.expire) : ''))
-      : 'Not synced yet (works offline once cached)';
-    autoInfo.appendChild(el('div', 'sub', autoDetail));
-    autoRow.appendChild(autoInfo);
-
-    const autoBtns = el('div', 'switch-row');
-    if (active !== 'auto') {
-      const useBtn = el('button', 'btn sm primary', 'Use');
-      useBtn.type = 'button';
-      useBtn.dataset.subAction = 'use';
-      useBtn.dataset.subId = 'auto';
-      autoBtns.appendChild(useBtn);
-    }
-    const syncAuto = el('button', 'btn sm', 'Sync');
-    syncAuto.type = 'button';
-    syncAuto.dataset.subAction = 'sync';
-    syncAuto.dataset.subId = 'auto';
-    autoBtns.appendChild(syncAuto);
-    autoRow.appendChild(autoBtns);
-    autoCard.appendChild(autoRow);
-    frag.appendChild(autoCard);
+    const a = view.auto_profile;
+    const aTitle = add(el('div', 'gtitle'), el('span', '', (a && a.label) || 'MeshHarbor VPN'), el('span', 'pill ac', 'auto'), act === 'auto' ? el('span', 'pill ok', 'Active') : null, (a && !a.allowed) ? el('span', 'pill err', 'Denied: ' + (a.deny_reason || 'blocked')) : null);
+    const aDetail = a ? ((a.node_count || 0) + ' nodes · ' + (a.confirmed_ip_group_count || 0) + ' verified IP groups' + (a.userinfo ? ' · ' + fmtB((a.userinfo.upload || 0) + (a.userinfo.download || 0)) + (a.userinfo.total > 0 ? ' / ' + fmtB(a.userinfo.total) : '') + ' · exp ' + fmtExp(a.userinfo.expire) : '')) : 'Not synced yet (works offline once cached)';
+    const aBtns = add(el('div', 'srow'), act !== 'auto' ? btn('btn sm pri', 'Use', { subAction: 'use', subId: 'auto' }) : null, btn('btn sm', 'Overrides', { subAction: 'edit', subId: 'auto' }), btn('btn sm', 'Sync', { subAction: 'sync', subId: 'auto' }));
+    frag.appendChild(add(el('div', 'card'), add(el('div', 'row'), add(el('div'), aTitle, el('div', 'sub', aDetail)), aBtns)));
 
     for (const c of (view.custom_subscriptions || [])) {
-      const card = el('div', 'card');
-      const row = el('div', 'row');
-      const info = el('div');
-      const title = el('div', 'group-title');
-      title.appendChild(el('span', '', c.name));
-      title.appendChild(el('span', 'pill', c.id));
-      if (active === c.id) title.appendChild(el('span', 'pill ok', 'Active'));
-      if (!c.enabled) title.appendChild(el('span', 'pill warn', 'Disabled'));
-      info.appendChild(title);
-      info.appendChild(el('div', 'sub mono', c.url));
-      const meta = (c.node_count || 0) + ' nodes · every ' + (c.update_interval_hours || 12) + 'h' +
-        (c.last_error ? ' · err: ' + c.last_error : '');
-      info.appendChild(el('div', 'sub', meta));
-      row.appendChild(info);
-
-      const btns = el('div', 'switch-row');
-      if (c.enabled && active !== c.id) {
-        const useB = el('button', 'btn sm primary', 'Use');
-        useB.type = 'button';
-        useB.dataset.subAction = 'use';
-        useB.dataset.subId = c.id;
-        btns.appendChild(useB);
-      }
-      const syncB = el('button', 'btn sm', 'Sync');
-      syncB.type = 'button';
-      syncB.dataset.subAction = 'sync';
-      syncB.dataset.subId = c.id;
-      btns.appendChild(syncB);
-
-      const togB = el('button', 'btn sm', c.enabled ? 'Disable' : 'Enable');
-      togB.type = 'button';
-      togB.dataset.subAction = 'toggle';
-      togB.dataset.subId = c.id;
-      btns.appendChild(togB);
-
-      const rmB = el('button', 'btn sm danger', 'Remove');
-      rmB.type = 'button';
-      rmB.dataset.subAction = 'rm';
-      rmB.dataset.subId = c.id;
-      btns.appendChild(rmB);
-
-      row.appendChild(btns);
-      card.appendChild(row);
-      frag.appendChild(card);
+      const loc = !c.url || !c.url.trim();
+      const title = add(el('div', 'gtitle'), el('span', '', c.name), el('span', 'pill', c.id), loc ? el('span', 'pill ac', 'Local YAML') : null, act === c.id ? el('span', 'pill ok', 'Active') : null, !c.enabled ? el('span', 'pill warn', 'Disabled') : null);
+      const info = add(el('div'), title, !loc ? el('div', 'sub mono', c.url) : null, el('div', 'sub', (c.node_count || 0) + ' nodes' + (loc ? ' · local profile' : ' · every ' + (c.update_interval_hours || 12) + 'h') + (c.last_error ? ' · err: ' + c.last_error : '')));
+      const btns = add(el('div', 'srow'),
+        (c.enabled && act !== c.id) ? btn('btn sm pri', 'Use', { subAction: 'use', subId: c.id }) : null,
+        btn('btn sm', loc ? 'Edit YAML' : 'Overrides', { subAction: 'edit', subId: c.id }),
+        !loc ? btn('btn sm', 'Sync', { subAction: 'sync', subId: c.id }) : null,
+        !loc ? btn('btn sm', c.enabled ? 'Disable' : 'Enable', { subAction: 'toggle', subId: c.id }) : null,
+        btn('btn sm dan', 'Remove', { subAction: 'rm', subId: c.id })
+      );
+      frag.appendChild(add(el('div', 'card'), add(el('div', 'row'), info, btns)));
     }
     list.appendChild(frag);
   }
 
-  function renderConns() {
-    const tbody = $('conn-tbody');
-    clear(tbody);
-    const q = ($('conn-filter').value || '').trim().toLowerCase();
-    const frag = document.createDocumentFragment();
-    let count = 0;
+  async function openEditor(pid) {
+    $('pm-msg').textContent = '';
+    $('pm-preview-wrap').style.display = 'none';
+    $('pm-preview').textContent = '';
+    if (!pid) {
+      S.ed = { pid: null, ro: false };
+      $('pm-title').textContent = 'Import Local YAML Profile';
+      $('pm-sub').textContent = 'Paste Clash / Mihomo YAML. Validated before saving.';
+      $('pm-name-wrap').style.display = ''; $('pm-raw-wrap').style.display = '';
+      $('pm-name').value = ''; $('pm-raw').value = ''; $('pm-ov').value = ''; $('pm-activate').checked = true;
+      $('profile-modal').classList.add('show');
+      return;
+    }
+    try {
+      const doc = await api('GET', '/api/local-vpn/profile-doc?profile_id=' + encodeURIComponent(pid));
+      S.ed = { pid: doc.profile_id || pid, ro: Boolean(doc.read_only_source) };
+      const isG = pid === '__global__';
+      $('pm-title').textContent = isG ? 'Global Overrides (__global__)' : ('Edit Profile: ' + (doc.name || pid));
+      $('pm-sub').textContent = isG ? 'Declarative overrides applied across every profile.' : ('ID: ' + doc.profile_id + ' · Kind: ' + (doc.kind || 'remote') + ' · ' + (doc.node_count || 0) + ' nodes');
+      const showSrc = !doc.read_only_source && !isG;
+      $('pm-name-wrap').style.display = showSrc ? '' : 'none';
+      $('pm-raw-wrap').style.display = showSrc ? '' : 'none';
+      $('pm-name').value = doc.name || ''; $('pm-raw').value = doc.raw_yaml || ''; $('pm-ov').value = doc.override_yaml || '';
+      $('pm-activate').checked = !isG;
+      if (doc.effective_yaml_preview) { $('pm-preview').textContent = doc.effective_yaml_preview; $('pm-preview-wrap').style.display = ''; }
+      $('profile-modal').classList.add('show');
+    } catch (e) { toast(e.message || 'Load failed'); }
+  }
 
-    for (const c of state.conns) {
+  async function saveDoc(validateOnly) {
+    const msg = $('pm-msg');
+    msg.style.color = 'var(--mu)'; msg.textContent = validateOnly ? 'Validating...' : 'Saving...';
+    const p = { profile_id: S.ed.pid, override_yaml: $('pm-ov').value, activate: !validateOnly && $('pm-activate').checked, validate_only: Boolean(validateOnly) };
+    if (!S.ed.ro && S.ed.pid !== '__global__') { const nm = $('pm-name').value.trim(); if (nm) p.name = nm; p.raw_yaml = $('pm-raw').value; }
+    try {
+      const r = await api('PUT', '/api/local-vpn/profile-doc', p);
+      if (!r.ok) { msg.style.color = 'var(--rd)'; msg.textContent = r.error || 'Validation failed'; return; }
+      msg.style.color = 'var(--gn)';
+      msg.textContent = (validateOnly ? 'Valid' : 'Saved') + ' (' + (r.node_count || 0) + ' nodes).' + ((r.warnings && r.warnings.length) ? ' Warnings: ' + r.warnings.join('; ') : '');
+      if (r.doc && r.doc.effective_yaml_preview) { $('pm-preview').textContent = r.doc.effective_yaml_preview; $('pm-preview-wrap').style.display = ''; }
+      if (!validateOnly) { toast('Profile saved'); $('profile-modal').classList.remove('show'); refresh(true); }
+    } catch (e) { msg.style.color = 'var(--rd)'; msg.textContent = e.message || 'Save failed'; }
+  }
+
+  function resetConnContinuity() { S.cPrev = null; S.cPrevGen = 0; S.cPrevTrunc = false; }
+
+  function ingestConns(d) {
+    if (!d || !Array.isArray(d.connections)) { resetConnContinuity(); return; }
+    const list = d.connections;
+    const gen = Number(d.runtime_generation || 0), trunc = Boolean(d.truncated);
+    const next = new Map(); for (const c of list) next.set(c.id, c);
+    if (!trunc && gen > 0 && S.cPrev && S.cPrevGen === gen && !S.cPrevTrunc) {
+      for (const [id, pc] of S.cPrev.entries()) if (!next.has(id)) S.closed.unshift(Object.assign({}, pc));
+      if (S.closed.length > 200) S.closed.length = 200;
+    }
+    if (trunc || gen <= 0) {
+      resetConnContinuity();
+    } else {
+      S.cPrev = next; S.cPrevGen = gen; S.cPrevTrunc = false;
+    }
+    S.conns = list;
+    S.cMeta = { truncated: trunc, total_active: Number(d.total_active || list.length), runtime_generation: gen };
+  }
+
+  function renderConns() {
+    const tb = $('conn-tbody'); clr(tb);
+    const q = ($('conn-filter').value || '').trim().toLowerCase();
+    const act = S.cView === 'active', src = act ? S.conns : S.closed, frag = document.createDocumentFragment();
+    let cnt = 0;
+    for (const c of src) {
       const host = (c.host || c.dst_ip || '—') + (c.dst_port ? ':' + c.dst_port : '');
       const rule = [c.rule, c.rule_payload].filter(Boolean).join(' · ') || '—';
       const chain = (c.chains || []).join(' → ') || '—';
-      const hay = (host + ' ' + rule + ' ' + chain + ' ' + (c.process || '')).toLowerCase();
-      if (q && !hay.includes(q)) continue;
-      count++;
+      if (q && !(host + ' ' + (c.sniff_host || '') + ' ' + (c.source_ip || '') + ' ' + (c.dst_ip || '') + ' ' + rule + ' ' + chain + ' ' + (c.process || '')).toLowerCase().includes(q)) continue;
+      cnt++;
+      const tr = el('tr', 'clk'); tr.dataset.connId = c.id; tr.dataset.csrc = act ? 'active' : 'closed';
+      const acts = add(el('div', 'srow'), btn('btn sm', 'Detail', { detailConn: c.id, csrc: act ? 'active' : 'closed' }), act ? btn('btn sm dan', 'Close', { closeConn: c.id }) : null);
+      add(tr, el('td', '', (c.network || '—') + (c.conn_type ? '/' + c.conn_type : '')), el('td', 'mono', host), el('td', '', rule), el('td', '', chain), el('td', '', '↑' + fmtB(c.upload) + ' / ↓' + fmtB(c.download)), add(el('td'), acts));
+      frag.appendChild(tr);
+    }
+    $('conn-count').textContent = cnt + (act ? ' live' : ' closed');
+    const tp = $('conn-trunc-pill');
+    tp.style.display = (act && S.cMeta.truncated) ? '' : 'none';
+    if (act && S.cMeta.truncated) tp.textContent = 'Showing ' + S.conns.length + ' of ' + S.cMeta.total_active;
+    if (!cnt) { const td = el('td', 'sub', act ? 'No active connections.' : 'No recently closed connections.'); td.colSpan = 6; frag.appendChild(add(el('tr'), td)); }
+    tb.appendChild(frag);
+  }
 
-      const tr = el('tr');
-      tr.appendChild(el('td', '', c.network || '—'));
-      tr.appendChild(el('td', 'mono', host));
-      tr.appendChild(el('td', '', rule));
-      tr.appendChild(el('td', '', chain));
-      tr.appendChild(el('td', '', '↑' + fmtBytes(c.upload) + ' / ↓' + fmtBytes(c.download)));
-      const tdAct = el('td');
-      const b = el('button', 'btn sm danger', 'Close');
-      b.type = 'button';
-      b.dataset.closeConn = c.id;
-      tdAct.appendChild(b);
-      tr.appendChild(tdAct);
-      frag.appendChild(tr);
-    }
-    $('conn-count').textContent = count + ' live';
-    if (count === 0) {
-      const tr = el('tr');
-      const td = el('td', 'sub', 'No active connections.');
-      td.colSpan = 6;
-      tr.appendChild(td);
-      frag.appendChild(tr);
-    }
-    tbody.appendChild(frag);
+  function openConnModal(c, act) {
+    S.selConn = c;
+    const g = $('cm-grid'); clr(g);
+    const dstP = c.destination_port || (c.dst_port ? String(c.dst_port) : '');
+    const rows = [
+      ['Host', c.host || '—'], ['Sniff Host', c.sniff_host || '—'],
+      ['Source', [c.source_ip, c.source_port].filter(Boolean).join(':') || '—'],
+      ['Destination', [c.dst_ip, dstP].filter(Boolean).join(':') || '—'],
+      ['Network / Type', [c.network, c.conn_type].filter(Boolean).join(' · ') || '—'],
+      ['Rule', [c.rule, c.rule_payload].filter(Boolean).join(' · ') || '—'],
+      ['Chain', (c.chains || []).join(' → ') || '—'],
+      ['Process', [c.process, c.process_path].filter(Boolean).join(' · ') || '—'],
+      ['Start Time', c.start || '—'],
+      ['Traffic', '↑ ' + fmtB(c.upload) + ' / ↓ ' + fmtB(c.download)],
+      ['Connection ID', c.id || '—']
+    ];
+    for (const [k, v] of rows) add(g, el('div', 'kvk', k), el('div', 'kvv mono', v));
+    $('cm-kill').style.display = act ? '' : 'none';
+    $('conn-modal').classList.add('show');
   }
 
   function renderRules() {
-    const cList = $('custom-rules-list');
-    clear(cList);
-    const cFrag = document.createDocumentFragment();
-    if (state.customRules.length === 0) {
-      cFrag.appendChild(el('div', 'sub', 'No custom rules configured.'));
-    } else {
-      state.customRules.forEach((rule, idx) => {
-        const row = el('div', 'rule-item');
-        row.appendChild(el('span', '', rule));
-        const rm = el('button', 'btn sm danger', 'Remove');
-        rm.type = 'button';
-        rm.dataset.rmRuleIdx = String(idx);
-        row.appendChild(rm);
-        cFrag.appendChild(row);
-      });
-    }
-    cList.appendChild(cFrag);
+    const cl = $('custom-rules-list'); clr(cl);
+    const cf = document.createDocumentFragment();
+    if (!S.cRules.length) cf.appendChild(el('div', 'sub', 'No custom rules configured.'));
+    else S.cRules.forEach((r, i) => cf.appendChild(add(el('div', 'ritem'), el('span', '', r), btn('btn sm dan', 'Remove', { rmRuleIdx: String(i) }))));
+    cl.appendChild(cf);
 
-    const aList = $('active-rules-list');
-    clear(aList);
-    const q = ($('active-rule-filter').value || '').trim().toLowerCase();
-    const aFrag = document.createDocumentFragment();
-    let shown = 0;
-    for (const r of state.activeRules) {
-      if (q && !r.toLowerCase().includes(q)) continue;
-      if (shown >= 200) break;
-      aFrag.appendChild(el('div', 'rule-item', r));
-      shown++;
+    const rpb = $('rp-tbody'); clr(rpb);
+    const rf = document.createDocumentFragment();
+    if (!S.rProvs.length) { const td = el('td', 'sub', 'No rule providers active.'); td.colSpan = 7; rf.appendChild(add(el('tr'), td)); }
+    else for (const rp of S.rProvs) {
+      rf.appendChild(add(el('tr'), el('td', 'mono', rp.name || '—'), el('td', '', rp.behavior || '—'), el('td', '', rp.format || '—'), el('td', '', rp.vehicle_type || '—'), el('td', '', String(rp.rule_count || 0)), el('td', 'sub', rp.updated_at || '—'), add(el('td'), btn('btn sm', 'Refresh', { rpRefresh: rp.name }))));
     }
-    $('rules-meta').textContent = state.customRules.length + ' custom · ' + state.activeRules.length + ' active compiled rules';
-    aList.appendChild(aFrag);
+    rpb.appendChild(rf);
+    $('rp-meta').textContent = S.rProvs.length + ' rule provider(s)';
+
+    const al = $('active-rules-list'); clr(al);
+    const q = ($('active-rule-filter').value || '').trim().toLowerCase(), af = document.createDocumentFragment();
+    let n = 0;
+    for (const r of S.aRules) { if (q && !r.toLowerCase().includes(q)) continue; if (n >= 300) break; af.appendChild(el('div', 'ritem', r)); n++; }
+    $('rules-meta').textContent = S.cRules.length + ' custom · ' + S.aRules.length + ' active compiled rules';
+    al.appendChild(af);
   }
 
-  async function refreshCurrent(forceAll) {
+  async function pollLogs(reset) {
+    if (S.logPaused && !reset) return;
+    if (reset) { S.logs = []; S.logSeq = 0; S.logDropped = 0; }
+    const lvl = $('log-level').value || 'all';
+    const requestedSinceSeq = S.logSeq;
+    let pg = await api('GET', '/api/local-vpn/logs?level=' + encodeURIComponent(lvl) + '&since_seq=' + requestedSinceSeq + '&limit=500');
+    const gen = Number((pg && pg.stream_generation) || 0);
+    if (S.logGen !== 0 && gen !== S.logGen) {
+      S.logs = []; S.logSeq = 0; S.logDropped = 0; S.logGen = gen;
+      if (requestedSinceSeq > 0) {
+        pg = await api('GET', '/api/local-vpn/logs?level=' + encodeURIComponent(lvl) + '&since_seq=0&limit=500');
+        S.logGen = Number((pg && pg.stream_generation) || gen);
+      }
+    } else if (gen !== 0) {
+      S.logGen = gen;
+    }
+
+    const p = $('log-conn-pill');
+    p.textContent = (pg && pg.connected) ? 'Stream Live' : ((pg && pg.stream_error) ? 'Stream Error' : 'Stream Idle');
+    p.className = 'pill ' + ((pg && pg.connected) ? 'ok' : ((pg && pg.stream_error) ? 'warn' : ''));
+    p.title = (pg && pg.stream_error) || '';
+
+    const drop = Number((pg && pg.dropped_before_seq) || 0);
+    if (drop > S.logDropped) S.logDropped = drop;
+    const dn = $('log-dropped-note');
+    dn.style.display = S.logDropped > 0 ? '' : 'none';
+    if (S.logDropped > 0) dn.textContent = 'Ring buffer watermark: entries before #' + S.logDropped + ' were evicted.';
+
+    for (const e of ((pg && pg.entries) || [])) if (e.seq > S.logSeq) { S.logs.push(e); S.logSeq = e.seq; }
+    if (S.logs.length > 2000) S.logs.splice(0, S.logs.length - 2000);
+    renderLogs();
+  }
+
+  const filtLogs = () => { const q = ($('log-filter').value || '').trim().toLowerCase(); return q ? S.logs.filter((e) => ((e.level || '') + ' ' + (e.payload || '')).toLowerCase().includes(q)) : S.logs; };
+
+  function renderLogs() {
+    const box = $('log-box'), bot = (box.scrollHeight - box.scrollTop - box.clientHeight) < 36;
+    clr(box);
+    const items = filtLogs(), frag = document.createDocumentFragment();
+    if (!items.length) frag.appendChild(el('div', 'sub', 'No log entries matching current filter.'));
+    else for (const it of items) frag.appendChild(add(el('div', 'lrow'), el('span', 'lts', fmtTs(it.ts_ms)), el('span', 'llvl ' + (it.level || 'info'), it.level || 'info'), el('span', 'lmsg', it.payload || '')));
+    box.appendChild(frag);
+    if (bot) box.scrollTop = box.scrollHeight;
+  }
+
+  function syncDnsFbUi() {
+    const m = $('set-dns-fb-mode').value, ta = $('set-dns-fb');
+    if (m === 'inherit') { ta.disabled = true; ta.placeholder = 'Default proxy-routed fallback'; }
+    else if (m === 'disabled') { ta.disabled = true; ta.placeholder = 'Fallback DNS explicitly disabled'; }
+    else { ta.disabled = false; ta.placeholder = 'tls://1.1.1.1, tls://8.8.8.8'; }
+  }
+
+  function hydrateSettings(st) {
+    if (!st) return;
+    const m = st.listen_addr ? String(st.listen_addr).match(/:(\d+)$/) : null;
+    $('set-port').value = String((m && parseInt(m[1], 10)) || 7890);
+    $('set-ipv6').value = st.ipv6_policy || 'prefer_ipv4';
+    $('set-log-level').value = st.log_level || 'warning';
+    $('set-allow-lan').checked = Boolean(st.allow_lan);
+    $('set-cn-bypass').checked = Boolean(st.cn_bypass);
+    $('set-adblock').checked = Boolean(st.adblock_enabled);
+    $('set-unified-delay').checked = Boolean(st.unified_delay);
+    $('set-tcp-concurrent').checked = Boolean(st.tcp_concurrent);
+    $('set-dns-mode').value = st.dns_enhanced_mode || 'fake-ip';
+    S.dnsBase = {
+      ns: Array.isArray(st.dns_nameservers) ? st.dns_nameservers.slice() : null,
+      fb: Array.isArray(st.dns_fallback) ? st.dns_fallback.slice() : null,
+      flt: Array.isArray(st.dns_fake_ip_filter) ? st.dns_fake_ip_filter.slice() : null
+    };
+    $('set-dns-ns').value = S.dnsBase.ns ? S.dnsBase.ns.join('\n') : '';
+    if (st.dns_fallback === null || st.dns_fallback === undefined) {
+      $('set-dns-fb-mode').value = 'inherit';
+      $('set-dns-fb').value = '';
+    } else if (Array.isArray(st.dns_fallback) && st.dns_fallback.length === 0) {
+      $('set-dns-fb-mode').value = 'disabled';
+      $('set-dns-fb').value = '';
+    } else if (Array.isArray(st.dns_fallback)) {
+      $('set-dns-fb-mode').value = 'custom';
+      $('set-dns-fb').value = st.dns_fallback.join('\n');
+    } else {
+      $('set-dns-fb-mode').value = 'inherit';
+      $('set-dns-fb').value = '';
+    }
+    syncDnsFbUi();
+    $('set-dns-filter').value = S.dnsBase.flt ? S.dnsBase.flt.join('\n') : '';
+    $('set-fw-pill').textContent = 'Backend: ' + (st.firewall_backend || 'none');
+    $('set-lan-ifaces').value = Array.isArray(st.router_lan_interfaces) ? st.router_lan_interfaces.join(', ') : '';
+    $('set-dev-policy').value = st.router_device_policy || 'all';
+    $('set-dev-macs').value = Array.isArray(st.router_device_macs) ? st.router_device_macs.join('\n') : '';
+    $('set-dev-cidrs').value = Array.isArray(st.router_device_cidrs) ? st.router_device_cidrs.join('\n') : '';
+    $('set-dns-hijack').checked = st.router_dns_hijack !== false;
+  }
+
+  async function refresh(all) {
     try {
-      const stData = await api('GET', '/api/local-vpn/status');
-      renderOverview(stData);
-      if (forceAll || state.tab === 'groups') {
-        const gData = await api('GET', '/api/local-vpn/groups');
-        state.groups = (gData && gData.groups && Array.isArray(gData.groups.groups))
-          ? gData.groups.groups
-          : (Array.isArray(gData && gData.groups) ? gData.groups : []);
+      renderOverview(await api('GET', '/api/local-vpn/status'));
+      if (all || S.tab === 'proxies') {
+        const g = await api('GET', '/api/local-vpn/groups');
+        S.gMeta = g || {};
+        S.groups = (g && g.groups && Array.isArray(g.groups.groups)) ? g.groups.groups : (Array.isArray(g && g.groups) ? g.groups : []);
         renderGroups();
       }
-      if (forceAll || state.tab === 'subs') {
-        renderSubs(await api('GET', '/api/local-vpn/subscriptions'));
+      if (all || S.tab === 'profiles') renderSubs(await api('GET', '/api/local-vpn/subscriptions'));
+      if (all || (S.tab === 'connections' && !S.cPaused)) {
+        try {
+          ingestConns(await api('GET', '/api/local-vpn/connections'));
+          renderConns();
+        } catch (ce) {
+          resetConnContinuity();
+          throw ce;
+        }
       }
-      if (forceAll || state.tab === 'conns') {
-        const cData = await api('GET', '/api/local-vpn/connections');
-        state.conns = (cData && cData.connections) || [];
-        renderConns();
-      }
-      if (forceAll || state.tab === 'rules') {
-        const rData = await api('GET', '/api/local-vpn/rules');
-        state.customRules = (rData && rData.custom_rules) || [];
-        state.activeRules = (rData && rData.active_rules) || [];
+      if (all || S.tab === 'rules') {
+        const r = await api('GET', '/api/local-vpn/rules');
+        S.cRules = (r && r.custom_rules) || []; S.aRules = (r && r.active_rules) || []; S.rProvs = (r && r.rule_providers) || [];
         renderRules();
       }
+      if (S.tab === 'logs') await pollLogs(false);
     } catch (e) {
+      resetConnContinuity();
       if (!String(e.message || '').includes('Authentication')) toast(e.message || 'Refresh failed');
     }
   }
 
-  // Tab navigation
-  $('tabs').addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-tab]');
-    if (!btn) return;
-    state.tab = btn.dataset.tab;
-    document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + state.tab));
-    refreshCurrent(false);
+  // Navigation & Auth
+  on('tabs', 'click', (e) => {
+    const b = e.target.closest('button[data-tab]'); if (!b) return;
+    S.tab = b.dataset.tab;
+    document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + S.tab));
+    refresh(false);
+  });
+  on('btn-refresh', 'click', () => refresh(true));
+  on('btn-logout', 'click', async () => { await api('POST', '/api/local-vpn/logout').catch(() => {}); $('auth-modal').classList.add('show'); toast('Panel locked'); });
+  on('form-auth', 'submit', async (e) => {
+    e.preventDefault(); $('auth-err').textContent = '';
+    try { await api('POST', '/api/local-vpn/auth', { secret: $('auth-secret').value }); $('auth-secret').value = ''; $('auth-modal').classList.remove('show'); toast('Unlocked'); refresh(true); }
+    catch (err) { $('auth-err').textContent = err.message || 'Invalid secret'; }
   });
 
-  $('btn-refresh').addEventListener('click', () => refreshCurrent(true));
-
-  $('btn-logout').addEventListener('click', async () => {
-    await api('POST', '/api/local-vpn/logout').catch(() => {});
-    $('auth-modal').classList.add('show');
-    toast('Panel locked');
+  // Watchdog & Overview
+  on('btn-confirm-keep', 'click', async () => {
+    if (S.pendingId == null) { toast('No pending change to confirm'); return; }
+    try { syncRb(await api('POST', '/api/local-vpn/confirm', { apply_id: S.pendingId }), null, null); toast('Changes confirmed'); refresh(true); }
+    catch (e) { toast(e.message); refresh(false); }
   });
-
-  $('form-auth').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    $('auth-err').textContent = '';
-    try {
-      await api('POST', '/api/local-vpn/auth', { secret: $('auth-secret').value });
-      $('auth-secret').value = '';
-      $('auth-modal').classList.remove('show');
-      toast('Unlocked');
-      refreshCurrent(true);
-    } catch (err) {
-      $('auth-err').textContent = err.message || 'Invalid secret';
-    }
+  const doRb = async () => { try { syncRb(await api('POST', '/api/local-vpn/rollback'), null, null); toast('Restored Last-Known-Good'); refresh(true); } catch (e) { toast(e.message); } };
+  on('btn-rollback-now', 'click', doRb);
+  on('btn-rollback', 'click', doRb);
+  on('btn-toggle', 'click', async () => {
+    try { const next = !(S.status && S.status.running); const r = await api('POST', '/api/local-vpn/toggle', { enabled: next }); syncRb(r, r.pending_apply_id, r.rollback_expires_at_ms); toast(next ? 'VPN started' : 'VPN stopped'); refresh(true); }
+    catch (e) { toast(e.message); }
   });
+  on('route-seg', 'click', async (e) => { const b = e.target.closest('button[data-route]'); if (!b) return; try { await api('POST', '/api/local-vpn/mode', { route_mode: b.dataset.route }); toast('Route → ' + b.dataset.route); refresh(false); } catch (err) { toast(err.message); } });
+  on('gw-seg', 'click', async (e) => { const b = e.target.closest('button[data-gw]'); if (!b) return; try { const r = await api('POST', '/api/local-vpn/mode', { gateway_mode: b.dataset.gw }); syncRb(r, r.pending_apply_id, r.rollback_expires_at_ms); toast('Gateway → ' + b.dataset.gw); refresh(false); } catch (err) { toast(err.message); } });
+  on('btn-cn', 'click', async () => { try { const n = !(S.status && S.status.cn_bypass); await api('POST', '/api/local-vpn/mode', { cn_bypass: n }); toast('CN Bypass → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
+  on('btn-ad', 'click', async () => { try { const n = !(S.status && S.status.adblock_enabled); await api('POST', '/api/local-vpn/mode', { adblock_enabled: n }); toast('AdBlock → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
 
-  $('btn-toggle').addEventListener('click', async () => {
-    try {
-      const next = !(state.status && state.status.running);
-      await api('POST', '/api/local-vpn/toggle', { enabled: next });
-      toast(next ? 'VPN started' : 'VPN stopped');
-      refreshCurrent(true);
-    } catch (e) { toast(e.message); }
-  });
-
-  $('btn-rollback').addEventListener('click', async () => {
-    try {
-      await api('POST', '/api/local-vpn/rollback');
-      toast('Restored Last-Known-Good state');
-      refreshCurrent(true);
-    } catch (e) { toast(e.message); }
-  });
-
-  $('route-seg').addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-route]');
-    if (!b) return;
-    try {
-      await api('POST', '/api/local-vpn/mode', { route_mode: b.dataset.route });
-      toast('Route mode -> ' + b.dataset.route);
-      refreshCurrent(false);
-    } catch (err) { toast(err.message); }
-  });
-
-  $('gw-seg').addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-gw]');
-    if (!b) return;
-    try {
-      await api('POST', '/api/local-vpn/mode', { gateway_mode: b.dataset.gw });
-      toast('Gateway mode -> ' + b.dataset.gw);
-      refreshCurrent(false);
-    } catch (err) { toast(err.message); }
-  });
-
-  $('btn-cn').addEventListener('click', async () => {
-    try {
-      const next = !(state.status && state.status.cn_bypass);
-      await api('POST', '/api/local-vpn/mode', { cn_bypass: next });
-      toast('CN Bypass -> ' + (next ? 'On' : 'Off'));
-      refreshCurrent(false);
-    } catch (e) { toast(e.message); }
-  });
-
-  $('btn-ad').addEventListener('click', async () => {
-    try {
-      const next = !(state.status && state.status.adblock_enabled);
-      await api('POST', '/api/local-vpn/mode', { adblock_enabled: next });
-      toast('AdBlock -> ' + (next ? 'On' : 'Off'));
-      refreshCurrent(false);
-    } catch (e) { toast(e.message); }
-  });
-
-  // Delegated zero-jank Groups interactions
-  $('groups-container').addEventListener('click', async (e) => {
-    const probeBtn = e.target.closest('button[data-action="probe-group"]');
-    if (probeBtn) {
-      e.stopPropagation();
-      const group = probeBtn.dataset.group;
-      probeBtn.disabled = true;
-      probeBtn.textContent = '...';
-      try {
-        const items = await api('POST', '/api/local-vpn/probe', { group });
-        for (const it of (items || [])) {
-          state.delayMap.set(it.target, it.ok && it.rtt_ms !== null ? it.rtt_ms : -1);
-        }
-        renderGroups();
-        toast('Probed ' + group);
-      } catch (err) {
-        toast(err.message);
-        probeBtn.disabled = false;
-        probeBtn.textContent = 'Probe';
-      }
+  // Proxies
+  async function selectNode(tile) {
+    const g = tile.dataset.group, m = tile.dataset.member;
+    try { await api('POST', '/api/local-vpn/groups/select', { group: g, member: m }); for (const x of S.groups) if (x.name === g) x.selected = m; renderGroups(); toast(g + ' → ' + m); }
+    catch (e) { toast(e.message); }
+  }
+  on('groups-container', 'click', async (e) => {
+    const np = e.target.closest('button[data-action="probe-node"]');
+    if (np) {
+      e.stopPropagation(); np.disabled = true; np.textContent = '...';
+      try { const its = await api('POST', '/api/local-vpn/probe', { group: np.dataset.group, proxy: np.dataset.proxy }); for (const it of (its || [])) S.delays.set(it.target, it.ok && it.rtt_ms != null ? it.rtt_ms : -1); renderGroups(); }
+      catch (err) { toast(err.message); np.disabled = false; np.textContent = 'Test'; }
       return;
     }
-
-    const tile = e.target.closest('button[data-action="select-node"]');
-    if (tile) {
-      const group = tile.dataset.group;
-      const member = tile.dataset.member;
-      try {
-        await api('POST', '/api/local-vpn/groups/select', { group, member });
-        for (const g of state.groups) { if (g.name === group) g.selected = member; }
-        renderGroups();
-        toast(group + ' → ' + member);
-      } catch (err) { toast(err.message); }
+    const gp = e.target.closest('button[data-action="probe-group"]');
+    if (gp) {
+      e.stopPropagation(); gp.disabled = true; gp.textContent = '...';
+      try { const its = await api('POST', '/api/local-vpn/probe', { group: gp.dataset.group }); for (const it of (its || [])) S.delays.set(it.target, it.ok && it.rtt_ms != null ? it.rtt_ms : -1); renderGroups(); toast('Probed ' + gp.dataset.group); }
+      catch (err) { toast(err.message); gp.disabled = false; gp.textContent = 'Probe'; }
       return;
     }
-
-    const head = e.target.closest('button[data-action="toggle-group"]');
-    if (head) {
-      const gName = head.dataset.group;
-      if (state.collapsed.has(gName)) state.collapsed.delete(gName);
-      else state.collapsed.add(gName);
-      head.closest('.group-card').classList.toggle('collapsed', state.collapsed.has(gName));
-    }
+    const tile = e.target.closest('.ntile[data-action="select-node"]');
+    if (tile) { await selectNode(tile); return; }
+    const hd = e.target.closest('button[data-action="toggle-group"]');
+    if (hd) { const gn = hd.dataset.group; S.collapsed.has(gn) ? S.collapsed.delete(gn) : S.collapsed.add(gn); hd.closest('.gcard').classList.toggle('collapsed', S.collapsed.has(gn)); }
+  });
+  on('groups-container', 'keydown', (e) => { if (e.key !== 'Enter' && e.key !== ' ') return; const t = e.target.closest('.ntile[data-action="select-node"]'); if (t && e.target === t) { e.preventDefault(); selectNode(t); } });
+  on('group-filter', 'input', renderGroups);
+  on('btn-expand-all', 'click', () => { S.collapsed.clear(); renderGroups(); });
+  on('btn-collapse-all', 'click', () => { for (const g of S.groups) S.collapsed.add(g.name); renderGroups(); });
+  on('btn-probe-main', 'click', async () => {
+    const vis = orderedGroups(), g = (vis[0] && vis[0].name) || '🚀 节点选择';
+    try { const its = await api('POST', '/api/local-vpn/probe', { group: g }); for (const it of (its || [])) S.delays.set(it.target, it.ok && it.rtt_ms != null ? it.rtt_ms : -1); renderGroups(); toast('Probed ' + g); }
+    catch (e) { toast(e.message); }
   });
 
-  $('group-filter').addEventListener('input', renderGroups);
-  $('btn-expand-all').addEventListener('click', () => { state.collapsed.clear(); renderGroups(); });
-  $('btn-collapse-all').addEventListener('click', () => {
-    for (const g of state.groups) state.collapsed.add(g.name);
-    renderGroups();
-  });
-  $('btn-probe-main').addEventListener('click', async () => {
-    const g = (state.groups[0] && state.groups[0].name) || '🚀 节点选择';
+  // Profiles & Editor
+  on('btn-sub-sync-all', 'click', async () => { try { renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', {})); toast('Profiles synced'); } catch (e) { toast(e.message); } });
+  on('btn-global-overrides', 'click', () => openEditor('__global__'));
+  on('btn-import-local-yaml', 'click', () => openEditor(null));
+  on('pm-close', 'click', () => $('profile-modal').classList.remove('show'));
+  on('pm-cancel', 'click', () => $('profile-modal').classList.remove('show'));
+  on('pm-validate', 'click', () => saveDoc(true));
+  on('pm-save', 'click', () => saveDoc(false));
+  on('sub-list', 'click', async (e) => {
+    const b = e.target.closest('button[data-sub-action]'); if (!b) return;
+    const act = b.dataset.subAction, id = b.dataset.subId;
     try {
-      const items = await api('POST', '/api/local-vpn/probe', { group: g });
-      for (const it of (items || [])) {
-        state.delayMap.set(it.target, it.ok && it.rtt_ms !== null ? it.rtt_ms : -1);
-      }
-      renderGroups();
-      toast('Latency test complete');
-    } catch (e) { toast(e.message); }
-  });
-
-  // Subscriptions actions
-  $('btn-sub-sync-all').addEventListener('click', async () => {
-    try {
-      renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', {}));
-      toast('Subscriptions synced');
-    } catch (e) { toast(e.message); }
-  });
-
-  $('sub-list').addEventListener('click', async (e) => {
-    const btn = e.target.closest('button[data-sub-action]');
-    if (!btn) return;
-    const act = btn.dataset.subAction;
-    const id = btn.dataset.subId;
-    try {
-      if (act === 'use') {
-        renderSubs(await api('POST', '/api/local-vpn/subscriptions/select', { profile_id: id }));
-        toast('Switched profile -> ' + id);
-      } else if (act === 'sync') {
-        renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', { profile_id: id }));
-        toast('Synced ' + id);
-      } else if (act === 'toggle') {
-        const cur = (state.subs && state.subs.custom_subscriptions || []).find((c) => c.id === id);
-        if (!cur) return;
-        renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', {
-          id: cur.id, name: cur.name, url: cur.url,
-          enabled: !cur.enabled, update_interval_hours: cur.update_interval_hours || 12
-        }));
-        toast((cur.enabled ? 'Disabled ' : 'Enabled ') + id);
-      } else if (act === 'rm') {
-        renderSubs(await api('DELETE', '/api/local-vpn/subscriptions/' + encodeURIComponent(id)));
-        toast('Removed ' + id);
-      }
-      refreshCurrent(false);
+      if (act === 'edit') { await openEditor(id); return; }
+      if (act === 'use') { renderSubs(await api('POST', '/api/local-vpn/subscriptions/select', { profile_id: id })); toast('Switched → ' + id); }
+      else if (act === 'sync') { renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', { profile_id: id })); toast('Synced ' + id); }
+      else if (act === 'toggle') {
+        const c = ((S.subs && S.subs.custom_subscriptions) || []).find((x) => x.id === id); if (!c) return;
+        renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', { id: c.id, name: c.name, url: c.url, enabled: !c.enabled, update_interval_hours: c.update_interval_hours || 12 }));
+        toast((c.enabled ? 'Disabled ' : 'Enabled ') + id);
+      } else if (act === 'rm') { renderSubs(await api('DELETE', '/api/local-vpn/subscriptions/' + encodeURIComponent(id))); toast('Removed ' + id); }
+      refresh(false);
     } catch (err) { toast(err.message); }
   });
-
-  $('form-add-sub').addEventListener('submit', async (e) => {
+  on('form-add-sub', 'submit', async (e) => {
     e.preventDefault();
     try {
-      const name = $('sub-name').value.trim();
-      const url = $('sub-url').value.trim();
-      const interval = parseInt($('sub-interval').value, 10) || 12;
-      renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', {
-        name, url, enabled: true, update_interval_hours: interval
-      }));
-      $('sub-name').value = '';
-      $('sub-url').value = '';
-      toast('Added subscription ' + name);
+      const name = $('sub-name').value.trim(), url = $('sub-url').value.trim(), iv = parseInt($('sub-interval').value, 10) || 12;
+      renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', { name, url, enabled: true, update_interval_hours: iv }));
+      $('sub-name').value = ''; $('sub-url').value = ''; toast('Added ' + name);
     } catch (err) { toast(err.message); }
   });
 
-  // Connections actions
-  $('conn-filter').addEventListener('input', renderConns);
-  $('btn-close-all-conns').addEventListener('click', async () => {
-    try {
-      await api('DELETE', '/api/local-vpn/connections');
-      toast('Closed all connections');
-      refreshCurrent(false);
-    } catch (e) { toast(e.message); }
+  // Connections
+  on('conn-view-seg', 'click', (e) => { const b = e.target.closest('button[data-cview]'); if (!b) return; S.cView = b.dataset.cview; document.querySelectorAll('#conn-view-seg button').forEach((x) => x.classList.toggle('active', x === b)); renderConns(); });
+  on('conn-filter', 'input', renderConns);
+  on('btn-conn-pause', 'click', () => { S.cPaused = !S.cPaused; $('btn-conn-pause').textContent = S.cPaused ? 'Resume' : 'Pause'; if (!S.cPaused) refresh(false); });
+  on('btn-close-all-conns', 'click', async () => { try { await api('DELETE', '/api/local-vpn/connections'); toast('Closed all connections'); refresh(false); } catch (e) { toast(e.message); } });
+  on('conn-tbody', 'click', async (e) => {
+    const cb = e.target.closest('button[data-close-conn]');
+    if (cb) { e.stopPropagation(); try { await api('DELETE', '/api/local-vpn/connections/' + encodeURIComponent(cb.dataset.closeConn)); toast('Closed'); refresh(false); } catch (err) { toast(err.message); } return; }
+    const det = e.target.closest('[data-detail-conn], tr[data-conn-id]');
+    if (det) { const id = det.dataset.detailConn || det.dataset.connId, src = det.dataset.csrc || S.cView; const f = (src === 'active' ? S.conns : S.closed).find((x) => x.id === id); if (f) openConnModal(f, src === 'active'); }
   });
-  $('conn-tbody').addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-close-conn]');
-    if (!b) return;
-    try {
-      await api('DELETE', '/api/local-vpn/connections/' + encodeURIComponent(b.dataset.closeConn));
-      toast('Connection closed');
-      refreshCurrent(false);
-    } catch (err) { toast(err.message); }
-  });
+  on('cm-close', 'click', () => $('conn-modal').classList.remove('show'));
+  on('cm-copy-host', 'click', () => { if (S.selConn) copyTxt(S.selConn.host || S.selConn.dst_ip || '', 'Host'); });
+  on('cm-kill', 'click', async () => { if (!S.selConn) return; try { await api('DELETE', '/api/local-vpn/connections/' + encodeURIComponent(S.selConn.id)); $('conn-modal').classList.remove('show'); toast('Closed'); refresh(false); } catch (e) { toast(e.message); } });
 
-  // Rules actions
-  $('active-rule-filter').addEventListener('input', renderRules);
-  $('form-add-rule').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const raw = $('rule-input').value.trim();
-    if (!raw) return;
-    const next = state.customRules.includes(raw) ? state.customRules.slice() : state.customRules.concat([raw]);
-    try {
-      await api('PUT', '/api/local-vpn/rules', { custom_rules: next });
-      $('rule-input').value = '';
-      toast('Rule added');
-      refreshCurrent(false);
-    } catch (err) { toast(err.message); }
+  // Rules & Providers
+  on('active-rule-filter', 'input', renderRules);
+  on('form-add-rule', 'submit', async (e) => {
+    e.preventDefault(); const raw = $('rule-input').value.trim(); if (!raw) return;
+    const next = S.cRules.includes(raw) ? S.cRules.slice() : S.cRules.concat([raw]);
+    try { await api('PUT', '/api/local-vpn/rules', { custom_rules: next }); $('rule-input').value = ''; toast('Rule added'); refresh(false); } catch (err) { toast(err.message); }
   });
-  $('custom-rules-list').addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-rm-rule-idx]');
-    if (!b) return;
+  on('custom-rules-list', 'click', async (e) => {
+    const b = e.target.closest('button[data-rm-rule-idx]'); if (!b) return;
     const idx = parseInt(b.dataset.rmRuleIdx, 10);
-    const next = state.customRules.filter((_, i) => i !== idx);
-    try {
-      await api('PUT', '/api/local-vpn/rules', { custom_rules: next });
-      toast('Rule removed');
-      refreshCurrent(false);
-    } catch (err) { toast(err.message); }
+    try { await api('PUT', '/api/local-vpn/rules', { custom_rules: S.cRules.filter((_, i) => i !== idx) }); toast('Rule removed'); refresh(false); } catch (err) { toast(err.message); }
   });
+  on('btn-rp-refresh-all', 'click', async () => { const b = $('btn-rp-refresh-all'); b.disabled = true; try { await api('POST', '/api/local-vpn/providers/refresh', {}); toast('Updated all rule providers'); refresh(false); } catch (e) { toast(e.message); } finally { b.disabled = false; } });
+  on('rp-tbody', 'click', async (e) => { const b = e.target.closest('button[data-rp-refresh]'); if (!b) return; b.disabled = true; try { await api('POST', '/api/local-vpn/providers/refresh', { name: b.dataset.rpRefresh }); toast('Refreshed ' + b.dataset.rpRefresh); refresh(false); } catch (err) { toast(err.message); } finally { b.disabled = false; } });
 
-  refreshCurrent(true);
-  state.pollTimer = setInterval(() => {
-    if (!document.hidden && !$('auth-modal').classList.contains('show')) {
-      refreshCurrent(false);
+  // Logs
+  on('log-level', 'change', () => pollLogs(true).catch((e) => toast(e.message)));
+  on('log-filter', 'input', renderLogs);
+  on('btn-log-pause', 'click', () => { S.logPaused = !S.logPaused; $('btn-log-pause').textContent = S.logPaused ? 'Resume' : 'Pause'; if (!S.logPaused) pollLogs(false).catch(() => {}); });
+  on('btn-log-clear', 'click', async () => { try { await api('POST', '/api/local-vpn/logs/clear', {}); S.logs = []; S.logSeq = 0; S.logDropped = 0; $('log-dropped-note').style.display = 'none'; renderLogs(); toast('Logs cleared'); } catch (e) { toast(e.message); } });
+  on('btn-log-copy', 'click', () => copyTxt(filtLogs().map((e) => fmtTs(e.ts_ms) + ' [' + e.level + '] ' + e.payload).join('\n') || '(no logs)', 'Logs'));
+
+  // Settings & Maintenance
+  on('tab-settings', 'input', () => { S.dirty = true; });
+  on('tab-settings', 'change', () => { S.dirty = true; });
+  on('btn-settings-reset', 'click', () => { S.dirty = false; hydrateSettings(S.status); toast('Settings reloaded'); });
+  async function saveSet(patch, lbl) {
+    try {
+      const r = await api('POST', '/api/local-vpn/settings', patch);
+      S.dirty = false;
+      syncRb((r && r.status) || r, r && r.pending_apply_id, r && r.rollback_expires_at_ms);
+      toast(lbl + ((r && r.pending_apply_id) ? ' — confirm within 60s' : ''));
+      refresh(true);
+    } catch (e) { toast(e.message || 'Save failed'); }
+  }
+  on('btn-save-core', 'click', () => {
+    const port = parseInt($('set-port').value, 10);
+    const p = { allow_lan: $('set-allow-lan').checked, cn_bypass: $('set-cn-bypass').checked, adblock_enabled: $('set-adblock').checked, ipv6_policy: $('set-ipv6').value, unified_delay: $('set-unified-delay').checked, tcp_concurrent: $('set-tcp-concurrent').checked, log_level: $('set-log-level').value };
+    if (port >= 1024 && port <= 65535) p.listen_port = port;
+    saveSet(p, 'Core settings saved');
+  });
+  on('set-dns-fb-mode', 'change', syncDnsFbUi);
+  on('btn-save-dns', 'click', () => {
+    const p = { dns_enhanced_mode: $('set-dns-mode').value, use_rollback: true };
+    const ns = splitL($('set-dns-ns').value);
+    if (ns.length) p.dns_nameservers = ns;
+    else if (S.dnsBase.ns !== null) p.dns_nameservers = ['__inherit__'];
+
+    const fbMode = $('set-dns-fb-mode').value;
+    if (fbMode === 'inherit') {
+      if (S.dnsBase.fb !== null) p.dns_fallback = ['__inherit__'];
+    } else if (fbMode === 'disabled') {
+      p.dns_fallback = [];
+    } else {
+      const fb = splitL($('set-dns-fb').value);
+      if (!fb.length) { toast('Enter at least one custom fallback DNS server, or select Inherit / Disabled'); return; }
+      p.dns_fallback = fb;
     }
-  }, 4000);
+
+    const flt = splitL($('set-dns-filter').value);
+    if (flt.length) p.dns_fake_ip_filter = flt;
+    else if (S.dnsBase.flt !== null) p.dns_fake_ip_filter = ['__inherit__'];
+
+    saveSet(p, 'DNS settings applied');
+  });
+  on('btn-save-router', 'click', () => saveSet({
+    router_lan_interfaces: splitL($('set-lan-ifaces').value),
+    router_device_policy: $('set-dev-policy').value,
+    router_device_macs: splitL($('set-dev-macs').value),
+    router_device_cidrs: splitL($('set-dev-cidrs').value),
+    router_dns_hijack: $('set-dns-hijack').checked,
+    use_rollback: true
+  }, 'Firewall policy applied'));
+
+  async function maint(ep, lbl, b) {
+    b.disabled = true; const mr = $('maint-result'); mr.style.color = 'var(--mu)'; mr.textContent = lbl + '...';
+    try {
+      const r = await api('POST', ep, {});
+      const m = lbl + ': ' + (r.status || (r.ok ? 'ok' : 'failed')) + (r.detail ? ' — ' + r.detail : '');
+      mr.textContent = m; mr.style.color = r.ok ? 'var(--gn)' : 'var(--or)'; toast(m); refresh(false);
+    } catch (e) { mr.textContent = e.message || (lbl + ' failed'); mr.style.color = 'var(--rd)'; toast(e.message); }
+    finally { b.disabled = false; }
+  }
+  on('btn-flush-fakeip', 'click', () => maint('/api/local-vpn/maintenance/flush-fakeip', 'Flush Fake-IP', $('btn-flush-fakeip')));
+  on('btn-update-geodata', 'click', () => maint('/api/local-vpn/maintenance/update-geodata', 'Update GeoData', $('btn-update-geodata')));
+  on('btn-restart-core', 'click', () => maint('/api/local-vpn/maintenance/restart-core', 'Restart Core', $('btn-restart-core')));
+
+  for (const id of ['profile-modal', 'conn-modal']) on(id, 'click', (e) => { if (e.target === $(id)) $(id).classList.remove('show'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('profile-modal').classList.remove('show'); $('conn-modal').classList.remove('show'); } });
+
+  refresh(true);
+  setInterval(() => { if (!document.hidden && !$('auth-modal').classList.contains('show')) refresh(false); }, 3000);
+  setInterval(() => { if (S.pendingId != null) updateBanner(); }, 1000);
 })();
 </script>
 </body>

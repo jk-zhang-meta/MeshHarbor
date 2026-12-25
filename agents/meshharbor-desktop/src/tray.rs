@@ -4525,6 +4525,7 @@ const VPN_PROBE_ACTIVE_ITEM_ID: &str = "tray_vpn_probe_active";
 const VPN_STOP_ITEM_ID: &str = "tray_vpn_stop";
 const VPN_OPEN_ITEM_ID: &str = "tray_vpn_open";
 const VPN_PRIMARY_GROUP_NAME: &str = "🚀 节点选择";
+const VPN_GLOBAL_GROUP_NAME: &str = "GLOBAL";
 const VPN_TRAY_MAX_GROUPS: usize = 64;
 const VPN_TRAY_MAX_MEMBERS_PER_GROUP: usize = 600;
 const VPN_TRAY_BUCKET_THRESHOLD: usize = 30;
@@ -4707,6 +4708,7 @@ struct VpnConfirmedSnapshot {
     system_proxy_enabled: bool,
     active_target: Option<String>,
     groups: Vec<VpnSelectableGroupSnapshot>,
+    groups_stale: bool,
     profiles: VpnProfilesSnapshot,
     unsupported: bool,
 }
@@ -4740,16 +4742,21 @@ impl VpnConfirmedSnapshot {
                 None
             };
         let groups = extract_selectable_vpn_groups(&status.groups);
-        let preferred_group = groups
-            .iter()
-            .find(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
-            .or_else(|| groups.first());
-        let active_target = status
-            .active_paths
-            .first()
-            .map(|p| p.target.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| preferred_group.and_then(|g| g.selected.clone()));
+        let preferred_group = primary_vpn_group_for_mode(&route_mode, &groups);
+        let active_target = if route_mode == "direct" {
+            Some("Direct".to_string())
+        } else if route_mode == "global" {
+            // In Global mode, ONLY the real "GLOBAL" selector determines the active target;
+            // never fall back to Rule-mode active_paths when GLOBAL is unavailable.
+            preferred_group.and_then(|g| g.selected.clone())
+        } else {
+            status
+                .active_paths
+                .first()
+                .map(|p| p.target.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| preferred_group.and_then(|g| g.selected.clone()))
+        };
         let profiles = match subs_view {
             Some(view) => VpnProfilesSnapshot::from_view(view),
             None => prev_profiles
@@ -4765,6 +4772,7 @@ impl VpnConfirmedSnapshot {
             route_mode,
             active_target,
             groups,
+            groups_stale: status.groups_stale,
             profiles,
             unsupported,
         }
@@ -4780,10 +4788,16 @@ impl VpnConfirmedSnapshot {
     }
 
     fn active_group(&self) -> Option<&VpnSelectableGroupSnapshot> {
-        self.groups
-            .iter()
-            .find(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
-            .or_else(|| self.groups.first())
+        primary_vpn_group_for_mode(&self.route_mode, &self.groups)
+    }
+
+    fn set_route_mode(&mut self, mode: &str) {
+        self.route_mode = normalize_vpn_route_mode(mode).to_string();
+        self.active_target = if self.route_mode == "direct" {
+            Some("Direct".to_string())
+        } else {
+            self.active_group().and_then(|g| g.selected.clone())
+        };
     }
 
     fn active_group_name(&self) -> Option<&str> {
@@ -4970,6 +4984,9 @@ struct VpnMenuModel {
     route_mode: String,
     group_sub_text: String,
     group_sub_enabled: bool,
+    groups_stale: bool,
+    group_selection_enabled: bool,
+    empty_groups_text: String,
     groups: Vec<VpnGroupSubmenuModel>,
     open_all_enabled: bool,
     profiles_sub_enabled: bool,
@@ -5125,6 +5142,46 @@ fn is_manual_selector_group(group: &serde_json::Value) -> bool {
     }
 }
 
+const fn vpn_global_group_unavailable(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Global group unavailable",
+        Lang::ZhCn => "全局策略组不可用",
+    }
+}
+
+fn vpn_proxy_groups_stale_submenu(lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{} (Stale)", tray_i18n::vpn_proxy_groups_submenu(lang)),
+        Lang::ZhCn => format!("{}（已过期）", tray_i18n::vpn_proxy_groups_submenu(lang)),
+    }
+}
+
+fn vpn_status_with_stale(lang: Lang, base: String) -> String {
+    match lang {
+        Lang::En => format!("{base} · Stale"),
+        Lang::ZhCn => format!("{base} · 状态过期"),
+    }
+}
+
+fn primary_vpn_group_for_mode<'a>(
+    route_mode: &str,
+    groups: &'a [VpnSelectableGroupSnapshot],
+) -> Option<&'a VpnSelectableGroupSnapshot> {
+    if route_mode == "direct" {
+        return None;
+    }
+    if route_mode == "global" {
+        // In Global mode, ONLY the real "GLOBAL" selector is valid;
+        // never silently substitute a Rule-mode selector such as "🚀 节点选择".
+        return groups.iter().find(|g| g.raw_name == VPN_GLOBAL_GROUP_NAME);
+    }
+    groups
+        .iter()
+        .find(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
+        .or_else(|| groups.iter().find(|g| g.raw_name != VPN_GLOBAL_GROUP_NAME))
+        .or_else(|| groups.first())
+}
+
 /// Extract ALL selectable policy groups in exact daemon order (removing the old
 /// 1-group / 12-member caps), retaining live `rtt_ms` per member and stable order.
 fn extract_selectable_vpn_groups(groups_val: &serde_json::Value) -> Vec<VpnSelectableGroupSnapshot> {
@@ -5139,15 +5196,17 @@ fn extract_selectable_vpn_groups(groups_val: &serde_json::Value) -> Vec<VpnSelec
     let mut out = Vec::new();
 
     for g in arr {
-        if out.len() >= VPN_TRAY_MAX_GROUPS {
-            break;
-        }
         if !is_manual_selector_group(g) {
             continue;
         }
         let Some(raw_name) = g.get("name").and_then(|v| v.as_str()).map(str::trim) else {
             continue;
         };
+        let is_priority =
+            raw_name == VPN_GLOBAL_GROUP_NAME || raw_name == VPN_PRIMARY_GROUP_NAME;
+        if out.len() >= VPN_TRAY_MAX_GROUPS && !is_priority {
+            continue;
+        }
         if raw_name.is_empty() || !seen_groups.insert(raw_name.to_string()) {
             continue;
         }
@@ -5193,6 +5252,16 @@ fn extract_selectable_vpn_groups(groups_val: &serde_json::Value) -> Vec<VpnSelec
         }
         if members.is_empty() {
             continue;
+        }
+        if out.len() >= VPN_TRAY_MAX_GROUPS {
+            if let Some(evict_pos) = out.iter().rposition(|existing: &VpnSelectableGroupSnapshot| {
+                existing.raw_name != VPN_GLOBAL_GROUP_NAME
+                    && existing.raw_name != VPN_PRIMARY_GROUP_NAME
+            }) {
+                out.remove(evict_pos);
+            } else {
+                continue;
+            }
         }
         out.push(VpnSelectableGroupSnapshot {
             raw_name: raw_name.to_string(),
@@ -5321,6 +5390,9 @@ fn build_vpn_menu_model(
             route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
+            groups_stale: false,
+            group_selection_enabled: false,
+            empty_groups_text: tray_i18n::vpn_no_nodes(lang).to_string(),
             groups: Vec::new(),
             open_all_enabled: false,
             profiles_sub_enabled: false,
@@ -5344,6 +5416,9 @@ fn build_vpn_menu_model(
             route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
+            groups_stale: false,
+            group_selection_enabled: false,
+            empty_groups_text: tray_i18n::vpn_no_nodes(lang).to_string(),
             groups: Vec::new(),
             open_all_enabled: false,
             profiles_sub_enabled: false,
@@ -5377,6 +5452,9 @@ fn build_vpn_menu_model(
             route_mode: "rule".to_string(),
             group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
+            groups_stale: false,
+            group_selection_enabled: false,
+            empty_groups_text: tray_i18n::vpn_no_nodes(lang).to_string(),
             groups: Vec::new(),
             open_all_enabled: true,
             profiles_sub_enabled: false,
@@ -5397,18 +5475,26 @@ fn build_vpn_menu_model(
         );
         tray_i18n::vpn_status_error(lang, &summary)
     } else if snap.enabled {
-        let target = snap
-            .active_target
-            .as_deref()
-            .map(|t| sanitize_tray_label(t, 28))
-            .filter(|s| !s.is_empty());
-        tray_i18n::vpn_status_on(
+        let target = if snap.route_mode == "direct" {
+            None
+        } else {
+            snap.active_target
+                .as_deref()
+                .map(|t| sanitize_tray_label(t, 28))
+                .filter(|s| !s.is_empty())
+        };
+        let base = tray_i18n::vpn_status_on(
             lang,
             &snap.gateway_mode,
             snap.system_proxy_enabled,
             &snap.route_mode,
             target.as_deref(),
-        )
+        );
+        if snap.groups_stale {
+            vpn_status_with_stale(lang, base)
+        } else {
+            base
+        }
     } else if let Some(ref cfg_err) = snap.configured_failed_error {
         if cfg_err.is_empty() {
             tray_i18n::vpn_status_start_failed(lang).to_string()
@@ -5424,9 +5510,32 @@ fn build_vpn_menu_model(
     };
 
     let controls_enabled = !write_in_flight;
-    let groups: Vec<VpnGroupSubmenuModel> = snap
-        .groups
-        .iter()
+    let group_selection_enabled = controls_enabled && !snap.groups_stale;
+    let mut ordered_groups: Vec<&VpnSelectableGroupSnapshot> = if snap.route_mode == "global" {
+        // In Global mode, ONLY expose the real "GLOBAL" selector; when GLOBAL is
+        // unavailable, leave groups empty (showing disabled "Global group unavailable")
+        // rather than substituting Rule-mode groups.
+        snap.groups
+            .iter()
+            .filter(|g| g.raw_name == VPN_GLOBAL_GROUP_NAME)
+            .collect()
+    } else {
+        snap.groups
+            .iter()
+            .filter(|g| g.raw_name != VPN_GLOBAL_GROUP_NAME)
+            .collect()
+    };
+    if snap.route_mode == "rule"
+        && let Some(pos) = ordered_groups
+            .iter()
+            .position(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
+    {
+        let g = ordered_groups.remove(pos);
+        ordered_groups.insert(0, g);
+    }
+
+    let groups: Vec<VpnGroupSubmenuModel> = ordered_groups
+        .into_iter()
         .map(|g| {
             let display_title = format_vpn_group_title(&g.raw_name, g.selected.as_deref());
             let members: Vec<VpnGroupMemberModel> = g
@@ -5464,6 +5573,17 @@ fn build_vpn_menu_model(
         })
         .collect();
 
+    let group_sub_text = if snap.groups_stale {
+        vpn_proxy_groups_stale_submenu(lang)
+    } else {
+        tray_i18n::vpn_proxy_groups_submenu(lang).to_string()
+    };
+    let empty_groups_text = if snap.route_mode == "global" && groups.is_empty() {
+        vpn_global_group_unavailable(lang).to_string()
+    } else {
+        tray_i18n::vpn_no_nodes(lang).to_string()
+    };
+
     VpnMenuModel {
         lang,
         lang_gen,
@@ -5472,14 +5592,17 @@ fn build_vpn_menu_model(
         sysproxy_checked: snap.system_proxy_enabled,
         tun_checked: snap.tun_enabled(),
         route_mode: snap.route_mode.clone(),
-        group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
+        group_sub_text,
         group_sub_enabled: true,
+        groups_stale: snap.groups_stale,
+        group_selection_enabled,
+        empty_groups_text,
         groups,
         open_all_enabled: true,
         profiles_sub_enabled: true,
         profiles,
         profile_refresh_enabled: controls_enabled,
-        probe_active_enabled: controls_enabled && snap.active_group_name().is_some(),
+        probe_active_enabled: group_selection_enabled && snap.active_group_name().is_some(),
         stop_enabled: controls_enabled && snap.enabled,
         open_enabled: true,
     }
@@ -5747,18 +5870,22 @@ fn apply_vpn_menu_model<R: Runtime>(
             || lang_changed
             || prev.is_none_or(|p| {
                 p.groups != model.groups
-                    || p.controls_enabled != model.controls_enabled
+                    || p.group_selection_enabled != model.group_selection_enabled
+                    || p.empty_groups_text != model.empty_groups_text
                     || p.open_all_enabled != model.open_all_enabled
             });
         if group_state_changed {
             for (cached_grp, grp_model) in group_cache.groups.iter().zip(model.groups.iter()) {
                 all_ok &= cached_grp.submenu.set_text(&grp_model.display_title).is_ok();
-                all_ok &= cached_grp.submenu.set_enabled(model.controls_enabled).is_ok();
+                all_ok &= cached_grp
+                    .submenu
+                    .set_enabled(model.group_selection_enabled)
+                    .is_ok();
                 match &grp_model.layout {
                     VpnGroupMembersLayout::Flat(members) => {
                         for (chk, m) in cached_grp.member_items.iter().zip(members.iter()) {
                             all_ok &= chk.set_text(&m.display_label).is_ok();
-                            all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
+                            all_ok &= chk.set_enabled(model.group_selection_enabled).is_ok();
                             all_ok &= chk.set_checked(m.is_selected).is_ok();
                         }
                     }
@@ -5767,7 +5894,7 @@ fn apply_vpn_menu_model<R: Runtime>(
                             cached_grp.bucket_submenus.iter().zip(buckets.iter())
                         {
                             all_ok &= b_sub.set_text(&bucket.label).is_ok();
-                            all_ok &= b_sub.set_enabled(model.controls_enabled).is_ok();
+                            all_ok &= b_sub.set_enabled(model.group_selection_enabled).is_ok();
                         }
                         for (chk, m) in cached_grp
                             .member_items
@@ -5775,16 +5902,18 @@ fn apply_vpn_menu_model<R: Runtime>(
                             .zip(buckets.iter().flat_map(|b| b.members.iter()))
                         {
                             all_ok &= chk.set_text(&m.display_label).is_ok();
-                            all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
+                            all_ok &= chk.set_enabled(model.group_selection_enabled).is_ok();
                             all_ok &= chk.set_checked(m.is_selected).is_ok();
                         }
                     }
                 }
             }
             if let Some(ref empty) = group_cache.empty_item
-                && (force || lang_changed)
+                && (force
+                    || lang_changed
+                    || prev.is_none_or(|p| p.empty_groups_text != model.empty_groups_text))
             {
-                all_ok &= empty.set_text(tray_i18n::vpn_no_nodes(model.lang)).is_ok();
+                all_ok &= empty.set_text(&model.empty_groups_text).is_ok();
             }
             if let Some(ref all_item) = group_cache.all_item {
                 if force || lang_changed {
@@ -5823,7 +5952,7 @@ fn apply_vpn_menu_model<R: Runtime>(
                     app,
                     &gsub_id,
                     &grp_model.display_title,
-                    model.controls_enabled,
+                    model.group_selection_enabled,
                 ) else {
                     all_ok = false;
                     continue;
@@ -5839,7 +5968,7 @@ fn apply_vpn_menu_model<R: Runtime>(
                                 app,
                                 &item_id,
                                 &m.display_label,
-                                model.controls_enabled,
+                                model.group_selection_enabled,
                                 m.is_selected,
                                 None::<&str>,
                             ) {
@@ -5873,7 +6002,7 @@ fn apply_vpn_menu_model<R: Runtime>(
                                 app,
                                 &bsub_id,
                                 &bucket.label,
-                                model.controls_enabled,
+                                model.group_selection_enabled,
                             ) else {
                                 all_ok = false;
                                 continue;
@@ -5885,7 +6014,7 @@ fn apply_vpn_menu_model<R: Runtime>(
                                     app,
                                     &item_id,
                                     &m.display_label,
-                                    model.controls_enabled,
+                                    model.group_selection_enabled,
                                     m.is_selected,
                                     None::<&str>,
                                 ) {
@@ -5932,7 +6061,7 @@ fn apply_vpn_menu_model<R: Runtime>(
             match MenuItem::with_id(
                 app,
                 "tray_vpn_grp:empty",
-                tray_i18n::vpn_no_nodes(model.lang),
+                &model.empty_groups_text,
                 false,
                 None::<&str>,
             ) {
@@ -6163,6 +6292,12 @@ fn prepare_vpn_group_member_op(
         return None;
     }
     let cur = st.last_confirmed.as_ref()?;
+    if cur.groups_stale {
+        return None;
+    }
+    if cur.route_mode == "global" && slot.raw_group != VPN_GLOBAL_GROUP_NAME {
+        return None;
+    }
     if cur.selected_member_for(&slot.raw_group) == Some(slot.raw_member.as_str()) {
         return None;
     }
@@ -6205,6 +6340,9 @@ fn prepare_vpn_profile_refresh_op(st: &VpnTrayState) -> Option<VpnTrayWriteOp> {
 
 fn prepare_vpn_probe_active_op(st: &VpnTrayState) -> Option<VpnTrayWriteOp> {
     let cur = st.last_confirmed.as_ref()?;
+    if cur.groups_stale {
+        return None;
+    }
     let group = cur.active_group_name()?.to_string();
     Some(VpnTrayWriteOp::ProbeGroup { group })
 }
@@ -6398,7 +6536,7 @@ fn dispatch_vpn_tray_write<R: Runtime>(
                 Ok(VpnTrayWriteOutcome::ModeSet(res)) => {
                     if res.ok || res.error.is_none() {
                         if let Some(ref mut snap) = st.last_confirmed {
-                            snap.route_mode = normalize_vpn_route_mode(&res.mode).to_string();
+                            snap.set_route_mode(&res.mode);
                         }
                         st.vpn_error = None;
                         st.skip_next_poll = true;
@@ -7264,5 +7402,216 @@ mod vpn_tray_tests {
         assert_eq!(tray_retry_backoff(0), std::time::Duration::from_secs(2));
         assert_eq!(tray_retry_backoff(1), std::time::Duration::from_secs(4));
         assert_eq!(tray_retry_backoff(99), std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn route_mode_prioritizes_global_in_global_mode_hides_in_rule_and_displays_direct_in_direct() {
+        let base_groups = serde_json::json!({
+            "groups": [
+                {
+                    "name": "OpenAI",
+                    "type": "select",
+                    "selected": "US-01",
+                    "members": [{ "name": "US-01" }]
+                },
+                {
+                    "name": "🚀 节点选择",
+                    "type": "select",
+                    "selected": "HK-01",
+                    "members": [{ "name": "HK-01" }, { "name": "JP-01" }]
+                },
+                {
+                    "name": "GLOBAL",
+                    "type": "select",
+                    "selected": "JP-01",
+                    "members": [{ "name": "HK-01" }, { "name": "JP-01" }, { "name": "DIRECT" }]
+                }
+            ]
+        });
+
+        // Rule mode: hide GLOBAL, prioritize 🚀 节点选择
+        let rule_status = meshharbor_localapi::LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            system_proxy_enabled: true,
+            groups: base_groups.clone(),
+            ..Default::default()
+        };
+        let snap_rule = VpnConfirmedSnapshot::from_status(&rule_status, 1);
+        assert_eq!(snap_rule.active_group_name(), Some("🚀 节点选择"));
+        let model_rule =
+            build_vpn_menu_model(true, false, false, Some(&snap_rule), None, Lang::En, 1);
+        assert_eq!(model_rule.status_text, "VPN: System Proxy · Rule · HK-01");
+        assert!(
+            model_rule.groups.iter().all(|g| g.raw_name != "GLOBAL"),
+            "Rule mode must hide GLOBAL group"
+        );
+        assert_eq!(model_rule.groups[0].raw_name, "🚀 节点选择");
+
+        // Global mode: pin GLOBAL first and use GLOBAL's selected target
+        let mut global_status = rule_status.clone();
+        global_status.route_mode = "global".into();
+        let snap_global = VpnConfirmedSnapshot::from_status(&global_status, 1);
+        assert_eq!(snap_global.active_group_name(), Some("GLOBAL"));
+        let model_global =
+            build_vpn_menu_model(true, false, false, Some(&snap_global), None, Lang::En, 1);
+        assert_eq!(model_global.status_text, "VPN: System Proxy · Global · JP-01");
+        assert_eq!(model_global.groups[0].raw_name, "GLOBAL");
+
+        // Direct mode: display Direct without stale proxy target and hide GLOBAL
+        let mut direct_status = rule_status;
+        direct_status.route_mode = "direct".into();
+        let snap_direct = VpnConfirmedSnapshot::from_status(&direct_status, 1);
+        assert_eq!(snap_direct.active_group_name(), None);
+        assert_eq!(snap_direct.active_target.as_deref(), Some("Direct"));
+        let model_direct =
+            build_vpn_menu_model(true, false, false, Some(&snap_direct), None, Lang::En, 1);
+        assert_eq!(model_direct.status_text, "VPN: System Proxy · Direct");
+        assert!(!model_direct.probe_active_enabled);
+        assert!(model_direct.groups.iter().all(|g| g.raw_name != "GLOBAL"));
+    }
+
+    #[test]
+    fn global_mode_without_global_group_returns_unavailable_without_rule_fallback() {
+        let rule_only_groups = serde_json::json!({
+            "groups": [
+                {
+                    "name": "🚀 节点选择",
+                    "type": "select",
+                    "selected": "HK-01",
+                    "members": [{ "name": "HK-01" }, { "name": "JP-01" }]
+                },
+                {
+                    "name": "OpenAI",
+                    "type": "select",
+                    "selected": "US-01",
+                    "members": [{ "name": "US-01" }]
+                }
+            ]
+        });
+
+        let status = meshharbor_localapi::LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "global".into(),
+            system_proxy_enabled: true,
+            active_paths: vec![meshharbor_localapi::LocalVpnActivePath {
+                target: "HK-01".into(),
+                ..Default::default()
+            }],
+            groups: rule_only_groups,
+            ..Default::default()
+        };
+
+        let snap = VpnConfirmedSnapshot::from_status(&status, 1);
+        assert_eq!(
+            snap.active_group(),
+            None,
+            "Global mode must NEVER substitute 🚀 节点选择 when GLOBAL is unavailable"
+        );
+        assert_eq!(snap.active_group_name(), None);
+        assert_eq!(snap.active_target, None);
+
+        let model_en = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::En, 1);
+        assert!(
+            model_en.groups.is_empty(),
+            "Global mode without GLOBAL must not expose Rule-mode groups"
+        );
+        assert_eq!(model_en.empty_groups_text, "Global group unavailable");
+        assert!(!model_en.probe_active_enabled);
+        assert_eq!(model_en.status_text, "VPN: System Proxy · Global");
+
+        let model_zh = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::ZhCn, 2);
+        assert_eq!(model_zh.empty_groups_text, "全局策略组不可用");
+
+        // Defense-in-depth: clicking a stale Rule group slot or probing while in global mode is rejected.
+        let mut st = VpnTrayState {
+            group_gen: 7,
+            last_confirmed: Some(snap),
+            ..Default::default()
+        };
+        let rule_slot = format_vpn_group_member_id(7, 0);
+        st.group_slots.insert(
+            rule_slot.clone(),
+            VpnGroupSlotEntry {
+                auth_epoch: 1,
+                group_gen: 7,
+                raw_group: "🚀 节点选择".into(),
+                raw_member: "JP-01".into(),
+            },
+        );
+        assert_eq!(prepare_vpn_probe_active_op(&st), None);
+        assert_eq!(prepare_vpn_group_member_op(&st, 1, &rule_slot), None);
+    }
+
+    #[test]
+    fn groups_stale_disables_proxy_member_selection_and_indicates_stale_status() {
+        let status = meshharbor_localapi::LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            system_proxy_enabled: true,
+            groups_stale: true,
+            groups: serde_json::json!({
+                "groups": [
+                    {
+                        "name": "🚀 节点选择",
+                        "type": "select",
+                        "selected": "HK-01",
+                        "members": [{ "name": "HK-01" }, { "name": "JP-01" }]
+                    }
+                ]
+            }),
+            ..Default::default()
+        };
+
+        let snap = VpnConfirmedSnapshot::from_status(&status, 1);
+        assert!(snap.groups_stale);
+
+        let model_en = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::En, 1);
+        assert!(model_en.groups_stale);
+        assert!(model_en.controls_enabled);
+        assert!(
+            !model_en.group_selection_enabled,
+            "groups_stale=true must disable proxy member selection items"
+        );
+        assert!(
+            !model_en.probe_active_enabled,
+            "groups_stale=true must disable active-group probe action"
+        );
+        assert!(
+            model_en.group_sub_text.contains("Stale"),
+            "Proxy Groups submenu must indicate stale status: {}",
+            model_en.group_sub_text
+        );
+        assert!(
+            model_en.status_text.contains("Stale"),
+            "Status row must indicate stale status: {}",
+            model_en.status_text
+        );
+
+        let model_zh = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::ZhCn, 2);
+        assert!(model_zh.group_sub_text.contains("已过期"));
+        assert!(model_zh.status_text.contains("过期"));
+
+        // Even if a click event races menu disabling, prepare_* rejects mutations on stale groups.
+        let mut st = VpnTrayState {
+            group_gen: 11,
+            last_confirmed: Some(snap),
+            ..Default::default()
+        };
+        let slot_jp = format_vpn_group_member_id(11, 1);
+        st.group_slots.insert(
+            slot_jp.clone(),
+            VpnGroupSlotEntry {
+                auth_epoch: 1,
+                group_gen: 11,
+                raw_group: "🚀 节点选择".into(),
+                raw_member: "JP-01".into(),
+            },
+        );
+        assert_eq!(prepare_vpn_group_member_op(&st, 1, &slot_jp), None);
+        assert_eq!(prepare_vpn_probe_active_op(&st), None);
     }
 }

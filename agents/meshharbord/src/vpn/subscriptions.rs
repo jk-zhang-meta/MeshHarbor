@@ -2417,6 +2417,15 @@ impl SubscriptionResolver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if target
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID))
+        {
+            bail!(
+                "profile ID {:?} is reserved for global overrides and cannot be synced as a subscription",
+                super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+            );
+        }
 
         let (due_server, due_custom_ids) = if only_due && target.is_none() {
             self.due_refresh_targets(now_ms)
@@ -2641,6 +2650,12 @@ impl SubscriptionResolver {
                 if id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
                     bail!("cannot overwrite managed `auto` profile as local YAML");
                 }
+                if id.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID) {
+                    bail!(
+                        "profile ID {:?} is reserved for global overrides",
+                        super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                    );
+                }
                 if id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     bail!("invalid profile ID {id:?}");
                 }
@@ -2739,6 +2754,15 @@ impl SubscriptionResolver {
     }
 
     pub(crate) fn select_local_active_id(&mut self, raw_profile_id: &str) -> Result<()> {
+        if raw_profile_id
+            .trim()
+            .eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+        {
+            bail!(
+                "profile ID {:?} is reserved for global overrides and cannot be selected",
+                super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+            );
+        }
         let target = normalize_active_id(Some(raw_profile_id));
         if target != AUTO_PROFILE_ID {
             let meta = self
@@ -2776,6 +2800,12 @@ impl SubscriptionResolver {
     }
 
     pub(crate) fn custom_profile_needs_initial_fetch(&self, id: &str) -> Result<Option<(String, String)>> {
+        if id.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID) {
+            bail!(
+                "profile ID {:?} is reserved for global overrides and cannot be selected",
+                super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+            );
+        }
         if id == AUTO_PROFILE_ID {
             return Ok(None);
         }
@@ -2830,6 +2860,12 @@ impl SubscriptionResolver {
             .map(|id| {
                 if id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
                     bail!("subscription ID {AUTO_PROFILE_ID:?} is reserved for the assigned subscription");
+                }
+                if id.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID) {
+                    bail!(
+                        "subscription ID {:?} is reserved for global overrides",
+                        super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                    );
                 }
                 if id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     bail!("invalid subscription ID {id:?}");
@@ -3663,6 +3699,15 @@ impl SubscriptionResolver {
     /// Switch the active subscription profile (`auto` or an enabled custom profile),
     /// persisting to the server (`PUT /api/agent/self/vpn/subscriptions`) and local cache.
     pub async fn select_profile(&mut self, raw_profile_id: &str) -> Result<bool> {
+        if raw_profile_id
+            .trim()
+            .eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+        {
+            bail!(
+                "profile ID {:?} is reserved for global overrides and cannot be selected",
+                super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+            );
+        }
         let target = normalize_active_id(Some(raw_profile_id));
         if target != AUTO_PROFILE_ID {
             let meta = self
@@ -3732,6 +3777,12 @@ impl SubscriptionResolver {
             .map(|id| {
                 if id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
                     bail!("subscription ID {AUTO_PROFILE_ID:?} is reserved for the assigned subscription");
+                }
+                if id.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID) {
+                    bail!(
+                        "subscription ID {:?} is reserved for global overrides",
+                        super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                    );
                 }
                 if id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     bail!("invalid subscription ID {id:?}");
@@ -3883,6 +3934,12 @@ impl SubscriptionResolver {
         }
         if target.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
             bail!("cannot remove the assigned MeshHarbor VPN subscription (`auto`)");
+        }
+        if target.eq_ignore_ascii_case(super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID) {
+            bail!(
+                "profile ID {:?} is reserved for global overrides and cannot be removed as a subscription",
+                super::profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+            );
         }
         let pos = self
             .index

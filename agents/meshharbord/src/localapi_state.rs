@@ -6077,6 +6077,57 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn vpn_flush_fakeip(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnActionResult(tunnel_core::localapi::LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("Smart VPN runtime is not available on this daemon".into()),
+                core_restarted: false,
+            });
+        };
+        Response::VpnActionResult(vpn.local_flush_fakeip().await)
+    }
+
+    async fn vpn_update_geodata(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnActionResult(tunnel_core::localapi::LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("Smart VPN runtime is not available on this daemon".into()),
+                core_restarted: false,
+            });
+        };
+        let res = vpn.local_update_geodata().await;
+        if res.ok {
+            self.bump_vpn();
+        }
+        Response::VpnActionResult(res)
+    }
+
+    async fn vpn_restart_core(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnActionResult(tunnel_core::localapi::LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("Smart VPN runtime is not available on this daemon".into()),
+                core_restarted: false,
+            });
+        };
+        let res = vpn.local_restart_core().await;
+        self.bump_vpn();
+        Response::VpnActionResult(res)
+    }
+
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
         if self.is_macos_delegated_mode() {
             return Err(EventSubscribeError::Unsupported(
@@ -6711,6 +6762,28 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
     st.tcp_concurrent.hash(&mut h);
     st.log_level.hash(&mut h);
     st.keep_core_running.hash(&mut h);
+    st.groups_source.hash(&mut h);
+    st.groups_stale.hash(&mut h);
+    st.groups_profile_id.hash(&mut h);
+    st.groups_revision.hash(&mut h);
+    st.system_proxy_guard.hash(&mut h);
+    st.system_proxy_guard_interval_secs.hash(&mut h);
+    st.dns_nameservers.hash(&mut h);
+    st.dns_fallback.hash(&mut h);
+    st.dns_fake_ip_filter.hash(&mut h);
+    st.router_lan_interfaces.hash(&mut h);
+    st.router_device_policy.hash(&mut h);
+    st.router_device_macs.hash(&mut h);
+    st.router_device_cidrs.hash(&mut h);
+    st.router_dns_hijack.hash(&mut h);
+    st.firewall_backend.hash(&mut h);
+    st.udp_tproxy_healthy.hash(&mut h);
+    st.dns_listener_healthy.hash(&mut h);
+    // Intentionally omit `rollback_expires_at_ms` ticking deltas if only ID matters,
+    // though `rollback_expires_at_ms` is fixed at apply time (not a ticking countdown!),
+    // so hashing both `rollback_pending_apply_id` and `rollback_expires_at_ms` is jitter-free.
+    st.rollback_pending_apply_id.hash(&mut h);
+    st.rollback_expires_at_ms.hash(&mut h);
     st.active_paths.len().hash(&mut h);
     for p in &st.active_paths {
         p.group.hash(&mut h);

@@ -1204,6 +1204,7 @@
                     <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">Single</button>
                   </div>
                   <span id="vpn-proxies-tpl-sha" class="chip chip-muted mono" hidden></span>
+                  <span id="vpn-proxies-stale-chip" class="chip chip-warn vpn-compact-chip" hidden data-i18n="vpn.groups.reconnectingCore">Reconnecting core…</span>
                   <button type="button" id="vpn-btn-sync-tpl" class="secondary sm" data-i18n="vpn.templates.syncShort">Sync</button>
                 </div>
                 <div class="vpn-proxies-toolbar-right">
@@ -1230,6 +1231,9 @@
                 </div>
               </div>
               <p id="vpn-groups-sub" class="muted small vpn-groups-sub"></p>
+              <div id="vpn-proxies-direct-banner" class="banner vpn-proxies-direct-banner" hidden>
+                <span data-i18n="vpn.groups.directModeBanner">Direct mode is active — outbound traffic bypasses all policy groups and connects directly.</span>
+              </div>
               <div id="vpn-probe-results" class="vpn-probe-strip" hidden></div>
               <div id="vpn-groups-grid" class="clash-group-stack"></div>
             </div>
@@ -1251,6 +1255,7 @@
                 <div class="vpn-head-actions">
                   <button type="button" id="vpn-btn-profiles-import-url" class="primary sm" data-i18n="vpn.profiles.importUrlBtn">Import URL</button>
                   <button type="button" id="vpn-btn-profiles-import-local" class="secondary sm" data-i18n="vpn.profiles.importLocalBtn">Local YAML</button>
+                  <button type="button" id="vpn-btn-profiles-global-overrides" class="secondary sm" data-i18n="vpn.profiles.globalOverridesBtn">Global Overrides</button>
                   <button type="button" id="vpn-btn-profiles-refresh-all" class="secondary sm" data-i18n="vpn.profiles.refreshActiveBtn">Refresh Active</button>
                 </div>
               </div>
@@ -1366,6 +1371,9 @@
                 <p id="vpn-profile-editor-ro-hint" class="muted small" hidden data-i18n="vpn.profiles.editorReadOnlyHint">
                   Managed source YAML is read-only. Switch to the Overrides tab to customize rules, groups, or DNS.
                 </p>
+                <p id="vpn-profile-editor-global-hint" class="muted small" hidden data-i18n="vpn.profiles.globalOverridesHint">
+                  Applied to every profile before per-profile overrides (Account/Custom → Template → Global Overrides → Profile Overrides).
+                </p>
                 <textarea id="vpn-profile-editor-raw" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false"></textarea>
                 <textarea id="vpn-profile-editor-override" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false" hidden></textarea>
                 <textarea id="vpn-profile-editor-preview" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false" readonly hidden></textarea>
@@ -1383,7 +1391,16 @@
               <div class="card-title-row vpn-live-conns-head">
                 <div class="vpn-head-actions">
                   <h3 data-i18n="vpn.connections.liveTitle">Live Connections</h3>
-                  <span id="vpn-live-conns-count" class="chip chip-muted mono">0</span>
+                  <div class="vpn-seg-group" id="vpn-conn-view-seg" role="tablist" data-i18n-aria-label="vpn.connections.viewAria" aria-label="Connection view">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-conn-view="active" role="tab" aria-selected="true">
+                      <span data-i18n="vpn.connections.tabActive">Active</span>
+                      <span id="vpn-live-conns-count" class="vpn-subtab-badge mono">0</span>
+                    </button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-conn-view="closed" role="tab" aria-selected="false">
+                      <span data-i18n="vpn.connections.tabClosed">Closed</span>
+                      <span id="vpn-closed-conns-count" class="vpn-subtab-badge mono">0</span>
+                    </button>
+                  </div>
                   <span id="vpn-live-conns-stats" class="muted small mono" hidden></span>
                 </div>
                 <div class="vpn-live-conns-actions">
@@ -1395,11 +1412,32 @@
                     <option value="host" data-i18n="vpn.connections.sortHost">Sort: Host</option>
                   </select>
                   <button type="button" id="vpn-btn-conn-pause" class="secondary sm" aria-pressed="false" data-i18n="vpn.connections.pause">Pause</button>
+                  <button type="button" id="vpn-btn-clear-closed-conns" class="secondary sm" hidden data-i18n="vpn.connections.clearClosed">Clear Closed</button>
                   <button type="button" id="vpn-btn-close-all-conns" class="danger sm" disabled data-i18n="vpn.connections.closeAll">Close All</button>
                 </div>
               </div>
               <div id="vpn-live-conns-list" class="vpn-live-conns-wrap"></div>
               <p id="vpn-live-conns-empty" class="muted small vpn-empty-line" data-i18n="vpn.connections.liveEmpty">No active connections.</p>
+            </div>
+
+            <!-- Connection Detail Modal -->
+            <div id="vpn-conn-detail-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vpn-conn-detail-title" hidden>
+              <div class="mh-modal-card card vpn-conn-detail-card">
+                <div class="card-title-row">
+                  <div class="vpn-head-actions">
+                    <h3 id="vpn-conn-detail-title" class="mh-modal-title" data-i18n="vpn.connections.detailTitle">Connection Detail</h3>
+                    <span id="vpn-conn-detail-status" class="chip chip-ok vpn-compact-chip">Active</span>
+                  </div>
+                  <button type="button" id="vpn-conn-detail-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.connections.detailClose" aria-label="Close">×</button>
+                </div>
+                <div id="vpn-conn-detail-body" class="vpn-conn-detail-grid"></div>
+                <div class="actions mh-modal-actions">
+                  <button type="button" id="vpn-conn-detail-copy-host" class="secondary sm" data-i18n="vpn.connections.copyHost">Copy Host</button>
+                  <button type="button" id="vpn-conn-detail-copy-rule" class="secondary sm" data-i18n="vpn.connections.copyRule">Copy Rule</button>
+                  <button type="button" id="vpn-conn-detail-close-conn" class="danger sm" data-i18n="vpn.connections.closeConn">Close Connection</button>
+                  <button type="button" id="vpn-conn-detail-done" class="primary sm" data-i18n="vpn.connections.detailClose">Close</button>
+                </div>
+              </div>
             </div>
 
             <div class="card" id="vpn-conn-entries-card" data-vpn-admin-only="1" hidden>
@@ -1534,6 +1572,27 @@
                   </div>
                   <div class="vpn-setting-row">
                     <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-system-proxy-guard" id="vpn-lbl-sys-proxy-guard" data-i18n="vpn.settings.sysProxyGuardTitle">System Proxy Guard</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysProxyGuardDesc">Periodically re-apply OS system proxy settings if modified by other applications.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-system-proxy-guard" class="vpn-switch-input" aria-labelledby="vpn-lbl-sys-proxy-guard" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-system-proxy-guard-interval" data-i18n="vpn.settings.sysProxyGuardIntervalTitle">Guard Interval (s)</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysProxyGuardIntervalDesc">Seconds between System Proxy Guard checks (10–300, default 30).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="number" id="vpn-system-proxy-guard-interval" min="10" max="300" value="30" class="mono vpn-port-input" />
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
                       <label class="vpn-setting-title" for="vpn-system-bypass" data-i18n="vpn.settings.sysBypassTitle">System Proxy Bypass</label>
                       <span class="vpn-setting-desc" data-i18n="vpn.settings.sysBypassDesc">Hosts and CIDRs excluded from the OS system proxy (semicolon-separated).</span>
                     </div>
@@ -1608,6 +1667,40 @@
                       </select>
                     </div>
                   </div>
+                  <details id="vpn-custom-dns-details" class="vpn-settings-details">
+                    <summary class="vpn-settings-details-summary" data-i18n="vpn.settings.customDnsTitle">Custom DNS &amp; Fake-IP Filters</summary>
+                    <div class="vpn-custom-dns-body">
+                      <div class="vpn-custom-dns-field">
+                        <label class="vpn-setting-title" for="vpn-dns-nameservers" data-i18n="vpn.settings.dnsNameserversTitle">Custom Nameservers</label>
+                        <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsNameserversDesc">Comma or newline-separated upstream DNS servers (leave empty for defaults).</span>
+                        <textarea id="vpn-dns-nameservers" class="mono vpn-yaml-textarea vpn-dns-textarea" rows="2" data-i18n-placeholder="vpn.settings.dnsNameserversPlaceholder" placeholder="https://dns.alidns.com/dns-query, 223.5.5.5" spellcheck="false"></textarea>
+                      </div>
+                      <div class="vpn-custom-dns-field">
+                        <div class="vpn-setting-row">
+                          <div class="vpn-setting-copy">
+                            <label class="vpn-setting-title" for="vpn-dns-fallback-mode" data-i18n="vpn.settings.dnsFallbackTitle">Custom Fallback DNS</label>
+                            <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsFallbackDesc">Comma or newline-separated fallback DNS servers for non-CN domains.</span>
+                          </div>
+                          <div class="vpn-setting-control">
+                            <select id="vpn-dns-fallback-mode" class="vpn-settings-select" data-i18n-aria-label="vpn.settings.dnsFallbackModeAria">
+                              <option value="inherit" data-i18n="vpn.settings.dnsFallbackModeInherit">Inherit Default</option>
+                              <option value="custom" data-i18n="vpn.settings.dnsFallbackModeCustom">Custom Servers</option>
+                              <option value="disabled" data-i18n="vpn.settings.dnsFallbackModeDisabled">Disabled</option>
+                            </select>
+                          </div>
+                        </div>
+                        <textarea id="vpn-dns-fallback" class="mono vpn-yaml-textarea vpn-dns-textarea" rows="2" data-i18n-placeholder="vpn.settings.dnsFallbackPlaceholder" placeholder="https://1.1.1.1/dns-query, tls://8.8.8.8:853" spellcheck="false" disabled></textarea>
+                      </div>
+                      <div class="vpn-custom-dns-field">
+                        <label class="vpn-setting-title" for="vpn-dns-fake-ip-filter" data-i18n="vpn.settings.dnsFakeIpFilterTitle">Extra Fake-IP Filters</label>
+                        <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsFakeIpFilterDesc">Domains excluded from Fake-IP responses (comma or newline-separated).</span>
+                        <textarea id="vpn-dns-fake-ip-filter" class="mono vpn-yaml-textarea vpn-dns-textarea" rows="2" data-i18n-placeholder="vpn.settings.dnsFakeIpFilterPlaceholder" placeholder="*.lan, +.stun.*.*, time.*.com" spellcheck="false"></textarea>
+                      </div>
+                      <div class="vpn-custom-dns-actions">
+                        <button type="button" id="vpn-btn-dns-custom-apply" class="secondary sm" data-i18n="vpn.settings.applyCustomDns">Apply DNS Settings</button>
+                      </div>
+                    </div>
+                  </details>
                   <div class="vpn-setting-row">
                     <div class="vpn-setting-copy">
                       <label class="vpn-setting-title" for="vpn-unified-delay" id="vpn-lbl-unified-delay" data-i18n="vpn.settings.unifiedDelayTitle">Unified Delay</label>
@@ -1684,10 +1777,23 @@
                       <span id="vpn-settings-core-val" class="mono vpn-setting-desc">—</span>
                     </div>
                     <div class="vpn-setting-control vpn-setting-control-group">
+                      <button type="button" id="vpn-btn-flush-fakeip" class="secondary sm" data-i18n="vpn.settings.flushFakeIp">Flush Fake-IP Cache</button>
                       <button type="button" id="vpn-btn-restart-core" class="secondary sm" data-i18n="vpn.settings.restartCore">Restart Core</button>
                       <button type="button" id="vpn-btn-sync-core" class="secondary sm" data-i18n="vpn.settings.syncCore">Check / Update Core</button>
                       <button type="button" id="vpn-btn-update-geo" class="secondary sm" data-i18n="vpn.settings.updateGeo">Update GeoData</button>
                       <button type="button" id="vpn-btn-open-logs" class="ghost sm" data-i18n="vpn.settings.openLogs">Open Logs</button>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-keep-core-running" id="vpn-lbl-keep-core-running" data-i18n="vpn.settings.keepCoreRunningTitle">Keep Core Running</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.keepCoreRunningDesc">Keep the local mixed-port core alive when System Proxy or TUN Mode is turned off.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-keep-core-running" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-keep-core-running" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
                     </div>
                   </div>
                   <div class="vpn-setting-row">

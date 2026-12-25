@@ -9,15 +9,16 @@
 //! - Strict source-IP allowlist: ONLY loopback (`127.0.0.0/8`, `::1`), RFC1918
 //!   (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT/Mesh (`100.64.0.0/10`),
 //!   and IPv6 ULA/Link-Local (`fc00::/7`, `fe80::/10`). Public WAN peers receive HTTP 403.
+//! - Redacts host-local `process_path` metadata on non-loopback LAN peers.
 //! - Optional secret auth via constant-time `Authorization: Bearer <secret>` OR
 //!   `HttpOnly; SameSite=Strict` session cookie established by `POST /api/local-vpn/auth`.
 //!   Secrets are NEVER echoed in logs, `Debug` output, LocalAPI status, or HTTP responses.
 //! - Mandatory security response headers (`Content-Security-Policy`, `X-Frame-Options: DENY`,
 //!   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
-//! - 100% offline-capable: single embedded HTML/CSS/JS asset (`< 50 KB`, zero CDNs),
+//! - 100% offline-capable: single embedded HTML/CSS/JS asset (`< 75 KB`, zero CDNs),
 //!   talking directly to `VpnRuntimeManager` in-process without contacting any central server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -37,7 +38,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tunnel_core::localapi::{LocalVpnApplyReq, LocalVpnWebUiReq};
+use tunnel_core::localapi::{
+    LocalVpnApplyReq, LocalVpnLiveConnection, LocalVpnProfileDocSaveReq, LocalVpnStatus,
+    LocalVpnWebUiReq,
+};
 
 use super::VpnRuntimeManager;
 use super::subscriptions::write_atomic_0600;
@@ -50,8 +54,12 @@ pub const MIN_WEB_UI_PORT: u16 = 1024;
 pub const ENV_VPN_WEB_UI: &str = "MESHHARBORD_VPN_WEB_UI";
 /// Cookie name storing the per-process HttpOnly SameSite=Strict session token.
 const SESSION_COOKIE_NAME: &str = "mh_vpn_session";
-/// Bounded request body limit (256 KiB) to protect low-RAM OpenWrt routers.
+/// Bounded request body limit (256 KiB) for ordinary API requests on low-RAM OpenWrt routers.
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
+/// Bounded request body limit (2 MiB) specifically for local YAML / override document saves.
+const MAX_PROFILE_DOC_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Default 60-second rollback watchdog window for risky router gateway / firewall mutations.
+const DEFAULT_WEB_UI_ROLLBACK_SECS: u64 = 60;
 /// Embedded single-file zero-dependency Apple-Native Web Management Panel.
 pub const EMBEDDED_WEB_UI_HTML: &str = include_str!("local_web_ui.html");
 
@@ -250,6 +258,48 @@ pub fn is_allowed_lan_peer(ip: IpAddr) -> bool {
             v6.is_loopback() || ula || link_local
         }
     }
+}
+
+/// Returns `true` when `ip` is a loopback peer (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+pub fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or_else(|| v6.is_loopback()),
+    }
+}
+
+fn redact_connections_for_peer(peer_ip: IpAddr, conns: &mut [LocalVpnLiveConnection]) {
+    if !is_loopback_peer(peer_ip) {
+        for c in conns {
+            c.process_path = None;
+        }
+    }
+}
+
+fn redact_status_for_peer(peer_ip: IpAddr, st: &mut LocalVpnStatus) {
+    redact_connections_for_peer(peer_ip, &mut st.live_connections);
+}
+
+fn is_risky_settings_patch(req: &LocalVpnApplyReq) -> bool {
+    req.enabled.is_some()
+        || req.gateway_mode.is_some()
+        || req.allow_lan.is_some()
+        || req.listen_port.is_some()
+        || req.dns_enhanced_mode.is_some()
+        || req.dns_nameservers.is_some()
+        || req.dns_fallback.is_some()
+        || req.dns_fake_ip_filter.is_some()
+        || req.router_lan_interfaces.is_some()
+        || req.router_device_policy.is_some()
+        || req.router_device_macs.is_some()
+        || req.router_device_cidrs.is_some()
+        || req.router_dns_hijack.is_some()
+        || req.tun_stack.is_some()
+        || req.tun_strict_route.is_some()
+        || req.tun_mtu.is_some()
 }
 
 /// Constant-time comparison of two secret byte slices via SHA-256 digest comparison
@@ -526,17 +576,39 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response<Full<Bytes
     json_response(status, &serde_json::json!({ "error": msg.into() }))
 }
 
-async fn read_bounded_json(req: Request<Incoming>) -> Result<serde_json::Value, Response<Full<Bytes>>> {
+fn status_json_with_pending(
+    st: &LocalVpnStatus,
+    pending_apply_id: Option<u64>,
+) -> serde_json::Value {
+    let mut out = serde_json::to_value(st).unwrap_or_default();
+    let effective_pending = pending_apply_id.or(st.rollback_pending_apply_id);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "pending_apply_id".to_string(),
+            serde_json::json!(effective_pending),
+        );
+        obj.insert(
+            "rollback_expires_at_ms".to_string(),
+            serde_json::json!(st.rollback_expires_at_ms),
+        );
+    }
+    out
+}
+
+async fn read_bounded_json_with_limit(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<serde_json::Value, Response<Full<Bytes>>> {
     let mut body = req.into_body();
     let mut buf = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
         if let Ok(chunk) = frame.into_data() {
-            if buf.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY_BYTES {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds 256 KiB limit",
+                    format!("request body exceeds {} KiB limit", max_bytes / 1024),
                 ));
             }
             buf.extend_from_slice(&chunk);
@@ -549,11 +621,22 @@ async fn read_bounded_json(req: Request<Incoming>) -> Result<serde_json::Value, 
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
 }
 
-fn percent_decode_segment(raw: &str) -> String {
+async fn read_bounded_json(
+    req: Request<Incoming>,
+) -> Result<serde_json::Value, Response<Full<Bytes>>> {
+    read_bounded_json_with_limit(req, MAX_REQUEST_BODY_BYTES).await
+}
+
+fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
@@ -567,6 +650,29 @@ fn percent_decode_segment(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_segment(raw: &str) -> String {
+    percent_decode_bytes(raw, false)
+}
+
+fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = percent_decode_bytes(k, true);
+        let dv = percent_decode_bytes(v, true);
+        if !dk.is_empty() {
+            out.insert(dk, dv);
+        }
+    }
+    out
 }
 
 async fn handle_http_request(
@@ -587,6 +693,7 @@ async fn handle_http_request(
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
 
     // 2. Embedded zero-dependency HTML panel (`GET /` or `GET /index.html`).
     if method == Method::GET && (path == "/" || path == "/index.html") {
@@ -658,7 +765,8 @@ async fn handle_http_request(
     // 5. Local VPN REST API (`/api/local-vpn/*`) backed directly by `VpnRuntimeManager`.
     match (method, path.as_str()) {
         (Method::GET, "/api/local-vpn/status") => {
-            let status = ctx.mgr.local_status().await;
+            let mut status = ctx.mgr.local_status().await;
+            redact_status_for_peer(peer_ip, &mut status);
             let lan_urls = compute_web_ui_urls(ctx.bound_port, ctx.allow_lan);
             let central_server_online = ctx.mgr.is_central_ws_connected();
             let auth_required = secret_snap.is_some();
@@ -682,21 +790,35 @@ async fn handle_http_request(
                 Some(b) => b,
                 None => return json_error(StatusCode::BAD_REQUEST, "missing boolean `enabled`"),
             };
+            let confirm_rollback = body
+                .get("confirm_rollback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let gateway_mode = body
                 .get("gateway_mode")
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .or_else(|| (!enabled).then(|| "off".to_string()));
-            match ctx
-                .mgr
-                .local_apply(LocalVpnApplyReq {
-                    enabled: Some(enabled),
-                    gateway_mode,
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+            let apply_req = LocalVpnApplyReq {
+                enabled: Some(enabled),
+                gateway_mode,
+                ..Default::default()
+            };
+            let res = if confirm_rollback {
+                ctx.mgr
+                    .local_apply_with_rollback(
+                        apply_req,
+                        Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
+                    )
+                    .await
+            } else {
+                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_id)) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
@@ -705,39 +827,165 @@ async fn handle_http_request(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+            let confirm_rollback = body
+                .get("confirm_rollback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let gateway_mode = body
                 .get("gateway_mode")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let route_mode = body
+                .get("route_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cn_bypass = body.get("cn_bypass").and_then(|v| v.as_bool());
+            let adblock_enabled = body.get("adblock_enabled").and_then(|v| v.as_bool());
+            let allow_lan = body.get("allow_lan").and_then(|v| v.as_bool());
+            let ipv6_policy = body
+                .get("ipv6_policy")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let template_preset = body
+                .get("template_preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            // Fast-path route mode switch when ONLY `route_mode` is patched.
+            if let Some(ref rm) = route_mode
+                && gateway_mode.is_none()
+                && cn_bypass.is_none()
+                && adblock_enabled.is_none()
+                && allow_lan.is_none()
+                && ipv6_policy.is_none()
+                && template_preset.is_none()
+            {
+                match ctx.mgr.local_set_mode(rm).await {
+                    Ok(res) if res.ok => {
+                        let mut st = ctx.mgr.local_status().await;
+                        redact_status_for_peer(peer_ip, &mut st);
+                        return json_response(StatusCode::OK, &status_json_with_pending(&st, None));
+                    }
+                    Ok(res) => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            res.error.unwrap_or_else(|| "mode switch failed".into()),
+                        );
+                    }
+                    Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+                }
+            }
+
+            let changing_gateway = gateway_mode.is_some();
             let enabled = gateway_mode.as_deref().map(|gm| gm != "off");
             let apply_req = LocalVpnApplyReq {
                 enabled,
                 gateway_mode,
-                route_mode: body
-                    .get("route_mode")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                cn_bypass: body.get("cn_bypass").and_then(|v| v.as_bool()),
-                adblock_enabled: body.get("adblock_enabled").and_then(|v| v.as_bool()),
-                allow_lan: body.get("allow_lan").and_then(|v| v.as_bool()),
-                ipv6_policy: body
-                    .get("ipv6_policy")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                template_preset: body
-                    .get("template_preset")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                route_mode,
+                cn_bypass,
+                adblock_enabled,
+                allow_lan,
+                ipv6_policy,
+                template_preset,
                 ..Default::default()
             };
-            match ctx.mgr.local_apply(apply_req).await {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+            let res = if changing_gateway && confirm_rollback {
+                ctx.mgr
+                    .local_apply_with_rollback(
+                        apply_req,
+                        Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
+                    )
+                    .await
+            } else {
+                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_id)) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        (Method::POST, "/api/local-vpn/settings") => {
+            let body = match read_bounded_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let use_rollback = body.get("use_rollback").and_then(|v| v.as_bool());
+            let rollback_secs = body
+                .get("rollback_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(15, 300))
+                .unwrap_or(DEFAULT_WEB_UI_ROLLBACK_SECS);
+            let apply_req: LocalVpnApplyReq = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid settings payload: {e}"),
+                    );
+                }
+            };
+            let arm_rollback = use_rollback.unwrap_or_else(|| is_risky_settings_patch(&apply_req));
+            let res = if arm_rollback {
+                ctx.mgr
+                    .local_apply_with_rollback(apply_req, Duration::from_secs(rollback_secs))
+                    .await
+            } else {
+                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_apply_id)) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    let effective_pending = pending_apply_id.or(st.rollback_pending_apply_id);
+                    let expires_at = st.rollback_expires_at_ms;
+                    json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "status": st,
+                            "pending_apply_id": effective_pending,
+                            "rollback_expires_at_ms": expires_at,
+                        }),
+                    )
+                }
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        (Method::POST, "/api/local-vpn/confirm") => {
+            let body = match read_bounded_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(apply_id) = body.get("apply_id").and_then(|v| v.as_u64()) else {
+                return json_error(StatusCode::BAD_REQUEST, "missing required `apply_id`");
+            };
+            match ctx.mgr.local_confirm_apply(Some(apply_id)).await {
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    let status = if lower.contains("no pending rollback")
+                        || lower.contains("mismatch")
+                        || lower.contains("expired")
+                    {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    json_error(status, msg)
+                }
             }
         }
         (Method::POST, "/api/local-vpn/rollback") => {
             match ctx.mgr.rollback_to_last_known_good().await {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
@@ -826,6 +1074,45 @@ async fn handle_http_request(
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
+        (Method::GET, "/api/local-vpn/profile-doc") => {
+            let params = parse_query_params(query.as_deref());
+            let profile_id = params
+                .get("profile_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(pid) = profile_id else {
+                return json_error(StatusCode::BAD_REQUEST, "missing query `profile_id`");
+            };
+            match ctx.mgr.local_profile_doc_get(pid).await {
+                Ok(doc) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(doc).unwrap_or_default(),
+                ),
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        (Method::PUT, "/api/local-vpn/profile-doc") => {
+            let body = match read_bounded_json_with_limit(req, MAX_PROFILE_DOC_BODY_BYTES).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let save_req: LocalVpnProfileDocSaveReq = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid profile-doc payload: {e}"),
+                    );
+                }
+            };
+            match ctx.mgr.local_profile_doc_save(save_req).await {
+                Ok(res) => json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(res).unwrap_or_default(),
+                ),
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
         (Method::GET, "/api/local-vpn/groups") => {
             let st = ctx.mgr.local_status().await;
             json_response(
@@ -834,6 +1121,10 @@ async fn handle_http_request(
                     "running": st.running,
                     "route_mode": st.route_mode,
                     "groups": st.groups,
+                    "groups_source": st.groups_source,
+                    "groups_stale": st.groups_stale,
+                    "groups_profile_id": st.groups_profile_id,
+                    "groups_revision": st.groups_revision,
                 }),
             )
         }
@@ -849,7 +1140,10 @@ async fn handle_http_request(
                 return json_error(StatusCode::BAD_REQUEST, "missing `member`");
             };
             match ctx.mgr.local_select_group(group, member).await {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
@@ -863,13 +1157,14 @@ async fn handle_http_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("🚀 节点选择");
             let proxy = body.get("proxy").and_then(|v| v.as_str());
+            let url = body.get("url").and_then(|v| v.as_str());
             let timeout_ms = body
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok());
             match ctx
                 .mgr
-                .local_probe_with_options(group, proxy, None, timeout_ms)
+                .local_probe_with_options(group, proxy, url, timeout_ms)
                 .await
             {
                 Ok(items) => json_response(
@@ -880,23 +1175,27 @@ async fn handle_http_request(
             }
         }
         (Method::GET, "/api/local-vpn/connections") => {
-            let st = ctx.mgr.local_status().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "connections": st.live_connections,
-                    "active_flows_tcp": st.active_flows_tcp,
-                    "active_flows_udp": st.active_flows_udp,
-                    "bytes_tx": st.bytes_tx,
-                    "bytes_rx": st.bytes_rx,
-                    "tx_bps": st.tx_bps,
-                    "rx_bps": st.rx_bps,
-                }),
-            )
+            let mut fast = ctx.mgr.local_connections_fast().await;
+            redact_connections_for_peer(peer_ip, &mut fast.connections);
+            let mut val = serde_json::to_value(&fast).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "bytes_tx".to_string(),
+                    serde_json::json!(fast.upload_total),
+                );
+                obj.insert(
+                    "bytes_rx".to_string(),
+                    serde_json::json!(fast.download_total),
+                );
+            }
+            json_response(StatusCode::OK, &val)
         }
         (Method::DELETE, "/api/local-vpn/connections") => {
             match ctx.mgr.local_close_connections(None).await {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
@@ -907,7 +1206,10 @@ async fn handle_http_request(
                 return json_error(StatusCode::BAD_REQUEST, "connection ID cannot be empty");
             }
             match ctx.mgr.local_close_connections(Some(&id)).await {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
@@ -946,9 +1248,74 @@ async fn handle_http_request(
                 })
                 .await
             {
-                Ok(st) => json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default()),
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
             }
+        }
+        (Method::POST, "/api/local-vpn/providers/refresh") => {
+            let body = match read_bounded_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match ctx.mgr.local_refresh_rule_provider(name).await {
+                Ok(mut st) => {
+                    redact_status_for_peer(peer_ip, &mut st);
+                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
+                }
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        (Method::GET, "/api/local-vpn/logs") => {
+            let params = parse_query_params(query.as_deref());
+            let level = params
+                .get("level")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let since_seq = params
+                .get("since_seq")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(1, 2000));
+            let page = ctx.mgr.local_logs_get(level, since_seq, limit);
+            json_response(
+                StatusCode::OK,
+                &serde_json::to_value(page).unwrap_or_default(),
+            )
+        }
+        (Method::POST, "/api/local-vpn/logs/clear") => {
+            let ok = ctx.mgr.local_logs_clear();
+            json_response(StatusCode::OK, &serde_json::json!({ "ok": ok }))
+        }
+        (Method::POST, "/api/local-vpn/maintenance/flush-fakeip") => {
+            let res = ctx.mgr.local_flush_fakeip().await;
+            json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
+        }
+        (Method::POST, "/api/local-vpn/maintenance/update-geodata") => {
+            let res = ctx.mgr.local_update_geodata().await;
+            json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
+        }
+        (Method::POST, "/api/local-vpn/maintenance/restart-core") => {
+            let res = ctx.mgr.local_restart_core().await;
+            json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
         }
         _ => json_error(StatusCode::NOT_FOUND, "endpoint not found"),
     }
@@ -988,7 +1355,8 @@ mod tests {
 
         let mut explicit_off = def.clone();
         explicit_off.web_ui_enabled = Some(false);
-        let router_off = resolve_effective_web_ui_policy(&explicit_off, "router_mix", true, Some("1"));
+        let router_off =
+            resolve_effective_web_ui_policy(&explicit_off, "router_mix", true, Some("1"));
         assert!(!router_off.enabled);
     }
 
@@ -1011,7 +1379,10 @@ mod tests {
             "::ffff:100.65.72.1",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();
-            assert!(is_allowed_lan_peer(ip), "must allow local/LAN/mesh IP {allowed}");
+            assert!(
+                is_allowed_lan_peer(ip),
+                "must allow local/LAN/mesh IP {allowed}"
+            );
         }
 
         for denied in [
@@ -1025,15 +1396,44 @@ mod tests {
             "::ffff:8.8.8.8",
         ] {
             let ip: IpAddr = denied.parse().unwrap();
-            assert!(!is_allowed_lan_peer(ip), "must REJECT public/WAN IP {denied}");
+            assert!(
+                !is_allowed_lan_peer(ip),
+                "must REJECT public/WAN IP {denied}"
+            );
         }
+    }
+
+    #[test]
+    fn redacts_process_path_on_non_loopback_lan_peers() {
+        assert!(is_loopback_peer("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_peer("::1".parse().unwrap()));
+        assert!(is_loopback_peer("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_peer("192.168.1.25".parse().unwrap()));
+        assert!(!is_loopback_peer("100.65.1.10".parse().unwrap()));
+
+        let sample = || {
+            vec![LocalVpnLiveConnection {
+                id: "c1".into(),
+                host: "example.com".into(),
+                process: "curl".into(),
+                process_path: Some("/usr/bin/curl".into()),
+                ..Default::default()
+            }]
+        };
+        let mut loop_conns = sample();
+        redact_connections_for_peer("127.0.0.1".parse().unwrap(), &mut loop_conns);
+        assert_eq!(loop_conns[0].process_path.as_deref(), Some("/usr/bin/curl"));
+
+        let mut lan_conns = sample();
+        redact_connections_for_peer("192.168.1.25".parse().unwrap(), &mut lan_conns);
+        assert_eq!(lan_conns[0].process_path, None);
     }
 
     #[test]
     fn embedded_html_is_offline_small_safe_and_free_of_version_labels() {
         assert!(
-            EMBEDDED_WEB_UI_HTML.len() < 50 * 1024,
-            "embedded panel must be < 50 KB, got {} bytes",
+            EMBEDDED_WEB_UI_HTML.len() < 75 * 1024,
+            "embedded panel must be < 75 KB, got {} bytes",
             EMBEDDED_WEB_UI_HTML.len()
         );
         assert!(
@@ -1047,7 +1447,10 @@ mod tests {
             "panel must be 100% offline with zero external CDNs or fonts"
         );
         let lower = EMBEDDED_WEB_UI_HTML.to_ascii_lowercase();
-        assert!(!lower.contains("v1") && !lower.contains("v2"), "no v1/v2 labels allowed in panel");
+        assert!(
+            !lower.contains("v1") && !lower.contains("v2"),
+            "no v1/v2 labels allowed in panel"
+        );
         assert!(EMBEDDED_WEB_UI_HTML.contains("🐟 漏网之鱼"));
     }
 
@@ -1121,7 +1524,6 @@ mod tests {
             bound_port: handle.bound_addr.port(),
         });
         assert!(!is_allowed_lan_peer("8.8.8.8".parse().unwrap()));
-        // Also test via helper against an actual HTTP request over a local client.
         let _ = ctx_wan;
 
         let client = reqwest::Client::builder()
@@ -1133,10 +1535,7 @@ mod tests {
         // 2. GET / returns embedded HTML + all mandatory security headers!
         let html_resp = client.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(html_resp.status(), StatusCode::OK);
-        assert_eq!(
-            html_resp.headers().get("x-frame-options").unwrap(),
-            "DENY"
-        );
+        assert_eq!(html_resp.headers().get("x-frame-options").unwrap(), "DENY");
         assert_eq!(
             html_resp.headers().get("x-content-type-options").unwrap(),
             "nosniff"
@@ -1204,7 +1603,7 @@ mod tests {
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
 
-        // 6. Cookie-authenticated calls work across subscriptions, groups, connections, and rules!
+        // 6. Cookie-authenticated calls work across subscriptions, groups, connections, rules, logs, profile-doc, settings & maintenance!
         let subs_resp = client
             .get(format!("{base}/api/local-vpn/subscriptions"))
             .send()
@@ -1241,6 +1640,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conns_resp.status(), StatusCode::OK);
+        let conns_json: serde_json::Value = conns_resp.json().await.unwrap();
+        assert!(conns_json.get("truncated").is_some());
+        assert!(conns_json.get("total_active").is_some());
+        assert!(conns_json.get("runtime_generation").is_some());
 
         let groups_resp = client
             .get(format!("{base}/api/local-vpn/groups"))
@@ -1248,6 +1651,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(groups_resp.status(), StatusCode::OK);
+
+        let logs_resp = client
+            .get(format!("{base}/api/local-vpn/logs?level=info&since_seq=0&limit=50"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_resp.status(), StatusCode::OK);
+
+        let logs_clear = client
+            .post(format!("{base}/api/local-vpn/logs/clear"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_clear.status(), StatusCode::OK);
+
+        let pdoc_resp = client
+            .get(format!("{base}/api/local-vpn/profile-doc?profile_id=auto"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pdoc_resp.status(), StatusCode::OK);
+
+        let settings_resp = client
+            .post(format!("{base}/api/local-vpn/settings"))
+            .json(&serde_json::json!({
+                "cn_bypass": true,
+                "use_rollback": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(settings_resp.status(), StatusCode::OK);
+        let settings_json: serde_json::Value = settings_resp.json().await.unwrap();
+        assert!(settings_json.get("status").is_some());
+        assert!(settings_json.get("pending_apply_id").is_some());
+        assert!(settings_json.get("rollback_expires_at_ms").is_some());
+
+        let flush_resp = client
+            .post(format!("{base}/api/local-vpn/maintenance/flush-fakeip"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(flush_resp.status(), StatusCode::OK);
+
+        // 7. POST /api/local-vpn/confirm requires explicit u64 `apply_id` (400) and rejects mismatched/expired IDs (409)!
+        let missing_confirm = client
+            .post(format!("{base}/api/local-vpn/confirm"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_confirm.status(), StatusCode::BAD_REQUEST);
+        let missing_json: serde_json::Value = missing_confirm.json().await.unwrap();
+        assert!(
+            missing_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("apply_id")
+        );
+
+        #[cfg(feature = "vpn-client")]
+        {
+            let stale_confirm = client
+                .post(format!("{base}/api/local-vpn/confirm"))
+                .json(&serde_json::json!({ "apply_id": 999999u64 }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(stale_confirm.status(), StatusCode::CONFLICT);
+
+            let armed_id = mgr
+                .arm_router_rollback_watchdog(Duration::from_secs(30), "web-ui-confirm-test")
+                .await;
+            // Missing apply_id MUST NOT confirm armed transaction!
+            let missing_while_armed = client
+                .post(format!("{base}/api/local-vpn/confirm"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing_while_armed.status(), StatusCode::BAD_REQUEST);
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // Wrong apply_id MUST return 409 Conflict and leave watchdog armed!
+            let wrong_confirm = client
+                .post(format!("{base}/api/local-vpn/confirm"))
+                .json(&serde_json::json!({ "apply_id": armed_id + 1 }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong_confirm.status(), StatusCode::CONFLICT);
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // Exact apply_id succeeds with 200 OK and disarms watchdog!
+            let ok_confirm = client
+                .post(format!("{base}/api/local-vpn/confirm"))
+                .json(&serde_json::json!({ "apply_id": armed_id }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_confirm.status(), StatusCode::OK);
+            assert!(!mgr.has_pending_rollback_watchdog().await);
+        }
 
         handle.stop().await;
         mgr.shutdown().await;

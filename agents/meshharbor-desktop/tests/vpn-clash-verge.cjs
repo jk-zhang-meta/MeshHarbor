@@ -318,12 +318,12 @@ function createDomRealm(opts) {
     'vpn-quota-text', 'vpn-quota-badges', 'vpn-quota-multipliers', 'vpn-quota-progress',
     'vpn-quota-fill', 'vpn-site-test-grid', 'vpn-site-add-bar', 'vpn-ip-flag', 'vpn-ip-country',
     'vpn-ip-addr', 'vpn-btn-ip-mask', 'vpn-ip-asn', 'vpn-ip-isp', 'vpn-ip-org', 'vpn-ip-loc',
-    'vpn-ip-tz', 'vpn-btn-ip-refresh', 'vpn-proxies-tpl-sha', 'vpn-btn-sync-tpl',
+    'vpn-ip-tz', 'vpn-btn-ip-refresh', 'vpn-proxies-tpl-sha', 'vpn-proxies-stale-chip', 'vpn-btn-sync-tpl',
     'vpn-btn-hide-unavail', 'vpn-btn-detail-toggle', 'vpn-btn-expand-all', 'vpn-groups-sub',
-    'vpn-probe-results', 'vpn-groups-grid',
+    'vpn-proxies-direct-banner', 'vpn-probe-results', 'vpn-groups-grid',
     // Profiles tab
     'vpn-profiles-active-chip', 'vpn-btn-profiles-import-url', 'vpn-btn-profiles-import-local',
-    'vpn-btn-profiles-refresh-all', 'vpn-profiles-migration-banner', 'vpn-profiles-migration-desc',
+    'vpn-btn-profiles-global-overrides', 'vpn-btn-profiles-refresh-all', 'vpn-profiles-migration-banner', 'vpn-profiles-migration-desc',
     'vpn-btn-profiles-migrate', 'vpn-btn-profiles-migrate-dismiss', 'vpn-profiles-import-url-bar',
     'vpn-profiles-url-confirm', 'vpn-profiles-url-cancel', 'vpn-profiles-import-local-bar',
     'vpn-profiles-local-confirm', 'vpn-profiles-local-cancel', 'vpn-profiles-auto-card',
@@ -337,18 +337,22 @@ function createDomRealm(opts) {
     // Modal Editor
     'vpn-profile-editor-modal', 'vpn-profile-editor-title', 'vpn-profile-editor-close',
     'vpn-profile-editor-error', 'vpn-profile-editor-error-msg', 'vpn-profile-editor-ro-hint',
-    'vpn-profile-editor-cancel', 'vpn-profile-editor-save',
+    'vpn-profile-editor-global-hint', 'vpn-profile-editor-cancel', 'vpn-profile-editor-save',
     // Connections tab
-    'vpn-live-conns-count', 'vpn-live-conns-stats', 'vpn-btn-conn-pause', 'vpn-btn-close-all-conns',
-    'vpn-live-conns-list', 'vpn-live-conns-empty', 'vpn-conn-entries-card', 'vpn-conn-entries-count',
+    'vpn-live-conns-count', 'vpn-closed-conns-count', 'vpn-live-conns-stats', 'vpn-btn-conn-pause',
+    'vpn-btn-clear-closed-conns', 'vpn-btn-close-all-conns',
+    'vpn-live-conns-list', 'vpn-live-conns-empty', 'vpn-conn-detail-modal', 'vpn-conn-detail-title',
+    'vpn-conn-detail-status', 'vpn-conn-detail-close', 'vpn-conn-detail-body',
+    'vpn-conn-detail-copy-host', 'vpn-conn-detail-copy-rule', 'vpn-conn-detail-close-conn',
+    'vpn-conn-detail-done', 'vpn-conn-entries-card', 'vpn-conn-entries-count',
     'vpn-conn-entry-loads', 'vpn-conn-paths-title', 'vpn-conn-summary', 'vpn-connections-list',
     // Logs tab
     'vpn-logs-count', 'vpn-logs-meta', 'vpn-btn-logs-pause', 'vpn-btn-logs-autoscroll',
     'vpn-btn-logs-clear', 'vpn-btn-logs-copy', 'vpn-btn-logs-export', 'vpn-logs-list', 'vpn-logs-empty',
     // Settings
-    'vpn-settings-core-val', 'vpn-settings-tls-fallback', 'vpn-btn-restart-core',
-    'vpn-btn-sync-core', 'vpn-btn-update-geo', 'vpn-btn-open-logs', 'vpn-device-scopes-card',
-    'vpn-device-scopes-count', 'vpn-device-scopes-list',
+    'vpn-settings-core-val', 'vpn-settings-tls-fallback', 'vpn-btn-flush-fakeip', 'vpn-btn-restart-core',
+    'vpn-btn-sync-core', 'vpn-btn-update-geo', 'vpn-btn-open-logs', 'vpn-btn-dns-custom-apply',
+    'vpn-device-scopes-card', 'vpn-device-scopes-count', 'vpn-device-scopes-list',
     // Panels
     'vpn-panel-home', 'vpn-panel-proxies', 'vpn-panel-profiles', 'vpn-panel-connections',
     'vpn-panel-rules', 'vpn-panel-logs', 'vpn-panel-settings', 'vpn-panel-admin',
@@ -372,6 +376,13 @@ function createDomRealm(opts) {
   reg('vpn-profile-editor-preview', 'textarea', { value: '' });
   reg('vpn-system-proxy-quick', 'input', { type: 'checkbox' });
   reg('vpn-system-proxy', 'input', { type: 'checkbox' });
+  reg('vpn-system-proxy-guard', 'input', { type: 'checkbox', checked: false });
+  reg('vpn-system-proxy-guard-interval', 'input', { type: 'number', value: '30' });
+  reg('vpn-keep-core-running', 'input', { type: 'checkbox', checked: true });
+  reg('vpn-dns-nameservers', 'textarea', { value: '' });
+  reg('vpn-dns-fallback-mode', 'select', { value: 'inherit' });
+  reg('vpn-dns-fallback', 'textarea', { value: '' });
+  reg('vpn-dns-fake-ip-filter', 'textarea', { value: '' });
   reg('vpn-tun-mode-quick', 'input', { type: 'checkbox' });
   reg('vpn-allow-lan-quick', 'input', { type: 'checkbox' });
   reg('vpn-allow-lan', 'input', { type: 'checkbox' });
@@ -410,6 +421,7 @@ function createDomRealm(opts) {
   makeGroupButtons('#vpn-proxy-cols .vpn-seg-btn', 'vpnCols', ['auto', '2', '3', '4']);
   makeGroupButtons('#vpn-logs-level-seg .vpn-seg-btn', 'vpnLogLevel', ['all', 'debug', 'info', 'warning', 'error']);
   makeGroupButtons('#vpn-profile-editor-tabs .vpn-seg-btn', 'vpnEditorTab', ['raw', 'override', 'preview']);
+  makeGroupButtons('#vpn-conn-view-seg .vpn-seg-btn', 'vpnConnView', ['active', 'closed']);
 
   const doc = {
     readyState: 'complete',
@@ -1063,7 +1075,23 @@ async function testProfilesAndLegacyMigration() {
   assert.equal(h.byId.get('vpn-profiles-migration-banner').hidden, true);
   assert.equal(h.localStorage.getItem('mh_vpn_sub_profiles'), null, 'Legacy localStorage cleaned after confirmed daemon import');
 
-  // 9. Remove custom profile calls daemon IPC
+  // 9. Global Overrides (`__global__`) hides raw_yaml tab, shows precedence hint, saves override_yaml cleanly!
+  h.byId.get('vpn-btn-profiles-global-overrides').click();
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-profile-editor-modal').hidden, false);
+  const rawTabBtn = h.allRegisteredButtons.get('#vpn-profile-editor-tabs .vpn-seg-btn').find((b) => b.dataset.vpnEditorTab === 'raw');
+  assert.equal(rawTabBtn.hidden, true, 'Global Overrides must hide raw_yaml Source tab');
+  assert.equal(h.byId.get('vpn-profile-editor-raw').hidden, true);
+  assert.equal(h.byId.get('vpn-profile-editor-global-hint').hidden, false);
+  h.byId.get('vpn-profile-editor-override').value = 'dns:\n  enhanced-mode: fake-ip\n';
+  h.byId.get('vpn-profile-editor-override').dispatchEvent('input');
+  h.byId.get('vpn-profile-editor-save').click();
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-profile-editor-modal').hidden, true);
+  assert.equal(docSaveCalls[docSaveCalls.length - 1].profileId, '__global__');
+  assert.equal(docSaveCalls[docSaveCalls.length - 1].rawYaml, null);
+
+  // 10. Remove custom profile calls daemon IPC
   h.byId.get('vpn-profiles-custom-list').querySelector('[data-vpn-profile-remove]').click();
   await flushMicrotasks();
   assert.equal(removeCalls.length, 1);
@@ -1334,6 +1362,537 @@ async function testConnectionsAndLogsStreaming() {
   assert.equal(h.api.hasActiveTimer(), false);
 }
 
+// ── 6. Exclusive Logs Cursor/Watermark/ClearGen + Closed Connections & Detail Modal ──
+async function testLogsCursorWatermarkAndClosedConnectionsDetail() {
+  // 1) Exclusive logs cursor (no +1, no dropped seq N+1) + monotonic watermark + stream_generation reset + clearGen race guard!
+  let logPollStage = 0;
+  let deferredStalePollResolve = null;
+  const logReqs = [];
+
+  // Connections snapshots for strict closed-connection inference rules
+  let connStage = 0;
+  let closedConnIds = [];
+  const connStages = [
+    // Stage 0: non-truncated gen=1, conns [c1, c2]
+    {
+      truncated: false,
+      runtime_generation: 1,
+      connections: [
+        {
+          id: 'c1', host: 'api.openai.com', dst_ip: '104.18.7.192', dst_port: 443,
+          sniff_host: 'api.openai.com', source_ip: '127.0.0.1', source_port: '54321',
+          network: 'tcp', conn_type: 'HTTPS', process: 'curl', process_path: '/usr/bin/curl',
+          rule: 'DOMAIN-SUFFIX', rule_payload: 'openai.com',
+          chains: ['🚀 节点选择', 'secret-entry-gz', 'US-01'],
+          upload: 1000, download: 5000, start: '2026-12-25T09:00:00Z',
+        },
+        {
+          id: 'c2', host: 'github.com', dst_ip: '140.82.121.4', dst_port: 443,
+          network: 'tcp', process: 'git', rule: 'DOMAIN-SUFFIX', rule_payload: 'github.com',
+          chains: ['🚀 节点选择', 'US-01'], upload: 200, download: 800, start: '2026-12-25T09:00:01Z',
+        },
+      ],
+    },
+    // Stage 1: TRUNCATED gen=1, c2 missing -> MUST NOT infer c2 closed because snap.truncated === true!
+    {
+      truncated: true,
+      runtime_generation: 1,
+      connections: [
+        {
+          id: 'c1', host: 'api.openai.com', dst_ip: '104.18.7.192', dst_port: 443,
+          sniff_host: 'api.openai.com', source_ip: '127.0.0.1', source_port: '54321',
+          network: 'tcp', conn_type: 'HTTPS', process: 'curl', process_path: '/usr/bin/curl',
+          rule: 'DOMAIN-SUFFIX', rule_payload: 'openai.com',
+          chains: ['🚀 节点选择', 'secret-entry-gz', 'US-01'],
+          upload: 1500, download: 7000, start: '2026-12-25T09:00:00Z',
+        },
+      ],
+    },
+    // Stage 2: non-truncated gen=1, conns [c1, c2] (prev was truncated -> still 0 closed!)
+    {
+      truncated: false,
+      runtime_generation: 1,
+      connections: [
+        {
+          id: 'c1', host: 'api.openai.com', dst_ip: '104.18.7.192', dst_port: 443,
+          sniff_host: 'api.openai.com', source_ip: '127.0.0.1', source_port: '54321',
+          network: 'tcp', conn_type: 'HTTPS', process: 'curl', process_path: '/usr/bin/curl',
+          rule: 'DOMAIN-SUFFIX', rule_payload: 'openai.com',
+          chains: ['🚀 节点选择', 'secret-entry-gz', 'US-01'],
+          upload: 2000, download: 9000, start: '2026-12-25T09:00:00Z',
+        },
+        {
+          id: 'c2', host: 'github.com', dst_ip: '140.82.121.4', dst_port: 443,
+          network: 'tcp', process: 'git', rule: 'DOMAIN-SUFFIX', rule_payload: 'github.com',
+          chains: ['🚀 节点选择', 'US-01'], upload: 250, download: 950, start: '2026-12-25T09:00:01Z',
+        },
+      ],
+    },
+    // Stage 3: non-truncated gen=1, only [c1] -> TWO consecutive non-truncated same-gen polls => c2 observed closed!
+    {
+      truncated: false,
+      runtime_generation: 1,
+      connections: [
+        {
+          id: 'c1', host: 'api.openai.com', dst_ip: '104.18.7.192', dst_port: 443,
+          sniff_host: 'api.openai.com', source_ip: '127.0.0.1', source_port: '54321',
+          network: 'tcp', conn_type: 'HTTPS', process: 'curl', process_path: '/usr/bin/curl',
+          rule: 'DOMAIN-SUFFIX', rule_payload: 'openai.com',
+          chains: ['🚀 节点选择', 'secret-entry-gz', 'US-01'],
+          upload: 3000, download: 12000, start: '2026-12-25T09:00:00Z',
+        },
+      ],
+    },
+    // Stage 4: non-truncated gen=2 (daemon restarted!), [] -> gen changed => MUST NOT infer c1 closed!
+    {
+      truncated: false,
+      runtime_generation: 2,
+      connections: [],
+    },
+  ];
+
+  const h = createDomRealm({
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_topology') {
+        return { is_admin: false, exits: [{ name: 'US-01' }], entries: [{ name: 'secret-entry-gz' }] };
+      }
+      if (cmd === 'cmd_vpn_status') {
+        return { running: true, gateway_mode: 'proxy', route_mode: 'rule', listen_addr: '127.0.0.1:7890', apply_state: 'applied' };
+      }
+      if (cmd === 'cmd_vpn_subscriptions_list') return { active_profile_id: 'auto', custom_profiles: [] };
+      if (cmd === 'cmd_vpn_close_connections') {
+        closedConnIds.push(args.connectionId);
+        return { running: true, gateway_mode: 'proxy', route_mode: 'rule', live_connections: [] };
+      }
+      if (cmd === 'cmd_vpn_connections_fast') {
+        const snap = connStages[Math.min(connStage, connStages.length - 1)];
+        connStage += 1;
+        return Object.assign({ upload_total: 4000, download_total: 15000, tx_bps: 512, rx_bps: 2048 }, snap);
+      }
+      if (cmd === 'cmd_vpn_logs') {
+        logReqs.push(args);
+        const stage = logPollStage++;
+        if (stage === 0) {
+          // Exclusive cursor: entries seq 10, 11 -> next_seq: 12 (exclusive!), dropped_before_seq: 10
+          return {
+            entries: [
+              { seq: 10, ts_ms: Date.now(), level: 'info', payload: 'line-10' },
+              { seq: 11, ts_ms: Date.now(), level: 'info', payload: 'line-11' },
+            ],
+            next_seq: 12,
+            dropped_before_seq: 10,
+            stream_generation: 1,
+          };
+        }
+        if (stage === 1) {
+          // Next poll sends sinceSeq=12 (no +1!), receives seq 12, watermark STILL 10 (must NOT double-count to 20!)
+          return {
+            entries: [
+              { seq: 12, ts_ms: Date.now(), level: 'warning', payload: 'line-12' },
+            ],
+            next_seq: 13,
+            dropped_before_seq: 10,
+            stream_generation: 1,
+          };
+        }
+        if (stage === 2) {
+          // Daemon restarted with stream_generation: 2 while client polled with sinceSeq=13:
+          // partial page MUST be discarded and client must immediately re-poll with sinceSeq=0!
+          return {
+            entries: [
+              { seq: 13, ts_ms: Date.now(), level: 'info', payload: 'partial-must-discard' },
+            ],
+            next_seq: 14,
+            dropped_before_seq: 0,
+            stream_generation: 2,
+          };
+        }
+        if (stage === 3) {
+          // Immediate retry from sinceSeq=0 on stream_generation: 2!
+          return {
+            entries: [
+              { seq: 0, ts_ms: Date.now(), level: 'info', payload: 'restarted-0' },
+            ],
+            next_seq: 1,
+            dropped_before_seq: 0,
+            stream_generation: 2,
+          };
+        }
+        if (stage === 4) {
+          // In-flight slow poll that resolves AFTER user clicks Clear -> clearGen MUST drop this stale response!
+          return new Promise((resolve) => {
+            deferredStalePollResolve = () => resolve({
+              entries: [{ seq: 1, ts_ms: Date.now(), level: 'error', payload: 'stale-resurrected' }],
+              next_seq: 2,
+              dropped_before_seq: 0,
+              stream_generation: 2,
+            });
+          });
+        }
+        return { entries: [], next_seq: args.sinceSeq || 0, dropped_before_seq: 0, stream_generation: 2 };
+      }
+      if (cmd === 'cmd_vpn_logs_clear') return { ok: true };
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  // Test Connections closed-history inference + Detail Modal
+  h.api.switchTab('connections');
+  await flushMicrotasks(); // Stage 0
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 0);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // Stage 1 (truncated: true) -> must NOT infer closed!
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 0, 'Truncated snapshot must NOT infer closed connections');
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // Stage 2 (prev was truncated) -> still 0 closed
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 0);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // Stage 3 (two consecutive non-truncated gen=1 polls!) -> c2 observed closed!
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1, 'Consecutive non-truncated same-gen polls must record closed connection');
+  assert.equal(h.api.connectionsCtrl.getClosedHistory()[0].id, 'c2');
+  assert.equal(h.byId.get('vpn-closed-conns-count').textContent, '1');
+
+  // Click active connection row c1 -> opens Connection Detail Modal with sanitized chain + rich metadata + Copy Host/Rule + Close!
+  const activeRow = h.byId.get('vpn-live-conns-list').querySelector('[data-vpn-conn-id="c1"]');
+  assert.ok(activeRow, 'Active row c1 must be rendered');
+  activeRow.click();
+  assert.equal(h.byId.get('vpn-conn-detail-modal').hidden, false, 'Clicking connection row must open detail modal');
+  const detailText = h.byId.get('vpn-conn-detail-body').children.map((r) => r.children.map((c) => c.textContent).join(': ')).join('\n');
+  assert.ok(detailText.includes('api.openai.com'), 'Detail modal must show host');
+  assert.ok(detailText.includes('127.0.0.1:54321'), 'Detail modal must show source');
+  assert.ok(detailText.includes('104.18.7.192:443'), 'Detail modal must show destination');
+  assert.ok(detailText.includes('/usr/bin/curl'), 'Detail modal must show process_path');
+  assert.ok(!detailText.includes('secret-entry-gz'), 'Detail modal must NEVER leak internal entry hop');
+  assert.equal(h.byId.get('vpn-conn-detail-close-conn').hidden, false, 'Active connection detail must show Close Connection');
+
+  h.byId.get('vpn-conn-detail-copy-host').click();
+  await flushMicrotasks();
+  assert.equal(h.copiedTexts[h.copiedTexts.length - 1], 'api.openai.com');
+
+  h.byId.get('vpn-conn-detail-copy-rule').click();
+  await flushMicrotasks();
+  assert.equal(h.copiedTexts[h.copiedTexts.length - 1], 'DOMAIN-SUFFIX,openai.com');
+
+  h.byId.get('vpn-conn-detail-close-conn').click();
+  await flushMicrotasks();
+  assert.deepEqual(closedConnIds, ['c1']);
+  assert.equal(h.byId.get('vpn-conn-detail-modal').hidden, true);
+
+  // Stage 4: runtime_generation changes from 1 -> 2 -> MUST NOT infer c1 closed!
+  h.advanceClock(1000);
+  await flushMicrotasks();
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1, 'runtime_generation change must NOT infer closed connections');
+
+  // Switch to Closed toggle -> inspect c2 detail (Close Connection hidden!) + Clear Closed!
+  const closedToggleBtn = h.allRegisteredButtons.get('#vpn-conn-view-seg .vpn-seg-btn').find((b) => b.dataset.vpnConnView === 'closed');
+  closedToggleBtn.click();
+  assert.equal(h.byId.get('vpn-btn-clear-closed-conns').hidden, false);
+  const closedRow = h.byId.get('vpn-live-conns-list').querySelector('[data-vpn-conn-id="c2"]');
+  assert.ok(closedRow, 'Closed tab must render observed closed connection c2');
+  closedRow.click();
+  assert.equal(h.byId.get('vpn-conn-detail-modal').hidden, false);
+  assert.equal(h.byId.get('vpn-conn-detail-close-conn').hidden, true, 'Closed connection detail must hide Close Connection');
+  h.byId.get('vpn-btn-clear-closed-conns').click();
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 0);
+  assert.equal(h.byId.get('vpn-conn-detail-modal').hidden, true);
+
+  // Test Logs cursor, watermark, stream_generation reset, and clearGen race guard!
+  h.api.switchTab('logs');
+  await flushMicrotasks(); // Stage 0: seq 10, 11, next_seq=12, dropped_before_seq=10
+  assert.equal(logReqs[0].sinceSeq, 0);
+  assert.equal(h.api.logsCtrl.getState().nextSeq, 12, 'Exclusive next_seq must be stored verbatim (no +1)');
+  assert.equal(h.api.logsCtrl.getState().daemonDropped, 10);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // Stage 1: sinceSeq=12 -> receives seq 12 (no dropped N+1!), dropped_before_seq STILL 10!
+  assert.equal(logReqs[1].sinceSeq, 12, 'Next poll must use exact exclusive cursor next_seq=12');
+  assert.equal(h.api.logsCtrl.getBuffer().all().map((e) => e.seq).join(','), '10,11,12', 'Must not skip seq N+1');
+  assert.equal(h.api.logsCtrl.getState().daemonDropped, 10, 'dropped_before_seq watermark must NOT double-count across polls');
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // Stage 2+3: stream_generation=2 discards partial page and immediately retries from sinceSeq=0!
+  assert.equal(logReqs[2].sinceSeq, 13);
+  assert.equal(logReqs[3].sinceSeq, 0, 'stream_generation change with requestedSince>0 must immediately re-poll from 0');
+  assert.equal(h.api.logsCtrl.getState().nextSeq, 1, 'stream_generation change must reset cursor cleanly');
+  assert.equal(h.api.logsCtrl.getBuffer().size(), 4, 'stream_generation change must preserve existing logs and discard partial page');
+  assert.ok(
+    !h.api.logsCtrl.getBuffer().all().some((e) => e.payload === 'partial-must-discard'),
+    'partial page on generation change must never be ingested',
+  );
+
+  // Stage 4: start poll, click Clear while in-flight, then resolve stale response -> MUST NOT resurrect cleared logs!
+  h.advanceClock(1000);
+  await flushMicrotasks();
+  assert.ok(deferredStalePollResolve, 'Stage 3 poll must be in flight');
+  const clearP = h.api.logsCtrl.clearLogs();
+  await clearP;
+  deferredStalePollResolve();
+  deferredStalePollResolve = null;
+  await flushMicrotasks();
+  assert.equal(h.api.logsCtrl.getBuffer().size(), 0, 'Stale in-flight log response after Clear must NEVER resurrect logs');
+
+  h.setView('overview');
+  assert.equal(h.api.hasActiveTimer(), false);
+}
+
+// ── 7. P1 #16 (1->0 Last Connection Closing + Gen-0/Omitted Continuity Break) & P1 #17 (Daemon Restart Log Seq 1..50) ──
+async function testConnections1To0AndLogsRestartSeq1To50() {
+  // Pure normalization contract checks for P1 #16
+  const emptyExplicit = apiMod.normalizeFastConnectionsPayload({
+    running: true,
+    connections: [],
+    truncated: false,
+    runtime_generation: 7,
+    upload_total: 1200,
+    download_total: 3400,
+  });
+  assert.equal(emptyExplicit.from_fast_api, true);
+  assert.equal(emptyExplicit.truncated, false, 'Explicit connections: [] must preserve truncated=false');
+  assert.equal(emptyExplicit.runtime_generation, 7);
+  assert.deepEqual(emptyExplicit.connections, []);
+
+  const omittedField = apiMod.normalizeFastConnectionsPayload({
+    running: true,
+    runtime_generation: 7,
+    upload_total: 1200,
+    download_total: 3400,
+  });
+  assert.equal(omittedField.from_fast_api, false);
+  assert.equal(omittedField.truncated, true, 'Omitted connections field must normalize as truncated=true');
+  assert.equal(omittedField.runtime_generation, 7, 'Omitted connections payload must still preserve runtime_generation');
+  assert.equal(omittedField.upload_total, 1200);
+
+  // Live controller checks for P1 #16 & P1 #17
+  let connIdx = 0;
+  const connScript = [
+    // 0: gen=3, 1 active connection -> baseline
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [
+        { id: 'last-1', host: 'last.example.com', dst_port: 443, network: 'tcp', chains: ['HK-01'], upload: 100, download: 200 },
+      ],
+    }),
+    // 1: gen=3, explicit empty `connections: []`, `truncated: false` -> 1 -> 0 MUST record `last-1` as closed!
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [],
+    }),
+    // 2: gen=3, 1 active connection `c-gen0`
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [
+        { id: 'c-gen0', host: 'gen0.example.com', dst_port: 443, network: 'tcp', chains: ['HK-01'], upload: 50, download: 50 },
+      ],
+    }),
+    // 3: gen=0 (controller timeout / legacy), `truncated: false`, `connections: []` -> MUST reset prevSnap=null & NOT fabricate closed!
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 0,
+      connections: [],
+    }),
+    // 4: gen=0 again -> still MUST NOT fabricate closed!
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 0,
+      connections: [],
+    }),
+    // 5: gen=3, 1 active connection `c-omitted`
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [
+        { id: 'c-omitted', host: 'omitted.example.com', dst_port: 443, network: 'tcp', chains: ['HK-01'], upload: 10, download: 20 },
+      ],
+    }),
+    // 6: omitted `connections` field (`raw.connections === undefined`) -> MUST break continuity & NOT fabricate closed!
+    () => ({
+      running: true,
+      runtime_generation: 3,
+      upload_total: 100,
+      download_total: 200,
+    }),
+    // 7: gen=3, explicit empty `connections: []` right after omitted field -> prevSnap was reset, so MUST NOT fabricate `c-omitted` closed!
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [],
+    }),
+    // 8: gen=3, 1 active connection `c-fail`
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [
+        { id: 'c-fail', host: 'fail.example.com', dst_port: 443, network: 'tcp', chains: ['HK-01'], upload: 10, download: 20 },
+      ],
+    }),
+    // 9: poll error -> MUST reset prevSnap=null
+    () => { throw new Error('controller timeout'); },
+    // 10: gen=3, explicit empty `connections: []` right after failure -> prevSnap was reset, MUST NOT fabricate `c-fail` closed!
+    () => ({
+      running: true,
+      truncated: false,
+      runtime_generation: 3,
+      connections: [],
+    }),
+  ];
+
+  // Daemon restart log fixture (P1 #17):
+  // - Gen 1 has entries 1..19 (`next_seq = 20`)
+  // - Daemon restarts to Gen 2 which ALREADY has entries 1..50 (`next_seq = 51`)
+  const gen1Entries = Array.from({ length: 19 }, (_, idx) => ({
+    seq: idx + 1,
+    ts_ms: 1700000000000 + idx,
+    level: 'info',
+    payload: `gen1-line-${idx + 1}`,
+  }));
+  const gen2Entries = Array.from({ length: 50 }, (_, idx) => ({
+    seq: idx + 1,
+    ts_ms: 1700000100000 + idx,
+    level: 'info',
+    payload: `gen2-line-${idx + 1}`,
+  }));
+  let daemonLogGen = 1;
+  const logCalls = [];
+
+  const h = createDomRealm({
+    invoke: async (cmd, args) => {
+      if (cmd === 'cmd_vpn_topology') {
+        return { is_admin: false, exits: [{ name: 'HK-01' }], entries: [] };
+      }
+      if (cmd === 'cmd_vpn_status') {
+        return { running: true, gateway_mode: 'proxy', route_mode: 'rule', listen_addr: '127.0.0.1:7890', apply_state: 'applied' };
+      }
+      if (cmd === 'cmd_vpn_subscriptions_list') return { active_profile_id: 'auto', custom_profiles: [] };
+      if (cmd === 'cmd_vpn_connections_fast') {
+        const fn = connScript[Math.min(connIdx, connScript.length - 1)];
+        connIdx += 1;
+        return fn();
+      }
+      if (cmd === 'cmd_vpn_logs') {
+        const since = Number(args.sinceSeq || 0);
+        logCalls.push({ sinceSeq: since, daemonGen: daemonLogGen });
+        if (daemonLogGen === 1) {
+          const slice = gen1Entries.filter((e) => e.seq >= since);
+          return {
+            entries: slice,
+            next_seq: 20,
+            dropped_before_seq: 3,
+            stream_generation: 1,
+          };
+        }
+        // Daemon already restarted with stream_generation=2 and entries 1..50!
+        const slice = gen2Entries.filter((e) => e.seq >= since);
+        return {
+          entries: slice,
+          next_seq: 51,
+          dropped_before_seq: 0,
+          stream_generation: 2,
+        };
+      }
+      return {};
+    },
+  });
+
+  await h.api.refreshLive(true);
+  await flushMicrotasks();
+
+  // P1 #16: verify 1 -> 0 records last connection, while gen=0 / omitted / error break continuity
+  h.api.switchTab('connections');
+  await flushMicrotasks(); // 0: [last-1]
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 0);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 1: [] with gen=3, truncated=false -> MUST record last-1!
+  assert.equal(
+    h.api.connectionsCtrl.getClosedHistory().length,
+    1,
+    '1 -> 0 transition across two valid same-gen snapshots MUST record the last closing connection',
+  );
+  assert.equal(h.api.connectionsCtrl.getClosedHistory()[0].id, 'last-1');
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 2: [c-gen0]
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 3: gen=0 -> must break continuity
+  assert.equal(h.api.connectionsCtrl.getState().prevContinuousSnap, null, 'runtime_generation === 0 must reset prevContinuousSnap=null');
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1, 'runtime_generation === 0 must NEVER fabricate closed connections');
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 4: gen=0 again
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 5: [c-omitted]
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 6: omitted connections -> truncated=true, resets prevContinuousSnap=null
+  assert.equal(h.api.connectionsCtrl.getState().prevContinuousSnap, null, 'omitted connections must reset prevContinuousSnap=null');
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 7: [] after omitted -> still only last-1
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1);
+
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 8: [c-fail]
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 9: poll throws -> resets prevContinuousSnap=null
+  assert.equal(h.api.connectionsCtrl.getState().prevContinuousSnap, null, 'failed poll must reset prevContinuousSnap=null');
+  h.advanceClock(1000);
+  await flushMicrotasks(); // 10: [] after error -> still only last-1
+  assert.equal(h.api.connectionsCtrl.getClosedHistory().length, 1, 'failed poll must break continuity so timeouts never fabricate closed connections');
+
+  // P1 #17: daemon restart where new generation already has seq 1..50 and client had nextSeq=20!
+  h.api.switchTab('logs');
+  await flushMicrotasks(); // Gen 1 poll from 0 -> gets 1..19, nextSeq=20
+  assert.equal(logCalls.length, 1);
+  assert.equal(logCalls[0].sinceSeq, 0);
+  assert.equal(h.api.logsCtrl.getState().nextSeq, 20);
+  assert.equal(h.api.logsCtrl.getState().lastStreamGeneration, 1);
+  assert.equal(h.api.logsCtrl.getBuffer().size(), 19);
+
+  // Daemon restarts and populates entries 1..50 on stream_generation=2 before next poll!
+  daemonLogGen = 2;
+  h.advanceClock(1000);
+  await flushMicrotasks();
+  assert.equal(logCalls.length, 3, 'Must discard partial page from sinceSeq=20 and immediately re-poll from sinceSeq=0');
+  assert.equal(logCalls[1].sinceSeq, 20, 'First poll after restart uses old cursor nextSeq=20');
+  assert.equal(logCalls[2].sinceSeq, 0, 'Immediate retry after generation change MUST fetch from sinceSeq=0');
+  assert.equal(h.api.logsCtrl.getState().lastStreamGeneration, 2);
+  assert.equal(h.api.logsCtrl.getState().nextSeq, 51);
+  assert.equal(h.api.logsCtrl.getState().daemonDroppedWatermark, 0);
+  assert.equal(h.api.logsCtrl.getState().daemonDropped, 3, 'Prior generation dropped count preserved cleanly');
+
+  const allLogs = h.api.logsCtrl.getBuffer().all();
+  const gen2Buffered = allLogs.filter((e) => e.payload.startsWith('gen2-line-'));
+  assert.equal(gen2Buffered.length, 50, 'All 1..50 entries of the restarted stream MUST be present with zero skips or duplicates');
+  assert.deepEqual(
+    Array.from(gen2Buffered.map((e) => e.seq)),
+    Array.from({ length: 50 }, (_, i) => i + 1),
+    'Restarted stream entries must cover exact sequence 1..50 in order',
+  );
+  assert.equal(allLogs.length, 19 + 50);
+
+  h.setView('overview');
+  assert.equal(h.api.hasActiveTimer(), false);
+}
+
 async function main() {
   checkStaticContracts();
   const bench600 = await benchmarkProxiesEngine(20, 30);
@@ -1341,6 +1900,8 @@ async function main() {
   await testProfilesAndLegacyMigration();
   await testDecoupledLifecycleFastModeAnd8Settings();
   await testConnectionsAndLogsStreaming();
+  await testLogsCursorWatermarkAndClosedConnectionsDetail();
+  await testConnections1To0AndLogsRestartSeq1To50();
   console.log('vpn-clash-verge.cjs: ALL assertions passed!');
   console.log('Benchmark 20x30 (600 tiles):', JSON.stringify(bench600));
   console.log('Benchmark 30x40 (1200 tiles):', JSON.stringify(bench1200));

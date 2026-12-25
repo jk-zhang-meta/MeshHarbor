@@ -2094,6 +2094,12 @@ pub enum Request {
     },
     /// MeshHarbor VPN — clear buffered entries in the live Mihomo log ring buffer.
     VpnLogsClear,
+    /// MeshHarbor VPN — flush the live Mihomo Fake-IP DNS cache without closing connections.
+    VpnFlushFakeIp,
+    /// MeshHarbor VPN — refresh GeoIP & GeoSite databases independently of core binary sync.
+    VpnUpdateGeodata,
+    /// MeshHarbor VPN — explicitly restart the managed Mihomo core process in-place.
+    VpnRestartCore,
     /// Subscribe to monotonic [`EventRevisions`] push updates over a dedicated
     /// LocalAPI connection. The daemon immediately pushes the current snapshot
     /// (`Response::Events`) and then pushes a new `Response::Events` frame
@@ -2369,6 +2375,18 @@ pub struct LocalVpnLiveConnection {
     pub download: u64,
     pub start: String,
     pub process: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniff_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_type: Option<String>,
 }
 
 /// One rule-provider entry reported by [`LocalVpnStatus`] (either live from Mihomo
@@ -2543,6 +2561,48 @@ pub struct LocalVpnStatus {
     pub log_level: String,
     #[serde(default)]
     pub keep_core_running: bool,
+    /// Authoritative provenance of `groups`: `"mihomo"` | `"subscription_preview"` | `"legacy"` | `"unavailable"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_source: Option<String>,
+    /// True when Mihomo is running but its live controller poll failed and `groups` reflects a cached snapshot.
+    #[serde(default)]
+    pub groups_stale: bool,
+    /// Subscription profile ID that actually produced `groups` (not merely the requested profile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_profile_id: Option<String>,
+    /// Monotonic revision of the compiled/live `groups` snapshot.
+    #[serde(default)]
+    pub groups_revision: u64,
+    #[serde(default)]
+    pub system_proxy_guard: bool,
+    #[serde(default)]
+    pub system_proxy_guard_interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_nameservers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fallback: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fake_ip_filter: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_lan_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_device_policy: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_device_macs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_device_cidrs: Vec<String>,
+    #[serde(default)]
+    pub router_dns_hijack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_tproxy_healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_listener_healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_pending_apply_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_expires_at_ms: Option<i64>,
 }
 
 /// Accept either a JSON string array (`["localhost", "*.local"]`) or a delimited
@@ -2616,9 +2676,15 @@ pub struct LocalVpnConnectionsFast {
     pub rx_bps: u64,
     pub active_flows_tcp: u64,
     pub active_flows_udp: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub connections: Vec<LocalVpnLiveConnection>,
     pub sampled_at_ms: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_active: u64,
+    #[serde(default)]
+    pub runtime_generation: u64,
 }
 
 /// Editable YAML document and per-profile override YAML returned by [`Client::vpn_profile_doc_get`].
@@ -2706,6 +2772,22 @@ pub struct LocalVpnLogsPage {
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_error: Option<String>,
+    #[serde(default)]
+    pub stream_generation: u64,
+}
+
+/// Truthful result payload for dedicated VPN maintenance actions (`VpnFlushFakeIp`,
+/// `VpnUpdateGeodata`, `VpnRestartCore`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnActionResult {
+    pub ok: bool,
+    /// `"updated"` | `"already_current"` | `"flushed"` | `"restarted"` | `"unsupported"` | `"failed"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub core_restarted: bool,
 }
 
 /// Declarative patch request for [`Request::VpnWebUiConfigure`].
@@ -2764,6 +2846,29 @@ pub struct LocalVpnApplyReq {
     pub log_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_core_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy_guard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy_guard_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_nameservers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fallback: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fake_ip_filter: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_lan_interfaces: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_device_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_device_macs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_device_cidrs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_dns_hijack: Option<bool>,
+    /// Explicit apply ID to confirm a pending router rollback watchdog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_apply_id: Option<u64>,
 }
 
 /// One latency probe sample returned by [`Client::vpn_probe`].
@@ -3807,6 +3912,8 @@ pub enum Response {
     VpnLogsCleared {
         ok: bool,
     },
+    /// Answer to [`Request::VpnFlushFakeIp`], [`Request::VpnUpdateGeodata`], and [`Request::VpnRestartCore`].
+    VpnActionResult(LocalVpnActionResult),
     /// Streaming push frame for [`Request::SubscribeEvents`].
     Events(EventRevisions),
     /// Answer to [`Request::SshSessionsList`].
@@ -5487,6 +5594,24 @@ pub trait LocalApiState: Send + Sync {
             message: "VPN live log clearing is not supported on this daemon".into(),
         }
     }
+    /// MeshHarbor VPN — flush the live Mihomo Fake-IP DNS cache.
+    async fn vpn_flush_fakeip(&self) -> Response {
+        Response::Error {
+            message: "VPN Fake-IP flush is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — refresh GeoIP and GeoSite databases.
+    async fn vpn_update_geodata(&self) -> Response {
+        Response::Error {
+            message: "VPN GeoData refresh is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — explicitly restart the managed Mihomo core process.
+    async fn vpn_restart_core(&self) -> Response {
+        Response::Error {
+            message: "VPN core restart is not supported on this daemon".into(),
+        }
+    }
     /// Subscribe to streaming [`EventRevisions`] push updates. Default:
     /// unsupported so existing mocks and older/delegated modes fail closed.
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
@@ -5854,6 +5979,9 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnProfileDocSave(_)
         | Request::VpnLogsGet { .. }
         | Request::VpnLogsClear
+        | Request::VpnFlushFakeIp
+        | Request::VpnUpdateGeodata
+        | Request::VpnRestartCore
         // Opaque monotonic revision counters only (no secrets or endpoints):
         // lets desktop companions on Linux system installs and macOS single-daemon
         // root installs park idle polling loops over the person socket.
@@ -6040,7 +6168,10 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::VpnProfileDocGet { .. }
         | Request::VpnProfileDocSave(_)
         | Request::VpnLogsGet { .. }
-        | Request::VpnLogsClear => false,
+        | Request::VpnLogsClear
+        | Request::VpnFlushFakeIp
+        | Request::VpnUpdateGeodata
+        | Request::VpnRestartCore => false,
     }
 }
 
@@ -6265,6 +6396,9 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnProfileDocSave(_)
         | Request::VpnLogsGet { .. }
         | Request::VpnLogsClear
+        | Request::VpnFlushFakeIp
+        | Request::VpnUpdateGeodata
+        | Request::VpnRestartCore
         | Request::SshSessionsList { .. }
         | Request::SshSessionInspect { .. }
         | Request::SshSessionMutate { .. }
@@ -6975,6 +7109,9 @@ where
                     limit,
                 }) => state.vpn_logs_get(level.as_deref(), since_seq, limit).await,
                 Ok(Request::VpnLogsClear) => state.vpn_logs_clear().await,
+                Ok(Request::VpnFlushFakeIp) => state.vpn_flush_fakeip().await,
+                Ok(Request::VpnUpdateGeodata) => state.vpn_update_geodata().await,
+                Ok(Request::VpnRestartCore) => state.vpn_restart_core().await,
                 Ok(Request::SshSessionsList {
                     node,
                     include_exited,
@@ -9641,6 +9778,30 @@ impl Client {
     pub async fn vpn_logs_clear(&mut self) -> std::io::Result<bool> {
         match self.request(&Request::VpnLogsClear).await? {
             Response::VpnLogsCleared { ok } => Ok(ok),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — flush the live Mihomo Fake-IP DNS cache.
+    pub async fn vpn_flush_fakeip(&mut self) -> std::io::Result<LocalVpnActionResult> {
+        match self.request(&Request::VpnFlushFakeIp).await? {
+            Response::VpnActionResult(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — refresh GeoIP and GeoSite databases independently of core binary sync.
+    pub async fn vpn_update_geodata(&mut self) -> std::io::Result<LocalVpnActionResult> {
+        match self.request(&Request::VpnUpdateGeodata).await? {
+            Response::VpnActionResult(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — explicitly restart the managed Mihomo core process.
+    pub async fn vpn_restart_core(&mut self) -> std::io::Result<LocalVpnActionResult> {
+        match self.request(&Request::VpnRestartCore).await? {
+            Response::VpnActionResult(res) => Ok(res),
             other => Err(unexpected_response(other)),
         }
     }
@@ -15823,6 +15984,7 @@ mod personal_system_status_tests {
                 download: 8192,
                 start: "2026-04-19T10:00:00Z".into(),
                 process: "curl".into(),
+                ..Default::default()
             }],
             rule_providers: vec![LocalVpnRuleProvider {
                 name: "rs-openai".into(),
@@ -17290,6 +17452,7 @@ mod personal_system_status_tests {
                         ..Default::default()
                     }],
                     sampled_at_ms: 1_700_000_000_123,
+                    ..Default::default()
                 }))
             }
             async fn vpn_profile_doc_get(&self, profile_id: &str) -> Response {
@@ -17337,6 +17500,7 @@ mod personal_system_status_tests {
                     capacity: 5000,
                     connected: true,
                     stream_error: None,
+                    stream_generation: 1,
                 })
             }
             async fn vpn_logs_clear(&self) -> Response {
@@ -17482,5 +17646,31 @@ mod personal_system_status_tests {
 
         drop(client);
         srv.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn vpn_connections_fast_serializes_empty_connections_and_deserializes_legacy_omitted() {
+        let empty_snap = LocalVpnConnectionsFast {
+            running: true,
+            runtime_generation: 3,
+            connections: Vec::new(),
+            truncated: false,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&empty_snap).unwrap();
+        assert_eq!(
+            encoded.get("connections"),
+            Some(&serde_json::json!([])),
+            "empty active-connections snapshot must always serialize explicit connections: []"
+        );
+
+        let legacy_omitted: LocalVpnConnectionsFast = serde_json::from_value(serde_json::json!({
+            "running": true,
+            "runtime_generation": 2
+        }))
+        .unwrap();
+        assert!(legacy_omitted.running);
+        assert_eq!(legacy_omitted.runtime_generation, 2);
+        assert!(legacy_omitted.connections.is_empty());
     }
 }

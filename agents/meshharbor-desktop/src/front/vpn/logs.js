@@ -105,12 +105,22 @@
       search: '',
       paused: false,
       autoScroll: true,
+      nextSeq: 0,
       sinceSeq: 0,
+      lastStreamGeneration: null,
+      daemonDroppedWatermark: 0,
+      daemonDroppedAccum: 0,
       daemonDropped: 0,
+      clearGen: 0,
       unsupported: false,
       timer: null,
       seq: 0,
     };
+
+    function syncDerivedState() {
+      lState.sinceSeq = lState.nextSeq;
+      lState.daemonDropped = lState.daemonDroppedAccum + lState.daemonDroppedWatermark;
+    }
 
     function clearTimer() {
       if (lState.timer !== null) {
@@ -133,9 +143,10 @@
       clearTimer();
       if (!isVisibleAndActive() || lState.unsupported) return;
       const epoch = currentAuthEpoch();
+      const myClearGen = lState.clearGen;
       lState.timer = setTimeout(() => {
         lState.timer = null;
-        if (!isVisibleAndActive() || !isSessionStillValid(epoch)) return;
+        if (!isVisibleAndActive() || !isSessionStillValid(epoch) || myClearGen !== lState.clearGen) return;
         void pollOnce();
       }, LOGS_POLL_MS);
     }
@@ -143,30 +154,81 @@
     async function pollOnce() {
       if (!isVisibleAndActive()) return null;
       const seq = ++lState.seq;
+      const clearGen = lState.clearGen;
       const epoch = currentAuthEpoch();
       try {
-        const res = await api.logsFetch({
-          level: 'all',
-          sinceSeq: lState.sinceSeq,
-          limit: 250,
-        });
-        if (seq !== lState.seq || !isSessionStillValid(epoch)) return null;
-        lState.unsupported = Boolean(res.unsupported);
-        lState.sinceSeq = Math.max(lState.sinceSeq, Number(res.next_seq || 0) || 0);
-        if (res.dropped > 0) lState.daemonDropped += res.dropped;
-        const added = ring.pushMany(res.entries);
-        if (st.tab === 'logs' && currentView() === 'vpn' && !document.hidden) {
-          if (added > 0 || lState.unsupported || ring.size() === 0) {
-            render();
-          } else {
-            renderMeta();
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const requestedSinceSeq = lState.nextSeq;
+          const res = await api.logsFetch({
+            level: 'all',
+            sinceSeq: requestedSinceSeq,
+            limit: 250,
+          });
+          if (seq !== lState.seq || clearGen !== lState.clearGen || lState.paused || !isSessionStillValid(epoch)) {
+            return null;
           }
+          lState.unsupported = Boolean(res.unsupported);
+          const pageGen = typeof res.stream_generation === 'number' && Number.isFinite(res.stream_generation)
+            ? res.stream_generation
+            : 0;
+          const pageNextSeq = Math.max(0, Number(res.next_seq || 0) || 0);
+          const pageDropped = Math.max(0, Number(res.dropped_before_seq ?? res.dropped ?? 0) || 0);
+          const entries = Array.isArray(res.entries) ? res.entries : [];
+
+          const hadKnownGen = lState.lastStreamGeneration !== null && lState.lastStreamGeneration !== 0;
+          const genChanged = hadKnownGen && pageGen !== lState.lastStreamGeneration;
+          if (genChanged && requestedSinceSeq > 0) {
+            // Daemon restarted with a new log stream generation while polling from an old cursor:
+            // discard this partial page (do NOT push entries or advance nextSeq), preserve prior
+            // dropped total, reset cursor/watermark to 0, update generation, and immediately
+            // re-poll from since_seq=0 (bounded single retry per generation change) so early
+            // entries 1..=old_since_seq are never skipped.
+            lState.daemonDroppedAccum += lState.daemonDroppedWatermark;
+            lState.daemonDroppedWatermark = 0;
+            lState.nextSeq = 0;
+            lState.lastStreamGeneration = pageGen;
+            syncDerivedState();
+            if (attempt === 0 && !lState.unsupported) {
+              continue;
+            }
+            if (st.tab === 'logs' && currentView() === 'vpn' && !document.hidden) {
+              if (lState.unsupported || ring.size() === 0) {
+                render();
+              } else {
+                renderMeta();
+              }
+            }
+            return res;
+          }
+
+          if (genChanged) {
+            // Generation changed while already polling from since_seq=0: safe to ingest directly.
+            lState.daemonDroppedAccum += lState.daemonDroppedWatermark;
+            lState.daemonDroppedWatermark = pageDropped;
+            lState.nextSeq = pageNextSeq;
+          } else {
+            // Exclusive cursor: store exact `page.next_seq` (NO +1) and monotonic watermark (NO +=).
+            lState.nextSeq = Math.max(lState.nextSeq, pageNextSeq);
+            lState.daemonDroppedWatermark = Math.max(lState.daemonDroppedWatermark, pageDropped);
+          }
+          lState.lastStreamGeneration = pageGen;
+          syncDerivedState();
+
+          const added = ring.pushMany(entries);
+          if (st.tab === 'logs' && currentView() === 'vpn' && !document.hidden) {
+            if (added > 0 || lState.unsupported || ring.size() === 0) {
+              render();
+            } else {
+              renderMeta();
+            }
+          }
+          return res;
         }
-        return res;
+        return null;
       } catch (_) {
         return null;
       } finally {
-        if (seq === lState.seq && isSessionStillValid(epoch)) {
+        if (seq === lState.seq && clearGen === lState.clearGen && !lState.paused && isSessionStillValid(epoch)) {
           scheduleNext();
         }
       }
@@ -196,6 +258,7 @@
     function setPaused(paused) {
       lState.paused = Boolean(paused);
       if (lState.paused) {
+        lState.clearGen += 1;
         stopPolling();
       } else {
         startPolling();
@@ -209,18 +272,32 @@
     }
 
     async function clearLogs() {
+      const myClearGen = ++lState.clearGen;
+      stopPolling();
       ring.clear();
-      lState.daemonDropped = 0;
+      lState.daemonDroppedWatermark = 0;
+      lState.daemonDroppedAccum = 0;
+      lState.nextSeq = 0;
+      lState.lastStreamGeneration = null;
+      syncDerivedState();
+      render();
       const epoch = currentAuthEpoch();
       try {
         await api.logsClear();
-        if (!isSessionStillValid(epoch)) return;
-        lState.sinceSeq = 0;
+        if (!isSessionStillValid(epoch) || myClearGen !== lState.clearGen) return;
+        lState.nextSeq = 0;
+        lState.daemonDroppedWatermark = 0;
+        lState.daemonDroppedAccum = 0;
+        syncDerivedState();
       } catch (err) {
-        if (!isSessionStillValid(epoch)) return;
+        if (!isSessionStillValid(epoch) || myClearGen !== lState.clearGen) return;
         setActionError(t('vpn.logs.clearErr', { err: parseErr(err) }, 'Failed to clear logs: ' + parseErr(err)));
+      } finally {
+        if (myClearGen === lState.clearGen && isSessionStillValid(epoch)) {
+          render();
+          scheduleNext();
+        }
       }
-      render();
     }
 
     function buildExportText() {
@@ -406,14 +483,18 @@
     }
 
     function reset() {
+      lState.clearGen += 1;
       stopPolling();
       ring.clear();
-      lState.sinceSeq = 0;
-      lState.daemonDropped = 0;
+      lState.nextSeq = 0;
+      lState.lastStreamGeneration = null;
+      lState.daemonDroppedWatermark = 0;
+      lState.daemonDroppedAccum = 0;
       lState.paused = false;
       lState.unsupported = false;
       lState.search = '';
       lState.level = 'all';
+      syncDerivedState();
     }
 
     return {

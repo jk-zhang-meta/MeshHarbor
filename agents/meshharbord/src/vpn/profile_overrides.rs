@@ -25,6 +25,10 @@ use super::subscriptions::{
 const MAX_PROFILE_DOC_BYTES: usize = 2 * 1024 * 1024;
 const PROFILES_SUBDIR: &str = "vpn-profiles";
 
+/// Reserved pseudo-profile ID storing per-tenant global override YAML composed
+/// before every profile's own override YAML.
+pub const GLOBAL_OVERRIDE_PROFILE_ID: &str = "__global__";
+
 /// Validated custom proxy-group entry parsed from a per-profile override YAML.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverrideProxyGroup {
@@ -98,6 +102,11 @@ pub fn profile_override_yaml_path(
         sanitize_slug(tenant_key),
         sanitize_slug(profile_id)
     ))
+}
+
+/// Per-tenant path for the global override YAML (`__global__`), isolated per tenant.
+pub fn global_override_yaml_path(vpn_data_dir: &Path, tenant_key: &str) -> PathBuf {
+    profile_override_yaml_path(vpn_data_dir, tenant_key, GLOBAL_OVERRIDE_PROFILE_ID)
 }
 
 pub fn load_text_file_opt(path: &Path) -> Option<String> {
@@ -509,5 +518,15 @@ append-rules:
         assert!(parse_profile_override_yaml("prepend-rules:\n  - \"UNTERMINATED").is_err());
         assert!(parse_profile_override_yaml("prepend-rules:\n  - NOT_A_RULE").is_err());
         assert!(parse_profile_override_yaml("just bare garbage without colon").is_err());
+    }
+
+    #[test]
+    fn global_override_path_is_reserved_and_tenant_isolated() {
+        let root = Path::new("/tmp/mh-vpn-test");
+        let a = global_override_yaml_path(root, "tenant-alpha");
+        let b = global_override_yaml_path(root, "tenant-beta");
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains(GLOBAL_OVERRIDE_PROFILE_ID));
+        assert!(b.to_string_lossy().contains("tenant-beta"));
     }
 }

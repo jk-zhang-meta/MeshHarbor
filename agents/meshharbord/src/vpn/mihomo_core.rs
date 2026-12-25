@@ -17,9 +17,22 @@ use sha2::{Digest, Sha256};
 const MAX_MIHOMO_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum accepted compressed `.gz` download size (64 MiB).
 const MAX_MIHOMO_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum accepted GeoIP.dat / GeoSite.dat download size (64 MiB).
+const MAX_GEODATA_BYTES: usize = 64 * 1024 * 1024;
 /// Default GeoIP/GeoSite URLs mirrored on `itachi.fans`.
 pub const DEFAULT_GEOIP_URL: &str = "https://www.itachi.fans/rules/geoip.dat";
 pub const DEFAULT_GEOSITE_URL: &str = "https://www.itachi.fans/rules/geosite.dat";
+
+/// Truthful outcome of refreshing local `GeoIP.dat` and `GeoSite.dat` files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeodataRefreshOutcome {
+    /// At least one geodata file was downloaded and atomically updated on disk.
+    Updated,
+    /// Both geodata files are already present and match the current remote content.
+    AlreadyCurrent,
+    /// Download or validation failed for one or more geodata files.
+    Failed(String),
+}
 
 /// One platform artifact entry inside `/api/vpn/core/manifest`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +92,13 @@ pub struct InstalledMihomoCore {
     pub binary_path: PathBuf,
     pub home_dir: PathBuf,
     pub meta: InstalledCoreMeta,
+}
+
+impl InstalledMihomoCore {
+    /// Download and atomically update `GeoIP.dat` and `GeoSite.dat` in `self.home_dir`.
+    pub async fn refresh_geodata_files(&self, force_download: bool) -> Result<GeodataRefreshOutcome> {
+        refresh_geodata_files_in_dir(&self.home_dir, force_download).await
+    }
 }
 
 /// Resolve the release artifact platform token for the current host OS + architecture.
@@ -522,52 +542,150 @@ pub async fn ensure_mihomo_core(
     })
 }
 
-async fn prefetch_geodata_best_effort(home_dir: &Path) {
-    let pairs = [
-        ("GeoIP.dat", DEFAULT_GEOIP_URL),
-        ("GeoSite.dat", DEFAULT_GEOSITE_URL),
-    ];
-    let missing: Vec<(&str, &str)> = pairs
-        .into_iter()
-        .filter(|(file, _)| !home_dir.join(file).is_file())
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
-    let Ok(http) = meshharbor_node_core::http_client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(12))
-        .build()
-    else {
-        return;
+/// Download and atomically install/update `GeoIP.dat` and `GeoSite.dat` inside `home_dir`
+/// with HTTP status, size, and non-HTML validation. Never silently claims `Updated` when
+/// files were skipped, unchanged, or failed.
+pub async fn refresh_geodata_files_in_dir(
+    home_dir: &Path,
+    force_download: bool,
+) -> Result<GeodataRefreshOutcome> {
+    refresh_geodata_files_with_urls(
+        home_dir,
+        force_download,
+        &[
+            ("GeoIP.dat", DEFAULT_GEOIP_URL),
+            ("GeoSite.dat", DEFAULT_GEOSITE_URL),
+        ],
+    )
+    .await
+}
+
+async fn refresh_geodata_files_with_urls(
+    home_dir: &Path,
+    force_download: bool,
+    pairs: &[(&str, &str)],
+) -> Result<GeodataRefreshOutcome> {
+    std::fs::create_dir_all(home_dir)
+        .with_context(|| format!("create mihomo home dir {}", home_dir.display()))?;
+
+    let targets: Vec<(&str, &str)> = if force_download {
+        pairs.to_vec()
+    } else {
+        pairs
+            .iter()
+            .copied()
+            .filter(|(file, _)| {
+                let p = home_dir.join(file);
+                !p.is_file() || std::fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true)
+            })
+            .collect()
     };
-    for (filename, url) in missing {
+    if targets.is_empty() {
+        return Ok(GeodataRefreshOutcome::AlreadyCurrent);
+    }
+
+    let http = meshharbor_node_core::http_client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build HTTP client for geodata refresh")?;
+
+    let mut any_updated = false;
+    let mut failures: Vec<String> = Vec::new();
+    for (filename, url) in targets {
+        let dest = home_dir.join(filename);
+        let existing_sha = dest.is_file().then(|| sha256_file_hex(&dest).ok()).flatten();
         match http.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await
-                    && !bytes.is_empty()
+                if let Some(cl) = resp.content_length()
+                    && cl as usize > MAX_GEODATA_BYTES
                 {
-                    let tmp = home_dir.join(format!(".{filename}.tmp"));
-                    let dest = home_dir.join(filename);
-                    if std::fs::write(&tmp, &bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &dest);
+                    failures.push(format!(
+                        "{filename}: response size {cl} exceeds {MAX_GEODATA_BYTES} byte limit"
+                    ));
+                    continue;
+                }
+                match resp.bytes().await {
+                    Ok(bytes) => {
+                        if bytes.is_empty() {
+                            failures.push(format!("{filename}: empty response body"));
+                            continue;
+                        }
+                        if bytes.len() > MAX_GEODATA_BYTES {
+                            failures.push(format!(
+                                "{filename}: downloaded size {} exceeds {MAX_GEODATA_BYTES} byte limit",
+                                bytes.len()
+                            ));
+                            continue;
+                        }
+                        let prefix: Vec<u8> = bytes
+                            .iter()
+                            .copied()
+                            .skip_while(|b| b.is_ascii_whitespace())
+                            .take(16)
+                            .map(|b| b.to_ascii_lowercase())
+                            .collect();
+                        if prefix.starts_with(b"<!doctype") || prefix.starts_with(b"<html") {
+                            failures.push(format!(
+                                "{filename}: upstream returned HTML error page instead of binary dat"
+                            ));
+                            continue;
+                        }
+                        let new_sha = sha256_bytes_hex(&bytes);
+                        if existing_sha
+                            .as_deref()
+                            .is_some_and(|old| old.eq_ignore_ascii_case(&new_sha))
+                        {
+                            continue;
+                        }
+                        let tmp = home_dir.join(format!(".{filename}.tmp-{}", std::process::id()));
+                        let write_res = (|| -> std::io::Result<()> {
+                            use std::io::Write as _;
+                            let mut f = std::fs::File::create(&tmp)?;
+                            f.write_all(&bytes)?;
+                            f.sync_all()?;
+                            std::fs::rename(&tmp, &dest)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = write_res {
+                            let _ = std::fs::remove_file(&tmp);
+                            failures.push(format!("{filename}: atomic write failed: {e}"));
+                        } else {
+                            any_updated = true;
+                        }
                     }
+                    Err(e) => failures.push(format!("{filename}: read body failed: {e}")),
                 }
             }
-            Ok(resp) => {
-                tracing::debug!(
-                    url,
-                    status = %resp.status(),
-                    "vpn-core: best-effort geodata prefetch returned non-200; Mihomo will fetch on demand"
-                );
-            }
-            Err(e) => {
-                tracing::debug!(
-                    url,
-                    %e,
-                    "vpn-core: best-effort geodata prefetch skipped (offline); Mihomo will handle cleanly"
-                );
-            }
+            Ok(resp) => failures.push(format!("{filename}: HTTP {}", resp.status())),
+            Err(e) => failures.push(format!("{filename}: request failed: {e}")),
+        }
+    }
+
+    if !failures.is_empty() {
+        return Ok(GeodataRefreshOutcome::Failed(failures.join("; ")));
+    }
+    if any_updated {
+        Ok(GeodataRefreshOutcome::Updated)
+    } else {
+        Ok(GeodataRefreshOutcome::AlreadyCurrent)
+    }
+}
+
+async fn prefetch_geodata_best_effort(home_dir: &Path) {
+    match refresh_geodata_files_in_dir(home_dir, false).await {
+        Ok(GeodataRefreshOutcome::Updated | GeodataRefreshOutcome::AlreadyCurrent) => {}
+        Ok(GeodataRefreshOutcome::Failed(reason)) => {
+            tracing::debug!(
+                reason = %reason,
+                "vpn-core: best-effort geodata prefetch skipped; Mihomo will fetch on demand"
+            );
+        }
+        Err(e) => {
+            tracing::debug!(
+                %e,
+                "vpn-core: best-effort geodata prefetch error; Mihomo will fetch on demand"
+            );
         }
     }
 }
@@ -672,5 +790,93 @@ mod tests {
         // Tamper binary on disk -> inspect_cached_core rejects immediately!
         std::fs::write(&bin_path, b"tampered-bytes").unwrap();
         assert!(inspect_cached_core(data_dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_geodata_files_reports_updated_already_current_and_failed_truthfully() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fail_geosite = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_srv = std::sync::Arc::clone(&fail_geosite);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let resp = if path == "/geoip.dat" {
+                    let body = b"GEOIP_BIN_V1";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        std::str::from_utf8(body).unwrap()
+                    )
+                } else if path == "/geosite.dat" {
+                    if fail_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        let body = b"GEOSITE_BIN_V1";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            std::str::from_utf8(body).unwrap()
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let geoip_url = format!("http://127.0.0.1:{port}/geoip.dat");
+        let geosite_url = format!("http://127.0.0.1:{port}/geosite.dat");
+        let pairs = [
+            ("GeoIP.dat", geoip_url.as_str()),
+            ("GeoSite.dat", geosite_url.as_str()),
+        ];
+
+        // 1. Fresh download -> Updated
+        let out1 = refresh_geodata_files_with_urls(tmp.path(), true, &pairs)
+            .await
+            .unwrap();
+        assert_eq!(out1, GeodataRefreshOutcome::Updated);
+        assert_eq!(
+            std::fs::read(tmp.path().join("GeoIP.dat")).unwrap(),
+            b"GEOIP_BIN_V1"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("GeoSite.dat")).unwrap(),
+            b"GEOSITE_BIN_V1"
+        );
+
+        // 2. Second forced download with identical bytes -> AlreadyCurrent
+        let out2 = refresh_geodata_files_with_urls(tmp.path(), true, &pairs)
+            .await
+            .unwrap();
+        assert_eq!(out2, GeodataRefreshOutcome::AlreadyCurrent);
+
+        // 3. Upstream 503 on GeoSite -> Failed (never silently reports success!)
+        fail_geosite.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out3 = refresh_geodata_files_with_urls(tmp.path(), true, &pairs)
+            .await
+            .unwrap();
+        match out3 {
+            GeodataRefreshOutcome::Failed(reason) => {
+                assert!(reason.contains("GeoSite.dat"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Failed on HTTP 503, got {other:?}"),
+        }
+
+        srv.abort();
     }
 }

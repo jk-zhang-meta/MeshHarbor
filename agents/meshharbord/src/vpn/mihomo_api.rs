@@ -279,11 +279,7 @@ impl MihomoProxiesSnapshot {
         let mut extras: Vec<&str> = self
             .proxies
             .iter()
-            .filter(|(k, v)| {
-                v.is_group()
-                    && !k.eq_ignore_ascii_case("GLOBAL")
-                    && !seen.contains(k.as_str())
-            })
+            .filter(|(k, v)| v.is_group() && !seen.contains(k.as_str()))
             .map(|(k, _)| k.as_str())
             .collect();
         extras.sort_unstable();
@@ -365,8 +361,16 @@ struct MihomoProxiesWire {
 struct MihomoConnMetadataWire {
     #[serde(default)]
     network: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
+    #[serde(rename = "sourceIP", default)]
+    source_ip: String,
+    #[serde(rename = "sourcePort", default)]
+    source_port: Value,
     #[serde(default)]
     host: String,
+    #[serde(rename = "sniffHost", default)]
+    sniff_host: String,
     #[serde(rename = "destinationIP", default)]
     destination_ip: String,
     #[serde(rename = "destinationPort", default)]
@@ -375,6 +379,22 @@ struct MihomoConnMetadataWire {
     process: String,
     #[serde(rename = "processPath", default)]
     process_path: String,
+}
+
+fn wire_port_to_opt_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => n.as_u64().filter(|&p| p > 0).map(|p| p.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn non_empty_trimmed(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,6 +434,8 @@ pub struct MihomoConnectionsSnapshot {
     pub download_total: u64,
     pub active_tcp: u64,
     pub active_udp: u64,
+    pub total_active: u64,
+    pub truncated: bool,
     pub connections: Vec<LocalVpnLiveConnection>,
 }
 
@@ -1095,6 +1117,83 @@ impl MihomoRuntimeHandle {
         Ok(())
     }
 
+    /// Select `member` inside selector group `group` with bounded retries for
+    /// transient controller errors right after startup/reload.
+    pub async fn select_proxy_with_retry(
+        &self,
+        group: &str,
+        member: &str,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<()> {
+        let attempts = max_attempts.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 1..=attempts {
+            match self.select_proxy(group, member).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if let Some(reason) = self.try_check_exited() {
+                        return Err(e.context(format!("Mihomo exited during select_proxy: {reason}")));
+                    }
+                    last_err = Some(e);
+                    if attempt < attempts && !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Mihomo select_proxy({group} -> {member}) failed")))
+    }
+
+    /// Fetch a single live proxy or selector group entry (e.g. `GLOBAL`) via
+    /// `GET /proxies/{urlencoded_name}`.
+    pub async fn get_proxy(&self, name: &str) -> Result<MihomoProxyEntry> {
+        let enc = percent_encode_path_segment(name);
+        let url = format!("{}/proxies/{enc}", self.ctrl_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .send()
+            .await
+            .with_context(|| format!("Mihomo GET /proxies/{name}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo GET /proxies/{name} returned HTTP {status}: {body}");
+        }
+        resp.json::<MihomoProxyEntry>()
+            .await
+            .with_context(|| format!("parse Mihomo /proxies/{name} JSON"))
+    }
+
+    /// Fetch a single live proxy or selector group entry with bounded retries for
+    /// transient controller startup/reload errors.
+    pub async fn get_proxy_with_retry(
+        &self,
+        name: &str,
+        max_attempts: usize,
+        backoff: Duration,
+    ) -> Result<MihomoProxyEntry> {
+        let attempts = max_attempts.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 1..=attempts {
+            match self.get_proxy(name).await {
+                Ok(entry) => return Ok(entry),
+                Err(e) => {
+                    if let Some(reason) = self.try_check_exited() {
+                        return Err(e.context(format!("Mihomo exited during get_proxy({name}): {reason}")));
+                    }
+                    last_err = Some(e);
+                    if attempt < attempts && !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("Mihomo GET /proxies/{name} failed")))
+    }
+
     /// Fetch live proxies, groups, current selections, and delay histories via `GET /proxies`.
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
         let url = format!("{}/proxies", self.ctrl_base_url);
@@ -1505,6 +1604,9 @@ impl MihomoRuntimeHandle {
             .context("parse Mihomo /connections JSON")?;
 
         let raw_conns = wire.connections.unwrap_or_default();
+        let limit = max_connections.max(1);
+        let total_active = raw_conns.len() as u64;
+        let truncated = raw_conns.len() > limit;
         let mut active_tcp = 0u64;
         let mut active_udp = 0u64;
         for c in &raw_conns {
@@ -1522,22 +1624,49 @@ impl MihomoRuntimeHandle {
 
         let connections: Vec<LocalVpnLiveConnection> = raw_conns
             .into_iter()
-            .take(max_connections.max(1))
+            .take(limit)
             .map(|c| {
                 let meta = c.metadata;
-                let (host, dst_ip, dst_port, network, process) = match meta {
+                let (
+                    host,
+                    dst_ip,
+                    dst_port,
+                    network,
+                    process,
+                    sniff_host,
+                    source_ip,
+                    source_port,
+                    destination_port,
+                    process_path,
+                    conn_type,
+                ) = match meta {
                     Some(m) => {
                         let port = match &m.destination_port {
                             Value::Number(n) => n.as_u64().unwrap_or(0) as u16,
                             Value::String(s) => s.parse::<u16>().unwrap_or(0),
                             _ => 0,
                         };
+                        let dst_port_str = wire_port_to_opt_string(&m.destination_port);
+                        let src_port_str = wire_port_to_opt_string(&m.source_port);
+                        let proc_path_opt = non_empty_trimmed(m.process_path.clone());
                         let proc_name = if !m.process.is_empty() {
                             m.process
                         } else {
                             m.process_path
                         };
-                        (m.host, m.destination_ip, port, m.network, proc_name)
+                        (
+                            m.host,
+                            m.destination_ip,
+                            port,
+                            m.network,
+                            proc_name,
+                            non_empty_trimmed(m.sniff_host),
+                            non_empty_trimmed(m.source_ip),
+                            src_port_str,
+                            dst_port_str,
+                            proc_path_opt,
+                            non_empty_trimmed(m.conn_type),
+                        )
                     }
                     None => (
                         String::new(),
@@ -1545,6 +1674,12 @@ impl MihomoRuntimeHandle {
                         0,
                         String::new(),
                         String::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
                     ),
                 };
                 LocalVpnLiveConnection {
@@ -1560,6 +1695,12 @@ impl MihomoRuntimeHandle {
                     download: c.download,
                     start: c.start,
                     process,
+                    sniff_host,
+                    source_ip,
+                    source_port,
+                    destination_port,
+                    process_path,
+                    conn_type,
                 }
             })
             .collect();
@@ -1569,6 +1710,8 @@ impl MihomoRuntimeHandle {
             download_total: wire.download_total,
             active_tcp,
             active_udp,
+            total_active,
+            truncated,
             connections,
         })
     }
@@ -1605,6 +1748,65 @@ impl MihomoRuntimeHandle {
             bail!("Mihomo close_connection returned HTTP {status}: {body}");
         }
         Ok(())
+    }
+
+    /// Dedicated Fake-IP DNS cache flush (`POST /cache/fakeip/flush` ONLY; NEVER closes connections).
+    pub async fn flush_fakeip_cache(&self) -> Result<()> {
+        let url = format!("{}/cache/fakeip/flush", self.ctrl_base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("Mihomo POST /cache/fakeip/flush")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Mihomo flush_fakeip_cache returned HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Refresh GeoIP/GeoSite databases in the running Mihomo core (`POST /configs/geo`,
+    /// falling back to `POST /upgrade/geo` on 404/405 for newer Mihomo builds).
+    pub async fn update_geodata(&self) -> Result<()> {
+        let primary_url = format!("{}/configs/geo", self.ctrl_base_url);
+        let resp = self
+            .http
+            .post(&primary_url)
+            .bearer_auth(&self.ctrl_secret)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .context("Mihomo POST /configs/geo")?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            let fallback_url = format!("{}/upgrade/geo", self.ctrl_base_url);
+            let fb_resp = self
+                .http
+                .post(&fallback_url)
+                .bearer_auth(&self.ctrl_secret)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .context("Mihomo POST /upgrade/geo")?;
+            if fb_resp.status().is_success() {
+                return Ok(());
+            }
+            let status = fb_resp.status();
+            let body = fb_resp.text().await.unwrap_or_default();
+            bail!("Mihomo update_geodata (/upgrade/geo) returned HTTP {status}: {body}");
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("Mihomo update_geodata (/configs/geo) returned HTTP {status}: {body}");
     }
 
     /// Flush all stale active connections (`DELETE /connections`) and clear the
@@ -3036,6 +3238,164 @@ mod tests {
         assert!(reqs[2].starts_with("DELETE /connections "));
         assert!(reqs[3].starts_with("POST /cache/fakeip/flush "));
 
+        srv.abort();
+    }
+
+    #[test]
+    fn mihomo_proxies_snapshot_exposes_global_group() {
+        let mut map = HashMap::new();
+        map.insert(
+            "GLOBAL".to_string(),
+            MihomoProxyEntry {
+                name: "GLOBAL".into(),
+                kind: "Selector".into(),
+                now: Some("DIRECT".into()),
+                all: Some(vec!["DIRECT".into(), "HK-01".into()]),
+                history: vec![],
+            },
+        );
+        map.insert(
+            "🚀 节点选择".to_string(),
+            MihomoProxyEntry {
+                name: "🚀 节点选择".into(),
+                kind: "Selector".into(),
+                now: Some("HK-01".into()),
+                all: Some(vec!["HK-01".into(), "DIRECT".into()]),
+                history: vec![],
+            },
+        );
+        let snap = MihomoProxiesSnapshot { proxies: map };
+        let val = snap.to_localapi_groups_json(&["🚀 节点选择".into()]);
+        let groups = val["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["name"], "🚀 节点选择");
+        assert_eq!(groups[1]["name"], "GLOBAL");
+    }
+
+    #[tokio::test]
+    async fn connections_reports_truncation_total_active_and_full_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = json!({
+                    "uploadTotal": 1000,
+                    "downloadTotal": 2000,
+                    "connections": [
+                        {
+                            "id": "c1",
+                            "upload": 10,
+                            "download": 20,
+                            "start": "2026-12-25T00:00:00Z",
+                            "chains": ["HK-01", "🚀 节点选择"],
+                            "rule": "DOMAIN-SUFFIX",
+                            "rulePayload": "example.com",
+                            "metadata": {
+                                "network": "tcp",
+                                "type": "HTTP Connect",
+                                "sourceIP": "127.0.0.1",
+                                "sourcePort": "54321",
+                                "host": "example.com",
+                                "sniffHost": "sniff.example.com",
+                                "destinationIP": "93.184.216.34",
+                                "destinationPort": "443",
+                                "process": "curl",
+                                "processPath": "/usr/bin/curl"
+                            }
+                        },
+                        {
+                            "id": "c2",
+                            "upload": 1,
+                            "download": 2,
+                            "start": "2026-12-25T00:00:01Z",
+                            "chains": ["DIRECT"],
+                            "rule": "MATCH",
+                            "rulePayload": "",
+                            "metadata": {
+                                "network": "udp",
+                                "type": "Socks5",
+                                "sourceIP": "127.0.0.1",
+                                "sourcePort": 54322,
+                                "host": "",
+                                "destinationIP": "8.8.8.8",
+                                "destinationPort": 53
+                            }
+                        }
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        let snap = handle.get_connections_with_limit(1).await.unwrap();
+        assert_eq!(snap.total_active, 2);
+        assert!(snap.truncated);
+        assert_eq!(snap.active_tcp, 1);
+        assert_eq!(snap.active_udp, 1);
+        assert_eq!(snap.connections.len(), 1);
+        let c = &snap.connections[0];
+        assert_eq!(c.sniff_host.as_deref(), Some("sniff.example.com"));
+        assert_eq!(c.source_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(c.source_port.as_deref(), Some("54321"));
+        assert_eq!(c.destination_port.as_deref(), Some("443"));
+        assert_eq!(c.process_path.as_deref(), Some("/usr/bin/curl"));
+        assert_eq!(c.conn_type.as_deref(), Some("HTTP Connect"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dedicated_flush_fakeip_and_update_geodata_endpoints_behave_cleanly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let use_upgrade_geo = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_srv = Arc::clone(&use_upgrade_geo);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().await.push(first_line.clone());
+
+                let status = if first_line.starts_with("POST /configs/geo ")
+                    && flag_srv.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    "404 Not Found"
+                } else {
+                    "204 No Content"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let handle = test_handle_for_controller(port, None);
+        handle.flush_fakeip_cache().await.unwrap();
+        handle.update_geodata().await.unwrap();
+
+        use_upgrade_geo.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.update_geodata().await.unwrap();
+
+        let reqs = seen.lock().await.clone();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].starts_with("POST /cache/fakeip/flush "));
+        assert!(!reqs.iter().any(|r| r.starts_with("DELETE /connections")));
+        assert!(reqs[1].starts_with("POST /configs/geo "));
+        assert!(reqs[2].starts_with("POST /configs/geo "));
+        assert!(reqs[3].starts_with("POST /upgrade/geo "));
         srv.abort();
     }
 }

@@ -38,10 +38,10 @@ use meshharbor_remote_control::models::{
 use meshharbor_remote_control::signaling::ClientMsg;
 use tokio::sync::watch;
 use tunnel_core::localapi::{
-    LocalVpnApplyReq, LocalVpnConnectionsFast, LocalVpnLogsPage, LocalVpnModeResult,
-    LocalVpnProbeGroupResult, LocalVpnProbeItem, LocalVpnProfileDoc, LocalVpnProfileDocSaveReq,
-    LocalVpnProfileDocSaveResult, LocalVpnSelectMemberResult, LocalVpnStatus,
-    LocalVpnSubscriptionsView, LocalVpnWebUiReq, OverlayView,
+    LocalVpnActionResult, LocalVpnApplyReq, LocalVpnConnectionsFast, LocalVpnLogsPage,
+    LocalVpnModeResult, LocalVpnProbeGroupResult, LocalVpnProbeItem, LocalVpnProfileDoc,
+    LocalVpnProfileDocSaveReq, LocalVpnProfileDocSaveResult, LocalVpnSelectMemberResult,
+    LocalVpnStatus, LocalVpnSubscriptionsView, LocalVpnWebUiReq, OverlayView,
 };
 
 use crate::config::{AgentConfig, WriteLock};
@@ -740,6 +740,7 @@ mod runtime {
     pub struct RouterRollbackWatchdog {
         tx_id: u64,
         deadline: std::time::Instant,
+        expires_at_unix_ms: i64,
         window: Duration,
         reason: String,
         cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1032,11 +1033,20 @@ mod runtime {
         smart_bridge: Option<(String, SmartExitBridgeHandle)>,
         /// Active managed custom Mihomo child process (`Edition: itachi-tls-fallback`).
         mihomo: Option<Arc<mihomo_api::MihomoRuntimeHandle>>,
+        mihomo_core_gen: u64,
+        applied_profile_id: Option<String>,
+        cached_live_groups: Option<(u64, Option<String>, serde_json::Value)>,
+        cached_offline_preview:
+            Option<(u64, Option<String>, Option<i64>, mihomo_config::MihomoRenderedConfig)>,
+        groups_revision: u64,
         mihomo_gateway_mode: Option<String>,
         mihomo_ctrl_port: Option<u16>,
         mihomo_ctrl_secret: Option<String>,
         mihomo_group_order: Vec<String>,
         mihomo_effective_rules: Vec<String>,
+        #[cfg(target_os = "linux")]
+        mihomo_listener_health: Option<(bool, bool, bool)>,
+        active_core_binary_sha256: Option<String>,
         core_engine: String,
         core_version: Option<String>,
         core_installed: bool,
@@ -1364,10 +1374,16 @@ mod runtime {
         /// Non-blocking OS system-proxy controller executing all `networksetup`/`reg.exe`/`gsettings`
         /// work inside `tokio::task::spawn_blocking` strictly outside `self.state`.
         sys_proxy_ctrl: sys_proxy::AsyncSystemProxyController,
+        /// Cancellable System Proxy Guard supervisor configuration channel `(enabled, interval_secs)`.
+        sys_proxy_guard_tx: watch::Sender<(bool, u64)>,
+        sys_proxy_guard_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
         /// Bounded live Mihomo `/logs` WebSocket collector + 5,000-entry redacted ring buffer.
         log_collector: logs::MihomoLogCollector,
         /// Monotonic mutation revision returned by fast-path runtime operations (`VpnSelectMember`).
         runtime_rev: std::sync::atomic::AtomicU64,
+        /// Monotonic cache-invalidation revision bumped on every config, subscription, template,
+        /// override, selection, or topology mutation for offline subscription preview caching.
+        preview_config_rev: std::sync::atomic::AtomicU64,
         web_ui_cfg: tokio::sync::Mutex<local_web_ui::LocalWebUiConfig>,
         web_ui_server: tokio::sync::Mutex<Option<local_web_ui::LocalWebUiServerHandle>>,
         server_url: String,
@@ -1435,6 +1451,10 @@ mod runtime {
         fabric_client_slot: Arc<std::sync::RwLock<Option<fabric_client::FabricClientHandle>>>,
         #[cfg(all(feature = "vpn-ingress", test))]
         fabric_config_override: std::sync::Mutex<Option<fabric_client::FabricClientConfig>>,
+        #[cfg(test)]
+        last_reconcile_force_reapply_drift: std::sync::Mutex<Option<bool>>,
+        #[cfg(test)]
+        force_sys_proxy_error: std::sync::Mutex<Option<String>>,
     }
 
     impl VpnRuntimeManager {
@@ -1502,6 +1522,10 @@ mod runtime {
                 None => ("rust-builtin".to_string(), None, false),
             };
             let gw_cfg = GatewayRuntimeConfig::from_agent_config(cfg, &vpn_data_dir);
+            let (sys_proxy_guard_tx, _sys_proxy_guard_rx) = watch::channel((
+                gw_cfg.advanced.system_proxy_guard,
+                gw_cfg.advanced.system_proxy_guard_interval_secs,
+            ));
             let sys_proxy_ctrl =
                 sys_proxy::AsyncSystemProxyController::new(sys_proxy::default_backup_path());
             let init_sys_proxy_snap = sys_proxy_ctrl.snapshot_sync();
@@ -1523,8 +1547,11 @@ mod runtime {
                 sub_sync_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 profile_doc_save_lock: tokio::sync::Mutex::new(()),
                 sys_proxy_ctrl,
+                sys_proxy_guard_tx,
+                sys_proxy_guard_task: std::sync::Mutex::new(None),
                 log_collector: logs::MihomoLogCollector::new(),
                 runtime_rev: std::sync::atomic::AtomicU64::new(init_applied_rev),
+                preview_config_rev: std::sync::atomic::AtomicU64::new(1),
                 web_ui_cfg: tokio::sync::Mutex::new(web_ui_cfg),
                 web_ui_server: tokio::sync::Mutex::new(None),
                 server_url,
@@ -1576,11 +1603,19 @@ mod runtime {
                     firewall_installed: false,
                     smart_bridge: None,
                     mihomo: None,
+                    mihomo_core_gen: 0,
+                    applied_profile_id: None,
+                    cached_live_groups: None,
+                    cached_offline_preview: None,
+                    groups_revision: 0,
                     mihomo_gateway_mode: None,
                     mihomo_ctrl_port: None,
                     mihomo_ctrl_secret: None,
                     mihomo_group_order: Vec::new(),
                     mihomo_effective_rules: Vec::new(),
+                    #[cfg(target_os = "linux")]
+                    mihomo_listener_health: None,
+                    active_core_binary_sha256: None,
                     core_engine: init_engine,
                     core_version: init_version,
                     core_installed: init_installed,
@@ -1612,6 +1647,10 @@ mod runtime {
                 fabric_client_slot: Arc::new(std::sync::RwLock::new(None)),
                 #[cfg(all(feature = "vpn-ingress", test))]
                 fabric_config_override: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                last_reconcile_force_reapply_drift: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                force_sys_proxy_error: std::sync::Mutex::new(None),
             })
         }
 
@@ -1721,11 +1760,25 @@ mod runtime {
         pub async fn bootstrap_from_config(&self) {
             self.ensure_netwatch_roam_listener();
             self.ensure_subscription_refresh_loop();
+            {
+                let st = self.state.lock().await;
+                self.sync_system_proxy_guard_supervisor(
+                    st.cfg.advanced.system_proxy_guard,
+                    st.cfg.advanced.system_proxy_guard_interval_secs,
+                );
+            }
             if let Err(e) = self.reconcile_local_web_ui().await {
                 tracing::warn!(%e, "vpn: bootstrap local Web UI reconciliation failed");
             }
-            if !self.server_url.is_empty() && !self.agent_token.is_empty() {
-                if let Err(e) = self.sync_subscriptions_lock_free(None, false).await {
+            let has_creds = !self.server_url.is_empty() && !self.agent_token.is_empty();
+            let has_due_custom = !has_creds
+                && self
+                    .subscriptions
+                    .lock()
+                    .await
+                    .needs_periodic_refresh(subscriptions::now_unix_ms());
+            if has_creds || has_due_custom {
+                if let Err(e) = self.sync_subscriptions_lock_free(None, !has_creds).await {
                     tracing::debug!(%e, "vpn: startup subscription sync failed; using offline cache if available");
                 }
             }
@@ -1746,11 +1799,14 @@ mod runtime {
             }
         }
 
+        fn bump_preview_config_rev(&self) -> u64 {
+            self.preview_config_rev
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1)
+        }
+
         fn ensure_subscription_refresh_loop(&self) {
             if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            if self.server_url.is_empty() || self.agent_token.is_empty() {
                 return;
             }
             let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -1788,6 +1844,117 @@ mod runtime {
                     }
                 }
             }));
+        }
+
+        /// Update or wake the single cancellable System Proxy Guard supervisor task.
+        /// Spawns lazily only when enabled; parks with zero wakeups when disabled.
+        fn sync_system_proxy_guard_supervisor(&self, enabled: bool, interval_secs: u64) {
+            let clamped =
+                runtime_settings::clamp_system_proxy_guard_interval_secs(interval_secs);
+            self.sys_proxy_guard_tx.send_replace((enabled, clamped));
+            if !enabled || self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let mut slot = self
+                .sys_proxy_guard_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+                return;
+            }
+            let mut rx = self.sys_proxy_guard_tx.subscribe();
+            let weak = self.self_weak.clone();
+            *slot = Some(rt.spawn(async move {
+                loop {
+                    let (guard_on, secs) = *rx.borrow_and_update();
+                    if !guard_on {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let period = Duration::from_secs(
+                        runtime_settings::clamp_system_proxy_guard_interval_secs(secs),
+                    );
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep(period) => {
+                            let Some(mgr) = weak.upgrade() else {
+                                break;
+                            };
+                            if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            mgr.reconcile_system_proxy_drift_if_active(true).await;
+                        }
+                    }
+                }
+            }));
+        }
+
+        async fn reconcile_system_proxy_drift_if_active(&self, force_reapply_drift: bool) {
+            #[cfg(test)]
+            {
+                *self
+                    .last_reconcile_force_reapply_drift
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(force_reapply_drift);
+            }
+            let target = {
+                let st = self.state.lock().await;
+                if st.running
+                    && st.cfg.enabled
+                    && st.cfg.gateway_mode == "proxy"
+                    && st.cfg.system_proxy
+                {
+                    Some((
+                        st.cfg.listen_port,
+                        st.cfg.advanced.system_proxy_bypass.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            let Some((port, bypass)) = target else {
+                return;
+            };
+            let (res, snap) = self
+                .sys_proxy_ctrl
+                .reconcile_if_enabled(
+                    "127.0.0.1".to_string(),
+                    port,
+                    bypass,
+                    force_reapply_drift,
+                )
+                .await;
+            let mut st = self.state.lock().await;
+            st.sys_proxy_enabled = snap.enabled;
+            st.sys_proxy_recovery_pending = snap.recovery_pending;
+            match res {
+                Ok(reapplied) => {
+                    st.sys_proxy_error = None;
+                    if reapplied {
+                        tracing::info!(
+                            port,
+                            "vpn: system proxy guard repaired OS proxy drift"
+                        );
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tracing::warn!(%msg, "vpn: system proxy drift reconciliation failed");
+                    st.sys_proxy_error = Some(msg);
+                }
+            }
         }
 
         async fn background_sync_subscriptions_and_reconcile(
@@ -1872,6 +2039,51 @@ mod runtime {
             Ok(())
         }
 
+        async fn clear_mihomo_handle_if_current(&self, target: &Arc<mihomo_api::MihomoRuntimeHandle>) {
+            let mut st = self.state.lock().await;
+            if st
+                .mihomo
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, target))
+            {
+                st.mihomo = None;
+                st.mihomo_gateway_mode = None;
+                st.mihomo_ctrl_port = None;
+                st.mihomo_ctrl_secret = None;
+                st.mihomo_group_order.clear();
+                st.mihomo_effective_rules.clear();
+                #[cfg(target_os = "linux")]
+                {
+                    st.mihomo_listener_health = None;
+                }
+                st.active_core_binary_sha256 = None;
+                st.applied_profile_id = None;
+                st.cached_live_groups = None;
+                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
+                st.groups_revision = st.groups_revision.wrapping_add(1);
+                st.tls_fallback_enabled = false;
+                st.running = false;
+                st.listen_addr = None;
+            }
+        }
+
+        /// Cleanly tear down `active`, clear any stale `st.mihomo` reference pointing to it,
+        /// and restore `config.prev.yaml` when candidate activation fails.
+        async fn abort_mihomo_activation(
+            &self,
+            active: Arc<mihomo_api::MihomoRuntimeHandle>,
+            had_prev_config: bool,
+            backup_path: &std::path::Path,
+            config_path: &std::path::Path,
+        ) {
+            self.log_collector.detach();
+            self.clear_mihomo_handle_if_current(&active).await;
+            active.stop_and_wait().await;
+            if had_prev_config && backup_path.is_file() {
+                let _ = std::fs::rename(backup_path, config_path);
+            }
+        }
+
         async fn stop_mihomo_and_bridge(&self) {
             self.log_collector.detach();
             let (mihomo_opt, bridge_opt) = {
@@ -1881,6 +2093,15 @@ mod runtime {
                 st.mihomo_ctrl_secret = None;
                 st.mihomo_group_order.clear();
                 st.mihomo_effective_rules.clear();
+                #[cfg(target_os = "linux")]
+                {
+                    st.mihomo_listener_health = None;
+                }
+                st.active_core_binary_sha256 = None;
+                st.applied_profile_id = None;
+                st.cached_live_groups = None;
+                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
+                st.groups_revision = st.groups_revision.wrapping_add(1);
                 st.tls_fallback_enabled = false;
                 (st.mihomo.take(), st.smart_bridge.take())
             };
@@ -1894,7 +2115,27 @@ mod runtime {
 
         /// Enable OS system proxy inside `spawn_blocking` outside `self.state`, then sync truthful
         /// status/recovery fields back into `ManagerState`.
-        async fn apply_system_proxy_async(&self, host: &str, port: u16, bypass: Vec<String>) {
+        async fn apply_system_proxy_async(
+            &self,
+            host: &str,
+            port: u16,
+            bypass: Vec<String>,
+        ) -> Result<()> {
+            #[cfg(test)]
+            {
+                let forced_err = self
+                    .force_sys_proxy_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(err_msg) = forced_err {
+                    let mut st = self.state.lock().await;
+                    st.sys_proxy_enabled = false;
+                    st.sys_proxy_error = Some(err_msg.clone());
+                    st.last_error = Some(err_msg.clone());
+                    return Err(anyhow!("{err_msg}"));
+                }
+            }
             let (res, snap) = self
                 .sys_proxy_ctrl
                 .enable(host.to_string(), port, bypass)
@@ -1905,19 +2146,35 @@ mod runtime {
             match res {
                 Ok(_) => {
                     st.sys_proxy_error = None;
+                    Ok(())
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     tracing::warn!(%msg, "vpn: could not enable OS system proxy; mixed proxy remains active");
                     st.sys_proxy_error = Some(msg.clone());
                     st.last_error = Some(msg);
+                    Err(e)
                 }
             }
         }
 
         /// Disable/restore OS system proxy inside `spawn_blocking` outside `self.state`,
         /// preserving honest `enabled`/`recovery_pending`/`error` if restore fails.
-        async fn disable_system_proxy_async(&self) {
+        async fn disable_system_proxy_async(&self) -> Result<()> {
+            #[cfg(test)]
+            {
+                let forced_err = self
+                    .force_sys_proxy_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(err_msg) = forced_err {
+                    let mut st = self.state.lock().await;
+                    st.sys_proxy_error = Some(err_msg.clone());
+                    st.last_error = Some(err_msg.clone());
+                    return Err(anyhow!("{err_msg}"));
+                }
+            }
             let (res, snap) = self.sys_proxy_ctrl.disable().await;
             let mut st = self.state.lock().await;
             st.sys_proxy_enabled = snap.enabled;
@@ -1925,11 +2182,13 @@ mod runtime {
             match res {
                 Ok(()) => {
                     st.sys_proxy_error = None;
+                    Ok(())
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     st.sys_proxy_error = Some(msg.clone());
                     st.last_error = Some(msg);
+                    Err(e)
                 }
             }
         }
@@ -1949,6 +2208,15 @@ mod runtime {
             }
             if let Some(task) = self
                 .sub_sync_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                task.abort();
+            }
+            self.sys_proxy_guard_tx.send_replace((false, 30));
+            if let Some(task) = self
+                .sys_proxy_guard_task
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
@@ -1984,7 +2252,7 @@ mod runtime {
                 let _ = self.teardown_openwrt_if_active(true).await;
                 self.openwrt_worker.stop_worker();
             }
-            self.disable_system_proxy_async().await;
+            let _ = self.disable_system_proxy_async().await;
             {
                 let mut st = self.state.lock().await;
                 st.running = false;
@@ -2068,6 +2336,7 @@ mod runtime {
                         if let Some(reason) = mihomo.try_check_exited() {
                             self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
                                 .await;
+                            return;
                         } else {
                             tracing::warn!(
                                 summary = %summary,
@@ -2077,6 +2346,9 @@ mod runtime {
                         }
                     }
                 }
+                let force_reapply_drift = self.state.lock().await.cfg.advanced.system_proxy_guard;
+                self.reconcile_system_proxy_drift_if_active(force_reapply_drift)
+                    .await;
             } else if should_retry_core
                 && let Some(mgr) = self.self_weak.upgrade()
                 && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2106,6 +2378,10 @@ mod runtime {
                         tracing::debug!(%e, "vpn: post-roam Mihomo reconcile retry did not activate");
                     }
                 });
+            } else {
+                let force_reapply_drift = self.state.lock().await.cfg.advanced.system_proxy_guard;
+                self.reconcile_system_proxy_drift_if_active(force_reapply_drift)
+                    .await;
             }
         }
 
@@ -2253,6 +2529,15 @@ mod runtime {
                 st.mihomo_ctrl_secret = None;
                 st.mihomo_group_order.clear();
                 st.mihomo_effective_rules.clear();
+                #[cfg(target_os = "linux")]
+                {
+                    st.mihomo_listener_health = None;
+                }
+                st.active_core_binary_sha256 = None;
+                st.applied_profile_id = None;
+                st.cached_live_groups = None;
+                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
+                st.groups_revision = st.groups_revision.wrapping_add(1);
                 st.tls_fallback_enabled = false;
                 st.running = false;
                 st.listen_addr = None;
@@ -2276,7 +2561,7 @@ mod runtime {
                 }
                 (removed, recover)
             };
-            self.disable_system_proxy_async().await;
+            let _ = self.disable_system_proxy_async().await;
             if let Some(m) = removed {
                 m.stop_and_wait().await;
             }
@@ -2573,6 +2858,7 @@ mod runtime {
                     st.topology = Some(snapshot);
                     st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
                 }
+                self.bump_preview_config_rev();
                 tracing::info!(
                     exits = payload.exits.len(),
                     entries = payload.entries.len(),
@@ -2615,6 +2901,7 @@ mod runtime {
                 st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
                 selections_pruned.then(|| st.cfg.clone())
             };
+            self.bump_preview_config_rev();
             if let Some(cfg_pruned) = cfg_to_persist {
                 self.persist_gateway_config(&cfg_pruned).await;
             }
@@ -2694,7 +2981,21 @@ mod runtime {
                         && st.firewall_installed
                         && st.openwrt_mix.is_some()
                     {
-                        Some(build_openwrt_mix_config(&st.cfg, st.topology.as_ref()))
+                        let udp_ok = st
+                            .openwrt_mix
+                            .as_ref()
+                            .map(|c| c.listener_health().1)
+                            .unwrap_or(true);
+                        match resolve_openwrt_mix_config(&st.cfg, st.topology.as_ref(), udp_ok) {
+                            Ok(cfg) => Some(cfg),
+                            Err(e) => {
+                                tracing::warn!(
+                                    %e,
+                                    "vpn: skipping OpenWrt topology firewall refresh due to unresolved LAN interfaces"
+                                );
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
@@ -3943,6 +4244,8 @@ mod runtime {
             let watchdog = RouterRollbackWatchdog {
                 tx_id,
                 deadline: std::time::Instant::now() + window,
+                expires_at_unix_ms: subscriptions::now_unix_ms()
+                    .saturating_add(window.as_millis().min(i64::MAX as u128) as i64),
                 window,
                 reason: reason_str.clone(),
                 cancel_tx: Some(cancel_tx),
@@ -4055,36 +4358,38 @@ mod runtime {
         /// Confirm a pending transactional router change, disarming the rollback watchdog
         /// and atomically committing the active configuration + topology + bridge state into
         /// `last_known_good.json`.
-        pub async fn confirm_apply(&self, tx_id: Option<u64>) -> Result<bool> {
+        pub async fn confirm_apply(&self, expected_apply_id: Option<u64>) -> Result<bool> {
+            let Some(expected_id) = expected_apply_id else {
+                return Err(anyhow!("confirm_apply requires explicit pending apply_id"));
+            };
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let live_bridge = self.bridge.snapshot_dynamic_state();
-            let (disarmed, cfg_to_persist) = {
+            let cfg_to_persist = {
                 let mut st = self.state.lock().await;
-                let matches = match (tx_id, st.rollback_watchdog.as_ref()) {
-                    (Some(want), Some(wd)) => wd.tx_id() == want,
-                    (None, Some(_)) => true,
-                    _ => false,
-                };
-                let disarmed = if matches {
-                    if let Some(mut wd) = st.rollback_watchdog.take() {
-                        wd.disarm();
-                    }
-                    true
-                } else {
-                    false
-                };
+                let matches = st
+                    .rollback_watchdog
+                    .as_ref()
+                    .is_some_and(|wd| wd.tx_id() == expected_id);
+                if !matches {
+                    return Ok(false);
+                }
                 let rev = st.applied_rev;
                 let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
+                // Persist LKG BEFORE disarming the rollback watchdog so a storage failure
+                // never drops rollback protection for an unconfirmed configuration (P0 #5a).
                 st.tx.commit_success(rev, snap)?;
+                if let Some(mut wd) = st.rollback_watchdog.take() {
+                    wd.disarm();
+                }
                 st.lkg_topology = st.topology.clone();
                 st.lkg_bridge_state = Some(live_bridge);
                 st.apply_state = "applied".to_string();
                 st.apply_error = None;
                 st.last_error = st.sys_proxy_error.clone();
-                (disarmed, st.cfg.clone())
+                st.cfg.clone()
             };
             self.persist_gateway_config(&cfg_to_persist).await;
-            Ok(disarmed)
+            Ok(true)
         }
 
         /// Atomically restore the router/gateway configuration, topology, bridge mappings,
@@ -4124,6 +4429,11 @@ mod runtime {
                 next_cfg
             };
 
+            self.bump_preview_config_rev();
+            self.sync_system_proxy_guard_supervisor(
+                restored_cfg.advanced.system_proxy_guard,
+                restored_cfg.advanced.system_proxy_guard_interval_secs,
+            );
             let epoch = self
                 .lifecycle_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -4152,8 +4462,9 @@ mod runtime {
         /// Shared Mihomo candidate compilation helper used by BOTH
         /// `preflight_validate_gateway_config()` and `try_reconcile_mihomo_locked()`.
         ///
-        /// Enforces: subscription denial fail-closed check -> `sanitize_tls_fallback()` ->
-        /// `verify_tls_fallback_invariant()` -> mandatory safety bypasses & terminal `MATCH`.
+        /// Enforces: subscription denial fail-closed check -> global (`__global__`) override ->
+        /// per-profile override -> `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
+        /// mandatory safety bypasses & terminal `MATCH`.
         async fn compile_mihomo_candidate_for_state(
             &self,
             cfg_snap: &GatewayRuntimeConfig,
@@ -4163,7 +4474,7 @@ mod runtime {
             bridge_secret: &str,
             ctrl_port: u16,
             ctrl_secret: &str,
-        ) -> Result<(mihomo_config::MihomoRenderedConfig, bool)> {
+        ) -> Result<(mihomo_config::MihomoRenderedConfig, bool, Option<String>)> {
             let (sub_res, active_id, tenant_slug) = {
                 let sub = self.subscriptions.lock().await;
                 (
@@ -4180,6 +4491,13 @@ mod runtime {
                 subscriptions::ActiveSubscriptionResolution::None => None,
             };
             let has_subscription = active_sub.is_some();
+            let compiled_profile_id = active_sub.as_ref().map(|p| p.profile_id.clone());
+
+            let global_ov_path =
+                profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
+            let parsed_global_override = profile_overrides::load_text_file_opt(&global_ov_path)
+                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                .transpose()?;
 
             let ov_path = profile_overrides::profile_override_yaml_path(
                 &self.vpn_data_dir,
@@ -4221,11 +4539,12 @@ mod runtime {
                     extra_exclude_ips: &[],
                 },
                 Some(&cfg_snap.advanced),
+                parsed_global_override.as_ref(),
                 parsed_override.as_ref(),
             )
             .map_err(|inv_err| anyhow!("rendered Mihomo config failed preflight invariant: {inv_err}"))?;
 
-            Ok((rendered, has_subscription))
+            Ok((rendered, has_subscription, compiled_profile_id))
         }
 
         /// Preflight-validate the rendered Mihomo YAML (`tls-fallback` single-profile invariant
@@ -4251,7 +4570,7 @@ mod runtime {
                 )
                 .await
             {
-                Ok((rendered, _)) => (Some(rendered), true),
+                Ok((rendered, _, _)) => (Some(rendered), true),
                 Err(e) => {
                     errors.push(e.to_string());
                     (None, false)
@@ -4294,13 +4613,26 @@ mod runtime {
                 #[cfg(target_os = "linux")]
                 {
                     if cfg_snap.gateway_mode == "router_mix" {
-                        let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
-                        let stage_dir = self.vpn_data_dir.join("nft-preflight");
-                        match openwrt_mix::preflight_validate_nftables_rules(&mix_cfg, &stage_dir) {
-                            Ok(openwrt_mix::NftPreflightOutcome::Validated) => "passed".to_string(),
-                            Ok(openwrt_mix::NftPreflightOutcome::SkippedNoNftBinary) => {
-                                warnings.push("nft binary not found; skipped `nft -c -f`".into());
-                                "skipped (nft unavailable)".to_string()
+                        match resolve_openwrt_mix_config(&cfg_snap, topo_opt.as_ref(), true) {
+                            Ok(mix_cfg) => {
+                                let stage_dir = self.vpn_data_dir.join("nft-preflight");
+                                match openwrt_mix::preflight_validate_nftables_rules(
+                                    &mix_cfg, &stage_dir,
+                                ) {
+                                    Ok(openwrt_mix::NftPreflightOutcome::Validated) => {
+                                        "passed".to_string()
+                                    }
+                                    Ok(openwrt_mix::NftPreflightOutcome::SkippedNoNftBinary) => {
+                                        warnings.push(
+                                            "nft binary not found; skipped `nft -c -f`".into(),
+                                        );
+                                        "skipped (nft unavailable)".to_string()
+                                    }
+                                    Err(e) => {
+                                        errors.push(e.to_string());
+                                        format!("failed: {e}")
+                                    }
+                                }
                             }
                             Err(e) => {
                                 errors.push(e.to_string());
@@ -4394,6 +4726,15 @@ mod runtime {
                 prev_active_template_sha256,
             ) = {
                 let mut st = self.state.lock().await;
+                if let Some(ref wd) = st.rollback_watchdog {
+                    tracing::warn!(
+                        desired_rev,
+                        pending_tx_id = wd.tx_id(),
+                        "vpn: deferring Admin VpnGatewayConfig while local router rollback confirmation is pending"
+                    );
+                    drop(st);
+                    return self.build_server_gateway_status().await;
+                }
                 if desired_rev > 0 && desired_rev < st.latest_desired_rev {
                     tracing::info!(
                         desired_rev,
@@ -4483,6 +4824,7 @@ mod runtime {
                     lan_fail_policy_wire_to_str(payload.lan_fail_policy).to_string();
                 st.last_scope_rev = st.last_scope_rev.max(incoming_scope_rev);
             }
+            self.bump_preview_config_rev();
 
             // 3. Reconcile data-plane proxy / DNS / OpenWrt firewall rules.
             let reconcile_res = self.reconcile_gateway_locked(epoch).await;
@@ -4813,6 +5155,107 @@ mod runtime {
 
         // ─────────────────────── LocalAPI Handlers ───────────────────────
 
+        /// Compile (or return cached) offline subscription preview when Mihomo is stopped,
+        /// distinguishing active compiled subscription preview, denied/failed subscription
+        /// (`Unavailable` — NEVER falling back to stale legacy), and pure legacy engine mode.
+        async fn compile_offline_subscription_preview(&self) -> OfflinePreview {
+            let now_ms = subscriptions::now_unix_ms();
+            let (sub_res, active_id, active_has_error) = {
+                let sub = self.subscriptions.lock().await;
+                let res = sub.active_resolution(now_ms);
+                let active = sub.active_subscription_id().to_string();
+                let view = sub.view();
+                let has_err = if active == "auto" {
+                    view.auto_profile
+                        .as_ref()
+                        .is_some_and(|a| !a.allowed || a.last_error.is_some())
+                } else {
+                    true
+                };
+                (res, active, has_err)
+            };
+
+            let prof = match sub_res {
+                subscriptions::ActiveSubscriptionResolution::Profile(p) => p,
+                subscriptions::ActiveSubscriptionResolution::Denied { .. } => {
+                    self.state.lock().await.cached_offline_preview = None;
+                    return OfflinePreview::Unavailable;
+                }
+                subscriptions::ActiveSubscriptionResolution::None => {
+                    self.state.lock().await.cached_offline_preview = None;
+                    if active_id != "auto" || active_has_error {
+                        return OfflinePreview::Unavailable;
+                    }
+                    return OfflinePreview::Legacy;
+                }
+            };
+
+            let cur_rev = self
+                .preview_config_rev
+                .load(std::sync::atomic::Ordering::Acquire);
+            let (cfg_snap, topo_opt, cached_tpl, cached_hit) = {
+                let st = self.state.lock().await;
+                let hit = st.cached_offline_preview.as_ref().and_then(
+                    |(rev, pid, exp_ms, rendered)| {
+                        if *rev == cur_rev
+                            && pid.as_deref() == Some(prof.profile_id.as_str())
+                            && exp_ms.is_none_or(|exp| now_ms < exp)
+                        {
+                            Some(rendered.clone())
+                        } else {
+                            None
+                        }
+                    },
+                );
+                let norm_preset = normalize_template_preset(&st.cfg.template_preset);
+                let tpl = st.cached_templates.get(&norm_preset).cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl, hit)
+            };
+
+            if let Some(rendered) = cached_hit {
+                return OfflinePreview::Ready {
+                    profile_id: prof.profile_id,
+                    rendered,
+                    selections: cfg_snap.group_selections,
+                };
+            }
+
+            let compiled = self
+                .compile_mihomo_candidate_for_state(
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    cached_tpl.as_ref(),
+                    0,
+                    "",
+                    1,
+                    "",
+                )
+                .await;
+            let Ok((rendered, _, compiled_pid)) = compiled else {
+                self.state.lock().await.cached_offline_preview = None;
+                return OfflinePreview::Unavailable;
+            };
+            if rendered.uses_legacy_bridge {
+                return OfflinePreview::Legacy;
+            }
+            let pid = compiled_pid.unwrap_or(prof.profile_id);
+            {
+                let mut st = self.state.lock().await;
+                st.cached_offline_preview = Some((
+                    cur_rev,
+                    Some(pid.clone()),
+                    prof.expires_at_ms,
+                    rendered.clone(),
+                ));
+                st.groups_revision = st.groups_revision.max(cur_rev);
+            }
+            OfflinePreview::Ready {
+                profile_id: pid,
+                rendered,
+                selections: cfg_snap.group_selections,
+            }
+        }
+
         pub async fn local_status(&self) -> LocalVpnStatus {
             self.local_status_with_heavy(true).await
         }
@@ -4838,13 +5281,19 @@ mod runtime {
 
             // Clone active Mihomo handle + preferred group order without holding `self.state`
             // across loopback HTTP controller calls!
-            let (mihomo_opt, group_order) = {
+            let (mihomo_opt, group_order, polled_core_gen, polled_profile_id) = {
                 let st = self.state.lock().await;
-                (st.mihomo.clone(), st.mihomo_group_order.clone())
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_group_order.clone(),
+                    st.mihomo_core_gen,
+                    st.applied_profile_id.clone(),
+                )
             };
             // P2-3: Detect unexpected Mihomo child exit immediately before polling loopback API,
             // invalidate cached running/listener state, record exit reason, and schedule recovery.
-            let (mihomo_conns, mihomo_proxies, mihomo_rule_providers, mihomo_rules) =
+            let mut mihomo_running_after_poll = false;
+            let (mut mihomo_conns, mihomo_proxies, mut mihomo_rule_providers, mut mihomo_rules) =
                 if let Some(ref mihomo) = mihomo_opt {
                     if let Some(reason) = mihomo.try_check_exited() {
                         self.handle_unexpected_mihomo_exit(mihomo, reason, true)
@@ -4870,6 +5319,7 @@ mod runtime {
                                 .await;
                             (None, None, None, None)
                         } else {
+                            mihomo_running_after_poll = true;
                             let live_rp = rp_res.ok().and_then(Result::ok);
                             let live_rules = r_res.ok().and_then(Result::ok);
                             (c_res.ok(), p_res.ok(), live_rp, live_rules)
@@ -4885,6 +5335,7 @@ mod runtime {
                                 .await;
                             (None, None, None, None)
                         } else {
+                            mihomo_running_after_poll = true;
                             (None, p_res.ok(), None, None)
                         }
                     }
@@ -4893,13 +5344,273 @@ mod runtime {
                     (None, None, None, None)
                 };
 
-            let groups = match mihomo_proxies {
-                Some(ref p) => p.to_localapi_groups_json(&group_order),
-                None => self.engine.list_groups_and_outbounds(),
+            enum LiveGroupsResolution {
+                Resolved(serde_json::Value, Option<String>, bool, Option<String>),
+                RetryCurrent {
+                    mihomo: Arc<mihomo_api::MihomoRuntimeHandle>,
+                    group_order: Vec<String>,
+                    core_gen: u64,
+                    profile_id: Option<String>,
+                },
+                UseOfflinePreview,
+            }
+
+            let initial_resolution = if mihomo_running_after_poll {
+                let mut st = self.state.lock().await;
+                if st.mihomo_core_gen == polled_core_gen {
+                    match mihomo_proxies {
+                        Some(ref p) => {
+                            let live = p.to_localapi_groups_json(&group_order);
+                            let changed = st
+                                .cached_live_groups
+                                .as_ref()
+                                .is_none_or(|(g, _, prev)| *g != polled_core_gen || *prev != live);
+                            st.cached_live_groups = Some((
+                                polled_core_gen,
+                                polled_profile_id.clone(),
+                                live.clone(),
+                            ));
+                            if changed {
+                                st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
+                            }
+                            LiveGroupsResolution::Resolved(
+                                live,
+                                Some("mihomo".to_string()),
+                                false,
+                                polled_profile_id,
+                            )
+                        }
+                        None => {
+                            // Mihomo is still running, but `/proxies` failed/timed out:
+                            // return cached live groups marked stale — NEVER fabricate offline preview!
+                            let (cached_val, cached_pid) = match st.cached_live_groups.as_ref() {
+                                Some((gen_id, pid, val)) if *gen_id == polled_core_gen => {
+                                    (val.clone(), pid.clone().or(polled_profile_id))
+                                }
+                                _ => (
+                                    serde_json::json!({ "groups": [], "outbounds": [] }),
+                                    polled_profile_id,
+                                ),
+                            };
+                            LiveGroupsResolution::Resolved(
+                                cached_val,
+                                Some("mihomo".to_string()),
+                                true,
+                                cached_pid,
+                            )
+                        }
+                    }
+                } else {
+                    // P1 #12: `mihomo_core_gen` changed while our controller request was in flight!
+                    // DISCARD the obsolete response (groups, connections, rules, rule providers)
+                    // so we NEVER publish an obsolete generation's groups as fresh!
+                    mihomo_conns = None;
+                    mihomo_rule_providers = None;
+                    mihomo_rules = None;
+                    if let Some(cur_mihomo) = st.mihomo.clone() {
+                        LiveGroupsResolution::RetryCurrent {
+                            mihomo: cur_mihomo,
+                            group_order: st.mihomo_group_order.clone(),
+                            core_gen: st.mihomo_core_gen,
+                            profile_id: st.applied_profile_id.clone(),
+                        }
+                    } else {
+                        LiveGroupsResolution::UseOfflinePreview
+                    }
+                }
+            } else {
+                LiveGroupsResolution::UseOfflinePreview
+            };
+
+            let final_resolution = match initial_resolution {
+                LiveGroupsResolution::RetryCurrent {
+                    mihomo: cur_mihomo,
+                    group_order: cur_order,
+                    core_gen: cur_gen,
+                    profile_id: cur_pid,
+                } => {
+                    if let Some(reason) = cur_mihomo.try_check_exited() {
+                        self.handle_unexpected_mihomo_exit(&cur_mihomo, reason, true)
+                            .await;
+                        LiveGroupsResolution::UseOfflinePreview
+                    } else {
+                        let retry_proxies = match cur_mihomo.get_proxies().await {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                if let Some(reason) = cur_mihomo.try_check_exited() {
+                                    self.handle_unexpected_mihomo_exit(&cur_mihomo, reason, true)
+                                        .await;
+                                    None
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let mut st = self.state.lock().await;
+                        if st.mihomo.is_none() {
+                            LiveGroupsResolution::UseOfflinePreview
+                        } else if st.mihomo_core_gen == cur_gen {
+                            match retry_proxies {
+                                Some(ref p) => {
+                                    let live = p.to_localapi_groups_json(&cur_order);
+                                    let changed = st.cached_live_groups.as_ref().is_none_or(
+                                        |(g, _, prev)| *g != cur_gen || *prev != live,
+                                    );
+                                    st.cached_live_groups =
+                                        Some((cur_gen, cur_pid.clone(), live.clone()));
+                                    if changed {
+                                        st.groups_revision =
+                                            st.groups_revision.wrapping_add(1).max(1);
+                                    }
+                                    LiveGroupsResolution::Resolved(
+                                        live,
+                                        Some("mihomo".to_string()),
+                                        false,
+                                        cur_pid,
+                                    )
+                                }
+                                None => {
+                                    let (cached_val, cached_pid) =
+                                        match st.cached_live_groups.as_ref() {
+                                            Some((gen_id, pid, val)) if *gen_id == cur_gen => {
+                                                (val.clone(), pid.clone().or(cur_pid))
+                                            }
+                                            _ => (
+                                                serde_json::json!({ "groups": [], "outbounds": [] }),
+                                                cur_pid,
+                                            ),
+                                        };
+                                    LiveGroupsResolution::Resolved(
+                                        cached_val,
+                                        Some("mihomo".to_string()),
+                                        true,
+                                        cached_pid,
+                                    )
+                                }
+                            }
+                        } else {
+                            // Second fetch also raced with another generation change: discard
+                            // obsolete payload and return current generation's cached/stale view.
+                            let newest_gen = st.mihomo_core_gen;
+                            let newest_pid = st.applied_profile_id.clone();
+                            let (cached_val, cached_pid) = match st.cached_live_groups.as_ref() {
+                                Some((gen_id, pid, val)) if *gen_id == newest_gen => {
+                                    (val.clone(), pid.clone().or(newest_pid))
+                                }
+                                _ => (
+                                    serde_json::json!({ "groups": [], "outbounds": [] }),
+                                    newest_pid,
+                                ),
+                            };
+                            LiveGroupsResolution::Resolved(
+                                cached_val,
+                                Some("mihomo".to_string()),
+                                true,
+                                cached_pid,
+                            )
+                        }
+                    }
+                }
+                other => other,
+            };
+
+            let (groups, groups_source, groups_stale, groups_profile_id) = match final_resolution {
+                LiveGroupsResolution::Resolved(val, src, stale, pid) => (val, src, stale, pid),
+                LiveGroupsResolution::UseOfflinePreview
+                | LiveGroupsResolution::RetryCurrent { .. } => {
+                    match self.compile_offline_subscription_preview().await {
+                        OfflinePreview::Ready {
+                            profile_id,
+                            rendered,
+                            selections,
+                        } => (
+                            rendered.to_localapi_groups_json(&selections),
+                            Some("subscription_preview".to_string()),
+                            false,
+                            Some(profile_id),
+                        ),
+                        OfflinePreview::Unavailable => (
+                            serde_json::json!({ "groups": [], "outbounds": [] }),
+                            Some("unavailable".to_string()),
+                            false,
+                            None,
+                        ),
+                        OfflinePreview::Legacy => (
+                            self.engine.list_groups_and_outbounds(),
+                            Some("legacy".to_string()),
+                            false,
+                            None,
+                        ),
+                    }
+                }
+            };
+
+            #[cfg(target_os = "linux")]
+            let live_mihomo_router_mix_health = {
+                let probe_target = {
+                    let st = self.state.lock().await;
+                    if (st.running || snap.connected)
+                        && st.cfg.gateway_mode == "router_mix"
+                        && st.openwrt_mix.is_none()
+                        && let Some(ref m) = st.mihomo
+                    {
+                        Some((m.pid(), st.cfg.dns_port))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((owner_pid, dns_port)) = probe_target {
+                    let measured = probe_native_mihomo_listeners(
+                        owner_pid,
+                        openwrt_mix::REDIRECT_TCP_PORT,
+                        openwrt_mix::TPROXY_UDP_PORT,
+                        dns_port,
+                    );
+                    let mut st = self.state.lock().await;
+                    if st.mihomo.is_some() && st.cfg.gateway_mode == "router_mix" {
+                        st.mihomo_listener_health = Some(measured);
+                    }
+                    Some(measured)
+                } else {
+                    None
+                }
             };
 
             let st = self.state.lock().await;
             let running = st.running || snap.connected;
+            let groups_revision = st.groups_revision.max(
+                self.preview_config_rev
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            #[cfg(target_os = "linux")]
+            let firewall_backend = Some(openwrt_mix::detected_backend_name().to_string());
+            #[cfg(not(target_os = "linux"))]
+            let firewall_backend: Option<String> = None;
+            #[cfg(target_os = "linux")]
+            let (udp_tproxy_healthy, dns_listener_healthy) =
+                if running && st.cfg.gateway_mode == "router_mix" {
+                    if let Some(ref ctrl) = st.openwrt_mix {
+                        let (_tcp, udp, dns) = ctrl.listener_health();
+                        (Some(udp), Some(dns))
+                    } else if st.mihomo.is_some() {
+                        let (_tcp, udp, dns) = live_mihomo_router_mix_health
+                            .or(st.mihomo_listener_health)
+                            .unwrap_or((false, false, false));
+                        (Some(udp), Some(dns))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+            #[cfg(not(target_os = "linux"))]
+            let (udp_tproxy_healthy, dns_listener_healthy): (Option<bool>, Option<bool>) =
+                (None, None);
+            let (rollback_pending_apply_id, rollback_expires_at_ms) = st
+                .rollback_watchdog
+                .as_ref()
+                .map(|wd| (Some(wd.tx_id()), Some(wd.expires_at_unix_ms)))
+                .unwrap_or((None, None));
             let (bytes_tx, bytes_rx, active_flows_tcp, active_flows_udp, live_connections) =
                 match mihomo_conns {
                     Some(c) => (
@@ -5073,13 +5784,33 @@ mod runtime {
                 tcp_concurrent: st.cfg.advanced.tcp_concurrent,
                 log_level: st.cfg.advanced.log_level.clone(),
                 keep_core_running: st.cfg.advanced.keep_core_running,
+                groups_source,
+                groups_stale,
+                groups_profile_id,
+                groups_revision,
+                system_proxy_guard: st.cfg.advanced.system_proxy_guard,
+                system_proxy_guard_interval_secs: st.cfg.advanced.system_proxy_guard_interval_secs,
+                dns_nameservers: st.cfg.advanced.dns_nameservers.clone(),
+                dns_fallback: st.cfg.advanced.dns_fallback.clone(),
+                dns_fake_ip_filter: st.cfg.advanced.dns_fake_ip_filter.clone(),
+                router_lan_interfaces: st.cfg.advanced.router_lan_interfaces.clone(),
+                router_device_policy: st.cfg.advanced.router_device_policy.clone(),
+                router_device_macs: st.cfg.advanced.router_device_macs.clone(),
+                router_device_cidrs: st.cfg.advanced.router_device_cidrs.clone(),
+                router_dns_hijack: st.cfg.advanced.router_dns_hijack,
+                firewall_backend,
+                udp_tproxy_healthy,
+                dns_listener_healthy,
+                rollback_pending_apply_id,
+                rollback_expires_at_ms,
             }
         }
 
         /// Apply a local VPN gateway patch with an explicit daemon-side rollback deadline
-        /// (`RouterRollbackWatchdog`): when applying a risky mode (`tun` / `router_mix`),
-        /// the pre-change known-good state is preserved as LKG and the daemon automatically
-        /// reverts to LKG after `deadline` unless [`Self::confirm_apply`] is invoked.
+        /// (`RouterRollbackWatchdog`): when applying a risky mode (`tun` / `router_mix`) or
+        /// router/DNS policy change, the pre-change known-good state is preserved as LKG and
+        /// the daemon automatically reverts to LKG after `deadline` unless
+        /// [`Self::confirm_apply`] / [`Self::local_confirm_apply`] is invoked.
         pub async fn apply_with_rollback_deadline(
             &self,
             req: LocalVpnApplyReq,
@@ -5091,12 +5822,36 @@ mod runtime {
             self.local_apply_inner(req, Some(deadline)).await
         }
 
+        /// Alias for [`Self::apply_with_rollback_deadline`].
+        pub async fn local_apply_with_rollback(
+            &self,
+            req: LocalVpnApplyReq,
+            deadline: Duration,
+        ) -> Result<(LocalVpnStatus, Option<u64>)> {
+            self.apply_with_rollback_deadline(req, deadline).await
+        }
+
+        /// Confirm a pending transactional rollback watchdog and return the updated status.
+        pub async fn local_confirm_apply(&self, apply_id: Option<u64>) -> Result<LocalVpnStatus> {
+            let expected_id = apply_id
+                .ok_or_else(|| anyhow!("confirm_apply requires explicit pending apply_id"))?;
+            let disarmed = self.confirm_apply(Some(expected_id)).await?;
+            if !disarmed {
+                bail!("no pending rollback watchdog matches apply_id {expected_id}");
+            }
+            Ok(self.local_status().await)
+        }
+
         pub async fn local_apply(&self, mut req: LocalVpnApplyReq) -> Result<LocalVpnStatus> {
-            // An empty LocalAPI apply while a daemon-side rollback watchdog is armed
-            // explicitly confirms and commits the pending risky change into LKG.
-            if req == LocalVpnApplyReq::default() && self.has_pending_rollback_watchdog().await {
-                let _ = self.confirm_apply(None).await?;
-                return Ok(self.local_status().await);
+            if let Some(confirm_id) = req.confirm_apply_id {
+                let mut bare_confirm = LocalVpnApplyReq::default();
+                bare_confirm.confirm_apply_id = Some(confirm_id);
+                if req != bare_confirm {
+                    bail!(
+                        "confirm_apply_id #{confirm_id} cannot be combined with other configuration mutations"
+                    );
+                }
+                return self.local_confirm_apply(Some(confirm_id)).await;
             }
 
             // Support optional `;rollback=<secs>` directive on `gateway_mode` over existing
@@ -5172,14 +5927,79 @@ mod runtime {
                 Some(ll) => Some(runtime_settings::normalize_log_level_strict(ll)?),
                 None => None,
             };
+            let validated_dns_nameservers = match req.dns_nameservers.as_ref() {
+                Some(raw)
+                    if is_dns_inherit_sentinel(raw) || raw.iter().all(|s| s.trim().is_empty()) =>
+                {
+                    Some(None)
+                }
+                Some(raw) => Some(Some(runtime_settings::normalize_dns_upstreams_strict(
+                    raw, false,
+                )?)),
+                None => None,
+            };
+            let validated_dns_fallback = match req.dns_fallback.as_ref() {
+                Some(raw) if is_dns_inherit_sentinel(raw) => Some(None),
+                Some(raw) => Some(Some(runtime_settings::normalize_dns_upstreams_strict(
+                    raw, true,
+                )?)),
+                None => None,
+            };
+            let validated_dns_fake_ip_filter = match req.dns_fake_ip_filter.as_ref() {
+                Some(raw) if is_dns_inherit_sentinel(raw) => Some(None),
+                Some(raw) => Some(Some(runtime_settings::normalize_fake_ip_filters_strict(
+                    raw,
+                )?)),
+                None => None,
+            };
+            let validated_router_lan_interfaces = match req.router_lan_interfaces.as_ref() {
+                Some(raw) => Some(runtime_settings::normalize_router_lan_interfaces_strict(
+                    raw,
+                )?),
+                None => None,
+            };
+            let validated_router_device_policy = match req.router_device_policy.as_ref() {
+                Some(raw) => Some(runtime_settings::normalize_router_device_policy_strict(
+                    raw,
+                )?),
+                None => None,
+            };
+            let validated_router_device_macs = match req.router_device_macs.as_ref() {
+                Some(raw) => Some(runtime_settings::normalize_router_device_macs_strict(raw)?),
+                None => None,
+            };
+            let validated_router_device_cidrs = match req.router_device_cidrs.as_ref() {
+                Some(raw) => Some(runtime_settings::normalize_router_device_cidrs_strict(
+                    raw,
+                )?),
+                None => None,
+            };
             if req.listen_port == Some(0) {
                 bail!("listen_port must be 1..=65535");
             }
 
             let _reconcile_guard = self.reconcile_lock.lock().await;
 
+            // P0 #5: Fail-closed mutation lock while a rollback watchdog transaction is pending.
+            // Reject any conflicting mutation (except explicit VPN disable `enabled == Some(false)`)
+            // so a subsequent unrelated `local_apply` can NEVER silently disarm/commit an unconfirmed
+            // risky router change!
+            if let Some(pending_tx_id) = self
+                .state
+                .lock()
+                .await
+                .rollback_watchdog
+                .as_ref()
+                .map(RouterRollbackWatchdog::tx_id)
+                && req.enabled != Some(false)
+            {
+                bail!(
+                    "pending router rollback transaction #{pending_tx_id} must be confirmed or rolled back before applying new changes"
+                );
+            }
+
             // Snapshot complete pre-apply runtime state (config + topology + bridge mappings +
-            // applied_rev) BEFORE mutating any template/topology/config field!
+            // applied_rev + live running state) BEFORE mutating any template/topology/config field!
             let prev_bridge_state = self.bridge.snapshot_dynamic_state();
             let (
                 prev_cfg_snapshot,
@@ -5190,8 +6010,19 @@ mod runtime {
                 prev_active_template_sha256,
                 prev_template_preset,
                 had_pending_watchdog,
+                prev_was_running,
             ) = {
                 let st = self.state.lock().await;
+                let was_running = st.running || st.mihomo.is_some() || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        st.firewall_installed || st.openwrt_mix.is_some()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
                 (
                     st.cfg.clone(),
                     st.topology.clone(),
@@ -5201,8 +6032,11 @@ mod runtime {
                     st.active_template_sha256.clone(),
                     st.cfg.template_preset.clone(),
                     st.rollback_watchdog.is_some(),
+                    was_running,
                 )
             };
+            let prev_cfg_was_enabled =
+                prev_cfg_snapshot.enabled && prev_cfg_snapshot.gateway_mode != "off";
 
             // Optional inline template payload injection (e.g., from Desktop companion HTTP fetch).
             if let Some(ref tpl_val) = req.template_payload_json {
@@ -5318,6 +6152,37 @@ mod runtime {
                 if let Some(ll) = validated_log_level {
                     st.cfg.advanced.log_level = ll;
                 }
+                if let Some(guard_on) = req.system_proxy_guard {
+                    st.cfg.advanced.system_proxy_guard = guard_on;
+                }
+                if let Some(interval_secs) = req.system_proxy_guard_interval_secs {
+                    st.cfg.advanced.system_proxy_guard_interval_secs =
+                        runtime_settings::clamp_system_proxy_guard_interval_secs(interval_secs);
+                }
+                if let Some(ns_opt) = validated_dns_nameservers {
+                    st.cfg.advanced.dns_nameservers = ns_opt;
+                }
+                if let Some(fb_opt) = validated_dns_fallback {
+                    st.cfg.advanced.dns_fallback = fb_opt;
+                }
+                if let Some(fip_opt) = validated_dns_fake_ip_filter {
+                    st.cfg.advanced.dns_fake_ip_filter = fip_opt;
+                }
+                if let Some(ifaces) = validated_router_lan_interfaces {
+                    st.cfg.advanced.router_lan_interfaces = ifaces;
+                }
+                if let Some(pol) = validated_router_device_policy {
+                    st.cfg.advanced.router_device_policy = pol;
+                }
+                if let Some(macs) = validated_router_device_macs {
+                    st.cfg.advanced.router_device_macs = macs;
+                }
+                if let Some(cidrs) = validated_router_device_cidrs {
+                    st.cfg.advanced.router_device_cidrs = cidrs;
+                }
+                if let Some(hijack) = req.router_dns_hijack {
+                    st.cfg.advanced.router_dns_hijack = hijack;
+                }
                 if let Some(ref norm) = validated_preset {
                     if st.cfg.template_preset != *norm {
                         st.cfg.template_preset = norm.clone();
@@ -5358,6 +6223,14 @@ mod runtime {
             // download/sync! Even if template sync fails offline, runtime is guaranteed stopped
             // and persisted OFF.
             if target_is_off {
+                self.bump_preview_config_rev();
+                {
+                    let st = self.state.lock().await;
+                    self.sync_system_proxy_guard_supervisor(
+                        st.cfg.advanced.system_proxy_guard,
+                        st.cfg.advanced.system_proxy_guard_interval_secs,
+                    );
+                }
                 if let Some(mut wd) = self.state.lock().await.rollback_watchdog.take() {
                     wd.disarm();
                 }
@@ -5449,23 +6322,140 @@ mod runtime {
                 }
             }
 
-            let arm_watchdog_window = rollback_deadline
-                .filter(|d| !d.is_zero() && is_risky_gateway_mode(&target_mode));
+            // Instant System-Proxy-Only Toggle Fast Path: when Mihomo is already alive & healthy
+            // in `"proxy"` mode, gateway remains `"proxy"`, and ONLY system_proxy / bypass /
+            // guard / keep_core_running changed (zero core-affecting changes!), update ONLY OS
+            // system proxy + persisted settings + guard supervisor WITHOUT recompiling YAML or
+            // reloading/restarting Mihomo!
+            if !force_sync
+                && !preset_changed
+                && !inline_topology_applied
+                && req.template_payload_json.is_none()
+                && rollback_deadline.is_none()
+                && prev_cfg_snapshot.enabled
+                && prev_cfg_snapshot.gateway_mode == "proxy"
+                && target_mode == "proxy"
+            {
+                let fast_candidate = {
+                    let st = self.state.lock().await;
+                    let eligible = st.running
+                        && st.mihomo_gateway_mode.as_deref() == Some("proxy")
+                        && only_system_proxy_or_host_settings_changed(&prev_cfg_snapshot, &st.cfg);
+                    if eligible {
+                        st.mihomo.clone().map(|m| (m, st.cfg.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mihomo, next_cfg)) = fast_candidate
+                    && mihomo.try_check_exited().is_none()
+                    && mihomo.is_alive().await
+                {
+                    let sys_proxy_res = if next_cfg.system_proxy {
+                        self.apply_system_proxy_async(
+                            "127.0.0.1",
+                            next_cfg.listen_port,
+                            next_cfg.advanced.system_proxy_bypass.clone(),
+                        )
+                        .await
+                    } else {
+                        self.disable_system_proxy_async().await
+                    };
+                    if let Err(e) = sys_proxy_res {
+                        let prev_guard = (
+                            prev_cfg_snapshot.advanced.system_proxy_guard,
+                            prev_cfg_snapshot.advanced.system_proxy_guard_interval_secs,
+                        );
+                        {
+                            let mut st = self.state.lock().await;
+                            st.cfg = prev_cfg_snapshot;
+                            st.apply_state = "failed".to_string();
+                            st.apply_error = Some(e.to_string());
+                            st.last_error = Some(e.to_string());
+                        }
+                        self.sync_system_proxy_guard_supervisor(prev_guard.0, prev_guard.1);
+                        return Err(e);
+                    }
+                    self.sync_system_proxy_guard_supervisor(
+                        next_cfg.advanced.system_proxy_guard,
+                        next_cfg.advanced.system_proxy_guard_interval_secs,
+                    );
+                    let live_bridge = self.bridge.snapshot_dynamic_state();
+                    {
+                        let mut st = self.state.lock().await;
+                        st.apply_state = "applied".to_string();
+                        st.apply_error = None;
+                        st.last_error = st.sys_proxy_error.clone();
+                        let rev = st.applied_rev;
+                        let snap = LastKnownGoodSnapshot::from_gateway_cfg(rev, &st.cfg);
+                        if let Err(lkg_err) = st.tx.commit_success(rev, snap) {
+                            tracing::warn!(%lkg_err, "vpn: failed to persist LKG on system-proxy fast path");
+                        }
+                        st.lkg_topology = st.topology.clone();
+                        st.lkg_bridge_state = Some(live_bridge);
+                    }
+                    self.runtime_rev
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.persist_gateway_config(&next_cfg).await;
+                    return Ok((self.local_status().await, None));
+                }
+            }
 
-            // If we are about to apply an unconfirmed risky change (`tun`/`router_mix`) under a
-            // daemon-side rollback deadline and no prior watchdog is pending, persist the
-            // pre-change known-good state into LKG first so auto-rollback restores it cleanly!
+            let has_risky_router_or_dns_change = {
+                let st = self.state.lock().await;
+                st.cfg.advanced.router_device_policy
+                    != prev_cfg_snapshot.advanced.router_device_policy
+                    || st.cfg.advanced.router_device_macs
+                        != prev_cfg_snapshot.advanced.router_device_macs
+                    || st.cfg.advanced.router_device_cidrs
+                        != prev_cfg_snapshot.advanced.router_device_cidrs
+                    || st.cfg.advanced.router_lan_interfaces
+                        != prev_cfg_snapshot.advanced.router_lan_interfaces
+                    || st.cfg.advanced.router_dns_hijack
+                        != prev_cfg_snapshot.advanced.router_dns_hijack
+                    || st.cfg.advanced.dns_enhanced_mode
+                        != prev_cfg_snapshot.advanced.dns_enhanced_mode
+            };
+            let arm_watchdog_window = rollback_deadline.filter(|d| {
+                !d.is_zero()
+                    && (is_risky_gateway_mode(&target_mode) || has_risky_router_or_dns_change)
+            });
+
+            // If we are about to apply an unconfirmed risky change (`tun`/`router_mix`/router/DNS)
+            // under a daemon-side rollback deadline and no prior watchdog is pending, persist the
+            // pre-change known-good state into LKG first — and ABORT activation fail-closed if LKG
+            // cannot be saved durably so rollback protection is never lost (P0 #5a).
             if arm_watchdog_window.is_some() && !had_pending_watchdog {
                 let mut st = self.state.lock().await;
                 let pre_snap =
                     LastKnownGoodSnapshot::from_gateway_cfg(prev_applied_rev, &prev_cfg_snapshot);
                 if let Err(lkg_err) = st.tx.commit_success(prev_applied_rev, pre_snap) {
-                    tracing::warn!(%lkg_err, "vpn: failed to snapshot pre-change LKG before risky apply");
+                    self.bridge.restore_dynamic_state(prev_bridge_state);
+                    st.cfg = prev_cfg_snapshot;
+                    st.topology = prev_topology_snapshot;
+                    st.applied_rev = prev_applied_rev;
+                    st.last_scope_rev = prev_scope_rev;
+                    st.apply_state = "failed".to_string();
+                    st.apply_error = Some(format!(
+                        "cannot activate risky change without durable pre-change rollback snapshot: {lkg_err}"
+                    ));
+                    st.last_error = st.apply_error.clone();
+                    return Err(lkg_err.context(
+                        "cannot activate risky change without durable pre-change rollback snapshot",
+                    ));
                 }
                 st.lkg_topology = prev_topology_snapshot.clone();
                 st.lkg_bridge_state = Some(prev_bridge_state.clone());
             }
 
+            self.bump_preview_config_rev();
+            {
+                let st = self.state.lock().await;
+                self.sync_system_proxy_guard_supervisor(
+                    st.cfg.advanced.system_proxy_guard,
+                    st.cfg.advanced.system_proxy_guard_interval_secs,
+                );
+            }
             let epoch = self
                 .lifecycle_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -5480,11 +6470,13 @@ mod runtime {
                             st.apply_error = None;
                             st.last_error = st.sys_proxy_error.clone();
                         }
+                        let wd_reason = if is_risky_gateway_mode(&target_mode) {
+                            format!("unconfirmed risky gateway mode `{target_mode}`")
+                        } else {
+                            "unconfirmed risky router/DNS policy change".to_string()
+                        };
                         let tx_id = self
-                            .arm_router_rollback_watchdog(
-                                window,
-                                format!("unconfirmed risky gateway mode `{target_mode}`"),
-                            )
+                            .arm_router_rollback_watchdog(window, wd_reason)
                             .await;
                         return Ok((self.local_status().await, Some(tx_id)));
                     }
@@ -5512,6 +6504,10 @@ mod runtime {
                 }
                 Err(e) => {
                     self.bridge.restore_dynamic_state(prev_bridge_state);
+                    let prev_guard = (
+                        prev_cfg_snapshot.advanced.system_proxy_guard,
+                        prev_cfg_snapshot.advanced.system_proxy_guard_interval_secs,
+                    );
                     {
                         let mut st = self.state.lock().await;
                         st.cfg = prev_cfg_snapshot;
@@ -5524,12 +6520,53 @@ mod runtime {
                         st.apply_error = Some(e.to_string());
                         st.last_error = Some(e.to_string());
                     }
-                    if inline_topology_applied {
+                    self.bump_preview_config_rev();
+                    self.sync_system_proxy_guard_supervisor(prev_guard.0, prev_guard.1);
+
+                    // P0 #6: Whenever the gateway was running prior to this failed activation
+                    // (or inline topology was staged), ALWAYS re-reconcile & restore the
+                    // previous working configuration (core + firewall) and verify recovery!
+                    if prev_was_running || inline_topology_applied {
                         let rb_epoch = self
                             .lifecycle_epoch
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                             .wrapping_add(1);
-                        let _ = self.reconcile_gateway_locked(rb_epoch).await;
+                        let recovery_err = match self.reconcile_gateway_locked(rb_epoch).await {
+                            Ok(()) => {
+                                if prev_was_running && prev_cfg_was_enabled {
+                                    let restored_live = {
+                                        let st = self.state.lock().await;
+                                        st.running || self.engine.status_snapshot().connected
+                                    };
+                                    if restored_live {
+                                        None
+                                    } else {
+                                        Some(
+                                            "previous working gateway remained offline after recovery reconcile"
+                                                .to_string(),
+                                        )
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(rb_err) => Some(rb_err.to_string()),
+                        };
+                        if let Some(rb_msg) = recovery_err {
+                            tracing::error!(
+                                apply_error = %e,
+                                recovery_error = %rb_msg,
+                                "vpn: failed to restore previous working gateway after failed local_apply"
+                            );
+                            let combined = format!(
+                                "{e} (recovery to previous working gateway also failed: {rb_msg})"
+                            );
+                            let mut st = self.state.lock().await;
+                            st.apply_state = "failed".to_string();
+                            st.apply_error = Some(combined.clone());
+                            st.last_error = Some(combined.clone());
+                            return Err(anyhow!("{combined}"));
+                        }
                     }
                 }
             }
@@ -5587,6 +6624,7 @@ mod runtime {
                 st.cfg.route_mode = norm.clone();
                 st.cfg.clone()
             };
+            self.bump_preview_config_rev();
             self.runtime_rev
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.persist_gateway_config(&cfg_to_persist).await;
@@ -5631,6 +6669,27 @@ mod runtime {
                     let _ = self.engine.select_group_member(group, selected_name);
                 }
                 (selected_name.to_string(), true)
+            } else if let OfflinePreview::Ready { rendered, .. } =
+                self.compile_offline_subscription_preview().await
+            {
+                let target_group = rendered
+                    .rendered_groups
+                    .iter()
+                    .find(|g| g.name == group)
+                    .ok_or_else(|| anyhow!("unknown policy group `{group}`"))?;
+                let matched_member = target_group
+                    .proxies
+                    .iter()
+                    .find(|m| m.as_str() == member)
+                    .or_else(|| {
+                        let bare = member.strip_prefix("📍 ").unwrap_or(member);
+                        target_group.proxies.iter().find(|m| m.as_str() == bare)
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!("member `{member}` is not in policy group `{group}`")
+                    })?;
+                (matched_member, is_running)
             } else {
                 self.engine.select_group_member(group, member)?;
                 let sel = self
@@ -5645,8 +6704,10 @@ mod runtime {
                 st.cfg
                     .group_selections
                     .insert(group.to_string(), effective_member.clone());
+                st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
                 st.cfg.clone()
             };
+            self.bump_preview_config_rev();
             self.persist_gateway_config(&cfg_to_persist).await;
             Ok((effective_member, applied))
         }
@@ -5747,16 +6808,26 @@ mod runtime {
         /// `GET /connections` (zero `/rules`, `/providers/rules`, `/proxies`, or subscription lock).
         pub async fn local_connections_fast(&self) -> LocalVpnConnectionsFast {
             let snap = self.engine.status_snapshot();
-            let (mihomo_opt, state_running) = {
+            let (mihomo_opt, state_running, runtime_generation) = {
                 let st = self.state.lock().await;
-                (st.mihomo.clone(), st.running)
+                (st.mihomo.clone(), st.running, st.mihomo_core_gen)
             };
             let running = state_running || snap.connected;
+            let sampled_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             let mihomo_conns = if let Some(ref mihomo) = mihomo_opt {
                 if let Some(reason) = mihomo.try_check_exited() {
                     self.handle_unexpected_mihomo_exit(mihomo, reason, true)
                         .await;
-                    None
+                    return LocalVpnConnectionsFast {
+                        running: false,
+                        truncated: true,
+                        runtime_generation: 0,
+                        sampled_at_ms,
+                        ..Default::default()
+                    };
                 } else {
                     match mihomo.get_connections_with_limit(500).await {
                         Ok(c) => Some(c),
@@ -5764,8 +6835,24 @@ mod runtime {
                             if let Some(reason) = mihomo.try_check_exited() {
                                 self.handle_unexpected_mihomo_exit(mihomo, reason, true)
                                     .await;
+                                return LocalVpnConnectionsFast {
+                                    running: false,
+                                    truncated: true,
+                                    runtime_generation: 0,
+                                    sampled_at_ms,
+                                    ..Default::default()
+                                };
                             }
-                            None
+                            // P1 #15: Explicitly invalidate snapshot continuity on transient
+                            // `/connections` fetch errors so callers NEVER fabricate closed
+                            // connections from an empty list!
+                            return LocalVpnConnectionsFast {
+                                running: true,
+                                truncated: true,
+                                runtime_generation: 0,
+                                sampled_at_ms,
+                                ..Default::default()
+                            };
                         }
                     }
                 }
@@ -5773,32 +6860,39 @@ mod runtime {
                 None
             };
 
-            let (upload_total, download_total, active_flows_tcp, active_flows_udp, connections) =
-                match mihomo_conns {
-                    Some(c) => (
-                        snap.tx_bytes.max(c.upload_total),
-                        snap.rx_bytes.max(c.download_total),
-                        c.active_tcp.max(snap.active_tcp_flows as u64),
-                        c.active_udp.max(snap.active_udp_flows as u64),
-                        c.connections,
-                    ),
-                    None => (
-                        snap.tx_bytes,
-                        snap.rx_bytes,
-                        snap.active_tcp_flows as u64,
-                        snap.active_udp_flows as u64,
-                        Vec::new(),
-                    ),
-                };
+            let (
+                upload_total,
+                download_total,
+                active_flows_tcp,
+                active_flows_udp,
+                connections,
+                truncated,
+                total_active,
+            ) = match mihomo_conns {
+                Some(c) => (
+                    snap.tx_bytes.max(c.upload_total),
+                    snap.rx_bytes.max(c.download_total),
+                    c.active_tcp.max(snap.active_tcp_flows as u64),
+                    c.active_udp.max(snap.active_udp_flows as u64),
+                    c.connections,
+                    c.truncated,
+                    c.total_active,
+                ),
+                None => (
+                    snap.tx_bytes,
+                    snap.rx_bytes,
+                    snap.active_tcp_flows as u64,
+                    snap.active_udp_flows as u64,
+                    Vec::new(),
+                    false,
+                    (snap.active_tcp_flows as u64).saturating_add(snap.active_udp_flows as u64),
+                ),
+            };
             let (tx_bps, rx_bps) = self
                 .throughput
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .sample(running, upload_total, download_total, std::time::Instant::now());
-            let sampled_at_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
 
             LocalVpnConnectionsFast {
                 running,
@@ -5810,6 +6904,193 @@ mod runtime {
                 active_flows_udp,
                 connections,
                 sampled_at_ms,
+                truncated,
+                total_active,
+                runtime_generation,
+            }
+        }
+
+        /// Dedicated Fake-IP DNS cache flush (`POST /cache/fakeip/flush` ONLY; NEVER closes connections).
+        pub async fn local_flush_fakeip(&self) -> LocalVpnActionResult {
+            let mihomo_opt = self.state.lock().await.mihomo.clone();
+            let Some(mihomo) = mihomo_opt else {
+                return LocalVpnActionResult {
+                    ok: false,
+                    status: "failed".into(),
+                    detail: Some("VPN core is not running".into()),
+                    core_restarted: false,
+                };
+            };
+            if let Some(reason) = mihomo.try_check_exited() {
+                self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
+                    .await;
+                return LocalVpnActionResult {
+                    ok: false,
+                    status: "failed".into(),
+                    detail: Some(reason),
+                    core_restarted: false,
+                };
+            }
+            match mihomo.flush_fakeip_cache().await {
+                Ok(()) => LocalVpnActionResult {
+                    ok: true,
+                    status: "flushed".into(),
+                    detail: Some("Fake-IP DNS cache flushed".into()),
+                    core_restarted: false,
+                },
+                Err(err) => {
+                    if let Some(reason) = mihomo.try_check_exited() {
+                        self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                            .await;
+                    }
+                    let msg = err.to_string();
+                    let status = if msg.contains("HTTP 404")
+                        || msg.contains("HTTP 405")
+                        || msg.contains("HTTP 501")
+                    {
+                        "unsupported"
+                    } else {
+                        "failed"
+                    };
+                    LocalVpnActionResult {
+                        ok: false,
+                        status: status.into(),
+                        detail: Some(msg),
+                        core_restarted: false,
+                    }
+                }
+            }
+        }
+
+        /// Dedicated GeoIP/GeoSite refresh: updates live running core in-place without
+        /// restarting, or atomically downloads `GeoIP.dat` & `GeoSite.dat` when stopped.
+        pub async fn local_update_geodata(&self) -> LocalVpnActionResult {
+            let mihomo_opt = self.state.lock().await.mihomo.clone();
+            if let Some(mihomo) = mihomo_opt {
+                if let Some(reason) = mihomo.try_check_exited() {
+                    self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                        .await;
+                } else {
+                    return match mihomo.update_geodata().await {
+                        Ok(()) => LocalVpnActionResult {
+                            ok: true,
+                            status: "updated".into(),
+                            detail: Some(
+                                "GeoIP and GeoSite databases refreshed in running core".into(),
+                            ),
+                            core_restarted: false,
+                        },
+                        Err(err) => {
+                            if let Some(reason) = mihomo.try_check_exited() {
+                                self.handle_unexpected_mihomo_exit(&mihomo, reason, true)
+                                    .await;
+                            }
+                            LocalVpnActionResult {
+                                ok: false,
+                                status: "failed".into(),
+                                detail: Some(err.to_string()),
+                                core_restarted: false,
+                            }
+                        }
+                    };
+                }
+            }
+
+            let res = if let Some(installed) = mihomo_core::inspect_cached_core(&self.vpn_data_dir)
+            {
+                installed.refresh_geodata_files(true).await
+            } else {
+                mihomo_core::refresh_geodata_files_in_dir(
+                    &mihomo_core::mihomo_home_dir(&self.vpn_data_dir),
+                    true,
+                )
+                .await
+            };
+            match res {
+                Ok(mihomo_core::GeodataRefreshOutcome::Updated) => LocalVpnActionResult {
+                    ok: true,
+                    status: "updated".into(),
+                    detail: Some("GeoIP.dat and GeoSite.dat updated on disk".into()),
+                    core_restarted: false,
+                },
+                Ok(mihomo_core::GeodataRefreshOutcome::AlreadyCurrent) => LocalVpnActionResult {
+                    ok: true,
+                    status: "already_current".into(),
+                    detail: Some("GeoIP.dat and GeoSite.dat are already up to date".into()),
+                    core_restarted: false,
+                },
+                Ok(mihomo_core::GeodataRefreshOutcome::Failed(reason)) => LocalVpnActionResult {
+                    ok: false,
+                    status: "failed".into(),
+                    detail: Some(reason),
+                    core_restarted: false,
+                },
+                Err(err) => LocalVpnActionResult {
+                    ok: false,
+                    status: "failed".into(),
+                    detail: Some(err.to_string()),
+                    core_restarted: false,
+                },
+            }
+        }
+
+        /// Cleanly restart the managed Mihomo core process in-place while VPN is active.
+        pub async fn local_restart_core(&self) -> LocalVpnActionResult {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let should_run = {
+                let st = self.state.lock().await;
+                st.cfg.enabled && st.cfg.gateway_mode != "off"
+            };
+            if !should_run {
+                return LocalVpnActionResult {
+                    ok: false,
+                    status: "failed".into(),
+                    detail: Some("VPN is stopped; start VPN before restarting core".into()),
+                    core_restarted: false,
+                };
+            }
+            self.stop_mihomo_and_bridge().await;
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            match self.reconcile_gateway_locked(epoch).await {
+                Ok(()) => {
+                    let has_mihomo = {
+                        let mut st = self.state.lock().await;
+                        st.apply_state = "applied".to_string();
+                        st.apply_error = None;
+                        st.last_error = st.sys_proxy_error.clone();
+                        st.mihomo.is_some()
+                    };
+                    if has_mihomo {
+                        LocalVpnActionResult {
+                            ok: true,
+                            status: "restarted".into(),
+                            detail: Some("Mihomo core restarted cleanly".into()),
+                            core_restarted: true,
+                        }
+                    } else {
+                        LocalVpnActionResult {
+                            ok: true,
+                            status: "restarted".into(),
+                            detail: Some("VPN engine reconciled cleanly (built-in fallback)".into()),
+                            core_restarted: true,
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut st = self.state.lock().await;
+                    st.apply_state = "failed".to_string();
+                    st.apply_error = Some(err.to_string());
+                    st.last_error = Some(err.to_string());
+                    LocalVpnActionResult {
+                        ok: false,
+                        status: "failed".into(),
+                        detail: Some(err.to_string()),
+                        core_restarted: false,
+                    }
+                }
             }
         }
 
@@ -6114,25 +7395,46 @@ mod runtime {
             let installed =
                 mihomo_core::ensure_mihomo_core(&self.server_url, &self.vpn_data_dir, true)
                     .await?;
-            let should_restart_running = {
+            let installed_ver = installed.meta.display_version();
+            let installed_sha = installed.meta.binary_sha256.clone();
+            {
                 let mut st = self.state.lock().await;
                 st.core_installed = true;
-                st.core_engine = installed.meta.engine.clone();
-                st.core_version = Some(installed.meta.display_version());
-                st.last_error = st.sys_proxy_error.clone();
-                st.cfg.enabled && st.cfg.gateway_mode != "off"
-            };
-            if should_restart_running {
-                // Stop previous Mihomo child so the freshly synced binary is spawned cleanly.
-                let old_mihomo = self.state.lock().await.mihomo.take();
-                if let Some(old) = old_mihomo {
-                    old.stop_and_wait().await;
+                let mihomo_running = st
+                    .mihomo
+                    .as_ref()
+                    .is_some_and(|m| m.try_check_exited().is_none());
+                if mihomo_running {
+                    // P1 #18: NEVER forcibly kill/restart an already-running Mihomo child during
+                    // core sync! Leave live restart strictly to explicit `local_restart_core`
+                    // (`VpnRestartCore`) and report truthfully when a restart is required.
+                    let binary_changed =
+                        st.active_core_binary_sha256.as_deref() != Some(installed_sha.as_str());
+                    if binary_changed {
+                        tracing::info!(
+                            synced_version = %installed_ver,
+                            running_version = ?st.core_version,
+                            "vpn: synced updated Mihomo core binary; restart core to activate"
+                        );
+                        st.apply_state = "restart_required".to_string();
+                        st.apply_error = Some(format!(
+                            "Mihomo core {installed_ver} installed on disk; restart core to activate"
+                        ));
+                    }
+                    st.last_error = st.sys_proxy_error.clone();
+                } else if st.running {
+                    // Built-in fallback engine is currently serving traffic; avoid disrupting live
+                    // sessions and signal that an explicit core restart will activate Mihomo.
+                    st.apply_state = "restart_required".to_string();
+                    st.apply_error = Some(format!(
+                        "Mihomo core {installed_ver} installed on disk; restart core to activate"
+                    ));
+                    st.last_error = st.sys_proxy_error.clone();
+                } else {
+                    st.core_engine = installed.meta.engine.clone();
+                    st.core_version = Some(installed_ver);
+                    st.last_error = st.sys_proxy_error.clone();
                 }
-                let epoch = self
-                    .lifecycle_epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    .wrapping_add(1);
-                self.reconcile_gateway_locked(epoch).await?;
             }
             Ok(self.local_status().await)
         }
@@ -6303,18 +7605,27 @@ mod runtime {
                 }
             }
 
-            self.subscriptions.lock().await.finalize_lock_free_sync(
+            let res = self.subscriptions.lock().await.finalize_lock_free_sync(
                 &plan.fp_before,
                 plan.target.as_deref(),
                 first_err,
-            )
+            );
+            self.bump_preview_config_rev();
+            res
         }
 
         pub async fn local_subscription_sync(
             &self,
             profile_id: Option<&str>,
         ) -> Result<LocalVpnSubscriptionsView> {
+            if profile_id.is_some_and(is_global_override_id) {
+                bail!(
+                    "profile ID {:?} is reserved for global overrides and cannot be synced",
+                    profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                );
+            }
             let changed = self.sync_subscriptions_lock_free(profile_id, false).await?;
+            self.bump_preview_config_rev();
             if changed {
                 self.reconcile_if_running_after_subscription_change().await?;
             }
@@ -6325,6 +7636,12 @@ mod runtime {
             &self,
             profile_id: &str,
         ) -> Result<LocalVpnSubscriptionsView> {
+            if is_global_override_id(profile_id) {
+                bail!(
+                    "profile ID {:?} is reserved for global overrides and cannot be selected",
+                    profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                );
+            }
             let target = {
                 let t = profile_id.trim();
                 if t.is_empty() || t.eq_ignore_ascii_case("auto") {
@@ -6395,6 +7712,7 @@ mod runtime {
                 let fp_after = sub.active_profile_fingerprint(subscriptions::now_unix_ms());
                 fp_before != fp_after || prev_active != target
             };
+            self.bump_preview_config_rev();
 
             if changed {
                 if let Err(e) = self.reconcile_if_running_after_subscription_change().await {
@@ -6408,6 +7726,7 @@ mod runtime {
                         .lock()
                         .await
                         .select_local_active_id(&prev_active);
+                    self.bump_preview_config_rev();
                     let _ = self.reconcile_if_running_after_subscription_change().await;
                     return Err(e);
                 }
@@ -6423,6 +7742,12 @@ mod runtime {
             enabled: bool,
             update_interval_hours: u32,
         ) -> Result<LocalVpnSubscriptionsView> {
+            if id.is_some_and(is_global_override_id) {
+                bail!(
+                    "profile ID {:?} is reserved for global overrides and cannot be upserted as a subscription",
+                    profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                );
+            }
             let (profile_id, existing_pos, clean_name, clean_url, interval, allow_local, fp_before, push_ctx, cur_active, tenant_slug) = {
                 let sub = self.subscriptions.lock().await;
                 let (pid, pos, cname, curl, intv) =
@@ -6505,6 +7830,7 @@ mod runtime {
                 );
                 sub.active_profile_fingerprint(subscriptions::now_unix_ms()) != fp_before
             };
+            self.bump_preview_config_rev();
 
             if changed {
                 self.reconcile_if_running_after_subscription_change().await?;
@@ -6522,6 +7848,12 @@ mod runtime {
             }
             if target.eq_ignore_ascii_case("auto") {
                 bail!("cannot remove the assigned MeshHarbor VPN subscription (`auto`)");
+            }
+            if is_global_override_id(&target) {
+                bail!(
+                    "profile ID {:?} is reserved for global overrides and cannot be removed",
+                    profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                );
             }
 
             let (fp_before, push_ctx, is_local, cur_active, tenant_slug) = {
@@ -6578,14 +7910,104 @@ mod runtime {
                 .await
                 .active_profile_fingerprint(subscriptions::now_unix_ms())
                 != fp_before;
+            self.bump_preview_config_rev();
             if changed {
                 self.reconcile_if_running_after_subscription_change().await?;
             }
             Ok(self.subscriptions.lock().await.view())
         }
 
-        /// Read editable YAML source + per-profile `override_yaml` + compiled preview for `profile_id`.
+        /// Read editable YAML source + per-profile `override_yaml` + compiled preview for `profile_id`
+        /// (including reserved global override profile `"__global__"`).
         pub async fn local_profile_doc_get(&self, profile_id: &str) -> Result<LocalVpnProfileDoc> {
+            if is_global_override_id(profile_id) {
+                let (tenant_slug, active_id, active_sub) = {
+                    let sub = self.subscriptions.lock().await;
+                    let prof = match sub.active_resolution(subscriptions::now_unix_ms()) {
+                        subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
+                        _ => None,
+                    };
+                    (
+                        sub.tenant_slug().to_string(),
+                        sub.active_subscription_id().to_string(),
+                        prof,
+                    )
+                };
+                let global_ov_path = profile_overrides::global_override_yaml_path(
+                    &self.vpn_data_dir,
+                    &tenant_slug,
+                );
+                let override_yaml =
+                    profile_overrides::load_text_file_opt(&global_ov_path).unwrap_or_default();
+                let parsed_global_ov =
+                    profile_overrides::parse_profile_override_yaml(&override_yaml).ok();
+                let active_ov_path = profile_overrides::profile_override_yaml_path(
+                    &self.vpn_data_dir,
+                    &tenant_slug,
+                    &active_id,
+                );
+                let parsed_active_ov = profile_overrides::load_text_file_opt(&active_ov_path)
+                    .and_then(|raw| profile_overrides::parse_profile_override_yaml(&raw).ok());
+                let updated_at_ms = std::fs::metadata(&global_ov_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+
+                let (cfg_snap, topo_opt, cached_tpl) = {
+                    let st = self.state.lock().await;
+                    let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                    (st.cfg.clone(), st.topology.clone(), tpl)
+                };
+                let compiled = mihomo_config::compile_candidate_with_options(
+                    &mihomo_config::MihomoConfigInput {
+                        gateway_mode: &cfg_snap.gateway_mode,
+                        route_mode: &cfg_snap.route_mode,
+                        listen_port: cfg_snap.listen_port,
+                        redir_port: openwrt_mix::REDIRECT_TCP_PORT,
+                        tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
+                        dns_port: cfg_snap.dns_port,
+                        routing_mark: None,
+                        allow_lan: cfg_snap.allow_lan,
+                        ipv6_policy: &cfg_snap.ipv6_policy,
+                        cn_bypass: cfg_snap.cn_bypass,
+                        adblock_enabled: cfg_snap.adblock_enabled,
+                        template_preset: &cfg_snap.template_preset,
+                        custom_rules: &cfg_snap.custom_rules,
+                        topology: topo_opt.as_ref(),
+                        subscription_profile: active_sub.as_ref(),
+                        template: cached_tpl.as_ref(),
+                        bridge_port: 1,
+                        bridge_secret: "[REDACTED]",
+                        ctrl_port: 1,
+                        ctrl_secret: "[REDACTED]",
+                        extra_exclude_ips: &[],
+                    },
+                    Some(&cfg_snap.advanced),
+                    parsed_global_ov.as_ref(),
+                    parsed_active_ov.as_ref(),
+                )
+                .ok();
+
+                return Ok(LocalVpnProfileDoc {
+                    profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                    name: "Global Override".to_string(),
+                    kind: "global".to_string(),
+                    read_only_source: true,
+                    raw_yaml: String::new(),
+                    override_yaml,
+                    effective_yaml_preview: compiled.as_ref().map(|r| r.yaml.clone()),
+                    node_count: compiled
+                        .as_ref()
+                        .map(|r| r.proxy_names.len())
+                        .unwrap_or_else(|| {
+                            active_sub.as_ref().map(|p| p.nodes.len()).unwrap_or(0)
+                        }),
+                    updated_at_ms,
+                    last_error: None,
+                });
+            }
+
             let (meta, tenant_slug) = {
                 let sub = self.subscriptions.lock().await;
                 (sub.profile_doc_meta(profile_id)?, sub.tenant_slug().to_string())
@@ -6600,6 +8022,8 @@ mod runtime {
                 &tenant_slug,
                 &meta.profile_id,
             );
+            let global_ov_path =
+                profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
             let raw_yaml = if meta.kind == "auto" {
                 String::new()
             } else {
@@ -6607,6 +8031,8 @@ mod runtime {
             };
             let override_yaml =
                 profile_overrides::load_text_file_opt(&ov_path).unwrap_or_default();
+            let parsed_global_ov = profile_overrides::load_text_file_opt(&global_ov_path)
+                .and_then(|raw| profile_overrides::parse_profile_override_yaml(&raw).ok());
             let parsed_ov = profile_overrides::parse_profile_override_yaml(&override_yaml).ok();
 
             let (cfg_snap, topo_opt, cached_tpl) = {
@@ -6639,6 +8065,7 @@ mod runtime {
                     extra_exclude_ips: &[],
                 },
                 Some(&cfg_snap.advanced),
+                parsed_global_ov.as_ref(),
                 parsed_ov.as_ref(),
             )
             .ok()
@@ -6658,9 +8085,10 @@ mod runtime {
             })
         }
 
-        /// Import/edit local YAML profiles and per-profile `override_yaml` with full
-        /// `mihomo -t` validation (when core binary is installed), strict `🐟 漏网之鱼`
-        /// `tls-fallback` invariant enforcement, and transactional rollback on failure!
+        /// Import/edit local YAML profiles, per-profile `override_yaml`, and reserved
+        /// global (`__global__`) override YAML with full `mihomo -t` validation (when core
+        /// binary is installed), strict `🐟 漏网之鱼` `tls-fallback` invariant enforcement,
+        /// and transactional rollback on failure!
         pub async fn local_profile_doc_save(
             &self,
             req: LocalVpnProfileDocSaveReq,
@@ -6682,6 +8110,236 @@ mod runtime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            // Intercept reserved `__global__` override BEFORE `profile_doc_meta()`.
+            if req_id_clean.as_deref().is_some_and(is_global_override_id) {
+                if req.raw_yaml.is_some() {
+                    bail!(
+                        "profile {:?} (global) source YAML is read-only; edit override_yaml instead",
+                        profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                    );
+                }
+                let (tenant_slug, active_id, active_sub) = {
+                    let sub = self.subscriptions.lock().await;
+                    let prof = match sub.active_resolution(subscriptions::now_unix_ms()) {
+                        subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
+                        _ => None,
+                    };
+                    (
+                        sub.tenant_slug().to_string(),
+                        sub.active_subscription_id().to_string(),
+                        prof,
+                    )
+                };
+                let global_ov_path = profile_overrides::global_override_yaml_path(
+                    &self.vpn_data_dir,
+                    &tenant_slug,
+                );
+                let prev_global_file = profile_overrides::load_text_file_opt(&global_ov_path);
+                let effective_global = match parsed_override.as_ref() {
+                    Some((_, parsed)) => Some(parsed.clone()),
+                    None => prev_global_file
+                        .as_deref()
+                        .map(profile_overrides::parse_profile_override_yaml)
+                        .transpose()?,
+                };
+                let active_ov_path = profile_overrides::profile_override_yaml_path(
+                    &self.vpn_data_dir,
+                    &tenant_slug,
+                    &active_id,
+                );
+                let active_profile_ov = profile_overrides::load_text_file_opt(&active_ov_path)
+                    .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                    .transpose()?;
+
+                let (cfg_snap, topo_opt, cached_tpl) = {
+                    let st = self.state.lock().await;
+                    let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                    (st.cfg.clone(), st.topology.clone(), tpl)
+                };
+                let rendered = match mihomo_config::compile_candidate_with_options(
+                    &mihomo_config::MihomoConfigInput {
+                        gateway_mode: &cfg_snap.gateway_mode,
+                        route_mode: &cfg_snap.route_mode,
+                        listen_port: cfg_snap.listen_port,
+                        redir_port: openwrt_mix::REDIRECT_TCP_PORT,
+                        tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
+                        dns_port: cfg_snap.dns_port,
+                        routing_mark: None,
+                        allow_lan: cfg_snap.allow_lan,
+                        ipv6_policy: &cfg_snap.ipv6_policy,
+                        cn_bypass: cfg_snap.cn_bypass,
+                        adblock_enabled: cfg_snap.adblock_enabled,
+                        template_preset: &cfg_snap.template_preset,
+                        custom_rules: &cfg_snap.custom_rules,
+                        topology: topo_opt.as_ref(),
+                        subscription_profile: active_sub.as_ref(),
+                        template: cached_tpl.as_ref(),
+                        bridge_port: 1,
+                        bridge_secret: "validate-bridge",
+                        ctrl_port: 1,
+                        ctrl_secret: "validate-ctrl",
+                        extra_exclude_ips: &[],
+                    },
+                    Some(&cfg_snap.advanced),
+                    effective_global.as_ref(),
+                    active_profile_ov.as_ref(),
+                ) {
+                    Ok(r) => r,
+                    Err(err_msg) => {
+                        return Ok(LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: active_sub.as_ref().map(|p| p.nodes.len()).unwrap_or(0),
+                            warnings,
+                            error: Some(format!("candidate validation failed: {err_msg}")),
+                            doc: None,
+                        });
+                    }
+                };
+
+                if let Some(installed) = mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
+                    static GLOBAL_VAL_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let _ = std::fs::create_dir_all(&installed.home_dir);
+                    let seq = GLOBAL_VAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let staged = installed.home_dir.join(format!(
+                        "config.global-override-validate-{}-{seq}.yaml",
+                        std::process::id()
+                    ));
+                    if let Err(e) =
+                        subscriptions::write_atomic_0600(&staged, rendered.yaml.as_bytes())
+                    {
+                        return Ok(LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: rendered.proxy_names.len(),
+                            warnings,
+                            error: Some(format!("failed to stage validation YAML: {e}")),
+                            doc: None,
+                        });
+                    }
+                    let val_res = mihomo_api::validate_mihomo_config(
+                        &installed.binary_path,
+                        &installed.home_dir,
+                        &staged,
+                    )
+                    .await;
+                    let _ = std::fs::remove_file(&staged);
+                    if let Err(e) = val_res {
+                        return Ok(LocalVpnProfileDocSaveResult {
+                            ok: false,
+                            profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                            validated: false,
+                            activated: false,
+                            rolled_back: true,
+                            node_count: rendered.proxy_names.len(),
+                            warnings,
+                            error: Some(format!("mihomo -t rejected global override: {e}")),
+                            doc: None,
+                        });
+                    }
+                }
+
+                if req.validate_only {
+                    let preview_doc = LocalVpnProfileDoc {
+                        profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                        name: "Global Override".to_string(),
+                        kind: "global".to_string(),
+                        read_only_source: true,
+                        raw_yaml: String::new(),
+                        override_yaml: req.override_yaml.or(prev_global_file).unwrap_or_default(),
+                        effective_yaml_preview: Some(rendered.yaml),
+                        node_count: rendered.proxy_names.len(),
+                        updated_at_ms: Some(subscriptions::now_unix_ms()),
+                        last_error: None,
+                    };
+                    return Ok(LocalVpnProfileDocSaveResult {
+                        ok: true,
+                        profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                        validated: true,
+                        activated: false,
+                        rolled_back: false,
+                        node_count: preview_doc.node_count,
+                        warnings,
+                        error: None,
+                        doc: Some(preview_doc),
+                    });
+                }
+
+                if let Some((ref raw_ov, _)) = parsed_override {
+                    profile_overrides::save_text_file_atomic(&global_ov_path, raw_ov)?;
+                }
+                self.bump_preview_config_rev();
+
+                let mut activated = false;
+                let is_enabled = {
+                    let st = self.state.lock().await;
+                    st.cfg.enabled && st.cfg.gateway_mode != "off"
+                };
+                if is_enabled {
+                    match self.reconcile_if_running_after_subscription_change().await {
+                        Ok(()) => {
+                            activated = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                %e,
+                                "vpn: global override activation failed; rolling back transactionally"
+                            );
+                            match prev_global_file {
+                                Some(ref prev) => {
+                                    let _ = profile_overrides::save_text_file_atomic(
+                                        &global_ov_path,
+                                        prev,
+                                    );
+                                }
+                                None => {
+                                    let _ = std::fs::remove_file(&global_ov_path);
+                                }
+                            }
+                            self.bump_preview_config_rev();
+                            let _ = self.reconcile_if_running_after_subscription_change().await;
+                            return Ok(LocalVpnProfileDocSaveResult {
+                                ok: false,
+                                profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID
+                                    .to_string(),
+                                validated: false,
+                                activated: false,
+                                rolled_back: true,
+                                node_count: rendered.proxy_names.len(),
+                                warnings,
+                                error: Some(format!(
+                                    "global override activation failed and rolled back cleanly: {e}"
+                                )),
+                                doc: None,
+                            });
+                        }
+                    }
+                }
+
+                let saved_doc = self
+                    .local_profile_doc_get(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+                    .await
+                    .ok();
+                return Ok(LocalVpnProfileDocSaveResult {
+                    ok: true,
+                    profile_id: profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID.to_string(),
+                    validated: true,
+                    activated,
+                    rolled_back: false,
+                    node_count: rendered.proxy_names.len(),
+                    warnings,
+                    error: None,
+                    doc: saved_doc,
+                });
+            }
 
             // Snapshot prior resolver + file state before mutating anything for transactional rollback.
             let (resolver_snap, tenant_slug, existing_meta_opt) = {
@@ -6750,6 +8408,12 @@ mod runtime {
             let prev_raw_file = profile_overrides::load_text_file_opt(&raw_path);
             let prev_ov_file = profile_overrides::load_text_file_opt(&ov_path);
 
+            let global_ov_path =
+                profile_overrides::global_override_yaml_path(&self.vpn_data_dir, &tenant_slug);
+            let existing_global_ov = profile_overrides::load_text_file_opt(&global_ov_path)
+                .map(|raw| profile_overrides::parse_profile_override_yaml(&raw))
+                .transpose()?;
+
             let effective_override = match parsed_override.as_ref() {
                 Some((_, parsed)) => Some(parsed.clone()),
                 None => prev_ov_file
@@ -6790,6 +8454,7 @@ mod runtime {
                     extra_exclude_ips: &[],
                 },
                 Some(&cfg_snap.advanced),
+                existing_global_ov.as_ref(),
                 effective_override.as_ref(),
             );
 
@@ -6904,6 +8569,7 @@ mod runtime {
             if let Some((ref raw_ov, _)) = parsed_override {
                 profile_overrides::save_text_file_atomic(&ov_path, raw_ov)?;
             }
+            self.bump_preview_config_rev();
 
             let should_reconcile = {
                 let mut sub = self.subscriptions.lock().await;
@@ -6946,6 +8612,7 @@ mod runtime {
                                 let _ = std::fs::remove_file(&ov_path);
                             }
                         }
+                        self.bump_preview_config_rev();
                         let _ = self.reconcile_if_running_after_subscription_change().await;
                         return Ok(LocalVpnProfileDocSaveResult {
                             ok: false,
@@ -7140,6 +8807,7 @@ mod runtime {
                 let mut st = self.state.lock().await;
                 st.cached_templates.insert(id, downloaded.clone());
             }
+            self.bump_preview_config_rev();
             Ok(Some(downloaded))
         }
 
@@ -7176,7 +8844,7 @@ mod runtime {
                 }
                 self.engine.stop().await;
                 self.engine.purge_idle_state();
-                self.disable_system_proxy_async().await;
+                let _ = self.disable_system_proxy_async().await;
                 let mut st = self.state.lock().await;
                 st.running = false;
                 st.listen_addr = None;
@@ -7290,14 +8958,15 @@ mod runtime {
                         self.teardown_openwrt_if_active(false).await?;
                     }
                     if cfg_snap.system_proxy {
-                        self.apply_system_proxy_async(
-                            "127.0.0.1",
-                            bound_proxy.port(),
-                            cfg_snap.advanced.system_proxy_bypass.clone(),
-                        )
-                        .await;
+                        let _ = self
+                            .apply_system_proxy_async(
+                                "127.0.0.1",
+                                bound_proxy.port(),
+                                cfg_snap.advanced.system_proxy_bypass.clone(),
+                            )
+                            .await;
                     } else {
-                        self.disable_system_proxy_async().await;
+                        let _ = self.disable_system_proxy_async().await;
                     }
                     let mut st = self.state.lock().await;
                     st.running = true;
@@ -7318,7 +8987,7 @@ mod runtime {
                     {
                         self.teardown_openwrt_if_active(false).await?;
                     }
-                    self.disable_system_proxy_async().await;
+                    let _ = self.disable_system_proxy_async().await;
                     let mut st = self.state.lock().await;
                     st.running = true;
                     st.listen_addr = Some(bound_proxy.to_string());
@@ -7332,27 +9001,54 @@ mod runtime {
                                 "router_mix requires Linux SO_MARK privilege (CAP_NET_ADMIN or CAP_NET_RAW) to prevent routing loops"
                             );
                         }
+                        let mut mix_cfg =
+                            resolve_openwrt_mix_config(&cfg_snap, topo_opt.as_ref(), true)?;
+                        let is_strict_vpn = cfg_snap.lan_fail_policy == "strict_vpn";
                         self.engine.stop_local_dns().await;
-                        let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
 
                         // P1-4: Reuse unchanged healthy listeners so routine reloads do NOT
                         // drop established LAN sessions!
-                        self.disable_system_proxy_async().await;
-                        let (reuse_existing, prev_ctrl_to_stop, had_firewall) = {
+                        let _ = self.disable_system_proxy_async().await;
+                        let (
+                            reuse_existing,
+                            existing_udp_healthy,
+                            existing_dns_healthy,
+                            prev_ctrl_to_stop,
+                            had_firewall,
+                        ) = {
                             let mut st = self.state.lock().await;
                             let had_fw = st.firewall_installed;
-                            if st
-                                .openwrt_mix
-                                .as_ref()
-                                .is_some_and(|c| c.matches_listener_ports(&mix_cfg))
+                            if let Some(ref c) = st.openwrt_mix
+                                && c.matches_listener_ports(&mix_cfg)
                             {
-                                (true, None, had_fw)
+                                let (_tcp, udp, dns) = c.listener_health();
+                                (true, udp, dns, None, had_fw)
                             } else {
-                                (false, st.openwrt_mix.take(), had_fw)
+                                (false, true, true, st.openwrt_mix.take(), had_fw)
                             }
                         };
 
                         if reuse_existing {
+                            if !existing_udp_healthy && is_strict_vpn {
+                                bail!(
+                                    "router_mix strict_vpn mode requires healthy UDP TPROXY listener on port {}",
+                                    mix_cfg.udp_tproxy_port
+                                );
+                            }
+                            if mix_cfg.dns_hijack && !existing_dns_healthy {
+                                if is_strict_vpn {
+                                    bail!(
+                                        "router_mix strict_vpn mode requires healthy DNS listener on port {}",
+                                        mix_cfg.dns_port
+                                    );
+                                }
+                                tracing::warn!(
+                                    dns_port = mix_cfg.dns_port,
+                                    "vpn: router_mix DNS listener unhealthy; disabling DNS hijack"
+                                );
+                                mix_cfg.dns_hijack = false;
+                            }
+                            mix_cfg.udp_tproxy_enabled = existing_udp_healthy;
                             self.mark_binder.set_require_mark(true);
                             self.state.lock().await.firewall_installed = true;
                             match self
@@ -7447,6 +9143,65 @@ mod runtime {
 
                             // Mark firewall potentially installed BEFORE submitting Apply so any
                             // partial installation is always cleaned up on subsequent OFF/shutdown.
+                            let (_tcp_ok, udp_ok, dns_ok) = listeners.listener_health();
+                            if !udp_ok && is_strict_vpn {
+                                listeners.stop_listeners().await;
+                                if had_firewall {
+                                    let td_epoch = self
+                                        .lifecycle_epoch
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        .wrapping_add(1);
+                                    if self
+                                        .openwrt_worker
+                                        .apply_and_wait_for_epoch(
+                                            td_epoch,
+                                            openwrt_mix::OpenWrtFirewallTarget::Teardown,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        self.state.lock().await.firewall_installed = false;
+                                    }
+                                }
+                                self.mark_binder.set_require_mark(false);
+                                bail!(
+                                    "router_mix strict_vpn mode requires healthy UDP TPROXY listener on port {}",
+                                    mix_cfg.udp_tproxy_port
+                                );
+                            }
+                            if mix_cfg.dns_hijack && !dns_ok {
+                                if is_strict_vpn {
+                                    listeners.stop_listeners().await;
+                                    if had_firewall {
+                                        let td_epoch = self
+                                            .lifecycle_epoch
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                            .wrapping_add(1);
+                                        if self
+                                            .openwrt_worker
+                                            .apply_and_wait_for_epoch(
+                                                td_epoch,
+                                                openwrt_mix::OpenWrtFirewallTarget::Teardown,
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            self.state.lock().await.firewall_installed = false;
+                                        }
+                                    }
+                                    self.mark_binder.set_require_mark(false);
+                                    bail!(
+                                        "router_mix strict_vpn mode requires healthy DNS listener on port {}",
+                                        mix_cfg.dns_port
+                                    );
+                                }
+                                tracing::warn!(
+                                    dns_port = mix_cfg.dns_port,
+                                    "vpn: router_mix DNS listener unhealthy; disabling DNS hijack"
+                                );
+                                mix_cfg.dns_hijack = false;
+                            }
+                            mix_cfg.udp_tproxy_enabled = udp_ok;
                             self.state.lock().await.firewall_installed = true;
                             match self
                                 .openwrt_worker
@@ -7521,20 +9276,23 @@ mod runtime {
                 "proxy" | "tun" | "router_mix" => {}
                 other => bail!("unsupported vpn gateway mode {other:?}"),
             }
+            #[cfg(target_os = "linux")]
+            let resolved_lan_ifaces: Vec<String> = if cfg_snap.gateway_mode == "router_mix" {
+                if !probe_so_mark_supported(openwrt_mix::BYPASS_SO_MARK) {
+                    bail!(
+                        "router_mix requires Linux SO_MARK privilege (CAP_NET_ADMIN or CAP_NET_RAW) to prevent routing loops"
+                    );
+                }
+                openwrt_mix::resolve_lan_interfaces_for_host(
+                    &cfg_snap.advanced.router_lan_interfaces,
+                )?
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(target_os = "linux"))]
             if cfg_snap.gateway_mode == "router_mix" {
-                #[cfg(target_os = "linux")]
-                {
-                    if !probe_so_mark_supported(openwrt_mix::BYPASS_SO_MARK) {
-                        bail!(
-                            "router_mix requires Linux SO_MARK privilege (CAP_NET_ADMIN or CAP_NET_RAW) to prevent routing loops"
-                        );
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = epoch;
-                    bail!("router_mix transparent LAN gateway is only supported on Linux / OpenWrt");
-                }
+                let _ = epoch;
+                bail!("router_mix transparent LAN gateway is only supported on Linux / OpenWrt");
             }
 
             let installed = match mihomo_core::ensure_mihomo_core(
@@ -7659,7 +9417,7 @@ mod runtime {
             };
 
             // Shared `compile_candidate()` path: sanitize_tls_fallback() -> verify_tls_fallback_invariant()!
-            let (rendered, has_subscription) = self
+            let (rendered, has_subscription, compiled_profile_id) = self
                 .compile_mihomo_candidate_for_state(
                     cfg_snap,
                     topo_opt,
@@ -7725,6 +9483,8 @@ mod runtime {
                     }
                     Err(reload_err) => {
                         tracing::warn!(%reload_err, "vpn: Mihomo hot-reload failed; restarting child");
+                        self.log_collector.detach();
+                        self.clear_mihomo_handle_if_current(&existing).await;
                         existing.stop_and_wait().await;
                         match mihomo_api::MihomoRuntimeHandle::start(
                             installed.binary_path.clone(),
@@ -7752,6 +9512,8 @@ mod runtime {
                 }
             } else {
                 if let Some(old) = existing_mihomo {
+                    self.log_collector.detach();
+                    self.clear_mihomo_handle_if_current(&old).await;
                     old.stop_and_wait().await;
                 }
                 match mihomo_api::MihomoRuntimeHandle::start(
@@ -7778,47 +9540,40 @@ mod runtime {
                 }
             };
 
-            // Health check immediately after activation; roll back config.yaml on failure!
+            // Health check immediately after activation; keep `backup_path` intact until
+            // selector restoration AND mode-specific activation (including firewall) succeed!
             if !active_mihomo.is_alive().await {
                 let reason = active_mihomo
                     .try_check_exited()
                     .unwrap_or_else(|| "Mihomo failed post-activation health check".to_string());
-                active_mihomo.stop_and_wait().await;
-                restore_prev_config();
+                self.abort_mihomo_activation(
+                    active_mihomo,
+                    had_prev_config,
+                    &backup_path,
+                    &config_path,
+                )
+                .await;
                 bail!("Mihomo failed post-activation health check: {reason}");
             }
-            let _ = std::fs::remove_file(&backup_path);
-            self.subscriptions
-                .lock()
-                .await
-                .mark_reconciled(active_sub_fp);
 
-            // Stop the unused loopback SmartExitBridge ONLY AFTER the replacement
-            // subscription-driven Mihomo config passed validation and health checks.
-            if !rendered.uses_legacy_bridge {
-                let old_bridge = self.state.lock().await.smart_bridge.take();
-                if let Some((_, b)) = old_bridge {
-                    b.stop_and_wait().await;
-                }
-            }
-
-            // Restore user's persisted per-group selections in Mihomo (best-effort).
-            for (group, member) in &cfg_snap.group_selections {
-                if let Err(e) = select_mihomo_proxy_for_groups(
-                    &active_mihomo,
-                    group,
-                    member,
-                    &rendered.group_names,
+            // P0 #7 & P1 #13: Strictly restore every valid persisted user selection (both YAML
+            // `select` groups AND live `GLOBAL`) with bounded retries (3 attempts, 150ms backoff)
+            // BEFORE deleting `backup_path` or committing `applied` / `last_known_good`!
+            if let Err(e) = restore_mihomo_selectors_strict(
+                &active_mihomo,
+                &rendered,
+                &cfg_snap.group_selections,
+            )
+            .await
+            {
+                self.abort_mihomo_activation(
+                    active_mihomo,
+                    had_prev_config,
+                    &backup_path,
+                    &config_path,
                 )
-                .await
-                {
-                    tracing::debug!(
-                        group = %group,
-                        member = %member,
-                        %e,
-                        "vpn: skipped restoring stale Mihomo group selection"
-                    );
-                }
+                .await;
+                return Err(e);
             }
 
             let listen_addr_str = format!(
@@ -7831,37 +9586,162 @@ mod runtime {
                 cfg_snap.listen_port
             );
 
+            #[cfg(target_os = "linux")]
+            let mut measured_listener_health: Option<(bool, bool, bool)> = None;
+
             // Reconcile mode-specific OS proxy / OpenWrt firewall rules outside `self.state`.
             match cfg_snap.gateway_mode.as_str() {
                 "proxy" => {
                     #[cfg(target_os = "linux")]
                     {
-                        self.teardown_openwrt_if_active(false).await?;
+                        if let Err(e) = self.teardown_openwrt_if_active(false).await {
+                            self.abort_mihomo_activation(
+                                active_mihomo,
+                                had_prev_config,
+                                &backup_path,
+                                &config_path,
+                            )
+                            .await;
+                            return Err(e);
+                        }
                     }
                     if cfg_snap.system_proxy {
-                        self.apply_system_proxy_async(
-                            "127.0.0.1",
-                            cfg_snap.listen_port,
-                            cfg_snap.advanced.system_proxy_bypass.clone(),
-                        )
-                        .await;
+                        let _ = self
+                            .apply_system_proxy_async(
+                                "127.0.0.1",
+                                cfg_snap.listen_port,
+                                cfg_snap.advanced.system_proxy_bypass.clone(),
+                            )
+                            .await;
                     } else {
-                        self.disable_system_proxy_async().await;
+                        let _ = self.disable_system_proxy_async().await;
                     }
                 }
                 "tun" => {
                     #[cfg(target_os = "linux")]
                     {
-                        self.teardown_openwrt_if_active(false).await?;
+                        if let Err(e) = self.teardown_openwrt_if_active(false).await {
+                            self.abort_mihomo_activation(
+                                active_mihomo,
+                                had_prev_config,
+                                &backup_path,
+                                &config_path,
+                            )
+                            .await;
+                            return Err(e);
+                        }
                     }
-                    self.disable_system_proxy_async().await;
+                    let _ = self.disable_system_proxy_async().await;
                 }
                 "router_mix" => {
                     #[cfg(target_os = "linux")]
                     {
-                        self.disable_system_proxy_async().await;
+                        let _ = self.disable_system_proxy_async().await;
+
+                        // P0 #3: Verify actual native Mihomo TCP redir, UDP TPROXY, and DNS
+                        // listening sockets (brief bounded poll up to ~1.5s while Mihomo finishes
+                        // binding) BEFORE installing any firewall redirects!
+                        let want_dns_hijack = cfg_snap.advanced.router_dns_hijack;
+                        let is_strict_vpn = cfg_snap.lan_fail_policy == "strict_vpn";
+                        let mut tcp_ok = false;
+                        let mut udp_ok = false;
+                        let mut dns_ok = false;
+                        let probe_deadline =
+                            std::time::Instant::now() + Duration::from_millis(1_500);
+                        loop {
+                            if let Some(reason) = active_mihomo.try_check_exited() {
+                                self.abort_mihomo_activation(
+                                    active_mihomo,
+                                    had_prev_config,
+                                    &backup_path,
+                                    &config_path,
+                                )
+                                .await;
+                                bail!(
+                                    "Mihomo exited while waiting for router_mix listeners to bind: {reason}"
+                                );
+                            }
+                            let (t, u, d) = probe_native_mihomo_listeners(
+                                active_mihomo.pid(),
+                                openwrt_mix::REDIRECT_TCP_PORT,
+                                openwrt_mix::TPROXY_UDP_PORT,
+                                cfg_snap.dns_port,
+                            );
+                            tcp_ok = t;
+                            udp_ok = u;
+                            dns_ok = d;
+                            if tcp_ok && udp_ok && (!want_dns_hijack || dns_ok) {
+                                break;
+                            }
+                            if std::time::Instant::now() >= probe_deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+
+                        if !tcp_ok {
+                            self.abort_mihomo_activation(
+                                active_mihomo,
+                                had_prev_config,
+                                &backup_path,
+                                &config_path,
+                            )
+                            .await;
+                            bail!(
+                                "native Mihomo TCP redir listener on port {} is not bound; refusing to install router_mix firewall redirects",
+                                openwrt_mix::REDIRECT_TCP_PORT
+                            );
+                        }
+
+                        let mut effective_dns_hijack = want_dns_hijack;
+                        if effective_dns_hijack && !dns_ok {
+                            if is_strict_vpn {
+                                self.abort_mihomo_activation(
+                                    active_mihomo,
+                                    had_prev_config,
+                                    &backup_path,
+                                    &config_path,
+                                )
+                                .await;
+                                bail!(
+                                    "native Mihomo DNS listener on port {} is not bound (required by router_dns_hijack in strict_vpn mode)",
+                                    cfg_snap.dns_port
+                                );
+                            }
+                            tracing::warn!(
+                                dns_port = cfg_snap.dns_port,
+                                "vpn: native Mihomo DNS listener is not bound; disabling router DNS hijack to avoid blackholing LAN DNS"
+                            );
+                            effective_dns_hijack = false;
+                        }
+
+                        let mut effective_udp_tproxy = udp_ok;
+                        if !udp_ok {
+                            if is_strict_vpn {
+                                self.abort_mihomo_activation(
+                                    active_mihomo,
+                                    had_prev_config,
+                                    &backup_path,
+                                    &config_path,
+                                )
+                                .await;
+                                bail!(
+                                    "native Mihomo UDP TPROXY listener on port {} is not bound (required in strict_vpn mode)",
+                                    openwrt_mix::TPROXY_UDP_PORT
+                                );
+                            }
+                            tracing::warn!(
+                                tproxy_port = openwrt_mix::TPROXY_UDP_PORT,
+                                "vpn: native Mihomo UDP TPROXY listener is not bound; disabling UDP TPROXY redirection"
+                            );
+                            effective_udp_tproxy = false;
+                        }
+
                         self.mark_binder.set_require_mark(true);
-                        let mix_cfg = build_openwrt_mix_config(cfg_snap, topo_opt);
+                        let mut mix_cfg =
+                            build_openwrt_mix_config(cfg_snap, topo_opt, effective_udp_tproxy);
+                        mix_cfg.lan_interfaces = resolved_lan_ifaces;
+                        mix_cfg.dns_hijack = effective_dns_hijack;
                         self.state.lock().await.firewall_installed = true;
                         if let Err(e) = self
                             .openwrt_worker
@@ -7887,9 +9767,16 @@ mod runtime {
                                 self.state.lock().await.firewall_installed = false;
                             }
                             self.mark_binder.set_require_mark(false);
-                            active_mihomo.stop_and_wait().await;
+                            self.abort_mihomo_activation(
+                                active_mihomo,
+                                had_prev_config,
+                                &backup_path,
+                                &config_path,
+                            )
+                            .await;
                             return Err(e);
                         }
+                        measured_listener_health = Some((tcp_ok, udp_ok, dns_ok));
                     }
                 }
                 _ => {}
@@ -7899,21 +9786,39 @@ mod runtime {
             if let Some(reason) = active_mihomo.try_check_exited() {
                 tracing::warn!(
                     reason = %reason,
-                    "vpn: Mihomo exited unexpectedly before activation completed; falling back to rust-builtin engine"
+                    "vpn: Mihomo exited unexpectedly before activation completed; rolling back candidate"
                 );
-                active_mihomo.stop_and_wait().await;
-                let mut st = self.state.lock().await;
-                st.mihomo = None;
-                st.mihomo_gateway_mode = None;
-                st.mihomo_ctrl_port = None;
-                st.mihomo_ctrl_secret = None;
-                st.mihomo_group_order.clear();
-                st.mihomo_effective_rules.clear();
-                st.tls_fallback_enabled = false;
-                st.running = false;
-                st.listen_addr = None;
-                st.last_error = Some(reason);
+                #[cfg(target_os = "linux")]
+                if cfg_snap.gateway_mode == "router_mix" {
+                    let _ = self.teardown_openwrt_if_active(false).await;
+                }
+                self.abort_mihomo_activation(
+                    active_mihomo,
+                    had_prev_config,
+                    &backup_path,
+                    &config_path,
+                )
+                .await;
+                self.state.lock().await.last_error = Some(reason.clone());
+                if has_subscription || cfg_snap.gateway_mode == "router_mix" {
+                    bail!("Mihomo exited unexpectedly before activation completed: {reason}");
+                }
                 return Ok(false);
+            }
+
+            // ONLY remove the config backup, mark subscription reconciled, and stop any legacy
+            // bridge AFTER health checks, strict selector restoration, listener readiness, and
+            // firewall activation all succeeded!
+            let _ = std::fs::remove_file(&backup_path);
+            self.subscriptions
+                .lock()
+                .await
+                .mark_reconciled(active_sub_fp);
+            if !rendered.uses_legacy_bridge {
+                let old_bridge = self.state.lock().await.smart_bridge.take();
+                if let Some((_, b)) = old_bridge {
+                    b.stop_and_wait().await;
+                }
             }
 
             let core_ver = active_mihomo
@@ -7926,11 +9831,20 @@ mod runtime {
             {
                 let mut st = self.state.lock().await;
                 st.mihomo = Some(active_mihomo);
+                st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1).max(1);
+                st.applied_profile_id = compiled_profile_id;
+                st.cached_live_groups = None;
+                st.groups_revision = st.groups_revision.wrapping_add(1).max(1);
                 st.mihomo_gateway_mode = Some(cfg_snap.gateway_mode.clone());
                 st.mihomo_ctrl_port = Some(ctrl_port);
                 st.mihomo_ctrl_secret = Some(ctrl_secret);
                 st.mihomo_group_order = rendered.group_names;
                 st.mihomo_effective_rules = rendered.effective_rules;
+                #[cfg(target_os = "linux")]
+                {
+                    st.mihomo_listener_health = measured_listener_health;
+                }
+                st.active_core_binary_sha256 = Some(installed.meta.binary_sha256);
                 st.core_engine = installed.meta.engine;
                 st.core_version = Some(core_ver);
                 st.core_installed = true;
@@ -8067,6 +9981,58 @@ mod runtime {
     }
 
     // ─────────────────────── Pure Helpers ───────────────────────
+
+    enum OfflinePreview {
+        Ready {
+            profile_id: String,
+            rendered: mihomo_config::MihomoRenderedConfig,
+            selections: BTreeMap<String, String>,
+        },
+        Unavailable,
+        Legacy,
+    }
+
+    fn is_global_override_id(raw: &str) -> bool {
+        raw.trim()
+            .eq_ignore_ascii_case(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+    }
+
+    /// Returns `true` ONLY when `next` differs from `prev` solely in host/system-proxy
+    /// settings (`system_proxy`, `system_proxy_bypass`, `system_proxy_guard*`,
+    /// `keep_core_running`) and ZERO Mihomo-core-affecting config fields changed.
+    fn only_system_proxy_or_host_settings_changed(
+        prev: &GatewayRuntimeConfig,
+        next: &GatewayRuntimeConfig,
+    ) -> bool {
+        prev.enabled == next.enabled
+            && prev.gateway_mode == next.gateway_mode
+            && prev.route_mode == next.route_mode
+            && prev.listen_port == next.listen_port
+            && prev.allow_lan == next.allow_lan
+            && prev.dns_port == next.dns_port
+            && prev.template_preset == next.template_preset
+            && prev.cn_bypass == next.cn_bypass
+            && prev.adblock_enabled == next.adblock_enabled
+            && prev.ipv6_policy == next.ipv6_policy
+            && prev.lan_fail_policy == next.lan_fail_policy
+            && prev.group_selections == next.group_selections
+            && prev.custom_rules == next.custom_rules
+            && prev.advanced.tun_stack == next.advanced.tun_stack
+            && prev.advanced.tun_strict_route == next.advanced.tun_strict_route
+            && prev.advanced.tun_mtu == next.advanced.tun_mtu
+            && prev.advanced.dns_enhanced_mode == next.advanced.dns_enhanced_mode
+            && prev.advanced.dns_nameservers == next.advanced.dns_nameservers
+            && prev.advanced.dns_fallback == next.advanced.dns_fallback
+            && prev.advanced.dns_fake_ip_filter == next.advanced.dns_fake_ip_filter
+            && prev.advanced.unified_delay == next.advanced.unified_delay
+            && prev.advanced.tcp_concurrent == next.advanced.tcp_concurrent
+            && prev.advanced.log_level == next.advanced.log_level
+            && prev.advanced.router_lan_interfaces == next.advanced.router_lan_interfaces
+            && prev.advanced.router_device_policy == next.advanced.router_device_policy
+            && prev.advanced.router_device_macs == next.advanced.router_device_macs
+            && prev.advanced.router_device_cidrs == next.advanced.router_device_cidrs
+            && prev.advanced.router_dns_hijack == next.advanced.router_dns_hijack
+    }
 
     /// Prune locally persisted `group_selections` targeting exits, city groups (`📍 <City>`),
     /// or region groups (`🇭🇰 香港`, `🇺🇸 美国`, `🌍 ...`, or previous region labels/codes) that
@@ -8379,10 +10345,315 @@ mod runtime {
         }
     }
 
+    /// Returns `true` when a `LocalVpnApplyReq` DNS list carries the explicit
+    /// `["__inherit__"]` reset sentinel to restore default/inherited behavior (`None`).
+    fn is_dns_inherit_sentinel(raw: &[String]) -> bool {
+        raw.len() == 1 && raw[0].trim() == "__inherit__"
+    }
+
+    /// Collect socket inode numbers currently owned by `pid` from `/proc/<pid>/fd/*`.
+    #[cfg(target_os = "linux")]
+    fn collect_pid_socket_inodes(pid: u32) -> Option<HashSet<u64>> {
+        let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let mut inodes = HashSet::new();
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && let Some(raw) = target.to_str()
+                && let Some(rest) = raw.strip_prefix("socket:[")
+                && let Some(num_str) = rest.strip_suffix(']')
+                && let Ok(inode) = num_str.parse::<u64>()
+                && inode > 0
+            {
+                inodes.insert(inode);
+            }
+        }
+        Some(inodes)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProcBindScope {
+        Wildcard,
+        Loopback,
+        Other,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn classify_proc_net_local_ip(ip_hex: &str) -> ProcBindScope {
+        if ip_hex.len() == 8 {
+            if let Ok(word) = u32::from_str_radix(ip_hex, 16) {
+                let ip = Ipv4Addr::from(word.to_ne_bytes());
+                return if ip.is_unspecified() {
+                    ProcBindScope::Wildcard
+                } else if ip.is_loopback() {
+                    ProcBindScope::Loopback
+                } else {
+                    ProcBindScope::Other
+                };
+            }
+        } else if ip_hex.len() == 32 {
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for i in 0..4 {
+                if let Ok(word) = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16) {
+                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let ip = std::net::Ipv6Addr::from(bytes);
+                if ip.is_unspecified() {
+                    return ProcBindScope::Wildcard;
+                }
+                if ip.is_loopback() {
+                    return ProcBindScope::Loopback;
+                }
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    return if v4.is_unspecified() {
+                        ProcBindScope::Wildcard
+                    } else if v4.is_loopback() {
+                        ProcBindScope::Loopback
+                    } else {
+                        ProcBindScope::Other
+                    };
+                }
+                return ProcBindScope::Other;
+            }
+        }
+        ProcBindScope::Other
+    }
+
+    /// Parse listening sockets from Linux `/proc/net/{tcp,tcp6,udp,udp6}` matching
+    /// `expected_state` (`"0A"` for TCP LISTEN, `"07"` for bound UDP sockets) AND owned by
+    /// `owner_inodes`, returning `(port, bind_scope)`.
+    #[cfg(target_os = "linux")]
+    fn parse_proc_net_owned_listeners(
+        content: &str,
+        expected_state: &str,
+        owner_inodes: &HashSet<u64>,
+    ) -> Vec<(u16, ProcBindScope)> {
+        let mut listeners = Vec::new();
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            if !cols[3].eq_ignore_ascii_case(expected_state) {
+                continue;
+            }
+            let Ok(inode) = cols[9].parse::<u64>() else {
+                continue;
+            };
+            if !owner_inodes.contains(&inode) {
+                continue;
+            }
+            if let Some((ip_hex, port_hex)) = cols[1].rsplit_once(':')
+                && let Ok(port) = u16::from_str_radix(port_hex, 16)
+                && port > 0
+            {
+                listeners.push((port, classify_proc_net_local_ip(ip_hex)));
+            }
+        }
+        listeners
+    }
+
+    /// Truthfully probe whether the active Mihomo process (`owner_pid`) owns the required
+    /// transparent-proxy TCP redir, UDP TPROXY, and dual-transport (UDP + TCP) DNS listeners
+    /// bound to interception-compatible addresses (P0 #3).
+    ///
+    /// - `redir_port` (TCP): must be owned by `owner_pid` and bound to a non-loopback address
+    ///   (wildcard `0.0.0.0`/`::` or LAN IP; loopback-only cannot accept LAN `REDIRECT`).
+    /// - `tproxy_port` (UDP): must be owned by `owner_pid` and bound to wildcard or loopback
+    ///   (compatible with `TPROXY --on-ip 127.0.0.1` and wildcard listeners).
+    /// - `dns_port` (DNS): must have BOTH UDP AND TCP sockets owned by `owner_pid` bound to
+    ///   non-loopback addresses (wildcard or LAN IP) because firewall redirects both UDP & TCP :53.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn probe_native_mihomo_listeners(
+        owner_pid: Option<u32>,
+        redir_port: u16,
+        tproxy_port: u16,
+        dns_port: u16,
+    ) -> (bool, bool, bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = owner_pid else {
+                return (false, false, false);
+            };
+            let Some(owner_inodes) = collect_pid_socket_inodes(pid) else {
+                return (false, false, false);
+            };
+            if owner_inodes.is_empty() {
+                return (false, false, false);
+            }
+
+            let mut tcp_listeners = Vec::new();
+            for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+                if let Ok(s) = std::fs::read_to_string(path) {
+                    tcp_listeners.extend(parse_proc_net_owned_listeners(&s, "0A", &owner_inodes));
+                }
+            }
+            let mut udp_listeners = Vec::new();
+            for path in ["/proc/net/udp", "/proc/net/udp6"] {
+                if let Ok(s) = std::fs::read_to_string(path) {
+                    udp_listeners.extend(parse_proc_net_owned_listeners(&s, "07", &owner_inodes));
+                }
+            }
+
+            let tcp_ok = redir_port > 0
+                && tcp_listeners
+                    .iter()
+                    .any(|&(p, scope)| p == redir_port && scope != ProcBindScope::Loopback);
+
+            let udp_ok = tproxy_port > 0
+                && udp_listeners.iter().any(|&(p, scope)| {
+                    p == tproxy_port
+                        && matches!(scope, ProcBindScope::Wildcard | ProcBindScope::Loopback)
+                });
+
+            let dns_udp_ok = dns_port > 0
+                && udp_listeners
+                    .iter()
+                    .any(|&(p, scope)| p == dns_port && scope != ProcBindScope::Loopback);
+            let dns_tcp_ok = dns_port > 0
+                && tcp_listeners
+                    .iter()
+                    .any(|&(p, scope)| p == dns_port && scope != ProcBindScope::Loopback);
+            let dns_ok = dns_udp_ok && dns_tcp_ok;
+
+            (tcp_ok, udp_ok, dns_ok)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (owner_pid, redir_port, tproxy_port, dns_port);
+            (false, false, false)
+        }
+    }
+
+    /// Strictly restore all valid persisted user selections (both rendered YAML `select`
+    /// groups AND live `GLOBAL`) against Mihomo with bounded retries (`3` attempts, `150ms`
+    /// backoff). Returns `Err` if any valid persisted user selection still fails so the caller
+    /// rolls back cleanly instead of committing broken routing!
+    async fn restore_mihomo_selectors_strict(
+        active_mihomo: &mihomo_api::MihomoRuntimeHandle,
+        rendered: &mihomo_config::MihomoRenderedConfig,
+        group_selections: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        const SELECTOR_RETRY_ATTEMPTS: usize = 3;
+        const SELECTOR_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+
+        for g in &rendered.rendered_groups {
+            if g.kind != "select" {
+                continue;
+            }
+            let valid_saved = group_selections.get(&g.name).and_then(|raw| {
+                let (primary, fallback) =
+                    resolve_mihomo_proxy_name_for_groups(raw, &rendered.group_names);
+                if g.proxies.iter().any(|m| m.as_str() == primary) {
+                    Some(primary)
+                } else if let Some(alt) = fallback
+                    && g.proxies.iter().any(|m| m.as_str() == alt)
+                {
+                    Some(alt)
+                } else {
+                    None
+                }
+            });
+            if let Some(member) = valid_saved {
+                active_mihomo
+                    .select_proxy_with_retry(
+                        &g.name,
+                        member,
+                        SELECTOR_RETRY_ATTEMPTS,
+                        SELECTOR_RETRY_BACKOFF,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to restore persisted selector `{}` -> `{member}` after {SELECTOR_RETRY_ATTEMPTS} attempts",
+                            g.name
+                        )
+                    })?;
+            } else if let Some(ref default_member) = g.default_selected {
+                active_mihomo
+                    .select_proxy_with_retry(
+                        &g.name,
+                        default_member,
+                        SELECTOR_RETRY_ATTEMPTS,
+                        SELECTOR_RETRY_BACKOFF,
+                    )
+                    .await
+                    .with_context(|| {
+                        if let Some(reason) = active_mihomo.try_check_exited() {
+                            format!(
+                                "Mihomo exited while applying default selector `{}` -> `{default_member}`: {reason}",
+                                g.name
+                            )
+                        } else {
+                            format!(
+                                "failed to apply smart default selector `{}` -> `{default_member}` after {SELECTOR_RETRY_ATTEMPTS} attempts",
+                                g.name
+                            )
+                        }
+                    })?;
+            }
+        }
+
+        // P1 #13: Restore persisted `GLOBAL` selector (exact or case-insensitive key) by
+        // inspecting live Mihomo `GET /proxies/GLOBAL`, validating membership in `GLOBAL.all`,
+        // and applying `PUT /proxies/GLOBAL` with the same retry & fail-on-error guarantees.
+        let saved_global = group_selections
+            .get("GLOBAL")
+            .or_else(|| {
+                group_selections
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("GLOBAL"))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str);
+        if let Some(raw_global_member) = saved_global {
+            let live_global = active_mihomo
+                .get_proxy_with_retry("GLOBAL", SELECTOR_RETRY_ATTEMPTS, SELECTOR_RETRY_BACKOFF)
+                .await
+                .context("failed to query live Mihomo GLOBAL selector for restoration")?;
+            let global_members = live_global.all.as_deref().unwrap_or(&[]);
+            let (primary, fallback) =
+                resolve_mihomo_proxy_name_for_groups(raw_global_member, &rendered.group_names);
+            let matched = if global_members.iter().any(|m| m.as_str() == primary) {
+                Some(primary)
+            } else if let Some(alt) = fallback
+                && global_members.iter().any(|m| m.as_str() == alt)
+            {
+                Some(alt)
+            } else {
+                None
+            };
+            if let Some(member) = matched {
+                active_mihomo
+                    .select_proxy_with_retry(
+                        "GLOBAL",
+                        member,
+                        SELECTOR_RETRY_ATTEMPTS,
+                        SELECTOR_RETRY_BACKOFF,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to restore persisted GLOBAL selector -> `{member}` after {SELECTOR_RETRY_ATTEMPTS} attempts"
+                        )
+                    })?;
+            }
+        }
+
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn build_openwrt_mix_config(
         cfg: &GatewayRuntimeConfig,
         topo: Option<&VpnTopologySnapshot>,
+        udp_tproxy_enabled: bool,
     ) -> openwrt_mix::OpenWrtMixConfig {
         let mut bypass_ips = Vec::new();
         if let Some(t) = topo {
@@ -8401,14 +10672,48 @@ mod runtime {
                 }
             }
         }
+        let mut device_ipv4_cidrs = Vec::new();
+        let mut device_ipv6_cidrs = Vec::new();
+        for cidr in &cfg.advanced.router_device_cidrs {
+            if cidr.contains(':') {
+                device_ipv6_cidrs.push(cidr.clone());
+            } else if !cidr.is_empty() {
+                device_ipv4_cidrs.push(cidr.clone());
+            }
+        }
+        let is_strict_vpn = cfg.lan_fail_policy == "strict_vpn";
         openwrt_mix::OpenWrtMixConfig {
             tcp_redirect_port: openwrt_mix::REDIRECT_TCP_PORT,
             udp_tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
             dns_port: cfg.dns_port,
             cn_bypass: cfg.cn_bypass,
-            availability_first: cfg.lan_fail_policy != "strict_vpn",
+            availability_first: !is_strict_vpn,
+            strict_udp: is_strict_vpn,
             bypass_ips,
+            lan_interfaces: cfg.advanced.router_lan_interfaces.clone(),
+            device_policy: openwrt_mix::LanDevicePolicy::from_str_lossy(
+                &cfg.advanced.router_device_policy,
+            ),
+            device_macs: cfg.advanced.router_device_macs.clone(),
+            device_ipv4_cidrs,
+            device_ipv6_cidrs,
+            dns_hijack: cfg.advanced.router_dns_hijack,
+            udp_tproxy_enabled,
+            backend: openwrt_mix::FirewallBackend::Auto,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_openwrt_mix_config(
+        cfg: &GatewayRuntimeConfig,
+        topo: Option<&VpnTopologySnapshot>,
+        udp_tproxy_enabled: bool,
+    ) -> Result<openwrt_mix::OpenWrtMixConfig> {
+        let lan_interfaces =
+            openwrt_mix::resolve_lan_interfaces_for_host(&cfg.advanced.router_lan_interfaces)?;
+        let mut mix_cfg = build_openwrt_mix_config(cfg, topo, udp_tproxy_enabled);
+        mix_cfg.lan_interfaces = lan_interfaces;
+        Ok(mix_cfg)
     }
 
     fn convert_schedule_hint(hint: Option<&VpnNodeScheduleHint>) -> NodeScheduleHint {
@@ -14151,7 +16456,8 @@ mod runtime {
             .expect("daemon-side RouterRollbackWatchdog must auto-revert unconfirmed tun to LKG");
             assert!(!mgr.has_pending_rollback_watchdog().await);
 
-            // 4. Re-apply `tun` with deadline and explicitly confirm via LocalAPI empty confirm patch!
+            // 4. Re-apply `tun` with deadline: empty apply MUST be rejected fail-closed while
+            //    watchdog is pending, and explicit `confirm_apply_id` disarms and commits LKG!
             let (pending2, tx_id2) = mgr
                 .apply_with_rollback_deadline(
                     LocalVpnApplyReq {
@@ -14159,14 +16465,24 @@ mod runtime {
                         gateway_mode: Some("tun".into()),
                         ..Default::default()
                     },
-                    Duration::from_millis(120),
+                    Duration::from_millis(200),
                 )
                 .await
                 .unwrap();
             assert_eq!(pending2.apply_state, "pending_confirm");
-            assert!(tx_id2.is_some());
+            let confirm_id2 = tx_id2.expect("watchdog tx_id must be returned");
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq::default()).await.is_err(),
+                "empty local_apply without explicit confirm_apply_id must fail closed while watchdog is pending"
+            );
 
-            let confirmed = mgr.local_apply(LocalVpnApplyReq::default()).await.unwrap();
+            let confirmed = mgr
+                .local_apply(LocalVpnApplyReq {
+                    confirm_apply_id: Some(confirm_id2),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             assert_eq!(confirmed.gateway_mode, "tun");
             assert_eq!(confirmed.apply_state, "applied");
             assert!(!mgr.has_pending_rollback_watchdog().await);
@@ -14650,7 +16966,7 @@ mod runtime {
 
             // Verify compiled Mihomo candidate emits all settings and preserves tls-fallback invariant!
             let cfg_snap = mgr.state.lock().await.cfg.clone();
-            let (rendered, _) = mgr
+            let (rendered, _, _) = mgr
                 .compile_mihomo_candidate_for_state(
                     &GatewayRuntimeConfig {
                         gateway_mode: "tun".into(),
@@ -15098,6 +17414,1295 @@ prepend-rules:
 
             mgr.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn global_override_doc_roundtrip_rejects_raw_and_subscription_ops_and_composes() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // 1. Seed a local profile so effective preview has nodes.
+            let raw_yaml = r#"
+proxies:
+  - name: "Base-HK"
+    type: ss
+    server: 198.51.100.60
+    port: 8388
+    cipher: aes-256-gcm
+    password: base-password
+"#;
+            let saved_prof = mgr
+                .local_profile_doc_save(LocalVpnProfileDocSaveReq {
+                    name: Some("Base Profile".into()),
+                    raw_yaml: Some(raw_yaml.to_string()),
+                    activate: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(saved_prof.ok);
+
+            // 2. Get `__global__` BEFORE any save -> kind="global", read_only_source=true.
+            let initial_global = mgr
+                .local_profile_doc_get(profile_overrides::GLOBAL_OVERRIDE_PROFILE_ID)
+                .await
+                .unwrap();
+            assert_eq!(initial_global.profile_id, "__global__");
+            assert_eq!(initial_global.kind, "global");
+            assert!(initial_global.read_only_source);
+            assert!(initial_global.raw_yaml.is_empty());
+
+            // 3. Reject raw_yaml writes to `__global__`.
+            assert!(
+                mgr.local_profile_doc_save(LocalVpnProfileDocSaveReq {
+                    profile_id: Some("__global__".into()),
+                    raw_yaml: Some(raw_yaml.to_string()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+
+            // 4. Reject `__global__` in subscription select/sync/upsert/remove!
+            assert!(mgr.local_subscription_select("__global__").await.is_err());
+            assert!(mgr.local_subscription_sync(Some("__global__")).await.is_err());
+            assert!(
+                mgr.local_subscription_upsert(
+                    Some("__global__"),
+                    "Bad",
+                    "https://example.com/sub",
+                    true,
+                    24,
+                )
+                .await
+                .is_err()
+            );
+            assert!(mgr.local_subscription_remove("__global__").await.is_err());
+
+            // 5. Save valid `__global__` override and verify it composes into the active profile preview!
+            let global_ov_yaml = r#"
+prepend-proxies:
+  - name: "Global-SG"
+    type: ss
+    server: 198.51.100.61
+    port: 8388
+    cipher: aes-256-gcm
+    password: global-password
+prepend-rules:
+  - "DOMAIN,global-rule.example.com,Global-SG"
+"#;
+            let saved_global = mgr
+                .local_profile_doc_save(LocalVpnProfileDocSaveReq {
+                    profile_id: Some("__global__".into()),
+                    override_yaml: Some(global_ov_yaml.to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(saved_global.ok && saved_global.validated);
+
+            let prof_doc = mgr.local_profile_doc_get(&saved_prof.profile_id).await.unwrap();
+            let preview = prof_doc.effective_yaml_preview.as_deref().unwrap();
+            assert!(preview.contains("Global-SG"));
+            assert!(preview.contains("Base-HK"));
+            assert!(preview.contains("DOMAIN,global-rule.example.com,Global-SG"));
+            mihomo_config::verify_tls_fallback_invariant(preview, true).unwrap();
+
+            // 6. Offline status uses subscription_preview provenance and reflects Global-SG!
+            let st = mgr.local_status().await;
+            assert_eq!(st.groups_source.as_deref(), Some("subscription_preview"));
+            assert!(!st.groups_stale);
+            assert_eq!(
+                st.groups_profile_id.as_deref(),
+                Some(saved_prof.profile_id.as_str())
+            );
+            assert!(st.groups_revision > 0);
+            let outbounds = st.groups["outbounds"].as_array().unwrap();
+            assert!(outbounds.iter().any(|o| o["name"] == "Global-SG"));
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn authoritative_groups_provenance_stale_live_and_maintenance_actions() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fail_proxies = Arc::new(AtomicBool::new(false));
+            let fakeip_hits = Arc::new(AtomicUsize::new(0));
+            let close_conn_hits = Arc::new(AtomicUsize::new(0));
+            let geo_hits = Arc::new(AtomicUsize::new(0));
+
+            let fail_p = Arc::clone(&fail_proxies);
+            let fi_h = Arc::clone(&fakeip_hits);
+            let cc_h = Arc::clone(&close_conn_hits);
+            let g_h = Arc::clone(&geo_hits);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let fail_p = Arc::clone(&fail_p);
+                    let fi_h = Arc::clone(&fi_h);
+                    let cc_h = Arc::clone(&cc_h);
+                    let g_h = Arc::clone(&g_h);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let resp = if first.starts_with("GET /proxies ") {
+                            if fail_p.load(Ordering::SeqCst) {
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string()
+                            } else {
+                                let body = serde_json::json!({
+                                    "proxies": {
+                                        "🚀 节点选择": {
+                                            "name": "🚀 节点选择",
+                                            "type": "Selector",
+                                            "now": "Live-HK",
+                                            "all": ["Live-HK", "DIRECT"]
+                                        },
+                                        "GLOBAL": {
+                                            "name": "GLOBAL",
+                                            "type": "Selector",
+                                            "now": "Live-HK",
+                                            "all": ["Live-HK", "DIRECT"]
+                                        },
+                                        "Live-HK": {
+                                            "name": "Live-HK",
+                                            "type": "Shadowsocks",
+                                            "history": [{"delay": 25}]
+                                        }
+                                    }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                        } else if first.starts_with("GET /connections ") {
+                            let body = r#"{"uploadTotal":10,"downloadTotal":20,"connections":[]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if first.starts_with("DELETE /connections") {
+                            cc_h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else if first.starts_with("POST /cache/fakeip/flush ") {
+                            fi_h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else if first.starts_with("POST /configs/geo ") {
+                            g_h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            let body = r#"{"rules":[],"providers":{}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // Attach live mock Mihomo controller.
+            mgr.attach_test_mihomo_controller(port).await;
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.mihomo_core_gen = 3;
+                st.applied_profile_id = Some("auto".into());
+                st.mihomo_group_order = vec!["🚀 节点选择".into()];
+            }
+
+            // 1. Live poll succeeds -> groups_source="mihomo", groups_stale=false, GLOBAL exposed!
+            let s1 = mgr.local_status().await;
+            assert_eq!(s1.groups_source.as_deref(), Some("mihomo"));
+            assert!(!s1.groups_stale);
+            assert_eq!(s1.groups_profile_id.as_deref(), Some("auto"));
+            let g1 = s1.groups["groups"].as_array().unwrap();
+            assert!(g1.iter().any(|g| g["name"] == "GLOBAL"));
+
+            // 2. `/proxies` fails while Mihomo still running -> returns cached live groups with groups_stale=true!
+            fail_proxies.store(true, Ordering::SeqCst);
+            let s2 = mgr.local_status().await;
+            assert_eq!(s2.groups_source.as_deref(), Some("mihomo"));
+            assert!(s2.groups_stale);
+            let g2 = s2.groups["groups"].as_array().unwrap();
+            assert!(g2.iter().any(|g| g["name"] == "🚀 节点选择"));
+
+            // 3. Dedicated maintenance actions: flush_fakeip NEVER closes connections; update_geodata runs live!
+            let fi = mgr.local_flush_fakeip().await;
+            assert!(fi.ok && fi.status == "flushed" && !fi.core_restarted);
+            assert_eq!(fakeip_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(close_conn_hits.load(Ordering::SeqCst), 0);
+
+            let geo = mgr.local_update_geodata().await;
+            assert!(geo.ok && geo.status == "updated" && !geo.core_restarted);
+            assert_eq!(geo_hits.load(Ordering::SeqCst), 1);
+
+            let conns = mgr.local_connections_fast().await;
+            assert_eq!(conns.runtime_generation, 3);
+            assert!(!conns.truncated);
+
+            // 4. Stopped with denied subscription -> groups_source="unavailable", empty groups (NOT legacy!).
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo = None;
+                st.running = false;
+            }
+            {
+                let mut sub = mgr.subscriptions.lock().await;
+                sub.apply_server_payload(
+                    subscriptions::ServerVpnSubscriptionsPayload {
+                        revision: 9,
+                        prefs_revision: 1,
+                        active_subscription_id: "auto".into(),
+                        auto_profile: Some(subscriptions::ServerAutoProfile {
+                            subscription_id: "sub-denied".into(),
+                            label: "Denied Plan".into(),
+                            revision: 9,
+                            allowed: false,
+                            deny_reason: Some("quota_exceeded".into()),
+                            expires_at_ms: None,
+                            userinfo: None,
+                            confirmed_ip_groups: vec![],
+                            nodes: vec![],
+                        }),
+                        custom_subscriptions: vec![],
+                    },
+                    subscriptions::now_unix_ms(),
+                );
+            }
+            mgr.bump_preview_config_rev();
+            let s3 = mgr.local_status().await;
+            assert_eq!(s3.groups_source.as_deref(), Some("unavailable"));
+            assert!(!s3.groups_stale);
+            assert!(s3.groups["groups"].as_array().unwrap().is_empty());
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn rollback_watchdog_covers_router_and_dns_changes_with_confirm_apply_id() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            cfg.vpn_listen_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // Apply a `dns_enhanced_mode` + `router_device_policy` change with rollback deadline.
+            let (st_pending, tx_id_opt) = mgr
+                .local_apply_with_rollback(
+                    LocalVpnApplyReq {
+                        enabled: Some(true),
+                        gateway_mode: Some("proxy".into()),
+                        dns_enhanced_mode: Some("redir-host".into()),
+                        router_device_policy: Some("bypass".into()),
+                        router_device_macs: Some(vec!["aa:bb:cc:dd:ee:ff".into()]),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let tx_id = tx_id_opt.expect("router/DNS change with deadline must arm watchdog");
+            assert_eq!(st_pending.apply_state, "pending_confirm");
+            assert_eq!(st_pending.rollback_pending_apply_id, Some(tx_id));
+            assert!(st_pending.rollback_expires_at_ms.is_some());
+            assert_eq!(st_pending.dns_enhanced_mode, "redir-host");
+            assert_eq!(st_pending.router_device_policy, "bypass");
+            assert_eq!(st_pending.router_device_macs, vec!["aa:bb:cc:dd:ee:ff"]);
+
+            // Wrong confirm_apply_id fails closed!
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq {
+                    confirm_apply_id: Some(tx_id + 999),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+
+            // Matching confirm_apply_id disarms watchdog and commits LKG cleanly!
+            let confirmed = mgr
+                .local_apply(LocalVpnApplyReq {
+                    confirm_apply_id: Some(tx_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(confirmed.apply_state, "applied");
+            assert_eq!(confirmed.rollback_pending_apply_id, None);
+            assert_eq!(confirmed.rollback_expires_at_ms, None);
+
+            mgr.shutdown().await;
+        }
+
+        #[test]
+        fn only_system_proxy_or_host_settings_changed_classifies_core_vs_host_edits() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = crate::config::test_fixture();
+            let base = GatewayRuntimeConfig::from_agent_config(&cfg, dir.path());
+
+            let mut host_only = base.clone();
+            host_only.system_proxy = !base.system_proxy;
+            host_only.advanced.system_proxy_bypass.push("*.example.local".into());
+            host_only.advanced.system_proxy_guard = !base.advanced.system_proxy_guard;
+            host_only.advanced.system_proxy_guard_interval_secs = 45;
+            host_only.advanced.keep_core_running = !base.advanced.keep_core_running;
+            assert!(only_system_proxy_or_host_settings_changed(&base, &host_only));
+
+            let mut dns_changed = host_only.clone();
+            dns_changed.advanced.dns_nameservers = Some(vec!["https://223.5.5.5/dns-query".into()]);
+            assert!(!only_system_proxy_or_host_settings_changed(&base, &dns_changed));
+
+            let mut port_changed = host_only.clone();
+            port_changed.listen_port = base.listen_port.wrapping_add(1).max(1);
+            assert!(!only_system_proxy_or_host_settings_changed(&base, &port_changed));
+
+            let mut router_changed = host_only.clone();
+            router_changed.advanced.router_device_policy = "bypass".into();
+            assert!(!only_system_proxy_or_host_settings_changed(&base, &router_changed));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn instant_system_proxy_only_fast_path_skips_mihomo_reload_and_restart() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reload_hits = Arc::new(AtomicUsize::new(0));
+            let reload_srv = Arc::clone(&reload_hits);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let reload_req = Arc::clone(&reload_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        if first.starts_with("PUT /configs") {
+                            reload_req.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body = if first.starts_with("GET /proxies ") {
+                            r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#
+                        } else if first.starts_with("GET /connections ") {
+                            r#"{"uploadTotal":0,"downloadTotal":0,"connections":[]}"#
+                        } else {
+                            r#"{"rules":[],"providers":{}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                port,
+                Some(child),
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = false;
+                st.running = true;
+                st.mihomo = Some(Arc::clone(&handle));
+                st.mihomo_gateway_mode = Some("proxy".into());
+                st.mihomo_core_gen = 7;
+            }
+
+            // Toggle guard + keep_core_running + bypass WITHOUT touching core config.
+            let st_after = mgr
+                .local_apply(LocalVpnApplyReq {
+                    system_proxy: Some(false),
+                    system_proxy_guard: Some(true),
+                    system_proxy_guard_interval_secs: Some(25),
+                    keep_core_running: Some(true),
+                    system_proxy_bypass: Some(vec!["*.corp.local".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(mgr.state.lock().await.mihomo_core_gen, 7);
+            assert!(st_after.system_proxy_guard);
+            assert_eq!(st_after.system_proxy_guard_interval_secs, 25);
+            assert!(st_after.keep_core_running);
+            assert!(st_after.system_proxy_bypass.iter().any(|x| x == "*.corp.local"));
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn strict_rollback_confirm_rejects_missing_id_wrong_id_and_conflicting_mutations() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            cfg.vpn_listen_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            let lkg_path = dir.path().join("vpn").join("last_known_good.json");
+
+            // Establish LKG baseline in `proxy` mode.
+            mgr.local_apply(LocalVpnApplyReq {
+                enabled: Some(true),
+                gateway_mode: Some("proxy".into()),
+                route_mode: Some("rule".into()),
+                system_proxy: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            // Arm rollback watchdog on a risky DNS/router change.
+            let (_st_pending, tx_id_opt) = mgr
+                .local_apply_with_rollback(
+                    LocalVpnApplyReq {
+                        enabled: Some(true),
+                        gateway_mode: Some("proxy".into()),
+                        dns_enhanced_mode: Some("redir-host".into()),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let tx_id = tx_id_opt.expect("watchdog tx_id");
+
+            // 1. Missing apply_id (`None`) MUST fail closed!
+            assert!(mgr.confirm_apply(None).await.is_err());
+            assert!(mgr.local_confirm_apply(None).await.is_err());
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // 2. Wrong apply_id returns Ok(false) without disarming or committing LKG!
+            assert!(!mgr.confirm_apply(Some(tx_id + 42)).await.unwrap());
+            assert!(mgr.has_pending_rollback_watchdog().await);
+            let lkg_still_old = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert_eq!(lkg_still_old.advanced.dns_enhanced_mode, "fake-ip");
+
+            // 3. Conflicting unrelated mutation MUST fail closed while watchdog is pending!
+            let conflict_err = mgr
+                .local_apply(LocalVpnApplyReq {
+                    route_mode: Some("global".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                conflict_err
+                    .to_string()
+                    .contains(&format!("pending router rollback transaction #{tx_id}")),
+                "unexpected error: {conflict_err}"
+            );
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // 4. Combining `confirm_apply_id` with another mutation MUST also fail closed!
+            assert!(
+                mgr.local_apply(LocalVpnApplyReq {
+                    confirm_apply_id: Some(tx_id),
+                    route_mode: Some("global".into()),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+            );
+            assert!(mgr.has_pending_rollback_watchdog().await);
+
+            // 5. Explicit bare `confirm_apply_id: Some(tx_id)` disarms & commits LKG cleanly!
+            let confirmed = mgr
+                .local_apply(LocalVpnApplyReq {
+                    confirm_apply_id: Some(tx_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(confirmed.apply_state, "applied");
+            assert!(!mgr.has_pending_rollback_watchdog().await);
+            let lkg_committed = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert_eq!(lkg_committed.advanced.dns_enhanced_mode, "redir-host");
+
+            // 6. Emergency disable (`enabled: Some(false)`) IS still allowed while pending!
+            let (_p2, _tx2) = mgr
+                .local_apply_with_rollback(
+                    LocalVpnApplyReq {
+                        enabled: Some(true),
+                        gateway_mode: Some("proxy".into()),
+                        dns_enhanced_mode: Some("fake-ip".into()),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            assert!(mgr.has_pending_rollback_watchdog().await);
+            let stopped = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(!stopped.running);
+            assert!(!mgr.has_pending_rollback_watchdog().await);
+
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn failed_instant_system_proxy_fast_path_rolls_back_cfg_and_never_commits_lkg() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_enabled = true;
+            cfg.vpn_gateway_mode = "proxy".into();
+            cfg.vpn_system_proxy = false;
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path.clone(), Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            let lkg_path = dir.path().join("vpn").join("last_known_good.json");
+
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                port,
+                Some(child),
+            ));
+            let prev_bypass;
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = false;
+                prev_bypass = st.cfg.advanced.system_proxy_bypass.clone();
+                let snap = LastKnownGoodSnapshot::from_gateway_cfg(1, &st.cfg);
+                st.tx.commit_success(1, snap).unwrap();
+                st.running = true;
+                st.mihomo = Some(Arc::clone(&handle));
+                st.mihomo_gateway_mode = Some("proxy".into());
+                st.mihomo_core_gen = 9;
+            }
+
+            // Inject deterministic OS system-proxy error on the fast path.
+            *mgr.force_sys_proxy_error.lock().unwrap() =
+                Some("simulated OS system proxy permission denied".into());
+
+            let err = mgr
+                .local_apply(LocalVpnApplyReq {
+                    system_proxy: Some(true),
+                    system_proxy_bypass: Some(vec!["*.should-rollback.local".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("simulated OS system proxy permission denied")
+            );
+
+            // Prior in-memory config MUST be restored, apply_state == "failed", LKG untouched,
+            // and disk config MUST NOT persist the failed toggle!
+            {
+                let st = mgr.state.lock().await;
+                assert!(!st.cfg.system_proxy);
+                assert_eq!(st.cfg.advanced.system_proxy_bypass, prev_bypass);
+                assert_eq!(st.apply_state, "failed");
+                assert!(st.apply_error.is_some());
+            }
+            let lkg_after = RouterApplyTransaction::load_lkg(&lkg_path).unwrap();
+            assert!(!lkg_after.system_proxy);
+            assert_eq!(lkg_after.advanced.system_proxy_bypass, prev_bypass);
+            let disk_cfg = crate::config::load(&cfg_path).unwrap();
+            assert!(!disk_cfg.vpn_system_proxy);
+
+            *mgr.force_sys_proxy_error.lock().unwrap() = None;
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn inherited_dns_sentinel_none_empty_and_custom_roundtrip() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // 1. Set custom DNS values across all 3 fields.
+            let s1 = mgr
+                .local_apply(LocalVpnApplyReq {
+                    dns_nameservers: Some(vec!["https://223.5.5.5/dns-query".into()]),
+                    dns_fallback: Some(vec!["https://9.9.9.9/dns-query".into()]),
+                    dns_fake_ip_filter: Some(vec!["+.corp.example".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                s1.dns_nameservers,
+                Some(vec!["https://223.5.5.5/dns-query".to_string()])
+            );
+            assert_eq!(
+                s1.dns_fallback,
+                Some(vec!["https://9.9.9.9/dns-query".to_string()])
+            );
+            assert_eq!(
+                s1.dns_fake_ip_filter,
+                Some(vec!["+.corp.example".to_string()])
+            );
+
+            // 2. Omitted (`None`) leaves all 3 untouched!
+            let s2 = mgr
+                .local_apply(LocalVpnApplyReq {
+                    route_mode: Some("global".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(s2.dns_nameservers, s1.dns_nameservers);
+            assert_eq!(s2.dns_fallback, s1.dns_fallback);
+            assert_eq!(s2.dns_fake_ip_filter, s1.dns_fake_ip_filter);
+
+            // 3. Explicit empty `Some(vec![])`: resets `dns_nameservers` to `None`, while
+            //    explicitly disabling `dns_fallback` (`Some(vec![])`) and `dns_fake_ip_filter` (`Some(vec![])`).
+            let s3 = mgr
+                .local_apply(LocalVpnApplyReq {
+                    dns_nameservers: Some(vec![]),
+                    dns_fallback: Some(vec![]),
+                    dns_fake_ip_filter: Some(vec![]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(s3.dns_nameservers, None);
+            assert_eq!(s3.dns_fallback, Some(vec![]));
+            assert_eq!(s3.dns_fake_ip_filter, Some(vec![]));
+
+            // 4. Explicit `["__inherit__"]` sentinel resets `dns_fallback` and
+            //    `dns_fake_ip_filter` (and `dns_nameservers`) back to `None` (inherit default)!
+            let s4 = mgr
+                .local_apply(LocalVpnApplyReq {
+                    dns_nameservers: Some(vec!["https://119.29.29.29/dns-query".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(s4.dns_nameservers.is_some());
+
+            let s5 = mgr
+                .local_apply(LocalVpnApplyReq {
+                    dns_nameservers: Some(vec!["__inherit__".into()]),
+                    dns_fallback: Some(vec!["__inherit__".into()]),
+                    dns_fake_ip_filter: Some(vec!["__inherit__".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(s5.dns_nameservers, None);
+            assert_eq!(s5.dns_fallback, None);
+            assert_eq!(s5.dns_fake_ip_filter, None);
+
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn failed_connections_poll_invalidates_snapshot_continuity() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                port,
+                Some(child),
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.mihomo = Some(handle);
+                st.mihomo_core_gen = 11;
+            }
+
+            let conns = mgr.local_connections_fast().await;
+            assert!(conns.running);
+            assert!(conns.truncated);
+            assert_eq!(conns.runtime_generation, 0);
+            assert!(conns.connections.is_empty());
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn guard_disabled_roam_passes_force_reapply_drift_false() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            // Path 1: No Mihomo running, Guard OFF -> force_reapply_drift == false.
+            {
+                let mut st = mgr.state.lock().await;
+                st.cfg.enabled = true;
+                st.cfg.gateway_mode = "proxy".into();
+                st.cfg.system_proxy = true;
+                st.cfg.advanced.system_proxy_guard = false;
+                st.core_installed = true;
+                st.running = true;
+            }
+            mgr.handle_network_roam("wifi->5g").await;
+            assert_eq!(
+                *mgr.last_reconcile_force_reapply_drift.lock().unwrap(),
+                Some(false)
+            );
+
+            // Path 2: Mihomo running, Guard OFF -> force_reapply_drift == false.
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                port,
+                Some(child),
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo = Some(handle);
+            }
+            *mgr.last_reconcile_force_reapply_drift.lock().unwrap() = None;
+            mgr.handle_network_roam("wake").await;
+            assert_eq!(
+                *mgr.last_reconcile_force_reapply_drift.lock().unwrap(),
+                Some(false)
+            );
+
+            // Guard ON -> force_reapply_drift == true.
+            mgr.state.lock().await.cfg.advanced.system_proxy_guard = true;
+            mgr.handle_network_roam("wifi->eth").await;
+            assert_eq!(
+                *mgr.last_reconcile_force_reapply_drift.lock().unwrap(),
+                Some(true)
+            );
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn late_proxies_response_discarded_when_mihomo_core_gen_changes() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let proxies_calls = Arc::new(AtomicUsize::new(0));
+            let (first_hit_tx, first_hit_rx) = tokio::sync::oneshot::channel::<()>();
+            let first_hit_tx = Arc::new(tokio::sync::Mutex::new(Some(first_hit_tx)));
+            let release_first = Arc::new(tokio::sync::Notify::new());
+
+            let calls_srv = Arc::clone(&proxies_calls);
+            let hit_tx_srv = Arc::clone(&first_hit_tx);
+            let rel_srv = Arc::clone(&release_first);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let calls = Arc::clone(&calls_srv);
+                    let hit_tx = Arc::clone(&hit_tx_srv);
+                    let rel = Arc::clone(&rel_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let body = if first.starts_with("GET /proxies ") {
+                            let idx = calls.fetch_add(1, Ordering::SeqCst);
+                            if idx == 0 {
+                                if let Some(tx) = hit_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                rel.notified().await;
+                                r#"{"proxies":{"OBSOLETE_GRP":{"name":"OBSOLETE_GRP","type":"Selector","now":"OLD","all":["OLD"]}}}"#
+                            } else {
+                                r#"{"proxies":{"FRESH_GRP":{"name":"FRESH_GRP","type":"Selector","now":"NEW","all":["NEW"]}}}"#
+                            }
+                        } else {
+                            r#"{"uploadTotal":0,"downloadTotal":0,"connections":[],"rules":[],"providers":{}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let cfg = crate::config::test_fixture();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = Arc::new(mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(
+                port,
+                Some(child),
+            ));
+            {
+                let mut st = mgr.state.lock().await;
+                st.running = true;
+                st.mihomo = Some(handle);
+                st.mihomo_core_gen = 1;
+                st.applied_profile_id = Some("old-profile".into());
+            }
+
+            let mgr_task = Arc::clone(&mgr);
+            let status_task = tokio::spawn(async move { mgr_task.local_status_with_heavy(false).await });
+
+            // Wait until first `/proxies` call is in-flight, then bump `mihomo_core_gen`!
+            first_hit_rx.await.unwrap();
+            {
+                let mut st = mgr.state.lock().await;
+                st.mihomo_core_gen = 2;
+                st.applied_profile_id = Some("new-profile".into());
+            }
+            release_first.notify_one();
+
+            let status = status_task.await.unwrap();
+            assert_eq!(status.groups_source.as_deref(), Some("mihomo"));
+            assert!(!status.groups_stale);
+            assert_eq!(status.groups_profile_id.as_deref(), Some("new-profile"));
+            let names: Vec<&str> = status.groups["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|g| g["name"].as_str())
+                .collect();
+            assert!(
+                names.contains(&"FRESH_GRP") && !names.contains(&"OBSOLETE_GRP"),
+                "must discard obsolete generation groups and publish fresh ones: {names:?}"
+            );
+
+            srv.abort();
+            mgr.shutdown().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn restore_mihomo_selectors_retries_restores_global_and_fails_on_persistent_error() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fail_first_put = Arc::new(AtomicBool::new(true));
+            let fail_all_puts = Arc::new(AtomicBool::new(false));
+            let put_attempts = Arc::new(AtomicUsize::new(0));
+            let seen_puts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+            let ff = Arc::clone(&fail_first_put);
+            let fa = Arc::clone(&fail_all_puts);
+            let pa = Arc::clone(&put_attempts);
+            let sp = Arc::clone(&seen_puts);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let ff = Arc::clone(&ff);
+                    let fa = Arc::clone(&fa);
+                    let pa = Arc::clone(&pa);
+                    let sp = Arc::clone(&sp);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let resp = if first.starts_with("GET /proxies/GLOBAL ") {
+                            let body = r#"{"name":"GLOBAL","type":"Selector","now":"DIRECT","all":["DIRECT","HK-01","US-01"]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if first.starts_with("PUT /proxies/") {
+                            pa.fetch_add(1, Ordering::SeqCst);
+                            if fa.load(Ordering::SeqCst) {
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string()
+                            } else if ff.swap(false, Ordering::SeqCst) {
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry".to_string()
+                            } else {
+                                sp.lock().await.push(req.to_string());
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let handle = mihomo_api::MihomoRuntimeHandle::test_handle_for_controller(port, Some(child));
+
+            let rendered = mihomo_config::MihomoRenderedConfig {
+                yaml: String::new(),
+                tls_fallback_enabled: false,
+                effective_rules: vec![],
+                proxy_names: vec!["HK-01".into(), "US-01".into()],
+                group_names: vec!["Proxy".into()],
+                rendered_groups: vec![mihomo_config::RenderedGroupSummary {
+                    name: "Proxy".into(),
+                    kind: "select",
+                    proxies: vec!["HK-01".into(), "US-01".into()],
+                    default_selected: Some("HK-01".into()),
+                }],
+                rendered_outbounds: vec![],
+                uses_legacy_bridge: false,
+            };
+            let mut selections = BTreeMap::new();
+            selections.insert("Proxy".into(), "US-01".into());
+            selections.insert("global".into(), "HK-01".into());
+
+            // 1. Transient failure on first PUT retries and succeeds, AND restores GLOBAL!
+            restore_mihomo_selectors_strict(&handle, &rendered, &selections)
+                .await
+                .unwrap();
+            assert_eq!(put_attempts.load(Ordering::SeqCst), 3); // 1 fail + 1 retry for Proxy + 1 for GLOBAL
+            let puts = seen_puts.lock().await.clone();
+            assert!(puts.iter().any(|r| r.contains("PUT /proxies/Proxy") && r.contains("\"US-01\"")));
+            assert!(puts.iter().any(|r| r.contains("PUT /proxies/GLOBAL") && r.contains("\"HK-01\"")));
+
+            // 2. Persistent failure on a valid persisted user selection returns Err!
+            fail_all_puts.store(true, Ordering::SeqCst);
+            let err = restore_mihomo_selectors_strict(&handle, &rendered, &selections)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("failed to restore persisted selector"));
+
+            handle.stop_and_wait().await;
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn failed_local_apply_restores_previously_running_gateway() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_template_preset = "none".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_ov_tx, ov_rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(
+                &cfg,
+                ov_rx,
+                Some((cfg_path, Arc::new(tokio::sync::Mutex::new(())))),
+            );
+            let working_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            // 1. Start a working proxy gateway.
+            let st_ok = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    listen_port: Some(working_port),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(st_ok.running);
+
+            // 2. Occupy another port so a subsequent `local_apply` moving listen_port fails.
+            let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let busy_port = occupied.local_addr().unwrap().port();
+            let err = mgr
+                .local_apply(LocalVpnApplyReq {
+                    listen_port: Some(busy_port),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            let _ = err;
+
+            // 3. Previously running gateway MUST be restored and live on `working_port`!
+            let st_after = mgr.local_status().await;
+            assert!(
+                st_after.running,
+                "failed local_apply must restore previously running gateway instead of leaving it offline"
+            );
+            assert_eq!(st_after.apply_state, "failed");
+            assert_eq!(
+                st_after.listen_addr.as_deref(),
+                Some(format!("127.0.0.1:{working_port}").as_str())
+            );
+            assert!(
+                std::net::TcpStream::connect(("127.0.0.1", working_port)).is_ok(),
+                "restored proxy listener must accept connections on working_port"
+            );
+
+            drop(occupied);
+            mgr.shutdown().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn probe_native_mihomo_listeners_and_strict_udp_openwrt_mix_config() {
+            let my_pid = Some(std::process::id());
+            // Wildcard listeners owned by this process pass (TCP redir + UDP tproxy + TCP&UDP DNS).
+            let tcp_sock = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            let tcp_port = tcp_sock.local_addr().unwrap().port();
+            let udp_tproxy_sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let udp_tproxy_port = udp_tproxy_sock.local_addr().unwrap().port();
+            let tcp_dns_sock = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            let dns_port = tcp_dns_sock.local_addr().unwrap().port();
+            let udp_dns_sock = std::net::UdpSocket::bind(("0.0.0.0", dns_port)).unwrap();
+
+            assert_eq!(
+                probe_native_mihomo_listeners(my_pid, tcp_port, udp_tproxy_port, dns_port),
+                (true, true, true)
+            );
+            // Negative test: unrelated PID or missing PID MUST NOT accept occupied ports!
+            assert_eq!(
+                probe_native_mihomo_listeners(Some(u32::MAX - 1), tcp_port, udp_tproxy_port, dns_port),
+                (false, false, false)
+            );
+            assert_eq!(
+                probe_native_mihomo_listeners(None, tcp_port, udp_tproxy_port, dns_port),
+                (false, false, false)
+            );
+            // Negative test: loopback-only redir TCP and loopback-only DNS MUST fail!
+            let lo_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let lo_tcp_port = lo_tcp.local_addr().unwrap().port();
+            let lo_dns_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let lo_dns_port = lo_dns_tcp.local_addr().unwrap().port();
+            let _lo_dns_udp = std::net::UdpSocket::bind(("127.0.0.1", lo_dns_port)).unwrap();
+            assert_eq!(
+                probe_native_mihomo_listeners(my_pid, lo_tcp_port, udp_tproxy_port, lo_dns_port),
+                (false, true, false)
+            );
+            // Negative test: UDP-only DNS (missing TCP DNS listener) MUST fail!
+            drop(tcp_dns_sock);
+            assert_eq!(
+                probe_native_mihomo_listeners(my_pid, tcp_port, udp_tproxy_port, dns_port),
+                (true, true, false)
+            );
+            drop(udp_tproxy_sock);
+            assert_eq!(
+                probe_native_mihomo_listeners(my_pid, tcp_port, udp_tproxy_port, dns_port),
+                (true, false, false)
+            );
+            drop(udp_dns_sock);
+            drop(tcp_sock);
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::config::test_fixture();
+            cfg.vpn_lan_fail_policy = "strict_vpn".into();
+            let gw = GatewayRuntimeConfig::from_agent_config(&cfg, dir.path());
+            let mix = build_openwrt_mix_config(&gw, None, true);
+            assert!(mix.strict_udp);
+            assert!(!mix.availability_first);
+        }
     }
 }
 
@@ -15349,6 +18954,45 @@ mod stub {
 
         pub fn local_logs_clear(&self) -> bool {
             false
+        }
+
+        pub async fn local_flush_fakeip(&self) -> LocalVpnActionResult {
+            LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("smart VPN is not compiled into this build".into()),
+                core_restarted: false,
+            }
+        }
+
+        pub async fn local_update_geodata(&self) -> LocalVpnActionResult {
+            LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("smart VPN is not compiled into this build".into()),
+                core_restarted: false,
+            }
+        }
+
+        pub async fn local_restart_core(&self) -> LocalVpnActionResult {
+            LocalVpnActionResult {
+                ok: false,
+                status: "unsupported".into(),
+                detail: Some("smart VPN is not compiled into this build".into()),
+                core_restarted: false,
+            }
+        }
+
+        pub async fn local_apply_with_rollback(
+            &self,
+            _req: LocalVpnApplyReq,
+            _deadline: std::time::Duration,
+        ) -> Result<(LocalVpnStatus, Option<u64>)> {
+            bail!("smart VPN is not compiled into this build")
+        }
+
+        pub async fn local_confirm_apply(&self, _apply_id: Option<u64>) -> Result<LocalVpnStatus> {
+            bail!("smart VPN is not compiled into this build")
         }
     }
 }
