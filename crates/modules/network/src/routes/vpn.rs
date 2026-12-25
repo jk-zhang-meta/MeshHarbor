@@ -164,12 +164,21 @@ pub async fn get_topology(
     headers: HeaderMap,
     meshharbor_core::client_ip::PeerAddr(peer): meshharbor_core::client_ip::PeerAddr,
     Path(tenant_id): Path<String>,
-) -> Result<Json<VpnTopologyPayload>, ApiError> {
+) -> Result<Response, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let client_region_code = http_request_country(&state, &headers, peer);
-    let payload =
+    let mut payload =
         build_topology_for_user(&state, tid, auth.user_id, false, true, client_region_code).await?;
-    Ok(Json(payload))
+    if payload.is_admin {
+        // Advisory UI hint only; every `/vpn/admin/*` route still enforces `require_manage`.
+        payload.can_manage_admin =
+            Some(meshharbor_core::grants::can_manage(&state.core, tid, auth.user_id).await);
+    }
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(payload),
+    )
+        .into_response())
 }
 
 /// `GET /api/agent/self/vpn/topology`
@@ -247,6 +256,7 @@ pub async fn get_agent_self_topology(
             tenant_id: auth_agent.tenant_id.to_hex(),
             user_id: entitlement_uid.to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: false,
             exits: Vec::new(),
             entries: Vec::new(),
@@ -348,7 +358,7 @@ pub fn build_agent_subscriptions_response(
 async fn authenticate_agent_for_vpn_subscriptions(
     state: &NetworkState,
     headers: &HeaderMap,
-) -> Result<(ObjectId, ObjectId), ApiError> {
+) -> Result<(ObjectId, ObjectId, Option<Vec<ObjectId>>), ApiError> {
     let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, headers).await?;
     let invite_grant =
         meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
@@ -375,6 +385,13 @@ async fn authenticate_agent_for_vpn_subscriptions(
         .vpn
         .find_gateway_config(auth_agent.tenant_id, auth_agent.agent_id)
         .await?;
+    let device_exit_scope = gw_cfg.as_ref().and_then(|cfg| {
+        if cfg.allowed_exit_node_ids.is_empty() {
+            None
+        } else {
+            Some(cfg.allowed_exit_node_ids.clone())
+        }
+    });
     let entitlement_uid = match gw_cfg.as_ref() {
         Some(cfg) => cfg.entitlement_user_id,
         None => auth_agent.agent.owner_user_id,
@@ -390,13 +407,14 @@ async fn authenticate_agent_for_vpn_subscriptions(
         Err(ApiError::NotAMember | ApiError::NotFound(_)) => auth_agent.tenant_id,
         Err(e) => return Err(e),
     };
-    Ok((effective_tid, entitlement_uid))
+    Ok((effective_tid, entitlement_uid, device_exit_scope))
 }
 
 async fn load_agent_subscriptions_response(
     state: &NetworkState,
     effective_tid: ObjectId,
     entitlement_uid: ObjectId,
+    device_exit_scope: Option<&[ObjectId]>,
     prefs: VpnUserSubscriptionPrefs,
 ) -> Result<AgentSubscriptionsSyncResponse, ApiError> {
     let tenant_rev = state
@@ -411,7 +429,14 @@ async fn load_agent_subscriptions_response(
     )
     .await?
     {
-        Some(sub) => Some(crate::vpn_subscribe::load_canonical_subscription(state, &sub).await?),
+        Some(sub) => Some(
+            crate::vpn_subscribe::load_canonical_subscription_scoped(
+                state,
+                &sub,
+                device_exit_scope,
+            )
+            .await?,
+        ),
         None => None,
     };
     Ok(build_agent_subscriptions_response(
@@ -428,13 +453,19 @@ pub async fn get_agent_self_subscriptions(
     State(state): State<NetworkState>,
     headers: HeaderMap,
 ) -> Result<Json<AgentSubscriptionsSyncResponse>, ApiError> {
-    let (effective_tid, entitlement_uid) =
+    let (effective_tid, entitlement_uid, device_exit_scope) =
         authenticate_agent_for_vpn_subscriptions(&state, &headers).await?;
     let prefs =
         crate::vpn_matrix::load_user_subscription_prefs(&state.db, effective_tid, entitlement_uid)
             .await?;
-    let resp =
-        load_agent_subscriptions_response(&state, effective_tid, entitlement_uid, prefs).await?;
+    let resp = load_agent_subscriptions_response(
+        &state,
+        effective_tid,
+        entitlement_uid,
+        device_exit_scope.as_deref(),
+        prefs,
+    )
+    .await?;
     Ok(Json(resp))
 }
 
@@ -450,7 +481,7 @@ pub async fn put_agent_self_subscriptions(
     Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<AgentSubscriptionsSyncResponse>, ApiError> {
     let body = crate::vpn_matrix::parse_put_profile_subscriptions_body(raw)?;
-    let (effective_tid, entitlement_uid) =
+    let (effective_tid, entitlement_uid, device_exit_scope) =
         authenticate_agent_for_vpn_subscriptions(&state, &headers).await?;
     let saved_prefs = crate::vpn_matrix::save_user_subscription_prefs(
         &state.db,
@@ -472,6 +503,7 @@ pub async fn put_agent_self_subscriptions(
         &state,
         effective_tid,
         entitlement_uid,
+        device_exit_scope.as_deref(),
         saved_prefs,
     )
     .await?;

@@ -2559,9 +2559,7 @@ pub fn render_mihomo_config_with_options(
             ) {
                 if translated.starts_with("MATCH,") {
                     push_override_append_rules(&mut push_rule, &mut custom_match_rule);
-                    let term = custom_match_rule
-                        .clone()
-                        .unwrap_or_else(|| terminal_match_rule.clone());
+                    let term = custom_match_rule.clone().unwrap_or(translated);
                     push_rule(term);
                     saw_match = true;
                     break;
@@ -2587,9 +2585,7 @@ pub fn render_mihomo_config_with_options(
             ) {
                 if translated.starts_with("MATCH,") {
                     push_override_append_rules(&mut push_rule, &mut custom_match_rule);
-                    let term = custom_match_rule
-                        .clone()
-                        .unwrap_or_else(|| terminal_match_rule.clone());
+                    let term = custom_match_rule.clone().unwrap_or(translated);
                     push_rule(term);
                     saw_match = true;
                     break;
@@ -4816,5 +4812,57 @@ append-rules:
         assert!(rendered.effective_rules.contains(&"DOMAIN,tail-global.example.com,DIRECT".to_string()));
         assert!(rendered.effective_rules.contains(&"DOMAIN,tail-profile.example.com,Profile-Node".to_string()));
         verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
+    }
+
+    #[test]
+    fn admin_template_match_direct_is_preserved_without_user_override() {
+        let tpl = VpnTemplatePayload {
+            id: "direct-tail".into(),
+            name: "Direct Tail".into(),
+            description: "Ends with MATCH,DIRECT".into(),
+            sha256: "abc".into(),
+            updated_at: None,
+            groups: vec![],
+            rules: vec![
+                "DOMAIN-SUFFIX,openai.com,🚀 节点选择".into(),
+                "MATCH,DIRECT".into(),
+            ],
+            rule_providers: Some(serde_json::json!({})),
+            tls_fallback: None,
+        };
+        let rendered = compile_candidate_with_options(
+            &MihomoConfigInput {
+                gateway_mode: "proxy",
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: DEFAULT_REDIR_PORT,
+                tproxy_port: DEFAULT_TPROXY_PORT,
+                dns_port: 5353,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: true,
+                adblock_enabled: false,
+                template_preset: "direct-tail",
+                custom_rules: &[],
+                topology: None,
+                subscription_profile: None,
+                template: Some(&tpl),
+                bridge_port: 49080,
+                bridge_secret: "bridge-sec",
+                ctrl_port: 49090,
+                ctrl_secret: "ctrl-sec",
+                extra_exclude_ips: &[],
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.effective_rules.last().map(String::as_str),
+            Some("MATCH,DIRECT"),
+            "Admin template MATCH,DIRECT must not be overwritten by default final group"
+        );
     }
 }

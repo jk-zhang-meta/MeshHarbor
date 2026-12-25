@@ -14,8 +14,8 @@ android {
         applicationId = "fans.itachi.meshharbor"
         minSdk = 29
         targetSdk = 36
-        versionCode = 72500
-        versionName = "7.25.0"
+        versionCode = 72600
+        versionName = "7.26.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

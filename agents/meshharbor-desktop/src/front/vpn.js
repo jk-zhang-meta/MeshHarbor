@@ -550,17 +550,37 @@
     '門': '门',
   };
 
+  // Cached ICU collators avoid per-comparison collator instantiation in macOS WKWebView
+  // when sorting 50+ Chinese/English Clash policy groups and node lists.
+  const ZH_PINYIN_COLLATOR =
+    typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+      ? new Intl.Collator('zh-Hans-CN-u-co-pinyin', { sensitivity: 'base' })
+      : null;
+  const EN_NUMERIC_COLLATOR =
+    typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+      ? new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+      : null;
+  const XBOARD_SORT_KEY_CACHE = new Map();
+
   function getXboardNodeSortKey(str) {
     const s = String(str || '').trim();
+    const cached = XBOARD_SORT_KEY_CACHE.get(s);
+    if (cached) return cached;
     const clean = stripLeadingEmojiForSort(s);
+    let key;
     if (/^[a-zA-Z]/.test(clean)) {
-      return [0, clean.toLowerCase()];
-    }
-    if (/^[\u4e00-\u9fa5]/.test(clean)) {
+      key = [0, clean.toLowerCase()];
+    } else if (/^[\u4e00-\u9fa5]/.test(clean)) {
       const norm = clean.replace(/[臺灣韓國門]/g, (ch) => TRAD_TO_SIMP_SORT_MAP[ch] || ch);
-      return [1, norm];
+      key = [1, norm];
+    } else {
+      key = [2, clean.toLowerCase()];
     }
-    return [2, clean.toLowerCase()];
+    if (XBOARD_SORT_KEY_CACHE.size >= 4096) {
+      XBOARD_SORT_KEY_CACHE.clear();
+    }
+    XBOARD_SORT_KEY_CACHE.set(s, key);
+    return key;
   }
 
   // Exact client-side port of XBoard `ClashMeta::compareNodeNames`:
@@ -576,11 +596,15 @@
     const kb = getXboardNodeSortKey(sb);
     if (ka[0] !== kb[0]) return ka[0] - kb[0];
     if (ka[0] === 1) {
-      const cmpZh = ka[1].localeCompare(kb[1], 'zh-Hans-CN-u-co-pinyin', { sensitivity: 'base' });
-      return cmpZh !== 0 ? cmpZh : sa.localeCompare(sb);
+      const cmpZh = ZH_PINYIN_COLLATOR
+        ? ZH_PINYIN_COLLATOR.compare(ka[1], kb[1])
+        : ka[1].localeCompare(kb[1], 'zh-Hans-CN-u-co-pinyin', { sensitivity: 'base' });
+      return cmpZh !== 0 ? cmpZh : (sa < sb ? -1 : sa > sb ? 1 : 0);
     }
-    const cmp = ka[1].localeCompare(kb[1], 'en', { numeric: true, sensitivity: 'base' });
-    return cmp !== 0 ? cmp : sa.localeCompare(sb);
+    const cmp = EN_NUMERIC_COLLATOR
+      ? EN_NUMERIC_COLLATOR.compare(ka[1], kb[1])
+      : ka[1].localeCompare(kb[1], 'en', { numeric: true, sensitivity: 'base' });
+    return cmp !== 0 ? cmp : (sa < sb ? -1 : sa > sb ? 1 : 0);
   }
 
   const META_MEMBER_RANK_ORDER = new Map([
@@ -2383,6 +2407,32 @@
     return Boolean(topology && topology.is_admin === true);
   }
 
+  function canManageAdminTopology(topology) {
+    return Boolean(
+      isAdminTopology(topology) &&
+      topology.can_manage_admin !== false &&
+      !st.adminManagementGrantRequired,
+    );
+  }
+
+  function isManagementGrantError(err) {
+    if (!err) return false;
+    if (R && typeof R.parseGuiError === 'function') {
+      const parsed = R.parseGuiError(err);
+      if (parsed && parsed.code === 'MANAGEMENT_GRANT_REQUIRED') return true;
+    }
+    const raw =
+      typeof err === 'object' && 'message' in err
+        ? String(err.message || '')
+        : String(err || '');
+    const low = raw.toLowerCase();
+    return (
+      low.includes('management_grant_required') ||
+      low.includes('management grant') ||
+      low.includes('paired browser')
+    );
+  }
+
   function formatProtocolLabel(protocol) {
     const raw = String(protocol || '').trim();
     if (!raw) return '';
@@ -3502,6 +3552,7 @@
     transitFormDraft: defaultTransitFormDraft(),
     adminFetchSeq: 0,
     adminLoaded: false,
+    adminManagementGrantRequired: false,
     wasAdmin: false,
     groupSelectSeq: Object.create(null),
     groupSelectPending: Object.create(null),
@@ -6676,8 +6727,12 @@
   }
 
   function isProfileRevisionConflictError(err) {
+    if (R && typeof R.parseGuiError === 'function') {
+      const parsed = R.parseGuiError(err);
+      if (parsed && parsed.code === 'PROFILE_STALE') return true;
+    }
     const msg = parseErr(err).toLowerCase();
-    return msg.includes('409') || msg.includes('conflict') || msg.includes('revision');
+    return msg.includes('409') || msg.includes('conflict') || msg.includes('revision') || msg.includes('profile_stale');
   }
 
   function collectConfirmedGroupSelections(baseProfileSelections, options) {
@@ -6786,9 +6841,9 @@
                 template_preset: nextPreset,
                 group_selections: mergedSel,
                 custom_rules: Array.isArray(prof.custom_rules) ? prof.custom_rules.slice() : [],
-                adblock_enabled: Boolean(prof.adblock_enabled),
-                cn_bypass: prof.cn_bypass !== false,
-                ipv6_policy: normalizeIpv6Policy(prof.ipv6_policy || 'prefer_ipv4'),
+                adblock_enabled: typeof job.adblock_enabled === 'boolean' ? job.adblock_enabled : Boolean(prof.adblock_enabled),
+                cn_bypass: typeof job.cn_bypass === 'boolean' ? job.cn_bypass : prof.cn_bypass !== false,
+                ipv6_policy: normalizeIpv6Policy(job.ipv6_policy || prof.ipv6_policy || 'prefer_ipv4'),
               };
               if (typeof prof.revision === 'number') {
                 profilePayload.expected_revision = prof.revision;
@@ -6823,13 +6878,29 @@
   // other in-flight groups, and rebases once on revision conflicts.
   function syncProfileSelectionsInBackground(epoch, overrides) {
     if (!isSessionStillValid(epoch) || !st.topology || !st.topology.profile) return Promise.resolve();
-    const pending = st.profileSyncPending || { epoch, template_preset: null, route_mode: null };
+    const pending = st.profileSyncPending || {
+      epoch,
+      template_preset: null,
+      route_mode: null,
+      ipv6_policy: null,
+      cn_bypass: null,
+      adblock_enabled: null,
+    };
     pending.epoch = epoch;
     if (overrides && overrides.template_preset) {
       pending.template_preset = normalizeTemplatePreset(overrides.template_preset);
     }
     if (overrides && overrides.route_mode) {
       pending.route_mode = overrides.route_mode;
+    }
+    if (overrides && typeof overrides.ipv6_policy === 'string' && overrides.ipv6_policy) {
+      pending.ipv6_policy = normalizeIpv6Policy(overrides.ipv6_policy);
+    }
+    if (overrides && typeof overrides.cn_bypass === 'boolean') {
+      pending.cn_bypass = overrides.cn_bypass;
+    }
+    if (overrides && typeof overrides.adblock_enabled === 'boolean') {
+      pending.adblock_enabled = overrides.adblock_enabled;
     }
     st.profileSyncPending = pending;
     if (st.profileSyncRunning && st.profileSyncPromise) {
@@ -7160,7 +7231,6 @@
         try {
           const res = await vpnApi.selectMember(group, job.member);
           if (!isSessionStillValid(epoch)) return;
-          if (st.groupSelectSeq[group] !== job.seq) continue;
           const nextStatus = res && res.status && typeof res.status === 'object' && Object.prototype.hasOwnProperty.call(res.status, 'running')
             ? res.status
             : (res && res.result && typeof res.result === 'object' && Object.prototype.hasOwnProperty.call(res.result, 'running')
@@ -7168,11 +7238,6 @@
               : null);
           let confirmedMember = job.member;
           if (nextStatus) {
-            st.localStatus = nextStatus;
-            st.hasStatus = true;
-            st.statusUpdatedAt = Date.now();
-            recordTrafficSample(nextStatus, st.statusUpdatedAt);
-            updateRuntimeErrorFromStatus();
             const confirmed = extractLocalGroupSelections(nextStatus)[group];
             confirmedMember = (confirmed && canonicalDelayKey(confirmed) === canonicalDelayKey(job.member))
               ? job.member
@@ -7184,12 +7249,26 @@
             confirmedMember = canonicalDelayKey(selectedFromFast) === canonicalDelayKey(job.member)
               ? job.member
               : selectedFromFast;
+          }
+          // Always advance confirmed rollback baseline when daemon accepted this switch,
+          // even if a newer click is already queued (prevents A->B->C failure rolling back to A!).
+          st.confirmedGroupSelections[group] = confirmedMember;
+          st.confirmedGroupVersion[group] = job.version;
+          if (st.groupSelectSeq[group] !== job.seq) {
+            st.groupSelectRollback[group] = confirmedMember;
+            continue;
+          }
+          if (nextStatus) {
+            st.localStatus = nextStatus;
+            st.hasStatus = true;
+            st.statusUpdatedAt = Date.now();
+            recordTrafficSample(nextStatus, st.statusUpdatedAt);
+            updateRuntimeErrorFromStatus();
+          } else {
             applyLocalGroupSelectionMutation(group, confirmedMember);
             st.statusUpdatedAt = Date.now();
           }
           delete st.groupSelectRollback[group];
-          st.confirmedGroupSelections[group] = confirmedMember;
-          st.confirmedGroupVersion[group] = job.version;
           drafts.confirmGroupSelection('local', group, confirmedMember, job.version);
           setActionError(null);
           if (st.tab === 'proxies' && proxiesEngine && confirmedMember === job.member) {
@@ -7360,43 +7439,82 @@
     }, LOCATE_HIGHLIGHT_MS);
   }
 
+  function computeLocalStatusGroupsSignature(localStatus) {
+    if (!localStatus || typeof localStatus !== 'object') return 'none';
+    const src = normalizeGroupsSource(localStatus);
+    const activeSub = typeof localStatus.active_subscription_id === 'string' ? localStatus.active_subscription_id : '';
+    const subRev = localStatus.subscription_revision != null ? String(localStatus.subscription_revision) : '';
+    const grpRev = localStatus.groups_revision != null ? String(localStatus.groups_revision) : '';
+    const coreGen = localStatus.mihomo_core_gen != null ? String(localStatus.mihomo_core_gen) : '';
+    const rawGroups = extractLocalCompiledGroups(localStatus);
+    if (!rawGroups.length) {
+      return `${src}|${activeSub}|${subRev}|${grpRev}|${coreGen}|0`;
+    }
+    const parts = [src, activeSub, subRev, grpRev, coreGen, String(rawGroups.length)];
+    for (let i = 0; i < rawGroups.length; i += 1) {
+      const g = rawGroups[i];
+      if (!g || typeof g !== 'object') continue;
+      const name = typeof g.name === 'string' ? g.name : '';
+      const kind = typeof g.kind === 'string' ? g.kind : (typeof g.type === 'string' ? g.type : '');
+      const opts = Array.isArray(g.all)
+        ? g.all
+        : Array.isArray(g.options)
+          ? g.options
+          : Array.isArray(g.proxies)
+            ? g.proxies
+            : Array.isArray(g.members)
+              ? g.members
+              : [];
+      const first = opts[0] && typeof opts[0] === 'object' ? (opts[0].name || '') : (opts[0] || '');
+      const lastItem = opts[opts.length - 1];
+      const last = lastItem && typeof lastItem === 'object' ? (lastItem.name || '') : (lastItem || '');
+      parts.push(name + '\x1f' + kind + '\x1f' + opts.length + '\x1f' + first + '\x1f' + last);
+    }
+    return parts.join('\x1e');
+  }
+
   function getCachedVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus, opts) {
     const resOpts = opts || buildLocalGroupResolutionOpts();
     const hasPendingPreset = Boolean(resOpts && resOpts.hasPendingTemplatePresetDraft);
     const dirtyMap = (resOpts && resOpts.dirtyGroups) || {};
     const pendingMap = (resOpts && resOpts.pendingGroups) || {};
     const authoritative = hasAuthoritativeSubscriptionGroups(localStatus, resOpts);
+    const statusSig = computeLocalStatusGroupsSignature(localStatus);
     const c = st._visibleGroupsCache;
     if (
       c &&
       c.topo === topo &&
       c.tplOrNorm === tplOrNorm &&
-      c.localStatus === localStatus &&
+      c.statusSig === statusSig &&
       c.hasPendingPreset === hasPendingPreset &&
       c.authoritative === authoritative
     ) {
       const selMap = groupSelections && typeof groupSelections === 'object' ? groupSelections : {};
       const liveSel = authoritative ? extractLocalGroupSelections(localStatus) : null;
+      let changed = false;
       const patched = c.groups.map((g) => {
         const allowDraft = !authoritative || Boolean(dirtyMap[g.name] || pendingMap[g.name]);
         const want = allowDraft && typeof selMap[g.name] === 'string' && selMap[g.name]
           ? selMap[g.name]
           : (liveSel && typeof liveSel[g.name] === 'string' && liveSel[g.name] ? liveSel[g.name] : g.selected);
         if (want && want !== g.selected && g.options.includes(want)) {
+          changed = true;
           return Object.assign({}, g, { selected: want });
         }
         return g;
       });
+      const finalGroups = changed ? patched : c.groups;
       st._visibleGroupsCache = {
         topo,
         tplOrNorm,
         groupSelections,
         localStatus,
+        statusSig,
         hasPendingPreset,
         authoritative,
-        groups: patched,
+        groups: finalGroups,
       };
-      return patched;
+      return finalGroups;
     }
     const groups = buildVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus, resOpts);
     st._visibleGroupsCache = {
@@ -7404,6 +7522,7 @@
       tplOrNorm,
       groupSelections,
       localStatus,
+      statusSig,
       hasPendingPreset,
       authoritative,
       groups,
@@ -7543,6 +7662,7 @@
       proxyShowDetail: st.proxyShowDetail,
       locatedNode: st.locatedNode,
       delayMap: vd.delayMap,
+      getDelayMap: () => (st.delayMap || Object.create(null)),
       timeoutMs: vd.timeoutMs,
       exitMetaByOpt: vd.exitMetaByOpt,
       regionNames: vd.regionNames,
@@ -7578,6 +7698,7 @@
       proxyShowDetail: st.proxyShowDetail,
       locatedNode: st.locatedNode,
       delayMap: vd.delayMap,
+      getDelayMap: () => (st.delayMap || Object.create(null)),
       timeoutMs: vd.timeoutMs,
       exitMetaByOpt: vd.exitMetaByOpt,
       regionNames: vd.regionNames,
@@ -7741,7 +7862,13 @@
         sortingFrozen ? '1' : '0',
         String(timeoutMs),
         locatedNodeKey,
-        preparedGroups.map((p) => p.g.name + ':' + (p.isOpen ? '1' : '0') + ':' + (p.g.selected || '') + ':' + p.opts.length).join('\x1c'),
+        preparedGroups.map((p) => (
+          p.g.name +
+          ':' + (p.isOpen ? '1' : '0') +
+          ':' + (p.g.selected || '') +
+          ':' + p.opts.length +
+          (p.isOpen && (st.groupSort !== 'default' || st.hideUnavailable) ? ':' + p.opts.join('\x1d') : '')
+        )).join('\x1c'),
       ].join('\x1f');
 
       if (!forceRebuild && st._lastGroupsRenderKey === renderKey && proxiesEngine.getStats().shellCount > 0) {
@@ -7771,6 +7898,7 @@
         useTwoColMasonry,
         locatedNode: st.locatedNode,
         delayMap,
+        getDelayMap: () => (st.delayMap || Object.create(null)),
         timeoutMs,
         exitMetaByOpt,
         regionNames,
@@ -11226,8 +11354,59 @@
     renderAdminGrantDrawer();
   }
 
+  function clearAdminCachedState() {
+    st.adminFetchSeq += 1;
+    st.adminNodes = [];
+    st.adminGrants = [];
+    st.adminTransit = [];
+    st.adminNodeDrafts = Object.create(null);
+    st.adminNodeCalibrateGb = Object.create(null);
+    st.adminGrantDrafts = Object.create(null);
+    st.adminDrawerNodeId = null;
+    st.adminDrawerConfirmDiscard = false;
+    st.adminDrawerPendingSwitchId = null;
+    st.adminGrantDrawerUserId = null;
+    st.adminGrantSavingUserId = null;
+    st.adminGrantsSearch = '';
+    st.adminGrantsFilter = 'all';
+    const drawerEl = $('vpn-admin-node-drawer');
+    if (drawerEl) drawerEl.hidden = true;
+    const drawerBody = $('vpn-admin-drawer-body');
+    if (drawerBody) drawerBody.replaceChildren();
+    const grantDrawerEl = $('vpn-grant-drawer');
+    if (grantDrawerEl) grantDrawerEl.hidden = true;
+    const grantDrawerBody = $('vpn-grant-drawer-body');
+    if (grantDrawerBody) grantDrawerBody.replaceChildren();
+    for (const listId of ['vpn-admin-nodes-list', 'vpn-admin-transit-list', 'vpn-admin-grants-list']) {
+      const listEl = $(listId);
+      if (listEl) listEl.replaceChildren();
+    }
+    // P2-1: Clear transitFormDraft on admin revoke so dirty lease cannot leak.
+    st.transitFormDraft = defaultTransitFormDraft();
+    st.adminLoaded = false;
+    syncVpnDraftLease();
+  }
+
+  function syncAdminGrantGateDom() {
+    const gate = $('vpn-admin-grant-gate');
+    const isAdmin = isAdminTopology(st.topology);
+    const needsGate = isAdmin && !canManageAdminTopology(st.topology) && st.adminSubTab !== 'templates';
+    if (gate) gate.hidden = !needsGate;
+    for (const id of ['nodes', 'transit', 'grants', 'templates']) {
+      const panel = $('vpn-panel-admin-' + id);
+      if (!panel) continue;
+      if (needsGate && id !== 'templates') {
+        panel.hidden = true;
+      } else {
+        panel.hidden = id !== st.adminSubTab;
+      }
+    }
+  }
+
   function renderActiveAdminSubTab() {
     if (!isAdminTopology(st.topology) || st.tab !== 'admin') return;
+    syncAdminGrantGateDom();
+    if (!canManageAdminTopology(st.topology) && st.adminSubTab !== 'templates') return;
     if (st.adminSubTab === 'nodes') renderAdminNodes();
     else if (st.adminSubTab === 'transit') renderAdminTransit();
     else if (st.adminSubTab === 'grants') renderAdminGrants();
@@ -11263,8 +11442,11 @@
       renderControls();
       renderDeviceExitScopes();
     } else if (st.tab === 'admin') {
-      if (isAdminTopology(st.topology) && (includeAdmin || st.adminSubTab === 'templates')) {
-        renderActiveAdminSubTab();
+      if (isAdminTopology(st.topology)) {
+        syncAdminGrantGateDom();
+        if (includeAdmin || st.adminSubTab === 'templates' || !canManageAdminTopology(st.topology)) {
+          renderActiveAdminSubTab();
+        }
       }
     }
   }
@@ -11341,7 +11523,12 @@
     st.tab = tab;
     if (prevTab === 'proxies' && tab !== 'proxies') {
       clearGroupSearchTimer();
-      if (proxiesEngine) proxiesEngine.cancelPendingWork();
+      if (proxiesEngine) {
+        if (proxiesEngine.hasPendingWork()) {
+          st._lastGroupsRenderKey = '';
+        }
+        proxiesEngine.cancelPendingWork();
+      }
     }
     if (prevTab === 'connections' && tab !== 'connections' && connectionsCtrl) {
       connectionsCtrl.stopPolling();
@@ -11351,6 +11538,9 @@
     }
     if (prevTab === 'profiles' && tab !== 'profiles' && profilesCtrl && profilesCtrl.isEditorOpen()) {
       profilesCtrl.closeEditor();
+    }
+    if (prevTab === 'admin' && tab !== 'admin' && st.actionError) {
+      setActionError(null);
     }
     if (tab !== 'admin' && st.adminDrawerNodeId) {
       closeAdminNodeDrawer(true);
@@ -11384,7 +11574,7 @@
       if (tab === 'rules' && (st.ruleTestQuery || '').trim()) {
         scheduleRuleTestEval(0);
       }
-      if (tab === 'admin' && isPersonalReady() && isAdmin) {
+      if (tab === 'admin' && isPersonalReady() && canManageAdminTopology(st.topology)) {
         void fetchAdminData();
       }
     }
@@ -11409,6 +11599,7 @@
       const panel = $('vpn-panel-admin-' + id);
       if (panel) panel.hidden = id !== sub;
     }
+    syncAdminGrantGateDom();
     if (!(opts && opts.skipPersist)) {
       persistVpnSubtab();
     }
@@ -11566,8 +11757,21 @@
     }
   }
 
-  async function fetchAdminData() {
-    if (!isPersonalReady() || !isAdminTopology(st.topology)) return;
+  async function fetchAdminData(opts) {
+    const allowRecheck = Boolean(opts && opts.allowRecheck);
+    if (!isPersonalReady() || !isAdminTopology(st.topology)) {
+      clearAdminCachedState();
+      syncAdminGrantGateDom();
+      return;
+    }
+    if (
+      !canManageAdminTopology(st.topology) &&
+      !(allowRecheck && st.topology && st.topology.can_manage_admin === undefined)
+    ) {
+      clearAdminCachedState();
+      syncAdminGrantGateDom();
+      return;
+    }
     const fetchSeq = ++st.adminFetchSeq;
     const epoch = currentAuthEpoch();
     try {
@@ -11576,9 +11780,15 @@
         invoke('cmd_vpn_admin_grants'),
         invoke('cmd_vpn_admin_transit_list'),
       ]);
-      if (fetchSeq !== st.adminFetchSeq || !isSessionStillValid(epoch) || !isAdminTopology(st.topology)) {
+      if (
+        fetchSeq !== st.adminFetchSeq ||
+        !isSessionStillValid(epoch) ||
+        !isAdminTopology(st.topology) ||
+        (st.topology && st.topology.can_manage_admin === false)
+      ) {
         return;
       }
+      st.adminManagementGrantRequired = false;
       st.adminNodes = (nodesRes && nodesRes.nodes) || [];
       st.adminGrants = (grantsRes && grantsRes.members) || [];
       st.adminTransit = (transitRes && transitRes.policies) || [];
@@ -11607,12 +11817,20 @@
       if (st.tab === 'admin') renderActiveAdminSubTab();
     } catch (err) {
       if (fetchSeq !== st.adminFetchSeq || !isSessionStillValid(epoch)) return;
+      if (isManagementGrantError(err)) {
+        st.adminManagementGrantRequired = true;
+        clearAdminCachedState();
+        setActionError(null);
+        if (st.tab === 'admin') syncAdminGrantGateDom();
+        return;
+      }
       setActionError(t('vpn.err.load', { err: parseErr(err) }, 'VPN load error: ' + parseErr(err)));
     }
   }
 
-  async function refreshLive(forceHydrate) {
+  async function refreshLive(forceHydrate, opts) {
     if (!isPersonalReady()) return;
+    const recheckAdminGrant = Boolean(opts && opts.recheckAdminGrant);
     const seq = ++st.pollSeq;
     const epoch = currentAuthEpoch();
     if (!st.initialLoadSettled) {
@@ -11648,38 +11866,34 @@
         adminTransitionedTrue = nowAdmin && !st.wasAdmin;
         st.wasAdmin = nowAdmin;
         if (!nowAdmin) {
-          st.adminFetchSeq += 1;
-          st.adminNodes = [];
-          st.adminGrants = [];
-          st.adminTransit = [];
-          st.adminNodeDrafts = Object.create(null);
-          st.adminNodeCalibrateGb = Object.create(null);
-          st.adminGrantDrafts = Object.create(null);
-          st.adminDrawerNodeId = null;
-          st.adminDrawerConfirmDiscard = false;
-          st.adminDrawerPendingSwitchId = null;
-          st.adminGrantDrawerUserId = null;
-          st.adminGrantSavingUserId = null;
-          st.adminGrantsSearch = '';
-          st.adminGrantsFilter = 'all';
-          const drawerEl = $('vpn-admin-node-drawer');
-          if (drawerEl) drawerEl.hidden = true;
-          const drawerBody = $('vpn-admin-drawer-body');
-          if (drawerBody) drawerBody.replaceChildren();
-          const grantDrawerEl = $('vpn-grant-drawer');
-          if (grantDrawerEl) grantDrawerEl.hidden = true;
-          const grantDrawerBody = $('vpn-grant-drawer-body');
-          if (grantDrawerBody) grantDrawerBody.replaceChildren();
-          // P2-1: Clear transitFormDraft on admin revoke so dirty lease cannot leak.
-          st.transitFormDraft = defaultTransitFormDraft();
-          st.adminLoaded = false;
-          syncVpnDraftLease();
+          st.adminManagementGrantRequired = false;
+          clearAdminCachedState();
+        } else if (st.topology.can_manage_admin === false) {
+          st.adminManagementGrantRequired = true;
+          clearAdminCachedState();
+        } else if (st.topology.can_manage_admin === true) {
+          st.adminManagementGrantRequired = false;
         }
       } else if (topoRes.status === 'rejected') {
         st.topologyLoadError = t('vpn.err.load', { err: parseErr(topoRes.reason) }, 'VPN load error: ' + parseErr(topoRes.reason));
       }
 
       if (statusRes.status === 'fulfilled' && statusRes.value) {
+        const prevSubId = st.localStatus && typeof st.localStatus.active_subscription_id === 'string'
+          ? st.localStatus.active_subscription_id
+          : null;
+        const nextSubId = typeof statusRes.value.active_subscription_id === 'string'
+          ? statusRes.value.active_subscription_id
+          : null;
+        if (prevSubId && nextSubId && prevSubId !== nextSubId) {
+          // Active profile changed: invalidate old profile's latency cache & in-flight probes!
+          st.probeSessionSeq += 1;
+          st.delayMap = Object.create(null);
+          st.delayUpdatedAt = Object.create(null);
+          st.probes = [];
+          st.probeUpdatedAt = 0;
+          st._lastGroupsRenderKey = '';
+        }
         st.localStatus = statusRes.value;
         st.hasStatus = true;
         st.statusUpdatedAt = now;
@@ -11734,10 +11948,17 @@
 
       if (
         st.tab === 'admin' &&
-        isAdminTopology(st.topology) &&
-        (adminTransitionedTrue || !st.adminLoaded)
+        topoRes.status === 'fulfilled' &&
+        isAdminTopology(st.topology)
       ) {
-        void fetchAdminData();
+        if (
+          canManageAdminTopology(st.topology) &&
+          (adminTransitionedTrue || !st.adminLoaded || Boolean(forceHydrate))
+        ) {
+          void fetchAdminData();
+        } else if (recheckAdminGrant && st.topology && st.topology.can_manage_admin === undefined) {
+          void fetchAdminData({ allowRecheck: true });
+        }
       }
     } finally {
       if (seq === st.pollSeq) {
@@ -12332,6 +12553,70 @@
     flushPendingDelayDom(isSingleGroup ? { onlyGroup: groupName } : null);
     updateProbeButtonsDom();
 
+    const groupByName = new Map(allGroups.map((g) => [g.name, g]));
+
+    const resolveNestedGroupDelay = (nestedName, visited) => {
+      const sub = groupByName.get(nestedName);
+      if (!sub) return DELAY_UNTESTED;
+      const seenSet = visited || new Set();
+      if (seenSet.has(nestedName)) return DELAY_UNTESTED;
+      seenSet.add(nestedName);
+
+      // First follow the group's selected chain to its active leaf proxy.
+      const chain = resolveGroupSelectionChain(sub, groupByName);
+      const leaf = chain.length > 0 ? chain[chain.length - 1] : sub.selected;
+      if (leaf && !isPresetProxyName(leaf) && !groupByName.has(leaf)) {
+        const entry = getCachedDelayEntry(leaf, Date.now());
+        if (entry && classifyDelay(entry.delay, timeoutMs) !== 'untested' && entry.delay !== DELAY_TESTING) {
+          return entry.delay;
+        }
+      }
+      if (leaf && isPresetProxyName(leaf)) {
+        return DELAY_UNTESTED;
+      }
+
+      // For automatic/region groups where selected leaf wasn't measured yet, surface the
+      // best positive leaf RTT among measured child members (never fake Timeout!).
+      let bestPositive = null;
+      let anyMeasuredFailure = false;
+      for (const opt of sub.options || []) {
+        if (!opt || isPresetProxyName(opt)) continue;
+        let d = DELAY_UNTESTED;
+        if (groupByName.has(opt)) {
+          d = resolveNestedGroupDelay(opt, seenSet);
+        } else {
+          const entry = getCachedDelayEntry(opt, Date.now());
+          if (entry && entry.delay !== DELAY_TESTING) d = entry.delay;
+        }
+        const cls = classifyDelay(d, timeoutMs);
+        if (cls === 'measured') {
+          if (bestPositive === null || d < bestPositive) bestPositive = d;
+        } else if (cls === 'timeout' || cls === 'error') {
+          anyMeasuredFailure = true;
+        }
+      }
+      if (bestPositive !== null) return bestPositive;
+      return anyMeasuredFailure ? 0 : DELAY_UNTESTED;
+    };
+
+    const propagateNestedGroupDelays = (nestedEntries, testedAt) => {
+      if (!nestedEntries || !nestedEntries.length) return;
+      for (const entry of nestedEntries) {
+        if (!entry || !entry.member || !groupByName.has(entry.member)) continue;
+        const ck = canonicalDelayKey(entry.member);
+        const expectedSeq = targetSeqByKey.get(ck);
+        if (expectedSeq && !isProbeTargetCurrent(entry.member, expectedSeq)) continue;
+        const derived = resolveNestedGroupDelay(entry.member, new Set());
+        if (derived !== DELAY_UNTESTED) {
+          setNodeDelay(entry.member, derived, testedAt, { deferred: true });
+        } else {
+          const prev = prevDelayByKey.has(ck) ? prevDelayByKey.get(ck) : DELAY_UNTESTED;
+          setNodeDelay(entry.member, prev, testedAt, { deferred: true });
+        }
+      }
+      flushPendingDelayDom();
+    };
+
     // Fast path: use daemon batch group delay test (`cmd_vpn_probe_group`) so an entire
     // group tests in ONE LocalAPI request instead of N individual frontend worker calls!
     const applyBatchDelaysMap = (batchRes, batchTargets) => {
@@ -12361,13 +12646,20 @@
           error: delayVal > 0 ? null : 'timeout',
         });
       }
-      // Mark any target in this group that didn't respond in the batch map as timed out (0).
+      // Mark concrete leaf proxies missing from the batch map as timed out (0).
+      // Nested policy groups are NOT returned directly by Mihomo `/group/{name}/delay`;
+      // derive their displayed RTT from their resolved leaf proxy instead of overwriting with Timeout!
+      const nestedToPropagate = [];
       for (const entry of batchTargets || []) {
         if (!entry.member) continue;
         const ck = canonicalDelayKey(entry.member);
         if (covered.has(ck)) continue;
         const expectedSeq = targetSeqByKey.get(ck);
         if (expectedSeq && !isProbeTargetCurrent(entry.member, expectedSeq)) continue;
+        if (groupByName.has(entry.member)) {
+          nestedToPropagate.push(entry);
+          continue;
+        }
         setNodeDelay(entry.member, 0, testedAt, { deferred: true });
         sampleItems.push({ target: entry.member, ok: false, rtt_ms: null, error: 'timeout' });
       }
@@ -12375,7 +12667,11 @@
         st.probes = mergeProbeSamples(st.probes, sampleItems);
         st.probeUpdatedAt = testedAt;
       }
-      flushPendingDelayDom();
+      if (nestedToPropagate.length) {
+        propagateNestedGroupDelays(nestedToPropagate, testedAt);
+      } else {
+        flushPendingDelayDom();
+      }
       return true;
     };
 
@@ -12397,56 +12693,100 @@
                 if (entry.member) setNodeDelay(entry.member, DELAY_ERROR, nowFail);
               }
               flushPendingDelayDom();
+              setActionError(t('vpn.err.probe', { err: parseErr(err) }, 'VPN probe error: ' + parseErr(err)));
             }
             handledByFastBatch = true;
           }
         }
       } else {
-        // Test All: try batch probing distinct target groups (max 4 concurrent groups) via `cmd_vpn_probe_group`.
+        // Test All: batch-probe only groups that actually introduce concrete leaf proxies
+        // (avoid duplicate group probes triggered solely by nested policy group references).
         const targetsByGroup = new Map();
+        const nestedTargets = [];
         for (const entry of targets) {
+          if (entry.member && groupByName.has(entry.member)) {
+            nestedTargets.push(entry);
+            continue;
+          }
           const g = entry.group || GROUP_NODE_SELECT;
           if (!targetsByGroup.has(g)) targetsByGroup.set(g, []);
           targetsByGroup.get(g).push(entry);
         }
+        if (targetsByGroup.size === 0 && nestedTargets.length > 0) {
+          const fallbackGroup = nestedTargets[0].group || GROUP_NODE_SELECT;
+          targetsByGroup.set(fallbackGroup, nestedTargets.slice());
+        }
         const groupList = [...targetsByGroup.keys()];
         if (groupList.length > 0) {
           let firstFastRes = null;
+          let firstFastErr = null;
           try {
             firstFastRes = await vpnApi.probeGroup(groupList[0], url, timeoutMs);
-          } catch (_) {
+          } catch (err) {
+            firstFastErr = err;
             firstFastRes = null;
           }
           if (!isProbeSessionValid(epoch, probeSession)) {
             handledByFastBatch = true;
-          } else if (firstFastRes && firstFastRes.fastPath && applyBatchDelaysMap(firstFastRes, targetsByGroup.get(groupList[0]))) {
-            handledByFastBatch = true;
-            const remainingGroups = groupList.slice(1);
-            let gIdx = 0;
-            const batchWorker = async () => {
-              while (gIdx < remainingGroups.length && isProbeSessionValid(epoch, probeSession)) {
-                const curGroup = remainingGroups[gIdx++];
-                try {
-                  const res = await vpnApi.probeGroup(curGroup, url, timeoutMs);
-                  if (isProbeSessionValid(epoch, probeSession)) {
-                    applyBatchDelaysMap(res, targetsByGroup.get(curGroup));
-                  }
-                } catch (_) {
-                  if (isProbeSessionValid(epoch, probeSession)) {
-                    const nowFail = Date.now();
-                    for (const entry of targetsByGroup.get(curGroup) || []) {
-                      if (entry.member) setNodeDelay(entry.member, DELAY_ERROR, nowFail);
+          } else {
+            const firstUnknownCmd =
+              firstFastErr &&
+              vpnMods.api &&
+              typeof vpnMods.api.isUnknownCommandError === 'function' &&
+              vpnMods.api.isUnknownCommandError(firstFastErr);
+            const firstApplied =
+              !firstFastErr &&
+              Boolean(firstFastRes && firstFastRes.fastPath && applyBatchDelaysMap(firstFastRes, targetsByGroup.get(groupList[0])));
+            if ((!firstUnknownCmd && firstFastErr) || firstApplied) {
+              handledByFastBatch = true;
+              if (firstFastErr) {
+                const nowFail = Date.now();
+                for (const entry of targetsByGroup.get(groupList[0]) || []) {
+                  if (!entry.member) continue;
+                  const ck = canonicalDelayKey(entry.member);
+                  const expectedSeq = targetSeqByKey.get(ck);
+                  if (expectedSeq && !isProbeTargetCurrent(entry.member, expectedSeq)) continue;
+                  setNodeDelay(entry.member, DELAY_ERROR, nowFail, { deferred: true });
+                }
+                flushPendingDelayDom();
+                setActionError(
+                  t('vpn.err.probe', { err: parseErr(firstFastErr) }, 'VPN probe error: ' + parseErr(firstFastErr)),
+                );
+              }
+              const remainingGroups = groupList.slice(1);
+              let gIdx = 0;
+              const batchWorker = async () => {
+                while (gIdx < remainingGroups.length && isProbeSessionValid(epoch, probeSession)) {
+                  const curGroup = remainingGroups[gIdx++];
+                  try {
+                    const res = await vpnApi.probeGroup(curGroup, url, timeoutMs);
+                    if (isProbeSessionValid(epoch, probeSession)) {
+                      applyBatchDelaysMap(res, targetsByGroup.get(curGroup));
                     }
-                    flushPendingDelayDom();
+                  } catch (_) {
+                    if (isProbeSessionValid(epoch, probeSession)) {
+                      const nowFail = Date.now();
+                      for (const entry of targetsByGroup.get(curGroup) || []) {
+                        if (!entry.member) continue;
+                        const ck = canonicalDelayKey(entry.member);
+                        const expectedSeq = targetSeqByKey.get(ck);
+                        if (expectedSeq && !isProbeTargetCurrent(entry.member, expectedSeq)) continue;
+                        setNodeDelay(entry.member, DELAY_ERROR, nowFail, { deferred: true });
+                      }
+                      flushPendingDelayDom();
+                    }
                   }
                 }
+              };
+              const batchPool = [];
+              for (let i = 0; i < Math.min(4, remainingGroups.length); i += 1) {
+                batchPool.push(batchWorker());
               }
-            };
-            const batchPool = [];
-            for (let i = 0; i < Math.min(4, remainingGroups.length); i += 1) {
-              batchPool.push(batchWorker());
+              await Promise.all(batchPool);
+              if (isProbeSessionValid(epoch, probeSession) && nestedTargets.length) {
+                propagateNestedGroupDelays(nestedTargets, Date.now());
+              }
             }
-            await Promise.all(batchPool);
           }
         }
       }
@@ -13060,6 +13400,7 @@
     st.deviceScopeSaving = Object.create(null);
     st.transitFormDraft = defaultTransitFormDraft();
     st.adminLoaded = false;
+    st.adminManagementGrantRequired = false;
     st.wasAdmin = false;
     st.groupSelectSeq = Object.create(null);
     st.groupSelectPending = Object.create(null);
@@ -13565,6 +13906,35 @@
       btn.addEventListener('click', () => switchAdminSubTab(btn.dataset.vpnAdminSub));
     });
 
+    const openAdminWebBtn = $('vpn-btn-open-admin-web');
+    if (openAdminWebBtn) {
+      openAdminWebBtn.addEventListener('click', () => {
+        void invoke('cmd_open_vpn_web', { tab: 'admin' }).catch((err) => {
+          setActionError(t('vpn.err.load', { err: parseErr(err) }, 'VPN load error: ' + parseErr(err)));
+        });
+      });
+    }
+
+    const retryAdminGrantBtn = $('vpn-btn-admin-grant-retry');
+    if (retryAdminGrantBtn) {
+      retryAdminGrantBtn.addEventListener('click', () => {
+        st.adminLoaded = false;
+        setActionError(null);
+        // Keep gate closed until topology/admin recheck confirms authorization!
+        void refreshLive(true, { recheckAdminGrant: true });
+      });
+    }
+
+    const proxiesOptionsMenu = $('vpn-proxies-options-menu');
+    if (proxiesOptionsMenu && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('click', (ev) => {
+        if (!proxiesOptionsMenu.open) return;
+        const tEl = ev && ev.target;
+        if (tEl && typeof proxiesOptionsMenu.contains === 'function' && proxiesOptionsMenu.contains(tEl)) return;
+        proxiesOptionsMenu.open = false;
+      });
+    }
+
     // Decoupled System Proxy & TUN toggles honoring `keep_core_running`:
     // when `keep_core_running` is ON (default), turning off System Proxy or TUN keeps the
     // local mixed-port core alive unless user clicks Stop!
@@ -13710,7 +14080,7 @@
         if (opts && opts.persistClientPrefs) {
           saveStoredClientPrefs(Object.assign({}, drafts.get('local'), patch));
         }
-        void applyQuickVpnPatch(patch, patch, opts && opts.syncProfile ? { syncProfile: {} } : undefined);
+        void applyQuickVpnPatch(patch, patch, opts && opts.syncProfile ? { syncProfile: patch } : undefined);
         if (opts && typeof opts.onChanged === 'function') opts.onChanged(val);
       });
     };
@@ -13984,6 +14354,7 @@
         st.userTouchedExpandedGroups = true;
         const allOpen = visible.length > 0 && visible.every((g) => st.expandedGroups[g.name] === true);
         if (allOpen && proxiesEngine) {
+          if (proxiesEngine.hasPendingWork()) st._lastGroupsRenderKey = '';
           proxiesEngine.cancelPendingWork();
         }
         for (const g of visible) st.expandedGroups[g.name] = !allOpen;
@@ -14324,7 +14695,10 @@
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
         clearSubCopyTimer();
-        if (proxiesEngine) proxiesEngine.cancelPendingWork();
+        if (proxiesEngine) {
+          if (proxiesEngine.hasPendingWork()) st._lastGroupsRenderKey = '';
+          proxiesEngine.cancelPendingWork();
+        }
         if (connectionsCtrl) connectionsCtrl.stopPolling();
         if (logsCtrl) logsCtrl.stopPolling();
       }
@@ -14349,7 +14723,10 @@
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
         clearSubCopyTimer();
-        if (proxiesEngine) proxiesEngine.cancelPendingWork();
+        if (proxiesEngine) {
+          if (proxiesEngine.hasPendingWork()) st._lastGroupsRenderKey = '';
+          proxiesEngine.cancelPendingWork();
+        }
         if (connectionsCtrl) connectionsCtrl.stopPolling();
         if (logsCtrl) logsCtrl.stopPolling();
       } else if (currentView() === 'vpn' && syncAccessGate(false)) {

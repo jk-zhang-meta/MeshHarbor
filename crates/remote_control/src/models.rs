@@ -8232,6 +8232,12 @@ pub struct VpnTopologyPayload {
     pub tenant_id: String,
     pub user_id: String,
     pub is_admin: bool,
+    /// Advisory UI hint populated ONLY on `GET /api/tenant/{tid}/vpn/topology`
+    /// indicating whether the caller's current HTTP session satisfies
+    /// `management_grants::can_manage` for this tenant. Always `None` on
+    /// agent-self and WebSocket pushes; server routes still enforce `require_manage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_manage_admin: Option<bool>,
     pub allow_direct_exit: bool,
     #[serde(default)]
     pub exits: Vec<VpnTopologyNode>,

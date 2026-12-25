@@ -19,7 +19,9 @@ pub const WIRE_PREFIX: &str = "__MH_GUI_ERR__:";
 pub const CODE_SERVICE_UNAVAILABLE: &str = "SERVICE_UNAVAILABLE";
 pub const CODE_SERVICE_BUSY: &str = "SERVICE_BUSY";
 pub const CODE_NOT_ALLOWED: &str = "NOT_ALLOWED";
+pub const CODE_MANAGEMENT_GRANT_REQUIRED: &str = "MANAGEMENT_GRANT_REQUIRED";
 pub const CODE_ADMIN_REQUIRED: &str = "ADMIN_REQUIRED";
+pub const CODE_INVALID_INPUT: &str = "INVALID_INPUT";
 pub const CODE_POLICY_BLOCKED: &str = "POLICY_BLOCKED";
 pub const CODE_SERVER_UNREACHABLE: &str = "SERVER_UNREACHABLE";
 pub const CODE_SERVER_TRUST: &str = "SERVER_TRUST";
@@ -41,7 +43,9 @@ pub const ALL_CODES: &[&str] = &[
     CODE_SERVICE_UNAVAILABLE,
     CODE_SERVICE_BUSY,
     CODE_NOT_ALLOWED,
+    CODE_MANAGEMENT_GRANT_REQUIRED,
     CODE_ADMIN_REQUIRED,
+    CODE_INVALID_INPUT,
     CODE_POLICY_BLOCKED,
     CODE_SERVER_UNREACHABLE,
     CODE_SERVER_TRUST,
@@ -448,6 +452,26 @@ pub fn map_error_text(operation: &str, raw: &str) -> GuiError {
         || lower.contains("must sign in again to activate")
     {
         return new_gui_error(CODE_PROFILE_NEEDS_SIGNIN, operation, false, Some(raw), None);
+    }
+
+    // 2b. Management-grant requirement (paired browser or approved management device).
+    if lower.contains("management_grant_required")
+        || lower.contains("management grant")
+        || lower.contains("paired browser")
+        || (lower.contains("approved device") && lower.contains("browser"))
+    {
+        return new_gui_error(
+            CODE_MANAGEMENT_GRANT_REQUIRED,
+            operation,
+            false,
+            Some(raw),
+            None,
+        );
+    }
+
+    // 2c. Explicit invalid input code.
+    if lower.contains("invalid_input") {
+        return new_gui_error(CODE_INVALID_INPUT, operation, false, Some(raw), None);
     }
 
     // 3. Policy / protected-device blocks.
@@ -958,5 +982,21 @@ mod tests {
         let other_err = map_error_text("status", "network path error (os error 53)");
         assert_eq!(other_err.code, CODE_UNEXPECTED);
         assert_no_raw_leak(&other_err);
+    }
+
+    #[test]
+    fn management_grant_and_invalid_input_map_cleanly() {
+        let mg = map_error_text(
+            "vpn_admin_nodes",
+            "This action needs a management grant from an approved device or paired browser",
+        );
+        assert_eq!(mg.code, CODE_MANAGEMENT_GRANT_REQUIRED);
+        assert!(!mg.retryable);
+        assert_no_raw_leak(&mg);
+
+        let inv = map_error_text("vpn_admin_node_update", "INVALID_INPUT: bad port");
+        assert_eq!(inv.code, CODE_INVALID_INPUT);
+        assert!(!inv.retryable);
+        assert_no_raw_leak(&inv);
     }
 }

@@ -6370,4 +6370,77 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       document.body.innerHTML = ''
     }
   })
+
+  it('honors can_manage_admin=false without 403 storms and sequences overlapping fetchGateway GETs', async () => {
+    const store = useVpnStore()
+    let adminApiHits = 0
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/topology`) {
+        return mkTopology({
+          tenant_id: TENANT_A,
+          is_admin: true,
+          can_manage_admin: false,
+        })
+      }
+      if (path.includes('/vpn/admin/')) {
+        adminApiHits += 1
+        throw Object.assign(
+          new Error('This action needs a management grant from an approved device or paired browser'),
+          { status: 403 },
+        )
+      }
+      throw new Error(`unexpected GET ${path}`)
+    })
+
+    await store.fetchTopology(TENANT_A)
+    expect(store.isAdmin).toBe(true)
+    expect(store.canManageAdmin).toBe(false)
+    await store.fetchAdminData(TENANT_A)
+    await store.fetchAdminMatrix(TENANT_A)
+    await store.fetchAdminGroups(TENANT_A)
+    expect(adminApiHits).toBe(0)
+    expect(store.error).toBeNull()
+
+    // Out-of-order fetchGateway GETs must NEVER revert a newer rev-3 failure back to stale rev-2!
+    let resolveSlowRev2!: (v: unknown) => void
+    let resolveFastRev3!: (v: unknown) => void
+    let getCount = 0
+    mockApi.get.mockImplementation((path: string) => {
+      if (path === `/tenant/${TENANT_A}/vpn/gateway/gw-1`) {
+        getCount += 1
+        return new Promise((resolve) => {
+          if (getCount === 1) resolveSlowRev2 = resolve
+          else resolveFastRev3 = resolve
+        })
+      }
+      return Promise.reject(new Error(`unexpected ${path}`))
+    })
+    const pSlow = store.fetchGateway(TENANT_A, 'gw-1')
+    const pFast = store.fetchGateway(TENANT_A, 'gw-1')
+    resolveFastRev3(
+      mkGatewayStatus({
+        tenant_id: TENANT_A,
+        agent_id: 'gw-1',
+        desired_rev: 3,
+        applied_rev: 2,
+        apply_state: 'failed',
+      }),
+    )
+    await pFast
+    expect(store.gatewaysById['gw-1']?.apply_state).toBe('failed')
+    expect(store.gatewaysById['gw-1']?.desired_rev).toBe(3)
+
+    resolveSlowRev2(
+      mkGatewayStatus({
+        tenant_id: TENANT_A,
+        agent_id: 'gw-1',
+        desired_rev: 2,
+        applied_rev: 2,
+        apply_state: 'applied',
+      }),
+    )
+    await pSlow
+    expect(store.gatewaysById['gw-1']?.apply_state).toBe('failed')
+    expect(store.gatewaysById['gw-1']?.desired_rev).toBe(3)
+  })
 })

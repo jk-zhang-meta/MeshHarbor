@@ -5631,8 +5631,6 @@ input.vpn-inline-search {
   background: var(--bg-surface);
   overflow: hidden;
   min-width: 0;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 76px;
   contain: layout style;
   transition: border-color 140ms var(--mh-ease);
 }
@@ -5811,7 +5809,168 @@ button.clash-group-action-btn:hover:not(:disabled) {
   background: currentColor;
   flex-shrink: 0;
   box-sizing: border-box;
-  transition: transform 120ms var(--mh-ease), background-color 140ms var(--mh-ease), border-color 140ms var(--mh-ease), opacity 140ms var(--mh-ease);
+}
+.vpn-admin-grant-gate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  margin-top: 8px;
+  border-radius: var(--mh-radius);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+.vpn-admin-grant-gate-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.vpn-admin-grant-gate-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  line-height: 19px;
+  color: var(--fg);
+  margin-bottom: 4px;
+}
+.vpn-admin-grant-gate-body {
+  margin: 0;
+  line-height: 1.45;
+}
+.vpn-admin-grant-gate-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Clash Verge Rev crisp minimal presentation — remove redundant copy & noisy metadata */
+#view-vpn .vpn-head-sub,
+#vpn-panel-home .vpn-mode-hint,
+#vpn-panel-home .vpn-home-node-foot,
+#vpn-panel-home .vpn-policy-pills,
+#vpn-panel-home #vpn-info-tpl-link,
+#vpn-panel-home .vpn-traffic-foot,
+#vpn-panel-proxies .vpn-groups-sub,
+#vpn-panel-profiles .vpn-card-sub {
+  display: none;
+}
+#vpn-panel-home .vpn-ip-meta-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+#vpn-panel-home .vpn-ip-meta-row {
+  padding: 3px 0;
+  border-bottom: none;
+}
+.vpn-proxies-options-menu {
+  position: relative;
+}
+.vpn-proxies-options-trigger {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 11px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+.vpn-proxies-options-trigger::-webkit-details-marker {
+  display: none;
+}
+.vpn-proxies-options-trigger::after {
+  content: '▾';
+  font-size: 10px;
+  opacity: 0.7;
+}
+.vpn-proxies-options-menu[open] > .vpn-proxies-options-trigger {
+  border-color: var(--primary-border);
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+.vpn-proxies-options-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  min-width: 280px;
+  padding: 12px;
+  border-radius: var(--mh-radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vpn-proxies-options-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.vpn-proxies-options-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+.vpn-proxies-options-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vpn-advanced-disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--mh-radius);
+  background: var(--bg-surface);
+}
+.vpn-advanced-disclosure-embedded {
+  border: none;
+  background: transparent;
+}
+.vpn-advanced-disclosure-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  cursor: pointer;
+  user-select: none;
+}
+.vpn-advanced-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+.vpn-advanced-disclosure-summary::after {
+  content: '▸';
+  font-size: 11px;
+  color: var(--fg-muted);
+  transition: transform 140ms var(--mh-ease);
+}
+.vpn-advanced-disclosure[open] > .vpn-advanced-disclosure-summary::after {
+  transform: rotate(90deg);
+}
+.vpn-advanced-disclosure-body {
+  padding: 0 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vpn-advanced-settings-rows {
+  padding: 0 16px 8px;
+  border-top: 1px solid var(--separator);
 }
 .clash-status-dot.clash-dot-good {
   color: var(--clash-rtt-good, var(--ok));

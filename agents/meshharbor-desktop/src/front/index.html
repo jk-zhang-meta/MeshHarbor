@@ -1199,13 +1199,7 @@
                     <button type="button" class="vpn-seg-btn" data-vpn-route-mode="global" data-i18n="vpn.routeMode.global">Global</button>
                     <button type="button" class="vpn-seg-btn" data-vpn-route-mode="direct" data-i18n="vpn.routeMode.direct">Direct</button>
                   </div>
-                  <div class="vpn-seg-group" id="vpn-preset" role="group">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">Smart Groups</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">Single</button>
-                  </div>
-                  <span id="vpn-proxies-tpl-sha" class="chip chip-muted mono" hidden></span>
                   <span id="vpn-proxies-stale-chip" class="chip chip-warn vpn-compact-chip" hidden data-i18n="vpn.groups.reconnectingCore">Reconnecting core…</span>
-                  <button type="button" id="vpn-btn-sync-tpl" class="secondary sm" data-i18n="vpn.templates.syncShort">Sync</button>
                 </div>
                 <div class="vpn-proxies-toolbar-right">
                   <input type="search" id="vpn-group-search" class="vpn-inline-search" data-i18n-placeholder="vpn.groups.searchPlaceholder" placeholder="Search groups or nodes…" spellcheck="false" />
@@ -1214,18 +1208,41 @@
                     <button type="button" class="vpn-seg-btn" data-vpn-sort="latency" data-i18n="vpn.groups.sortLatency">Delay ↑</button>
                     <button type="button" class="vpn-seg-btn" data-vpn-sort="name" data-i18n="vpn.groups.sortName">Name A-Z</button>
                   </div>
-                  <button type="button" id="vpn-btn-hide-unavail" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.hideUnavail">Hide Unavailable</button>
-                  <button type="button" id="vpn-btn-detail-toggle" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.detailBasic">Basic</button>
-                  <div class="vpn-seg-group" id="vpn-group-layout" role="group" data-i18n-aria-label="vpn.groups.layoutAria" aria-label="Group card layout">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-group-layout="2" data-i18n="vpn.groups.layout2Col">2 Cols</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-group-layout="1" data-i18n="vpn.groups.layout1Col">1 Col</button>
-                  </div>
-                  <div class="vpn-seg-group" id="vpn-proxy-cols" role="group" data-i18n-aria-label="vpn.groups.colsAria" aria-label="Node card columns">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-cols="auto" data-i18n="vpn.groups.colsAuto">Auto</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-cols="2">2</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-cols="3">3</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-cols="4">4</button>
-                  </div>
+                  <details id="vpn-proxies-options-menu" class="vpn-proxies-options-menu">
+                    <summary class="secondary sm vpn-proxies-options-trigger" data-i18n="vpn.groups.optionsBtn">Options</summary>
+                    <div class="vpn-proxies-options-popover">
+                      <div class="vpn-proxies-options-section">
+                        <span class="vpn-proxies-options-label" data-i18n="vpn.groups.optionsView">Display &amp; Layout</span>
+                        <div class="vpn-proxies-options-row">
+                          <button type="button" id="vpn-btn-hide-unavail" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.hideUnavail">Hide Unavailable</button>
+                          <button type="button" id="vpn-btn-detail-toggle" class="secondary sm vpn-filter-toggle" aria-pressed="false" data-i18n="vpn.groups.detailBasic">Basic</button>
+                        </div>
+                        <div class="vpn-proxies-options-row">
+                          <div class="vpn-seg-group" id="vpn-group-layout" role="group" data-i18n-aria-label="vpn.groups.layoutAria" aria-label="Group card layout">
+                            <button type="button" class="vpn-seg-btn active" data-vpn-group-layout="2" data-i18n="vpn.groups.layout2Col">2 Cols</button>
+                            <button type="button" class="vpn-seg-btn" data-vpn-group-layout="1" data-i18n="vpn.groups.layout1Col">1 Col</button>
+                          </div>
+                          <div class="vpn-seg-group" id="vpn-proxy-cols" role="group" data-i18n-aria-label="vpn.groups.colsAria" aria-label="Node card columns">
+                            <button type="button" class="vpn-seg-btn active" data-vpn-cols="auto" data-i18n="vpn.groups.colsAuto">Auto</button>
+                            <button type="button" class="vpn-seg-btn" data-vpn-cols="2">2</button>
+                            <button type="button" class="vpn-seg-btn" data-vpn-cols="3">3</button>
+                            <button type="button" class="vpn-seg-btn" data-vpn-cols="4">4</button>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="vpn-proxies-options-section">
+                        <span class="vpn-proxies-options-label" data-i18n="vpn.groups.optionsTemplate">Routing Template</span>
+                        <div class="vpn-proxies-options-row">
+                          <div class="vpn-seg-group" id="vpn-preset" role="group">
+                            <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">Smart Groups</button>
+                            <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">Single</button>
+                          </div>
+                          <span id="vpn-proxies-tpl-sha" class="chip chip-muted mono" hidden></span>
+                          <button type="button" id="vpn-btn-sync-tpl" class="secondary sm" data-i18n="vpn.templates.syncShort">Sync</button>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
                   <button type="button" id="vpn-btn-expand-all" class="secondary sm" data-i18n="vpn.groups.expandAll">Expand All</button>
                   <button type="button" id="vpn-btn-probe" class="primary sm" data-i18n="vpn.btn.probeAll">⚡ Test All</button>
                 </div>
@@ -1440,31 +1457,36 @@
               </div>
             </div>
 
-            <div class="card" id="vpn-conn-entries-card" data-vpn-admin-only="1" hidden>
-              <div class="card-title-row">
-                <div>
-                  <div class="vpn-head-actions">
-                    <h3 data-i18n="vpn.connections.entriesTitle">Multi-Entry Load Balancing</h3>
-                    <span id="vpn-conn-entries-count" class="chip chip-muted mono">0</span>
+            <details id="vpn-conn-diagnostics-details" class="vpn-advanced-disclosure">
+              <summary class="vpn-advanced-disclosure-summary" data-i18n="vpn.connections.diagnosticsTitle">MeshHarbor Path Diagnostics</summary>
+              <div class="vpn-advanced-disclosure-body">
+                <div class="card" id="vpn-conn-entries-card" data-vpn-admin-only="1" hidden>
+                  <div class="card-title-row">
+                    <div>
+                      <div class="vpn-head-actions">
+                        <h3 data-i18n="vpn.connections.entriesTitle">Multi-Entry Load Balancing</h3>
+                        <span id="vpn-conn-entries-count" class="chip chip-muted mono">0</span>
+                      </div>
+                      <p class="muted small card-desc vpn-card-sub" data-i18n="vpn.connections.entriesSub">
+                        Live flow distribution across entries grouped by zone/region (Interactive / Bulk / UDP).
+                      </p>
+                    </div>
+                    <button type="button" id="vpn-conn-refresh" class="ghost sm" data-i18n="common.refresh">Refresh</button>
                   </div>
-                  <p class="muted small card-desc vpn-card-sub" data-i18n="vpn.connections.entriesSub">
-                    Live flow distribution across entries grouped by zone/region (Interactive / Bulk / UDP).
-                  </p>
+                  <div id="vpn-conn-entry-loads" class="vpn-lb-zone-grid"></div>
                 </div>
-                <button type="button" id="vpn-conn-refresh" class="ghost sm" data-i18n="common.refresh">Refresh</button>
-              </div>
-              <div id="vpn-conn-entry-loads" class="vpn-lb-zone-grid"></div>
-            </div>
 
-            <div class="card">
-              <div class="card-title-row">
-                <div>
-                  <h3 id="vpn-conn-paths-title" data-i18n="vpn.connections.exitPathsTitle">Active Exit Paths</h3>
-                  <p id="vpn-conn-summary" class="muted small card-desc vpn-card-sub mono"></p>
+                <div class="card">
+                  <div class="card-title-row">
+                    <div>
+                      <h3 id="vpn-conn-paths-title" data-i18n="vpn.connections.exitPathsTitle">Active Exit Paths</h3>
+                      <p id="vpn-conn-summary" class="muted small card-desc vpn-card-sub mono"></p>
+                    </div>
+                  </div>
+                  <div id="vpn-connections-list" class="vpn-paths-list"></div>
                 </div>
               </div>
-              <div id="vpn-connections-list" class="vpn-paths-list"></div>
-            </div>
+            </details>
           </div>
 
           <!-- ══════════ TAB 4: 规则 (YACD-META RULES + RULE PROVIDERS + RULE TESTER) ══════════ -->
@@ -1540,10 +1562,10 @@
             </div>
           </div>
 
-          <!-- ══════════ TAB 7: 设置 (INSTANT-APPLY LOCAL CLIENT SETTINGS) ══════════ -->
+          <!-- ══════════ TAB 7: 设置 (CLASH VERGE REV CLEAN SETTINGS) ══════════ -->
           <div id="vpn-panel-settings" hidden>
             <div class="vpn-settings-stack" id="vpn-local-controls">
-              <!-- Group 1: Proxy & Network -->
+              <!-- Group 1: Proxy & Network (Everyday Clash Verge Controls) -->
               <div class="card vpn-settings-card">
                 <div class="vpn-settings-card-head">
                   <h3 data-i18n="vpn.settings.groupNetwork">Proxy &amp; Network</h3>
@@ -1572,6 +1594,118 @@
                   </div>
                   <div class="vpn-setting-row">
                     <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-allow-lan" id="vpn-lbl-allow-lan" data-i18n="vpn.local.allowLan">Allow LAN / WSL</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.allowLanDesc">Accept proxy connections from LAN devices and WSL2 instances.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-allow-lan" class="vpn-switch-input" aria-labelledby="vpn-lbl-allow-lan" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-keep-core-running" id="vpn-lbl-keep-core-running" data-i18n="vpn.settings.keepCoreRunningTitle">Keep Core Running</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.keepCoreRunningDesc">Keep the local mixed-port core alive when System Proxy or TUN Mode is turned off.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-keep-core-running" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-keep-core-running" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 2: Routing & Core (Everyday Clash Verge Controls) -->
+              <div class="card vpn-settings-card">
+                <div class="vpn-settings-card-head">
+                  <h3 data-i18n="vpn.settings.groupRouting">Routing, DNS &amp; Protection</h3>
+                </div>
+                <div class="vpn-settings-rows">
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-cn-bypass" id="vpn-lbl-cn-bypass" data-i18n="vpn.controls.cnBypass">CN direct bypass</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.cnBypassDesc">Send mainland China domains and IPs directly without proxying.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-cn-bypass" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-cn-bypass" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-adblock" id="vpn-lbl-adblock" data-i18n="vpn.controls.adblock">AdBlock</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.adblockDesc">Block known ad, tracker, and telemetry domains in the rule engine.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <label class="vpn-switch-label">
+                        <input type="checkbox" id="vpn-adblock" class="vpn-switch-input" aria-labelledby="vpn-lbl-adblock" />
+                        <span class="vpn-switch-track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-ipv6-policy" data-i18n="vpn.controls.ipv6">IPv6 policy</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.ipv6Desc">Choose how IPv6 traffic is handled alongside IPv4 exit nodes.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-ipv6-policy" class="vpn-settings-select">
+                        <option value="prefer_ipv4" data-i18n="vpn.ipv6.preferIpv4">Direct IPv6 (Prefer IPv4)</option>
+                        <option value="dual_stack" data-i18n="vpn.ipv6.dualStack">Proxy Dual-Stack (IPv4 + IPv6)</option>
+                        <option value="disable" data-i18n="vpn.ipv6.disable">Block IPv6 on IPv4-only Exit</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-dns-mode" data-i18n="vpn.settings.dnsModeTitle">DNS Enhanced Mode</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsModeDesc">How Mihomo resolves domains for split routing and TUN interception.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <select id="vpn-dns-mode" class="vpn-settings-select">
+                        <option value="fake-ip" data-i18n="vpn.settings.dnsModeFakeIp">Fake-IP (Fastest)</option>
+                        <option value="redir-host" data-i18n="vpn.settings.dnsModeRedirHost">Redir-Host</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row vpn-core-settings-row" id="vpn-settings-core-row">
+                    <div class="vpn-setting-copy">
+                      <span class="vpn-setting-title" data-i18n="vpn.home.coreEngine">Core Engine</span>
+                      <span id="vpn-settings-core-val" class="mono vpn-setting-desc">—</span>
+                    </div>
+                    <div class="vpn-setting-control vpn-setting-control-group">
+                      <button type="button" id="vpn-btn-flush-fakeip" class="secondary sm" data-i18n="vpn.settings.flushFakeIp">Flush Fake-IP Cache</button>
+                      <button type="button" id="vpn-btn-restart-core" class="secondary sm" data-i18n="vpn.settings.restartCore">Restart Core</button>
+                      <button type="button" id="vpn-btn-sync-core" class="secondary sm" data-i18n="vpn.settings.syncCore">Check / Update Core</button>
+                      <button type="button" id="vpn-btn-update-geo" class="secondary sm" data-i18n="vpn.settings.updateGeo">Update GeoData</button>
+                      <button type="button" id="vpn-btn-open-logs" class="ghost sm" data-i18n="vpn.settings.openLogs">Open Logs</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 3: Advanced Settings (Collapsed by default for Clash Verge simplicity) -->
+              <div class="card vpn-settings-card">
+                <details id="vpn-settings-advanced-details" class="vpn-advanced-disclosure vpn-advanced-disclosure-embedded">
+                  <summary class="vpn-advanced-disclosure-summary" data-i18n="vpn.settings.advancedTitle">Advanced Settings</summary>
+                  <div class="vpn-settings-rows vpn-advanced-settings-rows">
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-system-bypass" data-i18n="vpn.settings.sysBypassTitle">System Proxy Bypass</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysBypassDesc">Hosts and CIDRs excluded from the OS system proxy (semicolon-separated).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="text" id="vpn-system-bypass" class="mono vpn-bypass-input" value="localhost;127.*;10.*;192.168.*;*.local;*.itachi.fans" spellcheck="false" />
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
                       <label class="vpn-setting-title" for="vpn-system-proxy-guard" id="vpn-lbl-sys-proxy-guard" data-i18n="vpn.settings.sysProxyGuardTitle">System Proxy Guard</label>
                       <span class="vpn-setting-desc" data-i18n="vpn.settings.sysProxyGuardDesc">Periodically re-apply OS system proxy settings if modified by other applications.</span>
                     </div>
@@ -1589,27 +1723,6 @@
                     </div>
                     <div class="vpn-setting-control">
                       <input type="number" id="vpn-system-proxy-guard-interval" min="10" max="300" value="30" class="mono vpn-port-input" />
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-system-bypass" data-i18n="vpn.settings.sysBypassTitle">System Proxy Bypass</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.sysBypassDesc">Hosts and CIDRs excluded from the OS system proxy (semicolon-separated).</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <input type="text" id="vpn-system-bypass" class="mono vpn-bypass-input" value="localhost;127.*;10.*;192.168.*;*.local;*.itachi.fans" spellcheck="false" />
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-allow-lan" id="vpn-lbl-allow-lan" data-i18n="vpn.local.allowLan">Allow LAN / WSL</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.allowLanDesc">Accept proxy connections from LAN devices and WSL2 instances.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <label class="vpn-switch-label">
-                        <input type="checkbox" id="vpn-allow-lan" class="vpn-switch-input" aria-labelledby="vpn-lbl-allow-lan" />
-                        <span class="vpn-switch-track" aria-hidden="true"></span>
-                      </label>
                     </div>
                   </div>
                   <div class="vpn-setting-row">
@@ -1644,27 +1757,6 @@
                     </div>
                     <div class="vpn-setting-control">
                       <input type="number" id="vpn-tun-mtu" min="576" max="9000" value="1500" class="mono vpn-port-input" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Group 2: Routing, DNS & Protection -->
-              <div class="card vpn-settings-card">
-                <div class="vpn-settings-card-head">
-                  <h3 data-i18n="vpn.settings.groupRouting">Routing, DNS &amp; Protection</h3>
-                </div>
-                <div class="vpn-settings-rows">
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-dns-mode" data-i18n="vpn.settings.dnsModeTitle">DNS Enhanced Mode</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.dnsModeDesc">How Mihomo resolves domains for split routing and TUN interception.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <select id="vpn-dns-mode" class="vpn-settings-select">
-                        <option value="fake-ip" data-i18n="vpn.settings.dnsModeFakeIp">Fake-IP (Fastest)</option>
-                        <option value="redir-host" data-i18n="vpn.settings.dnsModeRedirHost">Redir-Host</option>
-                      </select>
                     </div>
                   </div>
                   <details id="vpn-custom-dns-details" class="vpn-settings-details">
@@ -1727,86 +1819,6 @@
                   </div>
                   <div class="vpn-setting-row">
                     <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-ipv6-policy" data-i18n="vpn.controls.ipv6">IPv6 policy</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.ipv6Desc">Choose how IPv6 traffic is handled alongside IPv4 exit nodes.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <select id="vpn-ipv6-policy" class="vpn-settings-select">
-                        <option value="prefer_ipv4" data-i18n="vpn.ipv6.preferIpv4">Direct IPv6 (Prefer IPv4)</option>
-                        <option value="dual_stack" data-i18n="vpn.ipv6.dualStack">Proxy Dual-Stack (IPv4 + IPv6)</option>
-                        <option value="disable" data-i18n="vpn.ipv6.disable">Block IPv6 on IPv4-only Exit</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-cn-bypass" id="vpn-lbl-cn-bypass" data-i18n="vpn.controls.cnBypass">CN direct bypass</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.cnBypassDesc">Send mainland China domains and IPs directly without proxying.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <label class="vpn-switch-label">
-                        <input type="checkbox" id="vpn-cn-bypass" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-cn-bypass" />
-                        <span class="vpn-switch-track" aria-hidden="true"></span>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-adblock" id="vpn-lbl-adblock" data-i18n="vpn.controls.adblock">AdBlock</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.adblockDesc">Block known ad, tracker, and telemetry domains in the rule engine.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <label class="vpn-switch-label">
-                        <input type="checkbox" id="vpn-adblock" class="vpn-switch-input" aria-labelledby="vpn-lbl-adblock" />
-                        <span class="vpn-switch-track" aria-hidden="true"></span>
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Group 3: Mihomo Core & Logs -->
-              <div class="card vpn-settings-card">
-                <div class="vpn-settings-card-head">
-                  <h3 data-i18n="vpn.settings.groupCore">Mihomo Core &amp; Logs</h3>
-                </div>
-                <div class="vpn-settings-rows">
-                  <div class="vpn-setting-row vpn-core-settings-row" id="vpn-settings-core-row">
-                    <div class="vpn-setting-copy">
-                      <span class="vpn-setting-title" data-i18n="vpn.home.coreEngine">Core Engine</span>
-                      <span id="vpn-settings-core-val" class="mono vpn-setting-desc">—</span>
-                    </div>
-                    <div class="vpn-setting-control vpn-setting-control-group">
-                      <button type="button" id="vpn-btn-flush-fakeip" class="secondary sm" data-i18n="vpn.settings.flushFakeIp">Flush Fake-IP Cache</button>
-                      <button type="button" id="vpn-btn-restart-core" class="secondary sm" data-i18n="vpn.settings.restartCore">Restart Core</button>
-                      <button type="button" id="vpn-btn-sync-core" class="secondary sm" data-i18n="vpn.settings.syncCore">Check / Update Core</button>
-                      <button type="button" id="vpn-btn-update-geo" class="secondary sm" data-i18n="vpn.settings.updateGeo">Update GeoData</button>
-                      <button type="button" id="vpn-btn-open-logs" class="ghost sm" data-i18n="vpn.settings.openLogs">Open Logs</button>
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <label class="vpn-setting-title" for="vpn-keep-core-running" id="vpn-lbl-keep-core-running" data-i18n="vpn.settings.keepCoreRunningTitle">Keep Core Running</label>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.keepCoreRunningDesc">Keep the local mixed-port core alive when System Proxy or TUN Mode is turned off.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <label class="vpn-switch-label">
-                        <input type="checkbox" id="vpn-keep-core-running" class="vpn-switch-input" checked aria-labelledby="vpn-lbl-keep-core-running" />
-                        <span class="vpn-switch-track" aria-hidden="true"></span>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
-                      <span class="vpn-setting-title" data-i18n="vpn.settings.tlsFallbackTitle">TLS Fallback (🐟 漏网之鱼)</span>
-                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tlsFallbackDesc">Direct-race fallback applies exclusively to 🐟 漏网之鱼; named service groups always honor their selected node.</span>
-                    </div>
-                    <div class="vpn-setting-control">
-                      <span id="vpn-settings-tls-fallback" class="chip chip-ok vpn-compact-chip" data-i18n="vpn.home.tlsFallbackPill">TLS · 🐟 漏网之鱼</span>
-                    </div>
-                  </div>
-                  <div class="vpn-setting-row">
-                    <div class="vpn-setting-copy">
                       <label class="vpn-setting-title" for="vpn-delay-test-url" data-i18n="vpn.settings.delayUrlTitle">Delay Test URL</label>
                       <span class="vpn-setting-desc" data-i18n="vpn.settings.delayUrlDesc">HTTPS endpoint used for node and group latency tests (commit on Enter or blur).</span>
                     </div>
@@ -1838,7 +1850,17 @@
                       </select>
                     </div>
                   </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <span class="vpn-setting-title" data-i18n="vpn.settings.tlsFallbackTitle">TLS Fallback (🐟 漏网之鱼)</span>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tlsFallbackDesc">Direct-race fallback applies exclusively to 🐟 漏网之鱼; named service groups always honor their selected node.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <span id="vpn-settings-tls-fallback" class="chip chip-ok vpn-compact-chip" data-i18n="vpn.home.tlsFallbackPill">TLS · 🐟 漏网之鱼</span>
+                    </div>
+                  </div>
                 </div>
+                </details>
               </div>
 
               <!-- Group 4: Account Devices · Exit Scope (shown for any account with manageable_gateways; NOT admin-only) -->
@@ -1865,6 +1887,20 @@
                   <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="transit" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTransit">Transit Policies</button>
                   <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="grants" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminGrants">Account Grants</button>
                   <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="templates" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTemplates">Templates</button>
+                </div>
+              </div>
+
+              <!-- Browser-paired management grant gate (shown cleanly instead of 403 error banner) -->
+              <div id="vpn-admin-grant-gate" class="vpn-admin-grant-gate" hidden>
+                <div class="vpn-admin-grant-gate-copy">
+                  <div class="vpn-admin-grant-gate-title" data-i18n="vpn.admin.grantGateTitle">Manage VPN organization settings in your browser</div>
+                  <p class="muted small vpn-admin-grant-gate-body" data-i18n="vpn.admin.grantGateBody">
+                    Editing VPN nodes, transit policies, and account grants requires a management grant from a paired browser or approved management device.
+                  </p>
+                </div>
+                <div class="vpn-admin-grant-gate-actions">
+                  <button type="button" id="vpn-btn-open-admin-web" class="primary sm" data-i18n="vpn.admin.grantGateOpenWeb">Open VPN Admin in Browser</button>
+                  <button type="button" id="vpn-btn-admin-grant-retry" class="ghost sm" data-i18n="vpn.admin.grantGateRecheck">Recheck Access</button>
                 </div>
               </div>
 

@@ -149,6 +149,7 @@
       if (!isVisibleAndActive()) return null;
       const seq = ++cState.seq;
       const epoch = currentAuthEpoch();
+      cState.inFlight = true;
       try {
         const snap = await api.connectionsFast();
         if (seq !== cState.seq || !isSessionStillValid(epoch)) return null;
@@ -247,8 +248,11 @@
         breakContinuity();
         return null;
       } finally {
-        if (seq === cState.seq && isSessionStillValid(epoch)) {
-          scheduleNext();
+        if (seq === cState.seq) {
+          cState.inFlight = false;
+          if (isSessionStillValid(epoch)) {
+            scheduleNext();
+          }
         }
       }
     }
@@ -261,6 +265,7 @@
 
     function stopPolling() {
       cState.seq += 1;
+      cState.inFlight = false;
       clearTimer();
       breakContinuity();
     }
@@ -761,7 +766,7 @@
       isDetailOpen: () => Boolean(cState.detail),
       renderLiveConnections,
       reset,
-      hasActiveTimer: () => cState.timer !== null,
+      hasActiveTimer: () => cState.timer !== null || Boolean(cState.inFlight),
     };
   }
 

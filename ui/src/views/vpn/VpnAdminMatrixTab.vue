@@ -1167,6 +1167,7 @@ import {
   formatTrafficBytes,
   type SaveAdminSubscriptionRequest,
   type VerifiedIpFreshness,
+  type VpnAdminMatrixPayload,
   type VpnCell,
   type VpnExit,
   type VpnLine,
@@ -1266,6 +1267,9 @@ interface SubEditDraft {
 }
 
 const subDrafts = reactive<Record<string, SubEditDraft>>({})
+const subDraftBaselines: Record<string, string> = {}
+const subDraftIsPlaceholder: Record<string, boolean> = {}
+const subDraftGroupsTouched: Record<string, boolean> = {}
 const subSearch = ref('')
 const copiedAdminSubKey = ref<string | null>(null)
 let copyTimer: ReturnType<typeof setTimeout> | null = null
@@ -1561,12 +1565,13 @@ async function persistMatrix() {
   localError.value = null
   notice.value = null
   try {
-    await vpnStore.saveAdminMatrix(props.tenantId, {
+    const payload: VpnAdminMatrixPayload = {
       lines: matrixDraft.lines.map((l) => ({ ...l })),
       exits: matrixDraft.exits.map((e) => ({ ...e })),
       cells: matrixDraft.cells.map((c) => ({ ...c, protocols: [...c.protocols] })),
-      revision: matrixDraft.revision,
-    })
+      expected_revision: matrixDraft.revision,
+    }
+    await vpnStore.saveAdminMatrix(props.tenantId, payload)
     hydrateMatrixDraft()
     notice.value = trOr('mh.vpn.matrix.savedNotice', 'Matrix saved.', '二维线路矩阵已保存。')
   } catch (err) {
@@ -1715,26 +1720,36 @@ function dateToMs(raw?: string | null): number | null {
   return Number.isFinite(ms) && ms > 0 ? ms : null
 }
 
+function buildSubEditDraft(sub: VpnSubscriptionRecord): SubEditDraft {
+  return {
+    group_ids: [...(sub.group_ids ?? [])],
+    suspended: Boolean(sub.suspended),
+    traffic_quota_gb:
+      sub.traffic_quota_bytes && sub.traffic_quota_bytes > 0
+        ? Math.round((sub.traffic_quota_bytes / BYTES_PER_GB) * 10) / 10
+        : null,
+    traffic_reset_day: sub.traffic_reset_day || 1,
+    speed_limit_mbps: sub.speed_limit_mbps ?? null,
+    device_limit: sub.device_limit ?? null,
+    expires_at_date: msToDate(sub.expires_at_ms),
+  }
+}
+
 function subDraftFor(sub: VpnSubscriptionRecord): SubEditDraft {
   if (!subDrafts[sub.user_id]) {
-    subDrafts[sub.user_id] = {
-      group_ids: [...(sub.group_ids ?? [])],
-      suspended: Boolean(sub.suspended),
-      traffic_quota_gb:
-        sub.traffic_quota_bytes && sub.traffic_quota_bytes > 0
-          ? Math.round((sub.traffic_quota_bytes / BYTES_PER_GB) * 10) / 10
-          : null,
-      traffic_reset_day: sub.traffic_reset_day || 1,
-      speed_limit_mbps: sub.speed_limit_mbps ?? null,
-      device_limit: sub.device_limit ?? null,
-      expires_at_date: msToDate(sub.expires_at_ms),
-    }
+    const draft = buildSubEditDraft(sub)
+    subDrafts[sub.user_id] = draft
+    subDraftBaselines[sub.user_id] = JSON.stringify(draft)
+    subDraftIsPlaceholder[sub.user_id] = !vpnStore.adminSubscriptions.some(
+      (s) => s.user_id === sub.user_id,
+    )
   }
   return subDrafts[sub.user_id]
 }
 
 function toggleSubGroup(sub: VpnSubscriptionRecord, groupId: string) {
   const d = subDraftFor(sub)
+  subDraftGroupsTouched[sub.user_id] = true
   if (d.group_ids.includes(groupId)) {
     d.group_ids = d.group_ids.filter((id) => id !== groupId)
   } else {
@@ -1763,6 +1778,9 @@ async function saveSub(sub: VpnSubscriptionRecord) {
   try {
     const saved = await vpnStore.saveAdminSubscription(props.tenantId, sub.user_id, req)
     delete subDrafts[sub.user_id]
+    delete subDraftBaselines[sub.user_id]
+    delete subDraftIsPlaceholder[sub.user_id]
+    delete subDraftGroupsTouched[sub.user_id]
     subDraftFor(saved)
     notice.value = trOr('mh.vpn.matrix.subSaved', 'Subscription updated.', '订阅配置已更新。')
   } catch (err) {
@@ -1819,6 +1837,35 @@ async function loadAllMatrixData() {
     refreshing.value = false
   }
 }
+
+watch(
+  () => vpnStore.adminSubscriptions,
+  (subs) => {
+    for (const s of subs) {
+      const existing = subDrafts[s.user_id]
+      if (!existing) {
+        subDraftFor(s)
+        continue
+      }
+      const isClean = JSON.stringify(existing) === subDraftBaselines[s.user_id]
+      if (isClean) {
+        delete subDrafts[s.user_id]
+        delete subDraftBaselines[s.user_id]
+        delete subDraftIsPlaceholder[s.user_id]
+        delete subDraftGroupsTouched[s.user_id]
+        subDraftFor(s)
+      } else if (subDraftIsPlaceholder[s.user_id]) {
+        // Account was rendered from adminGrants placeholder before real subscriptions loaded:
+        // preserve any user quota/speed/device edits and only backfill groups if group selection
+        // was NEVER manually modified by the admin!
+        if (!subDraftGroupsTouched[s.user_id] && existing.group_ids.length === 0 && (s.group_ids?.length ?? 0) > 0) {
+          existing.group_ids = [...s.group_ids]
+        }
+        subDraftIsPlaceholder[s.user_id] = false
+      }
+    }
+  },
+)
 
 onMounted(() => {
   void loadAllMatrixData()

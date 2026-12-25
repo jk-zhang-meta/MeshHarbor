@@ -356,6 +356,8 @@ function createDomRealm(opts) {
     // Panels
     'vpn-panel-home', 'vpn-panel-proxies', 'vpn-panel-profiles', 'vpn-panel-connections',
     'vpn-panel-rules', 'vpn-panel-logs', 'vpn-panel-settings', 'vpn-panel-admin',
+    'vpn-admin-grant-gate', 'vpn-btn-open-admin-web', 'vpn-btn-admin-grant-retry',
+    'vpn-panel-admin-nodes', 'vpn-panel-admin-transit', 'vpn-panel-admin-grants', 'vpn-panel-admin-templates',
   ]) {
     const tag = id.includes('-btn-') || id.endsWith('-confirm') || id.endsWith('-cancel') || id.endsWith('-save') || id.endsWith('-close') || id.endsWith('-dismiss') ? 'button' : 'div';
     reg(id, tag, { hidden: id.startsWith('vpn-panel-') && id !== 'vpn-panel-home' });
@@ -1893,6 +1895,194 @@ async function testConnections1To0AndLogsRestartSeq1To50() {
   assert.equal(h.api.hasActiveTimer(), false);
 }
 
+async function testGrantGateNestedProbeAndAuditRegressions() {
+  let openWebCalls = [];
+  let adminCalls = 0;
+  let probeGroupCalls = [];
+  let savedProfiles = [];
+  let currentProfileRev = 1;
+  let forceConflictOnce = true;
+
+  const handlers = {
+    cmd_vpn_topology: async () => ({
+      tenant_id: 'tid1',
+      user_id: 'uid1',
+      is_admin: true,
+      can_manage_admin: false,
+      allow_direct_exit: true,
+      exits: [],
+      entries: [],
+      regions: [],
+      transit_policies: [],
+      profile: {
+        route_mode: 'rule',
+        template_preset: 'xboard',
+        group_selections: { '🚀 节点选择': 'Tokyo(gen2)' },
+        custom_rules: [],
+        adblock_enabled: false,
+        cn_bypass: true,
+        ipv6_policy: 'prefer_ipv4',
+        revision: currentProfileRev,
+      },
+      available_templates: [],
+    }),
+    cmd_vpn_status: async () => ({
+      running: false,
+      enabled: false,
+      gateway_mode: 'off',
+      route_mode: 'rule',
+      listen_port: 7890,
+      system_proxy: false,
+      allow_lan: false,
+      keep_core_running: false,
+      groups_source: 'subscription_preview',
+      active_subscription_id: 'auto',
+      groups_revision: 1,
+      groups: {
+        groups: [
+          {
+            name: '🚀 节点选择',
+            kind: 'select',
+            selected: '🇯🇵 日本',
+            members: [
+              { name: '♻️ 自动选择' },
+              { name: '🇯🇵 日本' },
+              { name: 'Tokyo(gen2)' },
+              { name: 'Singapore(po0-gz)' },
+              { name: 'DIRECT' },
+            ],
+          },
+          {
+            name: '♻️ 自动选择',
+            kind: 'url_test',
+            selected: 'Tokyo(gen2)',
+            members: [{ name: 'Tokyo(gen2)' }, { name: 'Singapore(po0-gz)' }],
+          },
+          {
+            name: '🇯🇵 日本',
+            kind: 'url_test',
+            selected: 'Tokyo(gen2)',
+            members: [{ name: 'Tokyo(gen2)' }],
+          },
+          {
+            name: '💬 OpenAI',
+            kind: 'select',
+            selected: '🚀 节点选择',
+            members: [{ name: '🚀 节点选择' }, { name: 'DIRECT' }],
+          },
+        ],
+        outbounds: ['Tokyo(gen2)', 'Singapore(po0-gz)'],
+      },
+    }),
+    cmd_vpn_admin_nodes: async () => { adminCalls += 1; throw new Error('unexpected admin call'); },
+    cmd_vpn_admin_grants: async () => { adminCalls += 1; throw new Error('unexpected admin call'); },
+    cmd_vpn_admin_transit_list: async () => { adminCalls += 1; throw new Error('unexpected admin call'); },
+    cmd_open_vpn_web: async (args) => { openWebCalls.push(args); return null; },
+    cmd_vpn_probe_group: async (args) => {
+      probeGroupCalls.push(args.group);
+      return {
+        group: args.group,
+        delays: { 'Tokyo(gen2)': 42, 'Singapore(po0-gz)': 88 },
+        tested_at_ms: Date.now(),
+      };
+    },
+    cmd_vpn_apply: async (args) => ({
+      running: true,
+      enabled: true,
+      gateway_mode: 'proxy',
+      route_mode: 'rule',
+      listen_port: 7890,
+      system_proxy: false,
+      allow_lan: false,
+      ipv6_policy: (args && args.req && args.req.ipv6_policy) || 'prefer_ipv4',
+      cn_bypass: args && args.req && typeof args.req.cn_bypass === 'boolean' ? args.req.cn_bypass : true,
+      adblock_enabled: args && args.req && typeof args.req.adblock_enabled === 'boolean' ? args.req.adblock_enabled : false,
+      groups_source: 'mihomo',
+      active_subscription_id: 'auto',
+      groups_revision: 1,
+    }),
+    cmd_vpn_profile_save: async (args) => {
+      savedProfiles.push(args.profile);
+      if (forceConflictOnce) {
+        forceConflictOnce = false;
+        currentProfileRev = 2;
+        throw new Error('__MH_GUI_ERR__:{"code":"PROFILE_STALE","operation":"vpn_profile_save","retryable":true}');
+      }
+      return Object.assign({}, args.profile, { revision: currentProfileRev + 1 });
+    },
+    cmd_vpn_profile_doc_get: async () => {
+      throw new Error('disk read failed');
+    },
+    cmd_vpn_subscriptions_list: async () => ({
+      active_profile_id: 'auto',
+      auto_profile: { id: 'auto', name: 'MeshHarbor', allowed: true, node_count: 2 },
+      custom_profiles: [],
+    }),
+  };
+
+  const h = createDomRealm({
+    invoke: async (cmd, args) => {
+      if (handlers[cmd]) return handlers[cmd](args);
+      return null;
+    },
+  });
+
+  h.setView('vpn');
+  await flushMicrotasks();
+
+  // 1. Admin tab with `can_manage_admin: false` must show grant gate, ZERO admin HTTP calls, ZERO error banner.
+  h.api.switchTab('admin');
+  await flushMicrotasks();
+  assert.equal(adminCalls, 0, 'Must NOT call admin APIs when can_manage_admin === false');
+  assert.equal(h.byId.get('vpn-admin-grant-gate').hidden, false, 'Grant gate must be visible on Admin tab');
+  assert.equal(h.byId.get('vpn-error').hidden, true, 'Must NOT show generic VPN load error banner');
+  h.byId.get('vpn-btn-open-admin-web').click();
+  await flushMicrotasks();
+  assert.equal(openWebCalls.length, 1, 'Open VPN Admin in Browser must call cmd_open_vpn_web once');
+  assert.equal(openWebCalls[0].tab, 'admin', 'Open VPN Admin in Browser must pass tab=admin');
+
+  // 2. Test All must skip redundant probe of nested-only service group AND propagate leaf RTT onto nested groups (NOT Timeout!).
+  h.api.switchTab('proxies');
+  await flushMicrotasks();
+  h.byId.get('vpn-btn-probe').click();
+  await flushMicrotasks();
+  assert.equal(probeGroupCalls.length, 1, 'Test All must batch-probe only the leaf-bearing group once');
+  assert.equal(probeGroupCalls[0], '🚀 节点选择');
+  const mainShell = h.api.proxiesEngine.getShell('🚀 节点选择');
+  assert.ok(mainShell && mainShell.nodeMap, 'Main group shell must be mounted');
+  assert.equal(mainShell.nodeMap.get('Tokyo(gen2)').pillEl.textContent, '42 ms');
+  assert.equal(mainShell.nodeMap.get('Singapore(po0-gz)').pillEl.textContent, '88 ms');
+  assert.equal(
+    mainShell.nodeMap.get('🇯🇵 日本').pillEl.textContent,
+    '42 ms',
+    'Nested group 🇯🇵 日本 must inherit resolved leaf RTT, NEVER Timeout',
+  );
+  assert.equal(
+    mainShell.nodeMap.get('♻️ 自动选择').pillEl.textContent,
+    '42 ms',
+    'Nested group ♻️ 自动选择 must inherit resolved leaf RTT, NEVER Timeout',
+  );
+
+  // 3. Instant setting `ipv6_policy = dual_stack` must sync confirmed value AND retry once on PROFILE_STALE (409)!
+  const ipv6Sel = h.byId.get('vpn-ipv6-policy');
+  ipv6Sel.value = 'dual_stack';
+  ipv6Sel.dispatchEvent({ type: 'change', target: ipv6Sel });
+  await flushMicrotasks();
+  assert.equal(savedProfiles.length, 2, 'PROFILE_STALE must trigger 1 automatic rebase retry');
+  assert.equal(savedProfiles[0].ipv6_policy, 'dual_stack', 'Initial profile save must carry confirmed ipv6_policy');
+  assert.equal(savedProfiles[1].ipv6_policy, 'dual_stack', 'Rebased retry must preserve confirmed ipv6_policy');
+  assert.equal(savedProfiles[1].expected_revision, 2, 'Rebased retry must send refreshed expected_revision');
+
+  // 4. Failed Global Overrides load must keep Save disabled so empty textarea never deletes file.
+  h.api.switchTab('profiles');
+  await flushMicrotasks();
+  h.byId.get('vpn-btn-profiles-global-overrides').click();
+  await flushMicrotasks();
+  assert.equal(h.byId.get('vpn-profile-editor-save').disabled, true, 'Save must stay disabled after failed doc load');
+
+  h.setView('overview');
+}
+
 async function main() {
   checkStaticContracts();
   const bench600 = await benchmarkProxiesEngine(20, 30);
@@ -1902,6 +2092,7 @@ async function main() {
   await testConnectionsAndLogsStreaming();
   await testLogsCursorWatermarkAndClosedConnectionsDetail();
   await testConnections1To0AndLogsRestartSeq1To50();
+  await testGrantGateNestedProbeAndAuditRegressions();
   console.log('vpn-clash-verge.cjs: ALL assertions passed!');
   console.log('Benchmark 20x30 (600 tiles):', JSON.stringify(bench600));
   console.log('Benchmark 30x40 (1200 tiles):', JSON.stringify(bench1200));

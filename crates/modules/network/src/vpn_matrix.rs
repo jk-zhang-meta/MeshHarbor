@@ -1805,9 +1805,24 @@ pub struct AdminCellInput {
     pub enabled: bool,
 }
 
+fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PutAdminMatrixRequest {
-    #[serde(default)]
+    #[serde(default, alias = "revision")]
     pub expected_revision: Option<u64>,
     pub lines: Vec<AdminLineInput>,
     pub exits: Vec<AdminExitInput>,
@@ -1817,7 +1832,7 @@ pub struct PutAdminMatrixRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PutAdminGroupRequest {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
     pub description: String,
     #[serde(default)]
     pub ordered_cell_ids: Vec<String>,
@@ -1827,7 +1842,7 @@ pub struct PutAdminGroupRequest {
     pub default_speed_limit_mbps: Option<u32>,
     #[serde(default)]
     pub default_device_limit: Option<u32>,
-    #[serde(default = "default_reset_day_u8")]
+    #[serde(default = "default_reset_day_u8", alias = "default_traffic_reset_day")]
     pub default_reset_day: u8,
 }
 
@@ -1860,8 +1875,9 @@ pub struct PutAdminSubscriptionRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub group_ids: Vec<String>,
+    /// When omitted (`None`), preserve existing direct cell assignments instead of clearing them.
     #[serde(default)]
-    pub extra_cell_ids: Vec<String>,
+    pub extra_cell_ids: Option<Vec<String>>,
     #[serde(default)]
     pub suspended: bool,
     #[serde(default)]
@@ -1874,8 +1890,8 @@ pub struct PutAdminSubscriptionRequest {
     pub speed_limit_mbps: Option<u32>,
     #[serde(default)]
     pub device_limit: Option<u32>,
-    #[serde(default)]
-    pub max_concurrent_flows: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub max_concurrent_flows: Option<Option<u32>>,
     #[serde(default)]
     pub protocol_uuid: Option<String>,
     #[serde(default)]
@@ -1979,8 +1995,9 @@ pub struct XboardMirrorAccountInput {
     pub group_names: Vec<String>,
     #[serde(default)]
     pub group_ids: Vec<String>,
+    /// When omitted (`None`), preserve existing direct cell assignments instead of clearing them.
     #[serde(default)]
-    pub extra_cell_ids: Vec<String>,
+    pub extra_cell_ids: Option<Vec<String>>,
     pub protocol_uuid: String,
     #[serde(default)]
     pub ss2022_user_psk_b64: Option<String>,
@@ -2784,7 +2801,10 @@ async fn handle_upsert_admin_subscription(
     ensure_matrix_tables(&state.db).await?;
 
     let group_ids = parse_oid_list_dedup(&body.group_ids, "group_ids")?;
-    let extra_cell_ids = parse_oid_list_dedup(&body.extra_cell_ids, "extra_cell_ids")?;
+    let explicit_extra_cell_ids = match body.extra_cell_ids.as_ref() {
+        Some(raw) => Some(parse_oid_list_dedup(raw, "extra_cell_ids")?),
+        None => None,
+    };
 
     let groups = load_tenant_groups(&state.db, tenant_id).await?;
     let group_map: HashMap<ObjectId, &VpnPermissionGroup> =
@@ -2799,11 +2819,13 @@ async fn handle_upsert_admin_subscription(
 
     let (_, _, cells) = load_tenant_matrix(&state.db, tenant_id).await?;
     let valid_cells: HashSet<ObjectId> = cells.iter().filter_map(|c| c.id).collect();
-    for cid in &extra_cell_ids {
-        if !valid_cells.contains(cid) {
-            return Err(ApiError::Validation(format!(
-                "extra_cell_ids references unknown cell {cid}"
-            )));
+    if let Some(ref extra_ids) = explicit_extra_cell_ids {
+        for cid in extra_ids {
+            if !valid_cells.contains(cid) {
+                return Err(ApiError::Validation(format!(
+                    "extra_cell_ids references unknown cell {cid}"
+                )));
+            }
         }
     }
 
@@ -2811,6 +2833,19 @@ async fn handle_upsert_admin_subscription(
     let tenant_secret = state.vpn.ensure_tenant_vpn_secret(tenant_id).await?;
     let existing = find_subscription_by_user(&state.db, tenant_id, target_user_id).await?;
     let existing_grant = state.vpn.find_grant(tenant_id, target_user_id).await?;
+    let extra_cell_ids = match explicit_extra_cell_ids {
+        Some(ids) => ids,
+        None => existing
+            .as_ref()
+            .map(|e| {
+                e.extra_cell_ids
+                    .iter()
+                    .copied()
+                    .filter(|cid| valid_cells.contains(cid))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
     let now = now_ms_truncated();
 
     let (token_digest, token_sealed) = match &existing {
@@ -2958,7 +2993,10 @@ async fn handle_upsert_admin_subscription(
                 traffic_quota_bytes,
                 traffic_reset_day: reset_day,
                 device_limit,
-                max_concurrent_flows: body.max_concurrent_flows,
+                max_concurrent_flows: match body.max_concurrent_flows {
+                    Some(explicit) => explicit,
+                    None => existing_grant.as_ref().and_then(|g| g.max_concurrent_flows),
+                },
                 expires_at_ms: body.expires_at_ms.filter(|&e| e > 0),
                 suspended: body.suspended,
             },
@@ -3267,7 +3305,13 @@ async fn handle_mirror_xboard(
                 gids.push(gid);
             }
         }
-        let extra_cell_ids = parse_oid_list_dedup(&acc.extra_cell_ids, "account.extra_cell_ids")?;
+        let extra_cell_ids = match acc.extra_cell_ids.as_deref() {
+            Some(ids) => parse_oid_list_dedup(ids, "account.extra_cell_ids")?,
+            None => existing
+                .as_ref()
+                .map(|e| e.extra_cell_ids.clone())
+                .unwrap_or_default(),
+        };
 
         let (token_digest, token_sealed) = match &existing {
             Some(prev) if !prev.token_digest.is_empty() => (
@@ -5052,5 +5096,51 @@ mod tests {
         assert_eq!(valid.active_subscription_id, "ext-1");
         assert_eq!(valid.custom_subscriptions.len(), 1);
         assert_eq!(valid.expected_revision, Some(4));
+    }
+
+    #[test]
+    fn admin_matrix_and_subscription_dto_fields_distinguish_omitted_null_and_explicit() {
+        // Matrix accepts expected_revision OR legacy revision alias (never both in one payload).
+        let m1: PutAdminMatrixRequest = serde_json::from_value(serde_json::json!({
+            "expected_revision": 7,
+            "lines": [],
+            "exits": [],
+            "cells": []
+        }))
+        .unwrap();
+        assert_eq!(m1.expected_revision, Some(7));
+        let m2: PutAdminMatrixRequest = serde_json::from_value(serde_json::json!({
+            "revision": 3,
+            "lines": [],
+            "exits": [],
+            "cells": []
+        }))
+        .unwrap();
+        assert_eq!(m2.expected_revision, Some(3));
+
+        // Subscription max_concurrent_flows distinguishes omitted (None -> preserve),
+        // explicit null (Some(None) -> reset default), and explicit 0 / N (Some(Some(v))).
+        let s_omitted: PutAdminSubscriptionRequest = serde_json::from_value(serde_json::json!({
+            "group_ids": []
+        }))
+        .unwrap();
+        assert_eq!(s_omitted.max_concurrent_flows, None);
+        assert_eq!(s_omitted.extra_cell_ids, None);
+
+        let s_null: PutAdminSubscriptionRequest = serde_json::from_value(serde_json::json!({
+            "group_ids": [],
+            "max_concurrent_flows": null,
+            "extra_cell_ids": []
+        }))
+        .unwrap();
+        assert_eq!(s_null.max_concurrent_flows, Some(None));
+        assert_eq!(s_null.extra_cell_ids, Some(Vec::new()));
+
+        let s_zero: PutAdminSubscriptionRequest = serde_json::from_value(serde_json::json!({
+            "group_ids": [],
+            "max_concurrent_flows": 0
+        }))
+        .unwrap();
+        assert_eq!(s_zero.max_concurrent_flows, Some(Some(0)));
     }
 }

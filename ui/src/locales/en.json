@@ -1274,6 +1274,12 @@
         "adminUploaded": "Published template \"{id}\" (#{sha}).",
         "adminSelectToEdit": "Edit"
       },
+      "adminGrant": {
+        "title": "Browser pairing required for VPN administration",
+        "body": "Managing VPN nodes, transit policies, accounts, and matrix subscriptions requires a management grant from a paired browser or approved management device.",
+        "pairBtn": "Pair this browser",
+        "recheckBtn": "Recheck access"
+      },
       "settings": {
         "adminSectionTitle": "VPN Administration",
         "groupRouting": "Routing & Protection",

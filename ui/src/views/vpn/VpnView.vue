@@ -2647,7 +2647,48 @@
             </v-btn-toggle>
           </div>
 
-          <vpn-admin-nodes-tab v-if="adminSubTab === 'nodes'" :tenant-id="tenantId" />
+          <div
+            v-if="adminSubTab !== 'templates' && !vpnStore.canManageAdmin"
+            class="pa-4 rounded-lg border d-flex flex-column flex-sm-row align-start align-sm-center justify-space-between ga-4"
+            data-testid="vpn-admin-grant-gate"
+          >
+            <div class="d-flex align-start ga-3">
+              <v-icon size="22" color="warning" class="mt-1 flex-shrink-0">
+                mdi-shield-key-outline
+              </v-icon>
+              <div>
+                <div class="text-subtitle-2 font-weight-semibold">
+                  {{ t('mh.vpn.adminGrant.title') }}
+                </div>
+                <div class="text-body-2 text-medium-emphasis mt-1">
+                  {{ t('mh.vpn.adminGrant.body') }}
+                </div>
+              </div>
+            </div>
+            <div class="d-flex align-center ga-2 flex-shrink-0">
+              <v-btn
+                color="primary"
+                variant="flat"
+                size="small"
+                prepend-icon="mdi-devices"
+                data-testid="vpn-admin-pair-btn"
+                @click="pairing.open = true"
+              >
+                {{ t('mh.vpn.adminGrant.pairBtn') }}
+              </v-btn>
+              <v-btn
+                variant="outlined"
+                size="small"
+                prepend-icon="mdi-refresh"
+                :loading="vpnStore.loadingTopology"
+                data-testid="vpn-admin-grant-recheck-btn"
+                @click="refreshAll"
+              >
+                {{ t('mh.vpn.adminGrant.recheckBtn') }}
+              </v-btn>
+            </div>
+          </div>
+          <vpn-admin-nodes-tab v-else-if="adminSubTab === 'nodes'" :tenant-id="tenantId" />
           <vpn-admin-transit-tab v-else-if="adminSubTab === 'transit'" :tenant-id="tenantId" />
           <vpn-admin-grants-tab v-else-if="adminSubTab === 'grants'" :tenant-id="tenantId" />
           <vpn-admin-matrix-tab v-else-if="adminSubTab === 'matrix'" :tenant-id="tenantId" />
@@ -2707,7 +2748,29 @@
             </div>
 
             <!-- Upload / Edit ClashMeta YAML Template Editor -->
-            <div class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-editor">
+            <div v-if="!vpnStore.canManageAdmin" class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-grant-gate">
+              <div class="d-flex flex-column flex-sm-row align-start align-sm-center justify-space-between ga-3">
+                <div>
+                  <div class="text-subtitle-2 font-weight-semibold">
+                    {{ t('mh.vpn.adminGrant.title') }}
+                  </div>
+                  <div class="text-caption text-medium-emphasis mt-1">
+                    {{ t('mh.vpn.adminGrant.body') }}
+                  </div>
+                </div>
+                <v-btn
+                  color="primary"
+                  variant="flat"
+                  size="small"
+                  prepend-icon="mdi-devices"
+                  data-testid="vpn-admin-template-pair-btn"
+                  @click="pairing.open = true"
+                >
+                  {{ t('mh.vpn.adminGrant.pairBtn') }}
+                </v-btn>
+              </div>
+            </div>
+            <div v-else class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-editor">
               <div class="text-subtitle-2 font-weight-semibold mb-3">
                 {{ t('mh.vpn.templates.adminUploadTitle') }}
               </div>
@@ -2951,6 +3014,7 @@ import {
 } from '@/api/vpn'
 import { useTenantStore } from '@/stores/tenant'
 import { useVpnStore, type VpnDisplayedActivePath } from '@/stores/vpn'
+import { pairing } from '@/composables/useBrowserPairing'
 import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
@@ -3148,6 +3212,23 @@ function queryDeviceFromRoute(): string {
     return typeof raw[0] === 'string' ? raw[0].trim() : ''
   }
   return typeof raw === 'string' ? raw.trim() : ''
+}
+
+const VPN_MAIN_TABS: readonly VpnMainTab[] = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin']
+const VPN_ADMIN_SUBTABS: readonly VpnAdminSubTab[] = ['nodes', 'transit', 'grants', 'matrix', 'templates']
+
+function queryTabFromRoute(): VpnMainTab | null {
+  const raw = route.query?.tab
+  const first = Array.isArray(raw) ? raw[0] : raw
+  const val = (first ?? '').toString().trim().toLowerCase()
+  return (VPN_MAIN_TABS as readonly string[]).includes(val) ? (val as VpnMainTab) : null
+}
+
+function queryAdminSubTabFromRoute(): VpnAdminSubTab | null {
+  const raw = route.query?.admin
+  const first = Array.isArray(raw) ? raw[0] : raw
+  const val = (first ?? '').toString().trim().toLowerCase()
+  return (VPN_ADMIN_SUBTABS as readonly string[]).includes(val) ? (val as VpnAdminSubTab) : null
 }
 
 function deviceSupportsRouterMix(
@@ -3575,7 +3656,11 @@ const lanFailPolicyItems = computed(() => [
 ])
 
 // 5 user modules + 6th Admin-only module
-const activeTab = ref<VpnMainTab>('home')
+const initialRouteTab = queryTabFromRoute()
+const pendingAdminTabFromQuery = ref(initialRouteTab === 'admin')
+const activeTab = ref<VpnMainTab>(
+  initialRouteTab && initialRouteTab !== 'admin' ? initialRouteTab : 'home',
+)
 const proxiesTabVisited = ref(false)
 watch(
   activeTab,
@@ -3586,7 +3671,7 @@ watch(
   },
   { immediate: true, flush: 'sync' },
 )
-const adminSubTab = ref<VpnAdminSubTab>('nodes')
+const adminSubTab = ref<VpnAdminSubTab>(queryAdminSubTabFromRoute() ?? 'nodes')
 const profileSavedNotice = ref<string | null>(null)
 const probingAll = ref(false)
 const testingNodeMap = shallowRef<Record<string, boolean>>({})
@@ -5819,7 +5904,11 @@ async function copyDeviceProxyEnv() {
   }, 2000)
 }
 
-async function loadAll(tid: string, gen = tenantGeneration) {
+async function loadAll(
+  tid: string,
+  gen = tenantGeneration,
+  opts: { recheckAdminGrant?: boolean } = {},
+) {
   if (!tid || !isCurrentGeneration(gen, tid)) return
   const topo = await vpnStore.fetchTopology(tid)
   if (!topo || !isCurrentGeneration(gen, tid)) return
@@ -5845,12 +5934,23 @@ async function loadAll(tid: string, gen = tenantGeneration) {
   ])
   if (!isCurrentGeneration(gen, tid)) return
   if (vpnStore.isAdmin) {
-    await vpnStore.fetchAdminData(tid).catch(() => {})
-    if (!isCurrentGeneration(gen, tid)) return
-    if (!vpnStore.isAdmin) {
+    if (pendingAdminTabFromQuery.value) {
+      pendingAdminTabFromQuery.value = false
+      activeTab.value = 'admin'
+    }
+    const allowLegacyRecheck = Boolean(opts.recheckAdminGrant && topo.can_manage_admin === undefined)
+    if (vpnStore.canManageAdmin || allowLegacyRecheck) {
+      await vpnStore.fetchAdminData(tid, { allowLegacyRecheck }).catch(() => {})
+      if (!isCurrentGeneration(gen, tid)) return
+      if (!vpnStore.isAdmin || !vpnStore.canManageAdmin) {
+        vpnStore.clearAdminState()
+      }
+    } else {
       vpnStore.clearAdminState()
     }
   } else {
+    pendingAdminTabFromQuery.value = false
+    if (activeTab.value === 'admin') activeTab.value = 'home'
     vpnStore.clearAdminState()
   }
 }
@@ -5859,7 +5959,7 @@ async function refreshAll() {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
   if (!pinnedTenantId || !isCurrentGeneration(gen, pinnedTenantId)) return
-  await loadAll(pinnedTenantId, gen)
+  await loadAll(pinnedTenantId, gen, { recheckAdminGrant: true })
 }
 
 const PROXY_PROBE_CONCURRENCY = 6
@@ -6213,6 +6313,8 @@ function onRouteModeChange(mode: VpnRouteMode) {
   void saveProfile().catch(() => {})
 }
 
+let deviceTemplatePresetSeq = 0
+
 async function onTemplatePresetChange(nextId: string) {
   const pinnedTenantId = tenantId.value
   const gen = tenantGeneration
@@ -6223,22 +6325,29 @@ async function onTemplatePresetChange(nextId: string) {
     if (!aid || !hydratedDeviceIds.has(aid)) return
     const draft = deviceDraftsById[aid]
     if (!draft) return
+    const presetSeq = ++deviceTemplatePresetSeq
     draft.template_preset = norm
     draft.editSeq += 1
     if (norm !== NONE_TEMPLATE_PRESET) {
       await ensureActiveTemplateLoaded(pinnedTenantId, norm, false, gen)
-      if (!isCurrentGeneration(gen, pinnedTenantId) || selectedDeviceId.value !== aid || !hydratedDeviceIds.has(aid)) {
+      if (
+        presetSeq !== deviceTemplatePresetSeq ||
+        !isCurrentGeneration(gen, pinnedTenantId) ||
+        selectedDeviceId.value !== aid ||
+        !hydratedDeviceIds.has(aid)
+      ) {
         return
       }
     }
     await saveDeviceConfig(aid, { template_preset: norm }).catch(() => {})
     return
   }
+  const presetSeq = ++deviceTemplatePresetSeq
   profileDraft.template_preset = norm
   markDraftEdited()
   if (norm !== NONE_TEMPLATE_PRESET) {
     await ensureActiveTemplateLoaded(pinnedTenantId, norm, false, gen)
-    if (!isCurrentGeneration(gen, pinnedTenantId)) return
+    if (presetSeq !== deviceTemplatePresetSeq || !isCurrentGeneration(gen, pinnedTenantId)) return
   }
   await saveProfile().catch(() => {})
 }
@@ -6710,7 +6819,46 @@ watch(
       vpnStore.manageableGateways.some((g) => g.agent_id === fromQuery)
     ) {
       selectedDeviceId.value = fromQuery
+    } else {
+      selectedDeviceId.value = ''
     }
+  },
+)
+
+watch(
+  () => route.query?.admin,
+  () => {
+    const sub = queryAdminSubTabFromRoute()
+    if (sub && sub !== adminSubTab.value) {
+      adminSubTab.value = sub
+    }
+  },
+)
+
+watch(
+  () => route.query?.tab,
+  () => {
+    const qTab = queryTabFromRoute()
+    if (!qTab) return
+    if (qTab === 'admin') {
+      if (vpnStore.isAdmin) {
+        pendingAdminTabFromQuery.value = false
+        activeTab.value = 'admin'
+      } else {
+        pendingAdminTabFromQuery.value = true
+      }
+    } else {
+      pendingAdminTabFromQuery.value = false
+      activeTab.value = qTab
+    }
+  },
+)
+
+watch(
+  () => pairing.generation,
+  (nextGen, prevGen) => {
+    if (nextGen === prevGen || !tenantId.value) return
+    void loadAll(tenantId.value, tenantGeneration, { recheckAdminGrant: true })
   },
 )
 

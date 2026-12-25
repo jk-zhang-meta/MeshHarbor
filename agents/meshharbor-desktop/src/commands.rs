@@ -10267,6 +10267,67 @@ pub async fn cmd_open_gpu_web(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| gui_text_err("open_gpu_web", &e.to_string()))
 }
 
+fn sanitize_vpn_web_tab(tab: Option<&str>) -> Option<&'static str> {
+    match tab.map(str::trim).unwrap_or("") {
+        "home" => Some("home"),
+        "proxies" => Some("proxies"),
+        "connections" => Some("connections"),
+        "rules" => Some("rules"),
+        "settings" => Some("settings"),
+        "admin" => Some("admin"),
+        _ => None,
+    }
+}
+
+/// Open the full Web VPN console (with optional allowlisted `?tab=...`) in the
+/// user's browser for browser-paired administration and remote gateway management.
+#[tauri::command]
+pub async fn cmd_open_vpn_web(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    const SURFACE: &str = "open_vpn_web";
+    if is_sign_out_in_progress() {
+        return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+    }
+    let epoch_before = current_auth_epoch();
+    let primary_temp = tokio::task::spawn_blocking(active_primary_is_temporary)
+        .await
+        .unwrap_or(false);
+    ensure_personal_web_access(None, primary_temp)
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let mut client = localapi::connect()
+        .await
+        .map_err(|e| gui_io_err(SURFACE, &e))?;
+    let status = client
+        .status()
+        .await
+        .map_err(|e| gui_io_err(SURFACE, &e))?;
+    ensure_personal_web_access(Some(&status), primary_temp)
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+        return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+    }
+    let base = server.trim_end_matches('/');
+    let safe_tab = sanitize_vpn_web_tab(tab.as_deref());
+    let url = match status
+        .tenant_id
+        .as_deref()
+        .and_then(|s| validate_vpn_oid(s, "tenant_id").ok())
+    {
+        Some(tid) => match safe_tab {
+            Some(t) => format!("{base}/tenant/{tid}/vpn?tab={t}"),
+            None => format!("{base}/tenant/{tid}/vpn"),
+        },
+        None => base.to_string(),
+    };
+    use tauri_plugin_shell::ShellExt as _;
+    #[allow(deprecated)]
+    app.shell()
+        .open(&url, None)
+        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))
+}
+
 // ─── Smart Mesh VPN & Proxy (LocalAPI + Server Control Plane) ──────
 
 struct CachedVpnAccessToken {
@@ -10471,6 +10532,59 @@ async fn vpn_primary_context(surface: &'static str) -> Result<(String, String), 
     Ok((server, tid))
 }
 
+fn map_vpn_http_error(
+    surface: &'static str,
+    status: reqwest::StatusCode,
+    raw_msg: &str,
+) -> String {
+    let code_u16 = status.as_u16();
+    let detail = format!("HTTP {code_u16}: {raw_msg}");
+    let lower = raw_msg.to_ascii_lowercase();
+    let gui_err = match code_u16 {
+        401 => crate::error_map::new_gui_error(
+            crate::error_map::CODE_REAUTH_REQUIRED,
+            surface,
+            false,
+            Some(&detail),
+            None,
+        ),
+        403 => {
+            let code = if lower.contains("management grant")
+                || lower.contains("paired browser")
+                || lower.contains("approved device")
+            {
+                crate::error_map::CODE_MANAGEMENT_GRANT_REQUIRED
+            } else {
+                crate::error_map::CODE_NOT_ALLOWED
+            };
+            crate::error_map::new_gui_error(code, surface, false, Some(&detail), None)
+        }
+        409 => crate::error_map::new_gui_error(
+            crate::error_map::CODE_PROFILE_STALE,
+            surface,
+            true,
+            Some(&detail),
+            None,
+        ),
+        400 | 422 => crate::error_map::new_gui_error(
+            crate::error_map::CODE_INVALID_INPUT,
+            surface,
+            false,
+            Some(&detail),
+            None,
+        ),
+        c if c >= 500 => crate::error_map::new_gui_error(
+            crate::error_map::CODE_SERVER_UNREACHABLE,
+            surface,
+            true,
+            Some(&detail),
+            None,
+        ),
+        _ => crate::error_map::map_error_text(surface, &detail),
+    };
+    crate::error_map::to_wire_string(&gui_err)
+}
+
 async fn vpn_api_request(
     surface: &'static str,
     method: reqwest::Method,
@@ -10505,7 +10619,7 @@ async fn vpn_api_request(
                 .and_then(|v| v.get("message").and_then(|m| m.as_str()))
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("VPN API request failed (HTTP {})", status.as_u16()));
-            return Err(msg);
+            return Err(map_vpn_http_error(surface, status, &msg));
         }
         let val = resp
             .json::<serde_json::Value>()

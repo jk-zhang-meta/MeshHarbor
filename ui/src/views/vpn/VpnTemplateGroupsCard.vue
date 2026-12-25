@@ -49,7 +49,7 @@
         />
       </div>
 
-      <!-- Right Zone: Compact Search + 3-Way Sort + Columns + Density + Hide Unavailable + Expand + Test All -->
+      <!-- Right Zone: Compact Search + 3-Way Sort + Display Options + Expand + Test All -->
       <div class="clash-toolbar-right">
         <v-text-field
           v-model="search"
@@ -83,90 +83,101 @@
           </v-btn>
         </v-btn-toggle>
 
-        <v-btn-toggle
-          v-model="groupColumns"
-          mandatory
-          density="compact"
-          variant="outlined"
-          divided
-          class="mh-segmented clash-group-layout-toggle"
-          :aria-label="t('mh.vpn.groups.groupLayoutLabel')"
-          data-testid="vpn-proxies-group-layout-toggle"
-        >
-          <v-btn
-            value="2"
-            size="small"
-            :title="t('mh.vpn.groups.groupLayoutTwoCol')"
-            :aria-label="t('mh.vpn.groups.groupLayoutTwoCol')"
-            data-testid="vpn-proxies-group-layout-2"
-          >
-            <span class="mdi mdi-view-grid-outline clash-toolbar-icon" aria-hidden="true" />
-          </v-btn>
-          <v-btn
-            value="1"
-            size="small"
-            :title="t('mh.vpn.groups.groupLayoutOneCol')"
-            :aria-label="t('mh.vpn.groups.groupLayoutOneCol')"
-            data-testid="vpn-proxies-group-layout-1"
-          >
-            <span class="mdi mdi-view-agenda-outline clash-toolbar-icon" aria-hidden="true" />
-          </v-btn>
-        </v-btn-toggle>
+        <details class="clash-options-menu" data-testid="vpn-proxies-options-menu">
+          <summary class="clash-options-trigger">
+            <span class="mdi mdi-tune-variant clash-toolbar-icon" aria-hidden="true" />
+            <span>{{ t('mh.vpn.groups.colsLabel') }}</span>
+          </summary>
+          <div class="clash-options-popover">
+            <div class="clash-options-row">
+              <v-btn-toggle
+                v-model="groupColumns"
+                mandatory
+                density="compact"
+                variant="outlined"
+                divided
+                class="mh-segmented clash-group-layout-toggle"
+                :aria-label="t('mh.vpn.groups.groupLayoutLabel')"
+                data-testid="vpn-proxies-group-layout-toggle"
+              >
+                <v-btn
+                  value="2"
+                  size="small"
+                  :title="t('mh.vpn.groups.groupLayoutTwoCol')"
+                  :aria-label="t('mh.vpn.groups.groupLayoutTwoCol')"
+                  data-testid="vpn-proxies-group-layout-2"
+                >
+                  <span class="mdi mdi-view-grid-outline clash-toolbar-icon" aria-hidden="true" />
+                </v-btn>
+                <v-btn
+                  value="1"
+                  size="small"
+                  :title="t('mh.vpn.groups.groupLayoutOneCol')"
+                  :aria-label="t('mh.vpn.groups.groupLayoutOneCol')"
+                  data-testid="vpn-proxies-group-layout-1"
+                >
+                  <span class="mdi mdi-view-agenda-outline clash-toolbar-icon" aria-hidden="true" />
+                </v-btn>
+              </v-btn-toggle>
 
-        <v-btn-toggle
-          v-model="columnLayout"
-          mandatory
-          density="compact"
-          variant="outlined"
-          divided
-          class="mh-segmented clash-cols-toggle"
-          :aria-label="t('mh.vpn.groups.colsLabel')"
-          data-testid="vpn-proxies-columns-toggle"
-        >
-          <v-btn value="auto" size="small" data-testid="vpn-proxies-cols-auto">
-            {{ t('mh.vpn.groups.colsAuto') }}
-          </v-btn>
-          <v-btn value="2" size="small" data-testid="vpn-proxies-cols-2">
-            2
-          </v-btn>
-          <v-btn value="3" size="small" data-testid="vpn-proxies-cols-3">
-            3
-          </v-btn>
-          <v-btn value="4" size="small" data-testid="vpn-proxies-cols-4">
-            4
-          </v-btn>
-        </v-btn-toggle>
+              <v-btn-toggle
+                v-model="columnLayout"
+                mandatory
+                density="compact"
+                variant="outlined"
+                divided
+                class="mh-segmented clash-cols-toggle"
+                :aria-label="t('mh.vpn.groups.colsLabel')"
+                data-testid="vpn-proxies-columns-toggle"
+              >
+                <v-btn value="auto" size="small" data-testid="vpn-proxies-cols-auto">
+                  {{ t('mh.vpn.groups.colsAuto') }}
+                </v-btn>
+                <v-btn value="2" size="small" data-testid="vpn-proxies-cols-2">
+                  2
+                </v-btn>
+                <v-btn value="3" size="small" data-testid="vpn-proxies-cols-3">
+                  3
+                </v-btn>
+                <v-btn value="4" size="small" data-testid="vpn-proxies-cols-4">
+                  4
+                </v-btn>
+              </v-btn-toggle>
+            </div>
+            <div class="clash-options-row">
+              <v-btn-toggle
+                v-model="cardDensity"
+                mandatory
+                density="compact"
+                variant="outlined"
+                divided
+                class="mh-segmented"
+                :aria-label="t('mh.vpn.groups.densityLabel')"
+                data-testid="vpn-proxies-density-toggle"
+              >
+                <v-btn value="basic" size="small" data-testid="vpn-proxies-density-basic">
+                  {{ t('mh.vpn.groups.densityBasic') }}
+                </v-btn>
+                <v-btn value="detail" size="small" data-testid="vpn-proxies-density-detail">
+                  {{ t('mh.vpn.groups.densityDetail') }}
+                </v-btn>
+              </v-btn-toggle>
 
-        <v-btn-toggle
-          v-model="cardDensity"
-          mandatory
-          density="compact"
-          variant="outlined"
-          divided
-          class="mh-segmented"
-          :aria-label="t('mh.vpn.groups.densityLabel')"
-          data-testid="vpn-proxies-density-toggle"
-        >
-          <v-btn value="basic" size="small" data-testid="vpn-proxies-density-basic">
-            {{ t('mh.vpn.groups.densityBasic') }}
-          </v-btn>
-          <v-btn value="detail" size="small" data-testid="vpn-proxies-density-detail">
-            {{ t('mh.vpn.groups.densityDetail') }}
-          </v-btn>
-        </v-btn-toggle>
-
-        <v-btn
-          :icon="hideUnavailable ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
-          size="small"
-          :variant="hideUnavailable ? 'tonal' : 'outlined'"
-          :color="hideUnavailable ? 'primary' : undefined"
-          class="clash-icon-toggle-btn"
-          :aria-pressed="hideUnavailable"
-          :title="t('mh.vpn.groups.hideUnavailable')"
-          :aria-label="t('mh.vpn.groups.hideUnavailable')"
-          data-testid="vpn-proxies-hide-unavailable-btn"
-          @click="hideUnavailable = !hideUnavailable"
-        />
+              <v-btn
+                :icon="hideUnavailable ? 'mdi-eye-off-outline' : 'mdi-eye-outline'"
+                size="small"
+                :variant="hideUnavailable ? 'tonal' : 'outlined'"
+                :color="hideUnavailable ? 'primary' : undefined"
+                class="clash-icon-toggle-btn"
+                :aria-pressed="hideUnavailable"
+                :title="t('mh.vpn.groups.hideUnavailable')"
+                :aria-label="t('mh.vpn.groups.hideUnavailable')"
+                data-testid="vpn-proxies-hide-unavailable-btn"
+                @click="hideUnavailable = !hideUnavailable"
+              />
+            </div>
+          </div>
+        </details>
 
         <v-btn
           size="small"
@@ -1355,6 +1366,54 @@ function removeRule(idx: number) {
 .clash-toolbar-icon {
   font-size: 15px;
   line-height: 1;
+}
+
+.clash-options-menu {
+  position: relative;
+}
+
+.clash-options-trigger {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+
+.clash-options-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.clash-options-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 260px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--mh-hairline);
+  background: rgb(var(--v-theme-surface));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.clash-options-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .clash-group-masonry {

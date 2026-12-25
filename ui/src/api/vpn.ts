@@ -333,6 +333,7 @@ export interface VpnTopologyPayload {
   tenant_id: string
   user_id: string
   is_admin: boolean
+  can_manage_admin?: boolean | null
   allow_direct_exit: boolean
   exits: VpnTopologyNode[]
   entries: VpnTopologyNode[]
@@ -838,6 +839,7 @@ export interface VpnAdminMatrixPayload {
   exits: VpnExit[]
   cells: VpnCell[]
   revision?: number
+  expected_revision?: number
   fabric_status?: FabricReconcileStatus | null
 }
 

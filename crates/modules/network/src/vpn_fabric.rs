@@ -492,19 +492,21 @@ pub async fn reconcile_service_edges(
 ) -> Result<FabricReconcileStatus, String> {
     let _guard = FABRIC_GLOBAL_PUSH_LOCK.lock().await;
 
-    let mut tenant_ids: Vec<ObjectId> = sqlx::query(
+    let rows = sqlx::query(
         "SELECT DISTINCT tenant_id FROM vpn_cells
          UNION
          SELECT DISTINCT tenant_id FROM vpn_lines",
     )
     .fetch_all(db.pool())
     .await
-    .map(|rows| {
-        rows.into_iter()
-            .filter_map(|r| r.try_get::<ObjectId, _>("tenant_id").ok())
-            .collect()
-    })
-    .unwrap_or_default();
+    .map_err(|e| format!("enumerate tenants for fabric reconcile: {e}"))?;
+    let mut tenant_ids: Vec<ObjectId> = Vec::with_capacity(rows.len() + 1);
+    for r in rows {
+        let tid = r
+            .try_get::<ObjectId, _>("tenant_id")
+            .map_err(|e| format!("decode tenant_id for fabric reconcile: {e}"))?;
+        tenant_ids.push(tid);
+    }
     if !tenant_ids.contains(&tenant_id) {
         tenant_ids.push(tenant_id);
     }

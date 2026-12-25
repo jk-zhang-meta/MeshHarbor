@@ -156,6 +156,7 @@
       const seq = ++lState.seq;
       const clearGen = lState.clearGen;
       const epoch = currentAuthEpoch();
+      lState.inFlight = true;
       try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const requestedSinceSeq = lState.nextSeq;
@@ -228,6 +229,9 @@
       } catch (_) {
         return null;
       } finally {
+        if (seq === lState.seq) {
+          lState.inFlight = false;
+        }
         if (seq === lState.seq && clearGen === lState.clearGen && !lState.paused && isSessionStillValid(epoch)) {
           scheduleNext();
         }
@@ -242,6 +246,7 @@
 
     function stopPolling() {
       lState.seq += 1;
+      lState.inFlight = false;
       clearTimer();
     }
 
@@ -513,7 +518,7 @@
       exportLogs,
       render,
       reset,
-      hasActiveTimer: () => lState.timer !== null,
+      hasActiveTimer: () => lState.timer !== null || Boolean(lState.inFlight),
     };
   }
 

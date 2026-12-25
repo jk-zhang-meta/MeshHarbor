@@ -656,13 +656,19 @@ async function syncNow() {
 async function persistProfiles(nextActiveId: string, nextProfiles: VpnCustomSubscriptionProfile[]) {
   actionError.value = null
   actionNotice.value = null
+  if (!vpnStore.userMatrixLoaded) {
+    actionError.value = trOr(
+      'mh.vpn.subs.notHydrated',
+      'Subscription profiles have not finished loading yet. Refresh and try again.',
+      '订阅列表尚未加载完成，请先刷新后重试。',
+    )
+    return
+  }
   try {
     await vpnStore.saveCustomSubscriptions(props.tenantId, {
       active_subscription_id: nextActiveId,
       custom_subscriptions: nextProfiles,
-      ...(vpnStore.subscriptionProfilesRevision > 0
-        ? { expected_revision: vpnStore.subscriptionProfilesRevision }
-        : {}),
+      expected_revision: vpnStore.subscriptionProfilesRevision,
     })
     emit('synced')
   } catch (err) {

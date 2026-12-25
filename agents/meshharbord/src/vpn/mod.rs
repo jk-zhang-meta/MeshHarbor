@@ -1033,6 +1033,10 @@ mod runtime {
         smart_bridge: Option<(String, SmartExitBridgeHandle)>,
         /// Active managed custom Mihomo child process (`Edition: itachi-tls-fallback`).
         mihomo: Option<Arc<mihomo_api::MihomoRuntimeHandle>>,
+        /// Non-None ONLY when `mihomo` was warmed in transient loopback standby by a latency
+        /// probe while persisted gateway config was OFF; carries `(preview_config_rev, profile_fp)`
+        /// so subscription/override/config changes never reuse stale standby credentials or groups.
+        standby_probe_fingerprint: Option<String>,
         mihomo_core_gen: u64,
         applied_profile_id: Option<String>,
         cached_live_groups: Option<(u64, Option<String>, serde_json::Value)>,
@@ -1371,6 +1375,9 @@ mod runtime {
         /// Serializes `local_profile_doc_save` read-validate-commit/rollback transactions so
         /// overlapping saves can never clobber each other's snapshot rollback.
         profile_doc_save_lock: tokio::sync::Mutex<()>,
+        /// Serializes on-demand Mihomo standby warmup when latency probes are triggered
+        /// while the core is stopped.
+        probe_warmup_lock: tokio::sync::Mutex<()>,
         /// Non-blocking OS system-proxy controller executing all `networksetup`/`reg.exe`/`gsettings`
         /// work inside `tokio::task::spawn_blocking` strictly outside `self.state`.
         sys_proxy_ctrl: sys_proxy::AsyncSystemProxyController,
@@ -1546,6 +1553,7 @@ mod runtime {
                 subscriptions: tokio::sync::Mutex::new(subscriptions_resolver),
                 sub_sync_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 profile_doc_save_lock: tokio::sync::Mutex::new(()),
+                probe_warmup_lock: tokio::sync::Mutex::new(()),
                 sys_proxy_ctrl,
                 sys_proxy_guard_tx,
                 sys_proxy_guard_task: std::sync::Mutex::new(None),
@@ -1603,6 +1611,7 @@ mod runtime {
                     firewall_installed: false,
                     smart_bridge: None,
                     mihomo: None,
+                    standby_probe_fingerprint: None,
                     mihomo_core_gen: 0,
                     applied_profile_id: None,
                     cached_live_groups: None,
@@ -2058,6 +2067,7 @@ mod runtime {
                 }
                 st.active_core_binary_sha256 = None;
                 st.applied_profile_id = None;
+                st.standby_probe_fingerprint = None;
                 st.cached_live_groups = None;
                 st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
                 st.groups_revision = st.groups_revision.wrapping_add(1);
@@ -2099,6 +2109,7 @@ mod runtime {
                 }
                 st.active_core_binary_sha256 = None;
                 st.applied_profile_id = None;
+                st.standby_probe_fingerprint = None;
                 st.cached_live_groups = None;
                 st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
                 st.groups_revision = st.groups_revision.wrapping_add(1);
@@ -2535,6 +2546,7 @@ mod runtime {
                 }
                 st.active_core_binary_sha256 = None;
                 st.applied_profile_id = None;
+                st.standby_probe_fingerprint = None;
                 st.cached_live_groups = None;
                 st.mihomo_core_gen = st.mihomo_core_gen.wrapping_add(1);
                 st.groups_revision = st.groups_revision.wrapping_add(1);
@@ -6578,10 +6590,20 @@ mod runtime {
         /// `PATCH /configs` directly with ZERO full config regeneration or reload!
         pub async fn local_set_mode(&self, raw_mode: &str) -> Result<LocalVpnModeResult> {
             let norm = normalize_route_mode_strict(raw_mode)?;
-            let (mihomo_opt, is_running) = {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let (mihomo_opt, is_running, pending_tx_id) = {
                 let st = self.state.lock().await;
-                (st.mihomo.clone(), st.running)
+                (
+                    st.mihomo.clone(),
+                    st.running,
+                    st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
+                )
             };
+            if let Some(tx_id) = pending_tx_id {
+                bail!(
+                    "pending router rollback transaction #{tx_id} must be confirmed or rolled back before changing route mode"
+                );
+            }
 
             let applied = if let Some(mihomo) = mihomo_opt {
                 if let Some(reason) = mihomo.try_check_exited() {
@@ -6641,10 +6663,21 @@ mod runtime {
             group: &str,
             member: &str,
         ) -> Result<(String, bool)> {
-            let (mihomo_opt, live_groups, is_running) = {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let (mihomo_opt, live_groups, is_running, pending_tx_id) = {
                 let st = self.state.lock().await;
-                (st.mihomo.clone(), st.mihomo_group_order.clone(), st.running)
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_group_order.clone(),
+                    st.running,
+                    st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
+                )
             };
+            if let Some(tx_id) = pending_tx_id {
+                bail!(
+                    "pending router rollback transaction #{tx_id} must be confirmed or rolled back before changing proxy selections"
+                );
+            }
             let (effective_member, applied) = if let Some(mihomo) = mihomo_opt {
                 if let Some(reason) = mihomo.try_check_exited() {
                     self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
@@ -6677,6 +6710,12 @@ mod runtime {
                     .iter()
                     .find(|g| g.name == group)
                     .ok_or_else(|| anyhow!("unknown policy group `{group}`"))?;
+                if !target_group.kind.eq_ignore_ascii_case("select") {
+                    bail!(
+                        "policy group `{group}` ({}) is managed automatically and cannot be manually selected",
+                        target_group.kind
+                    );
+                }
                 let matched_member = target_group
                     .proxies
                     .iter()
@@ -6747,8 +6786,209 @@ mod runtime {
             Ok(self.local_status_with_heavy(false).await)
         }
 
+        /// Ensure a live Mihomo runtime is available for subscription-driven latency
+        /// probes. When Mihomo is already running this is a lock-free fast path. When
+        /// stopped with an active subscription, safely warms Mihomo in local loopback
+        /// standby (`proxy` mixed-port, `system_proxy = false`, `keep_core_running = true`)
+        async fn current_standby_probe_fingerprint(&self) -> String {
+            let rev = self
+                .preview_config_rev
+                .load(std::sync::atomic::Ordering::Acquire);
+            let sub_fp = self
+                .subscriptions
+                .lock()
+                .await
+                .active_profile_fingerprint(subscriptions::now_unix_ms());
+            format!("{rev}:{sub_fp}")
+        }
+
+        /// Ensure Mihomo is available for local subscription latency probes (`VpnProbeGroup`
+        /// / `VpnProbe`). When the user has an active subscription while VPN is OFF, warms
+        /// Mihomo strictly in transient loopback standby (`gateway_mode = "proxy"`,
+        /// `system_proxy = false`, `allow_lan = false`) without mutating persisted config,
+        /// without touching OS proxy or TUN state, without defeating crash recovery for an
+        /// enabled gateway, and NEVER falling back to mismatched legacy MHVF1 topology names.
+        async fn ensure_mihomo_for_probe(
+            &self,
+        ) -> Result<Option<(Arc<super::mihomo_api::MihomoRuntimeHandle>, Vec<String>)>> {
+            let expected_standby_fp = self.current_standby_probe_fingerprint().await;
+            let (mihomo_opt, live_groups, fast_cfg_stopped, standby_fp) = {
+                let st = self.state.lock().await;
+                let stopped = !st.cfg.enabled
+                    || st.cfg.gateway_mode.trim().is_empty()
+                    || st.cfg.gateway_mode.eq_ignore_ascii_case("off");
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_group_order.clone(),
+                    stopped,
+                    st.standby_probe_fingerprint.clone(),
+                )
+            };
+            if let Some(mihomo) = mihomo_opt {
+                let standby_stale = fast_cfg_stopped
+                    && standby_fp
+                        .as_deref()
+                        .is_some_and(|fp| fp != expected_standby_fp.as_str());
+                if !standby_stale {
+                    if let Some(reason) = mihomo.try_check_exited() {
+                        self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
+                            .await;
+                        bail!("{reason}");
+                    }
+                    return Ok(Some((mihomo, live_groups)));
+                }
+            }
+
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                bail!("VPN daemon is shutting down");
+            }
+
+            let _warmup_guard = self.probe_warmup_lock.lock().await;
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+
+            // Recheck shutdown AFTER acquiring both async locks so a queued probe can NEVER
+            // respawn Mihomo after explicit daemon shutdown teardown!
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                bail!("VPN daemon is shutting down");
+            }
+
+            let expected_standby_fp = self.current_standby_probe_fingerprint().await;
+            let (
+                cur_mihomo,
+                cur_groups,
+                cur_standby_fp,
+                orig_cfg,
+                topo_opt,
+                cached_tpl,
+                pending_tx_id,
+            ) = {
+                let st = self.state.lock().await;
+                let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_group_order.clone(),
+                    st.standby_probe_fingerprint.clone(),
+                    st.cfg.clone(),
+                    st.topology.clone(),
+                    tpl,
+                    st.rollback_watchdog.as_ref().map(RouterRollbackWatchdog::tx_id),
+                )
+            };
+            let orig_was_stopped = !orig_cfg.enabled
+                || orig_cfg.gateway_mode.trim().is_empty()
+                || orig_cfg.gateway_mode.eq_ignore_ascii_case("off");
+
+            if let Some(mihomo) = cur_mihomo {
+                let standby_stale = orig_was_stopped
+                    && cur_standby_fp
+                        .as_deref()
+                        .is_some_and(|fp| fp != expected_standby_fp.as_str());
+                if !standby_stale {
+                    if let Some(reason) = mihomo.try_check_exited() {
+                        self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
+                            .await;
+                        bail!("{reason}");
+                    }
+                    return Ok(Some((mihomo, cur_groups)));
+                }
+                // Transient standby Mihomo holds stale subscription/override state: tear it
+                // down cleanly before re-evaluating preview availability and warming fresh.
+                self.stop_mihomo_and_bridge().await;
+            }
+
+            if let Some(tx_id) = pending_tx_id {
+                bail!(
+                    "pending router rollback transaction #{tx_id} must be confirmed or rolled back before probing latency"
+                );
+            }
+
+            // Check subscription preview BEFORE checking `!orig_was_stopped`: enabled Rust
+            // fallback gateways running without Mihomo (`OfflinePreview::Legacy`) MUST still
+            // fall through to `Ok(None)` so legacy MHVF1 latency probes keep working!
+            match self.compile_offline_subscription_preview().await {
+                OfflinePreview::Legacy => return Ok(None),
+                OfflinePreview::Unavailable => {
+                    bail!(
+                        "Active VPN subscription is unavailable; refresh subscription before testing latency"
+                    );
+                }
+                OfflinePreview::Ready { .. } => {}
+            }
+
+            // NEVER start a loopback-only standby proxy when an enabled subscription gateway
+            // (TUN / router / proxy) has lost Mihomo — doing so would mask missing traffic
+            // interception and clear pending crash recovery!
+            if !orig_was_stopped {
+                bail!(
+                    "VPN core is recovering for active {} gateway; retry latency test in a moment",
+                    orig_cfg.gateway_mode
+                );
+            }
+
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                bail!("VPN daemon is shutting down");
+            }
+
+            // Warm Mihomo strictly in transient local loopback standby WITHOUT mutating
+            // persisted `st.cfg`, `config.toml`, `last_known_good`, OS system proxy, or TUN!
+            let mut standby_cfg = orig_cfg.clone();
+            standby_cfg.enabled = true;
+            standby_cfg.gateway_mode = "proxy".to_string();
+            standby_cfg.system_proxy = false;
+            standby_cfg.allow_lan = false;
+
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let started = self
+                .try_reconcile_mihomo_locked(
+                    epoch,
+                    &standby_cfg,
+                    topo_opt.as_ref(),
+                    cached_tpl.as_ref(),
+                )
+                .await?;
+            if !started {
+                bail!("Mihomo runtime unavailable for subscription latency testing");
+            }
+
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                self.stop_mihomo_and_bridge().await;
+                bail!("VPN daemon is shutting down");
+            }
+
+            let (post_mihomo, post_groups, last_err) = {
+                let mut st = self.state.lock().await;
+                // Keep `LocalVpnStatus.running == false` (`Standby`) so probing from OFF
+                // never falsely advertises VPN as turned on or mutates user settings!
+                st.running = false;
+                st.listen_addr = None;
+                st.standby_probe_fingerprint = Some(expected_standby_fp);
+                (
+                    st.mihomo.clone(),
+                    st.mihomo_group_order.clone(),
+                    st.last_error.clone(),
+                )
+            };
+            if let Some(mihomo) = post_mihomo {
+                if let Some(reason) = mihomo.try_check_exited() {
+                    self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
+                        .await;
+                    bail!("{reason}");
+                }
+                Ok(Some((mihomo, post_groups)))
+            } else {
+                bail!(
+                    "VPN core could not start for latency testing: {}",
+                    last_err.as_deref().unwrap_or("Mihomo runtime unavailable")
+                )
+            }
+        }
+
         /// Batch group delay probe via single Mihomo `GET /group/{group}/delay` call
-        /// with graceful fallback when Mihomo is stopped.
+        /// with automatic local standby warmup for active subscriptions and legacy
+        /// engine fallback only when running without a subscription.
         pub async fn local_probe_group(
             &self,
             group: &str,
@@ -6761,15 +7001,9 @@ mod runtime {
                 group.trim()
             };
             let effective_timeout_ms = timeout_ms.unwrap_or(5_000).clamp(500, 15_000);
-            let mihomo_opt = self.state.lock().await.mihomo.clone();
             let mut delays = BTreeMap::new();
 
-            if let Some(mihomo) = mihomo_opt {
-                if let Some(reason) = mihomo.try_check_exited() {
-                    self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
-                        .await;
-                    bail!("{reason}");
-                }
+            if let Some((mihomo, _live_groups)) = self.ensure_mihomo_for_probe().await? {
                 match mihomo
                     .probe_group_members_with_url(group_name, url, effective_timeout_ms)
                     .await
@@ -7050,6 +7284,11 @@ mod runtime {
                 };
             }
             self.stop_mihomo_and_bridge().await;
+            {
+                let mut st = self.state.lock().await;
+                st.running = false;
+                st.listen_addr = None;
+            }
             let epoch = self
                 .lifecycle_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -7080,7 +7319,10 @@ mod runtime {
                     }
                 }
                 Err(err) => {
+                    let _ = self.disable_system_proxy_async().await;
                     let mut st = self.state.lock().await;
+                    st.running = false;
+                    st.listen_addr = None;
                     st.apply_state = "failed".to_string();
                     st.apply_error = Some(err.to_string());
                     st.last_error = Some(err.to_string());
@@ -7135,20 +7377,12 @@ mod runtime {
             };
             let proxy_target = proxy.map(str::trim).filter(|s| !s.is_empty());
             let effective_timeout_ms = timeout_ms.unwrap_or(5_000).clamp(500, 15_000);
-            // Clone `mihomo` handle and immediately drop the state mutex so 8-10+ concurrent
-            // single-proxy probes execute fully in parallel.
-            let (mihomo_opt, live_groups) = {
-                let st = self.state.lock().await;
-                (st.mihomo.clone(), st.mihomo_group_order.clone())
-            };
+            // Resolve (or safely warm in standby) Mihomo and drop any locks immediately so
+            // 8-10+ concurrent single-proxy probes execute fully in parallel.
+            let mihomo_ctx = self.ensure_mihomo_for_probe().await?;
 
             if let Some(target) = proxy_target {
-                if let Some(mihomo) = mihomo_opt {
-                    if let Some(reason) = mihomo.try_check_exited() {
-                        self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
-                            .await;
-                        bail!("{reason}");
-                    }
+                if let Some((mihomo, live_groups)) = mihomo_ctx {
                     let outer_timeout = Duration::from_millis(effective_timeout_ms as u64 + 3_000);
                     let rtt_ms = match tokio::time::timeout(
                         outer_timeout,
@@ -7220,12 +7454,7 @@ mod runtime {
                 });
             }
 
-            if let Some(mihomo) = mihomo_opt {
-                if let Some(reason) = mihomo.try_check_exited() {
-                    self.handle_unexpected_mihomo_exit(&mihomo, reason.clone(), true)
-                        .await;
-                    bail!("{reason}");
-                }
+            if let Some((mihomo, _live_groups)) = mihomo_ctx {
                 let rows = match tokio::time::timeout(
                     Duration::from_secs(15),
                     mihomo.probe_group_members_with_url(group_name, url, effective_timeout_ms),
@@ -7443,11 +7672,22 @@ mod runtime {
 
         async fn reconcile_if_running_after_subscription_change(&self) -> Result<()> {
             let _reconcile_guard = self.reconcile_lock.lock().await;
-            let should_reconcile = {
+            let (should_reconcile, has_standby_mihomo) = {
                 let st = self.state.lock().await;
-                st.cfg.enabled && st.cfg.gateway_mode != "off"
+                let active_cfg = st.cfg.enabled
+                    && !st.cfg.gateway_mode.trim().is_empty()
+                    && !st.cfg.gateway_mode.eq_ignore_ascii_case("off");
+                (
+                    active_cfg,
+                    !active_cfg && st.mihomo.is_some() && st.standby_probe_fingerprint.is_some(),
+                )
             };
             if !should_reconcile {
+                if has_standby_mihomo {
+                    // Tear down transient standby Mihomo immediately so stale subscription
+                    // credentials/groups never remain live after switch/refresh/revocation!
+                    self.stop_mihomo_and_bridge().await;
+                }
                 return Ok(());
             }
             let epoch = self
@@ -7696,10 +7936,10 @@ mod runtime {
                     expected,
                 )
                 .await?;
-                self.subscriptions
-                    .lock()
-                    .await
-                    .apply_server_payload(updated, subscriptions::now_unix_ms());
+                let mut sub = self.subscriptions.lock().await;
+                sub.apply_server_payload(updated, subscriptions::now_unix_ms());
+                // Explicit user activation must override passive local-YAML preservation!
+                let _ = sub.select_local_active_id(&target);
             } else {
                 self.subscriptions
                     .lock()
@@ -8834,6 +9074,9 @@ mod runtime {
 
             // 1. Check OFF / disabled FIRST before downloading templates or compiling VpnEngine!
             if !cfg_snap.enabled || cfg_snap.gateway_mode == "off" {
+                // Restore OS system proxy BEFORE tearing down local listeners so desktop apps
+                // never stall pointing at a closed proxy port!
+                let _ = self.disable_system_proxy_async().await;
                 self.stop_mihomo_and_bridge().await;
                 self.engine.stop_local_proxy().await;
                 self.engine.stop_local_dns().await;
@@ -8844,7 +9087,6 @@ mod runtime {
                 }
                 self.engine.stop().await;
                 self.engine.purge_idle_state();
-                let _ = self.disable_system_proxy_async().await;
                 let mut st = self.state.lock().await;
                 st.running = false;
                 st.listen_addr = None;
@@ -8855,6 +9097,12 @@ mod runtime {
                     st.cached_templates.shrink_to_fit();
                 }
                 return Ok(());
+            }
+
+            // Real non-OFF gateway reconcile supersedes any prior probe standby marker.
+            {
+                let mut st = self.state.lock().await;
+                st.standby_probe_fingerprint = None;
             }
 
             // P1-2: Validate BOTH memory and disk cached templates against any staged expected
@@ -11646,6 +11894,7 @@ mod runtime {
                 tenant_id: "tid1".into(),
                 user_id: "uid1".into(),
                 is_admin: true,
+                can_manage_admin: None,
                 allow_direct_exit: true,
                 exits: vec![VpnTopologyNode {
                     node_id: "exit-hk-1".into(),

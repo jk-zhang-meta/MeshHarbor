@@ -1274,6 +1274,12 @@
         "adminUploaded": "模板「{id}」已发布（#{sha}）。",
         "adminSelectToEdit": "编辑"
       },
+      "adminGrant": {
+        "title": "管理 VPN 组织配置需要配对浏览器",
+        "body": "管理 VPN 节点、中转策略、账号权限与矩阵订阅需要已配对浏览器或受信任管理设备的管理授权。",
+        "pairBtn": "配对当前浏览器",
+        "recheckBtn": "重新检查权限"
+      },
       "settings": {
         "adminSectionTitle": "VPN 组织管理",
         "groupRouting": "分流与安全保护",

@@ -24,7 +24,9 @@
   const SYNC_EXPAND_TILE_BUDGET = 60;
   const CHUNK_TILE_BUDGET = 36;
   const CHUNK_TIME_BUDGET_MS = 6;
-  const MAX_HEADER_DOTS = 24;
+  const MAX_HEADER_DOTS = 16;
+  const SYNC_HEADER_DOTS_SHELLS = 12;
+  const CHUNK_DOT_SHELLS_BUDGET = 12;
 
   function nowMs() {
     if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
@@ -86,6 +88,9 @@
     // Chunked materialization state
     const pendingQueue = [];
     const pendingSet = new Set();
+    const pendingDotsQueue = [];
+    const pendingDotsSet = new Set();
+    let chevronSvgTemplate = null;
     let frameHandle = null;
     let frameHandleKind = null; // 'raf' | 'timeout'
     let intersectionObserver = null;
@@ -136,6 +141,8 @@
       }
       pendingQueue.length = 0;
       pendingSet.clear();
+      pendingDotsQueue.length = 0;
+      pendingDotsSet.clear();
       observerGeneration += 1;
       if (intersectionObserver && typeof intersectionObserver.disconnect === 'function') {
         try {
@@ -450,17 +457,36 @@
       const chevEl = document.createElement('span');
       chevEl.className = 'clash-group-chevron';
       chevEl.setAttribute('aria-hidden', 'true');
-      const chevSvg = createSvgEl('svg', {
-        viewBox: '0 0 12 12',
-        width: '12',
-        height: '12',
-        fill: 'none',
-        stroke: 'currentColor',
-        'stroke-width': '1.8',
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
-      });
-      chevSvg.appendChild(createSvgEl('path', { d: 'M3 4.5l3 3 3-3' }));
+      let chevSvg = null;
+      if (!chevronSvgTemplate) {
+        const tpl = createSvgEl('svg', {
+          viewBox: '0 0 12 12',
+          width: '12',
+          height: '12',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '1.8',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        });
+        tpl.appendChild(createSvgEl('path', { d: 'M3 4.5l3 3 3-3' }));
+        chevronSvgTemplate = tpl;
+      }
+      if (chevronSvgTemplate && typeof chevronSvgTemplate.cloneNode === 'function') {
+        chevSvg = chevronSvgTemplate.cloneNode(true);
+      } else {
+        chevSvg = createSvgEl('svg', {
+          viewBox: '0 0 12 12',
+          width: '12',
+          height: '12',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '1.8',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        });
+        chevSvg.appendChild(createSvgEl('path', { d: 'M3 4.5l3 3 3-3' }));
+      }
       chevEl.appendChild(chevSvg);
 
       right.append(quotaFullEl, headerRttEl, locateBtn, probeBtn, chevEl);
@@ -573,8 +599,9 @@
       } else if (isPreset) {
         meta.append(kEl);
       } else {
-        const delay = Object.prototype.hasOwnProperty.call(ctx.delayMap, opt)
-          ? ctx.delayMap[opt]
+        const liveDelays = (ctx && typeof ctx.getDelayMap === 'function' ? ctx.getDelayMap() : ctx.delayMap) || Object.create(null);
+        const delay = Object.prototype.hasOwnProperty.call(liveDelays, opt)
+          ? liveDelays[opt]
           : DELAY_UNTESTED;
         pillEl = document.createElement('span');
         pillEl.dataset.vpnNodePing = opt;
@@ -690,7 +717,9 @@
         }
       }
 
-      // Capped status dots strip (<= 24 dots) so 500-node groups never build 500 offscreen dots!
+      // Capped status dots strip (<= 16 dots); materialize immediately for visible top shells
+      // and open shells, and defer offscreen collapsed shells to the RAF slice so clicking
+      // Proxies with 50+ groups stays instantaneous in macOS WKWebView!
       const previewOpts = opts.length > MAX_HEADER_DOTS ? opts.slice(0, MAX_HEADER_DOTS) : opts;
       if (opts.length > MAX_HEADER_DOTS && g.selected && !previewOpts.includes(g.selected) && opts.includes(g.selected)) {
         previewOpts[previewOpts.length - 1] = g.selected;
@@ -698,40 +727,13 @@
       const dotsKey = (showChain ? '1:' : '0:') + g.selected + ':' + previewOpts.join('\x1d');
       shell.dotStripEl.hidden = previewOpts.length === 0;
       shell.dotStripEl.className = 'clash-group-dots' + (showChain ? '' : ' is-left');
+      shell.pendingDotsSpec = { previewOpts, dotsKey, gName: g.name, selected: g.selected };
       if (shell.renderedDotsKey !== dotsKey) {
-        unregisterShellDots(shell);
-        shell.dotMap.clear();
-        shell.dotStripEl.replaceChildren();
-        const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
-        for (const opt of previewOpts) {
-          const exitMeta = ctx.exitMetaByOpt.get(opt) || null;
-          const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
-          const isOffline = Boolean(exitMeta && exitMeta.online === false);
-          const isPreset = isPresetProxyName(opt);
-          const isSelected = g.selected === opt;
-          const delay = !isPreset && Object.prototype.hasOwnProperty.call(ctx.delayMap, opt)
-            ? ctx.delayMap[opt]
-            : DELAY_UNTESTED;
-          const dot = document.createElement('span');
-          dot.dataset.vpnDotNode = opt;
-          applyDelayToDotEl(dot, opt, delay, ctx.timeoutMs, { isSelected, hardExhausted, isOffline, isPreset });
-          shell.dotMap.set(opt, { dotEl: dot, isSelected, hardExhausted, isOffline, isPreset });
-          if (!isPreset) {
-            registerDotForShell(shell, opt, {
-              groupName: g.name,
-              opt,
-              dotEl: dot,
-              isSelected,
-              hardExhausted,
-              isOffline,
-              isPreset: false,
-            });
-          }
-          if (frag) frag.appendChild(dot);
-          else shell.dotStripEl.appendChild(dot);
+        if (isOpen || groupIdx < SYNC_HEADER_DOTS_SHELLS) {
+          renderShellPreviewDots(shell, ctx);
+        } else {
+          enqueueShellDots(shell);
         }
-        if (frag) shell.dotStripEl.appendChild(frag);
-        shell.renderedDotsKey = dotsKey;
       }
 
       groupHeaderRttRegistry.set(g.name, {
@@ -820,6 +822,52 @@
       );
     }
 
+    function renderShellPreviewDots(shell, ctx) {
+      const spec = shell.pendingDotsSpec;
+      if (!spec || shell.renderedDotsKey === spec.dotsKey) return;
+      const { previewOpts, dotsKey, gName, selected } = spec;
+      const liveDelays = (ctx && typeof ctx.getDelayMap === 'function' ? ctx.getDelayMap() : ctx.delayMap) || Object.create(null);
+      unregisterShellDots(shell);
+      shell.dotMap.clear();
+      shell.dotStripEl.replaceChildren();
+      const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+      for (const opt of previewOpts) {
+        const exitMeta = ctx.exitMetaByOpt.get(opt) || null;
+        const hardExhausted = Boolean(exitMeta && exitMeta.schedule_hint && exitMeta.schedule_hint.hard_exhausted === true);
+        const isOffline = Boolean(exitMeta && exitMeta.online === false);
+        const isPreset = isPresetProxyName(opt);
+        const isSelected = selected === opt;
+        const delay = !isPreset && Object.prototype.hasOwnProperty.call(liveDelays, opt)
+          ? liveDelays[opt]
+          : DELAY_UNTESTED;
+        const dot = document.createElement('span');
+        dot.dataset.vpnDotNode = opt;
+        applyDelayToDotEl(dot, opt, delay, ctx.timeoutMs, { isSelected, hardExhausted, isOffline, isPreset });
+        shell.dotMap.set(opt, { dotEl: dot, isSelected, hardExhausted, isOffline, isPreset });
+        if (!isPreset) {
+          registerDotForShell(shell, opt, {
+            groupName: gName,
+            opt,
+            dotEl: dot,
+            isSelected,
+            hardExhausted,
+            isOffline,
+            isPreset: false,
+          });
+        }
+        if (frag) frag.appendChild(dot);
+        else shell.dotStripEl.appendChild(dot);
+      }
+      if (frag) shell.dotStripEl.appendChild(frag);
+      shell.renderedDotsKey = dotsKey;
+    }
+
+    function enqueueShellDots(shell) {
+      if (pendingDotsSet.has(shell.name)) return;
+      pendingDotsSet.add(shell.name);
+      pendingDotsQueue.push(shell.name);
+    }
+
     function enqueueShellForMaterialization(shell) {
       if (pendingSet.has(shell.name)) return;
       pendingSet.add(shell.name);
@@ -835,7 +883,7 @@
     }
 
     function drainPendingQueue() {
-      if (!lastCtx || !pendingQueue.length) return;
+      if (!lastCtx || (!pendingQueue.length && !pendingDotsQueue.length)) return;
       stats.chunkSlicesExecuted += 1;
       const sliceStart = nowMs();
       let tilesBuilt = 0;
@@ -866,7 +914,18 @@
         }
       }
 
-      if (pendingQueue.length > 0) {
+      let dotsRendered = 0;
+      while (pendingDotsQueue.length > 0 && dotsRendered < CHUNK_DOT_SHELLS_BUDGET) {
+        if ((tilesBuilt > 0 || dotsRendered > 0) && nowMs() - sliceStart >= CHUNK_TIME_BUDGET_MS) break;
+        const gName = pendingDotsQueue.shift();
+        pendingDotsSet.delete(gName);
+        const shell = groupShells.get(gName);
+        if (!shell || !shell.pendingDotsSpec) continue;
+        renderShellPreviewDots(shell, lastCtx);
+        dotsRendered += 1;
+      }
+
+      if (pendingQueue.length > 0 || pendingDotsQueue.length > 0) {
         scheduleSlice(drainPendingQueue);
       }
     }
@@ -1075,7 +1134,7 @@
 
       currentGroupOrder = preparedGroups.map((p) => p.g.name);
 
-      if (pendingQueue.length > 0) {
+      if (pendingQueue.length > 0 || pendingDotsQueue.length > 0) {
         scheduleSlice(drainPendingQueue);
       }
     }
@@ -1182,7 +1241,7 @@
       recordDelayPatch,
       reset,
       getStats,
-      hasPendingWork: () => frameHandle !== null || pendingQueue.length > 0,
+      hasPendingWork: () => frameHandle !== null || pendingQueue.length > 0 || pendingDotsQueue.length > 0,
       getShell: (name) => groupShells.get(name) || null,
     };
   }

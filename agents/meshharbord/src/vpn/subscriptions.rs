@@ -3380,6 +3380,15 @@ impl SubscriptionResolver {
         payload: ServerVpnSubscriptionsPayload,
         now_ms: i64,
     ) {
+        // Capture previously selected ID BEFORE applying server payload so a user's
+        // locally imported YAML profile selection is preserved across periodic refreshes!
+        let prev_active_id = self.index.active_subscription_id.clone();
+        let prev_active_was_local = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .any(|m| (m.is_local || m.url.trim().is_empty()) && m.id == prev_active_id);
+
         self.index.revision = payload.revision;
         self.index.prefs_revision = payload.prefs_revision;
         self.index.active_subscription_id = normalize_active_id(Some(&payload.active_subscription_id));
@@ -3420,10 +3429,6 @@ impl SubscriptionResolver {
             .filter(|m| m.is_local || m.url.trim().is_empty())
             .cloned()
             .collect();
-        let prev_active_was_local = preserved_local
-            .iter()
-            .any(|m| m.id == self.index.active_subscription_id);
-        let prev_active_id = self.index.active_subscription_id.clone();
 
         // 2. Reconcile `custom_subscriptions` list, preserving local sync metadata for unchanged URLs
         //    and immediately purging removed custom subscriptions from memory & disk!
@@ -4480,5 +4485,45 @@ rules:
         assert_eq!(resolver.view().active_subscription_id, "ext-1");
 
         srv.abort();
+    }
+
+    #[test]
+    fn apply_server_payload_preserves_selected_local_yaml_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut resolver = SubscriptionResolver::new(
+            "https://example.invalid".into(),
+            "tok".into(),
+            "t1",
+            tmp.path().join("vpn-subs-local"),
+        );
+        resolver.index.custom_subscriptions.push(CustomSubscriptionMeta {
+            id: "local-corp".into(),
+            name: "Local Corp".into(),
+            url: String::new(),
+            enabled: true,
+            update_interval_hours: DEFAULT_UPDATE_INTERVAL_HOURS,
+            updated_at_ms: 1,
+            last_synced_ms: Some(1),
+            last_error: None,
+            userinfo: None,
+            is_local: true,
+        });
+        resolver.index.active_subscription_id = "local-corp".into();
+
+        resolver.apply_server_payload(
+            ServerVpnSubscriptionsPayload {
+                revision: 2,
+                prefs_revision: 1,
+                active_subscription_id: "auto".into(),
+                auto_profile: None,
+                custom_subscriptions: vec![],
+            },
+            1000,
+        );
+        assert_eq!(
+            resolver.active_subscription_id(),
+            "local-corp",
+            "Passive server refresh must preserve locally selected YAML profile"
+        );
     }
 }

@@ -13547,6 +13547,7 @@ mod ice_zone_gate_tests {
                     tenant_id: tenant.to_hex(),
                     user_id: owner.to_hex(),
                     is_admin: false,
+                    can_manage_admin: None,
                     allow_direct_exit: true,
                     exits: vec![],
                     entries: vec![],

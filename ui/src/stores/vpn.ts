@@ -252,6 +252,7 @@ export const useVpnStore = defineStore('vpn', () => {
 
   // 2D Matrix, Permission Groups, Subscriptions & Clash Verge External Profiles
   const userMatrix = shallowRef<VpnUserMatrixResponse | null>(null)
+  const userMatrixLoaded = ref(false)
   const activeSubscriptionProfileId = ref<string>('auto')
   const customSubscriptions = shallowRef<VpnCustomSubscriptionProfile[]>([])
   const subscriptionProfilesRevision = ref<number>(0)
@@ -303,6 +304,7 @@ export const useVpnStore = defineStore('vpn', () => {
   const savingDeviceExitScopeId = ref<string | null>(null)
   const probingGatewayId = ref<string | null>(null)
   const error = ref<string | null>(null)
+  const adminGrantDenied = ref(false)
 
   let tenantEpoch = 0
   let topologySeq = 0
@@ -321,8 +323,15 @@ export const useVpnStore = defineStore('vpn', () => {
   >()
   const appliedTemplateSeqByKey = new Map<string, number>()
   const inFlightProbesByGateway = new Map<string, number>()
+  const gatewayFetchSeqById = new Map<string, number>()
 
   const isAdmin = computed(() => topology.value?.is_admin === true)
+  const canManageAdmin = computed(
+    () =>
+      isAdmin.value &&
+      topology.value?.can_manage_admin !== false &&
+      !adminGrantDenied.value,
+  )
   const exits = computed<VpnTopologyPayload['exits']>((prev) => {
     const next = topology.value?.exits ?? EMPTY_NODES
     return prev && isStructurallyEqual(prev, next) ? prev : next
@@ -788,6 +797,17 @@ export const useVpnStore = defineStore('vpn', () => {
     return status === 404 || status === 405 || status === 501
   }
 
+  function isManagementGrantError(err: unknown): boolean {
+    const status = (err as { status?: number } | null)?.status
+    if (status !== 403) return false
+    const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase()
+    return (
+      msg.includes('management grant') ||
+      msg.includes('paired browser') ||
+      msg.includes('approved device')
+    )
+  }
+
   function clearAdminState() {
     adminSeq += 1
     adminMatrixSeq += 1
@@ -832,10 +852,12 @@ export const useVpnStore = defineStore('vpn', () => {
     inFlightTemplateFetches.clear()
     appliedTemplateSeqByKey.clear()
     inFlightProbesByGateway.clear()
+    gatewayFetchSeqById.clear()
     activeTenantId.value = null
     topology.value = null
     profile.value = null
     userMatrix.value = null
+    userMatrixLoaded.value = false
     activeSubscriptionProfileId.value = 'auto'
     customSubscriptions.value = []
     subscriptionProfilesRevision.value = 0
@@ -879,6 +901,7 @@ export const useVpnStore = defineStore('vpn', () => {
     savingDeviceExitScopeId.value = null
     probingGatewayId.value = null
     error.value = null
+    adminGrantDenied.value = false
     loadingTopology.value = false
     loadingAdmin.value = false
   }
@@ -921,6 +944,12 @@ export const useVpnStore = defineStore('vpn', () => {
         profile.value = nextProfile
       }
       if (!payload.is_admin) {
+        adminGrantDenied.value = false
+        clearAdminState()
+      } else if (payload.can_manage_admin === true) {
+        adminGrantDenied.value = false
+      } else if (payload.can_manage_admin === false) {
+        adminGrantDenied.value = true
         clearAdminState()
       }
       if (Array.isArray(payload.available_templates) && payload.available_templates.length > 0) {
@@ -1064,6 +1093,11 @@ export const useVpnStore = defineStore('vpn', () => {
       return saved
     } catch (err) {
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
+        if (isManagementGrantError(err)) {
+          adminGrantDenied.value = true
+          clearAdminState()
+          throw err
+        }
         error.value = err instanceof Error ? err.message : String(err)
       }
       throw err
@@ -1106,11 +1140,18 @@ export const useVpnStore = defineStore('vpn', () => {
     }
   }
 
-  async function fetchAdminData(tenantId: string): Promise<void> {
+  async function fetchAdminData(
+    tenantId: string,
+    opts: { allowLegacyRecheck?: boolean } = {},
+  ): Promise<void> {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     if (!isActiveTenantEpoch(tenantId, epoch)) return
-    if (!isAdmin.value) {
+    const legacyRecheck =
+      Boolean(opts.allowLegacyRecheck) &&
+      isAdmin.value &&
+      topology.value?.can_manage_admin === undefined
+    if (!isAdmin.value || (!canManageAdmin.value && !legacyRecheck)) {
       clearAdminState()
       return
     }
@@ -1123,17 +1164,29 @@ export const useVpnStore = defineStore('vpn', () => {
         vpnApi.listAdminGrants(tenantId),
         vpnApi.listTransitPolicies(tenantId),
       ])
-      if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch) || !isAdmin.value) {
-        if (!isAdmin.value && isActiveTenantEpoch(tenantId, epoch)) {
+      if (
+        seq !== adminSeq ||
+        !isActiveTenantEpoch(tenantId, epoch) ||
+        !isAdmin.value ||
+        topology.value?.can_manage_admin === false
+      ) {
+        if ((!isAdmin.value || topology.value?.can_manage_admin === false) && isActiveTenantEpoch(tenantId, epoch)) {
           clearAdminState()
         }
         return
       }
+      // Unlock the gate ONLY after admin calls succeed (a network error or 500 keeps it closed).
+      adminGrantDenied.value = false
       adminNodes.value = nodesRes.nodes ?? []
       adminGrants.value = grantsRes.members ?? []
       transitPolicies.value = transitRes.policies ?? []
     } catch (err) {
       if (seq !== adminSeq || !isActiveTenantEpoch(tenantId, epoch) || !isAdmin.value) return
+      if (isManagementGrantError(err)) {
+        adminGrantDenied.value = true
+        clearAdminState()
+        return
+      }
       error.value = err instanceof Error ? err.message : String(err)
       throw err
     } finally {
@@ -1385,6 +1438,8 @@ export const useVpnStore = defineStore('vpn', () => {
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
     const startGen = gatewayMutationGen.value[agentId] ?? 0
+    const fetchSeq = (gatewayFetchSeqById.get(agentId) ?? 0) + 1
+    gatewayFetchSeqById.set(agentId, fetchSeq)
     if (isActive) {
       loadingGatewayId.value = agentId
       error.value = null
@@ -1392,9 +1447,12 @@ export const useVpnStore = defineStore('vpn', () => {
     try {
       const gw = await vpnApi.getGateway(tenantId, agentId)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
-        // P2 #12: Discard stale GET responses if any mutation occurred for this
-        // device after the GET started (never overwrite newer state).
-        if ((gatewayMutationGen.value[agentId] ?? 0) !== startGen) {
+        // P2 #12 + Web #11: Discard stale GET responses if a newer GET or any
+        // mutation occurred for this device after this GET started!
+        if (
+          (gatewayMutationGen.value[agentId] ?? 0) !== startGen ||
+          gatewayFetchSeqById.get(agentId) !== fetchSeq
+        ) {
           return gatewaysById.value[agentId] ?? gw
         }
         if (!isStructurallyEqual(gatewaysById.value[agentId], gw)) {
@@ -1615,6 +1673,7 @@ export const useVpnStore = defineStore('vpn', () => {
         return null
       }
       matrixApiSupported.value = true
+      userMatrixLoaded.value = true
       const profiles = res.profiles
       const activeSubId =
         (profiles?.active_subscription_id ?? 'auto').trim() || 'auto'
@@ -1807,7 +1866,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
-    if (!isActive || (topology.value !== null && !isAdmin.value)) return null
+    if (!isActive || (topology.value !== null && (!isAdmin.value || !canManageAdmin.value))) return null
     const seq = ++adminMatrixSeq
     loadingAdminMatrix.value = true
     if (!opts.silentUnsupported) error.value = null
@@ -1823,6 +1882,11 @@ export const useVpnStore = defineStore('vpn', () => {
       return normalized
     } catch (err) {
       if (seq !== adminMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
+      if (isManagementGrantError(err)) {
+        adminGrantDenied.value = true
+        clearAdminState()
+        return null
+      }
       if (isUnsupportedEndpointError(err)) {
         matrixApiSupported.value = false
         if (opts.silentUnsupported) return null
@@ -1853,7 +1917,7 @@ export const useVpnStore = defineStore('vpn', () => {
       const saved = await vpnApi.saveAdminMatrix(tenantId, payload)
       const normalized = normalizeAdminMatrixPayload(saved ?? {}, {
         ...payload,
-        revision: (payload.revision ?? 0) + 1,
+        revision: (payload.expected_revision ?? payload.revision ?? 0) + 1,
       })
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         adminMatrix.value = normalized
@@ -1878,18 +1942,33 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
-    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    if (!isActive || (topology.value !== null && (!isAdmin.value || !canManageAdmin.value))) return []
     const seq = ++adminGroupsSeq
     loadingAdminGroups.value = true
     if (!opts.silentUnsupported) error.value = null
     try {
       const res = await vpnApi.listAdminGroups(tenantId)
       if (seq !== adminGroupsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
-      const list = Array.isArray(res?.groups) ? res.groups : []
+      const list: VpnPermissionGroup[] = Array.isArray(res?.groups)
+        ? res.groups.map((raw) => {
+            const g = raw as VpnPermissionGroup & { _id?: string; default_reset_day?: number }
+            return {
+              ...g,
+              id: g.id || g._id || '',
+              description: g.description ?? '',
+              default_traffic_reset_day: g.default_traffic_reset_day ?? g.default_reset_day ?? 1,
+            }
+          })
+        : []
       adminGroups.value = list
       return list
     } catch (err) {
       if (seq !== adminGroupsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isManagementGrantError(err)) {
+        adminGrantDenied.value = true
+        clearAdminState()
+        return []
+      }
       if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
       if (!opts.silentUnsupported) {
         error.value = err instanceof Error ? err.message : String(err)
@@ -1985,7 +2064,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
-    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    if (!isActive || (topology.value !== null && (!isAdmin.value || !canManageAdmin.value))) return []
     const seq = ++adminSubscriptionsSeq
     loadingAdminSubscriptions.value = true
     if (!opts.silentUnsupported) error.value = null
@@ -1999,6 +2078,11 @@ export const useVpnStore = defineStore('vpn', () => {
       return list
     } catch (err) {
       if (seq !== adminSubscriptionsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isManagementGrantError(err)) {
+        adminGrantDenied.value = true
+        clearAdminState()
+        return []
+      }
       if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
       if (!opts.silentUnsupported) {
         error.value = err instanceof Error ? err.message : String(err)
@@ -2107,7 +2191,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adoptTenantIfUnset(tenantId)
     const epoch = tenantEpoch
     const isActive = isActiveTenantEpoch(tenantId, epoch)
-    if (!isActive || (topology.value !== null && !isAdmin.value)) return []
+    if (!isActive || (topology.value !== null && (!isAdmin.value || !canManageAdmin.value))) return []
     const seq = ++adminUsageSeq
     loadingAdminUsageSummary.value = true
     if (!opts.silentUnsupported) error.value = null
@@ -2119,6 +2203,11 @@ export const useVpnStore = defineStore('vpn', () => {
       return rows
     } catch (err) {
       if (seq !== adminUsageSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
+      if (isManagementGrantError(err)) {
+        adminGrantDenied.value = true
+        clearAdminState()
+        return []
+      }
       if (isUnsupportedEndpointError(err) && opts.silentUnsupported) return []
       if (!opts.silentUnsupported) {
         error.value = err instanceof Error ? err.message : String(err)
@@ -2136,6 +2225,7 @@ export const useVpnStore = defineStore('vpn', () => {
     topology,
     profile,
     userMatrix,
+    userMatrixLoaded,
     activeSubscriptionProfileId,
     customSubscriptions,
     subscriptionProfilesRevision,
@@ -2179,7 +2269,9 @@ export const useVpnStore = defineStore('vpn', () => {
     savingDeviceExitScopeId,
     probingGatewayId,
     error,
+    adminGrantDenied,
     isAdmin,
+    canManageAdmin,
     exits,
     entries,
     regions,

@@ -108,7 +108,12 @@ window.MeshHarbor = (function () {
     SERVICE_UNAVAILABLE: ['err.serviceUnavailable', 'The device service is unavailable.'],
     SERVICE_BUSY: ['err.serviceBusy', 'The device service is busy. Try again shortly.'],
     NOT_ALLOWED: ['err.notAllowed', 'This action isn’t available here.'],
+    MANAGEMENT_GRANT_REQUIRED: [
+      'err.managementGrantRequired',
+      'This action needs a management grant from an approved device or paired browser.',
+    ],
     ADMIN_REQUIRED: ['err.adminRequired', 'This action requires a device administrator.'],
+    INVALID_INPUT: ['err.invalidInput', 'Please check the entered values and try again.'],
     POLICY_BLOCKED: ['err.policyBlocked', 'Device policy blocks this action.'],
     SERVER_UNREACHABLE: ['err.serverUnreachable', 'Couldn’t reach the server. Try again.'],
     SERVER_TRUST: ['err.serverTrust', 'Couldn’t verify the server.'],
@@ -440,6 +445,17 @@ window.MeshHarbor = (function () {
         ? String(err.message || '').trim()
         : String(err || '').trim();
     const low = raw.toLowerCase();
+    if (
+      low.includes('management grant') ||
+      low.includes('paired browser') ||
+      low.includes('management_grant_required')
+    ) {
+      return t(
+        GUI_ERROR_I18N.MANAGEMENT_GRANT_REQUIRED[0],
+        null,
+        GUI_ERROR_I18N.MANAGEMENT_GRANT_REQUIRED[1],
+      );
+    }
     if (
       low.includes('person-at-the-device') ||
       low.includes('permission denied') ||

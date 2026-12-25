@@ -27,7 +27,7 @@ use meshharbor_db::models::vpn::{
     VpnSubscription, VpnUserGrant,
 };
 use meshharbor_id::{ObjectId, now_ms_truncated};
-use meshharbor_remote_control::models::OverlayNode;
+use meshharbor_remote_control::models::{OverlayNode, VpnNodeRole};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -244,8 +244,15 @@ pub fn reconcile_cells_with_exit_nodes(
 
     for cell in cells.iter_mut() {
         let Some(&node) = exit_node_by_exit_id.get(&cell.exit_id) else {
+            // Live exit node was deleted; stop advertising unreachable cell.
+            cell.enabled = false;
             continue;
         };
+        if !matches!(node.vpn_role, VpnNodeRole::Exit | VpnNodeRole::Both) {
+            // Node was demoted from Exit/Both; do not advertise stale proxy cell.
+            cell.enabled = false;
+            continue;
+        }
         if cell.protocols.iter().any(|p| p == "ss2022") {
             let canonical_psk = node
                 .vpn_node_secret_config
@@ -529,7 +536,11 @@ pub fn render_clash_yaml(sub: &CanonicalSubscription) -> String {
     out.push_str(&format!("    {}:\n", yaml_quote(GROUP_FINAL)));
     out.push_str("      mode: direct-race-proxies\n\n");
 
-    out.push_str("proxies:\n");
+    if sub.nodes.is_empty() {
+        out.push_str("proxies: []\n");
+    } else {
+        out.push_str("proxies:\n");
+    }
     for node in &sub.nodes {
         match &node.protocol {
             CanonicalProxyProtocol::Ss2022 {
@@ -1002,22 +1013,30 @@ pub async fn load_canonical_subscription(
     state: &NetworkState,
     sub: &VpnSubscription,
 ) -> Result<CanonicalSubscription, ApiError> {
-    let (lines, exits, mut cells) = load_tenant_matrix(&state.db, sub.tenant_id).await?;
-    if let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(sub.tenant_id).await {
-        reconcile_cells_with_exit_nodes(&exits, &mut cells, &live_nodes);
+    load_canonical_subscription_scoped(state, sub, None).await
+}
+
+/// Authoritative subscription loader with optional per-device `allowed_exit_node_ids`
+/// scoping so restricted devices/routers only receive proxies targeting permitted exits.
+pub async fn load_canonical_subscription_scoped(
+    state: &NetworkState,
+    sub: &VpnSubscription,
+    allowed_exit_node_ids: Option<&[ObjectId]>,
+) -> Result<CanonicalSubscription, ApiError> {
+    let (lines, mut exits, mut cells) = load_tenant_matrix(&state.db, sub.tenant_id).await?;
+    if let Some(allowed) = allowed_exit_node_ids {
+        let allowed_set: HashSet<ObjectId> = allowed.iter().copied().collect();
+        exits.retain(|e| allowed_set.contains(&e.node_id));
+        let kept_exit_ids: HashSet<ObjectId> = exits.iter().filter_map(|e| e.id).collect();
+        cells.retain(|c| kept_exit_ids.contains(&c.exit_id));
     }
-    let groups = load_tenant_groups(&state.db, sub.tenant_id)
-        .await
-        .unwrap_or_default();
+    let live_nodes = state.vpn.list_live_nodes_for_tenant(sub.tenant_id).await?;
+    reconcile_cells_with_exit_nodes(&exits, &mut cells, &live_nodes);
+    let groups = load_tenant_groups(&state.db, sub.tenant_id).await?;
     let observations = load_tenant_observations(&state.db, sub.tenant_id)
         .await
         .unwrap_or_default();
-    let grant = state
-        .vpn
-        .find_grant(sub.tenant_id, sub.user_id)
-        .await
-        .ok()
-        .flatten();
+    let grant = state.vpn.find_grant(sub.tenant_id, sub.user_id).await?;
 
     let now = now_ms_truncated();
     let now_ms = now_unix_ms() as i64;

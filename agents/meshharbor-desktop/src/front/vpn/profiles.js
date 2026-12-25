@@ -550,6 +550,7 @@
         ? (initialTab === 'preview' ? 'preview' : 'override')
         : (initialTab === 'override' || initialTab === 'preview' ? initialTab : 'raw');
       pState.editor.loading = true;
+      pState.editor.loaded = false;
       pState.editor.saving = false;
       pState.editor.error = null;
       pState.editor.rawYaml = '';
@@ -565,6 +566,9 @@
         pState.editor.compiledPreviewYaml = doc.compiled_preview_yaml;
         pState.editor.editable = isGlobal ? false : doc.editable;
         pState.editor.error = doc.error;
+        // `doc.error` may contain historical feed sync metadata (`last_error`) even when
+        // the document itself loaded cleanly; only IPC/load failures leave `loaded = false`.
+        pState.editor.loaded = Boolean(doc && typeof doc === 'object');
         if (isGlobal && pState.editor.tab === 'raw') {
           pState.editor.tab = 'override';
         } else if (!doc.editable && pState.editor.tab === 'raw' && initialTab !== 'raw') {
@@ -573,6 +577,7 @@
         return true;
       } catch (err) {
         if (seq !== pState.editorSeq || !isSessionStillValid(epoch)) return false;
+        pState.editor.loaded = false;
         pState.editor.error = parseErr(err);
         return false;
       } finally {
@@ -587,6 +592,7 @@
       pState.editorSeq += 1;
       pState.editor.open = false;
       pState.editor.loading = false;
+      pState.editor.loaded = false;
       pState.editor.saving = false;
       pState.editor.error = null;
       renderEditorModal();
@@ -601,44 +607,58 @@
     }
 
     async function saveEditor() {
-      if (!pState.editor.open || pState.editor.saving || pState.editor.loading) return false;
+      if (!pState.editor.open || pState.editor.saving || pState.editor.loading || !pState.editor.loaded) return false;
       const epoch = currentAuthEpoch();
+      const saveSeq = pState.editorSeq;
+      const saveId = pState.editor.profileId;
+      const saveName = pState.editor.profileName;
+      const saveEditable = pState.editor.editable;
       const rawEl = $('vpn-profile-editor-raw');
       const ovrEl = $('vpn-profile-editor-override');
-      if (rawEl && pState.editor.editable) pState.editor.rawYaml = rawEl.value;
+      if (rawEl && saveEditable) pState.editor.rawYaml = rawEl.value;
       if (ovrEl) pState.editor.overrideYaml = ovrEl.value;
+      const submitRaw = saveEditable ? pState.editor.rawYaml : null;
+      const submitOverride = pState.editor.overrideYaml;
 
       pState.editor.saving = true;
       pState.editor.error = null;
       renderEditorModal();
       try {
         const res = await api.profileDocSave({
-          profileId: pState.editor.profileId,
-          rawYaml: pState.editor.editable ? pState.editor.rawYaml : null,
-          overrideYaml: pState.editor.overrideYaml,
+          profileId: saveId,
+          rawYaml: submitRaw,
+          overrideYaml: submitOverride,
         });
         if (!isSessionStillValid(epoch)) return false;
+        if (saveSeq !== pState.editorSeq) {
+          if (res && res.ok && !res.error) {
+            await loadList({ silent: true });
+            if (typeof onProfilesChanged === 'function') void onProfilesChanged();
+          }
+          return false;
+        }
         if (!res.ok || res.error) {
           pState.editor.error = res.error || t('vpn.profiles.editorSaveErr', null, 'Validation failed — profile was not modified.');
           return false;
         }
-        const savedName = pState.editor.profileName;
         closeEditor();
         setNotice(
           res.applied
-            ? t('vpn.profiles.editorSavedApplied', { name: savedName }, 'Saved and applied "' + savedName + '".')
-            : t('vpn.profiles.editorSaved', { name: savedName }, 'Saved profile "' + savedName + '".'),
+            ? t('vpn.profiles.editorSavedApplied', { name: saveName }, 'Saved and applied "' + saveName + '".')
+            : t('vpn.profiles.editorSaved', { name: saveName }, 'Saved profile "' + saveName + '".'),
         );
         await loadList({ silent: true });
         if (typeof onProfilesChanged === 'function') void onProfilesChanged();
         return true;
       } catch (err) {
-        if (!isSessionStillValid(epoch)) return false;
+        if (!isSessionStillValid(epoch) || saveSeq !== pState.editorSeq) return false;
         pState.editor.error = parseErr(err);
         return false;
       } finally {
-        pState.editor.saving = false;
-        if (pState.editor.open) renderEditorModal();
+        if (saveSeq === pState.editorSeq) {
+          pState.editor.saving = false;
+          if (pState.editor.open) renderEditorModal();
+        }
       }
     }
 
@@ -703,7 +723,7 @@
 
       const saveBtn = $('vpn-profile-editor-save');
       if (saveBtn) {
-        saveBtn.disabled = pState.editor.loading || pState.editor.saving;
+        saveBtn.disabled = pState.editor.loading || pState.editor.saving || !pState.editor.loaded;
         saveBtn.textContent = pState.editor.saving
           ? t('vpn.profiles.editorSaving', null, 'Validating & Saving…')
           : t('common.save', null, 'Save');

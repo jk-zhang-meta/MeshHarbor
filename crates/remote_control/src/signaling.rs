@@ -12776,6 +12776,7 @@ mod fr130_wire_tests {
             tenant_id: "t1".into(),
             user_id: "u1".into(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: true,
             exits: vec![VpnTopologyNode {
                 node_id: "n1".into(),

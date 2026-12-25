@@ -2568,6 +2568,7 @@ pub fn build_topology_payload_pure_with_carrier_and_names(
             tenant_id: tenant_id.to_hex(),
             user_id: user_id.to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: false,
             exits: Vec::new(),
             entries: Vec::new(),
@@ -2755,6 +2756,7 @@ pub fn build_topology_payload_pure_with_carrier_and_names(
         tenant_id: tenant_id.to_hex(),
         user_id: user_id.to_hex(),
         is_admin: eff.is_admin,
+        can_manage_admin: None,
         allow_direct_exit: eff.allow_direct_exit,
         exits,
         entries,
@@ -4990,6 +4992,7 @@ async fn build_gateway_config_payload_inner(
                 tenant_id: tenant_id.to_hex(),
                 user_id: cfg.entitlement_user_id.to_hex(),
                 is_admin: false,
+                can_manage_admin: None,
                 allow_direct_exit: false,
                 exits: Vec::new(),
                 entries: Vec::new(),
@@ -8933,6 +8936,7 @@ mod tests {
             tenant_id: ObjectId::new().to_hex(),
             user_id: ObjectId::new().to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: true,
             exits: vec![],
             entries: vec![],
@@ -10262,6 +10266,7 @@ mod tests {
             tenant_id: tid.to_hex(),
             user_id: uid.to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: true,
             exits: vec![
                 mk_exit(hk_1, "HK-01", "HK", "🇭🇰 香港", true),
@@ -10643,6 +10648,7 @@ mod tests {
             tenant_id: tid.to_hex(),
             user_id: uid.to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: true,
             exits: vec![
                 mk_exit(tyo_1, "JP-Tokyo-01", "JP", "🇯🇵 日本"),
@@ -10752,6 +10758,7 @@ mod tests {
             tenant_id: tid.to_hex(),
             user_id: uid.to_hex(),
             is_admin: false,
+            can_manage_admin: None,
             allow_direct_exit: true,
             exits: vec![
                 VpnTopologyNode {
