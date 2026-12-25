@@ -3406,6 +3406,14 @@ pub fn build_node_auth_table_pure_with_carrier(
             transit_relay_ip_set.insert(pub_host.to_string());
         }
     }
+    if target_node.vpn_role.is_exit() && !transit_relay_ip_set.is_empty() {
+        // Local HarborFabric (`fabricd`) delivers forwarded Entry->Exit flows to
+        // this Exit node's SS2022/VLESS-REALITY listeners over loopback (127.0.0.1 / ::1).
+        // Per-user `allowed_entry_ips.is_empty()` still fails closed before checking
+        // `transit_relay_ips`, and external direct connections cannot spoof TCP loopback.
+        transit_relay_ip_set.insert("127.0.0.1".to_string());
+        transit_relay_ip_set.insert("::1".to_string());
+    }
     let transit_relay_ips: Vec<String> = transit_relay_ip_set.into_iter().collect();
 
     let capacity = node_carrier_config(target_node);
@@ -11578,5 +11586,80 @@ mod tests {
             e4.vless_uuid_hex.as_deref(),
             Some("11111111222243338444555555555555")
         );
+    }
+
+    #[test]
+    fn exit_node_auth_table_includes_loopback_transit_relay_ips_for_harborfabric_delivery() {
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let admin = ObjectId::new();
+        let secret = [0x55u8; 32];
+        let now_ms = 1_798_180_000_000u64;
+
+        let mut entry = mk_vpn_node(tid, "po0-gz", "100.65.72.10", VpnNodeRole::Entry, Some("CN"), false);
+        entry.vpn_public_host = Some("81.71.126.162".to_string());
+        let exit = mk_vpn_node(tid, "legend-sg", "100.65.72.20", VpnNodeRole::Exit, Some("SG"), false);
+        let nodes = vec![entry.clone(), exit.clone()];
+
+        let grant = VpnUserGrant {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            allowed_exit_node_ids: vec![exit.id.unwrap()],
+            allowed_entry_node_ids: vec![entry.id.unwrap()],
+            allow_direct_exit: false,
+            credential_rev: 1,
+            speed_limit_mbps: None,
+            traffic_quota_bytes: None,
+            traffic_used_bytes: 0,
+            traffic_reset_day: 1,
+            traffic_period_start_ms: 0,
+            device_limit: None,
+            max_concurrent_flows: None,
+            expires_at_ms: None,
+            suspended: false,
+            updated_by: admin,
+            updated_at: now_ms_truncated(),
+        };
+        let members = [TenantMemberVpnContext {
+            user_id: uid,
+            is_admin: false,
+            grant: Some(grant),
+        }];
+        let table = build_node_auth_table_pure(
+            tid,
+            &exit,
+            1,
+            &secret,
+            now_ms,
+            &members,
+            &nodes,
+            &HashSet::new(),
+        )
+        .expect("exit node auth table must be generated");
+
+        assert!(
+            table.transit_relay_ips.iter().any(|ip| ip == "127.0.0.1"),
+            "exit node must trust local HarborFabric loopback IPv4 delivery: {:?}",
+            table.transit_relay_ips
+        );
+        assert!(
+            table.transit_relay_ips.iter().any(|ip| ip == "::1"),
+            "exit node must trust local HarborFabric loopback IPv6 delivery: {:?}",
+            table.transit_relay_ips
+        );
+        // Entry-only node with no Exit role must NOT include loopback transit IPs
+        let entry_table = build_node_auth_table_pure(
+            tid,
+            &entry,
+            1,
+            &secret,
+            now_ms,
+            &members,
+            &nodes,
+            &HashSet::new(),
+        )
+        .expect("entry node auth table");
+        assert!(!entry_table.transit_relay_ips.iter().any(|ip| ip == "127.0.0.1"));
     }
 }
