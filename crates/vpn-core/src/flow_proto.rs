@@ -1058,6 +1058,20 @@ impl NodeAuthTable {
         &self.quota
     }
 
+    /// Anchor authorization and expiry checks to the central server's UTC timestamp
+    /// using this node's local monotonic clock (`Instant`), preventing wall-clock drift
+    /// from causing premature rejection or overdue flow survival.
+    pub fn sync_server_clock(&self, server_now_ms: i64) {
+        self.quota.sync_server_clock(server_now_ms);
+    }
+
+    /// Effective current UTC Unix timestamp in milliseconds, derived from the
+    /// server-clock monotonic anchor when synced (falling back to local wall clock).
+    #[inline]
+    pub fn effective_now_ms(&self) -> i64 {
+        self.quota.effective_now_ms()
+    }
+
     /// Access the independent Entry + Exit physical [`NodeCarrierMeter`].
     pub fn carrier_meter(&self) -> &Arc<NodeCarrierMeter> {
         &self.carrier
@@ -1396,7 +1410,7 @@ impl NodeAuthTable {
         required_exit_id: Option<&str>,
     ) -> bool {
         let token_hash = hash_user_token(user_token);
-        let now = now_unix_ms();
+        let now = self.effective_now_ms();
         let snap = self.snapshot.load();
         match snap.is_grant_valid(&token_hash, cred_rev, required_exit_id, false, now) {
             Ok(grant) => !grant.allow_direct_exit,
@@ -1586,7 +1600,7 @@ impl NodeAuthTable {
             return Err(MhvfStatus::DialFailed);
         }
         let token_hash = hash_user_token(user_token);
-        let now = now_unix_ms();
+        let now = self.effective_now_ms();
         let snap = self.snapshot.load();
         let grant = snap.is_grant_valid(
             &token_hash,
@@ -1809,7 +1823,7 @@ impl NodeAuthTable {
             false
         };
         let cred_rev = existing.credential_rev;
-        let now = now_unix_ms();
+        let now = self.effective_now_ms();
         let grant = snap.is_grant_valid(
             &token_hash,
             cred_rev,
@@ -1932,7 +1946,7 @@ impl FlowRevokeWatch {
         if self.table.is_carrier_hard_exhausted() {
             return false;
         }
-        let now = now_unix_ms();
+        let now = self.table.effective_now_ms();
         let snap = self.table.snapshot.load();
         let Ok(grant) = snap.is_active_flow_valid(
             &self.token_hash,
@@ -1969,7 +1983,7 @@ impl FlowRevokeWatch {
                 return;
             }
             if let Some(deadline_ms) = self.earliest_expiry_ms() {
-                let now_ms = now_unix_ms();
+                let now_ms = self.table.effective_now_ms();
                 if now_ms >= deadline_ms {
                     return;
                 }
@@ -2567,6 +2581,50 @@ mod tests {
             .expect("idle VLESS flow must wake and cancel at shortened account_expires_at_ms")
             .unwrap();
         assert!(!still_valid);
+    }
+
+    #[tokio::test]
+    async fn idle_flow_expiry_uses_monotonic_server_clock_anchor_despite_wall_clock_skew() {
+        let auth = NodeAuthTable::new();
+        // Simulate server UTC being 25 years behind this host's local wall clock (year 2001 vs 2026):
+        // without monotonic server-clock anchoring, local wall clock would falsely reject immediately!
+        let skewed_server_now = 1_000_000_000_000i64;
+        auth.sync_server_clock(skewed_server_now);
+        let uuid = [0x99u8; 16];
+        let exits: HashSet<String> = ["exit-sg".to_string()].into_iter().collect();
+        auth.upsert_with_raw_token_and_limits(
+            &[0x9Au8; 32],
+            UserVpnGrant {
+                user_id: "skewed-clock-user".into(),
+                allowed_exit_ids: exits,
+                allow_direct_exit: true,
+                credential_rev: 1,
+                expires_at_ms: skewed_server_now + 120,
+                vless_uuid: Some(uuid),
+                hy2_auth_token: None,
+                ss2022_user_psk: None,
+            },
+            UserQuotaLimits {
+                account_expires_at_ms: Some(skewed_server_now + 120),
+                ..Default::default()
+            },
+        );
+        let (_u, mut watch) = auth
+            .authenticate_vless_uuid(&uuid, Some("exit-sg"))
+            .expect("flow must authenticate against monotonic server clock despite 25y wall-clock skew");
+        assert!(watch.is_valid());
+        let permit = auth
+            .quota()
+            .check_and_acquire_flow("skewed-clock-user", None)
+            .expect("quota enforcer must share the same monotonic server clock anchor");
+        assert!(permit.is_flow_allowed());
+        let t0 = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), watch.cancelled())
+            .await
+            .expect("idle flow must cancel automatically ~120ms later on monotonic clock");
+        assert!(t0.elapsed() >= Duration::from_millis(80));
+        assert!(!watch.is_valid());
+        assert!(!permit.is_flow_allowed());
     }
 
     #[tokio::test]

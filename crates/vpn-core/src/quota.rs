@@ -38,6 +38,43 @@ const MAX_PACE_SLEEP_NS: u64 = 1_000_000_000; // 1 s
 
 static PROCESS_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+const UNANCHORED_CLOCK: i64 = i64::MIN;
+
+/// Lock-free monotonic server-clock anchor (`server_utc_ms - PROCESS_EPOCH`).
+/// Once synced from a central server timestamp, `now_ms()` advances purely via
+/// `PROCESS_EPOCH.elapsed()` (immune to local wall-clock drift or NTP jumps).
+struct ServerClock {
+    epoch_base_ms: AtomicI64,
+}
+
+impl ServerClock {
+    fn new() -> Self {
+        Self {
+            epoch_base_ms: AtomicI64::new(UNANCHORED_CLOCK),
+        }
+    }
+
+    #[inline]
+    fn sync(&self, server_now_ms: i64) {
+        if server_now_ms <= 0 {
+            return;
+        }
+        let mono_ms = PROCESS_EPOCH.elapsed().as_millis() as i64;
+        self.epoch_base_ms
+            .store(server_now_ms.saturating_sub(mono_ms), Ordering::Release);
+    }
+
+    #[inline]
+    fn now_ms(&self) -> i64 {
+        let base = self.epoch_base_ms.load(Ordering::Acquire);
+        if base == UNANCHORED_CLOCK {
+            now_unix_ms()
+        } else {
+            base.saturating_add(PROCESS_EPOCH.elapsed().as_millis() as i64)
+        }
+    }
+}
+
 #[inline]
 fn monotonic_nanos() -> u64 {
     PROCESS_EPOCH.elapsed().as_nanos() as u64
@@ -314,11 +351,17 @@ struct UserQuotaState {
     tx_delta_bytes: AtomicU64,
     rx_delta_bytes: AtomicU64,
     devices: Mutex<HashMap<IpAddr, DeviceIpEntry>>,
+    clock: Arc<ServerClock>,
     on_quota_exhausted: QuotaExhaustedHook,
 }
 
 impl UserQuotaState {
-    fn new(user_id: String, limits: &UserQuotaLimits, on_quota_exhausted: QuotaExhaustedHook) -> Self {
+    fn new(
+        user_id: String,
+        limits: &UserQuotaLimits,
+        clock: Arc<ServerClock>,
+        on_quota_exhausted: QuotaExhaustedHook,
+    ) -> Self {
         let st = Self {
             user_id,
             bucket: AtomicTokenBucket::unlimited(),
@@ -335,6 +378,7 @@ impl UserQuotaState {
             tx_delta_bytes: AtomicU64::new(0),
             rx_delta_bytes: AtomicU64::new(0),
             devices: Mutex::new(HashMap::new()),
+            clock,
             on_quota_exhausted,
         };
         st.apply_limits(limits);
@@ -434,7 +478,7 @@ impl UserQuotaState {
             return (0, true, 0, 0);
         }
         let exp = self.account_expires_at_ms.load(Ordering::Acquire);
-        if exp > 0 && now_unix_ms() >= exp {
+        if exp > 0 && self.clock.now_ms() >= exp {
             return (0, true, 0, 0);
         }
         if requested == 0 {
@@ -717,7 +761,9 @@ impl ActiveFlowPermit {
 
     #[inline]
     pub fn is_flow_allowed(&self) -> bool {
-        self.state.check_account_status(now_unix_ms()).is_ok()
+        self.state
+            .check_account_status(self.state.clock.now_ms())
+            .is_ok()
     }
 
     #[inline]
@@ -728,7 +774,11 @@ impl ActiveFlowPermit {
         allow_partial: bool,
     ) -> QuotaReservationGuard {
         if !self.billable {
-            if self.state.check_account_status(now_unix_ms()).is_err() {
+            if self
+                .state
+                .check_account_status(self.state.clock.now_ms())
+                .is_err()
+            {
                 return QuotaReservationGuard::empty(Arc::clone(&self.state), direction, true, false);
             }
             if requested > 0 {
@@ -939,6 +989,7 @@ impl Drop for DeviceRegistrationPermit {
 pub struct AccountQuotaEnforcer {
     users: RwLock<HashMap<String, Arc<UserQuotaState>>>,
     device_window_ns: AtomicU64,
+    clock: Arc<ServerClock>,
     on_quota_exhausted: QuotaExhaustedHook,
 }
 
@@ -951,8 +1002,21 @@ impl AccountQuotaEnforcer {
         Arc::new(Self {
             users: RwLock::new(HashMap::new()),
             device_window_ns: AtomicU64::new(DEFAULT_DEVICE_WINDOW.as_nanos() as u64),
+            clock: Arc::new(ServerClock::new()),
             on_quota_exhausted,
         })
+    }
+
+    /// Anchor expiry checks to the server's UTC timestamp using the local monotonic clock.
+    #[inline]
+    pub fn sync_server_clock(&self, server_now_ms: i64) {
+        self.clock.sync(server_now_ms);
+    }
+
+    /// Effective current UTC Unix timestamp in ms (monotonic server-anchored when synced).
+    #[inline]
+    pub fn effective_now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     /// Override the distinct-IP sliding window duration (primarily for deterministic tests).
@@ -975,6 +1039,7 @@ impl AccountQuotaEnforcer {
             Arc::new(UserQuotaState::new(
                 user_id.to_string(),
                 &UserQuotaLimits::default(),
+                Arc::clone(&self.clock),
                 Arc::clone(&self.on_quota_exhausted),
             ))
         }))
@@ -1000,6 +1065,7 @@ impl AccountQuotaEnforcer {
                         Arc::new(UserQuotaState::new(
                             uid,
                             &limits,
+                            Arc::clone(&self.clock),
                             Arc::clone(&self.on_quota_exhausted),
                         ))
                     });
@@ -1008,7 +1074,7 @@ impl AccountQuotaEnforcer {
                 }
             }
         };
-        st.check_account_status(now_unix_ms()).is_err() || st.has_excess_flows()
+        st.check_account_status(self.clock.now_ms()).is_err() || st.has_excess_flows()
     }
 
     /// Return the configured account expiry timestamp in Unix ms (`Some(ms)` when `> 0`).
@@ -1043,7 +1109,7 @@ impl AccountQuotaEnforcer {
         client_ip: IpAddr,
     ) -> Result<DeviceRegistrationPermit, FlowRejectReason> {
         let st = self.get_or_create_user(user_id);
-        st.check_account_status(now_unix_ms())?;
+        st.check_account_status(self.clock.now_ms())?;
         st.try_acquire_device_slot(client_ip, self.device_window())?;
         Ok(DeviceRegistrationPermit {
             state: st,
@@ -1060,7 +1126,7 @@ impl AccountQuotaEnforcer {
         client_ip: Option<IpAddr>,
     ) -> Result<ActiveFlowPermit, FlowRejectReason> {
         let st = self.get_or_create_user(user_id);
-        st.check_account_status(now_unix_ms())?;
+        st.check_account_status(self.clock.now_ms())?;
 
         // 1. Acquire concurrent flow slot atomically via CAS.
         let max_flows = st.max_concurrent_flows.load(Ordering::Acquire);

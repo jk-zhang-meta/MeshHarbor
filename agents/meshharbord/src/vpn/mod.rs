@@ -2882,6 +2882,23 @@ mod runtime {
                     }
                 }
 
+                // Anchor node auth/expiry checks onto monotonic clock synced to server UTC
+                // BEFORE applying the rev-fenced swap so local wall-clock drift never breaks
+                // `expires_at_ms` cutoffs; also emit a clear warning when wall-clock skew >= 5s
+                // (SS2022 replay window is ±30s).
+                if payload.generated_at_ms > 0 {
+                    let srv_ms = payload.generated_at_ms as i64;
+                    let skew_ms = meshharbor_vpn_core::flow_proto::now_unix_ms()
+                        .saturating_sub(srv_ms);
+                    if skew_ms.abs() >= 5_000 {
+                        tracing::warn!(
+                            node_id = %payload.node_id,
+                            clock_skew_ms = skew_ms,
+                            "vpn: local wall clock skew >= 5s vs central server (check NTP/chrony; SS2022 replay window is ±30s); anchoring expiry checks to monotonic server clock"
+                        );
+                    }
+                    self.auth_table.sync_server_clock(srv_ms);
+                }
                 // Atomic rev-fenced swap with per-account Xboard quotas/speed/device limits
                 // and per-user authorized Entry overlay IPs: wakes all active FlowRevokeWatch listeners immediately!
                 self.auth_table
