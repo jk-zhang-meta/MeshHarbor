@@ -6334,7 +6334,13 @@ mod runtime {
             if let Some((cid, url)) = initial_fetch {
                 let fetched =
                     subscriptions::fetch_external_subscription_feed(&url, allow_local).await?;
-                if let Some(ref raw_yaml) = fetched.raw_yaml {
+                let raw_yaml_opt = fetched.raw_yaml.clone();
+                let committed = self
+                    .subscriptions
+                    .lock()
+                    .await
+                    .commit_custom_fetch_result(&cid, &url, Ok(fetched));
+                if committed && let Some(ref raw_yaml) = raw_yaml_opt {
                     let raw_path = profile_overrides::profile_raw_yaml_path(
                         &self.vpn_data_dir,
                         &tenant_slug,
@@ -6342,10 +6348,6 @@ mod runtime {
                     );
                     let _ = profile_overrides::save_text_file_atomic(&raw_path, raw_yaml);
                 }
-                self.subscriptions
-                    .lock()
-                    .await
-                    .commit_custom_fetch_result(&cid, Ok(fetched));
             }
 
             // Push active selection to central server OUTSIDE subscription mutex (skip for local-only profiles).
