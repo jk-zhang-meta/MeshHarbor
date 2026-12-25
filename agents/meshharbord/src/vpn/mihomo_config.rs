@@ -19,6 +19,11 @@ use meshharbor_vpn_core::templates::{
 use meshharbor_vpn_core::topology::{CANONICAL_REGION_ORDER, VpnTopologySnapshot};
 
 use super::mihomo_core::{DEFAULT_GEOIP_URL, DEFAULT_GEOSITE_URL};
+use super::profile_overrides::{OverrideProxyGroup, ParsedProfileOverride};
+use super::runtime_settings::{
+    AdvancedVpnSettings, DEFAULT_DNS_ENHANCED_MODE, DEFAULT_LOG_LEVEL, DEFAULT_TCP_CONCURRENT,
+    DEFAULT_TUN_MTU, DEFAULT_TUN_STRICT_ROUTE, DEFAULT_UNIFIED_DELAY, MAX_TUN_MTU, MIN_TUN_MTU,
+};
 use super::subscriptions::{
     NormalizedProxyNode, NormalizedProxyProtocol, ResolvedSubscriptionProfile,
 };
@@ -504,10 +509,10 @@ struct RenderedGroup {
     name: String,
     kind: &'static str,
     proxies: Vec<String>,
-    url: Option<&'static str>,
+    url: Option<String>,
     interval: Option<u32>,
     tolerance: Option<u32>,
-    strategy: Option<&'static str>,
+    strategy: Option<String>,
     lazy: bool,
 }
 
@@ -1005,11 +1010,23 @@ pub fn preflight_validate_rendered_mihomo_yaml(
 /// Enforces: `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
 /// mandatory mesh/control-plane bypasses & terminal `MATCH` rule.
 pub fn compile_candidate(input: &MihomoConfigInput<'_>) -> Result<MihomoRenderedConfig, String> {
+    compile_candidate_with_options(input, None, None)
+}
+
+/// [`compile_candidate`] with optional persisted advanced tuning settings and
+/// per-profile declarative overrides (`prepend/append` proxies, groups, rules).
+///
+/// Strictly enforces `verify_tls_fallback_invariant()` AFTER all overrides are composed.
+pub fn compile_candidate_with_options(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    profile_override: Option<&ParsedProfileOverride>,
+) -> Result<MihomoRenderedConfig, String> {
     let preset_trim = input.template_preset.trim();
     let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
         || preset_trim.eq_ignore_ascii_case("minimal")
         || preset_trim.eq_ignore_ascii_case("single"));
-    let rendered = render_mihomo_config(input);
+    let rendered = render_mihomo_config_with_options(input, tuning, profile_override);
     preflight_validate_rendered_mihomo_yaml(&rendered, smart_routing_enabled)?;
     Ok(rendered)
 }
@@ -1407,7 +1424,37 @@ fn resolve_rule_target<'a>(
 }
 
 /// Render a complete, self-consistent Mihomo (`itachi-tls-fallback`) `config.yaml`.
+fn convert_override_group(g: &OverrideProxyGroup) -> RenderedGroup {
+    let needs_url = matches!(g.kind, "url-test" | "fallback" | "load-balance");
+    RenderedGroup {
+        name: g.name.clone(),
+        kind: g.kind,
+        proxies: g.proxies.clone(),
+        url: g
+            .url
+            .clone()
+            .or_else(|| needs_url.then(|| DEFAULT_TEST_URL.to_string())),
+        interval: g.interval.or_else(|| needs_url.then_some(300)),
+        tolerance: g
+            .tolerance
+            .or_else(|| (g.kind == "url-test").then_some(50)),
+        strategy: g
+            .strategy
+            .clone()
+            .or_else(|| (g.kind == "load-balance").then(|| "consistent-hashing".to_string())),
+        lazy: g.lazy,
+    }
+}
+
 pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConfig {
+    render_mihomo_config_with_options(input, None, None)
+}
+
+pub fn render_mihomo_config_with_options(
+    input: &MihomoConfigInput<'_>,
+    tuning: Option<&AdvancedVpnSettings>,
+    profile_override: Option<&ParsedProfileOverride>,
+) -> MihomoRenderedConfig {
     let preset_trim = input.template_preset.trim();
     let is_single_mode = preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
         || preset_trim.eq_ignore_ascii_case("minimal")
@@ -1420,7 +1467,46 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         input.listen_port
     };
 
-    let (proxies, uses_legacy_bridge) = build_proxies(input.subscription_profile, input.topology);
+    let (base_proxies, uses_legacy_bridge) =
+        build_proxies(input.subscription_profile, input.topology);
+    let mut proxies: Vec<RenderedProxy> = Vec::with_capacity(
+        base_proxies.len()
+            + profile_override
+                .map(|o| o.prepend_proxies.len() + o.append_proxies.len())
+                .unwrap_or(0),
+    );
+    let mut used_proxy_names: HashSet<String> = HashSet::new();
+    if let Some(ov) = profile_override {
+        for node in &ov.prepend_proxies {
+            if let Some(rp) = build_native_proxy(node, &mut used_proxy_names) {
+                proxies.push(rp);
+            }
+        }
+    }
+    for mut p in base_proxies {
+        if used_proxy_names.insert(p.name.clone()) {
+            proxies.push(p);
+        } else {
+            let mut idx = 2usize;
+            loop {
+                let candidate = format!("{} #{idx}", p.name);
+                if used_proxy_names.insert(candidate.clone()) {
+                    p.name = candidate;
+                    proxies.push(p);
+                    break;
+                }
+                idx += 1;
+            }
+        }
+    }
+    if let Some(ov) = profile_override {
+        for node in &ov.append_proxies {
+            if let Some(rp) = build_native_proxy(node, &mut used_proxy_names) {
+                proxies.push(rp);
+            }
+        }
+    }
+
     let proxy_names_vec: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
     let proxy_names_set: HashSet<String> = proxy_names_vec.iter().cloned().collect();
     let exits_or_direct: Vec<String> = if proxy_names_vec.is_empty() {
@@ -1456,7 +1542,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                         name: gname.to_string(),
                         kind: "url-test",
                         proxies: members,
-                        url: Some(DEFAULT_TEST_URL),
+                        url: Some(DEFAULT_TEST_URL.to_string()),
                         interval: Some(300),
                         tolerance: Some(50),
                         strategy: None,
@@ -1513,7 +1599,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             name: GROUP_AUTO_SELECT.to_string(),
             kind: "url-test",
             proxies: exits_or_direct.clone(),
-            url: Some(DEFAULT_TEST_URL),
+            url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: Some(50),
             strategy: None,
@@ -1584,7 +1670,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                     name: canonical_name.to_string(),
                     kind: "url-test",
                     proxies: members.clone(),
-                    url: Some(DEFAULT_TEST_URL),
+                    url: Some(DEFAULT_TEST_URL.to_string()),
                     interval: Some(300),
                     tolerance: Some(50),
                     strategy: None,
@@ -1598,7 +1684,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                     name: rname.clone(),
                     kind: "url-test",
                     proxies: members.clone(),
-                    url: Some(DEFAULT_TEST_URL),
+                    url: Some(DEFAULT_TEST_URL.to_string()),
                     interval: Some(300),
                     tolerance: Some(50),
                     strategy: None,
@@ -1631,7 +1717,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                             name: cname.clone(),
                             kind: "url-test",
                             proxies: members.clone(),
-                            url: Some(DEFAULT_TEST_URL),
+                            url: Some(DEFAULT_TEST_URL.to_string()),
                             interval: Some(300),
                             tolerance: Some(50),
                             strategy: None,
@@ -1697,7 +1783,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             name: GROUP_AUTO_SELECT.to_string(),
             kind: "url-test",
             proxies: exits_or_direct.clone(),
-            url: Some(DEFAULT_TEST_URL),
+            url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: Some(50),
             strategy: None,
@@ -1707,7 +1793,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             name: GROUP_FAILOVER.to_string(),
             kind: "fallback",
             proxies: exits_or_direct.clone(),
-            url: Some(DEFAULT_TEST_URL),
+            url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: None,
             strategy: None,
@@ -1717,10 +1803,10 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             name: GROUP_LOAD_BALANCE.to_string(),
             kind: "load-balance",
             proxies: exits_or_direct.clone(),
-            url: Some(DEFAULT_TEST_URL),
+            url: Some(DEFAULT_TEST_URL.to_string()),
             interval: Some(300),
             tolerance: None,
-            strategy: Some("consistent-hashing"),
+            strategy: Some("consistent-hashing".to_string()),
             lazy: true,
         });
 
@@ -1930,6 +2016,29 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         });
     }
 
+    // Compose per-profile declarative proxy-groups overrides (prepend / append),
+    // deduplicating names and enforcing acyclic/valid member references.
+    if let Some(ov) = profile_override {
+        if !ov.prepend_proxy_groups.is_empty() {
+            let mut prepended: Vec<RenderedGroup> = ov
+                .prepend_proxy_groups
+                .iter()
+                .map(convert_override_group)
+                .collect();
+            let prep_names: HashSet<String> = prepended.iter().map(|g| g.name.clone()).collect();
+            groups.retain(|g| !prep_names.contains(&g.name));
+            prepended.extend(groups);
+            groups = prepended;
+        }
+        for og in &ov.append_proxy_groups {
+            if let Some(existing) = groups.iter_mut().find(|g| g.name == og.name) {
+                *existing = convert_override_group(og);
+            } else {
+                groups.push(convert_override_group(og));
+            }
+        }
+    }
+
     enforce_acyclic_valid_groups(&mut groups, &proxy_names_set);
 
     let group_names_vec: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
@@ -2031,12 +2140,53 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             }
         }
     }
+    if let Some(ov) = profile_override {
+        for node in ov.prepend_proxies.iter().chain(ov.append_proxies.iter()) {
+            let h = node.server.trim();
+            if h.is_empty() || h.eq_ignore_ascii_case("itachi.fans") || h.ends_with(".itachi.fans")
+            {
+                continue;
+            }
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                    IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                }
+            } else {
+                push_rule(format!("DOMAIN,{h},DIRECT"));
+            }
+        }
+    }
 
-    // User custom rules (highest precedence after safety bypasses).
-    // Capture the first custom terminal rule (`MATCH` / normalized `FINAL`) so it
-    // replaces the default catch-all `MATCH` instead of being silently dropped.
+    // Per-profile override prepend-rules (immediately after mandatory safety bypasses).
     let mut custom_match_rule: Option<String> = None;
     let mut saw_match = false;
+    if let Some(ov) = profile_override {
+        for raw in &ov.prepend_rules {
+            for translated in translate_rule_for_mihomo(
+                raw,
+                &valid_targets,
+                &available_providers,
+                GROUP_NODE_SELECT,
+                input.adblock_enabled,
+                input.cn_bypass,
+                is_single_mode,
+                true,
+            ) {
+                if translated.starts_with("MATCH,") {
+                    if custom_match_rule.is_none() {
+                        custom_match_rule = Some(translated);
+                    }
+                    continue;
+                }
+                push_rule(translated);
+            }
+        }
+    }
+
+    // User custom rules (highest precedence after safety bypasses and profile prepend-rules).
+    // Capture the first custom terminal rule (`MATCH` / normalized `FINAL`) so it
+    // replaces the default catch-all `MATCH` instead of being silently dropped.
     for raw in input.custom_rules {
         for translated in translate_rule_for_mihomo(
             raw,
@@ -2058,7 +2208,33 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         }
     }
     let terminal_match_rule =
-        custom_match_rule.unwrap_or_else(|| format!("MATCH,{final_target}"));
+        custom_match_rule.clone().unwrap_or_else(|| format!("MATCH,{final_target}"));
+
+    let push_override_append_rules =
+        |push_rule: &mut dyn FnMut(String), custom_match_rule: &mut Option<String>| {
+            if let Some(ov) = profile_override {
+                for raw in &ov.append_rules {
+                    for translated in translate_rule_for_mihomo(
+                        raw,
+                        &valid_targets,
+                        &available_providers,
+                        GROUP_NODE_SELECT,
+                        input.adblock_enabled,
+                        input.cn_bypass,
+                        is_single_mode,
+                        true,
+                    ) {
+                        if translated.starts_with("MATCH,") {
+                            if custom_match_rule.is_none() {
+                                *custom_match_rule = Some(translated);
+                            }
+                            continue;
+                        }
+                        push_rule(translated);
+                    }
+                }
+            }
+        };
 
     if is_single_mode {
         push_rule("GEOSITE,private,DIRECT".to_string());
@@ -2071,7 +2247,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             push_rule("GEOSITE,cn,DIRECT".to_string());
             push_rule("GEOIP,CN,DIRECT,no-resolve".to_string());
         }
-        push_rule(terminal_match_rule.clone());
+        push_override_append_rules(&mut push_rule, &mut custom_match_rule);
+        let term = custom_match_rule
+            .clone()
+            .unwrap_or_else(|| terminal_match_rule.clone());
+        push_rule(term);
         saw_match = true;
     } else if let Some(tpl) = input.template {
         if available_providers.contains("lancidr") {
@@ -2092,7 +2272,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                 false,
             ) {
                 if translated.starts_with("MATCH,") {
-                    push_rule(terminal_match_rule.clone());
+                    push_override_append_rules(&mut push_rule, &mut custom_match_rule);
+                    let term = custom_match_rule
+                        .clone()
+                        .unwrap_or_else(|| terminal_match_rule.clone());
+                    push_rule(term);
                     saw_match = true;
                     break;
                 }
@@ -2116,7 +2300,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
                 false,
             ) {
                 if translated.starts_with("MATCH,") {
-                    push_rule(terminal_match_rule.clone());
+                    push_override_append_rules(&mut push_rule, &mut custom_match_rule);
+                    let term = custom_match_rule
+                        .clone()
+                        .unwrap_or_else(|| terminal_match_rule.clone());
+                    push_rule(term);
                     saw_match = true;
                     break;
                 }
@@ -2125,8 +2313,36 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         }
     }
     if !saw_match {
-        push_rule(terminal_match_rule);
+        push_override_append_rules(&mut push_rule, &mut custom_match_rule);
+        let term = custom_match_rule.unwrap_or(terminal_match_rule);
+        push_rule(term);
     }
+
+    // Resolve effective advanced runtime tuning values with safe defaults.
+    let unified_delay = tuning.map(|t| t.unified_delay).unwrap_or(DEFAULT_UNIFIED_DELAY);
+    let tcp_concurrent = tuning
+        .map(|t| t.tcp_concurrent)
+        .unwrap_or(DEFAULT_TCP_CONCURRENT);
+    let log_level = tuning
+        .map(|t| t.log_level.as_str())
+        .filter(|s| matches!(*s, "debug" | "info" | "warning" | "error" | "silent"))
+        .unwrap_or(DEFAULT_LOG_LEVEL);
+    let dns_enhanced_mode = tuning
+        .map(|t| t.dns_enhanced_mode.as_str())
+        .filter(|s| matches!(*s, "fake-ip" | "redir-host"))
+        .unwrap_or(DEFAULT_DNS_ENHANCED_MODE);
+    let is_fake_ip = dns_enhanced_mode == "fake-ip";
+    let tun_stack_effective = tuning
+        .map(|t| t.tun_stack.as_str())
+        .filter(|s| matches!(*s, "system" | "gvisor" | "mixed"))
+        .unwrap_or_else(|| tun_stack_for_gateway_mode(input.gateway_mode));
+    let tun_strict_route = tuning
+        .map(|t| t.tun_strict_route)
+        .unwrap_or(DEFAULT_TUN_STRICT_ROUTE);
+    let tun_mtu = tuning
+        .map(|t| t.tun_mtu)
+        .filter(|m| (MIN_TUN_MTU..=MAX_TUN_MTU).contains(m))
+        .unwrap_or(DEFAULT_TUN_MTU);
 
     // ─────────────────────── Emit YAML ───────────────────────
     let mut yaml = String::with_capacity(16 * 1024);
@@ -2156,9 +2372,9 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
     ));
     yaml.push_str(&format!("mode: {mode}\n"));
     yaml.push_str(&format!("ipv6: {ipv6}\n"));
-    yaml.push_str("unified-delay: true\n");
-    yaml.push_str("tcp-concurrent: true\n");
-    yaml.push_str("log-level: warning\n");
+    yaml.push_str(&format!("unified-delay: {unified_delay}\n"));
+    yaml.push_str(&format!("tcp-concurrent: {tcp_concurrent}\n"));
+    yaml.push_str(&format!("log-level: {log_level}\n"));
     yaml.push_str("geodata-mode: true\n");
     yaml.push_str("geox-url:\n");
     yaml.push_str(&format!("  geoip: {}\n", yaml_str(DEFAULT_GEOIP_URL)));
@@ -2168,7 +2384,9 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         yaml_str(&format!("127.0.0.1:{}", input.ctrl_port))
     ));
     yaml.push_str(&format!("secret: {}\n", yaml_str(input.ctrl_secret)));
-    yaml.push_str("profile:\n  store-selected: true\n  store-fake-ip: true\n");
+    yaml.push_str(&format!(
+        "profile:\n  store-selected: true\n  store-fake-ip: {is_fake_ip}\n"
+    ));
 
     // TUN section ONLY when gateway_mode == "tun".
     if input.gateway_mode.eq_ignore_ascii_case("tun") {
@@ -2177,10 +2395,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             input.subscription_profile,
             input.extra_exclude_ips,
         );
-        let tun_stack = tun_stack_for_gateway_mode(input.gateway_mode);
         yaml.push_str("tun:\n");
         yaml.push_str("  enable: true\n");
-        yaml.push_str(&format!("  stack: {tun_stack}\n"));
+        yaml.push_str(&format!("  stack: {tun_stack_effective}\n"));
+        yaml.push_str(&format!("  strict-route: {tun_strict_route}\n"));
+        yaml.push_str(&format!("  mtu: {tun_mtu}\n"));
         yaml.push_str("  auto-route: true\n");
         yaml.push_str("  auto-detect-interface: true\n");
         yaml.push_str("  dns-hijack:\n");
@@ -2192,7 +2411,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         }
     }
 
-    // DNS section (Fake-IP with MeshHarbor control-plane / internal filters).
+    // DNS section (Fake-IP or Redir-Host with MeshHarbor control-plane / internal filters).
     let fake_ip_filters = build_fake_ip_filters(input.topology, input.subscription_profile);
     yaml.push_str("dns:\n");
     yaml.push_str("  enable: true\n");
@@ -2203,8 +2422,10 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         ));
     }
     yaml.push_str(&format!("  ipv6: {ipv6}\n"));
-    yaml.push_str("  enhanced-mode: fake-ip\n");
-    yaml.push_str("  fake-ip-range: 198.18.0.1/16\n");
+    yaml.push_str(&format!("  enhanced-mode: {dns_enhanced_mode}\n"));
+    if is_fake_ip {
+        yaml.push_str("  fake-ip-range: 198.18.0.1/16\n");
+    }
     yaml.push_str("  default-nameserver:\n");
     yaml.push_str("    - 223.5.5.5\n");
     yaml.push_str("    - 119.29.29.29\n");
@@ -2223,9 +2444,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
     yaml.push_str("    ipcidr:\n");
     yaml.push_str("      - 240.0.0.0/4\n");
     yaml.push_str("      - 0.0.0.0/32\n");
-    yaml.push_str("  fake-ip-filter:\n");
-    for pat in fake_ip_filters {
-        yaml.push_str(&format!("    - {}\n", yaml_str(&pat)));
+    if is_fake_ip {
+        yaml.push_str("  fake-ip-filter:\n");
+        for pat in fake_ip_filters {
+            yaml.push_str(&format!("    - {}\n", yaml_str(&pat)));
+        }
     }
 
     // `tls-fallback` strictly in Smart Groups mode (only on `🐟 漏网之鱼`).
@@ -2257,7 +2480,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
     for g in &groups {
         yaml.push_str(&format!("  - name: {}\n", yaml_str(&g.name)));
         yaml.push_str(&format!("    type: {}\n", g.kind));
-        if let Some(url) = g.url {
+        if let Some(ref url) = g.url {
             yaml.push_str(&format!("    url: {}\n", yaml_str(url)));
         }
         if let Some(interval) = g.interval {
@@ -2266,7 +2489,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         if let Some(tol) = g.tolerance {
             yaml.push_str(&format!("    tolerance: {tol}\n"));
         }
-        if let Some(strat) = g.strategy {
+        if let Some(ref strat) = g.strategy {
             yaml.push_str(&format!("    strategy: {strat}\n"));
         }
         if g.lazy {
@@ -3838,5 +4061,101 @@ tls-fallback:
         assert!(tf_section.contains("direct-race-proxies"));
         assert!(!tf_section.contains("OpenAI · ChatGPT"));
         assert!(!tf_section.contains(GROUP_DOMESTIC));
+    }
+
+    #[test]
+    fn compiles_all_advanced_settings_and_profile_overrides_while_preserving_tls_fallback_invariant() {
+        let topo = sample_topo();
+        let tuning = AdvancedVpnSettings {
+            system_proxy_bypass: vec!["*.corp.internal".into()],
+            tun_stack: "gvisor".into(),
+            tun_strict_route: false,
+            tun_mtu: 1420,
+            dns_enhanced_mode: "redir-host".into(),
+            unified_delay: false,
+            tcp_concurrent: false,
+            log_level: "debug".into(),
+            keep_core_running: true,
+        };
+        let ov_yaml = r#"
+tls-fallback:
+  enable: true
+  profiles:
+    "OpenAI · ChatGPT":
+      mode: direct-race-proxies
+prepend-proxies:
+  - name: "Override-JP"
+    type: ss
+    server: 198.51.100.77
+    port: 8388
+    cipher: aes-256-gcm
+    password: override-pass
+prepend-proxy-groups:
+  - name: "Override-Corp"
+    type: select
+    proxies:
+      - "Override-JP"
+      - "DIRECT"
+prepend-rules:
+  - "DOMAIN-SUFFIX,corp.example.com,Override-Corp"
+append-rules:
+  - "DOMAIN,extra-tail.example.com,DIRECT"
+"#;
+        let parsed_ov = super::super::profile_overrides::parse_profile_override_yaml(ov_yaml).unwrap();
+        assert!(parsed_ov.warnings.iter().any(|w| w.contains("OpenAI · ChatGPT")));
+
+        let rendered = compile_candidate_with_options(
+            &MihomoConfigInput {
+                gateway_mode: "tun",
+                route_mode: "rule",
+                listen_port: 7890,
+                redir_port: DEFAULT_REDIR_PORT,
+                tproxy_port: DEFAULT_TPROXY_PORT,
+                dns_port: 1053,
+                routing_mark: None,
+                allow_lan: false,
+                ipv6_policy: "prefer_ipv4",
+                cn_bypass: true,
+                adblock_enabled: false,
+                template_preset: "xboard",
+                custom_rules: &[],
+                topology: Some(&topo),
+                subscription_profile: None,
+                template: None,
+                bridge_port: 41234,
+                bridge_secret: "secret-bridge",
+                ctrl_port: 49090,
+                ctrl_secret: "secret-ctrl",
+                extra_exclude_ips: &[],
+            },
+            Some(&tuning),
+            Some(&parsed_ov),
+        )
+        .expect("compile_candidate_with_options must succeed");
+
+        assert!(rendered.yaml.contains("unified-delay: false\n"));
+        assert!(rendered.yaml.contains("tcp-concurrent: false\n"));
+        assert!(rendered.yaml.contains("log-level: debug\n"));
+        assert!(rendered.yaml.contains("stack: gvisor\n"));
+        assert!(rendered.yaml.contains("strict-route: false\n"));
+        assert!(rendered.yaml.contains("mtu: 1420\n"));
+        assert!(rendered.yaml.contains("enhanced-mode: redir-host\n"));
+        assert!(rendered.yaml.contains("store-fake-ip: false\n"));
+        assert!(!rendered.yaml.contains("fake-ip-range:"));
+        assert!(rendered.proxy_names.contains(&"Override-JP".to_string()));
+        assert!(rendered.group_names.contains(&"Override-Corp".to_string()));
+        assert!(rendered
+            .effective_rules
+            .iter()
+            .any(|r| r == "DOMAIN-SUFFIX,corp.example.com,Override-Corp"));
+        assert!(rendered
+            .effective_rules
+            .iter()
+            .any(|r| r == "DOMAIN,extra-tail.example.com,DIRECT"));
+        assert_eq!(
+            rendered.effective_rules.last().map(String::as_str),
+            Some("MATCH,🐟 漏网之鱼")
+        );
+        verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
     }
 }

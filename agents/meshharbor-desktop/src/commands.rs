@@ -10707,6 +10707,460 @@ pub async fn cmd_vpn_refresh_rule_provider(
     res
 }
 
+fn vpn_subscription_interval_hours(secs: Option<u64>) -> u32 {
+    match secs {
+        None => 12,
+        Some(0) => 0,
+        Some(s) => s.div_ceil(3600).clamp(1, u32::MAX as u64) as u32,
+    }
+}
+
+fn normalize_vpn_optional_id(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn normalize_vpn_log_level_filter(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all"))
+            .then(|| trimmed.to_ascii_lowercase())
+    })
+}
+
+fn resolve_upserted_profile_id(
+    requested_id: Option<&str>,
+    name: &str,
+    url: &str,
+    view: &localapi::LocalVpnSubscriptionsView,
+) -> Option<String> {
+    if let Some(id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    let trimmed_name = name.trim();
+    view.custom_subscriptions
+        .iter()
+        .find(|m| m.url == url && m.name.trim() == trimmed_name)
+        .or_else(|| view.custom_subscriptions.iter().find(|m| m.url == url))
+        .or_else(|| view.custom_subscriptions.last())
+        .map(|m| m.id.clone())
+}
+
+/// Response payload for `cmd_vpn_logs_clear`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VpnLogsClearResp {
+    pub ok: bool,
+}
+
+/// Smart Mesh VPN — list assigned and custom subscription profiles via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_subscriptions_list() -> Result<localapi::LocalVpnSubscriptionsView, String> {
+    const SURFACE: &str = "vpn_subscriptions_list";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let view = c.vpn_subscriptions_list().await?;
+            Ok(Ok(view))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — sync assigned and custom subscriptions (or one profile) via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_subscription_sync(
+    profile_id: Option<String>,
+) -> Result<localapi::LocalVpnSubscriptionsView, String> {
+    const SURFACE: &str = "vpn_subscription_sync";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let clean_id = normalize_vpn_optional_id(profile_id);
+    crate::localapi_pool::with_client(|c| {
+        let clean_id = clean_id.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let view = c.vpn_subscription_sync(clean_id).await?;
+            Ok(Ok(view))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — switch the active subscription profile (`auto` or a custom profile ID).
+#[tauri::command]
+pub async fn cmd_vpn_subscription_select(
+    profile_id: String,
+) -> Result<localapi::LocalVpnSubscriptionsView, String> {
+    const SURFACE: &str = "vpn_subscription_select";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let profile_id = profile_id.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let view = c.vpn_subscription_select(profile_id).await?;
+            Ok(Ok(view))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — create or update a remote URL or local YAML subscription profile
+/// (and optional per-profile `override_yaml`) via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_subscription_upsert(
+    id: Option<String>,
+    name: String,
+    url: Option<String>,
+    enabled: Option<bool>,
+    auto_update_interval_secs: Option<u64>,
+    local_yaml: Option<String>,
+    override_yaml: Option<String>,
+) -> Result<localapi::LocalVpnSubscriptionsView, String> {
+    const SURFACE: &str = "vpn_subscription_upsert";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let clean_id = normalize_vpn_optional_id(id);
+    let clean_url = normalize_vpn_optional_id(url);
+    let enabled_flag = enabled.unwrap_or(true);
+    let update_interval_hours = vpn_subscription_interval_hours(auto_update_interval_secs);
+
+    let has_local_yaml = local_yaml.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if clean_url.is_none() && !has_local_yaml && override_yaml.is_none() {
+        return Err(gui_text_err(
+            SURFACE,
+            "Subscription URL or local YAML content is required",
+        ));
+    }
+
+    crate::localapi_pool::with_client(|c| {
+        let clean_id = clean_id.clone();
+        let name = name.clone();
+        let clean_url = clean_url.clone();
+        let local_yaml = local_yaml.clone();
+        let override_yaml = override_yaml.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            if let Some(target_url) = clean_url {
+                let view = c
+                    .vpn_subscription_upsert(
+                        clean_id.clone(),
+                        name.clone(),
+                        target_url.clone(),
+                        enabled_flag,
+                        update_interval_hours,
+                    )
+                    .await?;
+                if override_yaml.is_some()
+                    && let Some(pid) = resolve_upserted_profile_id(
+                        clean_id.as_deref(),
+                        &name,
+                        &target_url,
+                        &view,
+                    )
+                {
+                    let save_res = c
+                        .vpn_profile_doc_save(localapi::LocalVpnProfileDocSaveReq {
+                            profile_id: Some(pid),
+                            name: None,
+                            raw_yaml: None,
+                            override_yaml,
+                            activate: false,
+                            validate_only: false,
+                        })
+                        .await?;
+                    if !save_res.ok {
+                        return Ok(Err(save_res.error.unwrap_or_else(|| {
+                            "Failed to save profile override YAML".to_string()
+                        })));
+                    }
+                    let refreshed = c.vpn_subscriptions_list().await?;
+                    return Ok(Ok(refreshed));
+                }
+                Ok(Ok(view))
+            } else {
+                let save_req = localapi::LocalVpnProfileDocSaveReq {
+                    profile_id: clean_id,
+                    name: {
+                        let trimmed = name.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    },
+                    raw_yaml: local_yaml,
+                    override_yaml,
+                    activate: false,
+                    validate_only: false,
+                };
+                let save_res = c.vpn_profile_doc_save(save_req).await?;
+                if !save_res.ok {
+                    return Ok(Err(save_res.error.unwrap_or_else(|| {
+                        "Failed to save local YAML profile".to_string()
+                    })));
+                }
+                let view = c.vpn_subscriptions_list().await?;
+                Ok(Ok(view))
+            }
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — remove a custom external or local YAML subscription profile.
+#[tauri::command]
+pub async fn cmd_vpn_subscription_remove(
+    profile_id: String,
+) -> Result<localapi::LocalVpnSubscriptionsView, String> {
+    const SURFACE: &str = "vpn_subscription_remove";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let profile_id = profile_id.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let view = c.vpn_subscription_remove(profile_id).await?;
+            Ok(Ok(view))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — fetch editable YAML source, per-profile override YAML, and
+/// compiled effective YAML preview for a profile.
+#[tauri::command]
+pub async fn cmd_vpn_profile_doc_get(
+    profile_id: String,
+) -> Result<localapi::LocalVpnProfileDoc, String> {
+    const SURFACE: &str = "vpn_profile_doc_get";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let profile_id = profile_id.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let doc = c.vpn_profile_doc_get(profile_id).await?;
+            Ok(Ok(doc))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — validate, save, and optionally activate a local YAML profile
+/// or per-profile override YAML via pooled LocalAPI.
+#[tauri::command]
+pub async fn cmd_vpn_profile_doc_save(
+    profile_id: Option<String>,
+    name: Option<String>,
+    raw_yaml: Option<String>,
+    override_yaml: Option<String>,
+    activate: Option<bool>,
+    validate_only: Option<bool>,
+) -> Result<localapi::LocalVpnProfileDocSaveResult, String> {
+    const SURFACE: &str = "vpn_profile_doc_save";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let req = localapi::LocalVpnProfileDocSaveReq {
+        profile_id: normalize_vpn_optional_id(profile_id),
+        name: normalize_vpn_optional_id(name),
+        raw_yaml,
+        override_yaml,
+        activate: activate.unwrap_or(false),
+        validate_only: validate_only.unwrap_or(false),
+    };
+    crate::localapi_pool::with_client(|c| {
+        let req = req.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let saved = c.vpn_profile_doc_save(req).await?;
+            Ok(Ok(saved))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — fast-path routing mode switch (`rule` | `global` | `direct`)
+/// without full config reload.
+#[tauri::command]
+pub async fn cmd_vpn_set_mode(mode: String) -> Result<localapi::LocalVpnModeResult, String> {
+    const SURFACE: &str = "vpn_set_mode";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let mode = mode.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_set_mode(mode).await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — fast-path member selection in a policy group without
+/// unrelated status fetches.
+#[tauri::command]
+pub async fn cmd_vpn_select_member(
+    group: String,
+    member: String,
+) -> Result<localapi::LocalVpnSelectMemberResult, String> {
+    const SURFACE: &str = "vpn_select_member";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let group = group.clone();
+        let member = member.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_select_member(group, member).await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — batch delay test for all members of a policy group.
+#[tauri::command]
+pub async fn cmd_vpn_probe_group(
+    group: String,
+    url: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<localapi::LocalVpnProbeGroupResult, String> {
+    const SURFACE: &str = "vpn_probe_group";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        let group = group.clone();
+        let url = url.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_probe_group(group, url, timeout_ms).await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — lightweight live connections & traffic throughput snapshot.
+#[tauri::command]
+pub async fn cmd_vpn_connections_fast() -> Result<localapi::LocalVpnConnectionsFast, String> {
+    const SURFACE: &str = "vpn_connections_fast";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_connections_fast().await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — read incremental redacted entries from the live Mihomo log ring buffer.
+#[tauri::command]
+pub async fn cmd_vpn_logs(
+    level: Option<String>,
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<localapi::LocalVpnLogsPage, String> {
+    const SURFACE: &str = "vpn_logs";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    let clean_level = normalize_vpn_log_level_filter(level);
+    crate::localapi_pool::with_client(|c| {
+        let clean_level = clean_level.clone();
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let out = c.vpn_logs_get(clean_level, since_seq, limit).await?;
+            Ok(Ok(out))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
+/// Smart Mesh VPN — clear buffered entries in the live Mihomo log ring buffer.
+#[tauri::command]
+pub async fn cmd_vpn_logs_clear() -> Result<VpnLogsClearResp, String> {
+    const SURFACE: &str = "vpn_logs_clear";
+    if is_sign_out_in_progress() {
+        return Err(unauthorized_directory_failure(SURFACE));
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !is_personal_access_allowed(&status) {
+                return Ok(Err(unauthorized_directory_failure(SURFACE)));
+            }
+            let ok = c.vpn_logs_clear().await?;
+            Ok(Ok(VpnLogsClearResp { ok }))
+        })
+    })
+    .await
+    .map_err(|e| gui_io_err(SURFACE, &e))?
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct VpnEvalRuleReq {
@@ -16368,5 +16822,96 @@ mod system_login_purpose_tests {
         assert_eq!(norm2["org"], "DigitalOcean, LLC");
         assert_eq!(norm2["asn"], "AS14061");
         assert_eq!(norm2["timezone"], "Asia/Singapore");
+    }
+
+    #[test]
+    fn vpn_bridge_helpers_and_apply_req_forward_all_clash_verge_fields() {
+        // 1. Interval conversion seconds -> hours.
+        assert_eq!(vpn_subscription_interval_hours(None), 12);
+        assert_eq!(vpn_subscription_interval_hours(Some(0)), 0);
+        assert_eq!(vpn_subscription_interval_hours(Some(1_800)), 1);
+        assert_eq!(vpn_subscription_interval_hours(Some(3_600)), 1);
+        assert_eq!(vpn_subscription_interval_hours(Some(21_600)), 6);
+        assert_eq!(vpn_subscription_interval_hours(Some(86_400)), 24);
+
+        // 2. Optional ID and log level normalization.
+        assert_eq!(normalize_vpn_optional_id(Some("  ".into())), None);
+        assert_eq!(
+            normalize_vpn_optional_id(Some(" ext-1 ".into())).as_deref(),
+            Some("ext-1")
+        );
+        assert_eq!(normalize_vpn_log_level_filter(Some("ALL".into())), None);
+        assert_eq!(
+            normalize_vpn_log_level_filter(Some(" Warning ".into())).as_deref(),
+            Some("warning")
+        );
+
+        // 3. Upserted profile ID resolution for follow-up override_yaml save.
+        let view = localapi::LocalVpnSubscriptionsView {
+            custom_subscriptions: vec![
+                localapi::LocalVpnCustomSubscriptionSummary {
+                    id: "ext-a".into(),
+                    name: "Alpha".into(),
+                    url: "https://a.example/sub".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                localapi::LocalVpnCustomSubscriptionSummary {
+                    id: "ext-b".into(),
+                    name: "Beta".into(),
+                    url: "https://b.example/sub".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_upserted_profile_id(Some("ext-explicit"), "Beta", "https://b.example/sub", &view)
+                .as_deref(),
+            Some("ext-explicit")
+        );
+        assert_eq!(
+            resolve_upserted_profile_id(None, "Beta", "https://b.example/sub", &view).as_deref(),
+            Some("ext-b")
+        );
+
+        // 4. VpnLogsClearResp JSON contract matches frontend `{ ok: bool }`.
+        let clear_json = serde_json::to_value(VpnLogsClearResp { ok: true }).unwrap();
+        assert_eq!(clear_json, serde_json::json!({ "ok": true }));
+
+        // 5. LocalVpnApplyReq transparently accepts all 8 new settings + keep_core_running
+        //    including semicolon-delimited string `system_proxy_bypass`.
+        let apply_req: localapi::LocalVpnApplyReq = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "gateway_mode": "proxy",
+            "system_proxy": false,
+            "keep_core_running": true,
+            "system_proxy_bypass": "localhost;127.*;*.corp.local",
+            "tun_stack": "gvisor",
+            "tun_strict_route": false,
+            "tun_mtu": 1400,
+            "dns_enhanced_mode": "redir-host",
+            "unified_delay": false,
+            "tcp_concurrent": false,
+            "log_level": "debug"
+        }))
+        .expect("LocalVpnApplyReq must deserialize all Clash Verge Rev fields");
+        assert_eq!(apply_req.keep_core_running, Some(true));
+        assert_eq!(
+            apply_req.system_proxy_bypass,
+            Some(vec![
+                "localhost".to_string(),
+                "127.*".to_string(),
+                "*.corp.local".to_string(),
+            ])
+        );
+        assert_eq!(apply_req.tun_stack.as_deref(), Some("gvisor"));
+        assert_eq!(apply_req.tun_strict_route, Some(false));
+        assert_eq!(apply_req.tun_mtu, Some(1400));
+        assert_eq!(apply_req.dns_enhanced_mode.as_deref(), Some("redir-host"));
+        assert_eq!(apply_req.unified_delay, Some(false));
+        assert_eq!(apply_req.tcp_concurrent, Some(false));
+        assert_eq!(apply_req.log_level.as_deref(), Some("debug"));
     }
 }

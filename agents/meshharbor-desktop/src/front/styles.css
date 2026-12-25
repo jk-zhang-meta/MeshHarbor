@@ -7867,6 +7867,290 @@ input.vpn-admin-grants-search {
 
 /* ── Accessibility Media Queries ──────────────────────────────────── */
 
+/* ══════════ Clash Verge Rev Alignment: Home Active Profile, Profiles Tab, Modal Editor, Live Logs, Chunked Proxies ══════════ */
+
+.vpn-home-active-profile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  margin-top: 8px;
+  border-top: 1px solid var(--separator);
+}
+.vpn-home-active-profile-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vpn-home-profile-name {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vpn-home-profile-err {
+  color: var(--error);
+}
+
+.clash-group-count {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fg-muted);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-inset);
+  flex-shrink: 0;
+}
+.clash-group-pending-hint {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px 12px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--mh-radius-sm);
+  color: var(--fg-muted);
+}
+
+/* Dedicated Profiles Tab */
+.vpn-profiles-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.vpn-profiles-migration {
+  margin: 12px 0;
+}
+.vpn-profiles-import-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: var(--mh-radius);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+.vpn-profiles-interval-select {
+  min-width: 130px;
+}
+.vpn-profiles-local-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: var(--mh-radius);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+.vpn-profiles-local-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vpn-file-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vpn-file-picker-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--tbl-hover);
+}
+.vpn-yaml-textarea {
+  width: 100%;
+  min-height: 140px;
+  padding: 10px 12px;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  tab-size: 2;
+}
+.vpn-profile-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--mh-radius);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  transition: border-color 140ms var(--mh-ease), background-color 140ms var(--mh-ease);
+}
+.vpn-profile-card.is-active {
+  border-color: var(--primary);
+  background: var(--primary-tint);
+}
+.vpn-profile-card.is-disabled {
+  opacity: 0.72;
+}
+.vpn-profile-card.has-error {
+  border-color: var(--error);
+}
+.vpn-profile-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.vpn-profile-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.vpn-profile-card-name {
+  font-size: 13.5px;
+  color: var(--fg);
+}
+.vpn-profile-card-meta {
+  font-size: 12px;
+  line-height: 16px;
+}
+.vpn-profile-card-url {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 560px;
+}
+.vpn-profile-card-error {
+  color: var(--error);
+  margin-top: 2px;
+}
+.vpn-profile-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* YAML / Overrides Modal Editor */
+.vpn-profile-editor-card {
+  width: min(820px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vpn-profile-editor-tabs {
+  align-self: flex-start;
+}
+.vpn-editor-code {
+  min-height: 320px;
+  max-height: 55vh;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Fast Connections sort control */
+.vpn-conn-sort-select {
+  min-height: 30px;
+  font-size: 12.5px;
+  padding: 4px 8px;
+}
+
+/* Dedicated Live Mihomo Logs Tab */
+.vpn-logs-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.vpn-logs-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.vpn-logs-search {
+  width: 190px;
+}
+.vpn-logs-viewport {
+  margin-top: 10px;
+  max-height: 520px;
+  min-height: 220px;
+  overflow-y: auto;
+  border-radius: var(--mh-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  contain: content;
+}
+.vpn-log-line {
+  display: grid;
+  grid-template-columns: 64px 66px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.vpn-log-line:hover {
+  background: var(--tbl-hover);
+}
+.vpn-log-ts {
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.vpn-log-lvl {
+  font-weight: 600;
+  font-size: 10.5px;
+  text-align: center;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  border: 1px solid var(--border);
+}
+.vpn-log-lvl.is-info {
+  color: var(--primary);
+}
+.vpn-log-lvl.is-warning {
+  color: var(--warn);
+}
+.vpn-log-lvl.is-error {
+  color: var(--error);
+}
+.vpn-log-lvl.is-debug {
+  color: var(--fg-muted);
+}
+.vpn-log-msg {
+  color: var(--fg);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.vpn-log-cap-hint {
+  padding: 4px 6px 6px;
+  border-bottom: 1px solid var(--separator);
+  margin-bottom: 4px;
+}
+
 /* Pause any active CSS animations while the window is hidden in the tray. */
 html.mh-doc-hidden *,
 html.mh-doc-hidden *::before,

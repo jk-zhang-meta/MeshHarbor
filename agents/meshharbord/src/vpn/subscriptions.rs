@@ -710,6 +710,7 @@ pub fn parse_subscription_userinfo_header(raw: &str) -> Option<LocalVpnSubscript
 pub struct FetchedExternalFeed {
     pub nodes: Vec<NormalizedProxyNode>,
     pub userinfo: Option<LocalVpnSubscriptionUserinfo>,
+    pub raw_yaml: Option<String>,
 }
 
 /// Fetch and parse an external subscription feed with strict SSRF, redirect,
@@ -795,7 +796,13 @@ pub async fn fetch_external_subscription_feed(
 
     let text = String::from_utf8(buf).context("external subscription body is not valid UTF-8")?;
     let nodes = parse_external_subscription_body(&text)?;
-    Ok(FetchedExternalFeed { nodes, userinfo })
+    let raw_yaml = has_top_level_proxies_yaml_section(text.trim_start_matches('\u{feff}'))
+        .then_some(text);
+    Ok(FetchedExternalFeed {
+        nodes,
+        userinfo,
+        raw_yaml,
+    })
 }
 
 // ─────────────────────── External Subscription Parsers ──────────────────────
@@ -1133,13 +1140,30 @@ fn parse_yaml_flow_object(raw: &str) -> Option<serde_json::Map<String, serde_jso
     Some(map)
 }
 
+pub(crate) fn strip_yaml_comment_pub(raw: &str) -> &str {
+    strip_yaml_comment(raw)
+}
+
+pub(crate) fn split_yaml_kv_pub(trimmed: &str) -> Option<(String, &str)> {
+    split_yaml_kv(trimmed)
+}
+
 /// Pure-Rust parser that extracts ONLY the top-level `proxies:` sequence from a
 /// Clash/Mihomo YAML document, ignoring every other top-level key for strict
 /// security isolation (`external-controller`, `rules`, `dns`, `script`, `tun`, etc.).
 fn parse_clash_yaml_proxies_section(yaml: &str) -> Vec<serde_json::Value> {
+    parse_clash_yaml_section_sequence(yaml, "proxies")
+}
+
+/// Pure-Rust parser that extracts a named top-level YAML sequence of mappings
+/// (e.g., `proxies`, `prepend-proxies`, `proxy-groups`, `prepend-proxy-groups`).
+pub(crate) fn parse_clash_yaml_section_sequence(
+    yaml: &str,
+    section_name: &str,
+) -> Vec<serde_json::Value> {
     let lines: Vec<&str> = yaml.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let mut in_proxies = false;
-    let mut proxy_lines: Vec<(usize, &str)> = Vec::new();
+    let mut in_section = false;
+    let mut section_lines: Vec<(usize, &str)> = Vec::new();
 
     for line in &lines {
         let stripped = strip_yaml_comment(line);
@@ -1150,27 +1174,27 @@ fn parse_clash_yaml_proxies_section(yaml: &str) -> Vec<serde_json::Value> {
         let indent = stripped.len() - stripped.trim_start_matches(' ').len();
         if indent == 0 {
             if let Some((key, val)) = split_yaml_kv(trimmed) {
-                if key == "proxies" {
-                    in_proxies = true;
-                    // Inline flow array `proxies: [{...}, {...}]`
+                if key == section_name {
+                    in_section = true;
+                    // Inline flow array `<section>: [{...}, {...}]`
                     if val.starts_with('[') && val.ends_with(']') {
                         return parse_yaml_flow_array(val);
                     }
                     continue;
-                } else if in_proxies {
+                } else if in_section {
                     break;
                 }
-            } else if in_proxies && !trimmed.starts_with('-') {
+            } else if in_section && !trimmed.starts_with('-') {
                 break;
             }
         }
-        if in_proxies {
-            proxy_lines.push((indent, trimmed));
+        if in_section {
+            section_lines.push((indent, trimmed));
         }
     }
 
-    // Group `proxy_lines` into individual `- ...` proxy item slices.
-    let Some(item_indent) = proxy_lines
+    // Group `section_lines` into individual `- ...` item slices.
+    let Some(item_indent) = section_lines
         .iter()
         .find(|(_, t)| t.starts_with('-') && (t.len() == 1 || t.as_bytes()[1].is_ascii_whitespace()))
         .map(|(ind, _)| *ind)
@@ -1180,8 +1204,8 @@ fn parse_clash_yaml_proxies_section(yaml: &str) -> Vec<serde_json::Value> {
 
     let mut out = Vec::new();
     let mut idx = 0usize;
-    while idx < proxy_lines.len() {
-        let (ind, trimmed) = proxy_lines[idx];
+    while idx < section_lines.len() {
+        let (ind, trimmed) = section_lines[idx];
         let is_item_start = ind == item_indent
             && trimmed.starts_with('-')
             && (trimmed.len() == 1 || trimmed.as_bytes()[1].is_ascii_whitespace());
@@ -1192,12 +1216,12 @@ fn parse_clash_yaml_proxies_section(yaml: &str) -> Vec<serde_json::Value> {
         let after_dash = trimmed[1..].trim();
         idx += 1;
 
-        // Collect all subsequent lines belonging to this proxy item (indent > item_indent).
+        // Collect all subsequent lines belonging to this item (indent > item_indent).
         let start_sub = idx;
-        while idx < proxy_lines.len() && proxy_lines[idx].0 > item_indent {
+        while idx < section_lines.len() && section_lines[idx].0 > item_indent {
             idx += 1;
         }
-        let sub_slice = &proxy_lines[start_sub..idx];
+        let sub_slice = &section_lines[start_sub..idx];
 
         // Case A: Flow-style item `- {name: ..., type: ...}`
         if after_dash.starts_with('{') && after_dash.ends_with('}') {
@@ -1221,6 +1245,53 @@ fn parse_clash_yaml_proxies_section(yaml: &str) -> Vec<serde_json::Value> {
         }
     }
 
+    out
+}
+
+/// Pure-Rust parser that extracts a named top-level YAML sequence of strings
+/// (e.g., `rules`, `prepend-rules`, `append-rules`).
+pub(crate) fn parse_clash_yaml_string_sequence(yaml: &str, section_name: &str) -> Vec<String> {
+    let lines: Vec<&str> = yaml.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut in_section = false;
+    let mut out = Vec::new();
+
+    for line in &lines {
+        let stripped = strip_yaml_comment(line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = stripped.len() - stripped.trim_start_matches(' ').len();
+        if indent == 0 {
+            if let Some((key, val)) = split_yaml_kv(trimmed) {
+                if key == section_name {
+                    in_section = true;
+                    if val.starts_with('[') && val.ends_with(']') {
+                        for v in parse_yaml_flow_array(val) {
+                            if let Some(s) = v.as_str() {
+                                out.push(s.to_string());
+                            }
+                        }
+                        return out;
+                    }
+                    continue;
+                } else if in_section {
+                    break;
+                }
+            } else if in_section && !trimmed.starts_with('-') {
+                break;
+            }
+        }
+        if in_section
+            && trimmed.starts_with('-')
+            && (trimmed.len() == 1 || trimmed.as_bytes()[1].is_ascii_whitespace())
+        {
+            let raw_val = trimmed[1..].trim();
+            if !raw_val.is_empty() {
+                out.push(unquote_scalar(raw_val));
+            }
+        }
+    }
     out
 }
 
@@ -1381,7 +1452,7 @@ const SAFE_CLASH_PROXY_KEYS: &[&str] = &[
     "plugin-opts",
 ];
 
-fn normalize_clash_proxy_objects(items: &[serde_json::Value]) -> Vec<NormalizedProxyNode> {
+pub(crate) fn normalize_clash_proxy_objects(items: &[serde_json::Value]) -> Vec<NormalizedProxyNode> {
     let mut used_names: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(items.len());
 
@@ -2142,6 +2213,46 @@ struct CustomSubscriptionMeta {
     last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     userinfo: Option<LocalVpnSubscriptionUserinfo>,
+    /// `true` for daemon-local YAML profiles created via `VpnProfileDocSave`
+    /// (not synced from an external URL).
+    #[serde(default)]
+    is_local: bool,
+}
+
+/// Snapshot of in-memory resolver state used for transactional rollback when
+/// activating a newly edited local YAML profile or override fails.
+#[derive(Debug, Clone)]
+pub(crate) struct SubscriptionResolverSnapshot {
+    index: SubscriptionIndexDisk,
+    auto_profile: Option<ResolvedSubscriptionProfile>,
+    custom_profiles: HashMap<String, ResolvedSubscriptionProfile>,
+    last_reconciled_fp: Option<String>,
+}
+
+/// Lock-free sync plan captured while briefly holding the subscription mutex,
+/// then executed across HTTP without blocking readers (`local_status`).
+#[derive(Debug, Clone)]
+pub(crate) struct LockFreeSyncPlan {
+    pub fp_before: String,
+    pub target: Option<String>,
+    pub sync_server: bool,
+    pub server_url: String,
+    pub agent_token: String,
+    pub allow_local_test_targets: bool,
+    pub custom_targets: Vec<(String, String, String)>,
+}
+
+/// Metadata returned to `VpnProfileDocGet` / `VpnProfileDocSave`.
+#[derive(Debug, Clone)]
+pub(crate) struct ProfileDocMeta {
+    pub profile_id: String,
+    pub name: String,
+    pub kind: String,
+    pub read_only_source: bool,
+    pub node_count: usize,
+    pub updated_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub profile: Option<ResolvedSubscriptionProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2228,6 +2339,639 @@ impl SubscriptionResolver {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    pub fn tenant_slug(&self) -> &str {
+        &self.tenant_slug
+    }
+
+    pub fn active_subscription_id(&self) -> &str {
+        &self.index.active_subscription_id
+    }
+
+    pub(crate) fn snapshot_state(&self) -> SubscriptionResolverSnapshot {
+        SubscriptionResolverSnapshot {
+            index: self.index.clone(),
+            auto_profile: self.auto_profile.clone(),
+            custom_profiles: self.custom_profiles.clone(),
+            last_reconciled_fp: self.last_reconciled_fp.clone(),
+        }
+    }
+
+    pub(crate) fn restore_state(&mut self, snap: SubscriptionResolverSnapshot) {
+        self.index = snap.index;
+        self.auto_profile = snap.auto_profile;
+        self.custom_profiles = snap.custom_profiles;
+        self.last_reconciled_fp = snap.last_reconciled_fp;
+        if let Some(ref auto) = self.auto_profile {
+            self.save_profile_to_disk(auto);
+        }
+        let mut active_ids = HashSet::new();
+        for (id, prof) in &self.custom_profiles {
+            active_ids.insert(id.clone());
+            self.save_profile_to_disk(prof);
+        }
+        self.purge_orphaned_cache_files(&active_ids);
+        self.save_index_to_disk();
+    }
+
+    /// Return `(server_due, due_custom_profile_ids)` so periodic refresh only fetches
+    /// profiles whose individual schedule has actually elapsed (never refreshing all
+    /// unrelated feeds when one becomes due).
+    pub fn due_refresh_targets(&self, now_ms: i64) -> (bool, Vec<String>) {
+        let server_due = self.has_server_credentials()
+            && match self.index.auto_last_synced_ms {
+                None => true,
+                Some(last) => now_ms.saturating_sub(last) >= AUTO_REFRESH_INTERVAL_MS,
+            };
+        let mut due_custom = Vec::new();
+        for meta in &self.index.custom_subscriptions {
+            if !meta.enabled || meta.is_local || meta.url.trim().is_empty() {
+                continue;
+            }
+            let interval_ms = (meta
+                .update_interval_hours
+                .clamp(1, MAX_UPDATE_INTERVAL_HOURS) as i64)
+                .saturating_mul(3_600_000);
+            let is_due = match meta.last_synced_ms {
+                None => true,
+                Some(last) => now_ms.saturating_sub(last) >= interval_ms,
+            };
+            if is_due {
+                due_custom.push(meta.id.clone());
+            }
+        }
+        (server_due, due_custom)
+    }
+
+    /// Prepare a lock-free sync plan (captures network inputs under mutex so the caller
+    /// can drop the mutex BEFORE making any HTTP requests).
+    pub(crate) fn prepare_sync_plan(
+        &self,
+        target_profile_id: Option<&str>,
+        only_due: bool,
+    ) -> Result<LockFreeSyncPlan> {
+        let now_ms = now_unix_ms();
+        let fp_before = self.active_profile_fingerprint(now_ms);
+        let target = target_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let (due_server, due_custom_ids) = if only_due && target.is_none() {
+            self.due_refresh_targets(now_ms)
+        } else {
+            (true, Vec::new())
+        };
+
+        let sync_server = self.has_server_credentials()
+            && match target.as_deref() {
+                None => !only_due || due_server,
+                Some(AUTO_PROFILE_ID) => true,
+                Some(_) => false,
+            };
+
+        let custom_targets: Vec<(String, String, String)> = match target.as_deref() {
+            Some(AUTO_PROFILE_ID) => Vec::new(),
+            Some(specific_id) => {
+                let meta = self
+                    .index
+                    .custom_subscriptions
+                    .iter()
+                    .find(|m| m.id == specific_id)
+                    .ok_or_else(|| anyhow!("subscription profile {specific_id:?} not found"))?;
+                if meta.is_local || meta.url.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(meta.id.clone(), meta.name.clone(), meta.url.clone())]
+                }
+            }
+            None => self
+                .index
+                .custom_subscriptions
+                .iter()
+                .filter(|m| {
+                    m.enabled
+                        && !m.is_local
+                        && !m.url.trim().is_empty()
+                        && (!only_due || due_custom_ids.iter().any(|id| id == &m.id))
+                })
+                .map(|m| (m.id.clone(), m.name.clone(), m.url.clone()))
+                .collect(),
+        };
+
+        Ok(LockFreeSyncPlan {
+            fp_before,
+            target,
+            sync_server,
+            server_url: self.server_url.clone(),
+            agent_token: self.agent_token.clone(),
+            allow_local_test_targets: self.allow_local_test_targets,
+            custom_targets,
+        })
+    }
+
+    pub(crate) fn commit_server_sync_error(&mut self, msg: String) {
+        self.index.auto_last_error = Some(msg.clone());
+        self.index.last_sync_error = Some(msg);
+        self.save_index_to_disk();
+    }
+
+    pub(crate) fn commit_custom_fetch_result(
+        &mut self,
+        profile_id: &str,
+        expected_url: &str,
+        res: Result<FetchedExternalFeed, String>,
+    ) -> bool {
+        let now_ms = now_unix_ms();
+        let Some(existing_meta) = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .find(|m| m.id == profile_id)
+        else {
+            // Profile was removed while HTTP fetch was in flight; discard stale result.
+            return false;
+        };
+        if existing_meta.url.trim() != expected_url.trim() {
+            // Profile URL was replaced while HTTP fetch was in flight; discard stale result.
+            return false;
+        }
+        let name = existing_meta.name.clone();
+        match res {
+            Ok(fetched) => {
+                let resolved = ResolvedSubscriptionProfile {
+                    profile_id: profile_id.to_string(),
+                    subscription_id: profile_id.to_string(),
+                    label: name,
+                    revision: self.index.prefs_revision,
+                    allowed: true,
+                    deny_reason: None,
+                    expires_at_ms: fetched
+                        .userinfo
+                        .and_then(|u| (u.expire > 0).then_some(u.expire.saturating_mul(1_000))),
+                    userinfo: fetched.userinfo,
+                    confirmed_ip_groups: Vec::new(),
+                    nodes: fetched.nodes,
+                    fetched_at_ms: now_ms,
+                };
+                self.save_profile_to_disk(&resolved);
+                self.custom_profiles.insert(profile_id.to_string(), resolved);
+                if let Some(m) = self
+                    .index
+                    .custom_subscriptions
+                    .iter_mut()
+                    .find(|m| m.id == profile_id)
+                {
+                    m.last_synced_ms = Some(now_ms);
+                    m.last_error = None;
+                    m.userinfo = fetched.userinfo;
+                }
+                self.save_index_to_disk();
+                true
+            }
+            Err(err_msg) => {
+                if let Some(m) = self
+                    .index
+                    .custom_subscriptions
+                    .iter_mut()
+                    .find(|m| m.id == profile_id)
+                {
+                    m.last_error = Some(err_msg);
+                }
+                self.save_index_to_disk();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn finalize_lock_free_sync(
+        &mut self,
+        fp_before: &str,
+        target: Option<&str>,
+        first_err: Option<anyhow::Error>,
+    ) -> Result<bool> {
+        let fp_after = self.active_profile_fingerprint(now_unix_ms());
+        if let Some(err) = first_err {
+            if target.is_some() {
+                return Err(err);
+            }
+            self.index.last_sync_error = Some(err.to_string());
+            self.save_index_to_disk();
+        } else {
+            self.index.last_sync_error = None;
+            self.save_index_to_disk();
+        }
+        let drifted = self
+            .last_reconciled_fp
+            .as_deref()
+            .is_some_and(|applied| applied != fp_after.as_str());
+        Ok(fp_before != fp_after || drifted)
+    }
+
+    /// Inspect profile metadata + resolved nodes for `VpnProfileDocGet`.
+    pub(crate) fn profile_doc_meta(&self, raw_profile_id: &str) -> Result<ProfileDocMeta> {
+        let id = normalize_active_id(Some(raw_profile_id));
+        if id == AUTO_PROFILE_ID {
+            let auto = self.auto_profile.clone();
+            return Ok(ProfileDocMeta {
+                profile_id: AUTO_PROFILE_ID.to_string(),
+                name: self.active_profile_display_name_for(AUTO_PROFILE_ID),
+                kind: "auto".to_string(),
+                read_only_source: true,
+                node_count: auto
+                    .as_ref()
+                    .filter(|p| p.allowed)
+                    .map(|p| p.nodes.len())
+                    .unwrap_or(0),
+                updated_at_ms: self.index.auto_last_synced_ms,
+                last_error: self.index.auto_last_error.clone(),
+                profile: auto,
+            });
+        }
+        let meta = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| anyhow!("subscription profile {id:?} not found"))?;
+        let cached = self.custom_profiles.get(&id).cloned();
+        let is_local = meta.is_local || meta.url.trim().is_empty();
+        Ok(ProfileDocMeta {
+            profile_id: meta.id.clone(),
+            name: meta.name.clone(),
+            kind: if is_local { "local" } else { "remote" }.to_string(),
+            read_only_source: !is_local,
+            node_count: cached.as_ref().map(|p| p.nodes.len()).unwrap_or(0),
+            updated_at_ms: meta.last_synced_ms.or(Some(meta.updated_at_ms)),
+            last_error: meta.last_error.clone(),
+            profile: cached,
+        })
+    }
+
+    fn active_profile_display_name_for(&self, id: &str) -> String {
+        if id == AUTO_PROFILE_ID {
+            self.auto_profile
+                .as_ref()
+                .map(|p| p.label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_AUTO_LABEL.to_string())
+        } else {
+            self.index
+                .custom_subscriptions
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        }
+    }
+
+    /// Create or update a daemon-local YAML profile (with parsed `NormalizedProxyNode`s).
+    pub(crate) fn upsert_local_yaml_profile(
+        &mut self,
+        id_opt: Option<&str>,
+        name_opt: Option<&str>,
+        nodes: Vec<NormalizedProxyNode>,
+    ) -> Result<(String, ResolvedSubscriptionProfile)> {
+        let now_ms = now_unix_ms();
+        let existing_pos = id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                if id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
+                    bail!("cannot overwrite managed `auto` profile as local YAML");
+                }
+                if id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    bail!("invalid profile ID {id:?}");
+                }
+                let pos = self
+                    .index
+                    .custom_subscriptions
+                    .iter()
+                    .position(|m| m.id == id);
+                if let Some(idx) = pos
+                    && !self.index.custom_subscriptions[idx].is_local
+                    && !self.index.custom_subscriptions[idx].url.trim().is_empty()
+                {
+                    bail!(
+                        "profile {id:?} is a remote subscription; edit its override_yaml instead of raw_yaml"
+                    );
+                }
+                Ok((id.to_string(), pos))
+            })
+            .transpose()?;
+
+        let default_name = name_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local Profile");
+        if default_name.len() > 128 || default_name.chars().any(char::is_control) {
+            bail!("profile name must be 1..=128 printable characters");
+        }
+
+        let (profile_id, pos_opt) = match existing_pos {
+            Some(pair) => pair,
+            None => {
+                if self.index.custom_subscriptions.len() >= MAX_CUSTOM_SUBSCRIPTIONS {
+                    bail!("maximum of {MAX_CUSTOM_SUBSCRIPTIONS} profiles reached");
+                }
+                let base = format!("local-{}", sanitize_file_slug(default_name));
+                let mut candidate = base.chars().take(40).collect::<String>();
+                let mut suffix = 2u32;
+                while self
+                    .index
+                    .custom_subscriptions
+                    .iter()
+                    .any(|m| m.id == candidate)
+                    || candidate.eq_ignore_ascii_case(AUTO_PROFILE_ID)
+                {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                (candidate, None)
+            }
+        };
+
+        let display_name = if let Some(n) = name_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            n.to_string()
+        } else if let Some(pos) = pos_opt {
+            self.index.custom_subscriptions[pos].name.clone()
+        } else {
+            default_name.to_string()
+        };
+
+        let resolved = ResolvedSubscriptionProfile {
+            profile_id: profile_id.clone(),
+            subscription_id: profile_id.clone(),
+            label: display_name.clone(),
+            revision: self.index.prefs_revision,
+            allowed: true,
+            deny_reason: None,
+            expires_at_ms: None,
+            userinfo: None,
+            confirmed_ip_groups: Vec::new(),
+            nodes,
+            fetched_at_ms: now_ms,
+        };
+        self.save_profile_to_disk(&resolved);
+        self.custom_profiles
+            .insert(profile_id.clone(), resolved.clone());
+
+        let meta = CustomSubscriptionMeta {
+            id: profile_id.clone(),
+            name: display_name,
+            url: String::new(),
+            enabled: true,
+            update_interval_hours: DEFAULT_UPDATE_INTERVAL_HOURS,
+            updated_at_ms: now_ms,
+            last_synced_ms: Some(now_ms),
+            last_error: None,
+            userinfo: None,
+            is_local: true,
+        };
+        if let Some(pos) = pos_opt {
+            self.index.custom_subscriptions[pos] = meta;
+        } else {
+            self.index.custom_subscriptions.push(meta);
+        }
+        self.save_index_to_disk();
+        Ok((profile_id, resolved))
+    }
+
+    pub(crate) fn select_local_active_id(&mut self, raw_profile_id: &str) -> Result<()> {
+        let target = normalize_active_id(Some(raw_profile_id));
+        if target != AUTO_PROFILE_ID {
+            let meta = self
+                .index
+                .custom_subscriptions
+                .iter()
+                .find(|m| m.id == target)
+                .ok_or_else(|| anyhow!("subscription profile {target:?} not found"))?;
+            if !meta.enabled {
+                bail!("subscription profile {target:?} is disabled");
+            }
+        }
+        self.index.active_subscription_id = target;
+        self.save_index_to_disk();
+        Ok(())
+    }
+
+    /// Snapshot server push metadata for lock-free HTTP selection / upsert / removal.
+    pub(crate) fn server_push_context(
+        &self,
+    ) -> Option<(String, String, Option<u64>, Vec<ServerCustomSubscriptionDef>)> {
+        if !self.has_server_credentials() {
+            return None;
+        }
+        Some((
+            self.server_url.clone(),
+            self.agent_token.clone(),
+            (self.index.prefs_revision > 0).then_some(self.index.prefs_revision),
+            self.custom_defs_for_server(),
+        ))
+    }
+
+    pub(crate) fn allow_local_test_targets(&self) -> bool {
+        self.allow_local_test_targets
+    }
+
+    pub(crate) fn custom_profile_needs_initial_fetch(&self, id: &str) -> Result<Option<(String, String)>> {
+        if id == AUTO_PROFILE_ID {
+            return Ok(None);
+        }
+        let meta = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| anyhow!("subscription profile {id:?} not found"))?;
+        if !meta.enabled {
+            bail!("subscription profile {id:?} is disabled; enable it before selecting");
+        }
+        if meta.is_local || meta.url.trim().is_empty() || self.custom_profiles.contains_key(id) {
+            return Ok(None);
+        }
+        Ok(Some((meta.id.clone(), meta.url.clone())))
+    }
+
+    pub(crate) fn is_local_profile(&self, id: &str) -> bool {
+        self.index
+            .custom_subscriptions
+            .iter()
+            .find(|m| m.id == id)
+            .is_some_and(|m| m.is_local || m.url.trim().is_empty())
+    }
+
+    /// Validate upsert parameters & allocate profile ID under mutex BEFORE any HTTP call.
+    pub(crate) fn prepare_upsert_meta(
+        &self,
+        id_opt: Option<&str>,
+        raw_name: &str,
+        raw_url: &str,
+        enabled: bool,
+        update_interval_hours: u32,
+    ) -> Result<(String, Option<usize>, String, String, u32)> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            bail!("subscription name must be 1..=128 printable characters");
+        }
+        let validated_url =
+            validate_external_subscription_url(raw_url, self.allow_local_test_targets)?;
+        let url_str = validated_url.to_string();
+        let interval = if update_interval_hours == 0 {
+            DEFAULT_UPDATE_INTERVAL_HOURS
+        } else {
+            update_interval_hours.clamp(1, MAX_UPDATE_INTERVAL_HOURS)
+        };
+
+        let existing_idx = id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                if id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
+                    bail!("subscription ID {AUTO_PROFILE_ID:?} is reserved for the assigned subscription");
+                }
+                if id.len() > 64 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    bail!("invalid subscription ID {id:?}");
+                }
+                Ok(self
+                    .index
+                    .custom_subscriptions
+                    .iter()
+                    .position(|m| m.id == id)
+                    .map(|pos| (id.to_string(), Some(pos)))
+                    .unwrap_or_else(|| (id.to_string(), None)))
+            })
+            .transpose()?;
+
+        let (profile_id, existing_pos) = match existing_idx {
+            Some(pair) => pair,
+            None => {
+                let base = format!("ext-{}", sanitize_file_slug(name));
+                let mut candidate = base.chars().take(40).collect::<String>();
+                let mut suffix = 2u32;
+                while self
+                    .index
+                    .custom_subscriptions
+                    .iter()
+                    .any(|m| m.id == candidate)
+                    || candidate.eq_ignore_ascii_case(AUTO_PROFILE_ID)
+                {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                (candidate, None)
+            }
+        };
+
+        if existing_pos.is_none()
+            && self.index.custom_subscriptions.len() >= MAX_CUSTOM_SUBSCRIPTIONS
+        {
+            bail!("maximum of {MAX_CUSTOM_SUBSCRIPTIONS} custom subscriptions reached");
+        }
+        let _ = enabled;
+        Ok((profile_id, existing_pos, name.to_string(), url_str, interval))
+    }
+
+    pub(crate) fn commit_upsert_local_and_cache(
+        &mut self,
+        profile_id: &str,
+        name: &str,
+        url_str: &str,
+        enabled: bool,
+        interval: u32,
+        fetched_opt: Option<FetchedExternalFeed>,
+        server_payload_opt: Option<ServerVpnSubscriptionsPayload>,
+    ) {
+        let now_ms = now_unix_ms();
+        if let Some(updated) = server_payload_opt {
+            self.apply_server_payload(updated, now_ms);
+        } else {
+            let mut next_active = self.index.active_subscription_id.clone();
+            if !enabled && next_active == profile_id {
+                next_active = AUTO_PROFILE_ID.to_string();
+            }
+            self.index.active_subscription_id = next_active;
+            let meta = CustomSubscriptionMeta {
+                id: profile_id.to_string(),
+                name: name.to_string(),
+                url: url_str.to_string(),
+                enabled,
+                update_interval_hours: interval,
+                updated_at_ms: now_ms,
+                last_synced_ms: fetched_opt.as_ref().map(|_| now_ms),
+                last_error: None,
+                userinfo: fetched_opt.as_ref().and_then(|f| f.userinfo),
+                is_local: false,
+            };
+            if let Some(pos) = self
+                .index
+                .custom_subscriptions
+                .iter()
+                .position(|m| m.id == profile_id)
+            {
+                self.index.custom_subscriptions[pos] = meta;
+            } else {
+                self.index.custom_subscriptions.push(meta);
+            }
+        }
+
+        if let Some(fetched) = fetched_opt {
+            let resolved = ResolvedSubscriptionProfile {
+                profile_id: profile_id.to_string(),
+                subscription_id: profile_id.to_string(),
+                label: name.to_string(),
+                revision: self.index.prefs_revision,
+                allowed: true,
+                deny_reason: None,
+                expires_at_ms: fetched
+                    .userinfo
+                    .and_then(|u| (u.expire > 0).then_some(u.expire.saturating_mul(1_000))),
+                userinfo: fetched.userinfo,
+                confirmed_ip_groups: Vec::new(),
+                nodes: fetched.nodes,
+                fetched_at_ms: now_ms,
+            };
+            self.save_profile_to_disk(&resolved);
+            self.custom_profiles
+                .insert(profile_id.to_string(), resolved);
+            if let Some(m) = self
+                .index
+                .custom_subscriptions
+                .iter_mut()
+                .find(|m| m.id == profile_id)
+            {
+                m.update_interval_hours = interval;
+                m.last_synced_ms = Some(now_ms);
+                m.last_error = None;
+                m.userinfo = fetched.userinfo;
+            }
+        } else if let Some(m) = self
+            .index
+            .custom_subscriptions
+            .iter_mut()
+            .find(|m| m.id == profile_id)
+        {
+            m.update_interval_hours = interval;
+        }
+        self.save_index_to_disk();
+    }
+
+    pub(crate) fn remove_local_custom_entry(&mut self, target: &str) -> Result<()> {
+        let pos = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .position(|m| m.id == target)
+            .ok_or_else(|| anyhow!("custom subscription {target:?} not found"))?;
+        self.index.custom_subscriptions.remove(pos);
+        if self.index.active_subscription_id == target {
+            self.index.active_subscription_id = AUTO_PROFILE_ID.to_string();
+        }
+        self.custom_profiles.remove(target);
+        self.remove_profile_from_disk(target);
+        self.save_index_to_disk();
+        Ok(())
     }
 
     pub fn profile_cache_path(&self, profile_id: &str) -> PathBuf {
@@ -2450,28 +3194,8 @@ impl SubscriptionResolver {
     }
 
     pub fn needs_periodic_refresh(&self, now_ms: i64) -> bool {
-        if self.has_server_credentials() {
-            match self.index.auto_last_synced_ms {
-                None => return true,
-                Some(last) if now_ms.saturating_sub(last) >= AUTO_REFRESH_INTERVAL_MS => {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        for meta in &self.index.custom_subscriptions {
-            if !meta.enabled {
-                continue;
-            }
-            let interval_ms = (meta.update_interval_hours.clamp(1, MAX_UPDATE_INTERVAL_HOURS) as i64)
-                .saturating_mul(3_600_000);
-            match meta.last_synced_ms {
-                None => return true,
-                Some(last) if now_ms.saturating_sub(last) >= interval_ms => return true,
-                _ => {}
-            }
-        }
-        false
+        let (server_due, due_custom) = self.due_refresh_targets(now_ms);
+        server_due || !due_custom.is_empty()
     }
 
     /// Build the LocalAPI `LocalVpnSubscriptionsView` snapshot.
@@ -2652,6 +3376,19 @@ impl SubscriptionResolver {
             }
         }
 
+        // Preserve daemon-local YAML profiles across remote server payload reconciliation!
+        let preserved_local: Vec<CustomSubscriptionMeta> = self
+            .index
+            .custom_subscriptions
+            .iter()
+            .filter(|m| m.is_local || m.url.trim().is_empty())
+            .cloned()
+            .collect();
+        let prev_active_was_local = preserved_local
+            .iter()
+            .any(|m| m.id == self.index.active_subscription_id);
+        let prev_active_id = self.index.active_subscription_id.clone();
+
         // 2. Reconcile `custom_subscriptions` list, preserving local sync metadata for unchanged URLs
         //    and immediately purging removed custom subscriptions from memory & disk!
         let prev_by_id: HashMap<String, CustomSubscriptionMeta> = self
@@ -2661,6 +3398,10 @@ impl SubscriptionResolver {
             .map(|m| (m.id.clone(), m))
             .collect();
         let mut next_ids: HashSet<String> = HashSet::new();
+        for local_meta in preserved_local {
+            next_ids.insert(local_meta.id.clone());
+            self.index.custom_subscriptions.push(local_meta);
+        }
         for def in payload.custom_subscriptions {
             let id = def.id.trim().to_string();
             if id.is_empty() || id.eq_ignore_ascii_case(AUTO_PROFILE_ID) {
@@ -2700,6 +3441,7 @@ impl SubscriptionResolver {
                 } else {
                     prev.and_then(|p| p.userinfo)
                 },
+                is_local: false,
             });
         }
 
@@ -2718,6 +3460,10 @@ impl SubscriptionResolver {
             if !next_ids.contains(old_id) {
                 self.remove_profile_from_disk(old_id);
             }
+        }
+
+        if prev_active_was_local && next_ids.contains(&prev_active_id) {
+            self.index.active_subscription_id = prev_active_id;
         }
 
         // Ensure active_subscription_id remains valid.
@@ -2739,31 +3485,7 @@ impl SubscriptionResolver {
         if !self.has_server_credentials() {
             bail!("daemon has no configured server_url or agent_token for subscription sync");
         }
-        let url = format!("{}/api/agent/self/vpn/subscriptions", self.server_url);
-        let http = meshharbor_node_core::http_client::builder()
-            .timeout(MANAGEMENT_SYNC_TIMEOUT)
-            .build()
-            .context("build management HTTP client for VPN subscription sync")?;
-        let resp = http
-            .get(&url)
-            .bearer_auth(&self.agent_token)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let snippet: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect();
-            bail!("GET /api/agent/self/vpn/subscriptions returned HTTP {status}: {snippet}");
-        }
-        resp.json::<ServerVpnSubscriptionsPayload>()
-            .await
-            .context("decode GET /api/agent/self/vpn/subscriptions JSON")
+        fetch_server_subscriptions_http(&self.server_url, &self.agent_token).await
     }
 
     async fn push_server_subscriptions(
@@ -2772,37 +3494,14 @@ impl SubscriptionResolver {
         custom_subscriptions: Vec<ServerCustomSubscriptionDef>,
         expected_revision: Option<u64>,
     ) -> Result<ServerVpnSubscriptionsPayload> {
-        let url = format!("{}/api/agent/self/vpn/subscriptions", self.server_url);
-        let http = meshharbor_node_core::http_client::builder()
-            .timeout(MANAGEMENT_SYNC_TIMEOUT)
-            .build()
-            .context("build management HTTP client for VPN subscription update")?;
-        let body = PutVpnSubscriptionsBody {
+        push_server_subscriptions_http(
+            &self.server_url,
+            &self.agent_token,
             active_subscription_id,
             custom_subscriptions,
             expected_revision,
-        };
-        let resp = http
-            .put(&url)
-            .bearer_auth(&self.agent_token)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("PUT {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let snippet: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect();
-            bail!("PUT /api/agent/self/vpn/subscriptions returned HTTP {status}: {snippet}");
-        }
-        resp.json::<ServerVpnSubscriptionsPayload>()
-            .await
-            .context("decode PUT /api/agent/self/vpn/subscriptions JSON")
+        )
+        .await
     }
 
     /// Fetch and update one custom subscription profile from its external URL.
@@ -2949,6 +3648,7 @@ impl SubscriptionResolver {
         self.index
             .custom_subscriptions
             .iter()
+            .filter(|m| !m.is_local && !m.url.trim().is_empty())
             .map(|m| ServerCustomSubscriptionDef {
                 id: m.id.clone(),
                 name: m.name.clone(),
@@ -3123,6 +3823,7 @@ impl SubscriptionResolver {
                 last_synced_ms: fetched_opt.as_ref().map(|_| now_ms),
                 last_error: None,
                 userinfo: fetched_opt.as_ref().and_then(|f| f.userinfo),
+                is_local: false,
             };
             if let Some(pos) = existing_pos {
                 self.index.custom_subscriptions[pos] = meta;
@@ -3216,6 +3917,80 @@ impl SubscriptionResolver {
         let fp_after = self.active_profile_fingerprint(now_unix_ms());
         Ok(fp_before != fp_after)
     }
+}
+
+/// Free HTTP helper executed OUTSIDE the subscription state mutex so slow
+/// management requests never stall `local_status()` or UI reads.
+pub(crate) async fn fetch_server_subscriptions_http(
+    server_url: &str,
+    agent_token: &str,
+) -> Result<ServerVpnSubscriptionsPayload> {
+    let url = format!("{}/api/agent/self/vpn/subscriptions", server_url);
+    let http = meshharbor_node_core::http_client::builder()
+        .timeout(MANAGEMENT_SYNC_TIMEOUT)
+        .build()
+        .context("build management HTTP client for VPN subscription sync")?;
+    let resp = http
+        .get(&url)
+        .bearer_auth(agent_token)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let snippet: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect();
+        bail!("GET /api/agent/self/vpn/subscriptions returned HTTP {status}: {snippet}");
+    }
+    resp.json::<ServerVpnSubscriptionsPayload>()
+        .await
+        .context("decode GET /api/agent/self/vpn/subscriptions JSON")
+}
+
+/// Free HTTP helper executed OUTSIDE the subscription state mutex.
+pub(crate) async fn push_server_subscriptions_http(
+    server_url: &str,
+    agent_token: &str,
+    active_subscription_id: String,
+    custom_subscriptions: Vec<ServerCustomSubscriptionDef>,
+    expected_revision: Option<u64>,
+) -> Result<ServerVpnSubscriptionsPayload> {
+    let url = format!("{}/api/agent/self/vpn/subscriptions", server_url);
+    let http = meshharbor_node_core::http_client::builder()
+        .timeout(MANAGEMENT_SYNC_TIMEOUT)
+        .build()
+        .context("build management HTTP client for VPN subscription update")?;
+    let body = PutVpnSubscriptionsBody {
+        active_subscription_id,
+        custom_subscriptions,
+        expected_revision,
+    };
+    let resp = http
+        .put(&url)
+        .bearer_auth(agent_token)
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("PUT {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let snippet: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect();
+        bail!("PUT /api/agent/self/vpn/subscriptions returned HTTP {status}: {snippet}");
+    }
+    resp.json::<ServerVpnSubscriptionsPayload>()
+        .await
+        .context("decode PUT /api/agent/self/vpn/subscriptions JSON")
 }
 
 #[cfg(test)]

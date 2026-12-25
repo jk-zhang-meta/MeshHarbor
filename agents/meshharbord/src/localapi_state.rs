@@ -5931,6 +5931,152 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn vpn_set_mode(&self, mode: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_set_mode(mode).await {
+            Ok(res) => {
+                if res.ok {
+                    self.bump_vpn();
+                }
+                Response::VpnModeSet(res)
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_select_member(&self, group: &str, member: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_select_member(group, member).await {
+            Ok(res) => {
+                self.bump_vpn();
+                Response::VpnMemberSelected(res)
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_probe_group(
+        &self,
+        group: &str,
+        url: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_probe_group(group, url, timeout_ms).await {
+            Ok(res) => Response::VpnGroupProbed(res),
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_connections_fast(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnConnectionsFast(Box::new(
+                tunnel_core::localapi::LocalVpnConnectionsFast::default(),
+            ));
+        };
+        Response::VpnConnectionsFast(Box::new(vpn.local_connections_fast().await))
+    }
+
+    async fn vpn_profile_doc_get(&self, profile_id: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_profile_doc_get(profile_id).await {
+            Ok(doc) => Response::VpnProfileDoc(Box::new(doc)),
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_profile_doc_save(
+        &self,
+        req: tunnel_core::localapi::LocalVpnProfileDocSaveReq,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        let validate_only = req.validate_only;
+        match vpn.local_profile_doc_save(req).await {
+            Ok(res) => {
+                if res.ok && !validate_only {
+                    self.bump_vpn();
+                }
+                Response::VpnProfileDocSaved(Box::new(res))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_logs_get(
+        &self,
+        level: Option<&str>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnLogs(tunnel_core::localapi::LocalVpnLogsPage::default());
+        };
+        Response::VpnLogs(vpn.local_logs_get(level, since_seq, limit))
+    }
+
+    async fn vpn_logs_clear(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnLogsCleared { ok: false };
+        };
+        Response::VpnLogsCleared {
+            ok: vpn.local_logs_clear(),
+        }
+    }
+
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
         if self.is_macos_delegated_mode() {
             return Err(EventSubscribeError::Unsupported(
@@ -6554,6 +6700,17 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
     st.web_ui_listen.hash(&mut h);
     st.web_ui_urls.hash(&mut h);
     st.web_ui_auth_required.hash(&mut h);
+    st.system_proxy_bypass.hash(&mut h);
+    st.system_proxy_recovery_pending.hash(&mut h);
+    st.system_proxy_error.hash(&mut h);
+    st.tun_stack.hash(&mut h);
+    st.tun_strict_route.hash(&mut h);
+    st.tun_mtu.hash(&mut h);
+    st.dns_enhanced_mode.hash(&mut h);
+    st.unified_delay.hash(&mut h);
+    st.tcp_concurrent.hash(&mut h);
+    st.log_level.hash(&mut h);
+    st.keep_core_running.hash(&mut h);
     st.active_paths.len().hash(&mut h);
     for p in &st.active_paths {
         p.group.hash(&mut h);
@@ -19435,5 +19592,65 @@ mod tests {
                 .is_ok()
         );
         assert!(validate_join_invite_locked_primary(p, None, false, Some(&primary_a)).is_ok());
+    }
+
+    #[test]
+    fn vpn_semantic_hash_tracks_all_advanced_settings_and_recovery_state() {
+        let base = LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            system_proxy_bypass: vec!["127.0.0.1".into(), "localhost".into()],
+            tun_stack: "mixed".into(),
+            tun_strict_route: true,
+            tun_mtu: 1500,
+            dns_enhanced_mode: "fake-ip".into(),
+            unified_delay: true,
+            tcp_concurrent: true,
+            log_level: "warning".into(),
+            keep_core_running: false,
+            ..Default::default()
+        };
+        let h0 = vpn_semantic_hash(&base);
+
+        let mut s = base.clone();
+        s.system_proxy_bypass.push("*.corp".into());
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.system_proxy_recovery_pending = true;
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.tun_stack = "gvisor".into();
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.tun_strict_route = false;
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.tun_mtu = 1420;
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.dns_enhanced_mode = "redir-host".into();
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.unified_delay = false;
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.tcp_concurrent = false;
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.log_level = "debug".into();
+        assert_ne!(h0, vpn_semantic_hash(&s));
+
+        let mut s = base.clone();
+        s.keep_core_running = true;
+        assert_ne!(h0, vpn_semantic_hash(&s));
     }
 }

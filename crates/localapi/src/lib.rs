@@ -2058,6 +2058,42 @@ pub enum Request {
     },
     /// MeshHarbor VPN — configure the embedded local LAN Web management panel.
     VpnWebUiConfigure(LocalVpnWebUiReq),
+    /// MeshHarbor VPN — fast-path routing mode switch (`rule` | `global` | `direct`) via Mihomo `PATCH /configs`.
+    VpnSetMode {
+        mode: String,
+    },
+    /// MeshHarbor VPN — fast-path member selection in a policy group without unrelated status fetches.
+    VpnSelectMember {
+        group: String,
+        member: String,
+    },
+    /// MeshHarbor VPN — batch group delay probe via Mihomo `GET /group/{group}/delay` with stopped fallback.
+    VpnProbeGroup {
+        group: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+    },
+    /// MeshHarbor VPN — lightweight live connections & traffic speeds without `/rules` or `/providers`.
+    VpnConnectionsFast,
+    /// MeshHarbor VPN — read editable YAML source and per-profile override YAML for a profile.
+    VpnProfileDocGet {
+        profile_id: String,
+    },
+    /// MeshHarbor VPN — validate, save, and optionally activate a local YAML profile or per-profile override.
+    VpnProfileDocSave(LocalVpnProfileDocSaveReq),
+    /// MeshHarbor VPN — read incremental redacted entries from the live Mihomo log ring buffer.
+    VpnLogsGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// MeshHarbor VPN — clear buffered entries in the live Mihomo log ring buffer.
+    VpnLogsClear,
     /// Subscribe to monotonic [`EventRevisions`] push updates over a dedicated
     /// LocalAPI connection. The daemon immediately pushes the current snapshot
     /// (`Response::Events`) and then pushes a new `Response::Events` frame
@@ -2485,6 +2521,191 @@ pub struct LocalVpnStatus {
     pub web_ui_urls: Vec<String>,
     #[serde(default)]
     pub web_ui_auth_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_proxy_bypass: Vec<String>,
+    #[serde(default)]
+    pub system_proxy_recovery_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy_error: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tun_stack: String,
+    #[serde(default)]
+    pub tun_strict_route: bool,
+    #[serde(default)]
+    pub tun_mtu: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dns_enhanced_mode: String,
+    #[serde(default)]
+    pub unified_delay: bool,
+    #[serde(default)]
+    pub tcp_concurrent: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log_level: String,
+    #[serde(default)]
+    pub keep_core_running: bool,
+}
+
+/// Accept either a JSON string array (`["localhost", "*.local"]`) or a delimited
+/// string (`"localhost;127.*;*.local"`) when deserializing `system_proxy_bypass`.
+fn deserialize_opt_string_or_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Vec(Vec<String>),
+        Str(String),
+    }
+
+    let opt = Option::<StringOrVec>::deserialize(deserializer)?;
+    Ok(opt.map(|val| match val {
+        StringOrVec::Vec(v) => v,
+        StringOrVec::Str(s) => s
+            .split(|c| matches!(c, ';' | ',' | '\n' | '\r'))
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+    }))
+}
+
+/// Fast-path mode switch result returned by [`Client::vpn_set_mode`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnModeResult {
+    pub ok: bool,
+    pub mode: String,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Fast-path policy group selection result returned by [`Client::vpn_select_member`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnSelectMemberResult {
+    pub revision: u64,
+    pub group: String,
+    pub selected: String,
+    pub applied: bool,
+    pub persisted: bool,
+}
+
+/// Batch group latency probe result returned by [`Client::vpn_probe_group`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnProbeGroupResult {
+    pub group: String,
+    #[serde(default)]
+    pub delays: std::collections::BTreeMap<String, Option<u32>>,
+    pub tested_at_ms: u64,
+}
+
+/// Lightweight live connections & traffic throughput snapshot returned by
+/// [`Client::vpn_connections_fast`] without fetching rules or rule providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnConnectionsFast {
+    pub running: bool,
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub active_flows_tcp: u64,
+    pub active_flows_udp: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<LocalVpnLiveConnection>,
+    pub sampled_at_ms: u64,
+}
+
+/// Editable YAML document and per-profile override YAML returned by [`Client::vpn_profile_doc_get`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnProfileDoc {
+    pub profile_id: String,
+    pub name: String,
+    /// `"auto"` | `"remote"` | `"local"`.
+    pub kind: String,
+    pub read_only_source: bool,
+    pub raw_yaml: String,
+    pub override_yaml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_yaml_preview: Option<String>,
+    pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Save/validate request payload for [`Request::VpnProfileDocSave`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnProfileDocSaveReq {
+    /// Existing profile ID (`"auto"`, custom ID, or local profile ID). `None` or empty creates a new local YAML profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Display name when creating or renaming a local YAML profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Updated raw YAML source (editable for local profiles; rejected for read-only `"auto"` / remote sources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_yaml: Option<String>,
+    /// Updated per-profile override YAML (supported on all profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_yaml: Option<String>,
+    /// Immediately select and activate this profile after validation succeeds.
+    #[serde(default)]
+    pub activate: bool,
+    /// Validate and compile preview only without persisting or activating.
+    #[serde(default)]
+    pub validate_only: bool,
+}
+
+/// Save/validate result payload returned by [`Client::vpn_profile_doc_save`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnProfileDocSaveResult {
+    pub ok: bool,
+    pub profile_id: String,
+    pub validated: bool,
+    pub activated: bool,
+    pub rolled_back: bool,
+    pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<LocalVpnProfileDoc>,
+}
+
+/// One redacted Mihomo core log line from the daemon's bounded ring buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnLogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    /// `"debug"` | `"info"` | `"warning"` | `"error"`.
+    pub level: String,
+    pub payload: String,
+}
+
+/// Incremental log page returned by [`Client::vpn_logs_get`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnLogsPage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<LocalVpnLogEntry>,
+    pub next_seq: u64,
+    pub dropped_before_seq: u64,
+    pub capacity: usize,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_error: Option<String>,
 }
 
 /// Declarative patch request for [`Request::VpnWebUiConfigure`].
@@ -2521,6 +2742,28 @@ pub struct LocalVpnApplyReq {
     pub adblock_enabled: Option<bool>,
     pub ipv6_policy: Option<String>,
     pub topology_json: Option<serde_json::Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_vec"
+    )]
+    pub system_proxy_bypass: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_strict_route: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_enhanced_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_delay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_concurrent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_core_running: Option<bool>,
 }
 
 /// One latency probe sample returned by [`Client::vpn_probe`].
@@ -3546,6 +3789,24 @@ pub enum Response {
     VpnProbe(Vec<LocalVpnProbeItem>),
     /// Answer to subscription list/sync/select/upsert/remove requests.
     VpnSubscriptions(Box<LocalVpnSubscriptionsView>),
+    /// Answer to [`Request::VpnSetMode`].
+    VpnModeSet(LocalVpnModeResult),
+    /// Answer to [`Request::VpnSelectMember`].
+    VpnMemberSelected(LocalVpnSelectMemberResult),
+    /// Answer to [`Request::VpnProbeGroup`].
+    VpnGroupProbed(LocalVpnProbeGroupResult),
+    /// Answer to [`Request::VpnConnectionsFast`].
+    VpnConnectionsFast(Box<LocalVpnConnectionsFast>),
+    /// Answer to [`Request::VpnProfileDocGet`].
+    VpnProfileDoc(Box<LocalVpnProfileDoc>),
+    /// Answer to [`Request::VpnProfileDocSave`].
+    VpnProfileDocSaved(Box<LocalVpnProfileDocSaveResult>),
+    /// Answer to [`Request::VpnLogsGet`].
+    VpnLogs(LocalVpnLogsPage),
+    /// Answer to [`Request::VpnLogsClear`].
+    VpnLogsCleared {
+        ok: bool,
+    },
     /// Streaming push frame for [`Request::SubscribeEvents`].
     Events(EventRevisions),
     /// Answer to [`Request::SshSessionsList`].
@@ -5168,6 +5429,64 @@ pub trait LocalApiState: Send + Sync {
             message: "VPN local Web panel is not supported on this daemon".into(),
         }
     }
+    /// MeshHarbor VPN — fast-path routing mode switch via Mihomo `PATCH /configs`.
+    async fn vpn_set_mode(&self, _mode: &str) -> Response {
+        Response::Error {
+            message: "VPN fast mode switch is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — fast-path policy group member selection.
+    async fn vpn_select_member(&self, _group: &str, _member: &str) -> Response {
+        Response::Error {
+            message: "VPN fast member selection is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — batch group delay probe via Mihomo `GET /group/{group}/delay`.
+    async fn vpn_probe_group(
+        &self,
+        _group: &str,
+        _url: Option<&str>,
+        _timeout_ms: Option<u32>,
+    ) -> Response {
+        Response::Error {
+            message: "VPN batch group probe is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — lightweight live connections and traffic speeds snapshot.
+    async fn vpn_connections_fast(&self) -> Response {
+        Response::Error {
+            message: "VPN fast connections snapshot is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — read editable YAML document and per-profile overrides.
+    async fn vpn_profile_doc_get(&self, _profile_id: &str) -> Response {
+        Response::Error {
+            message: "VPN profile document inspection is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — validate, save, and optionally activate a profile YAML or override.
+    async fn vpn_profile_doc_save(&self, _req: LocalVpnProfileDocSaveReq) -> Response {
+        Response::Error {
+            message: "VPN profile document editing is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — read incremental redacted entries from the live Mihomo log ring buffer.
+    async fn vpn_logs_get(
+        &self,
+        _level: Option<&str>,
+        _since_seq: Option<u64>,
+        _limit: Option<usize>,
+    ) -> Response {
+        Response::Error {
+            message: "VPN live logs are not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — clear the live Mihomo log ring buffer.
+    async fn vpn_logs_clear(&self) -> Response {
+        Response::Error {
+            message: "VPN live log clearing is not supported on this daemon".into(),
+        }
+    }
     /// Subscribe to streaming [`EventRevisions`] push updates. Default:
     /// unsupported so existing mocks and older/delegated modes fail closed.
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
@@ -5527,6 +5846,14 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnSubscriptionUpsert { .. }
         | Request::VpnSubscriptionRemove { .. }
         | Request::VpnWebUiConfigure(_)
+        | Request::VpnSetMode { .. }
+        | Request::VpnSelectMember { .. }
+        | Request::VpnProbeGroup { .. }
+        | Request::VpnConnectionsFast
+        | Request::VpnProfileDocGet { .. }
+        | Request::VpnProfileDocSave(_)
+        | Request::VpnLogsGet { .. }
+        | Request::VpnLogsClear
         // Opaque monotonic revision counters only (no secrets or endpoints):
         // lets desktop companions on Linux system installs and macOS single-daemon
         // root installs park idle polling loops over the person socket.
@@ -5705,7 +6032,15 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::VpnSubscriptionSelect { .. }
         | Request::VpnSubscriptionUpsert { .. }
         | Request::VpnSubscriptionRemove { .. }
-        | Request::VpnWebUiConfigure(_) => false,
+        | Request::VpnWebUiConfigure(_)
+        | Request::VpnSetMode { .. }
+        | Request::VpnSelectMember { .. }
+        | Request::VpnProbeGroup { .. }
+        | Request::VpnConnectionsFast
+        | Request::VpnProfileDocGet { .. }
+        | Request::VpnProfileDocSave(_)
+        | Request::VpnLogsGet { .. }
+        | Request::VpnLogsClear => false,
     }
 }
 
@@ -5922,6 +6257,14 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnSubscriptionUpsert { .. }
         | Request::VpnSubscriptionRemove { .. }
         | Request::VpnWebUiConfigure(_)
+        | Request::VpnSetMode { .. }
+        | Request::VpnSelectMember { .. }
+        | Request::VpnProbeGroup { .. }
+        | Request::VpnConnectionsFast
+        | Request::VpnProfileDocGet { .. }
+        | Request::VpnProfileDocSave(_)
+        | Request::VpnLogsGet { .. }
+        | Request::VpnLogsClear
         | Request::SshSessionsList { .. }
         | Request::SshSessionInspect { .. }
         | Request::SshSessionMutate { .. }
@@ -6608,6 +6951,30 @@ where
                     state.vpn_subscription_remove(&profile_id).await
                 }
                 Ok(Request::VpnWebUiConfigure(req)) => state.vpn_web_ui_configure(req).await,
+                Ok(Request::VpnSetMode { mode }) => state.vpn_set_mode(&mode).await,
+                Ok(Request::VpnSelectMember { group, member }) => {
+                    state.vpn_select_member(&group, &member).await
+                }
+                Ok(Request::VpnProbeGroup {
+                    group,
+                    url,
+                    timeout_ms,
+                }) => {
+                    state
+                        .vpn_probe_group(&group, url.as_deref(), timeout_ms)
+                        .await
+                }
+                Ok(Request::VpnConnectionsFast) => state.vpn_connections_fast().await,
+                Ok(Request::VpnProfileDocGet { profile_id }) => {
+                    state.vpn_profile_doc_get(&profile_id).await
+                }
+                Ok(Request::VpnProfileDocSave(req)) => state.vpn_profile_doc_save(req).await,
+                Ok(Request::VpnLogsGet {
+                    level,
+                    since_seq,
+                    limit,
+                }) => state.vpn_logs_get(level.as_deref(), since_seq, limit).await,
+                Ok(Request::VpnLogsClear) => state.vpn_logs_clear().await,
                 Ok(Request::SshSessionsList {
                     node,
                     include_exited,
@@ -9170,6 +9537,110 @@ impl Client {
     ) -> std::io::Result<LocalVpnStatus> {
         match self.request(&Request::VpnWebUiConfigure(req)).await? {
             Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — fast-path routing mode switch (`rule` | `global` | `direct`) without full config reload.
+    pub async fn vpn_set_mode(&mut self, mode: String) -> std::io::Result<LocalVpnModeResult> {
+        match self.request(&Request::VpnSetMode { mode }).await? {
+            Response::VpnModeSet(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — fast-path member selection in a policy group returning lightweight confirmation.
+    pub async fn vpn_select_member(
+        &mut self,
+        group: String,
+        member: String,
+    ) -> std::io::Result<LocalVpnSelectMemberResult> {
+        match self
+            .request(&Request::VpnSelectMember { group, member })
+            .await?
+        {
+            Response::VpnMemberSelected(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — batch delay test for all members of `group` via Mihomo `GET /group/{group}/delay`.
+    pub async fn vpn_probe_group(
+        &mut self,
+        group: String,
+        url: Option<String>,
+        timeout_ms: Option<u32>,
+    ) -> std::io::Result<LocalVpnProbeGroupResult> {
+        match self
+            .request(&Request::VpnProbeGroup {
+                group,
+                url,
+                timeout_ms,
+            })
+            .await?
+        {
+            Response::VpnGroupProbed(res) => Ok(res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — lightweight live connections and traffic speeds snapshot.
+    pub async fn vpn_connections_fast(&mut self) -> std::io::Result<LocalVpnConnectionsFast> {
+        match self.request(&Request::VpnConnectionsFast).await? {
+            Response::VpnConnectionsFast(snap) => Ok(*snap),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — fetch editable YAML source and per-profile overrides for `profile_id`.
+    pub async fn vpn_profile_doc_get(
+        &mut self,
+        profile_id: String,
+    ) -> std::io::Result<LocalVpnProfileDoc> {
+        match self
+            .request(&Request::VpnProfileDocGet { profile_id })
+            .await?
+        {
+            Response::VpnProfileDoc(doc) => Ok(*doc),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — validate, save, and optionally activate a local YAML profile or override.
+    pub async fn vpn_profile_doc_save(
+        &mut self,
+        req: LocalVpnProfileDocSaveReq,
+    ) -> std::io::Result<LocalVpnProfileDocSaveResult> {
+        match self.request(&Request::VpnProfileDocSave(req)).await? {
+            Response::VpnProfileDocSaved(res) => Ok(*res),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — read incremental redacted entries from the live Mihomo log ring buffer.
+    pub async fn vpn_logs_get(
+        &mut self,
+        level: Option<String>,
+        since_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> std::io::Result<LocalVpnLogsPage> {
+        match self
+            .request(&Request::VpnLogsGet {
+                level,
+                since_seq,
+                limit,
+            })
+            .await?
+        {
+            Response::VpnLogs(page) => Ok(page),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — clear buffered entries in the live Mihomo log ring buffer.
+    pub async fn vpn_logs_clear(&mut self) -> std::io::Result<bool> {
+        match self.request(&Request::VpnLogsClear).await? {
+            Response::VpnLogsCleared { ok } => Ok(ok),
             other => Err(unexpected_response(other)),
         }
     }
@@ -16744,6 +17215,270 @@ mod personal_system_status_tests {
         assert!(web_st.web_ui_enabled);
         assert_eq!(web_st.web_ui_listen.as_deref(), Some("0.0.0.0:19123"));
         assert!(web_st.web_ui_auth_required);
+
+        drop(client);
+        srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn vpn_fast_path_profile_doc_logs_and_advanced_settings_roundtrip() {
+        struct FastMock;
+        #[async_trait]
+        impl LocalApiState for FastMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "node",
+                    "version": "7.24.0",
+                    "mode": "service",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn vpn_set_mode(&self, mode: &str) -> Response {
+                Response::VpnModeSet(LocalVpnModeResult {
+                    ok: true,
+                    mode: mode.to_string(),
+                    applied: true,
+                    error: None,
+                })
+            }
+            async fn vpn_select_member(&self, group: &str, member: &str) -> Response {
+                Response::VpnMemberSelected(LocalVpnSelectMemberResult {
+                    revision: 42,
+                    group: group.to_string(),
+                    selected: member.to_string(),
+                    applied: true,
+                    persisted: true,
+                })
+            }
+            async fn vpn_probe_group(
+                &self,
+                group: &str,
+                _url: Option<&str>,
+                _timeout_ms: Option<u32>,
+            ) -> Response {
+                let mut delays = std::collections::BTreeMap::new();
+                delays.insert("HK-01".to_string(), Some(28));
+                delays.insert("US-01".to_string(), None);
+                Response::VpnGroupProbed(LocalVpnProbeGroupResult {
+                    group: group.to_string(),
+                    delays,
+                    tested_at_ms: 1_700_000_000_000,
+                })
+            }
+            async fn vpn_connections_fast(&self) -> Response {
+                Response::VpnConnectionsFast(Box::new(LocalVpnConnectionsFast {
+                    running: true,
+                    upload_total: 1024,
+                    download_total: 4096,
+                    tx_bps: 512,
+                    rx_bps: 2048,
+                    active_flows_tcp: 3,
+                    active_flows_udp: 1,
+                    connections: vec![LocalVpnLiveConnection {
+                        id: "c1".into(),
+                        host: "example.com".into(),
+                        dst_port: 443,
+                        network: "tcp".into(),
+                        ..Default::default()
+                    }],
+                    sampled_at_ms: 1_700_000_000_123,
+                }))
+            }
+            async fn vpn_profile_doc_get(&self, profile_id: &str) -> Response {
+                Response::VpnProfileDoc(Box::new(LocalVpnProfileDoc {
+                    profile_id: profile_id.to_string(),
+                    name: "Local Test".into(),
+                    kind: "local".into(),
+                    read_only_source: false,
+                    raw_yaml: "proxies: []\n".into(),
+                    override_yaml: "prepend-rules:\n  - DOMAIN,example.com,DIRECT\n".into(),
+                    effective_yaml_preview: Some("mode: rule\n".into()),
+                    node_count: 2,
+                    updated_at_ms: Some(1_700_000_000_000),
+                    last_error: None,
+                }))
+            }
+            async fn vpn_profile_doc_save(&self, req: LocalVpnProfileDocSaveReq) -> Response {
+                Response::VpnProfileDocSaved(Box::new(LocalVpnProfileDocSaveResult {
+                    ok: true,
+                    profile_id: req.profile_id.unwrap_or_else(|| "local-new".into()),
+                    validated: true,
+                    activated: req.activate && !req.validate_only,
+                    rolled_back: false,
+                    node_count: 3,
+                    warnings: vec![],
+                    error: None,
+                    doc: None,
+                }))
+            }
+            async fn vpn_logs_get(
+                &self,
+                level: Option<&str>,
+                since_seq: Option<u64>,
+                _limit: Option<usize>,
+            ) -> Response {
+                Response::VpnLogs(LocalVpnLogsPage {
+                    entries: vec![LocalVpnLogEntry {
+                        seq: since_seq.unwrap_or(0) + 1,
+                        ts_ms: 1_700_000_000_500,
+                        level: level.unwrap_or("info").to_string(),
+                        payload: "connected".into(),
+                    }],
+                    next_seq: since_seq.unwrap_or(0) + 2,
+                    dropped_before_seq: 0,
+                    capacity: 5000,
+                    connected: true,
+                    stream_error: None,
+                })
+            }
+            async fn vpn_logs_clear(&self) -> Response {
+                Response::VpnLogsCleared { ok: true }
+            }
+        }
+
+        // Verify backward-compatible LocalVpnApplyReq deserialization (both array & delimited string for bypass).
+        let from_str: LocalVpnApplyReq = serde_json::from_value(serde_json::json!({
+            "system_proxy_bypass": "localhost;127.*;*.corp",
+            "tun_stack": "gvisor",
+            "tun_strict_route": false,
+            "tun_mtu": 1400,
+            "dns_enhanced_mode": "redir-host",
+            "unified_delay": false,
+            "tcp_concurrent": false,
+            "log_level": "debug",
+            "keep_core_running": true
+        }))
+        .unwrap();
+        assert_eq!(
+            from_str.system_proxy_bypass,
+            Some(vec![
+                "localhost".into(),
+                "127.*".into(),
+                "*.corp".into()
+            ])
+        );
+        assert_eq!(from_str.tun_stack.as_deref(), Some("gvisor"));
+        assert_eq!(from_str.tun_strict_route, Some(false));
+        assert_eq!(from_str.tun_mtu, Some(1400));
+        assert_eq!(from_str.dns_enhanced_mode.as_deref(), Some("redir-host"));
+        assert_eq!(from_str.unified_delay, Some(false));
+        assert_eq!(from_str.tcp_concurrent, Some(false));
+        assert_eq!(from_str.log_level.as_deref(), Some("debug"));
+        assert_eq!(from_str.keep_core_running, Some(true));
+
+        let from_arr: LocalVpnApplyReq = serde_json::from_value(serde_json::json!({
+            "system_proxy_bypass": ["127.0.0.1", "example.local"]
+        }))
+        .unwrap();
+        assert_eq!(
+            from_arr.system_proxy_bypass,
+            Some(vec!["127.0.0.1".into(), "example.local".into()])
+        );
+
+        // Verify person_may allows all new VPN verbs while receive_only_may rejects all of them.
+        for req in [
+            Request::VpnSetMode {
+                mode: "global".into(),
+            },
+            Request::VpnSelectMember {
+                group: "🚀 节点选择".into(),
+                member: "HK-01".into(),
+            },
+            Request::VpnProbeGroup {
+                group: "🚀 节点选择".into(),
+                url: None,
+                timeout_ms: Some(3000),
+            },
+            Request::VpnConnectionsFast,
+            Request::VpnProfileDocGet {
+                profile_id: "auto".into(),
+            },
+            Request::VpnProfileDocSave(LocalVpnProfileDocSaveReq::default()),
+            Request::VpnLogsGet {
+                level: Some("info".into()),
+                since_seq: Some(0),
+                limit: Some(100),
+            },
+            Request::VpnLogsClear,
+        ] {
+            assert!(person_may(&req), "person_may should allow {req:?}");
+            assert!(
+                !receive_only_may(&req),
+                "receive_only_may must deny {req:?}"
+            );
+        }
+
+        // Full duplex wire roundtrip over Scope::Person.
+        let (c_end, s_end) = tokio::io::duplex(32 * 1024);
+        let srv = tokio::spawn(async move {
+            serve_connection_scoped(
+                s_end,
+                &FastMock,
+                ClientPeer {
+                    uid: Some(1000),
+                    ..ClientPeer::UNKNOWN
+                },
+                Scope::Person,
+            )
+            .await
+        });
+        let mut client = Client::from_stream(c_end);
+
+        let mode_res = client.vpn_set_mode("global".into()).await.unwrap();
+        assert!(mode_res.ok && mode_res.applied);
+        assert_eq!(mode_res.mode, "global");
+
+        let sel_res = client
+            .vpn_select_member("🚀 节点选择".into(), "HK-01".into())
+            .await
+            .unwrap();
+        assert_eq!(sel_res.revision, 42);
+        assert!(sel_res.applied && sel_res.persisted);
+
+        let probe_res = client
+            .vpn_probe_group("🚀 节点选择".into(), None, Some(3000))
+            .await
+            .unwrap();
+        assert_eq!(probe_res.delays.get("HK-01"), Some(&Some(28)));
+        assert_eq!(probe_res.delays.get("US-01"), Some(&None));
+
+        let conns_res = client.vpn_connections_fast().await.unwrap();
+        assert!(conns_res.running);
+        assert_eq!(conns_res.rx_bps, 2048);
+        assert_eq!(conns_res.connections.len(), 1);
+
+        let doc = client.vpn_profile_doc_get("local-1".into()).await.unwrap();
+        assert_eq!(doc.kind, "local");
+        assert!(!doc.read_only_source);
+
+        let saved = client
+            .vpn_profile_doc_save(LocalVpnProfileDocSaveReq {
+                name: Some("New Local".into()),
+                raw_yaml: Some("proxies: []\n".into()),
+                activate: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(saved.ok && saved.validated && saved.activated);
+
+        let logs = client
+            .vpn_logs_get(Some("info".into()), Some(10), Some(50))
+            .await
+            .unwrap();
+        assert!(logs.connected);
+        assert_eq!(logs.entries.len(), 1);
+        assert_eq!(logs.entries[0].seq, 11);
+
+        assert!(client.vpn_logs_clear().await.unwrap());
 
         drop(client);
         srv.await.unwrap().unwrap();

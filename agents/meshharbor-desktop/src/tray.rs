@@ -459,9 +459,53 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let vpn_group_sub = Submenu::with_id_and_items(
         app,
         VPN_GROUP_SUBMENU_ID,
-        tray_i18n::vpn_proxy_group_submenu(lang),
+        tray_i18n::vpn_proxy_groups_submenu(lang),
         false,
         &[&vpn_no_nodes, &vpn_group_sep, &vpn_all_groups],
+    )?;
+    let vpn_profile_auto = CheckMenuItem::with_id(
+        app,
+        "tray_vpn_prof:init",
+        tray_i18n::vpn_profile_auto(lang),
+        false,
+        true,
+        None::<&str>,
+    )?;
+    let vpn_profile_sep = PredefinedMenuItem::separator(app)?;
+    let vpn_profile_refresh = MenuItem::with_id(
+        app,
+        VPN_PROFILE_REFRESH_ID,
+        tray_i18n::vpn_profile_refresh_active(lang),
+        false,
+        None::<&str>,
+    )?;
+    let vpn_profiles_sub = Submenu::with_id_and_items(
+        app,
+        VPN_PROFILES_SUBMENU_ID,
+        tray_i18n::vpn_profiles_submenu(lang),
+        false,
+        &[&vpn_profile_auto, &vpn_profile_sep, &vpn_profile_refresh],
+    )?;
+    let vpn_probe_active = MenuItem::with_id(
+        app,
+        VPN_PROBE_ACTIVE_ITEM_ID,
+        tray_i18n::vpn_test_active_group(lang),
+        false,
+        None::<&str>,
+    )?;
+    let vpn_stop = MenuItem::with_id(
+        app,
+        VPN_STOP_ITEM_ID,
+        tray_i18n::vpn_stop(lang),
+        false,
+        None::<&str>,
+    )?;
+    let vpn_open = MenuItem::with_id(
+        app,
+        VPN_OPEN_ITEM_ID,
+        tray_i18n::vpn_open(lang),
+        false,
+        None::<&str>,
     )?;
     let vpn_sep = PredefinedMenuItem::separator(app)?;
     let vpn_items = VpnMenuItems {
@@ -473,6 +517,10 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         mode_global: vpn_mode_global.clone(),
         mode_direct: vpn_mode_direct.clone(),
         group_sub: vpn_group_sub.clone(),
+        profiles_sub: vpn_profiles_sub.clone(),
+        probe_active: vpn_probe_active.clone(),
+        stop: vpn_stop.clone(),
+        open: vpn_open.clone(),
     };
     app.manage(vpn_items.clone());
 
@@ -509,6 +557,10 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &vpn_tun,
             &vpn_mode_sub,
             &vpn_group_sub,
+            &vpn_profiles_sub,
+            &vpn_probe_active,
+            &vpn_stop,
+            &vpn_open,
             &vpn_sep,
             &open_status,
             &open_globe,
@@ -531,7 +583,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         VPN_MODE_RULE_ID => handle_vpn_mode(app, "rule"),
         VPN_MODE_GLOBAL_ID => handle_vpn_mode(app, "global"),
         VPN_MODE_DIRECT_ID => handle_vpn_mode(app, "direct"),
+        VPN_PROFILE_REFRESH_ID => handle_vpn_profile_refresh(app),
+        VPN_PROBE_ACTIVE_ITEM_ID => handle_vpn_probe_active_group(app),
+        VPN_STOP_ITEM_ID => handle_vpn_stop(app),
+        VPN_OPEN_ITEM_ID => show_window(app, "/vpn"),
         VPN_ALL_GROUPS_ITEM_ID => show_window(app, "/vpn?tab=proxies"),
+        id if id.starts_with(VPN_PROFILE_ITEM_PREFIX) => handle_vpn_profile_select(app, id),
         id if id.starts_with(VPN_GROUP_MEMBER_PREFIX) => handle_vpn_group_member(app, id),
         ADD_ACCOUNT_ITEM_ID => start_add_account_from_tray(app),
         MANAGE_PROFILES_ITEM_ID => open_manage_profiles_modal(app),
@@ -4459,8 +4516,19 @@ const VPN_MODE_DIRECT_ID: &str = "tray_vpn_mode:direct";
 const VPN_GROUP_SUBMENU_ID: &str = "tray_vpn_group";
 const VPN_ALL_GROUPS_ITEM_ID: &str = "tray_vpn_open_all";
 const VPN_GROUP_MEMBER_PREFIX: &str = "tray_vpn_grp:";
+const VPN_GROUP_SUB_PREFIX: &str = "tray_vpn_gsub:";
+const VPN_GROUP_BUCKET_PREFIX: &str = "tray_vpn_gbkt:";
+const VPN_PROFILES_SUBMENU_ID: &str = "tray_vpn_profiles";
+const VPN_PROFILE_ITEM_PREFIX: &str = "tray_vpn_prof:";
+const VPN_PROFILE_REFRESH_ID: &str = "tray_vpn_prof_refresh";
+const VPN_PROBE_ACTIVE_ITEM_ID: &str = "tray_vpn_probe_active";
+const VPN_STOP_ITEM_ID: &str = "tray_vpn_stop";
+const VPN_OPEN_ITEM_ID: &str = "tray_vpn_open";
 const VPN_PRIMARY_GROUP_NAME: &str = "🚀 节点选择";
-const VPN_TRAY_MAX_GROUP_MEMBERS: usize = 12;
+const VPN_TRAY_MAX_GROUPS: usize = 64;
+const VPN_TRAY_MAX_MEMBERS_PER_GROUP: usize = 600;
+const VPN_TRAY_BUCKET_THRESHOLD: usize = 30;
+const VPN_TRAY_BUCKET_SIZE: usize = 25;
 const VPN_TRAY_LABEL_MAX_CHARS: usize = 48;
 const VPN_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// End-to-end deadline for tray VPN LocalAPI mutations (P1-20).
@@ -4479,6 +4547,10 @@ struct VpnMenuItems<R: Runtime> {
     mode_global: CheckMenuItem<R>,
     mode_direct: CheckMenuItem<R>,
     group_sub: Submenu<R>,
+    profiles_sub: Submenu<R>,
+    probe_active: MenuItem<R>,
+    stop: MenuItem<R>,
+    open: MenuItem<R>,
 }
 
 // Manual `Clone` avoids requiring `R: Clone` on generic `<R: Runtime>` callers.
@@ -4493,22 +4565,134 @@ impl<R: Runtime> Clone for VpnMenuItems<R> {
             mode_global: self.mode_global.clone(),
             mode_direct: self.mode_direct.clone(),
             group_sub: self.group_sub.clone(),
+            profiles_sub: self.profiles_sub.clone(),
+            probe_active: self.probe_active.clone(),
+            stop: self.stop.clone(),
+            open: self.open.clone(),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct VpnPrimaryGroupSnapshot {
+struct VpnGroupMemberSnapshot {
+    raw_name: String,
+    rtt_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnSelectableGroupSnapshot {
     raw_name: String,
     selected: Option<String>,
-    /// Bounded direct members (max 12) kept in exact stable order.
-    members: Vec<String>,
+    /// All direct members kept in exact stable order (bucketed in UI when >30).
+    members: Vec<VpnGroupMemberSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnProfileEntrySnapshot {
+    id: String,
+    /// Empty string for `auto` when no custom label was sent (renders localized `MeshHarbor Auto`).
+    raw_label: String,
+    is_auto: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnProfilesSnapshot {
+    active_id: String,
+    entries: Vec<VpnProfileEntrySnapshot>,
+}
+
+impl VpnProfilesSnapshot {
+    fn from_view(view: &meshharbor_localapi::LocalVpnSubscriptionsView) -> Self {
+        let active_id = {
+            let trimmed = view.active_subscription_id.trim();
+            if trimmed.is_empty() {
+                "auto".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let auto_active = active_id.eq_ignore_ascii_case("auto");
+        let auto_label = view
+            .auto_profile
+            .as_ref()
+            .map(|a| a.label.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+
+        let mut entries = vec![VpnProfileEntrySnapshot {
+            id: "auto".to_string(),
+            raw_label: auto_label,
+            is_auto: true,
+            active: auto_active,
+        }];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert("auto".to_string());
+
+        for sub in &view.custom_subscriptions {
+            if !sub.enabled {
+                continue;
+            }
+            let id = sub.id.trim();
+            if id.is_empty() || id.eq_ignore_ascii_case("auto") || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let name = sub.name.trim();
+            let raw_label = if name.is_empty() {
+                id.to_string()
+            } else {
+                name.to_string()
+            };
+            entries.push(VpnProfileEntrySnapshot {
+                id: id.to_string(),
+                raw_label,
+                is_auto: false,
+                active: !auto_active && active_id == id,
+            });
+        }
+
+        Self { active_id, entries }
+    }
+
+    fn fallback_from_status(status: &meshharbor_localapi::LocalVpnStatus) -> Self {
+        let active_id = status
+            .active_subscription_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let auto_active = active_id.eq_ignore_ascii_case("auto");
+        let mut entries = vec![VpnProfileEntrySnapshot {
+            id: "auto".to_string(),
+            raw_label: String::new(),
+            is_auto: true,
+            active: auto_active,
+        }];
+        if !auto_active {
+            let label = status
+                .active_profile_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(active_id.as_str())
+                .to_string();
+            entries.push(VpnProfileEntrySnapshot {
+                id: active_id.clone(),
+                raw_label: label,
+                is_auto: false,
+                active: true,
+            });
+        }
+        Self { active_id, entries }
+    }
 }
 
 /// Confirmed VPN snapshot stored for diffing & checkmark restoration.
-/// Deliberately excludes volatile counters (`bytes_tx`, `bytes_rx`, active TCP/UDP
-/// flow counts, and per-member RTT latencies) so background polls never churn the
-/// native OS tray menu.
+/// Deliberately excludes volatile traffic counters (`bytes_tx`, `bytes_rx`,
+/// `tx_bps`, `rx_bps`, and active TCP/UDP flow counts) so background traffic
+/// never churns the native OS tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VpnConfirmedSnapshot {
     auth_epoch: u64,
@@ -4522,12 +4706,18 @@ struct VpnConfirmedSnapshot {
     route_mode: String,
     system_proxy_enabled: bool,
     active_target: Option<String>,
-    primary_group: Option<VpnPrimaryGroupSnapshot>,
+    groups: Vec<VpnSelectableGroupSnapshot>,
+    profiles: VpnProfilesSnapshot,
     unsupported: bool,
 }
 
 impl VpnConfirmedSnapshot {
-    fn from_status(status: &meshharbor_localapi::LocalVpnStatus, auth_epoch: u64) -> Self {
+    fn from_status_with_profiles(
+        status: &meshharbor_localapi::LocalVpnStatus,
+        subs_view: Option<&meshharbor_localapi::LocalVpnSubscriptionsView>,
+        prev_profiles: Option<&VpnProfilesSnapshot>,
+        auth_epoch: u64,
+    ) -> Self {
         let unsupported = status.apply_state.eq_ignore_ascii_case("unsupported");
         let gateway_mode = normalize_vpn_gateway_mode(&status.gateway_mode).to_string();
         let route_mode = normalize_vpn_route_mode(&status.route_mode).to_string();
@@ -4535,26 +4725,37 @@ impl VpnConfirmedSnapshot {
         let enabled = !unsupported && status.running;
         let apply_failed = status.apply_state.eq_ignore_ascii_case("failed")
             || status.apply_state.eq_ignore_ascii_case("error");
-        let configured_failed_error = if !unsupported && !status.running && (gateway_mode != "off" || apply_failed) {
-            let detail = status
-                .apply_error
-                .as_deref()
-                .or(status.last_error.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_default();
-            Some(detail)
-        } else {
-            None
-        };
-        let primary_group = extract_primary_vpn_group(&status.groups);
+        let configured_failed_error =
+            if !unsupported && !status.running && (gateway_mode != "off" || apply_failed) {
+                let detail = status
+                    .apply_error
+                    .as_deref()
+                    .or(status.last_error.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                Some(detail)
+            } else {
+                None
+            };
+        let groups = extract_selectable_vpn_groups(&status.groups);
+        let preferred_group = groups
+            .iter()
+            .find(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
+            .or_else(|| groups.first());
         let active_target = status
             .active_paths
             .first()
             .map(|p| p.target.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| primary_group.as_ref().and_then(|g| g.selected.clone()));
+            .or_else(|| preferred_group.and_then(|g| g.selected.clone()));
+        let profiles = match subs_view {
+            Some(view) => VpnProfilesSnapshot::from_view(view),
+            None => prev_profiles
+                .cloned()
+                .unwrap_or_else(|| VpnProfilesSnapshot::fallback_from_status(status)),
+        };
         Self {
             auth_epoch,
             enabled,
@@ -4563,13 +4764,57 @@ impl VpnConfirmedSnapshot {
             gateway_mode,
             route_mode,
             active_target,
-            primary_group,
+            groups,
+            profiles,
             unsupported,
         }
     }
 
+    #[cfg(test)]
+    fn from_status(status: &meshharbor_localapi::LocalVpnStatus, auth_epoch: u64) -> Self {
+        Self::from_status_with_profiles(status, None, None, auth_epoch)
+    }
+
     fn tun_enabled(&self) -> bool {
         self.enabled && self.gateway_mode == "tun"
+    }
+
+    fn active_group(&self) -> Option<&VpnSelectableGroupSnapshot> {
+        self.groups
+            .iter()
+            .find(|g| g.raw_name == VPN_PRIMARY_GROUP_NAME)
+            .or_else(|| self.groups.first())
+    }
+
+    fn active_group_name(&self) -> Option<&str> {
+        self.active_group().map(|g| g.raw_name.as_str())
+    }
+
+    fn selected_member_for(&self, group_name: &str) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|g| g.raw_name == group_name)
+            .and_then(|g| g.selected.as_deref())
+    }
+
+    fn apply_selected_member(&mut self, group_name: &str, member_name: &str) {
+        let is_active_group = self.active_group_name() == Some(group_name);
+        if let Some(grp) = self.groups.iter_mut().find(|g| g.raw_name == group_name) {
+            grp.selected = Some(member_name.to_string());
+        }
+        if is_active_group {
+            self.active_target = Some(member_name.to_string());
+        }
+    }
+
+    fn apply_probe_delays(&mut self, delays: &std::collections::BTreeMap<String, Option<u32>>) {
+        for grp in &mut self.groups {
+            for member in &mut grp.members {
+                if let Some(&rtt_opt) = delays.get(&member.raw_name) {
+                    member.rtt_ms = rtt_opt.filter(|&ms| ms > 0);
+                }
+            }
+        }
     }
 }
 
@@ -4581,12 +4826,21 @@ struct VpnGroupSlotEntry {
     raw_member: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnProfileSlotEntry {
+    auth_epoch: u64,
+    profile_gen: u64,
+    profile_id: String,
+}
+
 #[derive(Default)]
 struct VpnTrayState {
     write_in_flight: bool,
     op_gen: u64,
     group_gen: u64,
     group_slots: HashMap<String, VpnGroupSlotEntry>,
+    profile_gen: u64,
+    profile_slots: HashMap<String, VpnProfileSlotEntry>,
     last_confirmed: Option<VpnConfirmedSnapshot>,
     runtime_unavailable_epoch: Option<u64>,
     runtime_unavailable_conn_gen: u64,
@@ -4594,6 +4848,10 @@ struct VpnTrayState {
     /// Dedicated VPN tray error state (strictly separate from `LOGIN_UI.error`).
     vpn_error: Option<(String, std::time::Instant)>,
     force_reconcile: bool,
+    /// When a fast-path RPC (`SetMode`, `SelectMember`, `ProbeGroup`) just
+    /// updated `last_confirmed` authoritatively, render immediately without an
+    /// extra `vpn_status()` round-trip on that wake tick.
+    skip_next_poll: bool,
 }
 
 static VPN_TRAY_STATE: std::sync::LazyLock<Mutex<VpnTrayState>> =
@@ -4652,8 +4910,55 @@ impl Drop for VpnWriteBusyGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnGroupMemberModel {
+    raw_name: String,
+    display_label: String,
+    is_selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnMemberBucketModel {
+    label: String,
+    start_idx: usize,
+    end_idx: usize,
+    members: Vec<VpnGroupMemberModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VpnGroupMembersLayout {
+    Flat(Vec<VpnGroupMemberModel>),
+    Bucketed(Vec<VpnMemberBucketModel>),
+}
+
+impl VpnGroupMembersLayout {
+    fn raw_member_names(&self) -> Vec<String> {
+        match self {
+            Self::Flat(list) => list.iter().map(|m| m.raw_name.clone()).collect(),
+            Self::Bucketed(buckets) => buckets
+                .iter()
+                .flat_map(|b| b.members.iter().map(|m| m.raw_name.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnGroupSubmenuModel {
+    raw_name: String,
+    display_title: String,
+    layout: VpnGroupMembersLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VpnProfileMenuModel {
+    profile_id: String,
+    display_label: String,
+    is_active: bool,
+}
+
 /// Rendered VPN menu model used for in-place diffing. Compares BOTH `(lang, lang_gen)`
-/// and excludes volatile byte/RTT counters.
+/// and excludes volatile traffic byte/flow counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VpnMenuModel {
     lang: Lang,
@@ -4665,10 +4970,14 @@ struct VpnMenuModel {
     route_mode: String,
     group_sub_text: String,
     group_sub_enabled: bool,
-    group_raw_name: Option<String>,
-    /// `(raw_member, sanitized_display_label, is_selected)` in stable order.
-    group_members: Vec<(String, String, bool)>,
+    groups: Vec<VpnGroupSubmenuModel>,
     open_all_enabled: bool,
+    profiles_sub_enabled: bool,
+    profiles: Vec<VpnProfileMenuModel>,
+    profile_refresh_enabled: bool,
+    probe_active_enabled: bool,
+    stop_enabled: bool,
+    open_enabled: bool,
 }
 
 fn normalize_vpn_gateway_mode(raw: &str) -> &'static str {
@@ -4708,7 +5017,7 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// Sanitize untrusted group/member labels for native OS menus:
+/// Sanitize untrusted group/member/profile labels for native OS menus:
 /// strips control and Unicode BiDi characters, collapses whitespace, truncates
 /// to `max_chars` Unicode scalar values, and escapes `&` -> `&&` so Win32/GTK
 /// `muda` never interprets `&` as an accelerator mnemonic.
@@ -4745,6 +5054,29 @@ fn sanitize_tray_label(raw: &str, max_chars: usize) -> String {
     truncated.replace('&', "&&")
 }
 
+fn format_vpn_member_label(raw_name: &str, rtt_ms: Option<u32>) -> String {
+    match rtt_ms.filter(|&ms| ms > 0) {
+        Some(ms) => {
+            let suffix = format!(" · {ms} ms");
+            let max_name = VPN_TRAY_LABEL_MAX_CHARS.saturating_sub(suffix.chars().count());
+            let clean = sanitize_tray_label(raw_name, max_name.max(12));
+            format!("{clean}{suffix}")
+        }
+        None => sanitize_tray_label(raw_name, VPN_TRAY_LABEL_MAX_CHARS),
+    }
+}
+
+fn format_vpn_group_title(raw_name: &str, selected: Option<&str>) -> String {
+    match selected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sel) => {
+            let clean_group = sanitize_tray_label(raw_name, 22);
+            let clean_sel = sanitize_tray_label(sel, 22);
+            format!("{clean_group} ({clean_sel})")
+        }
+        None => sanitize_tray_label(raw_name, VPN_TRAY_LABEL_MAX_CHARS),
+    }
+}
+
 /// Format an opaque generation-bound menu ID: `tray_vpn_grp:<gen_hex>:<slot_hex>`.
 fn format_vpn_group_member_id(group_gen: u64, slot_idx: usize) -> String {
     format!("{VPN_GROUP_MEMBER_PREFIX}{group_gen:08x}:{slot_idx:02x}")
@@ -4759,6 +5091,28 @@ fn parse_vpn_group_member_id(id: &str) -> Option<(u64, usize)> {
     Some((group_gen, slot))
 }
 
+fn format_vpn_group_sub_id(group_gen: u64, group_idx: usize) -> String {
+    format!("{VPN_GROUP_SUB_PREFIX}{group_gen:08x}:{group_idx:02x}")
+}
+
+fn format_vpn_group_bucket_id(group_gen: u64, group_idx: usize, bucket_idx: usize) -> String {
+    format!("{VPN_GROUP_BUCKET_PREFIX}{group_gen:08x}:{group_idx:02x}:{bucket_idx:02x}")
+}
+
+/// Format an opaque generation-bound profile menu ID: `tray_vpn_prof:<gen_hex>:<slot_hex>`.
+fn format_vpn_profile_id(profile_gen: u64, slot_idx: usize) -> String {
+    format!("{VPN_PROFILE_ITEM_PREFIX}{profile_gen:08x}:{slot_idx:02x}")
+}
+
+/// Parse `tray_vpn_prof:<gen_hex>:<slot_hex>` into `(profile_gen, slot_idx)`.
+fn parse_vpn_profile_id(id: &str) -> Option<(u64, usize)> {
+    let rest = id.strip_prefix(VPN_PROFILE_ITEM_PREFIX)?;
+    let (gen_hex, slot_hex) = rest.split_once(':')?;
+    let profile_gen = u64::from_str_radix(gen_hex, 16).ok()?;
+    let slot = usize::from_str_radix(slot_hex, 16).ok()?;
+    Some((profile_gen, slot))
+}
+
 fn is_manual_selector_group(group: &serde_json::Value) -> bool {
     match group
         .get("type")
@@ -4767,36 +5121,55 @@ fn is_manual_selector_group(group: &serde_json::Value) -> bool {
         .map(str::trim)
     {
         None | Some("") => true,
-        Some(kind) => kind.eq_ignore_ascii_case("select"),
+        Some(kind) => kind.eq_ignore_ascii_case("select") || kind.eq_ignore_ascii_case("selector"),
     }
 }
 
-/// Pick the single primary manual selector group (`🚀 节点选择` preferred, else
-/// first manual selector with direct members), keeping up to 12 direct members
-/// in exact stable order (never reordered on click).
-fn extract_primary_vpn_group(groups_val: &serde_json::Value) -> Option<VpnPrimaryGroupSnapshot> {
-    let arr = groups_val
+/// Extract ALL selectable policy groups in exact daemon order (removing the old
+/// 1-group / 12-member caps), retaining live `rtt_ms` per member and stable order.
+fn extract_selectable_vpn_groups(groups_val: &serde_json::Value) -> Vec<VpnSelectableGroupSnapshot> {
+    let Some(arr) = groups_val
         .as_array()
-        .or_else(|| groups_val.get("groups").and_then(|v| v.as_array()))?;
+        .or_else(|| groups_val.get("groups").and_then(|v| v.as_array()))
+    else {
+        return Vec::new();
+    };
 
-    let parse_group = |g: &serde_json::Value| -> Option<VpnPrimaryGroupSnapshot> {
-        if !is_manual_selector_group(g) {
-            return None;
+    let mut seen_groups = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for g in arr {
+        if out.len() >= VPN_TRAY_MAX_GROUPS {
+            break;
         }
-        let raw_name = g.get("name")?.as_str()?.trim();
-        if raw_name.is_empty() {
-            return None;
+        if !is_manual_selector_group(g) {
+            continue;
+        }
+        let Some(raw_name) = g.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if raw_name.is_empty() || !seen_groups.insert(raw_name.to_string()) {
+            continue;
         }
         let selected = g
             .get("selected")
+            .or_else(|| g.get("now"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let raw_members = g.get("members").and_then(|v| v.as_array())?;
+        let Some(raw_members) = g
+            .get("members")
+            .or_else(|| g.get("all"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+
+        let mut seen_members = std::collections::HashSet::new();
         let mut members = Vec::new();
         for item in raw_members {
-            if members.len() >= VPN_TRAY_MAX_GROUP_MEMBERS {
+            if members.len() >= VPN_TRAY_MAX_MEMBERS_PER_GROUP {
                 break;
             }
             let name = item
@@ -4804,28 +5177,61 @@ fn extract_primary_vpn_group(groups_val: &serde_json::Value) -> Option<VpnPrimar
                 .or_else(|| item.get("name").and_then(|v| v.as_str()))
                 .map(str::trim)
                 .unwrap_or("");
-            if name.is_empty() || members.iter().any(|existing: &String| existing == name) {
+            if name.is_empty() || !seen_members.insert(name.to_string()) {
                 continue;
             }
-            members.push(name.to_string());
+            let rtt_ms = item
+                .get("rtt_ms")
+                .or_else(|| item.get("delay"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&ms| ms > 0);
+            members.push(VpnGroupMemberSnapshot {
+                raw_name: name.to_string(),
+                rtt_ms,
+            });
         }
         if members.is_empty() {
-            return None;
+            continue;
         }
-        Some(VpnPrimaryGroupSnapshot {
+        out.push(VpnSelectableGroupSnapshot {
             raw_name: raw_name.to_string(),
             selected,
             members,
-        })
-    };
-
-    if let Some(preferred) = arr.iter().find_map(|g| {
-        let parsed = parse_group(g)?;
-        (parsed.raw_name == VPN_PRIMARY_GROUP_NAME).then_some(parsed)
-    }) {
-        return Some(preferred);
+        });
     }
-    arr.iter().find_map(parse_group)
+
+    out
+}
+
+/// Keep <= 30 members directly inside a group submenu; bucket larger groups into
+/// crisp 25-member submenus (marking whichever bucket holds the active node).
+fn bucket_vpn_group_members(members: Vec<VpnGroupMemberModel>) -> VpnGroupMembersLayout {
+    if members.len() <= VPN_TRAY_BUCKET_THRESHOLD {
+        return VpnGroupMembersLayout::Flat(members);
+    }
+    let mut buckets = Vec::new();
+    let mut offset = 0usize;
+    for chunk in members.chunks(VPN_TRAY_BUCKET_SIZE) {
+        let start_idx = offset + 1;
+        let end_idx = offset + chunk.len();
+        offset = end_idx;
+        let active_in_bucket = chunk.iter().find(|m| m.is_selected);
+        let label = match active_in_bucket {
+            Some(sel) => {
+                let clean_sel = sanitize_tray_label(&sel.raw_name, 20);
+                format!("✓ {start_idx}–{end_idx} ({clean_sel})")
+            }
+            None => format!("{start_idx}–{end_idx}"),
+        };
+        buckets.push(VpnMemberBucketModel {
+            label,
+            start_idx,
+            end_idx,
+            members: chunk.to_vec(),
+        });
+    }
+    VpnGroupMembersLayout::Bucketed(buckets)
 }
 
 fn is_vpn_runtime_unavailable_error(err: &str) -> bool {
@@ -4842,51 +5248,50 @@ fn vpn_poll_allowed(account_state: u8, signing_out: bool) -> bool {
     !signing_out && account_state == TRAY_ACCOUNT_SIGNED_IN
 }
 
-fn build_vpn_mode_req(mode: &str) -> meshharbor_localapi::LocalVpnApplyReq {
+/// Clash Verge Rev decoupled lifecycle: turning System Proxy ON activates VPN
+/// directly in `proxy` mode with OS system proxy enabled; turning it OFF keeps
+/// the local mixed-port core alive (`keep_core_running: Some(true)`).
+fn build_vpn_sysproxy_req(desired: bool) -> meshharbor_localapi::LocalVpnApplyReq {
     meshharbor_localapi::LocalVpnApplyReq {
-        route_mode: Some(normalize_vpn_route_mode(mode).to_string()),
+        enabled: Some(true),
+        gateway_mode: Some("proxy".to_string()),
+        system_proxy: Some(desired),
+        keep_core_running: Some(true),
         ..Default::default()
     }
 }
 
-/// Clash Verge Rev parity: turning System Proxy ON activates VPN directly in
-/// `proxy` mode with OS system proxy enabled (switching off TUN if active);
-/// turning it OFF disables OS system proxy and stops VPN.
-fn build_vpn_sysproxy_req(desired: bool) -> meshharbor_localapi::LocalVpnApplyReq {
-    if desired {
-        meshharbor_localapi::LocalVpnApplyReq {
-            enabled: Some(true),
-            gateway_mode: Some("proxy".to_string()),
-            system_proxy: Some(true),
-            ..Default::default()
-        }
-    } else {
-        meshharbor_localapi::LocalVpnApplyReq {
-            enabled: Some(false),
-            gateway_mode: Some("off".to_string()),
-            system_proxy: Some(false),
-            ..Default::default()
-        }
-    }
-}
-
-/// Clash Verge Rev parity: turning TUN Mode ON activates VPN directly in
-/// `tun` mode (and clears OS system proxy); turning it OFF stops VPN.
+/// Clash Verge Rev decoupled lifecycle: turning TUN Mode ON activates VPN in
+/// `tun` mode (clearing OS system proxy); turning it OFF drops back to local
+/// mixed-port `proxy` mode while keeping core alive (`keep_core_running: Some(true)`).
 fn build_vpn_tun_req(desired: bool) -> meshharbor_localapi::LocalVpnApplyReq {
     if desired {
         meshharbor_localapi::LocalVpnApplyReq {
             enabled: Some(true),
             gateway_mode: Some("tun".to_string()),
             system_proxy: Some(false),
+            keep_core_running: Some(true),
             ..Default::default()
         }
     } else {
         meshharbor_localapi::LocalVpnApplyReq {
-            enabled: Some(false),
-            gateway_mode: Some("off".to_string()),
+            enabled: Some(true),
+            gateway_mode: Some("proxy".to_string()),
             system_proxy: Some(false),
+            keep_core_running: Some(true),
             ..Default::default()
         }
+    }
+}
+
+/// Explicit Stop VPN action: stops OS takeover AND shuts down the local core.
+fn build_vpn_stop_req() -> meshharbor_localapi::LocalVpnApplyReq {
+    meshharbor_localapi::LocalVpnApplyReq {
+        enabled: Some(false),
+        gateway_mode: Some("off".to_string()),
+        system_proxy: Some(false),
+        keep_core_running: Some(false),
+        ..Default::default()
     }
 }
 
@@ -4899,6 +5304,12 @@ fn build_vpn_menu_model(
     lang: Lang,
     lang_gen: u64,
 ) -> VpnMenuModel {
+    let default_profiles = vec![VpnProfileMenuModel {
+        profile_id: "auto".to_string(),
+        display_label: tray_i18n::vpn_profile_auto(lang).to_string(),
+        is_active: true,
+    }];
+
     if !signed_in {
         return VpnMenuModel {
             lang,
@@ -4908,11 +5319,16 @@ fn build_vpn_menu_model(
             sysproxy_checked: false,
             tun_checked: false,
             route_mode: "rule".to_string(),
-            group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
+            group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
-            group_raw_name: None,
-            group_members: Vec::new(),
+            groups: Vec::new(),
             open_all_enabled: false,
+            profiles_sub_enabled: false,
+            profiles: default_profiles,
+            profile_refresh_enabled: false,
+            probe_active_enabled: false,
+            stop_enabled: false,
+            open_enabled: false,
         };
     }
 
@@ -4926,11 +5342,16 @@ fn build_vpn_menu_model(
             sysproxy_checked: false,
             tun_checked: false,
             route_mode: "rule".to_string(),
-            group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
+            group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
-            group_raw_name: None,
-            group_members: Vec::new(),
+            groups: Vec::new(),
             open_all_enabled: false,
+            profiles_sub_enabled: false,
+            profiles: default_profiles,
+            profile_refresh_enabled: false,
+            probe_active_enabled: false,
+            stop_enabled: false,
+            open_enabled: true,
         };
     }
 
@@ -4954,11 +5375,16 @@ fn build_vpn_menu_model(
             sysproxy_checked: false,
             tun_checked: false,
             route_mode: "rule".to_string(),
-            group_sub_text: tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
+            group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
             group_sub_enabled: false,
-            group_raw_name: None,
-            group_members: Vec::new(),
+            groups: Vec::new(),
             open_all_enabled: true,
+            profiles_sub_enabled: false,
+            profiles: default_profiles,
+            profile_refresh_enabled: false,
+            probe_active_enabled: false,
+            stop_enabled: false,
+            open_enabled: true,
         };
     };
 
@@ -4998,28 +5424,45 @@ fn build_vpn_menu_model(
     };
 
     let controls_enabled = !write_in_flight;
-    let (group_sub_text, group_raw_name, group_members) = match snap.primary_group.as_ref() {
-        Some(group) => {
-            let clean_group = sanitize_tray_label(&group.raw_name, 28);
-            let sub_text = tray_i18n::vpn_proxy_group_with_name(lang, &clean_group);
-            let members: Vec<(String, String, bool)> = group
+    let groups: Vec<VpnGroupSubmenuModel> = snap
+        .groups
+        .iter()
+        .map(|g| {
+            let display_title = format_vpn_group_title(&g.raw_name, g.selected.as_deref());
+            let members: Vec<VpnGroupMemberModel> = g
                 .members
                 .iter()
-                .take(VPN_TRAY_MAX_GROUP_MEMBERS)
-                .map(|raw| {
-                    let display = sanitize_tray_label(raw, VPN_TRAY_LABEL_MAX_CHARS);
-                    let selected = group.selected.as_deref() == Some(raw.as_str());
-                    (raw.clone(), display, selected)
+                .map(|m| VpnGroupMemberModel {
+                    raw_name: m.raw_name.clone(),
+                    display_label: format_vpn_member_label(&m.raw_name, m.rtt_ms),
+                    is_selected: g.selected.as_deref() == Some(m.raw_name.as_str()),
                 })
                 .collect();
-            (sub_text, Some(group.raw_name.clone()), members)
-        }
-        None => (
-            tray_i18n::vpn_proxy_group_submenu(lang).to_string(),
-            None,
-            Vec::new(),
-        ),
-    };
+            VpnGroupSubmenuModel {
+                raw_name: g.raw_name.clone(),
+                display_title,
+                layout: bucket_vpn_group_members(members),
+            }
+        })
+        .collect();
+
+    let profiles: Vec<VpnProfileMenuModel> = snap
+        .profiles
+        .entries
+        .iter()
+        .map(|p| {
+            let display_label = if p.is_auto && p.raw_label.trim().is_empty() {
+                tray_i18n::vpn_profile_auto(lang).to_string()
+            } else {
+                sanitize_tray_label(&p.raw_label, VPN_TRAY_LABEL_MAX_CHARS)
+            };
+            VpnProfileMenuModel {
+                profile_id: p.id.clone(),
+                display_label,
+                is_active: p.active,
+            }
+        })
+        .collect();
 
     VpnMenuModel {
         lang,
@@ -5029,21 +5472,52 @@ fn build_vpn_menu_model(
         sysproxy_checked: snap.system_proxy_enabled,
         tun_checked: snap.tun_enabled(),
         route_mode: snap.route_mode.clone(),
-        group_sub_text,
+        group_sub_text: tray_i18n::vpn_proxy_groups_submenu(lang).to_string(),
         group_sub_enabled: true,
-        group_raw_name,
-        group_members,
+        groups,
         open_all_enabled: true,
+        profiles_sub_enabled: true,
+        profiles,
+        profile_refresh_enabled: controls_enabled,
+        probe_active_enabled: controls_enabled && snap.active_group_name().is_some(),
+        stop_enabled: controls_enabled && snap.enabled,
+        open_enabled: true,
+    }
+}
+
+fn restore_group_submenu_checkmarks<R: Runtime>(
+    submenu: &Submenu<R>,
+    confirmed: Option<&VpnConfirmedSnapshot>,
+    group_slots: &HashMap<String, VpnGroupSlotEntry>,
+) {
+    let Ok(children) = submenu.items() else {
+        return;
+    };
+    for kind in children {
+        match kind {
+            tauri::menu::MenuItemKind::Check(chk) => {
+                let is_sel = group_slots.get(chk.id().as_ref()).is_some_and(|slot| {
+                    confirmed.and_then(|c| c.selected_member_for(&slot.raw_group))
+                        == Some(slot.raw_member.as_str())
+                });
+                let _ = chk.set_checked(is_sel);
+            }
+            tauri::menu::MenuItemKind::Submenu(child_sub) => {
+                restore_group_submenu_checkmarks(&child_sub, confirmed, group_slots);
+            }
+            _ => {}
+        }
     }
 }
 
 /// Immediately revert OS native `CheckMenuItem` auto-toggles back to the last
 /// confirmed state (used on rejected concurrent clicks, no-op clicks, and
-/// while an async VPN apply is in flight).
+/// while an async VPN mutation is in flight).
 fn restore_vpn_checkmarks<R: Runtime>(
     items: &VpnMenuItems<R>,
     confirmed: Option<&VpnConfirmedSnapshot>,
     group_slots: &HashMap<String, VpnGroupSlotEntry>,
+    profile_slots: &HashMap<String, VpnProfileSlotEntry>,
 ) {
     let sysproxy_checked = confirmed.is_some_and(|c| c.system_proxy_enabled);
     let tun_checked = confirmed.is_some_and(VpnConfirmedSnapshot::tun_enabled);
@@ -5056,30 +5530,37 @@ fn restore_vpn_checkmarks<R: Runtime>(
     let _ = items.mode_global.set_checked(route_mode == "global");
     let _ = items.mode_direct.set_checked(route_mode == "direct");
 
-    let selected_member = confirmed
-        .and_then(|c| c.primary_group.as_ref())
-        .and_then(|g| g.selected.as_deref());
-    if let Ok(children) = items.group_sub.items() {
+    restore_group_submenu_checkmarks(&items.group_sub, confirmed, group_slots);
+
+    let active_profile_id = confirmed
+        .map(|c| c.profiles.active_id.as_str())
+        .unwrap_or("auto");
+    if let Ok(children) = items.profiles_sub.items() {
         for kind in children {
             if let tauri::menu::MenuItemKind::Check(chk) = kind {
-                let is_sel = group_slots
+                let is_sel = profile_slots
                     .get(chk.id().as_ref())
-                    .is_some_and(|slot| selected_member == Some(slot.raw_member.as_str()));
+                    .is_some_and(|slot| slot.profile_id.eq_ignore_ascii_case(active_profile_id));
                 let _ = chk.set_checked(is_sel);
             }
         }
     }
 }
 
-/// Cached handles for `vpn_group_sub` so selection, busy, and language changes
-/// mutate existing `CheckMenuItem`/`MenuItem` handles strictly in place with
-/// zero native Win32 `WM_COMMAND` ID allocations (P1-22).
+struct VpnCachedGroupSubmenu<R: Runtime> {
+    submenu: Submenu<R>,
+    bucket_submenus: Vec<Submenu<R>>,
+    member_items: Vec<CheckMenuItem<R>>,
+}
+
+/// Cached handles for `vpn_group_sub` so selection, live RTT updates, busy, and
+/// language changes mutate existing `Submenu`/`CheckMenuItem`/`MenuItem` handles
+/// strictly in place with zero native Win32 `WM_COMMAND` ID allocations (P1-22).
 struct VpnGroupSubmenuCache<R: Runtime> {
     initialized: bool,
     auth_epoch: u64,
-    group_raw_name: Option<String>,
-    member_raw_names: Vec<String>,
-    member_items: Vec<CheckMenuItem<R>>,
+    structure: Vec<(String, Vec<String>)>,
+    groups: Vec<VpnCachedGroupSubmenu<R>>,
     empty_item: Option<MenuItem<R>>,
     all_item: Option<MenuItem<R>>,
 }
@@ -5089,22 +5570,45 @@ impl<R: Runtime> Default for VpnGroupSubmenuCache<R> {
         Self {
             initialized: false,
             auth_epoch: 0,
-            group_raw_name: None,
-            member_raw_names: Vec::new(),
-            member_items: Vec::new(),
+            structure: Vec::new(),
+            groups: Vec::new(),
             empty_item: None,
             all_item: None,
         }
     }
 }
 
+/// Cached handles for `vpn_profiles_sub` so active profile switches, busy, and
+/// language changes mutate existing handles strictly in place.
+struct VpnProfilesSubmenuCache<R: Runtime> {
+    initialized: bool,
+    auth_epoch: u64,
+    profile_ids: Vec<String>,
+    profile_items: Vec<CheckMenuItem<R>>,
+    refresh_item: Option<MenuItem<R>>,
+}
+
+impl<R: Runtime> Default for VpnProfilesSubmenuCache<R> {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            auth_epoch: 0,
+            profile_ids: Vec::new(),
+            profile_items: Vec::new(),
+            refresh_item: None,
+        }
+    }
+}
+
 /// Apply `model` to `items` purely in-place via `muda` setters.
 /// Commits `*rendered = Some(model)` ONLY after every setter returns `Ok(())`.
+#[allow(clippy::too_many_arguments)]
 fn apply_vpn_menu_model<R: Runtime>(
     app: &AppHandle<R>,
     items: &VpnMenuItems<R>,
     rendered: &mut Option<VpnMenuModel>,
     group_cache: &mut VpnGroupSubmenuCache<R>,
+    profiles_cache: &mut VpnProfilesSubmenuCache<R>,
     model: VpnMenuModel,
     auth_epoch: u64,
     force: bool,
@@ -5146,6 +5650,22 @@ fn apply_vpn_menu_model<R: Runtime>(
             .mode_direct
             .set_text(tray_i18n::vpn_mode_direct(model.lang))
             .is_ok();
+        all_ok &= items
+            .profiles_sub
+            .set_text(tray_i18n::vpn_profiles_submenu(model.lang))
+            .is_ok();
+        all_ok &= items
+            .probe_active
+            .set_text(tray_i18n::vpn_test_active_group(model.lang))
+            .is_ok();
+        all_ok &= items
+            .stop
+            .set_text(tray_i18n::vpn_stop(model.lang))
+            .is_ok();
+        all_ok &= items
+            .open
+            .set_text(tray_i18n::vpn_open(model.lang))
+            .is_ok();
     }
 
     if force || prev.is_none_or(|p| p.controls_enabled != model.controls_enabled) {
@@ -5186,6 +5706,19 @@ fn apply_vpn_menu_model<R: Runtime>(
             .is_ok();
     }
 
+    if force || prev.is_none_or(|p| p.probe_active_enabled != model.probe_active_enabled) {
+        all_ok &= items
+            .probe_active
+            .set_enabled(model.probe_active_enabled)
+            .is_ok();
+    }
+    if force || prev.is_none_or(|p| p.stop_enabled != model.stop_enabled) {
+        all_ok &= items.stop.set_enabled(model.stop_enabled).is_ok();
+    }
+    if force || prev.is_none_or(|p| p.open_enabled != model.open_enabled) {
+        all_ok &= items.open.set_enabled(model.open_enabled).is_ok();
+    }
+
     if force || prev.is_none_or(|p| p.group_sub_text != model.group_sub_text) {
         all_ok &= items.group_sub.set_text(&model.group_sub_text).is_ok();
     }
@@ -5197,36 +5730,56 @@ fn apply_vpn_menu_model<R: Runtime>(
             .is_ok();
     }
 
-    let next_member_names: Vec<String> = model
-        .group_members
+    // ── Proxy Groups ▶ <Group> ▶ <Members (bucketed when >30)> ──────────
+    let next_structure: Vec<(String, Vec<String>)> = model
+        .groups
         .iter()
-        .map(|(raw, _, _)| raw.clone())
+        .map(|g| (g.raw_name.clone(), g.layout.raw_member_names()))
         .collect();
-    let has_members = model.group_raw_name.is_some() && !next_member_names.is_empty();
+    let has_groups = !next_structure.is_empty();
     let group_structure_unchanged = group_cache.initialized
         && group_cache.auth_epoch == auth_epoch
-        && group_cache.group_raw_name == model.group_raw_name
-        && group_cache.member_raw_names == next_member_names
-        && (has_members == group_cache.empty_item.is_none());
+        && group_cache.structure == next_structure
+        && (has_groups == group_cache.empty_item.is_none());
 
     if group_structure_unchanged {
-        // P1-22: mutate existing VPN group items in place without allocating new IDs!
         let group_state_changed = force
             || lang_changed
             || prev.is_none_or(|p| {
-                p.group_members != model.group_members
+                p.groups != model.groups
                     || p.controls_enabled != model.controls_enabled
                     || p.open_all_enabled != model.open_all_enabled
             });
         if group_state_changed {
-            for (chk, (_, display_label, is_selected)) in group_cache
-                .member_items
-                .iter()
-                .zip(model.group_members.iter())
-            {
-                all_ok &= chk.set_text(display_label).is_ok();
-                all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
-                all_ok &= chk.set_checked(*is_selected).is_ok();
+            for (cached_grp, grp_model) in group_cache.groups.iter().zip(model.groups.iter()) {
+                all_ok &= cached_grp.submenu.set_text(&grp_model.display_title).is_ok();
+                all_ok &= cached_grp.submenu.set_enabled(model.controls_enabled).is_ok();
+                match &grp_model.layout {
+                    VpnGroupMembersLayout::Flat(members) => {
+                        for (chk, m) in cached_grp.member_items.iter().zip(members.iter()) {
+                            all_ok &= chk.set_text(&m.display_label).is_ok();
+                            all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
+                            all_ok &= chk.set_checked(m.is_selected).is_ok();
+                        }
+                    }
+                    VpnGroupMembersLayout::Bucketed(buckets) => {
+                        for (b_sub, bucket) in
+                            cached_grp.bucket_submenus.iter().zip(buckets.iter())
+                        {
+                            all_ok &= b_sub.set_text(&bucket.label).is_ok();
+                            all_ok &= b_sub.set_enabled(model.controls_enabled).is_ok();
+                        }
+                        for (chk, m) in cached_grp
+                            .member_items
+                            .iter()
+                            .zip(buckets.iter().flat_map(|b| b.members.iter()))
+                        {
+                            all_ok &= chk.set_text(&m.display_label).is_ok();
+                            all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
+                            all_ok &= chk.set_checked(m.is_selected).is_ok();
+                        }
+                    }
+                }
             }
             if let Some(ref empty) = group_cache.empty_item
                 && (force || lang_changed)
@@ -5258,44 +5811,121 @@ fn apply_vpn_menu_model<R: Runtime>(
             all_ok = false;
         }
 
-        group_cache.member_items.clear();
+        group_cache.groups.clear();
         group_cache.empty_item = None;
         group_cache.all_item = None;
 
-        if let Some(ref raw_group) = model.group_raw_name
-            && !model.group_members.is_empty()
-        {
-            for (idx, (raw_member, display_label, is_selected)) in
-                model.group_members.iter().enumerate()
-            {
-                let item_id = format_vpn_group_member_id(next_gen, idx);
-                match CheckMenuItem::with_id(
+        if !model.groups.is_empty() {
+            let mut slot_idx = 0usize;
+            for (group_idx, grp_model) in model.groups.iter().enumerate() {
+                let gsub_id = format_vpn_group_sub_id(next_gen, group_idx);
+                let Ok(gsub) = Submenu::with_id(
                     app,
-                    &item_id,
-                    display_label,
+                    &gsub_id,
+                    &grp_model.display_title,
                     model.controls_enabled,
-                    *is_selected,
-                    None::<&str>,
-                ) {
-                    Ok(chk) => {
-                        if items.group_sub.append(&chk).is_ok() {
-                            group_cache.member_items.push(chk);
-                            new_slots.insert(
-                                item_id,
-                                VpnGroupSlotEntry {
-                                    auth_epoch,
-                                    group_gen: next_gen,
-                                    raw_group: raw_group.clone(),
-                                    raw_member: raw_member.clone(),
-                                },
-                            );
-                        } else {
-                            all_ok = false;
+                ) else {
+                    all_ok = false;
+                    continue;
+                };
+                let mut bucket_submenus = Vec::new();
+                let mut member_items = Vec::new();
+                match &grp_model.layout {
+                    VpnGroupMembersLayout::Flat(members) => {
+                        for m in members {
+                            let item_id = format_vpn_group_member_id(next_gen, slot_idx);
+                            slot_idx += 1;
+                            match CheckMenuItem::with_id(
+                                app,
+                                &item_id,
+                                &m.display_label,
+                                model.controls_enabled,
+                                m.is_selected,
+                                None::<&str>,
+                            ) {
+                                Ok(chk) => {
+                                    if gsub.append(&chk).is_ok() {
+                                        member_items.push(chk);
+                                        new_slots.insert(
+                                            item_id,
+                                            VpnGroupSlotEntry {
+                                                auth_epoch,
+                                                group_gen: next_gen,
+                                                raw_group: grp_model.raw_name.clone(),
+                                                raw_member: m.raw_name.clone(),
+                                            },
+                                        );
+                                    } else {
+                                        all_ok = false;
+                                    }
+                                }
+                                Err(_) => {
+                                    all_ok = false;
+                                }
+                            }
                         }
                     }
-                    Err(_) => {
-                        all_ok = false;
+                    VpnGroupMembersLayout::Bucketed(buckets) => {
+                        for (bucket_idx, bucket) in buckets.iter().enumerate() {
+                            let bsub_id =
+                                format_vpn_group_bucket_id(next_gen, group_idx, bucket_idx);
+                            let Ok(bsub) = Submenu::with_id(
+                                app,
+                                &bsub_id,
+                                &bucket.label,
+                                model.controls_enabled,
+                            ) else {
+                                all_ok = false;
+                                continue;
+                            };
+                            for m in &bucket.members {
+                                let item_id = format_vpn_group_member_id(next_gen, slot_idx);
+                                slot_idx += 1;
+                                match CheckMenuItem::with_id(
+                                    app,
+                                    &item_id,
+                                    &m.display_label,
+                                    model.controls_enabled,
+                                    m.is_selected,
+                                    None::<&str>,
+                                ) {
+                                    Ok(chk) => {
+                                        if bsub.append(&chk).is_ok() {
+                                            member_items.push(chk);
+                                            new_slots.insert(
+                                                item_id,
+                                                VpnGroupSlotEntry {
+                                                    auth_epoch,
+                                                    group_gen: next_gen,
+                                                    raw_group: grp_model.raw_name.clone(),
+                                                    raw_member: m.raw_name.clone(),
+                                                },
+                                            );
+                                        } else {
+                                            all_ok = false;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        all_ok = false;
+                                    }
+                                }
+                            }
+                            if gsub.append(&bsub).is_ok() {
+                                bucket_submenus.push(bsub);
+                            } else {
+                                all_ok = false;
+                            }
+                        }
                     }
+                }
+                if items.group_sub.append(&gsub).is_ok() {
+                    group_cache.groups.push(VpnCachedGroupSubmenu {
+                        submenu: gsub,
+                        bucket_submenus,
+                        member_items,
+                    });
+                } else {
+                    all_ok = false;
                 }
             }
         } else {
@@ -5351,9 +5981,140 @@ fn apply_vpn_menu_model<R: Runtime>(
             st.group_slots = new_slots;
         }
         group_cache.auth_epoch = auth_epoch;
-        group_cache.group_raw_name = model.group_raw_name.clone();
-        group_cache.member_raw_names = next_member_names;
+        group_cache.structure = next_structure;
         group_cache.initialized = all_ok;
+    }
+
+    // ── Profiles ▶ [auto + enabled custom profiles + Refresh Active] ───
+    if force || prev.is_none_or(|p| p.profiles_sub_enabled != model.profiles_sub_enabled) {
+        all_ok &= items
+            .profiles_sub
+            .set_enabled(model.profiles_sub_enabled)
+            .is_ok();
+    }
+
+    let next_profile_ids: Vec<String> = model
+        .profiles
+        .iter()
+        .map(|p| p.profile_id.clone())
+        .collect();
+    let profiles_structure_unchanged = profiles_cache.initialized
+        && profiles_cache.auth_epoch == auth_epoch
+        && profiles_cache.profile_ids == next_profile_ids;
+
+    if profiles_structure_unchanged {
+        let profiles_state_changed = force
+            || lang_changed
+            || prev.is_none_or(|p| {
+                p.profiles != model.profiles
+                    || p.controls_enabled != model.controls_enabled
+                    || p.profile_refresh_enabled != model.profile_refresh_enabled
+            });
+        if profiles_state_changed {
+            for (chk, p) in profiles_cache
+                .profile_items
+                .iter()
+                .zip(model.profiles.iter())
+            {
+                all_ok &= chk.set_text(&p.display_label).is_ok();
+                all_ok &= chk.set_enabled(model.controls_enabled).is_ok();
+                all_ok &= chk.set_checked(p.is_active).is_ok();
+            }
+            if let Some(ref refresh_item) = profiles_cache.refresh_item {
+                if force || lang_changed {
+                    all_ok &= refresh_item
+                        .set_text(tray_i18n::vpn_profile_refresh_active(model.lang))
+                        .is_ok();
+                }
+                all_ok &= refresh_item
+                    .set_enabled(model.profile_refresh_enabled)
+                    .is_ok();
+            }
+        }
+    } else {
+        let mut new_profile_slots = HashMap::new();
+        let next_pgen = {
+            let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.profile_gen = st.profile_gen.saturating_add(1).max(1);
+            st.profile_gen
+        };
+
+        if let Ok(existing) = items.profiles_sub.items() {
+            for item in existing {
+                all_ok &= items.profiles_sub.remove(&item).is_ok();
+            }
+        } else {
+            all_ok = false;
+        }
+
+        profiles_cache.profile_items.clear();
+        profiles_cache.refresh_item = None;
+
+        for (slot_idx, p) in model.profiles.iter().enumerate() {
+            let item_id = format_vpn_profile_id(next_pgen, slot_idx);
+            match CheckMenuItem::with_id(
+                app,
+                &item_id,
+                &p.display_label,
+                model.controls_enabled,
+                p.is_active,
+                None::<&str>,
+            ) {
+                Ok(chk) => {
+                    if items.profiles_sub.append(&chk).is_ok() {
+                        profiles_cache.profile_items.push(chk);
+                        new_profile_slots.insert(
+                            item_id,
+                            VpnProfileSlotEntry {
+                                auth_epoch,
+                                profile_gen: next_pgen,
+                                profile_id: p.profile_id.clone(),
+                            },
+                        );
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                }
+            }
+        }
+
+        match PredefinedMenuItem::separator(app) {
+            Ok(sep) => {
+                all_ok &= items.profiles_sub.append(&sep).is_ok();
+            }
+            Err(_) => {
+                all_ok = false;
+            }
+        }
+        match MenuItem::with_id(
+            app,
+            VPN_PROFILE_REFRESH_ID,
+            tray_i18n::vpn_profile_refresh_active(model.lang),
+            model.profile_refresh_enabled,
+            None::<&str>,
+        ) {
+            Ok(refresh_item) => {
+                if items.profiles_sub.append(&refresh_item).is_ok() {
+                    profiles_cache.refresh_item = Some(refresh_item);
+                } else {
+                    all_ok = false;
+                }
+            }
+            Err(_) => {
+                all_ok = false;
+            }
+        }
+
+        let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.profile_gen == next_pgen {
+            st.profile_slots = new_profile_slots;
+        }
+        profiles_cache.auth_epoch = auth_epoch;
+        profiles_cache.profile_ids = next_profile_ids;
+        profiles_cache.initialized = all_ok;
     }
 
     if all_ok {
@@ -5361,9 +6122,99 @@ fn apply_vpn_menu_model<R: Runtime>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum VpnTrayWriteOp {
-    Apply(meshharbor_localapi::LocalVpnApplyReq),
-    SelectGroup { group: String, member: String },
+    Apply(Box<meshharbor_localapi::LocalVpnApplyReq>),
+    SetMode(String),
+    SelectMember { group: String, member: String },
+    ProbeGroup { group: String },
+    SelectProfile(String),
+    SyncProfile(Option<String>),
+}
+
+enum VpnTrayWriteOutcome {
+    Status(Box<meshharbor_localapi::LocalVpnStatus>),
+    ModeSet(meshharbor_localapi::LocalVpnModeResult),
+    MemberSelected(meshharbor_localapi::LocalVpnSelectMemberResult),
+    GroupProbed(meshharbor_localapi::LocalVpnProbeGroupResult),
+    Subscriptions(Box<meshharbor_localapi::LocalVpnSubscriptionsView>),
+}
+
+fn prepare_vpn_mode_op(st: &VpnTrayState, target_mode: &str) -> Option<VpnTrayWriteOp> {
+    let cur = st.last_confirmed.as_ref()?;
+    let norm = normalize_vpn_route_mode(target_mode);
+    if cur.route_mode == norm {
+        return None;
+    }
+    Some(VpnTrayWriteOp::SetMode(norm.to_string()))
+}
+
+fn prepare_vpn_group_member_op(
+    st: &VpnTrayState,
+    auth_epoch: u64,
+    menu_id: &str,
+) -> Option<VpnTrayWriteOp> {
+    let (parsed_gen, _slot_idx) = parse_vpn_group_member_id(menu_id)?;
+    if parsed_gen != st.group_gen {
+        return None;
+    }
+    let slot = st.group_slots.get(menu_id)?;
+    if slot.group_gen != st.group_gen || slot.auth_epoch != auth_epoch {
+        return None;
+    }
+    let cur = st.last_confirmed.as_ref()?;
+    if cur.selected_member_for(&slot.raw_group) == Some(slot.raw_member.as_str()) {
+        return None;
+    }
+    Some(VpnTrayWriteOp::SelectMember {
+        group: slot.raw_group.clone(),
+        member: slot.raw_member.clone(),
+    })
+}
+
+fn prepare_vpn_profile_select_op(
+    st: &VpnTrayState,
+    auth_epoch: u64,
+    menu_id: &str,
+) -> Option<VpnTrayWriteOp> {
+    let (parsed_gen, _slot_idx) = parse_vpn_profile_id(menu_id)?;
+    if parsed_gen != st.profile_gen {
+        return None;
+    }
+    let slot = st.profile_slots.get(menu_id)?;
+    if slot.profile_gen != st.profile_gen || slot.auth_epoch != auth_epoch {
+        return None;
+    }
+    let cur = st.last_confirmed.as_ref()?;
+    if cur.profiles.active_id.eq_ignore_ascii_case(&slot.profile_id) {
+        return None;
+    }
+    Some(VpnTrayWriteOp::SelectProfile(slot.profile_id.clone()))
+}
+
+fn prepare_vpn_profile_refresh_op(st: &VpnTrayState) -> Option<VpnTrayWriteOp> {
+    let cur = st.last_confirmed.as_ref()?;
+    let active = cur.profiles.active_id.trim();
+    let target = if active.is_empty() {
+        "auto".to_string()
+    } else {
+        active.to_string()
+    };
+    Some(VpnTrayWriteOp::SyncProfile(Some(target)))
+}
+
+fn prepare_vpn_probe_active_op(st: &VpnTrayState) -> Option<VpnTrayWriteOp> {
+    let cur = st.last_confirmed.as_ref()?;
+    let group = cur.active_group_name()?.to_string();
+    Some(VpnTrayWriteOp::ProbeGroup { group })
+}
+
+fn prepare_vpn_stop_op(st: &VpnTrayState) -> Option<VpnTrayWriteOp> {
+    let cur = st.last_confirmed.as_ref()?;
+    if !cur.enabled {
+        return None;
+    }
+    Some(VpnTrayWriteOp::Apply(Box::new(build_vpn_stop_req())))
 }
 
 fn dispatch_vpn_tray_write<R: Runtime>(
@@ -5380,10 +6231,11 @@ fn dispatch_vpn_tray_write<R: Runtime>(
         crate::commands::is_sign_out_in_progress(),
     );
 
-    let (maybe_job, confirmed_snapshot, group_slots, needs_reconcile_wake) = {
+    let (maybe_job, confirmed_snapshot, group_slots, profile_slots, needs_reconcile_wake) = {
         let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let confirmed_clone = st.last_confirmed.clone();
-        let slots_clone = st.group_slots.clone();
+        let group_slots_clone = st.group_slots.clone();
+        let profile_slots_clone = st.profile_slots.clone();
         let stale_or_missing = confirmed_clone
             .as_ref()
             .is_none_or(|c| !c.unsupported && c.auth_epoch != auth_epoch);
@@ -5403,7 +6255,13 @@ fn dispatch_vpn_tray_write<R: Runtime>(
                 // P1-18: immediately reconcile on stale-epoch click instead of staying inert.
                 st.force_reconcile = true;
             }
-            (None, confirmed_clone, slots_clone, wake_reconcile)
+            (
+                None,
+                confirmed_clone,
+                group_slots_clone,
+                profile_slots_clone,
+                wake_reconcile,
+            )
         } else if let Some(op) = prepare(&st, auth_epoch) {
             st.write_in_flight = true;
             st.op_gen = st.op_gen.saturating_add(1);
@@ -5412,17 +6270,29 @@ fn dispatch_vpn_tray_write<R: Runtime>(
             (
                 Some((op, st.op_gen, VpnWriteBusyGuard::new(st.op_gen))),
                 confirmed_clone,
-                slots_clone,
+                group_slots_clone,
+                profile_slots_clone,
                 false,
             )
         } else {
-            (None, confirmed_clone, slots_clone, false)
+            (
+                None,
+                confirmed_clone,
+                group_slots_clone,
+                profile_slots_clone,
+                false,
+            )
         }
     };
 
     // Always restore native CheckMenuItem checkmarks immediately so OS auto-toggle
     // never displays unconfirmed optimistic state (nor drifts on rejected/no-op clicks).
-    restore_vpn_checkmarks(&items, confirmed_snapshot.as_ref(), &group_slots);
+    restore_vpn_checkmarks(
+        &items,
+        confirmed_snapshot.as_ref(),
+        &group_slots,
+        &profile_slots,
+    );
 
     let Some((op, my_op_gen, mut busy_guard)) = maybe_job else {
         if needs_reconcile_wake {
@@ -5436,27 +6306,55 @@ fn dispatch_vpn_tray_write<R: Runtime>(
     let _ = items.sysproxy.set_enabled(false);
     let _ = items.tun.set_enabled(false);
     let _ = items.mode_sub.set_enabled(false);
+    let _ = items.profiles_sub.set_enabled(false);
+    let _ = items.probe_active.set_enabled(false);
+    let _ = items.stop.set_enabled(false);
     VPN_WATCH_WAKE.notify_one();
+
+    let is_apply_op = matches!(op, VpnTrayWriteOp::Apply(_));
 
     tauri::async_runtime::spawn(async move {
         // P1-20: enforce an end-to-end deadline + RAII Drop guard so a hung
         // LocalAPI call can never permanently wedge tray VPN controls.
-        let outcome = match tokio::time::timeout(VPN_TRAY_WRITE_TIMEOUT, async {
-            match op {
-                VpnTrayWriteOp::Apply(req) => crate::commands::cmd_vpn_apply(req).await,
-                VpnTrayWriteOp::SelectGroup { group, member } => {
-                    crate::commands::cmd_vpn_select_group(group, member).await
+        let outcome: Result<VpnTrayWriteOutcome, String> =
+            match tokio::time::timeout(VPN_TRAY_WRITE_TIMEOUT, async {
+                match op {
+                    VpnTrayWriteOp::Apply(req) => crate::commands::cmd_vpn_apply(*req)
+                        .await
+                        .map(|st| VpnTrayWriteOutcome::Status(Box::new(st))),
+                    VpnTrayWriteOp::SetMode(mode) => crate::commands::cmd_vpn_set_mode(mode)
+                        .await
+                        .map(VpnTrayWriteOutcome::ModeSet),
+                    VpnTrayWriteOp::SelectMember { group, member } => {
+                        crate::commands::cmd_vpn_select_member(group, member)
+                            .await
+                            .map(VpnTrayWriteOutcome::MemberSelected)
+                    }
+                    VpnTrayWriteOp::ProbeGroup { group } => {
+                        crate::commands::cmd_vpn_probe_group(group, None, None)
+                            .await
+                            .map(VpnTrayWriteOutcome::GroupProbed)
+                    }
+                    VpnTrayWriteOp::SelectProfile(profile_id) => {
+                        crate::commands::cmd_vpn_subscription_select(profile_id)
+                            .await
+                            .map(|v| VpnTrayWriteOutcome::Subscriptions(Box::new(v)))
+                    }
+                    VpnTrayWriteOp::SyncProfile(profile_id) => {
+                        crate::commands::cmd_vpn_subscription_sync(profile_id)
+                            .await
+                            .map(|v| VpnTrayWriteOutcome::Subscriptions(Box::new(v)))
+                    }
                 }
-            }
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                crate::localapi_pool::clear();
-                Err("VPN command timed out".to_string())
-            }
-        };
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    crate::localapi_pool::clear();
+                    Err("VPN command timed out".to_string())
+                }
+            };
 
         let epoch_now = crate::commands::current_auth_epoch();
         let still_signed_in = vpn_poll_allowed(
@@ -5480,8 +6378,14 @@ fn dispatch_vpn_tray_write<R: Runtime>(
                 return;
             }
             match outcome {
-                Ok(status) => {
-                    let snap = VpnConfirmedSnapshot::from_status(&status, epoch_now);
+                Ok(VpnTrayWriteOutcome::Status(status)) => {
+                    let prev_profiles = st.last_confirmed.as_ref().map(|c| c.profiles.clone());
+                    let snap = VpnConfirmedSnapshot::from_status_with_profiles(
+                        &status,
+                        None,
+                        prev_profiles.as_ref(),
+                        epoch_now,
+                    );
                     if snap.unsupported {
                         st.runtime_unavailable_epoch = Some(epoch_now);
                         st.runtime_unavailable_conn_gen = conn_gen;
@@ -5489,10 +6393,52 @@ fn dispatch_vpn_tray_write<R: Runtime>(
                     }
                     st.last_confirmed = Some(snap);
                     st.vpn_error = None;
+                    st.skip_next_poll = true;
+                }
+                Ok(VpnTrayWriteOutcome::ModeSet(res)) => {
+                    if res.ok || res.error.is_none() {
+                        if let Some(ref mut snap) = st.last_confirmed {
+                            snap.route_mode = normalize_vpn_route_mode(&res.mode).to_string();
+                        }
+                        st.vpn_error = None;
+                        st.skip_next_poll = true;
+                    } else {
+                        st.vpn_error = Some((
+                            res.error
+                                .unwrap_or_else(|| "Failed to switch routing mode".to_string()),
+                            std::time::Instant::now(),
+                        ));
+                    }
+                }
+                Ok(VpnTrayWriteOutcome::MemberSelected(res)) => {
+                    if let Some(ref mut snap) = st.last_confirmed {
+                        snap.apply_selected_member(&res.group, &res.selected);
+                    }
+                    st.vpn_error = None;
+                    st.skip_next_poll = true;
+                }
+                Ok(VpnTrayWriteOutcome::GroupProbed(res)) => {
+                    if let Some(ref mut snap) = st.last_confirmed {
+                        snap.apply_probe_delays(&res.delays);
+                    }
+                    st.vpn_error = None;
+                    st.skip_next_poll = true;
+                }
+                Ok(VpnTrayWriteOutcome::Subscriptions(view)) => {
+                    if let Some(ref mut snap) = st.last_confirmed {
+                        snap.profiles = VpnProfilesSnapshot::from_view(&view);
+                    }
+                    if let Some(ref sync_err) = view.last_sync_error {
+                        st.vpn_error = Some((sync_err.clone(), std::time::Instant::now()));
+                    } else {
+                        st.vpn_error = None;
+                    }
+                    // Keep `skip_next_poll = false` so the watcher immediately fetches
+                    // fresh groups & active target after profile switch / refresh.
                 }
                 Err(err) => {
                     tracing::warn!(%err, "tray: VPN quick-control write failed");
-                    if is_vpn_runtime_unavailable_error(&err) {
+                    if is_apply_op && is_vpn_runtime_unavailable_error(&err) {
                         st.runtime_unavailable_epoch = Some(epoch_now);
                         st.runtime_unavailable_conn_gen = conn_gen;
                         st.runtime_unavailable_at = Some(std::time::Instant::now());
@@ -5508,20 +6454,16 @@ fn dispatch_vpn_tray_write<R: Runtime>(
 }
 
 fn handle_vpn_mode<R: Runtime>(app: &AppHandle<R>, target_mode: &'static str) {
-    dispatch_vpn_tray_write(app, |st, _| {
-        let cur = st.last_confirmed.as_ref()?;
-        if cur.route_mode == target_mode {
-            return None;
-        }
-        Some(VpnTrayWriteOp::Apply(build_vpn_mode_req(target_mode)))
-    });
+    dispatch_vpn_tray_write(app, |st, _| prepare_vpn_mode_op(st, target_mode));
 }
 
 fn handle_vpn_sysproxy<R: Runtime>(app: &AppHandle<R>) {
     dispatch_vpn_tray_write(app, |st, _| {
         let cur = st.last_confirmed.as_ref()?;
         let desired = !cur.system_proxy_enabled;
-        Some(VpnTrayWriteOp::Apply(build_vpn_sysproxy_req(desired)))
+        Some(VpnTrayWriteOp::Apply(Box::new(build_vpn_sysproxy_req(
+            desired,
+        ))))
     });
 }
 
@@ -5529,45 +6471,72 @@ fn handle_vpn_tun<R: Runtime>(app: &AppHandle<R>) {
     dispatch_vpn_tray_write(app, |st, _| {
         let cur = st.last_confirmed.as_ref()?;
         let desired = !cur.tun_enabled();
-        Some(VpnTrayWriteOp::Apply(build_vpn_tun_req(desired)))
+        Some(VpnTrayWriteOp::Apply(Box::new(build_vpn_tun_req(desired))))
     });
+}
+
+fn handle_vpn_stop<R: Runtime>(app: &AppHandle<R>) {
+    dispatch_vpn_tray_write(app, |st, _| prepare_vpn_stop_op(st));
+}
+
+fn handle_vpn_probe_active_group<R: Runtime>(app: &AppHandle<R>) {
+    dispatch_vpn_tray_write(app, |st, _| prepare_vpn_probe_active_op(st));
 }
 
 fn handle_vpn_group_member<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     let menu_id = menu_id.to_string();
     dispatch_vpn_tray_write(app, move |st, auth_epoch| {
-        let (parsed_gen, _slot_idx) = parse_vpn_group_member_id(&menu_id)?;
-        if parsed_gen != st.group_gen {
-            return None;
-        }
-        let slot = st.group_slots.get(&menu_id)?;
-        if slot.group_gen != st.group_gen || slot.auth_epoch != auth_epoch {
-            return None;
-        }
-        let cur = st.last_confirmed.as_ref()?;
-        if cur
-            .primary_group
-            .as_ref()
-            .and_then(|g| g.selected.as_deref())
-            == Some(slot.raw_member.as_str())
-        {
-            return None;
-        }
-        Some(VpnTrayWriteOp::SelectGroup {
-            group: slot.raw_group.clone(),
-            member: slot.raw_member.clone(),
-        })
+        prepare_vpn_group_member_op(st, auth_epoch, &menu_id)
     });
 }
 
-/// WebView-free Smart Mesh VPN tray watcher: polls `commands::cmd_vpn_status()`
-/// directly, updates `muda` items strictly in-place, parks completely when signed
-/// out or runtime-unsupported, and uses adaptive cadence (5 s while visible /
-/// VPN ON, 15 s while OFF & hidden).
+fn handle_vpn_profile_select<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
+    let menu_id = menu_id.to_string();
+    dispatch_vpn_tray_write(app, move |st, auth_epoch| {
+        prepare_vpn_profile_select_op(st, auth_epoch, &menu_id)
+    });
+}
+
+fn handle_vpn_profile_refresh<R: Runtime>(app: &AppHandle<R>) {
+    dispatch_vpn_tray_write(app, |st, _| prepare_vpn_profile_refresh_op(st));
+}
+
+/// Fetch live `LocalVpnStatus` and optional `LocalVpnSubscriptionsView` in a
+/// single pooled LocalAPI exchange, preserving personal-access containment.
+async fn poll_vpn_tray_snapshot() -> Result<
+    (
+        meshharbor_localapi::LocalVpnStatus,
+        Option<meshharbor_localapi::LocalVpnSubscriptionsView>,
+    ),
+    String,
+> {
+    if crate::commands::is_sign_out_in_progress() {
+        return Err("Sign-out in progress".to_string());
+    }
+    crate::localapi_pool::with_client(|c| {
+        Box::pin(async move {
+            let status = c.status().await?;
+            if !crate::commands::is_personal_access_allowed(&status) {
+                return Ok(Err("Personal access not allowed".to_string()));
+            }
+            let vpn = c.vpn_status().await?;
+            let subs = crate::localapi_pool::opt_non_transport(c.vpn_subscriptions_list().await)?;
+            Ok(Ok((vpn, subs)))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// WebView-free Smart Mesh VPN tray watcher: polls daemon VPN status and
+/// subscription profiles directly over the pooled LocalAPI, updates `muda`
+/// items strictly in-place, parks completely when signed out or
+/// runtime-unsupported, and uses adaptive cadence.
 fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
     tauri::async_runtime::spawn(async move {
         let mut rendered: Option<VpnMenuModel> = None;
         let mut group_cache = VpnGroupSubmenuCache::<R>::default();
+        let mut profiles_cache = VpnProfilesSubmenuCache::<R>::default();
         let mut last_epoch = crate::commands::current_auth_epoch();
         let mut transient_err_attempt: u32 = 0;
         loop {
@@ -5579,12 +6548,15 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                     st.write_in_flight = false;
                     st.group_gen = st.group_gen.saturating_add(1);
                     st.group_slots.clear();
+                    st.profile_gen = st.profile_gen.saturating_add(1);
+                    st.profile_slots.clear();
                     st.last_confirmed = None;
                     st.runtime_unavailable_epoch = None;
                     st.runtime_unavailable_conn_gen = 0;
                     st.runtime_unavailable_at = None;
                     st.vpn_error = None;
                     st.force_reconcile = true;
+                    st.skip_next_poll = false;
                 }
                 rendered = None;
                 transient_err_attempt = 0;
@@ -5596,7 +6568,7 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
             let allowed = vpn_poll_allowed(account_state, signing_out);
             let conn_gen = crate::event_stream::connection_generation();
 
-            let (skip_poll_busy, skip_poll_unavailable) = {
+            let (skip_poll_busy, skip_poll_unavailable, skip_fast_render) = {
                 let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 // P1-17: invalidate cached runtime_unavailable on daemon reconnect/generation
                 // change or bounded re-probe interval.
@@ -5613,16 +6585,19 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                         st.last_confirmed = None;
                     }
                 }
+                let skip_fast = st.skip_next_poll;
+                st.skip_next_poll = false;
                 (
                     st.write_in_flight,
                     st.runtime_unavailable_epoch == Some(epoch),
+                    skip_fast,
                 )
             };
 
             let mut retry_deadline: Option<std::time::Duration> = None;
-            if allowed && !skip_poll_busy && !skip_poll_unavailable {
-                match crate::commands::cmd_vpn_status().await {
-                    Ok(status) => {
+            if allowed && !skip_poll_busy && !skip_poll_unavailable && !skip_fast_render {
+                match poll_vpn_tray_snapshot().await {
+                    Ok((status, subs_opt)) => {
                         transient_err_attempt = 0;
                         let epoch_after = crate::commands::current_auth_epoch();
                         let allowed_after = vpn_poll_allowed(
@@ -5630,9 +6605,16 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                             crate::commands::is_sign_out_in_progress(),
                         );
                         if epoch_after == epoch && allowed_after {
-                            let snap = VpnConfirmedSnapshot::from_status(&status, epoch_after);
                             let mut st = VPN_TRAY_STATE.lock().unwrap_or_else(|e| e.into_inner());
                             if !st.write_in_flight {
+                                let prev_profiles =
+                                    st.last_confirmed.as_ref().map(|c| c.profiles.clone());
+                                let snap = VpnConfirmedSnapshot::from_status_with_profiles(
+                                    &status,
+                                    subs_opt.as_ref(),
+                                    prev_profiles.as_ref(),
+                                    epoch_after,
+                                );
                                 if snap.unsupported {
                                     st.runtime_unavailable_epoch = Some(epoch_after);
                                     st.runtime_unavailable_conn_gen = conn_gen;
@@ -5718,6 +6700,7 @@ fn spawn_vpn_watch<R: Runtime>(app: AppHandle<R>, items: VpnMenuItems<R>) {
                 &items,
                 &mut rendered,
                 &mut group_cache,
+                &mut profiles_cache,
                 model,
                 epoch_now,
                 force,
@@ -5784,8 +6767,8 @@ mod vpn_tray_tests {
     }
 
     #[test]
-    fn extract_primary_vpn_group_prefers_node_select_caps_at_12_and_preserves_stable_order() {
-        let members: Vec<serde_json::Value> = (1..=16)
+    fn extract_selectable_vpn_groups_exposes_all_manual_groups_removes_12_cap_and_captures_rtt() {
+        let members: Vec<serde_json::Value> = (1..=36)
             .map(|i| serde_json::json!({ "name": format!("Node-{i:02}"), "rtt_ms": i * 10 }))
             .collect();
         let groups_val = serde_json::json!({
@@ -5797,30 +6780,78 @@ mod vpn_tray_tests {
                     "members": members
                 },
                 {
-                    "name": "Other-Manual",
-                    "type": "select",
-                    "selected": "Node-02",
-                    "members": [{ "name": "Node-02" }]
-                },
-                {
                     "name": "🚀 节点选择",
                     "type": "select",
-                    "selected": "Node-09",
+                    "selected": "Node-29",
                     "members": members
+                },
+                {
+                    "name": "Anthropic · Claude",
+                    "type": "Selector",
+                    "selected": "JP-01",
+                    "members": [
+                        { "name": "HK-01", "rtt_ms": 35 },
+                        { "name": "JP-01", "rtt_ms": 62 },
+                        { "name": "DIRECT", "rtt_ms": 0 }
+                    ]
                 }
             ]
         });
-        let primary = extract_primary_vpn_group(&groups_val).expect("primary selector");
-        assert_eq!(primary.raw_name, "🚀 节点选择");
-        assert_eq!(primary.selected.as_deref(), Some("Node-09"));
-        assert_eq!(primary.members.len(), 12);
-        assert_eq!(primary.members[0], "Node-01");
-        assert_eq!(primary.members[8], "Node-09");
-        assert_eq!(primary.members[11], "Node-12");
+        let groups = extract_selectable_vpn_groups(&groups_val);
+        assert_eq!(groups.len(), 2, "must expose ALL selectable groups, excluding url-test");
+        assert_eq!(groups[0].raw_name, "🚀 节点选择");
+        assert_eq!(groups[0].selected.as_deref(), Some("Node-29"));
+        assert_eq!(groups[0].members.len(), 36, "must remove old 12-member cap");
+        assert_eq!(groups[0].members[0].raw_name, "Node-01");
+        assert_eq!(groups[0].members[0].rtt_ms, Some(10));
+        assert_eq!(groups[0].members[35].raw_name, "Node-36");
+        assert_eq!(groups[0].members[35].rtt_ms, Some(360));
+
+        assert_eq!(groups[1].raw_name, "Anthropic · Claude");
+        assert_eq!(groups[1].members[0].rtt_ms, Some(35));
+        assert_eq!(groups[1].members[2].rtt_ms, None, "0 ms must normalize to None");
     }
 
     #[test]
-    fn volatile_byte_and_rtt_counters_produce_identical_vpn_menu_model() {
+    fn large_groups_over_30_members_bucket_gracefully_with_active_bucket_marker() {
+        // <= 30 members stays flat (including > 12!).
+        let flat_members: Vec<VpnGroupMemberModel> = (1..=30)
+            .map(|i| VpnGroupMemberModel {
+                raw_name: format!("Node-{i:02}"),
+                display_label: format!("Node-{i:02} · {} ms", i * 5),
+                is_selected: i == 15,
+            })
+            .collect();
+        match bucket_vpn_group_members(flat_members) {
+            VpnGroupMembersLayout::Flat(list) => assert_eq!(list.len(), 30),
+            VpnGroupMembersLayout::Bucketed(_) => panic!("<= 30 members must remain flat"),
+        }
+
+        // 55 members (> 30) buckets into 25 + 25 + 5, marking the active bucket.
+        let large_members: Vec<VpnGroupMemberModel> = (1..=55)
+            .map(|i| VpnGroupMemberModel {
+                raw_name: format!("HK-{i:02}"),
+                display_label: format!("HK-{i:02} · {} ms", 20 + i),
+                is_selected: i == 32,
+            })
+            .collect();
+        match bucket_vpn_group_members(large_members) {
+            VpnGroupMembersLayout::Flat(_) => panic!("> 30 members must bucket"),
+            VpnGroupMembersLayout::Bucketed(buckets) => {
+                assert_eq!(buckets.len(), 3);
+                assert_eq!(buckets[0].label, "1–25");
+                assert_eq!(buckets[0].members.len(), 25);
+                assert_eq!(buckets[1].label, "✓ 26–50 (HK-32)");
+                assert_eq!(buckets[1].members.len(), 25);
+                assert_eq!(buckets[2].label, "51–55");
+                assert_eq!(buckets[2].members.len(), 5);
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_byte_and_flow_counters_produce_identical_vpn_menu_model_while_rtt_updates_in_place()
+    {
         let mut st1 = meshharbor_localapi::LocalVpnStatus {
             running: true,
             gateway_mode: "proxy".into(),
@@ -5828,6 +6859,8 @@ mod vpn_tray_tests {
             system_proxy_enabled: true,
             bytes_tx: 100,
             bytes_rx: 200,
+            tx_bps: 1024,
+            rx_bps: 4096,
             active_flows_tcp: 2,
             active_flows_udp: 1,
             groups: serde_json::json!({
@@ -5846,18 +6879,10 @@ mod vpn_tray_tests {
         let mut st2 = st1.clone();
         st2.bytes_tx = 999_999_999;
         st2.bytes_rx = 888_888_888;
+        st2.tx_bps = 12_000_000;
+        st2.rx_bps = 50_000_000;
         st2.active_flows_tcp = 500;
-        st2.groups = serde_json::json!({
-            "groups": [{
-                "name": "🚀 节点选择",
-                "type": "select",
-                "selected": "HK-01",
-                "members": [
-                    { "name": "HK-01", "rtt_ms": 120 },
-                    { "name": "JP-01", "rtt_ms": 210 }
-                ]
-            }]
-        });
+        st2.active_flows_udp = 200;
 
         let c1 = VpnConfirmedSnapshot::from_status(&st1, 1);
         let c2 = VpnConfirmedSnapshot::from_status(&st2, 1);
@@ -5865,15 +6890,47 @@ mod vpn_tray_tests {
 
         let m1 = build_vpn_menu_model(true, false, false, Some(&c1), None, Lang::En, 1);
         let m2 = build_vpn_menu_model(true, false, false, Some(&c2), None, Lang::En, 1);
-        assert_eq!(m1, m2, "volatile byte/RTT counters must never diff menu");
+        assert_eq!(m1, m2, "volatile byte/flow counters must never diff menu");
         assert_eq!(m1.status_text, "VPN: System Proxy · Rule · HK-01");
         assert!(m1.sysproxy_checked);
         assert!(!m1.tun_checked);
+        assert!(m1.stop_enabled);
+        assert!(m1.probe_active_enabled);
+        assert!(m1.open_enabled);
+        match &m1.groups[0].layout {
+            VpnGroupMembersLayout::Flat(ms) => {
+                assert_eq!(ms[0].display_label, "HK-01 · 35 ms");
+                assert_eq!(ms[1].display_label, "JP-01 · 80 ms");
+            }
+            _ => panic!("expected flat layout"),
+        }
+
+        // Probe delay update mutates member RTT labels cleanly while keeping identical structure.
+        let mut c_probed = c1.clone();
+        let mut delays = std::collections::BTreeMap::new();
+        delays.insert("HK-01".to_string(), Some(22));
+        delays.insert("JP-01".to_string(), Some(54));
+        c_probed.apply_probe_delays(&delays);
+        let m_probed =
+            build_vpn_menu_model(true, false, false, Some(&c_probed), None, Lang::En, 1);
+        assert_eq!(
+            m1.groups[0].layout.raw_member_names(),
+            m_probed.groups[0].layout.raw_member_names(),
+            "probe delay update must preserve group structure for in-place text mutation"
+        );
+        match &m_probed.groups[0].layout {
+            VpnGroupMembersLayout::Flat(ms) => {
+                assert_eq!(ms[0].display_label, "HK-01 · 22 ms");
+                assert_eq!(ms[1].display_label, "JP-01 · 54 ms");
+            }
+            _ => panic!("expected flat layout"),
+        }
 
         // Language generation change must diff cleanly.
         let m_zh = build_vpn_menu_model(true, false, false, Some(&c1), None, Lang::ZhCn, 2);
         assert_ne!(m1, m_zh);
         assert_eq!(m_zh.status_text, "VPN：系统代理 · 规则模式 · HK-01");
+        assert_eq!(m_zh.group_sub_text, "策略组");
 
         // Unsupported status disables controls and shows Unavailable.
         st1.apply_state = "unsupported".into();
@@ -5884,41 +6941,227 @@ mod vpn_tray_tests {
     }
 
     #[test]
-    fn opaque_group_member_ids_round_trip_and_clash_verge_requests_couple_takeover_and_vpn() {
+    fn profiles_submenu_lists_auto_and_enabled_custom_profiles_with_active_checkmark() {
+        let status = meshharbor_localapi::LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            system_proxy_enabled: true,
+            ..Default::default()
+        };
+        let subs = meshharbor_localapi::LocalVpnSubscriptionsView {
+            active_subscription_id: "ext-hk".into(),
+            auto_profile: Some(meshharbor_localapi::LocalVpnAutoProfileSummary {
+                subscription_id: "auto".into(),
+                label: "".into(),
+                allowed: true,
+                node_count: 8,
+                ..Default::default()
+            }),
+            custom_subscriptions: vec![
+                meshharbor_localapi::LocalVpnCustomSubscriptionSummary {
+                    id: "ext-hk".into(),
+                    name: "HK & SG Airport".into(),
+                    url: "https://example.com/sub".into(),
+                    enabled: true,
+                    node_count: 42,
+                    ..Default::default()
+                },
+                meshharbor_localapi::LocalVpnCustomSubscriptionSummary {
+                    id: "ext-disabled".into(),
+                    name: "Disabled Profile".into(),
+                    url: "https://example.com/disabled".into(),
+                    enabled: false,
+                    node_count: 5,
+                    ..Default::default()
+                },
+                meshharbor_localapi::LocalVpnCustomSubscriptionSummary {
+                    id: "local-corp".into(),
+                    name: "Corp Local".into(),
+                    url: String::new(),
+                    enabled: true,
+                    node_count: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let snap = VpnConfirmedSnapshot::from_status_with_profiles(&status, Some(&subs), None, 3);
+        let model_en = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::En, 1);
+        assert!(model_en.profiles_sub_enabled);
+        assert!(model_en.profile_refresh_enabled);
+        assert_eq!(model_en.profiles.len(), 3, "disabled custom profile must be excluded");
+        assert_eq!(model_en.profiles[0].profile_id, "auto");
+        assert_eq!(model_en.profiles[0].display_label, "MeshHarbor Auto");
+        assert!(!model_en.profiles[0].is_active);
+        assert_eq!(model_en.profiles[1].profile_id, "ext-hk");
+        assert_eq!(model_en.profiles[1].display_label, "HK && SG Airport");
+        assert!(model_en.profiles[1].is_active);
+        assert_eq!(model_en.profiles[2].profile_id, "local-corp");
+        assert!(!model_en.profiles[2].is_active);
+
+        let model_zh = build_vpn_menu_model(true, false, false, Some(&snap), None, Lang::ZhCn, 2);
+        assert_eq!(model_zh.profiles[0].display_label, "MeshHarbor 自动订阅");
+    }
+
+    #[test]
+    fn decoupled_takeover_keeps_core_running_and_fast_ops_dispatch_cleanly() {
         let id = format_vpn_group_member_id(0x2a, 11);
         assert_eq!(id, "tray_vpn_grp:0000002a:0b");
         assert_eq!(parse_vpn_group_member_id(&id), Some((0x2a, 11)));
         assert_eq!(parse_vpn_group_member_id("tray_vpn_grp:empty"), None);
 
-        let mode_req = build_vpn_mode_req("global");
-        assert_eq!(mode_req.route_mode.as_deref(), Some("global"));
-        assert!(mode_req.enabled.is_none());
-        assert!(mode_req.system_proxy.is_none());
+        let big_id = format_vpn_group_member_id(0x2a, 300);
+        assert_eq!(parse_vpn_group_member_id(&big_id), Some((0x2a, 300)));
 
-        // System Proxy ON enables VPN in proxy mode + system_proxy=true in one call.
+        let prof_id = format_vpn_profile_id(0x7, 2);
+        assert_eq!(prof_id, "tray_vpn_prof:00000007:02");
+        assert_eq!(parse_vpn_profile_id(&prof_id), Some((0x7, 2)));
+
+        // System Proxy ON enables VPN in proxy mode + system_proxy=true + keep_core_running=true.
         let sp_on = build_vpn_sysproxy_req(true);
         assert_eq!(sp_on.enabled, Some(true));
         assert_eq!(sp_on.gateway_mode.as_deref(), Some("proxy"));
         assert_eq!(sp_on.system_proxy, Some(true));
-        assert!(sp_on.route_mode.is_none());
+        assert_eq!(sp_on.keep_core_running, Some(true));
 
-        // System Proxy OFF disables system_proxy and turns VPN off cleanly.
+        // System Proxy OFF disables system_proxy while keeping mixed-port core alive!
         let sp_off = build_vpn_sysproxy_req(false);
-        assert_eq!(sp_off.enabled, Some(false));
-        assert_eq!(sp_off.gateway_mode.as_deref(), Some("off"));
+        assert_eq!(sp_off.enabled, Some(true));
+        assert_eq!(sp_off.gateway_mode.as_deref(), Some("proxy"));
         assert_eq!(sp_off.system_proxy, Some(false));
+        assert_eq!(sp_off.keep_core_running, Some(true));
 
-        // TUN Mode ON enables VPN in tun mode and clears system_proxy.
+        // TUN Mode ON activates tun mode + clears system_proxy + keep_core_running=true.
         let tun_on = build_vpn_tun_req(true);
         assert_eq!(tun_on.enabled, Some(true));
         assert_eq!(tun_on.gateway_mode.as_deref(), Some("tun"));
         assert_eq!(tun_on.system_proxy, Some(false));
+        assert_eq!(tun_on.keep_core_running, Some(true));
 
-        // TUN Mode OFF turns VPN off cleanly.
+        // TUN Mode OFF drops back to local mixed-port core (`keep_core_running: true`).
         let tun_off = build_vpn_tun_req(false);
-        assert_eq!(tun_off.enabled, Some(false));
-        assert_eq!(tun_off.gateway_mode.as_deref(), Some("off"));
+        assert_eq!(tun_off.enabled, Some(true));
+        assert_eq!(tun_off.gateway_mode.as_deref(), Some("proxy"));
         assert_eq!(tun_off.system_proxy, Some(false));
+        assert_eq!(tun_off.keep_core_running, Some(true));
+
+        // Explicit Stop VPN shuts down the core (`keep_core_running: false`).
+        let stop_req = build_vpn_stop_req();
+        assert_eq!(stop_req.enabled, Some(false));
+        assert_eq!(stop_req.gateway_mode.as_deref(), Some("off"));
+        assert_eq!(stop_req.system_proxy, Some(false));
+        assert_eq!(stop_req.keep_core_running, Some(false));
+
+        // Fast-path mode, member, probe, and profile dispatch checks.
+        let status = meshharbor_localapi::LocalVpnStatus {
+            running: true,
+            gateway_mode: "proxy".into(),
+            route_mode: "rule".into(),
+            system_proxy_enabled: true,
+            groups: serde_json::json!({
+                "groups": [
+                    {
+                        "name": "🚀 节点选择",
+                        "type": "select",
+                        "selected": "HK-01",
+                        "members": [{ "name": "HK-01" }, { "name": "JP-01" }]
+                    },
+                    {
+                        "name": "OpenAI",
+                        "type": "select",
+                        "selected": "US-01",
+                        "members": [{ "name": "US-01" }, { "name": "SG-01" }]
+                    }
+                ]
+            }),
+            ..Default::default()
+        };
+        let subs = meshharbor_localapi::LocalVpnSubscriptionsView {
+            active_subscription_id: "auto".into(),
+            custom_subscriptions: vec![meshharbor_localapi::LocalVpnCustomSubscriptionSummary {
+                id: "ext-1".into(),
+                name: "Backup".into(),
+                url: "https://example.com/sub".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut st = VpnTrayState {
+            group_gen: 5,
+            profile_gen: 9,
+            last_confirmed: Some(VpnConfirmedSnapshot::from_status_with_profiles(
+                &status,
+                Some(&subs),
+                None,
+                1,
+            )),
+            ..Default::default()
+        };
+        let slot_sg = format_vpn_group_member_id(5, 3);
+        st.group_slots.insert(
+            slot_sg.clone(),
+            VpnGroupSlotEntry {
+                auth_epoch: 1,
+                group_gen: 5,
+                raw_group: "OpenAI".into(),
+                raw_member: "SG-01".into(),
+            },
+        );
+        let slot_ext = format_vpn_profile_id(9, 1);
+        st.profile_slots.insert(
+            slot_ext.clone(),
+            VpnProfileSlotEntry {
+                auth_epoch: 1,
+                profile_gen: 9,
+                profile_id: "ext-1".into(),
+            },
+        );
+
+        // Mode switch uses fast-path VpnTrayWriteOp::SetMode (no-op on same mode).
+        assert_eq!(prepare_vpn_mode_op(&st, "rule"), None);
+        assert_eq!(
+            prepare_vpn_mode_op(&st, "global"),
+            Some(VpnTrayWriteOp::SetMode("global".into()))
+        );
+
+        // Secondary group member switch uses fast-path VpnTrayWriteOp::SelectMember.
+        assert_eq!(
+            prepare_vpn_group_member_op(&st, 1, &slot_sg),
+            Some(VpnTrayWriteOp::SelectMember {
+                group: "OpenAI".into(),
+                member: "SG-01".into(),
+            })
+        );
+        // Stale epoch is rejected fail-closed.
+        assert_eq!(prepare_vpn_group_member_op(&st, 2, &slot_sg), None);
+
+        // Profile switch & refresh dispatch cleanly.
+        assert_eq!(
+            prepare_vpn_profile_select_op(&st, 1, &slot_ext),
+            Some(VpnTrayWriteOp::SelectProfile("ext-1".into()))
+        );
+        assert_eq!(
+            prepare_vpn_profile_refresh_op(&st),
+            Some(VpnTrayWriteOp::SyncProfile(Some("auto".into())))
+        );
+
+        // Test Active Group targets primary group (`🚀 节点选择`).
+        assert_eq!(
+            prepare_vpn_probe_active_op(&st),
+            Some(VpnTrayWriteOp::ProbeGroup {
+                group: "🚀 节点选择".into(),
+            })
+        );
+
+        // Stop VPN dispatches explicit shutdown request.
+        assert_eq!(
+            prepare_vpn_stop_op(&st),
+            Some(VpnTrayWriteOp::Apply(Box::new(build_vpn_stop_req())))
+        );
 
         assert_eq!(normalize_vpn_gateway_mode("router_mix"), "router_mix");
         assert_eq!(normalize_vpn_gateway_mode("ROUTER-MIX"), "router_mix");
@@ -5947,6 +7190,7 @@ mod vpn_tray_tests {
         assert!(!model_failed.sysproxy_checked);
         assert!(!model_failed.tun_checked);
         assert!(model_failed.controls_enabled);
+        assert!(!model_failed.stop_enabled);
         assert!(model_failed.status_text.starts_with("VPN: Error"));
 
         // Off state: both System Proxy and TUN Mode are unchecked yet directly clickable.
@@ -5962,6 +7206,7 @@ mod vpn_tray_tests {
         assert!(model_off.controls_enabled);
         assert!(!model_off.sysproxy_checked);
         assert!(!model_off.tun_checked);
+        assert!(!model_off.stop_enabled);
         assert_eq!(model_off.status_text, "VPN: OFF");
 
         // TUN running: TUN checked, System Proxy unchecked, controls remain enabled for 1-click switch.
@@ -5980,9 +7225,10 @@ mod vpn_tray_tests {
         assert!(model_tun.controls_enabled);
         assert!(model_tun.tun_checked);
         assert!(!model_tun.sysproxy_checked);
+        assert!(model_tun.stop_enabled);
         assert_eq!(model_tun.status_text, "VPN: TUN · Rule");
 
-        // Local proxy running without OS system proxy: neither switch checked, status clarifies Local Proxy.
+        // Local proxy running without OS system proxy: neither switch checked, Stop VPN enabled, status clarifies Local Proxy.
         let local_proxy = meshharbor_localapi::LocalVpnStatus {
             running: true,
             gateway_mode: "proxy".into(),
@@ -5996,6 +7242,7 @@ mod vpn_tray_tests {
         assert!(model_local.controls_enabled);
         assert!(!model_local.sysproxy_checked);
         assert!(!model_local.tun_checked);
+        assert!(model_local.stop_enabled);
         assert_eq!(model_local.status_text, "VPN: Local Proxy · Rule");
     }
 

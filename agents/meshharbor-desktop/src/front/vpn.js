@@ -3001,8 +3001,7 @@
     };
   }
 
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
+  const PURE_TEST_EXPORTS = {
       POLL_MS,
       BYTES_PER_GB,
       DEFAULT_TEMPLATE_PRESET,
@@ -3070,7 +3069,6 @@
       formatProviderUpdatedAt,
       extractRuleProviders,
       adminNodeDisplayName,
-      adminNodeDisplayName,
       adminNodeFlagPrefix,
       grantMonogramInitial,
       isAdminGrantConfigured,
@@ -3107,7 +3105,13 @@
       sanitizeConnectionChainForUser,
       filterLiveConnections,
       nonNegativeIntOrNull,
-    };
+  };
+
+  if (root && typeof root === 'object') {
+    root.__mhVpnTestExports = PURE_TEST_EXPORTS;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = PURE_TEST_EXPORTS;
   }
 
   if (typeof document === 'undefined' || !root || !root.MeshHarbor) {
@@ -3159,18 +3163,20 @@
   }
 
   const initialProxyPrefs = loadStoredProxyPrefs();
-  const initialSubState = loadStoredSubscriptionState();
+  const vpnMods = (root && root.MeshHarborVpnModules) || {};
+  const GROUP_SEARCH_DEBOUNCE_MS = 120;
 
   const st = {
     tab: 'home',
     adminSubTab: 'nodes',
     homeQuickGroup: GROUP_NODE_SELECT,
-    subActiveProfileId: initialSubState.activeProfileId,
-    subCustomProfiles: initialSubState.profiles,
+    subActiveProfileId: 'auto',
+    subCustomProfiles: [],
     subAddOpen: false,
     subCopiedFmt: null,
     subCopyTimer: null,
     groupSearch: '',
+    groupSearchTimer: null,
     groupSort: 'default',
     hideUnavailable: initialProxyPrefs.hideUnavailable,
     proxyCols: initialProxyPrefs.proxyCols,
@@ -3241,6 +3247,7 @@
     delayFlushScheduled: false,
     _lastGroupsRenderKey: '',
     _lastGroupsDelaySnapshot: Object.create(null),
+    _visibleGroupsCache: null,
     adminNodes: [],
     adminGrants: [],
     adminTransit: [],
@@ -3277,6 +3284,7 @@
     quickApplyPending: null,
     quickApplyPromise: null,
     quickApplySeq: 0,
+    routeModeSeq: 0,
     timer: null,
     pollSeq: 0,
     copyFeedbackTimer: null,
@@ -3289,6 +3297,7 @@
     probing: false,
     syncingCore: false,
     updatingGeo: false,
+    restartingCore: false,
     closingConns: false,
     statusLoadError: null,
     topologyLoadError: null,
@@ -3298,6 +3307,76 @@
     notice: null,
     lastAccessReady: false,
   };
+
+  function createFallbackApi() {
+    return {
+      async subscriptionsList() { return invoke('cmd_vpn_subscriptions_list'); },
+      async subscriptionSync(profileId) { return invoke('cmd_vpn_subscription_sync', { profileId }); },
+      async subscriptionSelect(profileId) { return invoke('cmd_vpn_subscription_select', { profileId }); },
+      async subscriptionUpsert(input) { return invoke('cmd_vpn_subscription_upsert', input); },
+      async subscriptionRemove(profileId) { return invoke('cmd_vpn_subscription_remove', { profileId }); },
+      async profileDocGet(profileId) { return invoke('cmd_vpn_profile_doc_get', { profileId }); },
+      async profileDocSave(input) { return invoke('cmd_vpn_profile_doc_save', input); },
+      async setMode(mode) {
+        try {
+          const res = await invoke('cmd_vpn_set_mode', { mode });
+          return { mode, result: res, fastPath: true };
+        } catch (err) {
+          const status = await invoke('cmd_vpn_apply', { req: { route_mode: mode } });
+          return { mode, status, result: status, fastPath: false };
+        }
+      },
+      async selectMember(group, member) {
+        try {
+          const res = await invoke('cmd_vpn_select_member', { group, member });
+          return { result: res, fastPath: true };
+        } catch (_) {
+          const status = await invoke('cmd_vpn_select_group', { group, member });
+          return { status, result: status, fastPath: false };
+        }
+      },
+      async probeGroup(group, url, timeoutMs) {
+        try {
+          const res = await invoke('cmd_vpn_probe_group', { group, url, timeoutMs });
+          return { result: res, fastPath: true };
+        } catch (_) {
+          const items = await invoke('cmd_vpn_probe', { group, url, timeoutMs });
+          return { items, result: items, fastPath: false };
+        }
+      },
+      async connectionsFast() {
+        const status = await invoke('cmd_vpn_status');
+        return {
+          connections: (status && status.live_connections) || [],
+          upload_total: (status && status.bytes_tx) || 0,
+          download_total: (status && status.bytes_rx) || 0,
+          upload_speed_bps: (status && status.tx_bps) || 0,
+          download_speed_bps: (status && status.rx_bps) || 0,
+          memory_bytes: 0,
+          from_fast_api: false,
+          fallbackStatus: status,
+        };
+      },
+      async logsFetch() { return { entries: [], next_seq: 0, dropped: 0, unsupported: true }; },
+      async logsClear() { return { ok: true, unsupported: true }; },
+    };
+  }
+
+  const vpnApi = (vpnMods.api && typeof vpnMods.api.createVpnApi === 'function')
+    ? vpnMods.api.createVpnApi(invoke)
+    : createFallbackApi();
+
+  let proxiesEngine = null;
+  let profilesCtrl = null;
+  let connectionsCtrl = null;
+  let logsCtrl = null;
+
+  function clearGroupSearchTimer() {
+    if (st.groupSearchTimer !== null) {
+      clearTimeout(st.groupSearchTimer);
+      st.groupSearchTimer = null;
+    }
+  }
 
   function currentAuthEpoch() {
     return get ? get('authEpoch') : 0;
@@ -3531,6 +3610,8 @@
       st.runtimeError = ls.last_error || ls.apply_error || t('vpn.err.unsupported', null, 'Smart Mesh VPN is not supported by this daemon build.');
     } else if (stateStr === 'failed' || ls.apply_error) {
       st.runtimeError = ls.apply_error || ls.last_error || t('vpn.state.failed', null, 'Failed');
+    } else if (ls.system_proxy_error) {
+      st.runtimeError = ls.system_proxy_error;
     } else if (ls.last_error) {
       st.runtimeError = ls.last_error;
     } else {
@@ -3602,6 +3683,37 @@
       }
       fields.system_proxy = mode === 'tun' ? false : Boolean(ls.system_proxy_enabled);
       fields.allow_lan = Boolean(ls.allow_lan);
+      // Authoritative daemon readback for all 8 advanced settings when provided.
+      if (Array.isArray(ls.system_proxy_bypass) && ls.system_proxy_bypass.length > 0) {
+        fields.system_proxy_bypass = ls.system_proxy_bypass.filter(Boolean).join(';');
+      } else if (typeof ls.system_proxy_bypass === 'string') {
+        fields.system_proxy_bypass = ls.system_proxy_bypass;
+      }
+      if (typeof ls.tun_stack === 'string' && ls.tun_stack.trim()) {
+        fields.tun_stack = normalizeTunStack(ls.tun_stack);
+      }
+      if (typeof ls.tun_strict_route === 'boolean') {
+        fields.tun_strict_route = ls.tun_strict_route;
+      }
+      if (ls.tun_mtu != null) {
+        const parsedMtu = parseStrictMtu(ls.tun_mtu);
+        if (parsedMtu !== null) {
+          fields.tun_mtu = parsedMtu;
+          fields.tun_mtu_input = String(parsedMtu);
+        }
+      }
+      if (typeof ls.dns_enhanced_mode === 'string' && ls.dns_enhanced_mode.trim()) {
+        fields.dns_enhanced_mode = normalizeDnsMode(ls.dns_enhanced_mode);
+      }
+      if (typeof ls.unified_delay === 'boolean') {
+        fields.unified_delay = ls.unified_delay;
+      }
+      if (typeof ls.tcp_concurrent === 'boolean') {
+        fields.tcp_concurrent = ls.tcp_concurrent;
+      }
+      if (typeof ls.log_level === 'string' && ls.log_level.trim()) {
+        fields.log_level = normalizeLogLevel(ls.log_level);
+      }
     }
     if (prof || ls) {
       fields.route_mode = (ls && ls.route_mode) || (prof && prof.route_mode) || 'rule';
@@ -3662,6 +3774,36 @@
     if (port !== null) {
       fields.listen_port = port;
       fields.listen_port_input = String(port);
+    }
+    if (Array.isArray(status.system_proxy_bypass) && status.system_proxy_bypass.length > 0) {
+      fields.system_proxy_bypass = status.system_proxy_bypass.filter(Boolean).join(';');
+    } else if (typeof status.system_proxy_bypass === 'string') {
+      fields.system_proxy_bypass = status.system_proxy_bypass;
+    }
+    if (typeof status.tun_stack === 'string' && status.tun_stack.trim()) {
+      fields.tun_stack = normalizeTunStack(status.tun_stack);
+    }
+    if (typeof status.tun_strict_route === 'boolean') {
+      fields.tun_strict_route = status.tun_strict_route;
+    }
+    if (status.tun_mtu != null) {
+      const parsedMtu = parseStrictMtu(status.tun_mtu);
+      if (parsedMtu !== null) {
+        fields.tun_mtu = parsedMtu;
+        fields.tun_mtu_input = String(parsedMtu);
+      }
+    }
+    if (typeof status.dns_enhanced_mode === 'string' && status.dns_enhanced_mode.trim()) {
+      fields.dns_enhanced_mode = normalizeDnsMode(status.dns_enhanced_mode);
+    }
+    if (typeof status.unified_delay === 'boolean') {
+      fields.unified_delay = status.unified_delay;
+    }
+    if (typeof status.tcp_concurrent === 'boolean') {
+      fields.tcp_concurrent = status.tcp_concurrent;
+    }
+    if (typeof status.log_level === 'string' && status.log_level.trim()) {
+      fields.log_level = normalizeLogLevel(status.log_level);
     }
     if (status.route_mode) fields.route_mode = status.route_mode;
     if (status.ipv6_policy) fields.ipv6_policy = normalizeIpv6Policy(status.ipv6_policy);
@@ -4577,313 +4719,37 @@
   }
 
   function renderSubscriptionsCard() {
-    const summary = extractSubscriptionSummary(st.topology);
-    const activeId = st.subActiveProfileId || 'auto';
-    const isAuto = activeId === 'auto';
-    const activeProfile = isAuto ? null : st.subCustomProfiles.find((p) => p.id === activeId) || null;
-    const effectiveIsAuto = isAuto || !activeProfile;
-
-    const activeChip = $('vpn-subs-active-chip');
-    if (activeChip) {
-      activeChip.textContent = effectiveIsAuto
-        ? t('vpn.subs.autoShort', null, 'Admin Assigned (Auto)')
-        : activeProfile.name;
-      activeChip.className = 'chip ' + (effectiveIsAuto ? 'chip-muted' : 'chip-ok');
-    }
-
-    const autoBox = $('vpn-subs-auto-box');
-    if (autoBox) autoBox.classList.toggle('is-active', effectiveIsAuto);
-
-    const statusChip = $('vpn-subs-status-chip');
-    if (statusChip) {
-      if (summary.status === 'suspended') {
-        statusChip.className = 'chip chip-err';
-        statusChip.textContent = t('vpn.subs.statusSuspended', null, 'Suspended');
-      } else if (summary.status === 'expired') {
-        statusChip.className = 'chip chip-warn';
-        statusChip.textContent = t('vpn.subs.statusExpired', null, 'Expired');
-      } else if (summary.status === 'quota_exceeded') {
-        statusChip.className = 'chip chip-err';
-        statusChip.textContent = t('vpn.subs.statusQuotaExceeded', null, 'Quota Exceeded');
-      } else {
-        statusChip.className = 'chip chip-ok';
-        statusChip.textContent = t('vpn.subs.statusActive', null, 'Active');
-      }
-    }
-
-    const cellsChip = $('vpn-subs-cells-chip');
-    if (cellsChip) {
-      cellsChip.textContent = t('vpn.subs.cellsCount', { count: summary.cellCount }, summary.cellCount + ' cells');
-    }
-
-    const useAutoBtn = $('vpn-btn-subs-use-auto');
-    if (useAutoBtn) {
-      useAutoBtn.disabled = effectiveIsAuto;
-      useAutoBtn.textContent = effectiveIsAuto
-        ? t('vpn.subs.activeProfile', null, 'Active')
-        : t('vpn.subs.useProfile', null, 'Use');
-    }
-
-    const quotaText = $('vpn-subs-quota-text');
-    if (quotaText) {
-      const usedStr = formatTrafficBytes(summary.usedBytes);
-      quotaText.textContent = summary.quotaBytes !== null
-        ? usedStr + ' / ' + formatTrafficBytes(summary.quotaBytes) + ' (' + summary.quotaPct + '%)'
-        : usedStr + ' / ' + t('vpn.home.quotaUnlimitedShort', null, 'Unlimited');
-    }
-
-    const resetDayEl = $('vpn-subs-reset-day');
-    if (resetDayEl) {
-      resetDayEl.textContent = t('vpn.subs.resetDay', { day: summary.resetDay }, 'Resets day ' + summary.resetDay);
-    }
-
-    const expiryEl = $('vpn-subs-expiry');
-    if (expiryEl) {
-      if (summary.expiresAtMs !== null) {
-        let iso = '';
-        try { iso = new Date(summary.expiresAtMs).toISOString().slice(0, 10); } catch (_) { iso = ''; }
-        expiryEl.textContent = iso
-          ? t('vpn.subs.expiresOn', { date: iso }, 'Expires ' + iso)
-          : t('vpn.subs.neverExpires', null, 'No expiry');
-      } else {
-        expiryEl.textContent = t('vpn.subs.neverExpires', null, 'No expiry');
-      }
-    }
-
-    const trackEl = $('vpn-subs-quota-track');
-    const fillEl = $('vpn-subs-quota-fill');
-    if (trackEl) {
-      trackEl.hidden = summary.quotaPct === null;
-      if (fillEl && summary.quotaPct !== null) {
-        fillEl.style.width = summary.quotaPct + '%';
-        fillEl.className = 'vpn-quota-fill' + (summary.quotaPct >= 95 ? ' is-full' : summary.quotaPct >= 80 ? ' is-warn' : '');
-      }
-    }
-
-    const copyBtnIds = {
-      clash: 'vpn-btn-sub-copy-clash',
-      shadowrocket: 'vpn-btn-sub-copy-shadowrocket',
-      v2ray: 'vpn-btn-sub-copy-v2ray',
-      singbox: 'vpn-btn-sub-copy-singbox',
-    };
-    for (const fmt of SUB_FORMAT_KEYS) {
-      const btn = $(copyBtnIds[fmt]);
-      if (!btn) continue;
-      const url = summary.subUrls[fmt];
-      btn.disabled = !url;
-      btn.title = url || t('vpn.subs.copyUnavailable', null, 'Subscription link not available yet.');
-      btn.textContent = st.subCopiedFmt === fmt
-        ? t('vpn.subs.copied', null, 'Copied')
-        : subFormatLabel(fmt);
-      btn.classList.toggle('is-copied', st.subCopiedFmt === fmt);
-    }
-
-    const addBar = $('vpn-subs-add-bar');
-    if (addBar) addBar.hidden = !st.subAddOpen;
-
-    const countEl = $('vpn-subs-custom-count');
-    if (countEl) countEl.textContent = String(st.subCustomProfiles.length);
-
-    const listEl = $('vpn-subs-custom-list');
-    const emptyEl = $('vpn-subs-custom-empty');
-    if (emptyEl) emptyEl.hidden = st.subCustomProfiles.length > 0;
-    if (!listEl) return;
-    listEl.replaceChildren();
-
-    for (const item of st.subCustomProfiles) {
-      const isItemActive = !effectiveIsAuto && activeId === item.id;
-      const row = document.createElement('div');
-      row.className = 'vpn-subs-custom-row' + (isItemActive ? ' is-active' : '') + (item.enabled ? '' : ' is-disabled');
-      row.dataset.vpnSubProfileId = item.id;
-
-      const info = document.createElement('div');
-      info.className = 'vpn-subs-custom-info';
-
-      const titleRow = document.createElement('div');
-      titleRow.className = 'vpn-subs-custom-title-row';
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'vpn-subs-custom-name';
-      nameEl.textContent = item.name;
-      titleRow.appendChild(nameEl);
-
-      if (isItemActive) {
-        const activeBadge = document.createElement('span');
-        activeBadge.className = 'chip chip-ok';
-        activeBadge.textContent = t('vpn.subs.activeProfile', null, 'Active');
-        titleRow.appendChild(activeBadge);
-      }
-
-      if (item.updated_at_ms) {
-        const updEl = document.createElement('span');
-        updEl.className = 'muted small mono';
-        try {
-          updEl.textContent = new Date(item.updated_at_ms).toISOString().slice(0, 16).replace('T', ' ');
-        } catch (_) {
-          updEl.textContent = '';
-        }
-        titleRow.appendChild(updEl);
-      }
-
-      const urlEl = document.createElement('span');
-      urlEl.className = 'vpn-subs-custom-url mono';
-      urlEl.textContent = item.url;
-      urlEl.title = item.url;
-
-      info.append(titleRow, urlEl);
-
-      const actions = document.createElement('div');
-      actions.className = 'vpn-subs-custom-actions';
-
-      // Styled Apple Switch (role="switch", zero raw checkbox)
-      const toggleBtn = document.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'vpn-ios-switch' + (item.enabled ? ' is-checked' : '');
-      toggleBtn.setAttribute('role', 'switch');
-      toggleBtn.setAttribute('aria-checked', item.enabled ? 'true' : 'false');
-      toggleBtn.setAttribute('aria-label', t('vpn.subs.toggleEnabled', null, 'Toggle subscription enabled'));
-      toggleBtn.dataset.vpnSubToggle = item.id;
-      const thumb = document.createElement('span');
-      thumb.className = 'vpn-ios-switch-thumb';
-      thumb.setAttribute('aria-hidden', 'true');
-      toggleBtn.appendChild(thumb);
-      toggleBtn.addEventListener('click', () => toggleCustomSubscriptionProfile(item.id));
-
-      const useBtn = document.createElement('button');
-      useBtn.type = 'button';
-      useBtn.className = isItemActive ? 'secondary sm' : 'primary sm';
-      useBtn.disabled = !item.enabled || isItemActive;
-      useBtn.dataset.vpnSubUse = item.id;
-      useBtn.textContent = isItemActive
-        ? t('vpn.subs.activeProfile', null, 'Active')
-        : t('vpn.subs.useProfile', null, 'Use');
-      useBtn.addEventListener('click', () => selectSubscriptionProfile(item.id));
-
-      const refBtn = document.createElement('button');
-      refBtn.type = 'button';
-      refBtn.className = 'secondary sm';
-      refBtn.dataset.vpnSubRefresh = item.id;
-      refBtn.textContent = t('vpn.subs.refreshProfile', null, 'Refresh');
-      refBtn.addEventListener('click', () => void refreshSubscriptionProfile(item.id));
-
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'ghost sm';
-      delBtn.dataset.vpnSubRemove = item.id;
-      delBtn.textContent = t('vpn.subs.removeProfile', null, 'Remove');
-      delBtn.addEventListener('click', () => removeCustomSubscriptionProfile(item.id));
-
-      actions.append(toggleBtn, useBtn, refBtn, delBtn);
-      row.append(info, actions);
-      listEl.appendChild(row);
+    if (profilesCtrl) {
+      profilesCtrl.renderHomeActiveProfileStrip();
+      if (st.tab === 'profiles') profilesCtrl.render();
     }
   }
 
-  function selectSubscriptionProfile(profileId) {
-    const targetId = String(profileId || 'auto').trim() || 'auto';
-    if (targetId !== 'auto') {
-      const hit = st.subCustomProfiles.find((p) => p.id === targetId && p.enabled);
-      if (!hit) return false;
-      const saved = saveStoredSubscriptionState(targetId, st.subCustomProfiles);
-      st.subActiveProfileId = saved.activeProfileId;
-      st.subCustomProfiles = saved.profiles;
-      setNotice(t('vpn.subs.switchedNotice', { name: hit.name }, 'Switched active profile to "' + hit.name + '".'));
-    } else {
-      const saved = saveStoredSubscriptionState('auto', st.subCustomProfiles);
-      st.subActiveProfileId = saved.activeProfileId;
-      st.subCustomProfiles = saved.profiles;
-      setNotice(
-        t(
-          'vpn.subs.switchedNotice',
-          { name: t('vpn.subs.autoShort', null, 'Admin Assigned (Auto)') },
-          'Switched active profile to Admin Assigned (Auto).',
-        ),
-      );
-    }
-    if (st.tab === 'home') renderSubscriptionsCard();
-    return true;
+  async function selectSubscriptionProfile(profileId) {
+    if (profilesCtrl) return profilesCtrl.selectProfile(profileId);
+    const res = await vpnApi.subscriptionSelect(profileId);
+    return Boolean(res);
   }
 
-  function addCustomSubscriptionProfile(explicitName, explicitUrl) {
-    const nameEl = $('vpn-subs-add-name');
-    const urlEl = $('vpn-subs-add-url');
-    const rawUrl = explicitUrl !== undefined ? explicitUrl : (urlEl ? urlEl.value : '');
-    const validUrl = validateSubscriptionProfileUrl(rawUrl);
-    if (!validUrl) {
-      setActionError(t('vpn.subs.invalidUrl', null, 'Enter a valid HTTP or HTTPS subscription URL.'));
-      return false;
-    }
-    let name = String(explicitName !== undefined ? explicitName : (nameEl ? nameEl.value : '')).trim();
-    if (!name) {
-      try { name = new URL(validUrl).hostname; } catch (_) { name = 'External'; }
-    }
-    const id = 'sub-' + Date.now().toString(36) + '-' + (st.subCustomProfiles.length + 1);
-    const nextProfiles = st.subCustomProfiles.concat([
-      {
-        id,
-        name: name.slice(0, 64),
-        url: validUrl,
-        updated_at_ms: Date.now(),
-        enabled: true,
-      },
-    ]);
-    const saved = saveStoredSubscriptionState(st.subActiveProfileId, nextProfiles);
-    st.subActiveProfileId = saved.activeProfileId;
-    st.subCustomProfiles = saved.profiles;
-    if (nameEl) nameEl.value = '';
-    if (urlEl) urlEl.value = '';
-    st.subAddOpen = false;
-    setActionError(null);
-    setNotice(t('vpn.subs.importedNotice', { name }, 'Subscription profile "' + name + '" added.'));
-    if (st.tab === 'home') renderSubscriptionsCard();
-    return true;
+  async function addCustomSubscriptionProfile(explicitName, explicitUrl, explicitIntervalSecs) {
+    if (profilesCtrl) return profilesCtrl.importUrlProfile(explicitName, explicitUrl, explicitIntervalSecs);
+    return false;
   }
 
-  function toggleCustomSubscriptionProfile(profileId) {
-    const nextProfiles = st.subCustomProfiles.map((p) =>
-      p.id === profileId ? Object.assign({}, p, { enabled: !p.enabled }) : p,
-    );
-    const target = nextProfiles.find((p) => p.id === profileId);
-    const nextActive = target && !target.enabled && st.subActiveProfileId === profileId
-      ? 'auto'
-      : st.subActiveProfileId;
-    const saved = saveStoredSubscriptionState(nextActive, nextProfiles);
-    st.subActiveProfileId = saved.activeProfileId;
-    st.subCustomProfiles = saved.profiles;
-    if (st.tab === 'home') renderSubscriptionsCard();
-    return true;
+  async function toggleCustomSubscriptionProfile(profileId) {
+    if (profilesCtrl) return profilesCtrl.toggleCustomProfileEnabled(profileId);
+    return false;
   }
 
   async function refreshSubscriptionProfile(profileId) {
-    if (!profileId || profileId === 'auto') {
-      await refreshLive(false);
-      if (st.tab === 'home') renderSubscriptionsCard();
-      return true;
-    }
-    const target = st.subCustomProfiles.find((p) => p.id === profileId);
-    if (!target) return false;
-    const nextProfiles = st.subCustomProfiles.map((p) =>
-      p.id === profileId ? Object.assign({}, p, { updated_at_ms: Date.now() }) : p,
-    );
-    const saved = saveStoredSubscriptionState(st.subActiveProfileId, nextProfiles);
-    st.subActiveProfileId = saved.activeProfileId;
-    st.subCustomProfiles = saved.profiles;
-    setNotice(t('vpn.subs.refreshedNotice', { name: target.name }, 'Subscription "' + target.name + '" refreshed.'));
-    if (st.tab === 'home') renderSubscriptionsCard();
+    if (profilesCtrl) return profilesCtrl.syncProfile(profileId);
+    await refreshLive(false);
     return true;
   }
 
-  function removeCustomSubscriptionProfile(profileId) {
-    const target = st.subCustomProfiles.find((p) => p.id === profileId);
-    if (!target) return false;
-    const nextProfiles = st.subCustomProfiles.filter((p) => p.id !== profileId);
-    const nextActive = st.subActiveProfileId === profileId ? 'auto' : st.subActiveProfileId;
-    const saved = saveStoredSubscriptionState(nextActive, nextProfiles);
-    st.subActiveProfileId = saved.activeProfileId;
-    st.subCustomProfiles = saved.profiles;
-    setNotice(t('vpn.subs.removedNotice', { name: target.name }, 'Removed subscription "' + target.name + '".'));
-    if (st.tab === 'home') renderSubscriptionsCard();
-    return true;
+  async function removeCustomSubscriptionProfile(profileId) {
+    if (profilesCtrl) return profilesCtrl.removeCustomProfile(profileId);
+    return false;
   }
 
   async function copySubscriptionUrl(fmt) {
@@ -4911,11 +4777,11 @@
     setActionError(null);
     clearSubCopyTimer();
     st.subCopiedFmt = fmt;
-    if (st.tab === 'home') renderSubscriptionsCard();
+    if (st.tab === 'profiles' && profilesCtrl) profilesCtrl.render();
     st.subCopyTimer = setTimeout(() => {
       st.subCopyTimer = null;
       st.subCopiedFmt = null;
-      if (st.tab === 'home') renderSubscriptionsCard();
+      if (st.tab === 'profiles' && profilesCtrl) profilesCtrl.render();
     }, COPY_FEEDBACK_MS);
     return true;
   }
@@ -5137,11 +5003,11 @@
 
     const stopLocalBtn = $('vpn-btn-stop-local');
     if (stopLocalBtn) {
-      stopLocalBtn.hidden = !isLocalOnlyProxy;
+      stopLocalBtn.hidden = activeLocalMode === 'off';
       stopLocalBtn.disabled = quickLocked;
     }
 
-    document.querySelectorAll('#vpn-route-mode .vpn-seg-btn').forEach((btn) => {
+    document.querySelectorAll('#vpn-route-mode .vpn-seg-btn, #vpn-proxies-route-mode .vpn-seg-btn').forEach((btn) => {
       const active = btn.dataset.vpnRouteMode === (draft.route_mode || 'rule');
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -5301,10 +5167,40 @@
     }
     const updateGeoBtn = $('vpn-btn-update-geo');
     if (updateGeoBtn) {
-      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || locked;
+      updateGeoBtn.disabled = st.updatingGeo || st.syncingCore || st.restartingCore || locked;
       updateGeoBtn.textContent = st.updatingGeo
         ? t('vpn.settings.updatingGeo', null, 'Updating GeoData…')
         : t('vpn.settings.updateGeo', null, 'Update GeoData');
+    }
+    const restartCoreBtn = $('vpn-btn-restart-core');
+    if (restartCoreBtn) {
+      restartCoreBtn.disabled = st.restartingCore || st.syncingCore || st.updatingGeo || locked;
+      restartCoreBtn.textContent = st.restartingCore
+        ? t('vpn.settings.restartingCore', null, 'Restarting…')
+        : t('vpn.settings.restartCore', null, 'Restart Core');
+    }
+    const tlsFallbackSettingEl = $('vpn-settings-tls-fallback');
+    if (tlsFallbackSettingEl) {
+      const normPreset = normalizeTemplatePreset(draft.template_preset);
+      const tlsActive = normPreset !== NONE_TEMPLATE_PRESET || Boolean(st.localStatus && st.localStatus.tls_fallback_enabled);
+      tlsFallbackSettingEl.className = 'chip vpn-compact-chip ' + (tlsActive ? 'chip-ok' : 'chip-muted');
+      tlsFallbackSettingEl.textContent = t('vpn.home.tlsFallbackPill', null, 'TLS · 🐟 漏网之鱼');
+    }
+    const delayUrlEl = $('vpn-delay-test-url');
+    if (delayUrlEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== delayUrlEl) {
+        delayUrlEl.value = normalizeLatencyTestUrl(draft.latency_test_url);
+      }
+      delayUrlEl.disabled = locked;
+    }
+    const delayTimeoutEl = $('vpn-delay-timeout-ms');
+    if (delayTimeoutEl) {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl !== delayTimeoutEl) {
+        delayTimeoutEl.value = String(resolveLatencyTestConfig().timeoutMs);
+      }
+      delayTimeoutEl.disabled = locked;
     }
   }
 
@@ -5809,10 +5705,12 @@
     return out;
   }
 
-  function buildFailedProbeSet(latMap) {
+  function buildFailedProbeSet(latMap, existingDelayMap, existingTimeoutMs) {
     const failed = new Set();
-    const { timeoutMs } = resolveLatencyTestConfig();
-    const delayMap = buildEffectiveDelayMap(timeoutMs);
+    const timeoutMs = typeof existingTimeoutMs === 'number' && existingTimeoutMs > 0
+      ? existingTimeoutMs
+      : resolveLatencyTestConfig().timeoutMs;
+    const delayMap = existingDelayMap || buildEffectiveDelayMap(timeoutMs);
     for (const [k, d] of Object.entries(delayMap)) {
       const state = classifyDelay(d, timeoutMs);
       if (state !== 'timeout' && state !== 'error') continue;
@@ -5822,9 +5720,11 @@
     return failed;
   }
 
-  function buildLatencyMap() {
-    const { timeoutMs } = resolveLatencyTestConfig();
-    const delayMap = buildEffectiveDelayMap(timeoutMs);
+  function buildLatencyMap(existingDelayMap, existingTimeoutMs) {
+    const timeoutMs = typeof existingTimeoutMs === 'number' && existingTimeoutMs > 0
+      ? existingTimeoutMs
+      : resolveLatencyTestConfig().timeoutMs;
+    const delayMap = existingDelayMap || buildEffectiveDelayMap(timeoutMs);
     const map = Object.create(null);
     for (const [k, d] of Object.entries(delayMap)) {
       if (classifyDelay(d, timeoutMs) === 'measured') {
@@ -5838,15 +5738,19 @@
     if (!pillEl) return;
     const state = classifyDelay(delay, timeoutMs);
     const tier = rttTierClass(delay, timeoutMs);
-    pillEl.className =
+    const nextClass =
       'clash-rtt clash-rtt-pill ' +
       tier +
       (state === 'testing' ? ' is-testing' : '') +
       (state === 'untested' ? ' is-untested' : '');
+    if (pillEl.className !== nextClass) pillEl.className = nextClass;
     pillEl.dataset.delayState = state;
     if (state === 'testing') {
       pillEl.setAttribute('aria-busy', 'true');
       pillEl.setAttribute('aria-label', t('vpn.groups.testingDelay', null, 'Testing…'));
+      if (pillEl.children && pillEl.children.length === 1 && pillEl.children[0].className === 'clash-rtt-spinner') {
+        return;
+      }
       pillEl.textContent = '';
       const spinner = document.createElement('span');
       spinner.className = 'clash-rtt-spinner';
@@ -5867,8 +5771,10 @@
       pillEl.setAttribute('aria-busy', 'false');
       const txt = formatRttMs(delay, timeoutMs);
       pillEl.setAttribute('aria-label', txt);
-      pillEl.replaceChildren();
-      pillEl.textContent = txt;
+      if (pillEl.children && pillEl.children.length > 0) {
+        pillEl.replaceChildren();
+      }
+      if (pillEl.textContent !== txt) pillEl.textContent = txt;
     }
   }
 
@@ -5916,7 +5822,8 @@
     const isOffline = Boolean(opts && opts.isOffline);
     const isPreset = Boolean(opts && opts.isPreset);
     const tier = dotTierClass(delay, timeoutMs, { hardExhausted, isOffline, isPreset });
-    dotEl.className = 'clash-status-dot ' + tier + (isSelected ? ' is-selected' : '');
+    const nextCls = 'clash-status-dot ' + tier + (isSelected ? ' is-selected' : '');
+    if (dotEl.className !== nextCls) dotEl.className = nextCls;
     const state = isPreset ? 'preset' : (hardExhausted ? 'quota_full' : classifyDelay(delay, timeoutMs));
     dotEl.dataset.delayState = state;
     const labelSuffix = hardExhausted
@@ -5926,7 +5833,8 @@
         : isPreset
           ? memberName
           : formatRttMs(delay, timeoutMs);
-    dotEl.title = isPreset ? memberName : (memberName + ' · ' + labelSuffix);
+    const nextTitle = isPreset ? memberName : (memberName + ' · ' + labelSuffix);
+    if (dotEl.title !== nextTitle) dotEl.title = nextTitle;
   }
 
   function applyDelayToActiveDotEl(dotEl, delay, timeoutMs, opts) {
@@ -5971,8 +5879,9 @@
     }
   }
 
-  function flushPendingDelayDom() {
+  function flushPendingDelayDom(flushOpts) {
     if (!st.pendingDelayFlushKeys.size) return;
+    const onlyGroup = flushOpts && typeof flushOpts.onlyGroup === 'string' && flushOpts.onlyGroup ? flushOpts.onlyGroup : null;
     const keys = [...st.pendingDelayFlushKeys];
     st.pendingDelayFlushKeys.clear();
     if (st.tab === 'home') {
@@ -6018,30 +5927,94 @@
       }
     };
 
+    const testingLabel = t('vpn.groups.testingDelay', null, 'Testing…');
+    const pingLabel = t('vpn.groups.pingNode', null, 'Click to test latency');
+    const checkLabel = t('vpn.groups.checkDelay', null, 'Check');
+    const quotaFullLabel = t('vpn.groups.quotaFull', null, 'Quota full');
+    const offlineLabel = t('vpn.groups.nodeOffline', null, 'Offline');
+
+    const optRenderCache = new Map();
+    const resolveOptRenderMeta = (optName) => {
+      if (optRenderCache.has(optName)) return optRenderCache.get(optName);
+      const delay = getEffectiveDelayForMember(optName, statusRttMap, timeoutMs, now);
+      recordRenderedDelay(optName, delay);
+      const state = classifyDelay(delay, timeoutMs);
+      const tier = rttTierClass(delay, timeoutMs);
+      const pillClass =
+        'clash-rtt clash-rtt-pill ' +
+        tier +
+        (state === 'testing' ? ' is-testing' : '') +
+        (state === 'untested' ? ' is-untested' : '');
+      const formatted = state === 'testing' || state === 'untested' ? '' : formatRttMs(delay, timeoutMs);
+      const dotTier = dotTierClass(delay, timeoutMs, { hardExhausted: false, isOffline: false, isPreset: false });
+      const meta = { delay, state, tier, pillClass, formatted, dotTier };
+      optRenderCache.set(optName, meta);
+      return meta;
+    };
+
+    const seenCanonical = new Set();
     for (const key of keys) {
+      const ck = canonicalDelayKey(key);
+      if (ck && seenCanonical.has(ck)) continue;
+      if (ck) seenCanonical.add(ck);
       const entries = st.nodePillRegistry.get(key);
       if (entries) {
         for (const entry of entries) {
           if (!entry || !entry.pillEl || updatedPills.has(entry.pillEl)) continue;
+          if (onlyGroup && entry.groupName !== onlyGroup) continue;
           updatedPills.add(entry.pillEl);
-          const delay = getEffectiveDelayForMember(entry.opt, statusRttMap, timeoutMs, now);
-          applyDelayToPillEl(entry.pillEl, delay, timeoutMs);
-          recordRenderedDelay(entry.opt, delay);
+          const pillEl = entry.pillEl;
+          const m = resolveOptRenderMeta(entry.opt);
+          if (pillEl.className !== m.pillClass) pillEl.className = m.pillClass;
+          if (pillEl.dataset.delayState !== m.state) pillEl.dataset.delayState = m.state;
+          if (m.state === 'testing') {
+            if (pillEl.getAttribute('aria-busy') !== 'true') pillEl.setAttribute('aria-busy', 'true');
+            if (pillEl.getAttribute('aria-label') !== testingLabel) pillEl.setAttribute('aria-label', testingLabel);
+            if (!(pillEl.children && pillEl.children.length === 1 && pillEl.children[0].className === 'clash-rtt-spinner')) {
+              pillEl.textContent = '';
+              if (!entry.spinnerEl) {
+                const spinner = document.createElement('span');
+                spinner.className = 'clash-rtt-spinner';
+                spinner.setAttribute('aria-hidden', 'true');
+                entry.spinnerEl = spinner;
+              }
+              pillEl.replaceChildren(entry.spinnerEl);
+            }
+          } else if (m.state === 'untested') {
+            if (pillEl.getAttribute('aria-busy') !== 'false') pillEl.setAttribute('aria-busy', 'false');
+            if (pillEl.getAttribute('aria-label') !== pingLabel) pillEl.setAttribute('aria-label', pingLabel);
+            pillEl.textContent = '';
+            const dash = document.createElement('span');
+            dash.className = 'clash-rtt-dash';
+            dash.textContent = '—';
+            const chk = document.createElement('span');
+            chk.className = 'clash-rtt-check';
+            chk.textContent = checkLabel;
+            pillEl.replaceChildren(dash, chk);
+          } else {
+            if (pillEl.getAttribute('aria-busy') !== 'false') pillEl.setAttribute('aria-busy', 'false');
+            if (pillEl.getAttribute('aria-label') !== m.formatted) pillEl.setAttribute('aria-label', m.formatted);
+            if (pillEl.children && pillEl.children.length > 0) pillEl.replaceChildren();
+            if (pillEl.textContent !== m.formatted) pillEl.textContent = m.formatted;
+          }
         }
       }
       const dotEntries = st.nodeDotRegistry.get(key);
       if (dotEntries) {
         for (const entry of dotEntries) {
           if (!entry || !entry.dotEl || updatedDots.has(entry.dotEl)) continue;
+          if (onlyGroup && entry.groupName !== onlyGroup) continue;
           updatedDots.add(entry.dotEl);
-          const delay = getEffectiveDelayForMember(entry.opt, statusRttMap, timeoutMs, now);
-          applyDelayToDotEl(entry.dotEl, entry.opt, delay, timeoutMs, {
-            isSelected: entry.isSelected,
-            hardExhausted: entry.hardExhausted,
-            isOffline: entry.isOffline,
-            isPreset: entry.isPreset,
-          });
-          recordRenderedDelay(entry.opt, delay);
+          const dotEl = entry.dotEl;
+          const m = resolveOptRenderMeta(entry.opt);
+          const tier = entry.hardExhausted || entry.isOffline ? 'clash-dot-bad' : (entry.isPreset ? 'clash-dot-none' : m.dotTier);
+          const nextCls = 'clash-status-dot ' + tier + (entry.isSelected ? ' is-selected' : '');
+          if (dotEl.className !== nextCls) dotEl.className = nextCls;
+          const nextState = entry.isPreset ? 'preset' : (entry.hardExhausted ? 'quota_full' : m.state);
+          if (dotEl.dataset.delayState !== nextState) dotEl.dataset.delayState = nextState;
+          const suffix = entry.hardExhausted ? quotaFullLabel : (entry.isOffline ? offlineLabel : (entry.isPreset ? entry.opt : m.formatted));
+          const nextTitle = entry.isPreset ? entry.opt : (entry.opt + ' · ' + suffix);
+          if (dotEl.title !== nextTitle) dotEl.title = nextTitle;
         }
       }
     }
@@ -6067,6 +6040,9 @@
           isPreset: hdr.isPreset,
         });
       }
+    }
+    if (proxiesEngine && (updatedPills.size > 0 || updatedDots.size > 0 || keys.length > 0)) {
+      proxiesEngine.recordDelayPatch();
     }
   }
 
@@ -6095,7 +6071,7 @@
     }
     if (opts && opts.immediate) {
       flushPendingDelayDom();
-    } else {
+    } else if (!(opts && opts.deferred)) {
       scheduleDelayDomFlush();
     }
   }
@@ -6452,6 +6428,132 @@
     return run;
   }
 
+  // Fast-path routing mode toggle (`cmd_vpn_set_mode` with automatic fallback to `cmd_vpn_apply`).
+  // Zero config reload on Clash Verge Rev `Rule | Global | Direct` switches!
+  async function applyRouteModeFast(nextRouteMode) {
+    if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) {
+      renderControls();
+      return false;
+    }
+    const mode = ['rule', 'global', 'direct'].includes(nextRouteMode) ? nextRouteMode : 'rule';
+    const cur = drafts.get('local');
+    const prevMode = cur.route_mode || 'rule';
+    if (prevMode === mode && !st.quickApplyPending) return true;
+
+    const epoch = currentAuthEpoch();
+    const seq = ++st.routeModeSeq;
+    st.pollSeq += 1;
+    clearPollTimer();
+    drafts.patch('local', { route_mode: mode });
+    renderControls();
+    renderHeaderChrome();
+
+    try {
+      const res = await vpnApi.setMode(mode);
+      if (!isSessionStillValid(epoch) || seq !== st.routeModeSeq) return false;
+      if (res && res.result && res.result.ok === false && res.result.error) {
+        throw new Error(String(res.result.error));
+      }
+      if (res && res.status && typeof res.status === 'object' && Object.prototype.hasOwnProperty.call(res.status, 'running')) {
+        reconcileFromReturnedStatus(res.status, 0);
+      } else if (st.localStatus && typeof st.localStatus === 'object') {
+        const confirmedMode = (res && res.result && typeof res.result.mode === 'string' && res.result.mode) || mode;
+        st.localStatus = Object.assign({}, st.localStatus, { route_mode: confirmedMode });
+        drafts.patch('local', { route_mode: confirmedMode });
+      }
+      setActionError(null);
+      renderControls();
+      renderHeaderChrome();
+      void syncProfileSelectionsInBackground(epoch, { route_mode: mode });
+      return true;
+    } catch (err) {
+      if (!isSessionStillValid(epoch) || seq !== st.routeModeSeq) return false;
+      drafts.patch('local', { route_mode: prevMode });
+      setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+      renderControls();
+      renderHeaderChrome();
+      return false;
+    } finally {
+      if (seq === st.routeModeSeq && isSessionStillValid(epoch)) {
+        scheduleNextPoll();
+      }
+    }
+  }
+
+  async function restartVpnCore() {
+    if (!isPersonalReady() || !isHydratedForSave() || isUnsupportedRuntime() || st.restartingCore || st.syncingCore || st.updatingGeo) {
+      return false;
+    }
+    st.restartingCore = true;
+    st.pollSeq += 1;
+    clearPollTimer();
+    const epoch = currentAuthEpoch();
+    setActionError(null);
+    setNotice(null);
+    renderControls();
+    try {
+      const draft = drafts.get('local');
+      const normPreset = normalizeTemplatePreset(draft.template_preset);
+      const req = {
+        enabled: true,
+        gateway_mode: draft.gateway_mode === 'tun' ? 'tun' : 'proxy',
+        route_mode: draft.route_mode || 'rule',
+        listen_port: parseStrictPort(draft.listen_port) || 7890,
+        allow_lan: Boolean(draft.allow_lan),
+        system_proxy: draft.gateway_mode === 'tun' ? false : Boolean(draft.system_proxy),
+        system_proxy_bypass: typeof draft.system_proxy_bypass === 'string' ? draft.system_proxy_bypass : DEFAULT_SYSTEM_PROXY_BYPASS,
+        tun_stack: normalizeTunStack(draft.tun_stack),
+        tun_strict_route: draft.tun_strict_route !== false,
+        tun_mtu: parseStrictMtu(draft.tun_mtu) || DEFAULT_TUN_MTU,
+        dns_enhanced_mode: normalizeDnsMode(draft.dns_enhanced_mode),
+        unified_delay: draft.unified_delay !== false,
+        tcp_concurrent: draft.tcp_concurrent !== false,
+        log_level: normalizeLogLevel(draft.log_level),
+        keep_core_running: true,
+        template_preset: normPreset,
+        force_template_sync: true,
+      };
+      const status = await invoke('cmd_vpn_apply', { req });
+      if (!isSessionStillValid(epoch)) return false;
+      reconcileFromReturnedStatus(status, 0);
+      setNotice(t('vpn.notice.coreRestarted', null, 'Mihomo core reloaded cleanly.'));
+      renderActiveTab(false);
+      return true;
+    } catch (err) {
+      if (!isSessionStillValid(epoch)) return false;
+      setActionError(t('vpn.err.save', { err: parseErr(err) }, 'VPN save error: ' + parseErr(err)));
+      return false;
+    } finally {
+      st.restartingCore = false;
+      renderControls();
+      if (isSessionStillValid(epoch)) scheduleNextPoll();
+    }
+  }
+
+  function applyLocalGroupSelectionMutation(group, member) {
+    if (!st.localStatus || typeof st.localStatus !== 'object') return;
+    const rawGroups = st.localStatus.groups;
+    if (Array.isArray(rawGroups)) {
+      st.localStatus = Object.assign({}, st.localStatus, {
+        groups: rawGroups.map((item) =>
+          item && item.name === group ? Object.assign({}, item, { selected: member, now: member }) : item,
+        ),
+      });
+    } else if (rawGroups && typeof rawGroups === 'object') {
+      const nextGroups = Object.assign({}, rawGroups);
+      if (Array.isArray(rawGroups.groups)) {
+        nextGroups.groups = rawGroups.groups.map((item) =>
+          item && item.name === group ? Object.assign({}, item, { selected: member, now: member }) : item,
+        );
+      } else if (nextGroups[group] && typeof nextGroups[group] === 'object') {
+        nextGroups[group] = Object.assign({}, nextGroups[group], { selected: member, now: member });
+      } else {
+        nextGroups[group] = member;
+      }
+      st.localStatus = Object.assign({}, st.localStatus, { groups: nextGroups });
+    }
+  }
+
   async function drainGroupSelect(group, epoch) {
     if (st.groupSelectBusy[group]) return;
     st.groupSelectBusy[group] = true;
@@ -6462,24 +6564,48 @@
         st.pollSeq += 1;
         clearPollTimer();
         try {
-          const nextStatus = await invoke('cmd_vpn_select_group', { group, member: job.member });
+          const res = await vpnApi.selectMember(group, job.member);
           if (!isSessionStillValid(epoch)) return;
           if (st.groupSelectSeq[group] !== job.seq) continue;
-          st.localStatus = nextStatus;
-          st.hasStatus = true;
-          st.statusUpdatedAt = Date.now();
-          recordTrafficSample(nextStatus, st.statusUpdatedAt);
-          updateRuntimeErrorFromStatus();
+          const nextStatus = res && res.status && typeof res.status === 'object' && Object.prototype.hasOwnProperty.call(res.status, 'running')
+            ? res.status
+            : (res && res.result && typeof res.result === 'object' && Object.prototype.hasOwnProperty.call(res.result, 'running')
+              ? res.result
+              : null);
+          let confirmedMember = job.member;
+          if (nextStatus) {
+            st.localStatus = nextStatus;
+            st.hasStatus = true;
+            st.statusUpdatedAt = Date.now();
+            recordTrafficSample(nextStatus, st.statusUpdatedAt);
+            updateRuntimeErrorFromStatus();
+            const confirmed = extractLocalGroupSelections(nextStatus)[group];
+            confirmedMember = (confirmed && canonicalDelayKey(confirmed) === canonicalDelayKey(job.member))
+              ? job.member
+              : (confirmed || job.member);
+          } else {
+            const selectedFromFast = res && res.result && typeof res.result.selected === 'string' && res.result.selected
+              ? res.result.selected
+              : job.member;
+            confirmedMember = canonicalDelayKey(selectedFromFast) === canonicalDelayKey(job.member)
+              ? job.member
+              : selectedFromFast;
+            applyLocalGroupSelectionMutation(group, confirmedMember);
+            st.statusUpdatedAt = Date.now();
+          }
           delete st.groupSelectRollback[group];
-          const confirmed = extractLocalGroupSelections(nextStatus)[group];
-          const confirmedMember = (confirmed && canonicalDelayKey(confirmed) === canonicalDelayKey(job.member))
-            ? job.member
-            : (confirmed || job.member);
           st.confirmedGroupSelections[group] = confirmedMember;
           st.confirmedGroupVersion[group] = job.version;
           drafts.confirmGroupSelection('local', group, confirmedMember, job.version);
           setActionError(null);
-          renderActiveTab();
+          if (st.tab === 'proxies' && proxiesEngine && confirmedMember === job.member) {
+            renderHeaderChrome();
+          } else if (st.tab === 'proxies' && proxiesEngine) {
+            patchProxiesGroupSelectionInPlace(group, job.member, confirmedMember);
+            renderHeaderChrome();
+          } else {
+            renderActiveTab();
+          }
           void syncProfileSelectionsInBackground(epoch);
         } catch (err) {
           if (!isSessionStillValid(epoch)) return;
@@ -6490,7 +6616,12 @@
           setActionError(
             t('vpn.err.selectGroup', { group, err: parseErr(err) }, 'Failed to switch ' + group + ': ' + parseErr(err)),
           );
-          renderActiveTab();
+          if (st.tab === 'proxies' && proxiesEngine) {
+            patchProxiesGroupSelectionInPlace(group, job.member, prev);
+            renderHeaderChrome();
+          } else {
+            renderActiveTab();
+          }
         }
       }
     } finally {
@@ -6502,8 +6633,11 @@
   function handleGroupMemberClick(groupName, opt, currentSelected) {
     if (!isHydratedForSave() || isUnsupportedRuntime()) return;
     const epoch = currentAuthEpoch();
+    const curSel = currentSelected !== undefined
+      ? currentSelected
+      : ((drafts.get('local').group_selections || {})[groupName] || '');
     if (!Object.prototype.hasOwnProperty.call(st.groupSelectRollback, groupName)) {
-      st.groupSelectRollback[groupName] = currentSelected;
+      st.groupSelectRollback[groupName] = curSel;
     }
     st.pollSeq += 1;
     const reqSeq = (st.groupSelectSeq[groupName] || 0) + 1;
@@ -6511,14 +6645,15 @@
 
     const updated = drafts.setGroupSelection('local', groupName, opt);
     if (st.tab === 'proxies') {
-      renderGroupsGrid();
+      if (!patchProxiesGroupSelectionInPlace(groupName, curSel, opt)) {
+        renderGroupsGrid();
+      }
     } else if (st.tab === 'home') {
       renderSmartRouteAndEntries();
     }
     renderHeaderChrome();
 
-    // Clash Verge Rev parity: ALWAYS switch & persist immediately, both when running
-    // and when stopped — ZERO Save & Apply required!
+    // Clash Verge Rev parity: ALWAYS switch & persist immediately via fast path!
     st.groupSelectPending[groupName] = { member: opt, seq: reqSeq, version: updated.version };
     void drainGroupSelect(groupName, epoch);
   }
@@ -6534,7 +6669,9 @@
   }
 
   function locateActiveNodeInGroup(groupName, selectedMember) {
+    const prevLocated = st.locatedNode;
     // If active node is filtered out by hideUnavailable or group search, clear the conflicting filter so Locate always reveals it!
+    let filterCleared = false;
     if (st.hideUnavailable && selectedMember) {
       const latMap = buildLatencyMap();
       const failedProbeSet = buildFailedProbeSet(latMap);
@@ -6548,11 +6685,12 @@
       if (!kept.length) {
         st.hideUnavailable = false;
         saveStoredProxyPrefs(st);
+        filterCleared = true;
       }
     }
     if ((st.groupSearch || '').trim()) {
       const draft = drafts.get('local');
-      const allGroups = buildVisibleTemplateGroups(
+      const allGroups = getCachedVisibleTemplateGroups(
         st.topology,
         activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
         draft.group_selections || {},
@@ -6563,32 +6701,247 @@
         st.groupSearch = '';
         const searchEl = $('vpn-group-search');
         if (searchEl) searchEl.value = '';
+        filterCleared = true;
       }
     }
+    const wasOpen = st.expandedGroups[groupName] === true;
     st.userTouchedExpandedGroups = true;
     st.expandedGroups[groupName] = true;
     clearLocateHighlightTimer();
     st.locatedNode = { group: groupName, member: selectedMember };
-    renderGroupsGrid();
-    const grid = $('vpn-groups-grid');
-    if (grid && typeof grid.querySelector === 'function') {
-      const hit = grid.querySelector('.clash-node-card.is-located');
-      if (hit && typeof hit.scrollIntoView === 'function') {
-        try {
-          hit.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        } catch (_) {
-          /* ignore */
+
+    let hit = null;
+    if (proxiesEngine && !filterCleared) {
+      if (!wasOpen) {
+        toggleSingleGroup(groupName, true);
+      }
+      hit = proxiesEngine.patchLocatedNode(prevLocated, st.locatedNode);
+    } else {
+      renderGroupsGrid();
+      if (proxiesEngine) {
+        hit = proxiesEngine.patchLocatedNode(null, st.locatedNode);
+      } else {
+        const grid = $('vpn-groups-grid');
+        if (grid && typeof grid.querySelector === 'function') {
+          hit = grid.querySelector('.clash-node-card.is-located');
         }
+      }
+    }
+    if (hit && typeof hit.scrollIntoView === 'function') {
+      try {
+        hit.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (_) {
+        /* ignore */
       }
     }
     const epoch = currentAuthEpoch();
     st.locateHighlightTimer = setTimeout(() => {
       st.locateHighlightTimer = null;
+      const oldLoc = st.locatedNode;
       st.locatedNode = null;
       if (isSessionStillValid(epoch) && currentView() === 'vpn' && !document.hidden && st.tab === 'proxies') {
-        renderGroupsGrid();
+        if (proxiesEngine) {
+          proxiesEngine.patchLocatedNode(oldLoc, null);
+        } else {
+          renderGroupsGrid();
+        }
       }
     }, LOCATE_HIGHLIGHT_MS);
+  }
+
+  function getCachedVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus) {
+    const c = st._visibleGroupsCache;
+    if (c && c.topo === topo && c.tplOrNorm === tplOrNorm && c.localStatus === localStatus) {
+      if (c.groupSelections === groupSelections) {
+        return c.groups;
+      }
+      // Only `group_selections` changed: patch `.selected` in O(G) instead of re-sorting G*N options!
+      const selMap = groupSelections && typeof groupSelections === 'object' ? groupSelections : {};
+      const patched = c.groups.map((g) => {
+        const want = selMap[g.name];
+        if (want && want !== g.selected && g.options.includes(want)) {
+          return Object.assign({}, g, { selected: want });
+        }
+        return g;
+      });
+      st._visibleGroupsCache = { topo, tplOrNorm, groupSelections, localStatus, groups: patched };
+      return patched;
+    }
+    const groups = buildVisibleTemplateGroups(topo, tplOrNorm, groupSelections, localStatus);
+    st._visibleGroupsCache = { topo, tplOrNorm, groupSelections, localStatus, groups };
+    return groups;
+  }
+
+  function buildProxiesViewData(opts) {
+    const options = opts || {};
+    const skipPrepareAll = Boolean(options.skipPrepareAll);
+    const draft = drafts.get('local');
+    const norm = normalizeTemplatePreset(draft.template_preset);
+    const locked = !isHydratedForSave() || isUnsupportedRuntime();
+    const tpl = activeTemplatePayload();
+    const allGroups = getCachedVisibleTemplateGroups(
+      st.topology,
+      tpl || norm,
+      draft.group_selections || {},
+      st.localStatus,
+    );
+    if (!st.userTouchedExpandedGroups && allGroups.length > 0) {
+      const defaults = computeDefaultExpandedGroups(allGroups);
+      for (const g of allGroups) {
+        if (!g || !g.name) continue;
+        if (Object.prototype.hasOwnProperty.call(st.expandedGroups, g.name)) continue;
+        if (defaults[g.name] === true) {
+          st.expandedGroups[g.name] = true;
+        }
+      }
+    }
+    const groupByName = new Map(allGroups.map((g) => [g.name, g]));
+    const regionNames = new Set(allGroups.filter((g) => g.category === 'region').map((g) => g.name));
+    const exitMetaByOpt = buildProxyExitMetaMap();
+    const { timeoutMs } = resolveLatencyTestConfig();
+    const delayMap = buildEffectiveDelayMap(timeoutMs);
+    const latMap = buildLatencyMap(delayMap, timeoutMs);
+    const failedProbeSet = buildFailedProbeSet(latMap, delayMap, timeoutMs);
+    const visible = filterVisibleGroups(allGroups, st.groupSearch);
+    const sortingFrozen = st.activeProbeBatches > 0 && st.groupSort === 'latency';
+
+    const prepareOne = (g) => {
+      const isOpen = st.expandedGroups[g.name] === true;
+      let memberOpts = [];
+      if (g.options.length > 0) {
+        if (!isOpen && st.groupSort === 'default' && !st.hideUnavailable) {
+          // Collapsed groups never render node tiles; avoid full sort/filter work on default order!
+          memberOpts = g.options;
+        } else {
+          const frozenOrder = sortingFrozen ? st.frozenSortOrder[g.name] : null;
+          if (Array.isArray(frozenOrder) && frozenOrder.length) {
+            const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
+            memberOpts = filterAndSortProxyMembers(g.options, {
+              sort: 'default',
+              hideUnavailable: st.hideUnavailable,
+              latMap,
+              delayMap,
+              timeoutMs,
+              failedProbeSet,
+              exitMetaByOpt,
+            }).sort((a, b) => {
+              const ra = rankByName.has(a) ? rankByName.get(a) : Number.MAX_SAFE_INTEGER;
+              const rb = rankByName.has(b) ? rankByName.get(b) : Number.MAX_SAFE_INTEGER;
+              return ra - rb;
+            });
+          } else {
+            memberOpts = filterAndSortProxyMembers(g.options, {
+              sort: st.groupSort,
+              hideUnavailable: st.hideUnavailable,
+              latMap,
+              delayMap,
+              timeoutMs,
+              failedProbeSet,
+              exitMetaByOpt,
+            });
+          }
+        }
+      }
+      const chain = resolveGroupSelectionChain(g, groupByName);
+      const leafOpt = chain.length > 0 ? chain[chain.length - 1] : g.selected;
+      return { g, isOpen, opts: memberOpts, chain, leafOpt };
+    };
+
+    const preparedGroups = skipPrepareAll ? [] : visible.map(prepareOne);
+    return {
+      draft,
+      norm,
+      locked,
+      tpl,
+      allGroups,
+      visible,
+      preparedGroups,
+      groupByName,
+      regionNames,
+      exitMetaByOpt,
+      timeoutMs,
+      delayMap,
+      sortingFrozen,
+      prepareOne,
+    };
+  }
+
+  function updateExpandAllButton(visible) {
+    const expandAllBtn = $('vpn-btn-expand-all');
+    if (!expandAllBtn) return;
+    const allOpen = visible.length > 0 && visible.every((g) => st.expandedGroups[g.name] === true);
+    expandAllBtn.disabled = visible.length === 0;
+    expandAllBtn.textContent = allOpen
+      ? t('vpn.groups.collapseAll', null, 'Collapse All')
+      : t('vpn.groups.expandAll', null, 'Expand All');
+  }
+
+  function toggleSingleGroup(groupName, explicitOpen) {
+    st.userTouchedExpandedGroups = true;
+    const nextOpen = explicitOpen !== undefined ? Boolean(explicitOpen) : !st.expandedGroups[groupName];
+    st.expandedGroups[groupName] = nextOpen;
+    if (!proxiesEngine) {
+      renderGroupsGrid();
+      return;
+    }
+    const vd = buildProxiesViewData({ skipPrepareAll: true });
+    const g = vd.groupByName.get(groupName);
+    if (!g) {
+      renderGroupsGrid();
+      return;
+    }
+    updateExpandAllButton(vd.visible);
+    const prepared = vd.prepareOne(g);
+    const ok = proxiesEngine.patchSingleGroupToggle(groupName, nextOpen, prepared, {
+      locked: vd.locked,
+      proxyCols: st.proxyCols,
+      proxyShowDetail: st.proxyShowDetail,
+      locatedNode: st.locatedNode,
+      delayMap: vd.delayMap,
+      timeoutMs: vd.timeoutMs,
+      exitMetaByOpt: vd.exitMetaByOpt,
+      regionNames: vd.regionNames,
+      groupByName: vd.groupByName,
+      probingGroups: st.probingGroups,
+    });
+    st._lastGroupsRenderKey = '';
+    if (!ok) renderGroupsGrid();
+  }
+
+  function patchProxiesGroupSelectionInPlace(groupName, prevMember, nextMember) {
+    if (!proxiesEngine) return false;
+    const vd = buildProxiesViewData({ skipPrepareAll: true });
+    const affectedPrepared = [];
+    for (const g of vd.visible) {
+      const chain = resolveGroupSelectionChain(g, vd.groupByName);
+      if (g.name === groupName || g.selected === groupName || chain.includes(groupName)) {
+        const existingShell = proxiesEngine.getShell(g.name);
+        const existingOpts = existingShell && existingShell.lastPrepared ? existingShell.lastPrepared.opts : g.options;
+        const leafOpt = chain.length > 0 ? chain[chain.length - 1] : g.selected;
+        affectedPrepared.push({
+          g,
+          isOpen: st.expandedGroups[g.name] === true,
+          opts: existingOpts,
+          chain,
+          leafOpt,
+        });
+      }
+    }
+    const patched = proxiesEngine.patchGroupSelection(groupName, prevMember, nextMember, {
+      locked: vd.locked,
+      proxyCols: st.proxyCols,
+      proxyShowDetail: st.proxyShowDetail,
+      locatedNode: st.locatedNode,
+      delayMap: vd.delayMap,
+      timeoutMs: vd.timeoutMs,
+      exitMetaByOpt: vd.exitMetaByOpt,
+      regionNames: vd.regionNames,
+      groupByName: vd.groupByName,
+      probingGroups: st.probingGroups,
+      affectedPrepared,
+    });
+    if (patched) st._lastGroupsRenderKey = '';
+    return patched;
   }
 
   function renderGroupsGrid(forceRebuild) {
@@ -6599,6 +6952,12 @@
 
     const norm = normalizeTemplatePreset(draft.template_preset);
     const locked = !isHydratedForSave() || isUnsupportedRuntime();
+    document.querySelectorAll('#vpn-proxies-route-mode .vpn-seg-btn').forEach((btn) => {
+      const active = btn.dataset.vpnRouteMode === (draft.route_mode || 'rule');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.disabled = locked || st.saving;
+    });
     document.querySelectorAll('#vpn-preset .vpn-seg-btn').forEach((btn) => {
       const active = btn.dataset.vpnPreset === norm;
       btn.classList.toggle('active', active);
@@ -6639,7 +6998,8 @@
         : t('vpn.groups.detailBasic', null, 'Basic');
     }
 
-    const tpl = activeTemplatePayload();
+    const vd = buildProxiesViewData();
+    const { tpl, allGroups, visible, preparedGroups, groupByName, regionNames, exitMetaByOpt, timeoutMs, delayMap, sortingFrozen } = vd;
     const summaryMeta = st.templates.find((x) => x && normalizeTemplatePreset(x.id) === norm);
     const shaEl = $('vpn-proxies-tpl-sha');
     const sha = norm === NONE_TEMPLATE_PRESET
@@ -6650,22 +7010,6 @@
       shaEl.hidden = !cleanSha;
       shaEl.textContent = cleanSha ? '#' + cleanSha : '';
     }
-    const allGroups = buildVisibleTemplateGroups(
-      st.topology,
-      tpl || norm,
-      draft.group_selections || {},
-      st.localStatus,
-    );
-    if (!st.userTouchedExpandedGroups && allGroups.length > 0) {
-      const defaults = computeDefaultExpandedGroups(allGroups);
-      for (const g of allGroups) {
-        if (!g || !g.name) continue;
-        if (Object.prototype.hasOwnProperty.call(st.expandedGroups, g.name)) continue;
-        if (defaults[g.name] === true) {
-          st.expandedGroups[g.name] = true;
-        }
-      }
-    }
     if (sub) {
       sub.textContent = t(
         'vpn.groups.sub',
@@ -6674,46 +7018,29 @@
       );
     }
 
-    const groupByName = new Map(allGroups.map((g) => [g.name, g]));
-    const regionNames = new Set(allGroups.filter((g) => g.category === 'region').map((g) => g.name));
-    const exitMetaByOpt = new Map();
-    const topologyExits = (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : [];
-    for (const ex of topologyExits) {
-      if (!ex || !ex.name) continue;
-      exitMetaByOpt.set('📍 ' + ex.name, ex);
-      exitMetaByOpt.set(ex.name, ex);
-    }
-    const { timeoutMs } = resolveLatencyTestConfig();
-    const delayMap = buildEffectiveDelayMap(timeoutMs);
-    const latMap = buildLatencyMap();
-    const failedProbeSet = buildFailedProbeSet(latMap);
-    const visible = filterVisibleGroups(allGroups, st.groupSearch);
-
-    const expandAllBtn = $('vpn-btn-expand-all');
-    const allOpen = visible.length > 0 && visible.every((g) => st.expandedGroups[g.name] === true);
-    if (expandAllBtn) {
-      expandAllBtn.disabled = visible.length === 0;
-      expandAllBtn.textContent = allOpen
-        ? t('vpn.groups.collapseAll', null, 'Collapse All')
-        : t('vpn.groups.expandAll', null, 'Expand All');
-    }
+    updateExpandAllButton(visible);
 
     if (!visible.length) {
       st._lastGroupsRenderKey = '';
       st._lastGroupsDelaySnapshot = Object.create(null);
-      st.nodePillRegistry.clear();
-      st.nodeDotRegistry.clear();
-      st.groupHeaderRttRegistry.clear();
-      st.groupProbeBtnRegistry.clear();
-      grid.replaceChildren();
-      grid.className = 'clash-group-stack';
-      const empty = document.createElement('p');
-      empty.className = 'muted small';
       const trimmedSearch = (st.groupSearch || '').trim();
-      empty.textContent = trimmedSearch
+      const emptyMsg = trimmedSearch
         ? t('vpn.groups.searchEmpty', { query: trimmedSearch }, 'No policy groups or nodes match “' + trimmedSearch + '”.')
         : t('vpn.groups.empty', null, 'No policy groups loaded yet.');
-      grid.appendChild(empty);
+      if (proxiesEngine) {
+        proxiesEngine.syncEmpty(grid, emptyMsg);
+      } else {
+        st.nodePillRegistry.clear();
+        st.nodeDotRegistry.clear();
+        st.groupHeaderRttRegistry.clear();
+        st.groupProbeBtnRegistry.clear();
+        grid.replaceChildren();
+        grid.className = 'clash-group-stack';
+        const empty = document.createElement('p');
+        empty.className = 'muted small';
+        empty.textContent = emptyMsg;
+        grid.appendChild(empty);
+      }
       return;
     }
 
@@ -6738,61 +7065,75 @@
     const normGroupLayout = normalizeGroupLayout(st.groupLayout);
     const normProxyCols = normalizeProxyCols(st.proxyCols);
     const useTwoColMasonry = normGroupLayout === '2' && wideViewport && visible.length > 1;
-    const sortingFrozen = st.activeProbeBatches > 0 && st.groupSort === 'latency';
     const locatedNodeKey = st.locatedNode ? (st.locatedNode.group + '\x1f' + st.locatedNode.member) : '';
 
-    // Precompute filtered/sorted member order and selection chains once for BOTH
-    // the structural render signature check AND card construction.
-    const preparedGroups = new Array(visible.length);
-    const groupKeyParts = new Array(visible.length);
-    for (let groupIdx = 0; groupIdx < visible.length; groupIdx += 1) {
-      const g = visible[groupIdx];
-      const isOpen = st.expandedGroups[g.name] === true;
-      let opts = [];
-      if (g.options.length > 0) {
-        const frozenOrder = sortingFrozen ? st.frozenSortOrder[g.name] : null;
-        if (Array.isArray(frozenOrder) && frozenOrder.length) {
-          const rankByName = new Map(frozenOrder.map((nm, idx) => [nm, idx]));
-          opts = filterAndSortProxyMembers(g.options, {
-            sort: 'default',
-            hideUnavailable: st.hideUnavailable,
-            latMap,
-            delayMap,
-            timeoutMs,
-            failedProbeSet,
-            exitMetaByOpt,
-          }).sort((a, b) => {
-            const ra = rankByName.has(a) ? rankByName.get(a) : Number.MAX_SAFE_INTEGER;
-            const rb = rankByName.has(b) ? rankByName.get(b) : Number.MAX_SAFE_INTEGER;
-            return ra - rb;
-          });
-        } else {
-          opts = filterAndSortProxyMembers(g.options, {
-            sort: st.groupSort,
-            hideUnavailable: st.hideUnavailable,
-            latMap,
-            delayMap,
-            timeoutMs,
-            failedProbeSet,
-            exitMetaByOpt,
-          });
+    // Incremental keyed Proxies Engine fast path (ZERO grid.replaceChildren on Expand All / toggles / selections!)
+    if (proxiesEngine) {
+      const renderKey = [
+        norm,
+        cleanSha,
+        locked ? '1' : '0',
+        (st.groupSearch || '').trim(),
+        st.groupSort,
+        normGroupLayout,
+        normProxyCols,
+        st.hideUnavailable ? '1' : '0',
+        st.proxyShowDetail ? '1' : '0',
+        wideViewport ? '1' : '0',
+        sortingFrozen ? '1' : '0',
+        String(timeoutMs),
+        locatedNodeKey,
+        preparedGroups.map((p) => p.g.name + ':' + (p.isOpen ? '1' : '0') + ':' + (p.g.selected || '') + ':' + p.opts.length).join('\x1c'),
+      ].join('\x1f');
+
+      if (!forceRebuild && st._lastGroupsRenderKey === renderKey && proxiesEngine.getStats().shellCount > 0) {
+        const prevDelays = st._lastGroupsDelaySnapshot || Object.create(null);
+        for (const k of Object.keys(delayMap)) {
+          if (prevDelays[k] !== delayMap[k]) {
+            for (const v of normalizeDelayKeyVariants(k)) st.pendingDelayFlushKeys.add(v);
+          }
         }
+        for (const k of Object.keys(prevDelays)) {
+          if (!Object.prototype.hasOwnProperty.call(delayMap, k)) {
+            for (const v of normalizeDelayKeyVariants(k)) st.pendingDelayFlushKeys.add(v);
+          }
+        }
+        st._lastGroupsDelaySnapshot = Object.assign(Object.create(null), delayMap);
+        flushPendingDelayDom();
+        updateProbeButtonsDom();
+        return;
       }
-      const chain = resolveGroupSelectionChain(g, groupByName);
-      const leafOpt = chain.length > 0 ? chain[chain.length - 1] : g.selected;
-      preparedGroups[groupIdx] = { g, isOpen, opts, chain, leafOpt };
-      groupKeyParts[groupIdx] = [
-        g.name,
-        g.kind || '',
-        g.editable ? '1' : '0',
-        g.selected || '',
-        isOpen ? '1' : '0',
-        chain.join('\x1d'),
-        String(g.options.length),
-        opts.join('\x1d'),
-      ].join('\x1e');
+
+      st._lastGroupsRenderKey = renderKey;
+      st._lastGroupsDelaySnapshot = Object.assign(Object.create(null), delayMap);
+      proxiesEngine.syncGroups(grid, preparedGroups, {
+        locked,
+        proxyCols: normProxyCols,
+        proxyShowDetail: st.proxyShowDetail,
+        useTwoColMasonry,
+        locatedNode: st.locatedNode,
+        delayMap,
+        timeoutMs,
+        exitMetaByOpt,
+        regionNames,
+        groupByName,
+        probingGroups: st.probingGroups,
+      });
+      return;
     }
 
+    // Standalone fallback when `vpn/proxies-engine.js` is not loaded (e.g. minimal vm test harness).
+    const groupKeyParts = preparedGroups.map(({ g, isOpen, opts, chain }) => [
+      g.name,
+      g.kind || '',
+      g.editable ? '1' : '0',
+      g.selected || '',
+      isOpen ? '1' : '0',
+      chain.join('\x1d'),
+      String(g.options.length),
+      opts.join('\x1d'),
+    ].join('\x1e'));
+    const topologyExits = (st.topology && Array.isArray(st.topology.exits)) ? st.topology.exits : [];
     const exitSummaryParts = [];
     for (let i = 0; i < topologyExits.length; i += 1) {
       const ex = topologyExits[i];
@@ -7406,6 +7747,10 @@
   }
 
   function renderLiveConnections() {
+    if (connectionsCtrl) {
+      connectionsCtrl.renderLiveConnections();
+      return;
+    }
     const list = $('vpn-live-conns-list');
     const emptyEl = $('vpn-live-conns-empty');
     const countEl = $('vpn-live-conns-count');
@@ -10191,7 +10536,7 @@
   }
 
   // Render ONLY the currently active tab + always-visible header chrome.
-  // Never rebuild hidden tabs (Proxies / Rules / Connections / Settings / Admin) during 5 s polls.
+  // Never rebuild hidden tabs during background polls.
   function renderActiveTab(includeAdmin) {
     renderHeaderChrome();
     if (st.tab === 'home') {
@@ -10207,10 +10552,14 @@
     } else if (st.tab === 'proxies') {
       renderProbeResults();
       renderGroupsGrid();
+    } else if (st.tab === 'profiles') {
+      if (profilesCtrl) profilesCtrl.render();
     } else if (st.tab === 'connections') {
       renderConnections();
     } else if (st.tab === 'rules') {
       renderRules();
+    } else if (st.tab === 'logs') {
+      if (logsCtrl) logsCtrl.render();
     } else if (st.tab === 'settings') {
       renderControls();
       renderDeviceExitScopes();
@@ -10222,6 +10571,7 @@
   }
 
   const VPN_SUBTAB_STORAGE_KEY = 'meshharbor-desktop:vpn:active-tab';
+  const VPN_ALLOWED_TABS = ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings', 'admin'];
 
   function persistVpnSubtab() {
     const route =
@@ -10244,7 +10594,7 @@
   }
 
   function restoreVpnSubtabFromRouteOrStorage() {
-    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin'];
+    const allowed = VPN_ALLOWED_TABS;
     const adminAllowed = ['nodes', 'transit', 'grants', 'templates'];
     let tab = null;
     let adminSub = null;
@@ -10282,13 +10632,27 @@
   }
 
   function switchTab(next, opts) {
-    const allowed = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin'];
+    const allowed = VPN_ALLOWED_TABS;
     let tab = allowed.includes(next) ? next : 'home';
     const isAdmin = isAdminTopology(st.topology);
     if (tab === 'admin' && !isAdmin && !(opts && opts.allowPendingAdmin && !st.initialLoadSettled)) {
       tab = 'home';
     }
+    const prevTab = st.tab;
     st.tab = tab;
+    if (prevTab === 'proxies' && tab !== 'proxies') {
+      clearGroupSearchTimer();
+      if (proxiesEngine) proxiesEngine.cancelPendingWork();
+    }
+    if (prevTab === 'connections' && tab !== 'connections' && connectionsCtrl) {
+      connectionsCtrl.stopPolling();
+    }
+    if (prevTab === 'logs' && tab !== 'logs' && logsCtrl) {
+      logsCtrl.stopPolling();
+    }
+    if (prevTab === 'profiles' && tab !== 'profiles' && profilesCtrl && profilesCtrl.isEditorOpen()) {
+      profilesCtrl.closeEditor();
+    }
     if (tab !== 'admin' && st.adminDrawerNodeId) {
       closeAdminNodeDrawer(true);
     }
@@ -10309,6 +10673,15 @@
     }
     if (!(opts && opts.skipRender)) {
       renderActiveTab(true);
+      if (tab === 'profiles' && isPersonalReady() && profilesCtrl) {
+        void profilesCtrl.loadList({ silent: false });
+      }
+      if (tab === 'connections' && isPersonalReady() && connectionsCtrl) {
+        connectionsCtrl.startPolling();
+      }
+      if (tab === 'logs' && isPersonalReady() && logsCtrl) {
+        logsCtrl.startPolling();
+      }
       if (tab === 'rules' && (st.ruleTestQuery || '').trim()) {
         scheduleRuleTestEval(0);
       }
@@ -10551,8 +10924,13 @@
       st.actionError = null;
     }
     try {
+      const skipRemoteTopology = Boolean(
+        !forceHydrate &&
+        st.hasTopology &&
+        (st.tab === 'connections' || st.tab === 'logs'),
+      );
       const [topoRes, statusRes] = await Promise.allSettled([
-        invoke('cmd_vpn_topology'),
+        skipRemoteTopology ? Promise.resolve(st.topology) : invoke('cmd_vpn_topology'),
         invoke('cmd_vpn_status'),
       ]);
       if (seq !== st.pollSeq || !isSessionStillValid(epoch)) return;
@@ -10644,6 +11022,16 @@
       }
 
       renderActiveTab(false);
+
+      if (profilesCtrl && (st.tab === 'profiles' || (st.tab === 'home' && !profilesCtrl.getState().loaded))) {
+        void profilesCtrl.loadList({ silent: true });
+      }
+      if (st.tab === 'connections' && connectionsCtrl && !connectionsCtrl.hasActiveTimer() && !connectionsCtrl.getState().paused) {
+        connectionsCtrl.startPolling();
+      }
+      if (st.tab === 'logs' && logsCtrl && !logsCtrl.hasActiveTimer() && !logsCtrl.getState().paused) {
+        logsCtrl.startPolling();
+      }
 
       if (
         st.tab === 'admin' &&
@@ -10792,6 +11180,7 @@
         unified_delay: draft.unified_delay !== false,
         tcp_concurrent: draft.tcp_concurrent !== false,
         log_level: normalizeLogLevel(draft.log_level),
+        keep_core_running: effectiveEnabled,
         template_preset: normPreset,
         group_selections: applySelections,
         custom_rules: (draft.custom_rules || []).slice(),
@@ -10881,7 +11270,7 @@
 
   function collectProbeTargets(targetGroup) {
     const draft = drafts.get('local');
-    const allGroups = buildVisibleTemplateGroups(
+    const allGroups = getCachedVisibleTemplateGroups(
       st.topology,
       activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
       draft.group_selections || {},
@@ -11186,11 +11575,11 @@
 
     setActionError(null);
 
-    // Freeze latency sort order before marking targets -2 so cards never jump mid-stream!
-    if (st.activeProbeBatches === 0) {
+    // Freeze latency sort order ONLY when latency sorting is active!
+    if (st.activeProbeBatches === 0 && st.groupSort === 'latency') {
       const curDelayMap = buildEffectiveDelayMap(timeoutMs);
-      const curLatMap = buildLatencyMap();
-      const curFailed = buildFailedProbeSet(curLatMap);
+      const curLatMap = buildLatencyMap(curDelayMap, timeoutMs);
+      const curFailed = buildFailedProbeSet(curLatMap, curDelayMap, timeoutMs);
       const exitMetaByOpt = buildProxyExitMetaMap();
       snapshotFrozenGroupSortOrder(allGroups, curDelayMap, curLatMap, curFailed, exitMetaByOpt, timeoutMs);
     }
@@ -11217,81 +11606,198 @@
         prevEntry && prevEntry.delay !== DELAY_TESTING ? prevEntry.delay : DELAY_UNTESTED,
       );
       targetSeqByKey.set(ck, nextProbeTargetSeq(entry.member));
-      setNodeDelay(entry.member, DELAY_TESTING, nowStart);
+      setNodeDelay(entry.member, DELAY_TESTING, nowStart, { deferred: true });
     }
-    // Render spinners on EVERY target node card immediately (in-place, zero grid flicker!).
-    flushPendingDelayDom();
+    // Render spinners immediately on the target group (in-place, zero grid flicker!).
+    flushPendingDelayDom(isSingleGroup ? { onlyGroup: groupName } : null);
     updateProbeButtonsDom();
 
-    const actualConcurrency = Math.min(DELAY_PROBE_CONCURRENCY, targets.length);
-    const coveredInBatch = new Set();
-    let index = 0;
-    let detached = 0;
+    // Fast path: use daemon batch group delay test (`cmd_vpn_probe_group`) so an entire
+    // group tests in ONE LocalAPI request instead of N individual frontend worker calls!
+    const applyBatchDelaysMap = (batchRes, batchTargets) => {
+      if (!batchRes || !batchRes.fastPath || !batchRes.result) return false;
+      const res = batchRes.result;
+      const testedAt = typeof res.tested_at_ms === 'number' && Number.isFinite(res.tested_at_ms)
+        ? res.tested_at_ms
+        : Date.now();
+      const delaysObj = res.delays && typeof res.delays === 'object' ? res.delays : null;
+      if (!delaysObj) return false;
 
-    const worker = async () => {
-      if (!isProbeSessionValid(epoch, probeSession)) return;
-      const myIdx = index++;
-      const entry = targets[myIdx];
-      if (!entry) return;
-      let next = null;
-      const ck = entry.member ? canonicalDelayKey(entry.member) : '';
-      const targetSeq = ck && targetSeqByKey.has(ck) ? targetSeqByKey.get(ck) : null;
-
-      try {
-        // Small staggered jitter (0..100ms) after initial launch so core isn't slammed at once.
-        if (myIdx > 0 && st.probeJitterMaxMs > 0) {
-          const jitterMs = Math.floor(Math.random() * st.probeJitterMaxMs);
-          if (jitterMs > 0) {
-            const ok = await sleepProbeTimer(jitterMs, epoch, probeSession);
-            if (!ok) return;
-          }
-        }
-        if (!isProbeSessionValid(epoch, probeSession)) return;
-        const targetStillCurrent = !entry.member || isProbeTargetCurrent(entry.member, targetSeq);
-
-        if (targetStillCurrent && (!ck || !coveredInBatch.has(ck))) {
-          await measureSingleTarget(entry.group, entry.member, {
-            epoch,
-            probeSession,
-            targetSeq,
-            targetSeqByKey,
-            url,
-            timeoutMs,
-            coveredInBatch,
-            prevDelay: prevDelayByKey.has(ck) ? prevDelayByKey.get(ck) : DELAY_UNTESTED,
-            onRetry: () => {
-              // Free this worker slot so dead/slow nodes never halve batch throughput.
-              if (detached >= actualConcurrency) return;
-              if (!isProbeSessionValid(epoch, probeSession)) return;
-              detached += 1;
-              next = worker();
-            },
-          });
-        }
-      } catch (_) {
-        if (
-          isProbeSessionValid(epoch, probeSession) &&
-          entry.member &&
-          isProbeTargetCurrent(entry.member, targetSeq)
-        ) {
-          setNodeDelay(entry.member, DELAY_ERROR, Date.now(), { immediate: true });
-        }
+      const sampleItems = [];
+      const covered = new Set();
+      for (const [rawName, rawDelay] of Object.entries(delaysObj)) {
+        if (!rawName || isPresetProxyName(rawName)) continue;
+        const ck = canonicalDelayKey(rawName);
+        const expectedSeq = targetSeqByKey.get(ck);
+        if (expectedSeq && !isProbeTargetCurrent(rawName, expectedSeq)) continue;
+        const dNum = typeof rawDelay === 'number' && Number.isFinite(rawDelay) ? Math.round(rawDelay) : 0;
+        const delayVal = dNum > 0 && dNum < timeoutMs ? dNum : 0;
+        setNodeDelay(rawName, delayVal, testedAt, { deferred: true });
+        covered.add(ck);
+        sampleItems.push({
+          target: rawName,
+          ok: delayVal > 0,
+          rtt_ms: delayVal > 0 ? delayVal : null,
+          error: delayVal > 0 ? null : 'timeout',
+        });
       }
-
-      if (next) {
-        detached -= 1;
-        return next;
+      // Mark any target in this group that didn't respond in the batch map as timed out (0).
+      for (const entry of batchTargets || []) {
+        if (!entry.member) continue;
+        const ck = canonicalDelayKey(entry.member);
+        if (covered.has(ck)) continue;
+        const expectedSeq = targetSeqByKey.get(ck);
+        if (expectedSeq && !isProbeTargetCurrent(entry.member, expectedSeq)) continue;
+        setNodeDelay(entry.member, 0, testedAt, { deferred: true });
+        sampleItems.push({ target: entry.member, ok: false, rtt_ms: null, error: 'timeout' });
       }
-      return worker();
+      if (sampleItems.length) {
+        st.probes = mergeProbeSamples(st.probes, sampleItems);
+        st.probeUpdatedAt = testedAt;
+      }
+      flushPendingDelayDom();
+      return true;
     };
 
-    const pool = [];
-    for (let i = 0; i < actualConcurrency; i++) {
-      pool.push(worker());
-    }
-
+    let handledByFastBatch = false;
     try {
-      await Promise.all(pool);
+      if (isSingleGroup) {
+        try {
+          const batchRes = await vpnApi.probeGroup(groupName, url, timeoutMs);
+          if (!isProbeSessionValid(epoch, probeSession)) {
+            handledByFastBatch = true;
+          } else if (applyBatchDelaysMap(batchRes, targets)) {
+            handledByFastBatch = true;
+          }
+        } catch (err) {
+          if (vpnMods.api && typeof vpnMods.api.isUnknownCommandError === 'function' && !vpnMods.api.isUnknownCommandError(err)) {
+            if (isProbeSessionValid(epoch, probeSession)) {
+              const nowFail = Date.now();
+              for (const entry of targets) {
+                if (entry.member) setNodeDelay(entry.member, DELAY_ERROR, nowFail);
+              }
+              flushPendingDelayDom();
+            }
+            handledByFastBatch = true;
+          }
+        }
+      } else {
+        // Test All: try batch probing distinct target groups (max 4 concurrent groups) via `cmd_vpn_probe_group`.
+        const targetsByGroup = new Map();
+        for (const entry of targets) {
+          const g = entry.group || GROUP_NODE_SELECT;
+          if (!targetsByGroup.has(g)) targetsByGroup.set(g, []);
+          targetsByGroup.get(g).push(entry);
+        }
+        const groupList = [...targetsByGroup.keys()];
+        if (groupList.length > 0) {
+          let firstFastRes = null;
+          try {
+            firstFastRes = await vpnApi.probeGroup(groupList[0], url, timeoutMs);
+          } catch (_) {
+            firstFastRes = null;
+          }
+          if (!isProbeSessionValid(epoch, probeSession)) {
+            handledByFastBatch = true;
+          } else if (firstFastRes && firstFastRes.fastPath && applyBatchDelaysMap(firstFastRes, targetsByGroup.get(groupList[0]))) {
+            handledByFastBatch = true;
+            const remainingGroups = groupList.slice(1);
+            let gIdx = 0;
+            const batchWorker = async () => {
+              while (gIdx < remainingGroups.length && isProbeSessionValid(epoch, probeSession)) {
+                const curGroup = remainingGroups[gIdx++];
+                try {
+                  const res = await vpnApi.probeGroup(curGroup, url, timeoutMs);
+                  if (isProbeSessionValid(epoch, probeSession)) {
+                    applyBatchDelaysMap(res, targetsByGroup.get(curGroup));
+                  }
+                } catch (_) {
+                  if (isProbeSessionValid(epoch, probeSession)) {
+                    const nowFail = Date.now();
+                    for (const entry of targetsByGroup.get(curGroup) || []) {
+                      if (entry.member) setNodeDelay(entry.member, DELAY_ERROR, nowFail);
+                    }
+                    flushPendingDelayDom();
+                  }
+                }
+              }
+            };
+            const batchPool = [];
+            for (let i = 0; i < Math.min(4, remainingGroups.length); i += 1) {
+              batchPool.push(batchWorker());
+            }
+            await Promise.all(batchPool);
+          }
+        }
+      }
+
+      if (!handledByFastBatch && isProbeSessionValid(epoch, probeSession)) {
+        const actualConcurrency = Math.min(DELAY_PROBE_CONCURRENCY, targets.length);
+        const coveredInBatch = new Set();
+        let index = 0;
+        let detached = 0;
+
+        const worker = async () => {
+          if (!isProbeSessionValid(epoch, probeSession)) return;
+          const myIdx = index++;
+          const entry = targets[myIdx];
+          if (!entry) return;
+          let next = null;
+          const ck = entry.member ? canonicalDelayKey(entry.member) : '';
+          const targetSeq = ck && targetSeqByKey.has(ck) ? targetSeqByKey.get(ck) : null;
+
+          try {
+            if (myIdx > 0 && st.probeJitterMaxMs > 0) {
+              const jitterMs = Math.floor(Math.random() * st.probeJitterMaxMs);
+              if (jitterMs > 0) {
+                const ok = await sleepProbeTimer(jitterMs, epoch, probeSession);
+                if (!ok) return;
+              }
+            }
+            if (!isProbeSessionValid(epoch, probeSession)) return;
+            const targetStillCurrent = !entry.member || isProbeTargetCurrent(entry.member, targetSeq);
+
+            if (targetStillCurrent && (!ck || !coveredInBatch.has(ck))) {
+              await measureSingleTarget(entry.group, entry.member, {
+                epoch,
+                probeSession,
+                targetSeq,
+                targetSeqByKey,
+                url,
+                timeoutMs,
+                coveredInBatch,
+                prevDelay: prevDelayByKey.has(ck) ? prevDelayByKey.get(ck) : DELAY_UNTESTED,
+                onRetry: () => {
+                  if (detached >= actualConcurrency) return;
+                  if (!isProbeSessionValid(epoch, probeSession)) return;
+                  detached += 1;
+                  next = worker();
+                },
+              });
+            }
+          } catch (_) {
+            if (
+              isProbeSessionValid(epoch, probeSession) &&
+              entry.member &&
+              isProbeTargetCurrent(entry.member, targetSeq)
+            ) {
+              setNodeDelay(entry.member, DELAY_ERROR, Date.now(), { immediate: true });
+            }
+          }
+
+          if (next) {
+            detached -= 1;
+            return next;
+          }
+          return worker();
+        };
+
+        const pool = [];
+        for (let i = 0; i < actualConcurrency; i++) {
+          pool.push(worker());
+        }
+        await Promise.all(pool);
+      }
     } finally {
       st.activeProbeBatches = Math.max(0, st.activeProbeBatches - 1);
       st.probing = st.activeProbeBatches > 0;
@@ -11312,7 +11818,9 @@
         if (st.activeProbeBatches === 0) {
           if (st.tab === 'proxies') {
             renderProbeResults();
-            renderGroupsGrid();
+            if (!proxiesEngine || st.groupSort === 'latency' || st.hideUnavailable) {
+              renderGroupsGrid();
+            }
           } else if (st.tab === 'home') {
             renderSmartRouteAndEntries();
           }
@@ -11765,10 +12273,16 @@
     cancelInFlightProbes(true);
     clearPollTimer();
     clearRuleEvalTimer();
+    clearGroupSearchTimer();
     clearCopyFeedbackTimer();
     clearLocateHighlightTimer();
     clearSubCopyTimer();
+    if (proxiesEngine) proxiesEngine.reset();
+    if (profilesCtrl) profilesCtrl.reset();
+    if (connectionsCtrl) connectionsCtrl.reset();
+    if (logsCtrl) logsCtrl.reset();
     st.subAddOpen = false;
+    st.restartingCore = false;
 
     st.topology = null;
     st.localStatus = null;
@@ -11843,6 +12357,7 @@
     st.userTouchedExpandedGroups = false;
     st._lastGroupsRenderKey = '';
     st._lastGroupsDelaySnapshot = Object.create(null);
+    st._visibleGroupsCache = null;
     st.groupSearch = '';
     st.connSearch = '';
     st.rulesSubTab = 'rules';
@@ -11877,6 +12392,8 @@
       'vpn-home-quick-node',
       'vpn-site-test-grid',
       'vpn-subs-custom-list',
+      'vpn-profiles-custom-list',
+      'vpn-logs-list',
       'vpn-info-policy-pills',
       'vpn-rules-list',
       'vpn-rule-providers-list',
@@ -11910,6 +12427,10 @@
       'vpn-site-add-bar',
       'vpn-subs-add-bar',
       'vpn-subs-quota-track',
+      'vpn-profiles-import-url-bar',
+      'vpn-profiles-import-local-bar',
+      'vpn-profiles-migration-banner',
+      'vpn-profile-editor-modal',
       'vpn-ip-asn',
       'vpn-conn-entries-card',
       'vpn-home-entry-loads',
@@ -12067,12 +12588,121 @@
   }
 
   function wire() {
+    // Initialize modular Clash Verge Rev controllers when loaded via index.html.
+    if (vpnMods.proxiesEngine && typeof vpnMods.proxiesEngine.createProxiesEngine === 'function') {
+      proxiesEngine = vpnMods.proxiesEngine.createProxiesEngine({
+        t,
+        createSvgEl,
+        kindBadgeLabel,
+        optionKindLabel,
+        isPresetProxyName,
+        formatProtocolLabel,
+        formatMultiplierBadge,
+        pushUnique,
+        normalizeProxyCols,
+        normalizeDelayKeyVariants,
+        applyDelayToPillEl,
+        applyDelayToHeaderRttEl,
+        applyDelayToDotEl,
+        applyDelayToActiveDotEl,
+        resolveGroupHeaderDelayFromMap,
+        DELAY_UNTESTED,
+        nodePillRegistry: st.nodePillRegistry,
+        nodeDotRegistry: st.nodeDotRegistry,
+        groupHeaderRttRegistry: st.groupHeaderRttRegistry,
+        groupProbeBtnRegistry: st.groupProbeBtnRegistry,
+        callbacks: {
+          onToggleGroup: (gName) => toggleSingleGroup(gName),
+          onSelectMember: (gName, opt) => handleGroupMemberClick(gName, opt),
+          onProbeNode: (gName, opt) => void runSingleNodeProbe(gName, opt),
+          onProbeGroup: (gName) => void runProbe(gName),
+          onLocateGroup: (gName) => {
+            const draft = drafts.get('local');
+            const allGroups = getCachedVisibleTemplateGroups(
+              st.topology,
+              activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
+              draft.group_selections || {},
+              st.localStatus,
+            );
+            const g = allGroups.find((x) => x && x.name === gName);
+            if (g) locateActiveNodeInGroup(g.name, g.selected);
+          },
+        },
+      });
+    }
+
+    if (vpnMods.profiles && typeof vpnMods.profiles.createProfilesController === 'function') {
+      profilesCtrl = vpnMods.profiles.createProfilesController({
+        $,
+        t,
+        api: vpnApi,
+        st,
+        parseErr,
+        formatTrafficBytes,
+        validateSubscriptionProfileUrl,
+        extractSubscriptionSummary,
+        isPersonalReady,
+        isSessionStillValid,
+        currentAuthEpoch,
+        setActionError,
+        setNotice,
+        copySubscriptionUrl,
+        onProfilesChanged: () => refreshLive(false),
+        onSwitchTab: (tab) => switchTab(tab),
+      });
+      profilesCtrl.wire();
+    }
+
+    if (vpnMods.connections && typeof vpnMods.connections.createConnectionsController === 'function') {
+      connectionsCtrl = vpnMods.connections.createConnectionsController({
+        $,
+        t,
+        api: vpnApi,
+        st,
+        currentView,
+        isPersonalReady,
+        isSessionStillValid,
+        currentAuthEpoch,
+        isHydratedForSave,
+        isUnsupportedRuntime,
+        normalizeGatewayMode,
+        normalizeLiveConnections,
+        filterLiveConnections,
+        buildLiveConnectionPrivacyContext,
+        formatTrafficBytes,
+        formatSpeedBps,
+        closeVpnConnections,
+      });
+      connectionsCtrl.wire();
+    }
+
+    if (vpnMods.logs && typeof vpnMods.logs.createLogsController === 'function') {
+      const redactFn = (vpnMods.api && vpnMods.api.redactLogLine) || ((s) => String(s || ''));
+      logsCtrl = vpnMods.logs.createLogsController({
+        $,
+        t,
+        api: vpnApi,
+        st,
+        redactLogLine: redactFn,
+        currentView,
+        isPersonalReady,
+        isSessionStillValid,
+        currentAuthEpoch,
+        copyText: R && typeof R.copyText === 'function' ? R.copyText : null,
+        setNotice,
+        setActionError,
+        parseErr,
+      });
+      logsCtrl.wire();
+    }
+
     // P2-10: Header Refresh must preserve unsaved local form drafts (`refreshLive(false)`).
     const refreshBtn = $('vpn-btn-refresh');
     if (refreshBtn) {
       refreshBtn.addEventListener('click', () => {
         st.actionError = null;
         void refreshLive(false);
+        if (st.tab === 'profiles' && profilesCtrl) void profilesCtrl.loadList({ silent: false });
       });
     }
 
@@ -12081,6 +12711,12 @@
 
     const closeAllConnsBtn = $('vpn-btn-close-all-conns');
     if (closeAllConnsBtn) closeAllConnsBtn.addEventListener('click', () => void closeVpnConnections(null));
+
+    const restartCoreBtn = $('vpn-btn-restart-core');
+    if (restartCoreBtn) restartCoreBtn.addEventListener('click', () => void restartVpnCore());
+
+    const openLogsBtn = $('vpn-btn-open-logs');
+    if (openLogsBtn) openLogsBtn.addEventListener('click', () => switchTab('logs'));
 
     const syncCoreBtn = $('vpn-btn-sync-core');
     if (syncCoreBtn) syncCoreBtn.addEventListener('click', () => void syncVpnCore());
@@ -12149,49 +12785,16 @@
       });
     }
 
-    const subsSyncBtn = $('vpn-btn-subs-sync');
-    if (subsSyncBtn) subsSyncBtn.addEventListener('click', () => void refreshSubscriptionProfile('auto'));
-
-    const subsUseAutoBtn = $('vpn-btn-subs-use-auto');
-    if (subsUseAutoBtn) subsUseAutoBtn.addEventListener('click', () => selectSubscriptionProfile('auto'));
-
-    const subsAddBtn = $('vpn-btn-subs-add');
-    if (subsAddBtn) {
-      subsAddBtn.addEventListener('click', () => {
-        st.subAddOpen = !st.subAddOpen;
-        renderSubscriptionsCard();
-      });
-    }
-
-    const subsAddConfirmBtn = $('vpn-subs-add-confirm');
-    if (subsAddConfirmBtn) subsAddConfirmBtn.addEventListener('click', () => addCustomSubscriptionProfile());
-
-    const subsAddCancelBtn = $('vpn-subs-add-cancel');
-    if (subsAddCancelBtn) {
-      subsAddCancelBtn.addEventListener('click', () => {
-        st.subAddOpen = false;
-        renderSubscriptionsCard();
-      });
-    }
-
-    const subsAddUrlEl = $('vpn-subs-add-url');
-    if (subsAddUrlEl) {
-      subsAddUrlEl.addEventListener('keydown', (e) => {
-        if (e && e.key === 'Enter') {
-          if (typeof e.preventDefault === 'function') e.preventDefault();
-          addCustomSubscriptionProfile();
-        }
-      });
-    }
-
-    for (const [fmt, btnId] of [
-      ['clash', 'vpn-btn-sub-copy-clash'],
-      ['shadowrocket', 'vpn-btn-sub-copy-shadowrocket'],
-      ['v2ray', 'vpn-btn-sub-copy-v2ray'],
-      ['singbox', 'vpn-btn-sub-copy-singbox'],
-    ]) {
-      const btn = $(btnId);
-      if (btn) btn.addEventListener('click', () => void copySubscriptionUrl(fmt));
+    if (!profilesCtrl) {
+      for (const [fmt, btnId] of [
+        ['clash', 'vpn-btn-sub-copy-clash'],
+        ['shadowrocket', 'vpn-btn-sub-copy-shadowrocket'],
+        ['v2ray', 'vpn-btn-sub-copy-v2ray'],
+        ['singbox', 'vpn-btn-sub-copy-singbox'],
+      ]) {
+        const btn = $(btnId);
+        if (btn) btn.addEventListener('click', () => void copySubscriptionUrl(fmt));
+      }
     }
 
     const ipRefreshBtn = $('vpn-btn-ip-refresh');
@@ -12231,17 +12834,20 @@
       btn.addEventListener('click', () => switchAdminSubTab(btn.dataset.vpnAdminSub));
     });
 
+    // Decoupled System Proxy & TUN toggles (`keep_core_running: true`):
+    // turning off System Proxy or TUN keeps the local mixed-port core alive unless user clicks Stop!
     const toggleSystemProxy = (nextOn) => {
       if (nextOn) {
         st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'proxy', system_proxy: true },
-          { enabled: true, gateway_mode: 'proxy', system_proxy: true },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: true, keep_core_running: true },
         );
       } else {
+        st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
-          { enabled: false, gateway_mode: 'off', system_proxy: false },
-          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: false },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: false, keep_core_running: true },
         );
       }
     };
@@ -12251,12 +12857,13 @@
         st.lastNonOffGatewayMode = 'tun';
         void applyQuickVpnPatch(
           { enabled: true, gateway_mode: 'tun', system_proxy: false },
-          { enabled: true, gateway_mode: 'tun', system_proxy: false },
+          { enabled: true, gateway_mode: 'tun', system_proxy: false, keep_core_running: true },
         );
       } else {
+        st.lastNonOffGatewayMode = 'proxy';
         void applyQuickVpnPatch(
-          { enabled: false, gateway_mode: 'off', system_proxy: false },
-          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: false },
+          { enabled: true, gateway_mode: 'proxy', system_proxy: false, keep_core_running: true },
         );
       }
     };
@@ -12291,24 +12898,31 @@
       stopLocalBtn.addEventListener('click', () => {
         void applyQuickVpnPatch(
           { enabled: false, gateway_mode: 'off', system_proxy: false },
-          { enabled: false, gateway_mode: 'off', system_proxy: false },
+          { enabled: false, gateway_mode: 'off', system_proxy: false, keep_core_running: false },
         );
       });
     }
 
-    document.querySelectorAll('#vpn-route-mode .vpn-seg-btn').forEach((btn) => {
+    document.querySelectorAll('#vpn-route-mode .vpn-seg-btn, #vpn-proxies-route-mode .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) return;
         const nextRouteMode = btn.dataset.vpnRouteMode || 'rule';
-        if (drafts.get('local').route_mode === nextRouteMode && !st.quickApplyPending) return;
-        void applyQuickVpnPatch(
-          { route_mode: nextRouteMode },
-          { route_mode: nextRouteMode },
-          { syncProfile: { route_mode: nextRouteMode } },
-        );
+        void applyRouteModeFast(nextRouteMode);
         if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
       });
     });
+
+    // Validated commit-on-Enter/blur helper for numeric & text settings (zero global Save & Apply barrier!).
+    const bindValidatedCommit = (el, onCommit) => {
+      if (!el) return;
+      el.addEventListener('blur', () => onCommit());
+      el.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Enter') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          onCommit();
+        }
+      });
+    };
 
     const portEl = $('vpn-listen-port');
     if (portEl) {
@@ -12321,43 +12935,76 @@
           patch.listen_port = parsed;
           setActionError(null);
         }
-        drafts.edit('local', patch);
-        renderHeaderChrome();
+        drafts.patch('local', patch);
+      });
+      bindValidatedCommit(portEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const parsed = parseStrictPort(portEl.value);
+        if (parsed === null) {
+          setActionError(t('vpn.err.invalidPort', null, 'Proxy port must be an integer between 1 and 65535.'));
+          return;
+        }
+        setActionError(null);
+        void applyQuickVpnPatch(
+          { listen_port: parsed, listen_port_input: String(parsed) },
+          { listen_port: parsed },
+        );
       });
     }
 
-    const bindInput = (id, field, parser, onChanged) => {
+    // Instant-apply settings switches & selects (zero Save & Apply required!).
+    const bindInstantSetting = (id, field, parser, opts) => {
       const el = $(id);
       if (!el) return;
-      el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', () => {
-        if (!isHydratedForSave() || isUnsupportedRuntime()) {
+      el.addEventListener('change', () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime() || st.saving) {
           renderControls();
           return;
         }
-        const val = el.type === 'checkbox' ? el.checked : (parser ? parser(el.value) : el.value);
-        drafts.edit('local', { [field]: val });
-        renderControls();
-        renderHeaderChrome();
-        if (onChanged) onChanged();
+        const val = el.type === 'checkbox' ? Boolean(el.checked) : (parser ? parser(el.value) : el.value);
+        const patch = { [field]: val };
+        if (opts && opts.persistClientPrefs) {
+          saveStoredClientPrefs(Object.assign({}, drafts.get('local'), patch));
+        }
+        void applyQuickVpnPatch(patch, patch, opts && opts.syncProfile ? { syncProfile: {} } : undefined);
+        if (opts && typeof opts.onChanged === 'function') opts.onChanged(val);
       });
     };
 
-    bindInput('vpn-ipv6-policy', 'ipv6_policy', normalizeIpv6Policy);
-    bindInput('vpn-cn-bypass', 'cn_bypass', null);
-    bindInput('vpn-adblock', 'adblock_enabled', null, () => {
-      if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
+    bindInstantSetting('vpn-ipv6-policy', 'ipv6_policy', normalizeIpv6Policy, { syncProfile: true });
+    bindInstantSetting('vpn-cn-bypass', 'cn_bypass', null, { syncProfile: true });
+    bindInstantSetting('vpn-adblock', 'adblock_enabled', null, {
+      syncProfile: true,
+      onChanged: () => {
+        if ((st.ruleTestQuery || '').trim()) scheduleRuleTestEval(0);
+      },
     });
+    bindInstantSetting('vpn-tun-stack', 'tun_stack', normalizeTunStack, { persistClientPrefs: true });
+    bindInstantSetting('vpn-tun-strict-route', 'tun_strict_route', null, { persistClientPrefs: true });
+    bindInstantSetting('vpn-dns-mode', 'dns_enhanced_mode', normalizeDnsMode, { persistClientPrefs: true });
+    bindInstantSetting('vpn-unified-delay', 'unified_delay', null, { persistClientPrefs: true });
+    bindInstantSetting('vpn-tcp-concurrent', 'tcp_concurrent', null, { persistClientPrefs: true });
+    bindInstantSetting('vpn-log-level', 'log_level', normalizeLogLevel, { persistClientPrefs: true });
 
     const bypassEl = $('vpn-system-bypass');
     if (bypassEl) {
       bypassEl.addEventListener('input', () => {
         if (!isHydratedForSave() || isUnsupportedRuntime()) return;
         const val = String(bypassEl.value || '');
-        const updated = drafts.edit('local', { system_proxy_bypass: val });
-        saveStoredClientPrefs(updated);
-        renderHeaderChrome();
+        drafts.patch('local', { system_proxy_bypass: val });
+      });
+      bindValidatedCommit(bypassEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const val = String(bypassEl.value || '').trim();
+        const nextVal = val || DEFAULT_SYSTEM_PROXY_BYPASS;
+        saveStoredClientPrefs(Object.assign({}, drafts.get('local'), { system_proxy_bypass: nextVal }));
+        void applyQuickVpnPatch(
+          { system_proxy_bypass: nextVal },
+          { system_proxy_bypass: nextVal },
+        );
       });
     }
+
     const tunMtuEl = $('vpn-tun-mtu');
     if (tunMtuEl) {
       tunMtuEl.addEventListener('input', () => {
@@ -12369,17 +13016,54 @@
           patch.tun_mtu = parsed;
           setActionError(null);
         }
-        const updated = drafts.edit('local', patch);
-        if (parsed !== null) saveStoredClientPrefs(updated);
-        renderHeaderChrome();
+        drafts.patch('local', patch);
+      });
+      bindValidatedCommit(tunMtuEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const parsed = parseStrictMtu(tunMtuEl.value);
+        if (parsed === null) {
+          setActionError(t('vpn.err.invalidMtu', null, 'TUN MTU must be an integer between 576 and 9000.'));
+          return;
+        }
+        setActionError(null);
+        saveStoredClientPrefs(Object.assign({}, drafts.get('local'), { tun_mtu: parsed }));
+        void applyQuickVpnPatch(
+          { tun_mtu: parsed, tun_mtu_input: String(parsed) },
+          { tun_mtu: parsed },
+        );
       });
     }
-    bindInput('vpn-tun-stack', 'tun_stack', normalizeTunStack, () => saveStoredClientPrefs(drafts.get('local')));
-    bindInput('vpn-tun-strict-route', 'tun_strict_route', null, () => saveStoredClientPrefs(drafts.get('local')));
-    bindInput('vpn-dns-mode', 'dns_enhanced_mode', normalizeDnsMode, () => saveStoredClientPrefs(drafts.get('local')));
-    bindInput('vpn-unified-delay', 'unified_delay', null, () => saveStoredClientPrefs(drafts.get('local')));
-    bindInput('vpn-tcp-concurrent', 'tcp_concurrent', null, () => saveStoredClientPrefs(drafts.get('local')));
-    bindInput('vpn-log-level', 'log_level', normalizeLogLevel, () => saveStoredClientPrefs(drafts.get('local')));
+
+    const delayUrlEl = $('vpn-delay-test-url');
+    if (delayUrlEl) {
+      bindValidatedCommit(delayUrlEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const raw = String(delayUrlEl.value || '').trim();
+        const valid = raw ? validateSubscriptionProfileUrl(raw) : DEFAULT_LATENCY_TEST_URL;
+        if (!valid) {
+          setActionError(t('vpn.err.invalidDelayUrl', null, 'Delay test URL must be a valid HTTP or HTTPS URL.'));
+          return;
+        }
+        setActionError(null);
+        const updated = drafts.patch('local', { latency_test_url: valid });
+        saveStoredClientPrefs(updated);
+      });
+    }
+
+    const delayTimeoutEl = $('vpn-delay-timeout-ms');
+    if (delayTimeoutEl) {
+      bindValidatedCommit(delayTimeoutEl, () => {
+        if (!isHydratedForSave() || isUnsupportedRuntime()) return;
+        const n = parseStrictInt(delayTimeoutEl.value);
+        if (n === null || n < 500 || n > 60000) {
+          setActionError(t('vpn.err.invalidDelayTimeout', null, 'Delay timeout must be an integer between 500 and 60000 ms.'));
+          return;
+        }
+        setActionError(null);
+        const updated = drafts.patch('local', { latency_timeout_ms: n });
+        saveStoredClientPrefs(updated);
+      });
+    }
 
     document.querySelectorAll('#vpn-preset .vpn-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -12433,7 +13117,7 @@
     if (expandAllBtn) {
       expandAllBtn.addEventListener('click', () => {
         const draft = drafts.get('local');
-        const allGroups = buildVisibleTemplateGroups(
+        const allGroups = getCachedVisibleTemplateGroups(
           st.topology,
           activeTemplatePayload() || normalizeTemplatePreset(draft.template_preset),
           draft.group_selections || {},
@@ -12442,6 +13126,9 @@
         const visible = filterVisibleGroups(allGroups, st.groupSearch);
         st.userTouchedExpandedGroups = true;
         const allOpen = visible.length > 0 && visible.every((g) => st.expandedGroups[g.name] === true);
+        if (allOpen && proxiesEngine) {
+          proxiesEngine.cancelPendingWork();
+        }
         for (const g of visible) st.expandedGroups[g.name] = !allOpen;
         renderGroupsGrid();
       });
@@ -12451,7 +13138,14 @@
     if (searchEl) {
       searchEl.addEventListener('input', () => {
         st.groupSearch = searchEl.value || '';
-        renderGroupsGrid();
+        clearGroupSearchTimer();
+        const epoch = currentAuthEpoch();
+        st.groupSearchTimer = setTimeout(() => {
+          st.groupSearchTimer = null;
+          if (isSessionStillValid(epoch) && currentView() === 'vpn' && !document.hidden && st.tab === 'proxies') {
+            renderGroupsGrid();
+          }
+        }, GROUP_SEARCH_DEBOUNCE_MS);
       });
     }
 
@@ -12604,7 +13298,13 @@
     }
 
     document.addEventListener('keydown', (e) => {
-      if (!e || e.key !== 'Escape' || currentView() !== 'vpn' || st.tab !== 'admin') return;
+      if (!e || e.key !== 'Escape' || currentView() !== 'vpn') return;
+      if (st.tab === 'profiles' && profilesCtrl && profilesCtrl.isEditorOpen()) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        profilesCtrl.closeEditor();
+        return;
+      }
+      if (st.tab !== 'admin') return;
       if (st.adminDrawerNodeId && st.adminSubTab === 'nodes') {
         if (typeof e.preventDefault === 'function') e.preventDefault();
         closeAdminNodeDrawer(false);
@@ -12748,6 +13448,9 @@
         restoreVpnSubtabFromRouteOrStorage();
         renderActiveTab(false);
         void refreshLive(false);
+        if (st.tab === 'profiles' && profilesCtrl) void profilesCtrl.loadList({ silent: false });
+        if (st.tab === 'connections' && connectionsCtrl) connectionsCtrl.startPolling();
+        if (st.tab === 'logs' && logsCtrl) logsCtrl.startPolling();
       } else {
         st.pollSeq += 1;
         st.ruleEvalSeq += 1;
@@ -12755,9 +13458,13 @@
         cancelInFlightProbes(false);
         clearPollTimer();
         clearRuleEvalTimer();
+        clearGroupSearchTimer();
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
         clearSubCopyTimer();
+        if (proxiesEngine) proxiesEngine.cancelPendingWork();
+        if (connectionsCtrl) connectionsCtrl.stopPolling();
+        if (logsCtrl) logsCtrl.stopPolling();
       }
     });
 
@@ -12776,12 +13483,18 @@
         st.lastTrafficSample = null;
         clearPollTimer();
         clearRuleEvalTimer();
+        clearGroupSearchTimer();
         clearCopyFeedbackTimer();
         clearLocateHighlightTimer();
         clearSubCopyTimer();
+        if (proxiesEngine) proxiesEngine.cancelPendingWork();
+        if (connectionsCtrl) connectionsCtrl.stopPolling();
+        if (logsCtrl) logsCtrl.stopPolling();
       } else if (currentView() === 'vpn' && syncAccessGate(false)) {
         renderActiveTab(false);
         void refreshLive(false);
+        if (st.tab === 'connections' && connectionsCtrl) connectionsCtrl.startPolling();
+        if (st.tab === 'logs' && logsCtrl) logsCtrl.startPolling();
       }
     });
 
@@ -12795,6 +13508,11 @@
     root.MeshHarborVpn = {
       getState: () => st,
       getDraft: (key) => drafts.get(key || 'local'),
+      api: vpnApi,
+      proxiesEngine,
+      profilesCtrl,
+      connectionsCtrl,
+      logsCtrl,
       switchTab,
       switchAdminSubTab,
       switchRulesSubTab,
@@ -12807,6 +13525,8 @@
       closeAdminGrantDrawer,
       refreshLive,
       saveLocalSettings,
+      applyRouteModeFast,
+      restartVpnCore,
       syncServerTemplates,
       onTemplatePresetSelected,
       copyProxyEnv,
@@ -12838,10 +13558,14 @@
       hasActiveTimer: () =>
         st.timer !== null ||
         st.ruleEvalTimer !== null ||
+        st.groupSearchTimer !== null ||
         st.copyFeedbackTimer !== null ||
         st.locateHighlightTimer !== null ||
         st.subCopyTimer !== null ||
-        st.probeTimers.size > 0,
+        st.probeTimers.size > 0 ||
+        Boolean(connectionsCtrl && connectionsCtrl.hasActiveTimer()) ||
+        Boolean(logsCtrl && logsCtrl.hasActiveTimer()) ||
+        Boolean(proxiesEngine && proxiesEngine.hasPendingWork()),
     };
   }
 

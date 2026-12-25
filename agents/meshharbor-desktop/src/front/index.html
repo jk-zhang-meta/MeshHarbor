@@ -908,12 +908,14 @@
           </div>
         </div>
 
-        <!-- 5 clean user tabs (Home | Proxies | Connections | Rules | Settings) + Admin-only 6th tab -->
+        <!-- Clean Clash Verge Rev top-level tabs + Admin-only tab -->
         <div class="vpn-subtabs" id="vpn-subtabs" role="tablist">
           <button type="button" class="vpn-subtab active" data-vpn-tab="home" role="tab" aria-selected="true" data-i18n="vpn.tab.home">Home</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="proxies" role="tab" aria-selected="false" data-i18n="vpn.tab.proxies">Proxies</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="profiles" role="tab" aria-selected="false" data-i18n="vpn.tab.profiles">Profiles</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="connections" role="tab" aria-selected="false" data-i18n="vpn.tab.connections">Connections</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="rules" role="tab" aria-selected="false" data-i18n="vpn.tab.rules">Rules</button>
+          <button type="button" class="vpn-subtab" data-vpn-tab="logs" role="tab" aria-selected="false" data-i18n="vpn.tab.logs">Logs</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="settings" role="tab" aria-selected="false" data-i18n="vpn.tab.settings">Settings</button>
           <button type="button" class="vpn-subtab" id="vpn-tab-admin" data-vpn-tab="admin" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.admin">Admin</button>
         </div>
@@ -969,6 +971,16 @@
                     <span id="vpn-info-core" class="mono vpn-info-val">—</span>
                     <span id="vpn-info-tls-fallback" class="chip chip-ok vpn-compact-chip" hidden data-i18n="vpn.home.tlsFallbackPill">TLS · 🐟 漏网之鱼</span>
                   </div>
+                </div>
+
+                <div class="vpn-home-active-profile" id="vpn-home-active-profile">
+                  <div class="vpn-home-active-profile-copy">
+                    <span class="vpn-info-key" data-i18n="vpn.home.activeProfileLabel">Active Profile</span>
+                    <strong id="vpn-home-profile-name" class="vpn-home-profile-name" data-i18n="vpn.profiles.autoTitle">MeshHarbor · Automatically Assigned</strong>
+                    <span id="vpn-home-profile-meta" class="muted small mono"></span>
+                    <span id="vpn-home-profile-err" class="vpn-home-profile-err small" hidden></span>
+                  </div>
+                  <button type="button" id="vpn-btn-go-profiles" class="ghost sm" data-i18n="vpn.home.goProfilesShort">Profiles ›</button>
                 </div>
               </div>
 
@@ -1175,75 +1187,18 @@
                 </div>
               </div>
             </div>
-
-            <!-- Band 4: Subscriptions & Profiles (Auto-Synced Admin Subscription + Clash Verge External Profiles) -->
-            <div class="card vpn-home-card vpn-subs-card" id="vpn-subs-card">
-              <div class="card-title-row vpn-card-head">
-                <div class="vpn-subs-head-left">
-                  <h3 data-i18n="vpn.subs.title">Subscriptions &amp; Profiles</h3>
-                  <span id="vpn-subs-active-chip" class="chip chip-muted" data-i18n="vpn.subs.autoShort">Admin Assigned (Auto)</span>
-                </div>
-                <div class="vpn-card-head-actions">
-                  <button type="button" id="vpn-btn-subs-sync" class="secondary sm" data-i18n="vpn.subs.syncNow">Sync Now</button>
-                  <button type="button" id="vpn-btn-subs-add" class="ghost sm" data-i18n="vpn.subs.addExternal">+ Add</button>
-                </div>
-              </div>
-
-              <div id="vpn-subs-auto-box" class="vpn-subs-auto-box is-active">
-                <div class="vpn-subs-auto-top">
-                  <div class="vpn-subs-auto-title-group">
-                    <span class="vpn-subs-auto-name" data-i18n="vpn.subs.autoTitle">Admin Assigned (Auto)</span>
-                    <span id="vpn-subs-status-chip" class="chip chip-ok" data-i18n="vpn.subs.statusActive">Active</span>
-                    <span id="vpn-subs-cells-chip" class="chip chip-muted mono">0</span>
-                  </div>
-                  <button type="button" id="vpn-btn-subs-use-auto" class="secondary sm" data-i18n="vpn.subs.activeProfile">Active</button>
-                </div>
-
-                <div class="vpn-subs-quota-meta">
-                  <span id="vpn-subs-quota-text" class="small mono">—</span>
-                  <div class="vpn-subs-meta-right muted small">
-                    <span id="vpn-subs-reset-day">—</span>
-                    <span id="vpn-subs-expiry">—</span>
-                  </div>
-                </div>
-                <div class="vpn-quota-track" id="vpn-subs-quota-track" hidden>
-                  <div class="vpn-quota-fill" id="vpn-subs-quota-fill"></div>
-                </div>
-
-                <div class="vpn-subs-copy-row">
-                  <span class="muted small" data-i18n="vpn.subs.copyLabel">Copy Link:</span>
-                  <div class="vpn-subs-copy-pills" id="vpn-subs-copy-pills">
-                    <button type="button" id="vpn-btn-sub-copy-clash" class="secondary sm" data-vpn-sub-copy="clash" data-i18n="vpn.subs.fmtClash">Clash</button>
-                    <button type="button" id="vpn-btn-sub-copy-shadowrocket" class="secondary sm" data-vpn-sub-copy="shadowrocket" data-i18n="vpn.subs.fmtShadowrocket">Shadowrocket</button>
-                    <button type="button" id="vpn-btn-sub-copy-v2ray" class="secondary sm" data-vpn-sub-copy="v2ray" data-i18n="vpn.subs.fmtV2ray">V2Ray</button>
-                    <button type="button" id="vpn-btn-sub-copy-singbox" class="secondary sm" data-vpn-sub-copy="singbox" data-i18n="vpn.subs.fmtSingbox">sing-box</button>
-                  </div>
-                </div>
-              </div>
-
-              <div id="vpn-subs-add-bar" class="vpn-subs-add-bar" hidden>
-                <input type="text" id="vpn-subs-add-name" class="vpn-subs-input-name" data-i18n-placeholder="vpn.subs.namePlaceholder" placeholder="Profile name (e.g. Backup)" spellcheck="false" />
-                <input type="url" id="vpn-subs-add-url" class="mono vpn-subs-input-url" data-i18n-placeholder="vpn.subs.urlPlaceholder" placeholder="https://example.com/sub?token=..." spellcheck="false" />
-                <button type="button" id="vpn-subs-add-confirm" class="primary sm" data-i18n="vpn.subs.importBtn">Import</button>
-                <button type="button" id="vpn-subs-add-cancel" class="ghost sm" data-i18n="common.cancel">Cancel</button>
-              </div>
-
-              <div class="vpn-subs-custom-head">
-                <span class="muted small" data-i18n="vpn.subs.externalTitle">Custom External Subscriptions</span>
-                <span id="vpn-subs-custom-count" class="chip chip-muted mono">0</span>
-              </div>
-              <div id="vpn-subs-custom-list" class="vpn-subs-custom-list"></div>
-              <p id="vpn-subs-custom-empty" class="muted small vpn-empty-line" data-i18n="vpn.subs.externalEmpty">
-                No external subscriptions imported yet.
-              </p>
-            </div>
           </div>
 
-          <!-- ══════════ TAB 2: 代理 (PROXIES — CLASH VERGE REV v2.6.0 PARITY) ══════════ -->
+          <!-- ══════════ TAB 2: 代理 (PROXIES — CLASH VERGE REV ZERO-JANK ENGINE) ══════════ -->
           <div id="vpn-panel-proxies" hidden>
             <div class="vpn-proxies-shell" id="vpn-groups-card">
               <div class="vpn-proxies-toolbar">
                 <div class="vpn-proxies-toolbar-left">
+                  <div class="vpn-seg-group" id="vpn-proxies-route-mode" role="group" data-i18n-aria-label="vpn.groups.routeModeAria" aria-label="Routing mode">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-route-mode="rule" data-i18n="vpn.routeMode.rule">Rule</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-route-mode="global" data-i18n="vpn.routeMode.global">Global</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-route-mode="direct" data-i18n="vpn.routeMode.direct">Direct</button>
+                  </div>
                   <div class="vpn-seg-group" id="vpn-preset" role="group">
                     <button type="button" class="vpn-seg-btn active" data-vpn-preset="xboard" data-i18n="vpn.preset.xboard">Smart Groups</button>
                     <button type="button" class="vpn-seg-btn" data-vpn-preset="none" data-i18n="vpn.preset.none">Single</button>
@@ -1280,16 +1235,166 @@
             </div>
           </div>
 
-          <!-- ══════════ TAB 3: 连接 (LIVE CONNECTIONS + MULTI-ENTRY BREAKDOWN) ══════════ -->
+          <!-- ══════════ TAB 3: 配置 (PROFILES — DEDICATED CLASH VERGE REV MANAGER) ══════════ -->
+          <div id="vpn-panel-profiles" hidden>
+            <div class="card vpn-profiles-shell" id="vpn-profiles-card">
+              <div class="card-title-row vpn-profiles-head">
+                <div>
+                  <div class="vpn-head-actions">
+                    <h3 data-i18n="vpn.profiles.title">Profiles</h3>
+                    <span id="vpn-profiles-active-chip" class="chip chip-muted" data-i18n="vpn.profiles.autoTitle">MeshHarbor · Automatically Assigned</span>
+                  </div>
+                  <p class="muted small card-desc vpn-card-sub" data-i18n="vpn.profiles.sub">
+                    Manage MeshHarbor assigned, remote URL, and local YAML profiles with declarative overrides.
+                  </p>
+                </div>
+                <div class="vpn-head-actions">
+                  <button type="button" id="vpn-btn-profiles-import-url" class="primary sm" data-i18n="vpn.profiles.importUrlBtn">Import URL</button>
+                  <button type="button" id="vpn-btn-profiles-import-local" class="secondary sm" data-i18n="vpn.profiles.importLocalBtn">Local YAML</button>
+                  <button type="button" id="vpn-btn-profiles-refresh-all" class="secondary sm" data-i18n="vpn.profiles.refreshActiveBtn">Refresh Active</button>
+                </div>
+              </div>
+
+              <!-- One-time opt-in legacy localStorage migration prompt -->
+              <div id="vpn-profiles-migration-banner" class="banner banner-warn vpn-profiles-migration" hidden>
+                <div class="banner-body">
+                  <strong data-i18n="vpn.profiles.migrationTitle">Legacy Browser Subscriptions Detected</strong>
+                  <p id="vpn-profiles-migration-desc" class="muted small banner-desc"></p>
+                  <div class="vpn-head-actions">
+                    <button type="button" id="vpn-btn-profiles-migrate" class="primary sm" data-i18n="vpn.profiles.migrateBtn">Import to Daemon</button>
+                    <button type="button" id="vpn-btn-profiles-migrate-dismiss" class="ghost sm" data-i18n="vpn.profiles.migrateDismiss">Dismiss</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Import Remote Subscription URL Form -->
+              <div id="vpn-profiles-import-url-bar" class="vpn-profiles-import-bar" hidden>
+                <input type="text" id="vpn-profiles-url-name" class="vpn-subs-input-name" data-i18n-placeholder="vpn.subs.namePlaceholder" placeholder="Profile name (e.g. Backup)" spellcheck="false" />
+                <input type="url" id="vpn-profiles-url-input" class="mono vpn-subs-input-url" data-i18n-placeholder="vpn.subs.urlPlaceholder" placeholder="https://example.com/sub?token=..." spellcheck="false" />
+                <select id="vpn-profiles-url-interval" class="vpn-settings-select vpn-profiles-interval-select" data-i18n-aria-label="vpn.profiles.intervalLabel" aria-label="Auto update">
+                  <option value="0" data-i18n="vpn.profiles.intervalManual">Manual</option>
+                  <option value="3600" data-i18n="vpn.profiles.interval1h">Every 1 hour</option>
+                  <option value="21600" selected data-i18n="vpn.profiles.interval6h">Every 6 hours</option>
+                  <option value="43200" data-i18n="vpn.profiles.interval12h">Every 12 hours</option>
+                  <option value="86400" data-i18n="vpn.profiles.interval24h">Every 24 hours</option>
+                </select>
+                <button type="button" id="vpn-profiles-url-confirm" class="primary sm" data-i18n="vpn.subs.importBtn">Import</button>
+                <button type="button" id="vpn-profiles-url-cancel" class="ghost sm" data-i18n="common.cancel">Cancel</button>
+              </div>
+
+              <!-- Create / Import Local YAML Profile Form -->
+              <div id="vpn-profiles-import-local-bar" class="vpn-profiles-local-bar" hidden>
+                <div class="vpn-profiles-local-top">
+                  <input type="text" id="vpn-profiles-local-name" class="vpn-subs-input-name" data-i18n-placeholder="vpn.profiles.localNamePlaceholder" placeholder="Profile name (e.g. Corporate Rules)" spellcheck="false" />
+                  <label class="secondary sm vpn-file-picker-btn" for="vpn-profiles-local-file" data-i18n="vpn.profiles.localFileBtn">Import .yaml file</label>
+                  <input type="file" id="vpn-profiles-local-file" accept=".yaml,.yml,.txt" hidden />
+                </div>
+                <textarea id="vpn-profiles-local-yaml" class="mono vpn-yaml-textarea" rows="7" data-i18n-placeholder="vpn.profiles.localYamlPlaceholder" placeholder="Paste Clash / Mihomo YAML configuration…" spellcheck="false"></textarea>
+                <div class="vpn-head-actions">
+                  <button type="button" id="vpn-profiles-local-confirm" class="primary sm" data-i18n="vpn.profiles.createLocalBtn">Create Profile</button>
+                  <button type="button" id="vpn-profiles-local-cancel" class="ghost sm" data-i18n="common.cancel">Cancel</button>
+                </div>
+              </div>
+
+              <!-- Pinned MeshHarbor Auto Profile -->
+              <div id="vpn-profiles-auto-card" class="vpn-subs-auto-box is-active">
+                <div class="vpn-subs-auto-top">
+                  <div class="vpn-subs-auto-title-group">
+                    <span class="vpn-subs-auto-name" data-i18n="vpn.profiles.autoTitle">MeshHarbor · Automatically Assigned</span>
+                    <span class="chip chip-muted vpn-compact-chip" data-i18n="vpn.profiles.managedBadge">Managed</span>
+                    <span id="vpn-profiles-auto-status" class="chip chip-ok" data-i18n="vpn.subs.statusActive">Active</span>
+                    <span id="vpn-profiles-auto-nodes" class="chip chip-muted mono">0</span>
+                    <span id="vpn-profiles-auto-rev" class="chip chip-muted mono" hidden></span>
+                  </div>
+                  <div class="vpn-head-actions">
+                    <button type="button" id="vpn-btn-profiles-auto-overrides" class="secondary sm" data-i18n="vpn.profiles.overridesBtn">Overrides</button>
+                    <button type="button" id="vpn-btn-profiles-sync-auto" class="secondary sm" data-i18n="vpn.subs.refreshProfile">Refresh</button>
+                    <button type="button" id="vpn-btn-profiles-use-auto" class="primary sm" data-i18n="vpn.subs.activeProfile">Active</button>
+                  </div>
+                </div>
+
+                <div class="vpn-subs-quota-meta">
+                  <span id="vpn-profiles-auto-quota" class="small mono">—</span>
+                  <div class="vpn-subs-meta-right muted small">
+                    <span id="vpn-profiles-auto-reset">—</span>
+                    <span id="vpn-profiles-auto-expiry">—</span>
+                    <span id="vpn-profiles-auto-updated" class="mono"></span>
+                  </div>
+                </div>
+                <div class="vpn-quota-track" id="vpn-profiles-auto-quota-track" hidden>
+                  <div class="vpn-quota-fill" id="vpn-profiles-auto-quota-fill"></div>
+                </div>
+                <div id="vpn-profiles-auto-error" class="vpn-profile-card-error small" hidden></div>
+
+                <div class="vpn-subs-copy-row">
+                  <span class="muted small" data-i18n="vpn.subs.copyLabel">Copy Link:</span>
+                  <div class="vpn-subs-copy-pills" id="vpn-subs-copy-pills">
+                    <button type="button" id="vpn-btn-sub-copy-clash" class="secondary sm" data-vpn-sub-copy="clash" data-i18n="vpn.subs.fmtClash">Clash</button>
+                    <button type="button" id="vpn-btn-sub-copy-shadowrocket" class="secondary sm" data-vpn-sub-copy="shadowrocket" data-i18n="vpn.subs.fmtShadowrocket">Shadowrocket</button>
+                    <button type="button" id="vpn-btn-sub-copy-v2ray" class="secondary sm" data-vpn-sub-copy="v2ray" data-i18n="vpn.subs.fmtV2ray">V2Ray</button>
+                    <button type="button" id="vpn-btn-sub-copy-singbox" class="secondary sm" data-vpn-sub-copy="singbox" data-i18n="vpn.subs.fmtSingbox">sing-box</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Custom External URL & Local YAML Profile Cards -->
+              <div class="vpn-subs-custom-head">
+                <span class="muted small" data-i18n="vpn.subs.externalTitle">Custom External Subscriptions</span>
+                <span id="vpn-profiles-custom-count" class="chip chip-muted mono">0</span>
+              </div>
+              <div id="vpn-profiles-custom-list" class="vpn-subs-custom-list"></div>
+              <p id="vpn-profiles-custom-empty" class="muted small vpn-empty-line" data-i18n="vpn.subs.externalEmpty">
+                No external subscriptions imported yet.
+              </p>
+            </div>
+
+            <!-- YAML / Overrides Modal Editor -->
+            <div id="vpn-profile-editor-modal" class="mh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vpn-profile-editor-title" hidden>
+              <div class="mh-modal-card card vpn-profile-editor-card">
+                <div class="card-title-row">
+                  <h3 id="vpn-profile-editor-title" class="mh-modal-title">—</h3>
+                  <button type="button" id="vpn-profile-editor-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.profiles.editorClose" aria-label="Close editor">×</button>
+                </div>
+                <div class="vpn-seg-group vpn-profile-editor-tabs" id="vpn-profile-editor-tabs" role="tablist">
+                  <button type="button" class="vpn-seg-btn active" data-vpn-editor-tab="raw" role="tab" aria-selected="true" data-i18n="vpn.profiles.editorTabRaw">Source YAML</button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-editor-tab="override" role="tab" aria-selected="false" data-i18n="vpn.profiles.editorTabOverride">Overrides</button>
+                  <button type="button" class="vpn-seg-btn" data-vpn-editor-tab="preview" role="tab" aria-selected="false" data-i18n="vpn.profiles.editorTabPreview">Compiled Preview</button>
+                </div>
+                <div id="vpn-profile-editor-error" class="banner banner-warn" hidden>
+                  <span id="vpn-profile-editor-error-msg"></span>
+                </div>
+                <p id="vpn-profile-editor-ro-hint" class="muted small" hidden data-i18n="vpn.profiles.editorReadOnlyHint">
+                  Managed source YAML is read-only. Switch to the Overrides tab to customize rules, groups, or DNS.
+                </p>
+                <textarea id="vpn-profile-editor-raw" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false"></textarea>
+                <textarea id="vpn-profile-editor-override" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false" hidden></textarea>
+                <textarea id="vpn-profile-editor-preview" class="mono vpn-yaml-textarea vpn-editor-code" rows="16" spellcheck="false" readonly hidden></textarea>
+                <div class="actions mh-modal-actions">
+                  <button type="button" id="vpn-profile-editor-cancel" class="secondary" data-i18n="common.cancel">Cancel</button>
+                  <button type="button" id="vpn-profile-editor-save" class="primary" data-i18n="common.save">Save</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ══════════ TAB 4: 连接 (LIVE CONNECTIONS — FAST 1s POLLING) ══════════ -->
           <div id="vpn-panel-connections" hidden>
             <div class="card" id="vpn-live-conns-card">
               <div class="card-title-row vpn-live-conns-head">
                 <div class="vpn-head-actions">
                   <h3 data-i18n="vpn.connections.liveTitle">Live Connections</h3>
                   <span id="vpn-live-conns-count" class="chip chip-muted mono">0</span>
+                  <span id="vpn-live-conns-stats" class="muted small mono" hidden></span>
                 </div>
                 <div class="vpn-live-conns-actions">
                   <input type="search" id="vpn-conn-search" class="vpn-inline-search vpn-conn-search-inline" data-i18n-placeholder="vpn.connections.searchPlaceholder" placeholder="Filter by host, rule, chain, process…" spellcheck="false" />
+                  <select id="vpn-conn-sort" class="vpn-settings-select vpn-conn-sort-select" data-i18n-aria-label="vpn.connections.sortAria" aria-label="Sort connections">
+                    <option value="traffic" data-i18n="vpn.connections.sortTraffic">Sort: Traffic</option>
+                    <option value="speed" data-i18n="vpn.connections.sortSpeed">Sort: Speed</option>
+                    <option value="time" data-i18n="vpn.connections.sortTime">Sort: Newest</option>
+                    <option value="host" data-i18n="vpn.connections.sortHost">Sort: Host</option>
+                  </select>
+                  <button type="button" id="vpn-btn-conn-pause" class="secondary sm" aria-pressed="false" data-i18n="vpn.connections.pause">Pause</button>
                   <button type="button" id="vpn-btn-close-all-conns" class="danger sm" disabled data-i18n="vpn.connections.closeAll">Close All</button>
                 </div>
               </div>
@@ -1367,7 +1472,37 @@
             </div>
           </div>
 
-          <!-- ══════════ TAB 5: 设置 (100% PURE LOCAL CLIENT SETTINGS — APPLE GROUPED CARDS) ══════════ -->
+          <!-- ══════════ TAB 6: 日志 (LIVE MIHOMO LOGS — 5,000-ENTRY RING BUFFER) ══════════ -->
+          <div id="vpn-panel-logs" hidden>
+            <div class="card vpn-logs-card" id="vpn-logs-card">
+              <div class="card-title-row vpn-logs-head">
+                <div class="vpn-head-actions">
+                  <h3 data-i18n="vpn.logs.title">Live Core Logs</h3>
+                  <span id="vpn-logs-count" class="chip chip-muted mono">0</span>
+                  <span id="vpn-logs-meta" class="muted small mono"></span>
+                </div>
+                <div class="vpn-logs-actions">
+                  <div class="vpn-seg-group" id="vpn-logs-level-seg" role="group">
+                    <button type="button" class="vpn-seg-btn active" data-vpn-log-level="all" data-i18n="vpn.logs.levelAll">All</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-log-level="debug" data-i18n="vpn.logs.levelDebug">Debug</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-log-level="info" data-i18n="vpn.logs.levelInfo">Info</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-log-level="warning" data-i18n="vpn.logs.levelWarning">Warning</button>
+                    <button type="button" class="vpn-seg-btn" data-vpn-log-level="error" data-i18n="vpn.logs.levelError">Error</button>
+                  </div>
+                  <input type="search" id="vpn-logs-search" class="vpn-inline-search vpn-logs-search" data-i18n-placeholder="vpn.logs.searchPlaceholder" placeholder="Filter log messages…" spellcheck="false" />
+                  <button type="button" id="vpn-btn-logs-pause" class="secondary sm" aria-pressed="false" data-i18n="vpn.connections.pause">Pause</button>
+                  <button type="button" id="vpn-btn-logs-autoscroll" class="secondary sm is-active" aria-pressed="true" data-i18n="vpn.logs.autoScroll">Auto-scroll</button>
+                  <button type="button" id="vpn-btn-logs-clear" class="secondary sm" data-i18n="vpn.logs.clear">Clear</button>
+                  <button type="button" id="vpn-btn-logs-copy" class="secondary sm" data-i18n="vpn.logs.copy">Copy</button>
+                  <button type="button" id="vpn-btn-logs-export" class="secondary sm" data-i18n="vpn.logs.export">Export</button>
+                </div>
+              </div>
+              <div id="vpn-logs-list" class="vpn-logs-viewport" role="log" aria-live="off"></div>
+              <p id="vpn-logs-empty" class="muted small vpn-empty-line" data-i18n="vpn.logs.empty">Waiting for Mihomo runtime logs…</p>
+            </div>
+          </div>
+
+          <!-- ══════════ TAB 7: 设置 (INSTANT-APPLY LOCAL CLIENT SETTINGS) ══════════ -->
           <div id="vpn-panel-settings" hidden>
             <div class="vpn-settings-stack" id="vpn-local-controls">
               <!-- Group 1: Proxy & Network -->
@@ -1549,8 +1684,37 @@
                       <span id="vpn-settings-core-val" class="mono vpn-setting-desc">—</span>
                     </div>
                     <div class="vpn-setting-control vpn-setting-control-group">
+                      <button type="button" id="vpn-btn-restart-core" class="secondary sm" data-i18n="vpn.settings.restartCore">Restart Core</button>
                       <button type="button" id="vpn-btn-sync-core" class="secondary sm" data-i18n="vpn.settings.syncCore">Check / Update Core</button>
                       <button type="button" id="vpn-btn-update-geo" class="secondary sm" data-i18n="vpn.settings.updateGeo">Update GeoData</button>
+                      <button type="button" id="vpn-btn-open-logs" class="ghost sm" data-i18n="vpn.settings.openLogs">Open Logs</button>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <span class="vpn-setting-title" data-i18n="vpn.settings.tlsFallbackTitle">TLS Fallback (🐟 漏网之鱼)</span>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.tlsFallbackDesc">Direct-race fallback applies exclusively to 🐟 漏网之鱼; named service groups always honor their selected node.</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <span id="vpn-settings-tls-fallback" class="chip chip-ok vpn-compact-chip" data-i18n="vpn.home.tlsFallbackPill">TLS · 🐟 漏网之鱼</span>
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-delay-test-url" data-i18n="vpn.settings.delayUrlTitle">Delay Test URL</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.delayUrlDesc">HTTPS endpoint used for node and group latency tests (commit on Enter or blur).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="url" id="vpn-delay-test-url" class="mono vpn-bypass-input" value="https://cp.cloudflare.com/generate_204" spellcheck="false" />
+                    </div>
+                  </div>
+                  <div class="vpn-setting-row">
+                    <div class="vpn-setting-copy">
+                      <label class="vpn-setting-title" for="vpn-delay-timeout-ms" data-i18n="vpn.settings.delayTimeoutTitle">Delay Timeout (ms)</label>
+                      <span class="vpn-setting-desc" data-i18n="vpn.settings.delayTimeoutDesc">Timeout per latency test in milliseconds (500–60000).</span>
+                    </div>
+                    <div class="vpn-setting-control">
+                      <input type="number" id="vpn-delay-timeout-ms" min="500" max="60000" value="5000" class="mono vpn-port-input" />
                     </div>
                   </div>
                   <div class="vpn-setting-row">
@@ -2696,6 +2860,11 @@
     <script src="network-map.js"></script>
     <script src="devices.js"></script>
     <script src="gpu.js"></script>
+    <script src="vpn/api.js"></script>
+    <script src="vpn/proxies-engine.js"></script>
+    <script src="vpn/profiles.js"></script>
+    <script src="vpn/connections.js"></script>
+    <script src="vpn/logs.js"></script>
     <script src="vpn.js"></script>
     <script src="account.js"></script>
     <script src="tunnels.js"></script>

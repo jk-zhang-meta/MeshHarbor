@@ -1200,6 +1200,56 @@ pub const fn vpn_system_proxy(lang: Lang) -> &'static str {
     }
 }
 
+pub const fn vpn_profiles_submenu(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Profiles",
+        Lang::ZhCn => "订阅配置",
+    }
+}
+
+pub const fn vpn_profile_auto(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "MeshHarbor Auto",
+        Lang::ZhCn => "MeshHarbor 自动订阅",
+    }
+}
+
+pub const fn vpn_profile_refresh_active(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Refresh Active Profile",
+        Lang::ZhCn => "刷新当前配置",
+    }
+}
+
+pub const fn vpn_proxy_groups_submenu(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Proxy Groups",
+        Lang::ZhCn => "策略组",
+    }
+}
+
+pub const fn vpn_test_active_group(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Test Active Group",
+        Lang::ZhCn => "测试当前策略组",
+    }
+}
+
+pub const fn vpn_stop(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Stop VPN",
+        Lang::ZhCn => "停止 VPN",
+    }
+}
+
+pub const fn vpn_open(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Open VPN",
+        Lang::ZhCn => "打开 VPN",
+    }
+}
+
+#[allow(dead_code)]
 pub const fn vpn_proxy_group_submenu(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Proxy Node",
@@ -1207,6 +1257,7 @@ pub const fn vpn_proxy_group_submenu(lang: Lang) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn vpn_proxy_group_with_name(lang: Lang, group_name: &str) -> String {
     let trimmed = group_name.trim();
     if trimmed.is_empty() {
@@ -1703,6 +1754,41 @@ mod tests {
                 "vpn_system_proxy",
                 vpn_system_proxy(Lang::En).into(),
                 vpn_system_proxy(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_profiles_submenu",
+                vpn_profiles_submenu(Lang::En).into(),
+                vpn_profiles_submenu(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_profile_auto",
+                vpn_profile_auto(Lang::En).into(),
+                vpn_profile_auto(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_profile_refresh_active",
+                vpn_profile_refresh_active(Lang::En).into(),
+                vpn_profile_refresh_active(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_proxy_groups_submenu",
+                vpn_proxy_groups_submenu(Lang::En).into(),
+                vpn_proxy_groups_submenu(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_test_active_group",
+                vpn_test_active_group(Lang::En).into(),
+                vpn_test_active_group(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_stop",
+                vpn_stop(Lang::En).into(),
+                vpn_stop(Lang::ZhCn).into(),
+            ),
+            (
+                "vpn_open",
+                vpn_open(Lang::En).into(),
+                vpn_open(Lang::ZhCn).into(),
             ),
             (
                 "vpn_proxy_group_submenu",

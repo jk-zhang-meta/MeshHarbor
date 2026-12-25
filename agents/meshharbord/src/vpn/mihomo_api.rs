@@ -1002,6 +1002,10 @@ impl MihomoRuntimeHandle {
         self.ctrl_port
     }
 
+    pub fn ctrl_secret(&self) -> &str {
+        &self.ctrl_secret
+    }
+
     pub fn version_display(&self) -> Option<&str> {
         self.version_display.as_deref()
     }
@@ -1475,6 +1479,15 @@ impl MihomoRuntimeHandle {
 
     /// Fetch upload/download byte totals and bounded top-100 active connections via `GET /connections`.
     pub async fn get_connections(&self) -> Result<MihomoConnectionsSnapshot> {
+        self.get_connections_with_limit(MAX_REPORTED_CONNECTIONS)
+            .await
+    }
+
+    /// Fetch upload/download byte totals and up to `max_connections` active connections via `GET /connections`.
+    pub async fn get_connections_with_limit(
+        &self,
+        max_connections: usize,
+    ) -> Result<MihomoConnectionsSnapshot> {
         let url = format!("{}/connections", self.ctrl_base_url);
         let resp = self
             .http
@@ -1509,7 +1522,7 @@ impl MihomoRuntimeHandle {
 
         let connections: Vec<LocalVpnLiveConnection> = raw_conns
             .into_iter()
-            .take(MAX_REPORTED_CONNECTIONS)
+            .take(max_connections.max(1))
             .map(|c| {
                 let meta = c.metadata;
                 let (host, dst_ip, dst_port, network, process) = match meta {
