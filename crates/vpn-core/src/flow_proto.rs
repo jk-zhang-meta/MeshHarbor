@@ -1153,13 +1153,12 @@ impl NodeAuthTable {
         self.upsert_grant_inner(token_hash, Some(*user_token), grant, Some(limits));
     }
 
-    /// Update Xboard [`UserQuotaLimits`] for `user_id` live; immediately cancels
-    /// active flows if the updated policy suspends, expires, or exhausts quota.
+    /// Update Xboard [`UserQuotaLimits`] for `user_id` live; immediately wakes
+    /// active flow watchers so suspension, quota exhaustion, shortened expiry
+    /// deadlines, and lowered `max_concurrent_flows` take effect immediately.
     pub fn set_user_limits(&self, user_id: impl Into<String>, limits: UserQuotaLimits) {
-        let blocked = self.quota.set_user_limits(user_id, limits);
-        if blocked {
-            self.wake_watchers();
-        }
+        let _ = self.quota.set_user_limits(user_id, limits);
+        self.wake_watchers();
     }
 
     /// Enforce all per-account Xboard anti-abuse checks and acquire an RAII [`ActiveFlowPermit`].
@@ -1616,6 +1615,7 @@ impl NodeAuthTable {
             required_exit_id: required_exit_id.map(str::to_string),
             require_direct_exit,
             required_chain_route: None,
+            evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         Ok((user, watch))
     }
@@ -1841,6 +1841,7 @@ impl NodeAuthTable {
             required_exit_id: required_exit_id.map(str::to_string),
             require_direct_exit: effective_require_direct,
             required_chain_route: None,
+            evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         Ok((user, watch))
     }
@@ -1848,7 +1849,8 @@ impl NodeAuthTable {
 
 /// Active-flow revocation watcher. Calling [`FlowRevokeWatch::cancelled`] resolves
 /// immediately when the user, their credential rev, their target exit grant is revoked,
-/// or their account is suspended / quota exhausted / expired.
+/// their account is suspended / quota exhausted / expired, their flow is evicted by a
+/// lowered `max_concurrent_flows`, or their earliest `expires_at_ms` deadline elapses.
 #[derive(Clone)]
 pub struct FlowRevokeWatch {
     table: Arc<NodeAuthTable>,
@@ -1859,6 +1861,7 @@ pub struct FlowRevokeWatch {
     required_exit_id: Option<String>,
     require_direct_exit: bool,
     required_chain_route: Option<TransitRouteKey>,
+    evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for FlowRevokeWatch {
@@ -1903,7 +1906,29 @@ impl FlowRevokeWatch {
         });
     }
 
+    /// Return the earliest positive Unix-ms expiry deadline across the active grant
+    /// (`UserVpnGrant.expires_at_ms`) and per-account quota limits (`account_expires_at_ms`).
+    fn earliest_expiry_ms(&self) -> Option<i64> {
+        let snap = self.table.snapshot.load();
+        let grant_exp = snap
+            .by_token_hash
+            .get(&self.token_hash)
+            .or_else(|| snap.by_user_id.get(&self.user_id))
+            .map(|g| g.expires_at_ms)
+            .filter(|&ms| ms > 0);
+        let acct_exp = self.table.quota.account_expires_at_ms(&self.user_id);
+        match (grant_exp, acct_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
+        if self.evicted.load(Ordering::Acquire) {
+            return false;
+        }
         if self.table.is_carrier_hard_exhausted() {
             return false;
         }
@@ -1924,16 +1949,42 @@ impl FlowRevokeWatch {
                 return false;
             }
         }
-        self.table.quota.check_user_allowed(&grant.user_id, now).is_ok()
+        if self.table.quota.check_user_allowed(&grant.user_id, now).is_err() {
+            return false;
+        }
+        if self.table.quota.try_claim_excess_flow_eviction(&grant.user_id) {
+            self.evicted.store(true, Ordering::Release);
+            return false;
+        }
+        true
     }
 
-    /// Resolves as soon as this flow's authorization is revoked or expired.
+    /// Resolves as soon as this flow's authorization is revoked, suspended,
+    /// quota-exhausted, evicted by a lowered `max_concurrent_flows`, or reaches
+    /// its earliest `expires_at_ms` deadline — even when completely idle.
     pub async fn cancelled(&mut self) {
+        const MAX_SLEEP_CHUNK_MS: u64 = 86_400_000;
         loop {
             if !self.is_valid() {
                 return;
             }
-            if self.rx.changed().await.is_err() {
+            if let Some(deadline_ms) = self.earliest_expiry_ms() {
+                let now_ms = now_unix_ms();
+                if now_ms >= deadline_ms {
+                    return;
+                }
+                let remaining_ms = (deadline_ms - now_ms) as u64;
+                let sleep_until = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(remaining_ms.min(MAX_SLEEP_CHUNK_MS));
+                tokio::select! {
+                    changed = self.rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(sleep_until) => {}
+                }
+            } else if self.rx.changed().await.is_err() {
                 return;
             }
         }
@@ -2436,6 +2487,245 @@ mod tests {
             auth.authenticate_ss2022_eih_for_peer(&eih_zero, Some("exit-houston"), true, relay_ip)
                 .unwrap_err(),
             MhvfStatus::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_flow_revoke_watch_wakes_and_cancels_at_expires_at_ms() {
+        let auth = NodeAuthTable::new();
+        let token = [0xA1u8; 32];
+        let upsk = derive_ss2022_user_psk(&token);
+        let eih = compute_ss2022_eih_hash(&upsk);
+        let uuid = derive_vless_uuid(&token);
+        let exits: HashSet<String> = ["exit-tyo".to_string()].into_iter().collect();
+
+        // Case 1: Completely idle SS2022 flow wakes & cancels right when grant.expires_at_ms elapses.
+        let deadline_grant = now_unix_ms() + 120;
+        auth.upsert_with_raw_token(
+            &token,
+            UserVpnGrant {
+                user_id: "idle-exp-user".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits.clone(),
+                allow_direct_exit: true,
+                expires_at_ms: deadline_grant,
+                vless_uuid: Some(uuid),
+                ss2022_user_psk: Some(upsk),
+                hy2_auth_token: None,
+            },
+        );
+        let (_u, _psk, mut ss_watch) = auth
+            .authenticate_ss2022_eih(&eih, Some("exit-tyo"))
+            .unwrap();
+        assert!(ss_watch.is_valid());
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), ss_watch.cancelled())
+            .await
+            .expect("idle SS2022 flow must cancel automatically at grant.expires_at_ms");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "should wait until expiry rather than cancelling immediately"
+        );
+        assert!(!ss_watch.is_valid());
+
+        // Case 2: Completely idle VLESS-REALITY flow wakes & cancels when account_expires_at_ms
+        // is shortened dynamically via set_user_limits (even while grant.expires_at_ms is far away).
+        let token2 = [0xA2u8; 32];
+        let uuid2 = derive_vless_uuid(&token2);
+        auth.upsert_with_raw_token_and_limits(
+            &token2,
+            UserVpnGrant {
+                user_id: "idle-sub-exp-user".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 3_600_000,
+                vless_uuid: Some(uuid2),
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+            UserQuotaLimits::default(),
+        );
+        let (_u2, mut vless_watch) = auth
+            .authenticate_vless_uuid(&uuid2, Some("exit-tyo"))
+            .unwrap();
+        assert!(vless_watch.is_valid());
+        let watch_task = tokio::spawn(async move {
+            vless_watch.cancelled().await;
+            vless_watch.is_valid()
+        });
+        // Shorten subscription expiry to +100ms while flow is completely idle!
+        auth.set_user_limits(
+            "idle-sub-exp-user",
+            UserQuotaLimits {
+                account_expires_at_ms: Some(now_unix_ms() + 100),
+                ..Default::default()
+            },
+        );
+        let still_valid = tokio::time::timeout(Duration::from_secs(2), watch_task)
+            .await
+            .expect("idle VLESS flow must wake and cancel at shortened account_expires_at_ms")
+            .unwrap();
+        assert!(!still_valid);
+    }
+
+    #[tokio::test]
+    async fn lowering_max_concurrent_flows_evicts_excess_active_watchers_and_preserves_allowed_flows()
+    {
+        let auth = NodeAuthTable::new();
+        let token = [0xB1u8; 32];
+        let exits: HashSet<String> = ["exit-tyo".to_string()].into_iter().collect();
+        auth.upsert_with_raw_token_and_limits(
+            &token,
+            UserVpnGrant {
+                user_id: "flow-cap-user".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+            UserQuotaLimits {
+                max_concurrent_flows: Some(5),
+                ..Default::default()
+            },
+        );
+
+        let mut permits = Vec::new();
+        let mut cancel_rxs = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let (user, mut watch) = auth
+                .authenticate_mhvf(&token, 1, Some("exit-tyo"), false)
+                .unwrap();
+            let permit = auth.check_and_acquire_flow(&user.user_id, None).unwrap();
+            permits.push(permit);
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            cancel_rxs.push(rx);
+            tasks.push(tokio::spawn(async move {
+                watch.cancelled().await;
+                let _ = tx.send(());
+            }));
+        }
+
+        // 6th flow rejected while at cap 5
+        assert_eq!(
+            auth.check_and_acquire_flow("flow-cap-user", None).unwrap_err(),
+            FlowRejectReason::FlowLimitExceeded
+        );
+
+        // Lower max_concurrent_flows from 5 -> 2: exactly 3 active watchers must cancel immediately!
+        auth.set_user_limits(
+            "flow-cap-user",
+            UserQuotaLimits {
+                max_concurrent_flows: Some(2),
+                ..Default::default()
+            },
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut cancelled_indices = Vec::new();
+        let mut alive_indices = Vec::new();
+        for (i, rx) in cancel_rxs.iter_mut().enumerate() {
+            if rx.try_recv().is_ok() {
+                cancelled_indices.push(i);
+            } else {
+                alive_indices.push(i);
+            }
+        }
+        assert_eq!(
+            cancelled_indices.len(),
+            3,
+            "lowering max_concurrent_flows from 5 to 2 must terminate exactly 3 excess flows"
+        );
+        assert_eq!(alive_indices.len(), 2, "2 flows within limit must stay alive");
+
+        // Drop evicted permits so active_flows settles at 2, then suspend user -> remaining 2 cancel!
+        for idx in cancelled_indices.into_iter().rev() {
+            permits.remove(idx);
+        }
+        auth.set_user_limits(
+            "flow-cap-user",
+            UserQuotaLimits {
+                max_concurrent_flows: Some(2),
+                suspended: true,
+                ..Default::default()
+            },
+        );
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("suspended user must cancel all remaining active flows")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_flow_speed_limit_and_quota_cutoff_enforce_deterministically() {
+        let auth = NodeAuthTable::new();
+        let token = [0xC1u8; 32];
+        let exits: HashSet<String> = ["exit-tyo".to_string()].into_iter().collect();
+        auth.upsert_with_raw_token_and_limits(
+            &token,
+            UserVpnGrant {
+                user_id: "paced-quota-user".into(),
+                credential_rev: 1,
+                allowed_exit_ids: exits,
+                allow_direct_exit: true,
+                expires_at_ms: now_unix_ms() + 60_000,
+                vless_uuid: None,
+                ss2022_user_psk: None,
+                hy2_auth_token: None,
+            },
+            UserQuotaLimits {
+                // 1 Mbps = 125_000 B/s, burst = 16 KiB (16_384 B)
+                speed_limit_mbps: Some(1),
+                remaining_quota_bytes: Some(40_000),
+                ..Default::default()
+            },
+        );
+
+        let (user, mut sibling_watch) = auth
+            .authenticate_mhvf(&token, 1, Some("exit-tyo"), false)
+            .unwrap();
+        let permit = auth.check_and_acquire_flow(&user.user_id, None).unwrap();
+        let sibling_task = tokio::spawn(async move {
+            sibling_watch.cancelled().await;
+            true
+        });
+
+        // 1. Speed limit pacing: consuming burst (16_384) + extra 12_500 B at 125_000 B/s
+        //    must pace by ~100ms!
+        let start = std::time::Instant::now();
+        let (p1, ex1) = permit.reserve_tx(16_384).await;
+        assert_eq!(p1, 16_384);
+        assert!(!ex1);
+        let (p2, ex2) = permit.reserve_tx(12_500).await;
+        assert_eq!(p2, 12_500);
+        assert!(!ex2);
+        assert!(
+            start.elapsed() >= Duration::from_millis(75),
+            "1 Mbps token bucket must pace post-burst traffic (~100ms), elapsed={:?}",
+            start.elapsed()
+        );
+
+        // 2. Remaining quota is 40_000 - 28_884 = 11_116 B: requesting 32 KiB permits exact
+        //    11_116 B prefix, sets exhausted=true, and notifying immediately kills sibling flows!
+        let (p3, ex3) = permit.reserve_tx(32 * 1024).await;
+        assert_eq!(p3, 11_116);
+        assert!(ex3);
+        permit.notify_quota_exhausted();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), sibling_task)
+                .await
+                .expect("mid-flow quota cutoff must wake and cancel all sibling active flows")
+                .unwrap()
+        );
+        assert_eq!(
+            auth.check_and_acquire_flow(&user.user_id, None).unwrap_err(),
+            FlowRejectReason::QuotaExceeded
         );
     }
 }

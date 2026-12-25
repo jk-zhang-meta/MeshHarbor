@@ -582,7 +582,7 @@ What the signed-in user controls, and why none of it widens port 2223:
 | `ssh_authorized_keys` and `ssh_account_mode` in their config | the service's server has **no key list**. A key the user lists opens port 2222 as that user, and port 2223 answers `Permission denied` |
 | the doorbell (a forged `SshGrant` ring) | the service claims with its own credential; the server refuses an id that is not pending for this device and audits it |
 | the worker's host key (re-minted and republished) | a via-service grant returns the key the **service** published with its own credential; the worker's key pins only the worker path |
-| `forward_acl` | `direct-tcpip` is refused on the service's port in v1 |
+| `forward_acl` | `direct-tcpip` is refused on the service's port |
 | the `ssh-system` word (a worker that lies) | the server also needs the endpoint the service published under the current anchor, and the caller pins a key only the real service holds |
 
 **Revocation.** `meshharbord anchor ssh off` (the device withdraws `ssh-system`
@@ -605,7 +605,7 @@ attended device's `daemon` session through the worker is never shown as SYSTEM.
 The SSH policy dialog says which identity each choice means on that device,
 from whether it advertises `ssh-system`.
 
-⚠️ **Not in v1:** the service owning the overlay socket and the WireGuard key
+⚠️ **Current limitation:** the service owning the overlay socket and the WireGuard key
 (D3). On an attended install with nobody signed in there is no worker, so the
 device is offline. A SystemContext install keeps its worker at the logon screen;
 there `daemon` still works through the service, and `console_user` is refused,

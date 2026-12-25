@@ -17,6 +17,16 @@
         >
           {{ activeProfileDisplayName }}
         </v-chip>
+        <v-chip
+          v-if="reconcileStatusMeta"
+          size="x-small"
+          variant="tonal"
+          :color="reconcileStatusMeta.color"
+          class="mh-tabular"
+          data-testid="vpn-sub-reconcile-status"
+        >
+          {{ reconcileStatusMeta.label }}
+        </v-chip>
       </div>
       <div class="d-flex align-center flex-wrap ga-2 flex-shrink-0">
         <v-btn
@@ -400,6 +410,7 @@ function trOr(key: string, en: string, zh: string, params?: Record<string, unkno
 }
 
 const subscription = computed(() => vpnStore.userSubscription)
+const limits = computed(() => vpnStore.userLimits)
 const isAutoActive = computed(() => (vpnStore.activeSubscriptionProfileId || 'auto') === 'auto')
 
 const activeProfileDisplayName = computed(() => {
@@ -412,6 +423,46 @@ const activeProfileDisplayName = computed(() => {
   return found ? found.name : trOr('mh.vpn.subs.autoShort', 'Admin Assigned (Auto)', '管理员订阅 (自动)')
 })
 
+const reconcileStatusMeta = computed<{ color: string; label: string } | null>(() => {
+  const gateways = vpnStore.manageableGateways ?? []
+  const failedGw = gateways.find((g) => g.enabled && g.apply_state === 'failed')
+  if (failedGw) {
+    return {
+      color: 'error',
+      label: trOr('mh.vpn.subs.daemonFailed', 'Daemon Sync Failed', '端侧同步失败'),
+    }
+  }
+  const pendingGw = gateways.find(
+    (g) => g.enabled && (g.apply_state === 'pending' || g.applied_rev < g.desired_rev),
+  )
+  if (pendingGw) {
+    return {
+      color: 'warning',
+      label: trOr('mh.vpn.subs.daemonPending', 'Syncing to Daemon…', '正在同步至端侧…'),
+    }
+  }
+  const rev = vpnStore.subscriptionProfilesRevision || vpnStore.userMatrix?.revision || 0
+  const appliedGw = gateways.find((g) => g.enabled && g.apply_state === 'applied')
+  if (appliedGw) {
+    return {
+      color: 'success',
+      label:
+        rev > 0
+          ? trOr('mh.vpn.subs.daemonAppliedRev', 'Synced · rev {rev}', '已同步 · 版本 {rev}', {
+              rev,
+            })
+          : trOr('mh.vpn.subs.daemonApplied', 'Daemon Applied', '端侧已生效'),
+    }
+  }
+  if (rev > 0) {
+    return {
+      color: 'info',
+      label: trOr('mh.vpn.subs.profileRev', 'rev {rev}', '版本 {rev}', { rev }),
+    }
+  }
+  return null
+})
+
 const assignedCellCount = computed(() => {
   if (vpnStore.userMatrix && Array.isArray(vpnStore.userMatrix.cells)) {
     return vpnStore.userAssignedCells.length
@@ -419,24 +470,49 @@ const assignedCellCount = computed(() => {
   return vpnStore.exits.length
 })
 
+const effectiveExpiresAtMs = computed<number | null>(
+  () => limits.value?.expires_at_ms ?? subscription.value?.expires_at_ms ?? null,
+)
+
+const isRevoked = computed(() => limits.value?.denial_reason === 'revoked')
+
+const isSuspended = computed(() =>
+  Boolean(
+    limits.value?.suspended ||
+      limits.value?.denial_reason === 'suspended' ||
+      subscription.value?.suspended,
+  ),
+)
+
 const isExpired = computed(() => {
-  const exp = subscription.value?.expires_at_ms
+  if (limits.value?.denial_reason === 'expired') return true
+  const exp = effectiveExpiresAtMs.value
   return typeof exp === 'number' && Number.isFinite(exp) && exp > 0 && exp < Date.now()
 })
 
+const effectiveTrafficQuotaBytes = computed<number | null>(
+  () => limits.value?.traffic_quota_bytes ?? subscription.value?.traffic_quota_bytes ?? null,
+)
+
+const effectiveTrafficUsedBytes = computed<number>(
+  () => limits.value?.traffic_used_bytes ?? subscription.value?.traffic_used_bytes ?? 0,
+)
+
 const isQuotaExceeded = computed(() => {
-  const sub = subscription.value
-  if (!sub) return false
+  if (limits.value?.denial_reason === 'quota_exceeded') return true
   if (vpnStore.topology?.usage?.quota_exceeded) return true
-  return Boolean(
-    sub.traffic_quota_bytes &&
-      sub.traffic_quota_bytes > 0 &&
-      sub.traffic_used_bytes >= sub.traffic_quota_bytes,
-  )
+  const quota = effectiveTrafficQuotaBytes.value
+  return Boolean(quota && quota > 0 && effectiveTrafficUsedBytes.value >= quota)
 })
 
 const autoStatusMeta = computed(() => {
-  if (subscription.value?.suspended) {
+  if (isRevoked.value) {
+    return {
+      color: 'error',
+      label: trOr('mh.vpn.subs.statusRevoked', 'Revoked', '已吊销'),
+    }
+  }
+  if (isSuspended.value) {
     return {
       color: 'error',
       label: trOr('mh.vpn.subs.statusSuspended', 'Suspended', '已停用'),
@@ -461,18 +537,18 @@ const autoStatusMeta = computed(() => {
 })
 
 const quotaSummaryLabel = computed(() => {
-  const sub = subscription.value
-  const used = formatTrafficBytes(sub?.traffic_used_bytes ?? 0)
-  if (sub?.traffic_quota_bytes && sub.traffic_quota_bytes > 0) {
-    return `${used} / ${formatTrafficBytes(sub.traffic_quota_bytes)}`
+  const used = formatTrafficBytes(effectiveTrafficUsedBytes.value)
+  const quota = effectiveTrafficQuotaBytes.value
+  if (quota && quota > 0) {
+    return `${used} / ${formatTrafficBytes(quota)}`
   }
   return `${used} / ${trOr('mh.vpn.quota.unlimitedShort', 'Unlimited', '不限流量')}`
 })
 
 const quotaPercent = computed<number | null>(() => {
-  const sub = subscription.value
-  if (!sub?.traffic_quota_bytes || sub.traffic_quota_bytes <= 0) return null
-  const pct = Math.round(((sub.traffic_used_bytes || 0) / sub.traffic_quota_bytes) * 100)
+  const quota = effectiveTrafficQuotaBytes.value
+  if (!quota || quota <= 0) return null
+  const pct = Math.round((effectiveTrafficUsedBytes.value / quota) * 100)
   return Math.max(0, Math.min(100, pct))
 })
 
@@ -484,12 +560,12 @@ const quotaBarColor = computed(() => {
 })
 
 const resetDay = computed(() => {
-  const day = subscription.value?.traffic_reset_day
+  const day = limits.value?.traffic_reset_day ?? subscription.value?.traffic_reset_day
   return typeof day === 'number' && day >= 1 && day <= 28 ? day : 1
 })
 
 const expiryLabel = computed(() => {
-  const exp = subscription.value?.expires_at_ms
+  const exp = effectiveExpiresAtMs.value
   if (!exp || exp <= 0) {
     return trOr('mh.vpn.subs.neverExpires', 'No expiry', '长期有效')
   }
@@ -502,12 +578,16 @@ const expiryLabel = computed(() => {
 })
 
 const speedCapLabel = computed(() => {
-  const cap = subscription.value?.speed_limit_mbps
+  const cap = limits.value?.speed_limit_mbps ?? subscription.value?.speed_limit_mbps
   return cap && cap > 0 ? `${cap} Mbps` : null
 })
 
 function subscriptionUrlFor(fmt: Exclude<VpnSubscriptionFormat, 'native'>): string | null {
-  const url = subscription.value?.sub_urls?.[fmt]
+  const rawUrls =
+    vpnStore.userMatrix?.subscription?.urls ??
+    subscription.value?.urls ??
+    subscription.value?.sub_urls
+  const url = rawUrls?.[fmt]
   return url && url.trim() ? url.trim() : null
 }
 
@@ -551,9 +631,21 @@ async function syncNow() {
   actionError.value = null
   actionNotice.value = null
   try {
-    await vpnStore.fetchUserMatrix(props.tenantId, { silentUnsupported: true })
+    const [matrix] = await Promise.all([
+      vpnStore.fetchUserMatrix(props.tenantId),
+      vpnStore.fetchTopology(props.tenantId).catch(() => null),
+    ])
     emit('synced')
-    actionNotice.value = trOr('mh.vpn.subs.syncedNotice', 'Subscription synced.', '订阅已同步最新配置。')
+    const rev = matrix?.profiles?.revision ?? matrix?.revision ?? vpnStore.subscriptionProfilesRevision
+    actionNotice.value =
+      rev > 0
+        ? trOr(
+            'mh.vpn.subs.syncedNoticeRev',
+            'Subscription synced (rev {rev}).',
+            '订阅已同步最新配置（版本 {rev}）。',
+            { rev },
+          )
+        : trOr('mh.vpn.subs.syncedNotice', 'Subscription synced.', '订阅已同步最新配置。')
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -566,9 +658,13 @@ async function persistProfiles(nextActiveId: string, nextProfiles: VpnCustomSubs
   actionNotice.value = null
   try {
     await vpnStore.saveCustomSubscriptions(props.tenantId, {
-      active_profile_id: nextActiveId,
-      profiles: nextProfiles,
+      active_subscription_id: nextActiveId,
+      custom_subscriptions: nextProfiles,
+      ...(vpnStore.subscriptionProfilesRevision > 0
+        ? { expected_revision: vpnStore.subscriptionProfilesRevision }
+        : {}),
     })
+    emit('synced')
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err)
   }
@@ -636,14 +732,8 @@ async function toggleCustomEnabled(profileId: string) {
   await persistProfiles(nextActive, nextProfiles)
 }
 
-async function refreshCustomProfile(profileId: string) {
-  const nextProfiles = vpnStore.customSubscriptions.map((p) =>
-    p.id === profileId ? { ...p, updated_at_ms: Date.now() } : p,
-  )
-  await persistProfiles(vpnStore.activeSubscriptionProfileId || 'auto', nextProfiles)
-  if (!actionError.value) {
-    actionNotice.value = trOr('mh.vpn.subs.refreshedNotice', 'External subscription refreshed.', '外部订阅已刷新。')
-  }
+async function refreshCustomProfile(_profileId: string) {
+  await syncNow()
 }
 
 async function removeCustomProfile(profileId: string) {

@@ -23,9 +23,10 @@ use tokio::sync::{Notify, watch};
 use tunnel_core::localapi::{
     ConnectionType, ConsentRequest, DaemonMode, EventAdmission, EventRevisions,
     EventSubscribeError, EventSubscription, ExternalPasswordState, FlowInfo, LocalApiState,
-    LocalVpnApplyReq, LocalVpnStatus, NodeStatus, OverlayView, PeerInfo, PublicIngressExposeParams,
-    PublicIngressExposedInfo, Response, Secret, ServiceEndpointStatus, ServiceTargetWire,
-    ServiceView, WhyCheckState, WhyDiagCheck, WhyDiagReport, WhyMode,
+    LocalVpnApplyReq, LocalVpnStatus, LocalVpnSubscriptionsView, LocalVpnWebUiReq, NodeStatus,
+    OverlayView, PeerInfo, PublicIngressExposeParams, PublicIngressExposedInfo, Response, Secret,
+    ServiceEndpointStatus, ServiceTargetWire, ServiceView, WhyCheckState, WhyDiagCheck,
+    WhyDiagReport, WhyMode,
 };
 
 /// How often the RTT prober ICMP-pings each carrier-reachable peer (P3b-3).
@@ -5806,6 +5807,130 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    async fn vpn_subscriptions_list(&self) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                active_subscription_id: "auto".into(),
+                applied_profile_name: "MeshHarbor VPN".into(),
+                ..Default::default()
+            }));
+        };
+        Response::VpnSubscriptions(Box::new(vpn.local_subscriptions_list().await))
+    }
+
+    async fn vpn_subscription_sync(&self, profile_id: Option<&str>) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_subscription_sync(profile_id).await {
+            Ok(view) => {
+                self.bump_vpn();
+                Response::VpnSubscriptions(Box::new(view))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_subscription_select(&self, profile_id: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_subscription_select(profile_id).await {
+            Ok(view) => {
+                self.bump_vpn();
+                Response::VpnSubscriptions(Box::new(view))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_subscription_upsert(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        url: &str,
+        enabled: bool,
+        update_interval_hours: u32,
+    ) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn
+            .local_subscription_upsert(id, name, url, enabled, update_interval_hours)
+            .await
+        {
+            Ok(view) => {
+                self.bump_vpn();
+                Response::VpnSubscriptions(Box::new(view))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_subscription_remove(&self, profile_id: &str) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_subscription_remove(profile_id).await {
+            Ok(view) => {
+                self.bump_vpn();
+                Response::VpnSubscriptions(Box::new(view))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    async fn vpn_web_ui_configure(&self, req: LocalVpnWebUiReq) -> Response {
+        if self.is_receive_only() {
+            return tunnel_core::localapi::receive_only_refused();
+        }
+        let Some(vpn) = self.vpn.as_ref() else {
+            return Response::Error {
+                message: "MeshHarbor VPN runtime is not available on this daemon".into(),
+            };
+        };
+        match vpn.local_web_ui_configure(req).await {
+            Ok(status) => {
+                self.bump_vpn();
+                Response::VpnStatus(Box::new(status))
+            }
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
         if self.is_macos_delegated_mode() {
             return Err(EventSubscribeError::Unsupported(
@@ -6416,6 +6541,19 @@ fn vpn_semantic_hash(st: &LocalVpnStatus) -> u64 {
     st.core_version.hash(&mut h);
     st.core_installed.hash(&mut h);
     st.tls_fallback_enabled.hash(&mut h);
+    st.active_subscription_id.hash(&mut h);
+    st.active_profile_name.hash(&mut h);
+    st.subscription_node_count.hash(&mut h);
+    st.subscription_revision.hash(&mut h);
+    st.subscription_last_error.hash(&mut h);
+    if let Some(ui) = st.subscription_userinfo {
+        ui.total.hash(&mut h);
+        ui.expire.hash(&mut h);
+    }
+    st.web_ui_enabled.hash(&mut h);
+    st.web_ui_listen.hash(&mut h);
+    st.web_ui_urls.hash(&mut h);
+    st.web_ui_auth_required.hash(&mut h);
     st.active_paths.len().hash(&mut h);
     for p in &st.active_paths {
         p.group.hash(&mut h);

@@ -114,10 +114,23 @@
                 }}
               </div>
             </div>
-            <v-chip size="x-small" variant="tonal" class="mh-tabular">
-              {{ enabledCellCount }} / {{ matrixDraft.lines.length * matrixDraft.exits.length }}
-              {{ trOr('mh.vpn.matrix.cellsEnabled', 'active cells', '个已启用单元') }}
-            </v-chip>
+            <div class="d-flex align-center flex-wrap ga-2">
+              <v-chip
+                v-if="fabricStatusMeta"
+                size="x-small"
+                variant="tonal"
+                :color="fabricStatusMeta.color"
+                :title="fabricStatusMeta.tooltip"
+                class="mh-tabular"
+                data-testid="vpn-matrix-fabric-status"
+              >
+                {{ fabricStatusMeta.label }}
+              </v-chip>
+              <v-chip size="x-small" variant="tonal" class="mh-tabular">
+                {{ enabledCellCount }} / {{ matrixDraft.lines.length * matrixDraft.exits.length }}
+                {{ trOr('mh.vpn.matrix.cellsEnabled', 'active cells', '个已启用单元') }}
+              </v-chip>
+            </div>
           </div>
 
           <v-alert
@@ -367,14 +380,14 @@
               />
             </v-col>
 
-            <!-- Protocols (SS2022 / VLESS-Reality-Vision styled switches) -->
+            <!-- Protocols (SS2022 / VLESS-Reality styled switches; preserves any legacy protocol on existing cells) -->
             <v-col cols="12" class="mt-2">
               <div class="vpn-field-label mb-1">
                 {{ trOr('mh.vpn.matrix.protocols', 'Client Access Protocols', '接入协议') }}
               </div>
               <div class="d-flex align-center flex-wrap ga-3">
                 <div
-                  v-for="proto in VPN_MATRIX_PROTOCOLS"
+                  v-for="proto in inspectorProtocolChoices"
                   :key="proto.id"
                   class="vpn-proto-switch-tile"
                 >
@@ -1306,7 +1319,7 @@ function ensureCell(line: VpnLine, exitItem: VpnExit): VpnCell {
     exit_id: exitItem.id,
     traffic_class: 'interactive',
     multiplier_ppm: line.default_multiplier_ppm || 1_000_000,
-    protocols: ['ss2022', 'vless_reality_vision'],
+    protocols: ['ss2022', 'vless-reality'],
     public_port: null,
     enabled: false,
   }
@@ -1380,9 +1393,67 @@ function toggleInspectedProtocol(protoId: string) {
 const enabledCellsList = computed(() => matrixDraft.cells.filter((c) => c.enabled))
 const enabledCellCount = computed(() => enabledCellsList.value.length)
 
+const inspectorProtocolChoices = computed(() => {
+  const choices: { id: string; label: string }[] = VPN_MATRIX_PROTOCOLS.map((p) => ({
+    id: p.id,
+    label: p.label,
+  }))
+  const known = new Set(choices.map((c) => c.id))
+  for (const proto of inspectedCell.value?.protocols ?? []) {
+    if (!known.has(proto)) {
+      choices.push({ id: proto, label: protocolShortLabel(proto) })
+      known.add(proto)
+    }
+  }
+  return choices
+})
+
+const fabricStatusMeta = computed<{ color: string; label: string; tooltip: string } | null>(() => {
+  const fs = vpnStore.adminMatrix.fabric_status
+  if (!fs) return null
+  if (!fs.configured) {
+    return {
+      color: 'default',
+      label: trOr(
+        'mh.vpn.matrix.fabricUnconfigured',
+        'HarborFabric: Not Configured',
+        'HarborFabric：未配置控制器',
+      ),
+      tooltip: trOr(
+        'mh.vpn.matrix.fabricUnconfiguredTip',
+        'Set HARBOR_FABRIC_CONTROLLER_URL to auto-reconcile Entry -> Exit edges.',
+        '配置 HARBOR_FABRIC_CONTROLLER_URL 后将自动同步入口到落地转发链路。',
+      ),
+    }
+  }
+  if (fs.last_error) {
+    return {
+      color: 'error',
+      label: trOr(
+        'mh.vpn.matrix.fabricError',
+        'HarborFabric: Reconcile Error ({converged}/{edges})',
+        'HarborFabric：同步异常 ({converged}/{edges})',
+        { converged: fs.converged_paths, edges: fs.edges_count },
+      ),
+      tooltip: fs.last_error,
+    }
+  }
+  return {
+    color: fs.converged_paths >= fs.edges_count ? 'success' : 'warning',
+    label: trOr(
+      'mh.vpn.matrix.fabricConverged',
+      'HarborFabric: rev {rev} · {converged}/{edges} paths',
+      'HarborFabric：版本 {rev} · {converged}/{edges} 链路收敛',
+      { rev: fs.applied_revision, converged: fs.converged_paths, edges: fs.edges_count },
+    ),
+    tooltip: `${fs.business_id} · rev ${fs.applied_revision}`,
+  }
+})
+
 function protocolShortLabel(proto: string): string {
   const key = proto.toLowerCase()
-  if (key === 'vless_reality_vision') return 'VLESS-Vision'
+  if (key === 'vless-reality' || key === 'vless_reality') return 'VLESS-Reality'
+  if (key === 'vless-reality-vision' || key === 'vless_reality_vision') return 'VLESS-Vision'
   if (key === 'ss2022') return 'SS2022'
   return proto
 }

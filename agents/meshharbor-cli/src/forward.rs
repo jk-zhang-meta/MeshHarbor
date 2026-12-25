@@ -413,7 +413,7 @@ async fn establish_one_carrier(
         Establishment::Established(carrier) => Ok(*carrier),
         Establishment::QuicSetupFailed => {
             if transport == TransportPref::Auto {
-                warn!("QUIC transport setup failed; re-opening session forcing webrtc-dc-v1");
+                warn!("QUIC transport setup failed; re-opening session over WebRTC data channel");
                 match establish_carrier(
                     cfg,
                     agent_id,
@@ -426,7 +426,7 @@ async fn establish_one_carrier(
                 {
                     Establishment::Established(carrier) => Ok(*carrier),
                     Establishment::QuicSetupFailed => {
-                        bail!("webrtc-dc-v1 fallback unexpectedly reported QUIC-setup-failed")
+                        bail!("WebRTC data-channel fallback unexpectedly reported QUIC-setup-failed")
                     }
                 }
             } else {

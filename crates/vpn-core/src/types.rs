@@ -1114,6 +1114,7 @@ impl AmortizedIdleState {
     }
 }
 
+#[cfg_attr(not(feature = "ingress-servers"), allow(dead_code))]
 pub(crate) struct SupervisedUdpEntry<Msg> {
     pub(crate) generation: u64,
     pub(crate) tx: tokio::sync::mpsc::Sender<Msg>,
@@ -1123,6 +1124,7 @@ pub(crate) struct SupervisedUdpEntry<Msg> {
 /// Drop guard held by a supervised UDP worker task. On any exit path (normal idle expiry,
 /// error, cancellation, or panic), returns `(key, generation, permit)` to the single-owner
 /// supervisor so the semaphore permit is released ONLY after generation-checked map cleanup.
+#[cfg_attr(not(feature = "ingress-servers"), allow(dead_code))]
 pub(crate) struct SupervisedUdpGuard<K: Eq + std::hash::Hash + Send + 'static> {
     key: Option<K>,
     generation: u64,
@@ -1148,6 +1150,7 @@ impl<K: Eq + std::hash::Hash + Send + 'static> Drop for SupervisedUdpGuard<K> {
 ///   preventing stale completions from deleting a replacement flow for the same key.
 /// - Because permits stay attached to in-flight completion messages until drained,
 ///   both `flows.len()` and queued completion messages are strictly bounded by `flow_sem`.
+#[cfg_attr(not(feature = "ingress-servers"), allow(dead_code))]
 pub(crate) struct SupervisedUdpFlowTable<K: Eq + std::hash::Hash + Clone + Send + 'static, Msg> {
     flows: std::collections::HashMap<K, SupervisedUdpEntry<Msg>>,
     next_gen: u64,
@@ -1156,6 +1159,7 @@ pub(crate) struct SupervisedUdpFlowTable<K: Eq + std::hash::Hash + Clone + Send 
     done_rx: tokio::sync::mpsc::UnboundedReceiver<(K, u64, tokio::sync::OwnedSemaphorePermit)>,
 }
 
+#[cfg_attr(not(feature = "ingress-servers"), allow(dead_code))]
 impl<K: Eq + std::hash::Hash + Clone + Send + 'static, Msg> SupervisedUdpFlowTable<K, Msg> {
     pub(crate) fn new(flow_sem: Arc<tokio::sync::Semaphore>) -> Self {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();

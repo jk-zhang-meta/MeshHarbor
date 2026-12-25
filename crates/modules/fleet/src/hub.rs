@@ -772,6 +772,10 @@ pub struct HubInner {
         ),
     >,
 
+    /// Durable SSH — callers parked on a `rc:ssh.mgmt_resp` Web UI session
+    /// management reply, keyed by `request_id`. Same-pod only.
+    ssh_mgmt_waiters: DashMap<String, (ObjectId, oneshot::Sender<serde_json::Value>)>,
+
     /// Unified Smart Mesh VPN — post-construction channel registered by
     /// `meshharbor-mod-network` to apply cross-pod Redis `ctrl` `"vpn_sync"` events.
     vpn_sync_tx: std::sync::OnceLock<mpsc::Sender<serde_json::Value>>,
@@ -1052,6 +1056,7 @@ impl Hub {
                 exec_results_cache: DashMap::new(),
                 account_waiters: DashMap::new(),
                 vpn_probe_waiters: DashMap::new(),
+                ssh_mgmt_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
@@ -2225,6 +2230,16 @@ impl Hub {
             .collect();
         for req_id in dead_probes {
             let _ = self.inner.vpn_probe_waiters.remove(&req_id);
+        }
+
+        let dead_ssh_mgmt: Vec<String> = self
+            .inner
+            .ssh_mgmt_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_ssh_mgmt {
+            let _ = self.inner.ssh_mgmt_waiters.remove(&req_id);
         }
     }
 
@@ -5600,6 +5615,73 @@ impl Hub {
     ) -> bool {
         match self.inner.vpn_probe_waiters.remove(request_id) {
             Some((_, (_, tx))) => tx.send(answer).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Durable SSH — run a bounded correlated Web UI session management RPC
+    /// (`rc:ssh.mgmt_req` → `rc:ssh.mgmt_resp`) against an `ssh-resume`-capable
+    /// agent connected to this pod.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ssh_mgmt_on_agent(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        op: String,
+        principal: Option<String>,
+        session_ref: Option<String>,
+        force: bool,
+        include_exited: bool,
+    ) -> Result<serde_json::Value> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            if !entry.supports_ssh_resume {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .ssh_mgmt_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct Unpark<'a>(&'a Hub, String);
+        impl Drop for Unpark<'_> {
+            fn drop(&mut self) {
+                self.0.inner.ssh_mgmt_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = Unpark(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::SshMgmtRequest {
+                request_id,
+                op,
+                principal,
+                session_ref,
+                force,
+                include_exited,
+            },
+        )?;
+        let deadline = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(deadline, rx).await {
+            Ok(Ok(payload)) => Ok(payload),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver a `rc:ssh.mgmt_resp` frame to the parked HTTP caller.
+    /// Returns `false` if no waiter is registered (late or duplicate reply).
+    pub fn deliver_ssh_mgmt_response(&self, request_id: &str, payload: serde_json::Value) -> bool {
+        match self.inner.ssh_mgmt_waiters.remove(request_id) {
+            Some((_, (_, tx))) => tx.send(payload).is_ok(),
             None => false,
         }
     }
@@ -13528,5 +13610,93 @@ mod ice_zone_gate_tests {
         let answer = probe_task.await.unwrap().unwrap();
         assert_eq!(answer.results.len(), 1);
         assert_eq!(answer.results[0].rtt_ms, Some(27));
+    }
+
+    #[tokio::test]
+    async fn ssh_mgmt_on_agent_round_trip_and_capability_gate() {
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let other_tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let legacy_agent = ObjectId::new();
+        let resume_agent = ObjectId::new();
+
+        let (_ltx, _lc, _lrx) =
+            hub.register_agent(legacy_agent, tenant, owner, OsKind::Linux, 1, false, false);
+        assert!(matches!(
+            hub.ssh_mgmt_on_agent(
+                legacy_agent,
+                tenant,
+                "list".into(),
+                None,
+                None,
+                false,
+                true,
+            )
+            .await,
+            Err(Error::ExecUnsupported(_))
+        ));
+
+        let (_rtx, _rc, mut rrx) =
+            hub.register_agent(resume_agent, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.inner
+            .agents
+            .get_mut(&resume_agent)
+            .unwrap()
+            .supports_ssh_resume = true;
+
+        assert!(matches!(
+            hub.ssh_mgmt_on_agent(
+                resume_agent,
+                other_tenant,
+                "list".into(),
+                None,
+                None,
+                false,
+                true,
+            )
+            .await,
+            Err(Error::AgentOffline(_))
+        ));
+
+        let hub_bg = hub.clone();
+        let call = tokio::spawn(async move {
+            hub_bg
+                .ssh_mgmt_on_agent(
+                    resume_agent,
+                    tenant,
+                    "list".into(),
+                    Some("alice".into()),
+                    None,
+                    false,
+                    true,
+                )
+                .await
+        });
+        let req_id = match rrx.recv().await {
+            Some(ServerMsg::SshMgmtRequest {
+                request_id,
+                op,
+                principal,
+                session_ref,
+                force,
+                include_exited,
+            }) => {
+                assert_eq!(op, "list");
+                assert_eq!(principal.as_deref(), Some("alice"));
+                assert_eq!(session_ref, None);
+                assert!(!force);
+                assert!(include_exited);
+                request_id
+            }
+            other => panic!("expected SshMgmtRequest, got {other:?}"),
+        };
+        assert!(hub.deliver_ssh_mgmt_response(
+            &req_id,
+            serde_json::json!({ "ok": true, "sessions": [], "warnings": [] }),
+        ));
+        let resp = call.await.unwrap().unwrap();
+        assert_eq!(resp["ok"], true);
     }
 }

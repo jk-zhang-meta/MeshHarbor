@@ -550,6 +550,9 @@ pub enum WarningCode {
     SessionExpiringSoon,
     ClientCrossDeviceDetached,
     ClientCrossDeviceStale,
+    HostRefreshFailed,
+    #[serde(other)]
+    Other,
 }
 
 /// Structured session warning surfaced on `Opened`, `ListSessions`, detach, and periodic ticks.

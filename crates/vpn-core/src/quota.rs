@@ -308,6 +308,9 @@ struct UserQuotaState {
     /// `0` = unlimited.
     max_concurrent_flows: AtomicU32,
     active_flows: AtomicU32,
+    /// Number of currently-active excess flows selected to be evicted after
+    /// `max_concurrent_flows` is lowered below `active_flows`.
+    flow_evict_budget: AtomicU32,
     tx_delta_bytes: AtomicU64,
     rx_delta_bytes: AtomicU64,
     devices: Mutex<HashMap<IpAddr, DeviceIpEntry>>,
@@ -328,6 +331,7 @@ impl UserQuotaState {
             device_limit: AtomicU32::new(0),
             max_concurrent_flows: AtomicU32::new(0),
             active_flows: AtomicU32::new(0),
+            flow_evict_budget: AtomicU32::new(0),
             tx_delta_bytes: AtomicU64::new(0),
             rx_delta_bytes: AtomicU64::new(0),
             devices: Mutex::new(HashMap::new()),
@@ -346,8 +350,17 @@ impl UserQuotaState {
         );
         self.device_limit
             .store(limits.device_limit.unwrap_or(0), Ordering::Release);
+        let new_max_flows = limits.max_concurrent_flows.unwrap_or(0);
         self.max_concurrent_flows
-            .store(limits.max_concurrent_flows.unwrap_or(0), Ordering::Release);
+            .store(new_max_flows, Ordering::Release);
+        let excess = if new_max_flows > 0 {
+            self.active_flows
+                .load(Ordering::Acquire)
+                .saturating_sub(new_max_flows)
+        } else {
+            0
+        };
+        self.flow_evict_budget.store(excess, Ordering::Release);
 
         self.quota_gen.fetch_add(1, Ordering::AcqRel);
         match limits.remaining_quota_bytes {
@@ -365,6 +378,25 @@ impl UserQuotaState {
             }
         }
         self.quota_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn has_excess_flows(&self) -> bool {
+        let max_flows = self.max_concurrent_flows.load(Ordering::Acquire);
+        max_flows > 0
+            && self.active_flows.load(Ordering::Acquire) > max_flows
+            && self.flow_evict_budget.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    fn try_claim_excess_flow_eviction(&self) -> bool {
+        let max_flows = self.max_concurrent_flows.load(Ordering::Acquire);
+        if max_flows == 0 || self.active_flows.load(Ordering::Acquire) <= max_flows {
+            return false;
+        }
+        self.flow_evict_budget
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+            .is_ok()
     }
 
     #[inline]
@@ -871,7 +903,17 @@ impl fmt::Debug for ActiveFlowPermit {
 
 impl Drop for ActiveFlowPermit {
     fn drop(&mut self) {
-        self.state.active_flows.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.state.active_flows.fetch_sub(1, Ordering::AcqRel);
+        let new_active = prev.saturating_sub(1);
+        let max_flows = self.state.max_concurrent_flows.load(Ordering::Acquire);
+        let max_remaining_excess = if max_flows > 0 {
+            new_active.saturating_sub(max_flows)
+        } else {
+            0
+        };
+        self.state
+            .flow_evict_budget
+            .fetch_min(max_remaining_excess, Ordering::AcqRel);
         if let Some(ip) = self.client_ip {
             self.state.release_device_slot(ip);
         }
@@ -966,7 +1008,23 @@ impl AccountQuotaEnforcer {
                 }
             }
         };
-        st.check_account_status(now_unix_ms()).is_err()
+        st.check_account_status(now_unix_ms()).is_err() || st.has_excess_flows()
+    }
+
+    /// Return the configured account expiry timestamp in Unix ms (`Some(ms)` when `> 0`).
+    pub fn account_expires_at_ms(&self, user_id: &str) -> Option<i64> {
+        let st = self.users.read().get(user_id).cloned()?;
+        let exp = st.account_expires_at_ms.load(Ordering::Acquire);
+        (exp > 0).then_some(exp)
+    }
+
+    /// Atomically claim one excess-flow eviction slot for `user_id` when a live policy
+    /// update lowered `max_concurrent_flows` below currently-active flows.
+    pub fn try_claim_excess_flow_eviction(&self, user_id: &str) -> bool {
+        let Some(st) = self.users.read().get(user_id).cloned() else {
+            return false;
+        };
+        st.try_claim_excess_flow_eviction()
     }
 
     /// Fast account-level check (suspended, quota exceeded, or account expired).

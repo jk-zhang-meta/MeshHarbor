@@ -9,12 +9,16 @@
 
 pub mod fabric_client;
 #[cfg(feature = "vpn-client")]
+pub mod local_web_ui;
+#[cfg(feature = "vpn-client")]
 pub mod mihomo_api;
 #[cfg(feature = "vpn-client")]
 pub mod mihomo_config;
 #[cfg(feature = "vpn-client")]
 pub mod mihomo_core;
 pub mod openwrt_mix;
+#[cfg(feature = "vpn-client")]
+pub mod subscriptions;
 pub mod sys_proxy;
 #[cfg(all(feature = "vpn-client", not(feature = "router")))]
 pub mod xray_sidecar;
@@ -28,7 +32,8 @@ use meshharbor_remote_control::models::{
 use meshharbor_remote_control::signaling::ClientMsg;
 use tokio::sync::watch;
 use tunnel_core::localapi::{
-    LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, OverlayView,
+    LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, LocalVpnSubscriptionsView,
+    LocalVpnWebUiReq, OverlayView,
 };
 
 use crate::config::{AgentConfig, WriteLock};
@@ -129,10 +134,15 @@ mod runtime {
     #[cfg(all(feature = "vpn-ingress", feature = "overlay-netstack"))]
     use meshharbor_vpn_core::ingress::flow_server::serve_mhvf_stream;
 
+    #[cfg(feature = "vpn-ingress")]
     const DEFAULT_REALITY_PORT: u16 = 14443;
+    #[cfg(feature = "vpn-ingress")]
     const DEFAULT_HY2_PORT: u16 = 18444;
+    #[cfg(feature = "vpn-ingress")]
     const DEFAULT_SS2022_PORT: u16 = 18388;
+    #[cfg(feature = "vpn-ingress")]
     const DEFAULT_REALITY_DEST_SNI: &str = "www.cloudflare.com";
+    #[cfg(feature = "vpn-ingress")]
     const DEFAULT_REALITY_FALLBACK: &str = "1.1.1.1:443";
 
     #[cfg(feature = "overlay-netstack")]
@@ -1321,6 +1331,10 @@ mod runtime {
         shutting_down: std::sync::atomic::AtomicBool,
         mihomo_recovery: Arc<std::sync::Mutex<MihomoRecoveryState>>,
         netwatch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        sub_sync_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        subscriptions: tokio::sync::Mutex<subscriptions::SubscriptionResolver>,
+        web_ui_cfg: tokio::sync::Mutex<local_web_ui::LocalWebUiConfig>,
+        web_ui_server: tokio::sync::Mutex<Option<local_web_ui::LocalWebUiServerHandle>>,
         server_url: String,
         agent_token: String,
         server_host: Option<String>,
@@ -1431,6 +1445,18 @@ mod runtime {
                 .as_ref()
                 .and_then(|(p, _)| p.parent().map(|dir| dir.join("vpn-templates")));
             let vpn_data_dir = resolve_vpn_data_dir(config_persist.as_ref());
+            let tenant_key = if !cfg.tenant_id.trim().is_empty() {
+                cfg.tenant_id.trim().to_string()
+            } else {
+                cfg.org_runtime_key()
+            };
+            let subscriptions_resolver = subscriptions::SubscriptionResolver::new(
+                server_url.clone(),
+                agent_token.clone(),
+                &tenant_key,
+                vpn_data_dir.join("vpn-subscriptions"),
+            );
+            let web_ui_cfg = local_web_ui::LocalWebUiConfig::load_or_default(&vpn_data_dir);
             let cached_core = mihomo_core::inspect_cached_core(&vpn_data_dir);
             let (init_engine, init_version, init_installed) = match cached_core {
                 Some(c) => (
@@ -1454,6 +1480,10 @@ mod runtime {
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
                 netwatch_task: std::sync::Mutex::new(None),
+                sub_sync_task: std::sync::Mutex::new(None),
+                subscriptions: tokio::sync::Mutex::new(subscriptions_resolver),
+                web_ui_cfg: tokio::sync::Mutex::new(web_ui_cfg),
+                web_ui_server: tokio::sync::Mutex::new(None),
                 server_url,
                 agent_token,
                 server_host,
@@ -1553,10 +1583,80 @@ mod runtime {
                 .wrapping_add(1);
             let mut g = self.ws_sink.write().unwrap_or_else(|e| e.into_inner());
             *g = Some((sink_gen, tx));
+            drop(g);
+            // Trigger non-blocking subscription sync on signaling connect / reconnect.
+            if !self.server_url.is_empty()
+                && !self.agent_token.is_empty()
+                && !self.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(mgr) = self.self_weak.upgrade()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                rt.spawn(async move {
+                    mgr.background_sync_subscriptions_and_reconcile("ws_reconnect")
+                        .await;
+                });
+            }
             VpnWsSinkGuard {
                 slot: Arc::clone(&self.ws_sink),
                 sink_gen,
             }
+        }
+
+        /// Whether the primary central management WebSocket is currently attached.
+        pub fn is_central_ws_connected(&self) -> bool {
+            self.ws_sink
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        }
+
+        /// Reconcile the embedded local LAN Web Management Panel listener according to
+        /// persisted config + router/desktop default policy (never disturbs active VPN tunnels!).
+        async fn reconcile_local_web_ui(&self) -> Result<()> {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            let gw_mode = self.state.lock().await.cfg.gateway_mode.clone();
+            let is_router_host = cfg!(feature = "router") || openwrt_mix::is_openwrt_host();
+            let env_override = std::env::var(local_web_ui::ENV_VPN_WEB_UI).ok();
+            let (pol, secret) = {
+                let cfg = self.web_ui_cfg.lock().await;
+                let p = local_web_ui::resolve_effective_web_ui_policy(
+                    &cfg,
+                    &gw_mode,
+                    is_router_host,
+                    env_override.as_deref(),
+                );
+                (p, cfg.web_ui_secret.clone())
+            };
+
+            let mut srv_guard = self.web_ui_server.lock().await;
+            if !pol.enabled {
+                if let Some(old) = srv_guard.take() {
+                    old.stop().await;
+                }
+                return Ok(());
+            }
+
+            if let Some(ref existing) = *srv_guard
+                && existing.configured_port == pol.port
+                && existing.allow_lan == pol.allow_lan
+            {
+                existing.update_secret(secret);
+                return Ok(());
+            }
+
+            if let Some(old) = srv_guard.take() {
+                old.stop().await;
+            }
+            let Some(mgr) = self.self_weak.upgrade() else {
+                return Ok(());
+            };
+            let handle =
+                local_web_ui::start_local_web_ui_server(mgr, pol.port, pol.allow_lan, secret)
+                    .await?;
+            *srv_guard = Some(handle);
+            Ok(())
         }
 
         /// Re-enqueue `VpnUsageReport` records if the control WS write failed after channel send.
@@ -1576,6 +1676,16 @@ mod runtime {
         /// AND an explicit non-`"off"` gateway mode is configured.
         pub async fn bootstrap_from_config(&self) {
             self.ensure_netwatch_roam_listener();
+            self.ensure_subscription_refresh_loop();
+            if let Err(e) = self.reconcile_local_web_ui().await {
+                tracing::warn!(%e, "vpn: bootstrap local Web UI reconciliation failed");
+            }
+            if !self.server_url.is_empty() && !self.agent_token.is_empty() {
+                let mut sub = self.subscriptions.lock().await;
+                if let Err(e) = sub.sync(None).await {
+                    tracing::debug!(%e, "vpn: startup subscription sync failed; using offline cache if available");
+                }
+            }
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let should_start = {
                 let st = self.state.lock().await;
@@ -1590,6 +1700,84 @@ mod runtime {
                 .wrapping_add(1);
             if let Err(e) = self.reconcile_gateway_locked(epoch).await {
                 tracing::warn!(%e, "vpn: bootstrap gateway reconciliation failed");
+            }
+        }
+
+        fn ensure_subscription_refresh_loop(&self) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if self.server_url.is_empty() || self.agent_token.is_empty() {
+                return;
+            }
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let mut slot = self
+                .sub_sync_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return;
+            }
+            let weak = self.self_weak.clone();
+            *slot = Some(rt.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // First tick fires immediately; skip it because bootstrap/reconnect handle startup.
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(mgr) = weak.upgrade() else {
+                        break;
+                    };
+                    if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let due = mgr
+                        .subscriptions
+                        .lock()
+                        .await
+                        .needs_periodic_refresh(subscriptions::now_unix_ms());
+                    if due {
+                        mgr.background_sync_subscriptions_and_reconcile("periodic")
+                            .await;
+                    }
+                }
+            }));
+        }
+
+        async fn background_sync_subscriptions_and_reconcile(&self, trigger: &str) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let changed = {
+                let mut sub = self.subscriptions.lock().await;
+                match sub.sync(None).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::debug!(trigger, %e, "vpn: background subscription sync failed");
+                        false
+                    }
+                }
+            };
+            if !changed || self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let should_reconcile = {
+                let st = self.state.lock().await;
+                st.cfg.enabled && st.cfg.gateway_mode != "off"
+            };
+            if !should_reconcile {
+                return;
+            }
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            if let Err(e) = self.reconcile_gateway_locked(epoch).await {
+                tracing::warn!(trigger, %e, "vpn: gateway reconcile after subscription sync failed");
             }
         }
 
@@ -1671,6 +1859,17 @@ mod runtime {
                 .take()
             {
                 task.abort();
+            }
+            if let Some(task) = self
+                .sub_sync_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                task.abort();
+            }
+            if let Some(web_ui) = self.web_ui_server.lock().await.take() {
+                web_ui.stop().await;
             }
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
@@ -2134,8 +2333,25 @@ mod runtime {
         /// Handle `ServerMsg::VpnTopology`: convert wire payload to `VpnTopologySnapshot`,
         /// download/refresh the server-hosted template when ETag changed, and compile/hot-apply.
         pub async fn handle_topology(&self, payload: VpnTopologyPayload) -> Result<()> {
-            let _reconcile_guard = self.reconcile_lock.lock().await;
-            self.handle_topology_inner_locked(payload, true).await
+            let res = {
+                let _reconcile_guard = self.reconcile_lock.lock().await;
+                self.handle_topology_inner_locked(payload, true).await
+            };
+            // Server notifies connected agents via topology sync whenever Web/other clients
+            // update subscriptions; trigger a non-blocking subscription refresh!
+            if res.is_ok()
+                && !self.server_url.is_empty()
+                && !self.agent_token.is_empty()
+                && !self.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(mgr) = self.self_weak.upgrade()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                rt.spawn(async move {
+                    mgr.background_sync_subscriptions_and_reconcile("topology_sync")
+                        .await;
+                });
+            }
+            res
         }
 
         async fn handle_topology_inner_locked(
@@ -3829,19 +4045,34 @@ mod runtime {
             Ok(self.local_status().await)
         }
 
-        /// Preflight-validate the rendered Mihomo YAML (`tls-fallback` single-profile invariant
-        /// + `mihomo -t` when core binary is installed) and OpenWrt `nftables` rules (`nft -c -f`).
-        pub async fn preflight_validate_gateway_config(&self) -> Result<RouterPreflightReport> {
-            let (cfg_snap, topo_opt, cached_tpl) = {
-                let st = self.state.lock().await;
-                let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
-                (st.cfg.clone(), st.topology.clone(), tpl)
+        /// Shared Mihomo candidate compilation helper used by BOTH
+        /// `preflight_validate_gateway_config()` and `try_reconcile_mihomo_locked()`.
+        ///
+        /// Enforces: subscription denial fail-closed check -> `sanitize_tls_fallback()` ->
+        /// `verify_tls_fallback_invariant()` -> mandatory safety bypasses & terminal `MATCH`.
+        async fn compile_mihomo_candidate_for_state(
+            &self,
+            cfg_snap: &GatewayRuntimeConfig,
+            topo_opt: Option<&VpnTopologySnapshot>,
+            cached_tpl: Option<&VpnTemplatePayload>,
+            bridge_port: u16,
+            bridge_secret: &str,
+            ctrl_port: u16,
+            ctrl_secret: &str,
+        ) -> Result<(mihomo_config::MihomoRenderedConfig, bool)> {
+            let sub_res = self
+                .subscriptions
+                .lock()
+                .await
+                .active_resolution(subscriptions::now_unix_ms());
+            let active_sub = match sub_res {
+                subscriptions::ActiveSubscriptionResolution::Profile(p) => Some(p),
+                subscriptions::ActiveSubscriptionResolution::Denied { profile_id, reason } => {
+                    bail!("active subscription `{profile_id}` is unavailable: {reason}");
+                }
+                subscriptions::ActiveSubscriptionResolution::None => None,
             };
-
-            let preset_trim = cfg_snap.template_preset.trim();
-            let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
-                || preset_trim.eq_ignore_ascii_case("minimal")
-                || preset_trim.eq_ignore_ascii_case("single"));
+            let has_subscription = active_sub.is_some();
 
             #[cfg(target_os = "linux")]
             let routing_mark =
@@ -3849,7 +4080,7 @@ mod runtime {
             #[cfg(not(target_os = "linux"))]
             let routing_mark: Option<u32> = None;
 
-            let rendered = mihomo_config::render_mihomo_config(&mihomo_config::MihomoConfigInput {
+            let rendered = mihomo_config::compile_candidate(&mihomo_config::MihomoConfigInput {
                 gateway_mode: &cfg_snap.gateway_mode,
                 route_mode: &cfg_snap.route_mode,
                 listen_port: cfg_snap.listen_port,
@@ -3863,73 +4094,101 @@ mod runtime {
                 adblock_enabled: cfg_snap.adblock_enabled,
                 template_preset: &cfg_snap.template_preset,
                 custom_rules: &cfg_snap.custom_rules,
-                topology: topo_opt.as_ref(),
-                template: cached_tpl.as_ref(),
-                bridge_port: 1,
-                bridge_secret: "preflight-dummy",
-                ctrl_port: 1,
-                ctrl_secret: "preflight-dummy",
+                topology: topo_opt,
+                subscription_profile: active_sub.as_ref(),
+                template: cached_tpl,
+                bridge_port,
+                bridge_secret,
+                ctrl_port,
+                ctrl_secret,
                 extra_exclude_ips: &[],
-            });
+            })
+            .map_err(|inv_err| anyhow!("rendered Mihomo config failed preflight invariant: {inv_err}"))?;
+
+            Ok((rendered, has_subscription))
+        }
+
+        /// Preflight-validate the rendered Mihomo YAML (`tls-fallback` single-profile invariant
+        /// + `mihomo -t` when core binary is installed) and OpenWrt `nftables` rules (`nft -c -f`).
+        pub async fn preflight_validate_gateway_config(&self) -> Result<RouterPreflightReport> {
+            let (cfg_snap, topo_opt, cached_tpl) = {
+                let st = self.state.lock().await;
+                let tpl = st.cached_templates.get(&st.cfg.template_preset).cloned();
+                (st.cfg.clone(), st.topology.clone(), tpl)
+            };
 
             let mut warnings = Vec::new();
             let mut errors = Vec::new();
-            let tls_fallback_ok = match mihomo_config::preflight_validate_rendered_mihomo_yaml(
-                &rendered,
-                smart_routing_enabled,
-            ) {
-                Ok(()) => true,
+            let (rendered_opt, tls_fallback_ok) = match self
+                .compile_mihomo_candidate_for_state(
+                    &cfg_snap,
+                    topo_opt.as_ref(),
+                    cached_tpl.as_ref(),
+                    1,
+                    "preflight-dummy",
+                    1,
+                    "preflight-dummy",
+                )
+                .await
+            {
+                Ok((rendered, _)) => (Some(rendered), true),
                 Err(e) => {
-                    errors.push(e);
-                    false
+                    errors.push(e.to_string());
+                    (None, false)
                 }
             };
 
-            let mihomo_t_status = if let Some(installed) =
-                mihomo_core::inspect_cached_core(&self.vpn_data_dir)
-            {
-                let _ = std::fs::create_dir_all(&installed.home_dir);
-                let staged = installed.home_dir.join("config.preflight.yaml");
-                if let Err(e) = std::fs::write(&staged, &rendered.yaml) {
-                    let msg = format!("failed to write staged YAML: {e}");
-                    errors.push(msg.clone());
-                    format!("failed: {msg}")
-                } else {
-                    let res = mihomo_api::validate_mihomo_config(
-                        &installed.binary_path,
-                        &installed.home_dir,
-                        &staged,
-                    )
-                    .await;
-                    let _ = std::fs::remove_file(&staged);
-                    match res {
-                        Ok(()) => "passed".to_string(),
-                        Err(e) => {
-                            errors.push(e.to_string());
-                            format!("failed: {e}")
+            let mihomo_t_status = if let Some(ref rendered) = rendered_opt {
+                if let Some(installed) = mihomo_core::inspect_cached_core(&self.vpn_data_dir) {
+                    let _ = std::fs::create_dir_all(&installed.home_dir);
+                    let staged = installed.home_dir.join("config.preflight.yaml");
+                    if let Err(e) = subscriptions::write_atomic_0600(&staged, rendered.yaml.as_bytes()) {
+                        let msg = format!("failed to write staged YAML: {e}");
+                        errors.push(msg.clone());
+                        format!("failed: {msg}")
+                    } else {
+                        let res = mihomo_api::validate_mihomo_config(
+                            &installed.binary_path,
+                            &installed.home_dir,
+                            &staged,
+                        )
+                        .await;
+                        let _ = std::fs::remove_file(&staged);
+                        match res {
+                            Ok(()) => "passed".to_string(),
+                            Err(e) => {
+                                errors.push(e.to_string());
+                                format!("failed: {e}")
+                            }
                         }
                     }
+                } else {
+                    warnings.push("mihomo core binary not installed; skipped `mihomo -t`".into());
+                    "skipped (mihomo not installed)".to_string()
                 }
             } else {
-                warnings.push("mihomo core binary not installed; skipped `mihomo -t`".into());
-                "skipped (mihomo not installed)".to_string()
+                "skipped (candidate compile failed)".to_string()
             };
 
             let nft_check_status = {
                 #[cfg(target_os = "linux")]
                 {
-                    let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
-                    let stage_dir = self.vpn_data_dir.join("nft-preflight");
-                    match openwrt_mix::preflight_validate_nftables_rules(&mix_cfg, &stage_dir) {
-                        Ok(openwrt_mix::NftPreflightOutcome::Validated) => "passed".to_string(),
-                        Ok(openwrt_mix::NftPreflightOutcome::SkippedNoNftBinary) => {
-                            warnings.push("nft binary not found; skipped `nft -c -f`".into());
-                            "skipped (nft unavailable)".to_string()
+                    if cfg_snap.gateway_mode == "router_mix" {
+                        let mix_cfg = build_openwrt_mix_config(&cfg_snap, topo_opt.as_ref());
+                        let stage_dir = self.vpn_data_dir.join("nft-preflight");
+                        match openwrt_mix::preflight_validate_nftables_rules(&mix_cfg, &stage_dir) {
+                            Ok(openwrt_mix::NftPreflightOutcome::Validated) => "passed".to_string(),
+                            Ok(openwrt_mix::NftPreflightOutcome::SkippedNoNftBinary) => {
+                                warnings.push("nft binary not found; skipped `nft -c -f`".into());
+                                "skipped (nft unavailable)".to_string()
+                            }
+                            Err(e) => {
+                                errors.push(e.to_string());
+                                format!("failed: {e}")
+                            }
                         }
-                        Err(e) => {
-                            errors.push(e.to_string());
-                            format!("failed: {e}")
-                        }
+                    } else {
+                        "skipped (not router_mix mode)".to_string()
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -4597,6 +4856,26 @@ mod runtime {
                 }
             };
 
+            let sub_telemetry = self.subscriptions.lock().await.status_telemetry();
+            let (web_ui_enabled, web_ui_listen, web_ui_urls, web_ui_auth_required) = {
+                let srv = self.web_ui_server.lock().await;
+                if let Some(ref handle) = *srv {
+                    (
+                        true,
+                        Some(handle.bound_addr.to_string()),
+                        handle.urls(),
+                        handle.auth_required(),
+                    )
+                } else {
+                    let cfg = self.web_ui_cfg.lock().await;
+                    let auth_req = cfg
+                        .web_ui_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    (false, None, Vec::new(), auth_req)
+                }
+            };
+
             LocalVpnStatus {
                 running,
                 gateway_mode: st.cfg.gateway_mode.clone(),
@@ -4636,6 +4915,16 @@ mod runtime {
                 tls_fallback_enabled: st.tls_fallback_enabled,
                 live_connections,
                 rule_providers,
+                active_subscription_id: sub_telemetry.active_subscription_id,
+                active_profile_name: sub_telemetry.active_profile_name,
+                subscription_node_count: sub_telemetry.node_count,
+                subscription_userinfo: sub_telemetry.userinfo,
+                subscription_last_error: sub_telemetry.last_error,
+                subscription_revision: sub_telemetry.revision,
+                web_ui_enabled,
+                web_ui_listen,
+                web_ui_urls,
+                web_ui_auth_required,
             }
         }
 
@@ -5399,6 +5688,124 @@ mod runtime {
             Ok(self.local_status().await)
         }
 
+        // ─────────────────────── LocalAPI Subscription Handlers ─────────────────
+
+        async fn reconcile_if_running_after_subscription_change(&self) -> Result<()> {
+            let _reconcile_guard = self.reconcile_lock.lock().await;
+            let should_reconcile = {
+                let st = self.state.lock().await;
+                st.cfg.enabled && st.cfg.gateway_mode != "off"
+            };
+            if !should_reconcile {
+                return Ok(());
+            }
+            let epoch = self
+                .lifecycle_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            self.reconcile_gateway_locked(epoch).await
+        }
+
+        pub async fn local_subscriptions_list(&self) -> LocalVpnSubscriptionsView {
+            self.subscriptions.lock().await.view()
+        }
+
+        pub async fn local_subscription_sync(
+            &self,
+            profile_id: Option<&str>,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let changed = {
+                let mut sub = self.subscriptions.lock().await;
+                sub.sync(profile_id).await?
+            };
+            if changed {
+                self.reconcile_if_running_after_subscription_change().await?;
+            }
+            Ok(self.subscriptions.lock().await.view())
+        }
+
+        pub async fn local_subscription_select(
+            &self,
+            profile_id: &str,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let prev_active = self.subscriptions.lock().await.view().active_subscription_id;
+            let changed = {
+                let mut sub = self.subscriptions.lock().await;
+                sub.select_profile(profile_id).await?
+            };
+            if changed {
+                if let Err(e) = self.reconcile_if_running_after_subscription_change().await {
+                    // Roll back selection if candidate validation / activation failed!
+                    tracing::warn!(
+                        profile_id,
+                        %e,
+                        "vpn: subscription switch reconcile failed; rolling back active profile"
+                    );
+                    let mut sub = self.subscriptions.lock().await;
+                    let _ = sub.select_profile(&prev_active).await;
+                    drop(sub);
+                    let _ = self.reconcile_if_running_after_subscription_change().await;
+                    return Err(e);
+                }
+            }
+            Ok(self.subscriptions.lock().await.view())
+        }
+
+        pub async fn local_subscription_upsert(
+            &self,
+            id: Option<&str>,
+            name: &str,
+            url: &str,
+            enabled: bool,
+            update_interval_hours: u32,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let changed = {
+                let mut sub = self.subscriptions.lock().await;
+                sub.upsert_custom_subscription(id, name, url, enabled, update_interval_hours)
+                    .await?
+            };
+            if changed {
+                self.reconcile_if_running_after_subscription_change().await?;
+            }
+            Ok(self.subscriptions.lock().await.view())
+        }
+
+        pub async fn local_subscription_remove(
+            &self,
+            profile_id: &str,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let changed = {
+                let mut sub = self.subscriptions.lock().await;
+                sub.remove_custom_subscription(profile_id).await?
+            };
+            if changed {
+                self.reconcile_if_running_after_subscription_change().await?;
+            }
+            Ok(self.subscriptions.lock().await.view())
+        }
+
+        /// Configure and live-reconcile the embedded local LAN Web Management Panel
+        /// without disturbing active Mihomo / TUN / OpenWrt VPN tunnels.
+        pub async fn local_web_ui_configure(
+            &self,
+            req: LocalVpnWebUiReq,
+        ) -> Result<LocalVpnStatus> {
+            let prev = {
+                let mut cfg = self.web_ui_cfg.lock().await;
+                let snap = cfg.clone();
+                cfg.apply_patch(&req)?;
+                snap
+            };
+            if let Err(e) = self.reconcile_local_web_ui().await {
+                *self.web_ui_cfg.lock().await = prev;
+                let _ = self.reconcile_local_web_ui().await;
+                return Err(e);
+            }
+            let cfg_snap = self.web_ui_cfg.lock().await.clone();
+            cfg_snap.save_atomic_0600(&self.vpn_data_dir)?;
+            Ok(self.local_status().await)
+        }
+
         // ─────────────────────── Server Template Cache ─────────────────────────
 
         fn server_scope_hash(&self) -> String {
@@ -5557,6 +5964,11 @@ mod runtime {
                     .cloned();
                 (st.cfg.clone(), st.topology.clone(), tpl, exp_sha)
             };
+
+            // Reconcile local LAN Web panel policy (e.g. auto-ON when switching to router_mix).
+            if let Err(e) = self.reconcile_local_web_ui().await {
+                tracing::warn!(%e, "vpn: local Web UI reconcile failed during gateway reconcile");
+            }
 
             // 1. Check OFF / disabled FIRST before downloading templates or compiling VpnEngine!
             if !cfg_snap.enabled || cfg_snap.gateway_mode == "off" {
@@ -5949,11 +6361,31 @@ mod runtime {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!(
-                        %e,
-                        "vpn: managed Mihomo core unavailable; falling back to rust-builtin engine"
-                    );
-                    return Ok(false);
+                    let sub_res = self
+                        .subscriptions
+                        .lock()
+                        .await
+                        .active_resolution(subscriptions::now_unix_ms());
+                    match sub_res {
+                        subscriptions::ActiveSubscriptionResolution::Denied {
+                            profile_id,
+                            reason,
+                        } => {
+                            bail!("active subscription `{profile_id}` is unavailable: {reason}");
+                        }
+                        subscriptions::ActiveSubscriptionResolution::Profile(_) => {
+                            bail!(
+                                "Mihomo core is required for subscription-driven VPN routing, but core is unavailable: {e}"
+                            );
+                        }
+                        subscriptions::ActiveSubscriptionResolution::None => {
+                            tracing::warn!(
+                                %e,
+                                "vpn: managed Mihomo core unavailable; falling back to rust-builtin engine"
+                            );
+                            return Ok(false);
+                        }
+                    }
                 }
             };
 
@@ -5967,31 +6399,6 @@ mod runtime {
                     ctrl.stop_listeners().await;
                 }
             }
-
-            // Ensure authenticated 127.0.0.1:0 Loopback Smart-Bridge is running (reuse across reloads!).
-            let (bridge_port, bridge_secret) = {
-                let existing = {
-                    let st = self.state.lock().await;
-                    st.smart_bridge
-                        .as_ref()
-                        .map(|(sec, h)| (h.local_addr.port(), sec.clone()))
-                };
-                if let Some(pair) = existing {
-                    pair
-                } else {
-                    let secret = generate_ephemeral_secret();
-                    let handle = SmartExitBridgeServer::start(
-                        secret.clone(),
-                        self.engine.policy_groups(),
-                        self.engine.stats(),
-                    )
-                    .await
-                    .context("start loopback SmartExitBridgeServer")?;
-                    let port = handle.local_addr.port();
-                    self.state.lock().await.smart_bridge = Some((secret.clone(), handle));
-                    (port, secret)
-                }
-            };
 
             // Check whether an existing Mihomo child can be hot-reloaded in place (P2-3:
             // detect unexpected exit first and invalidate stale running/listener state!).
@@ -6029,47 +6436,55 @@ mod runtime {
                 (allocate_ephemeral_loopback_port()?, generate_ephemeral_secret())
             };
 
-            #[cfg(target_os = "linux")]
-            let routing_mark =
-                (cfg_snap.gateway_mode == "router_mix").then_some(openwrt_mix::BYPASS_SO_MARK);
-            #[cfg(not(target_os = "linux"))]
-            let routing_mark: Option<u32> = None;
+            // Only start/reuse the legacy loopback SmartExitBridge (`mhvf1`) when no active
+            // native subscription profile exists.
+            let (has_active_sub, active_sub_fp) = {
+                let sub = self.subscriptions.lock().await;
+                let now_ms = subscriptions::now_unix_ms();
+                let active = matches!(
+                    sub.active_resolution(now_ms),
+                    subscriptions::ActiveSubscriptionResolution::Profile(_)
+                );
+                (active, sub.active_profile_fingerprint(now_ms))
+            };
+            let (bridge_port, bridge_secret) = if has_active_sub {
+                (0u16, String::new())
+            } else {
+                let existing = {
+                    let st = self.state.lock().await;
+                    st.smart_bridge
+                        .as_ref()
+                        .map(|(sec, h)| (h.local_addr.port(), sec.clone()))
+                };
+                if let Some(pair) = existing {
+                    pair
+                } else {
+                    let secret = generate_ephemeral_secret();
+                    let handle = SmartExitBridgeServer::start(
+                        secret.clone(),
+                        self.engine.policy_groups(),
+                        self.engine.stats(),
+                    )
+                    .await
+                    .context("start loopback SmartExitBridgeServer")?;
+                    let port = handle.local_addr.port();
+                    self.state.lock().await.smart_bridge = Some((secret.clone(), handle));
+                    (port, secret)
+                }
+            };
 
-            let rendered = mihomo_config::render_mihomo_config(&mihomo_config::MihomoConfigInput {
-                gateway_mode: &cfg_snap.gateway_mode,
-                route_mode: &cfg_snap.route_mode,
-                listen_port: cfg_snap.listen_port,
-                redir_port: openwrt_mix::REDIRECT_TCP_PORT,
-                tproxy_port: openwrt_mix::TPROXY_UDP_PORT,
-                dns_port: cfg_snap.dns_port,
-                routing_mark,
-                allow_lan: cfg_snap.allow_lan,
-                ipv6_policy: &cfg_snap.ipv6_policy,
-                cn_bypass: cfg_snap.cn_bypass,
-                adblock_enabled: cfg_snap.adblock_enabled,
-                template_preset: &cfg_snap.template_preset,
-                custom_rules: &cfg_snap.custom_rules,
-                topology: topo_opt,
-                template: cached_tpl,
-                bridge_port,
-                bridge_secret: &bridge_secret,
-                ctrl_port,
-                ctrl_secret: &ctrl_secret,
-                extra_exclude_ips: &[],
-            });
-
-            let smart_routing_enabled = !(cfg_snap
-                .template_preset
-                .trim()
-                .eq_ignore_ascii_case(NONE_TEMPLATE_ID)
-                || cfg_snap.template_preset.trim().eq_ignore_ascii_case("minimal")
-                || cfg_snap.template_preset.trim().eq_ignore_ascii_case("single"));
-            if let Err(inv_err) = mihomo_config::preflight_validate_rendered_mihomo_yaml(
-                &rendered,
-                smart_routing_enabled,
-            ) {
-                bail!("rendered Mihomo config failed preflight invariant: {inv_err}");
-            }
+            // Shared `compile_candidate()` path: sanitize_tls_fallback() -> verify_tls_fallback_invariant()!
+            let (rendered, has_subscription) = self
+                .compile_mihomo_candidate_for_state(
+                    cfg_snap,
+                    topo_opt,
+                    cached_tpl,
+                    bridge_port,
+                    &bridge_secret,
+                    ctrl_port,
+                    &ctrl_secret,
+                )
+                .await?;
 
             std::fs::create_dir_all(&installed.home_dir).with_context(|| {
                 format!(
@@ -6078,10 +6493,12 @@ mod runtime {
                 )
             })?;
             let candidate_path = installed.home_dir.join("config.candidate.yaml");
+            let backup_path = installed.home_dir.join("config.prev.yaml");
             let config_path = installed.home_dir.join("config.yaml");
-            std::fs::write(&candidate_path, &rendered.yaml)
+            subscriptions::write_atomic_0600(&candidate_path, rendered.yaml.as_bytes())
                 .with_context(|| format!("write {}", candidate_path.display()))?;
 
+            // Enforce `mihomo -t` fail-closed: NEVER silently substitute engines on validation failure!
             if let Err(e) = mihomo_api::validate_mihomo_config(
                 &installed.binary_path,
                 &installed.home_dir,
@@ -6090,19 +6507,28 @@ mod runtime {
             .await
             {
                 let _ = std::fs::remove_file(&candidate_path);
-                tracing::warn!(
-                    %e,
-                    "vpn: Mihomo -t rejected rendered config; falling back to rust-builtin engine"
-                );
-                return Ok(false);
+                bail!("Mihomo config validation (`mihomo -t`) rejected candidate: {e}");
             }
-            std::fs::rename(&candidate_path, &config_path).with_context(|| {
-                format!(
-                    "atomic rename {} -> {}",
+
+            // Preserve previous active config.yaml for rollback before atomic activation.
+            let had_prev_config = config_path.is_file();
+            if had_prev_config {
+                let _ = std::fs::copy(&config_path, &backup_path);
+            }
+            if let Err(e) = std::fs::rename(&candidate_path, &config_path) {
+                let _ = std::fs::remove_file(&candidate_path);
+                bail!(
+                    "atomic rename {} -> {} failed: {e}",
                     candidate_path.display(),
                     config_path.display()
-                )
-            })?;
+                );
+            }
+
+            let restore_prev_config = || {
+                if had_prev_config && backup_path.is_file() {
+                    let _ = std::fs::rename(&backup_path, &config_path);
+                }
+            };
 
             // Hot-reload existing Mihomo child when healthy, otherwise spawn fresh.
             let active_mihomo = if can_reuse_child {
@@ -6126,6 +6552,10 @@ mod runtime {
                         {
                             Ok(h) => Arc::new(h),
                             Err(start_err) => {
+                                restore_prev_config();
+                                if has_subscription {
+                                    bail!("Mihomo restart failed after candidate activation: {start_err}");
+                                }
                                 tracing::warn!(
                                     %start_err,
                                     "vpn: Mihomo restart failed; falling back to rust-builtin engine"
@@ -6150,6 +6580,10 @@ mod runtime {
                 {
                     Ok(h) => Arc::new(h),
                     Err(start_err) => {
+                        restore_prev_config();
+                        if has_subscription {
+                            bail!("Mihomo startup failed after candidate activation: {start_err}");
+                        }
                         tracing::warn!(
                             %start_err,
                             "vpn: Mihomo startup failed; falling back to rust-builtin engine"
@@ -6158,6 +6592,30 @@ mod runtime {
                     }
                 }
             };
+
+            // Health check immediately after activation; roll back config.yaml on failure!
+            if !active_mihomo.is_alive().await {
+                let reason = active_mihomo
+                    .try_check_exited()
+                    .unwrap_or_else(|| "Mihomo failed post-activation health check".to_string());
+                active_mihomo.stop_and_wait().await;
+                restore_prev_config();
+                bail!("Mihomo failed post-activation health check: {reason}");
+            }
+            let _ = std::fs::remove_file(&backup_path);
+            self.subscriptions
+                .lock()
+                .await
+                .mark_reconciled(active_sub_fp);
+
+            // Stop the unused loopback SmartExitBridge ONLY AFTER the replacement
+            // subscription-driven Mihomo config passed validation and health checks.
+            if !rendered.uses_legacy_bridge {
+                let old_bridge = self.state.lock().await.smart_bridge.take();
+                if let Some((_, b)) = old_bridge {
+                    b.stop_and_wait().await;
+                }
+            }
 
             // Restore user's persisted per-group selections in Mihomo (best-effort).
             for (group, member) in &cfg_snap.group_selections {
@@ -12548,6 +13006,391 @@ mod runtime {
 
             mgr.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn subscription_sync_preflight_revocation_and_custom_lifecycle_work_end_to_end() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://{addr}");
+
+            let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let revoked_srv = Arc::clone(&revoked);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_rev = revoked_srv.load(std::sync::atomic::Ordering::SeqCst);
+                    let (status, headers, body) = if first_line
+                        .starts_with("GET /api/agent/self/vpn/subscriptions ")
+                    {
+                        let json_body = serde_json::json!({
+                            "revision": if is_rev { 13 } else { 12 },
+                            "prefs_revision": 3,
+                            "active_subscription_id": "auto",
+                            "custom_subscriptions": [],
+                            "auto_profile": {
+                                "subscription_id": "sub-e2e",
+                                "label": "MeshHarbor VPN",
+                                "revision": if is_rev { 13 } else { 12 },
+                                "expires_at_ms": 2_893_456_000_000i64,
+                                "allowed": !is_rev,
+                                "deny_reason": if is_rev { serde_json::json!("revoked") } else { serde_json::Value::Null },
+                                "userinfo": { "upload": 4096, "download": 8192, "total": 1_073_741_824u64, "expire": 2_893_456_000i64 },
+                                "confirmed_ip_groups": [
+                                    { "group_name": "📍 Singapore [217.116.175.208]", "verified_exit_ip": "217.116.175.208", "node_names": ["Singapore(po0-gz)"] }
+                                ],
+                                "nodes": [
+                                    {
+                                        "name": "Singapore(po0-gz)",
+                                        "server": "po0-gz.itachi.fans",
+                                        "port": 58120,
+                                        "city": "Singapore",
+                                        "country": "SG",
+                                        "line_name": "po0-gz",
+                                        "exit_name": "legend-sg",
+                                        "verified_exit_ip": "217.116.175.208",
+                                        "multiplier_ppm": 1000000,
+                                        "protocol": {
+                                            "kind": "ss2022",
+                                            "cipher": "2022-blake3-aes-256-gcm",
+                                            "server_psk_b64": "srvpsk",
+                                            "user_psk_b64": "usrpsk"
+                                        }
+                                    },
+                                    {
+                                        "name": "Tokyo(tencent-sh)",
+                                        "server": "tencent-sh.itachi.fans",
+                                        "port": 58121,
+                                        "city": "Tokyo",
+                                        "country": "JP",
+                                        "line_name": "tencent-sh",
+                                        "exit_name": "hyonix-tyo",
+                                        "verified_exit_ip": null,
+                                        "multiplier_ppm": 1000000,
+                                        "protocol": {
+                                            "kind": "vless_reality",
+                                            "uuid": "11111111-2222-3333-4444-555555555555",
+                                            "sni": "www.microsoft.com",
+                                            "public_key": "pbk123",
+                                            "short_id": "abcd",
+                                            "vision": true
+                                        }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string();
+                        (
+                            "200 OK",
+                            "Content-Type: application/json\r\n".to_string(),
+                            json_body,
+                        )
+                    } else if first_line.starts_with("PUT /api/agent/self/vpn/subscriptions ") {
+                        let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body_part).unwrap_or_default();
+                        let json_body = serde_json::json!({
+                            "revision": 12,
+                            "prefs_revision": 4,
+                            "active_subscription_id": parsed["active_subscription_id"],
+                            "custom_subscriptions": parsed["custom_subscriptions"],
+                            "auto_profile": null
+                        })
+                        .to_string();
+                        (
+                            "200 OK",
+                            "Content-Type: application/json\r\n".to_string(),
+                            json_body,
+                        )
+                    } else if first_line.starts_with("GET /airport.yaml ") {
+                        let yaml = "external-controller: 0.0.0.0:9999\nproxies:\n  - name: \"Ext HK\"\n    type: trojan\n    server: hk.example.com\n    port: 443\n    password: \"pw\"\nrules:\n  - MATCH,REJECT\n";
+                        ("200 OK", "Content-Type: text/yaml\r\n".to_string(), yaml.to_string())
+                    } else {
+                        ("404 Not Found", String::new(), "not found".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = base_url.clone();
+            cfg.agent_token = "agent-jwt".into();
+            cfg.tenant_id = "tenant-e2e".into();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_template_preset = "xboard".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path.clone(), write_lock)));
+            {
+                let mut sub = mgr.subscriptions.lock().await;
+                *sub = subscriptions::SubscriptionResolver::new(
+                    base_url.clone(),
+                    "agent-jwt".into(),
+                    "tenant-e2e",
+                    tmp.path().join("vpn").join("vpn-subscriptions"),
+                )
+                .with_allow_local_test_targets(true);
+            }
+
+            // 1. Sync auto profile -> surfaces in local_status() and passes preflight compile_candidate()!
+            let view = mgr.local_subscription_sync(None).await.unwrap();
+            assert_eq!(view.active_subscription_id, "auto");
+            assert_eq!(view.auto_profile.as_ref().unwrap().node_count, 2);
+
+            let status = mgr.local_status().await;
+            assert_eq!(status.active_subscription_id.as_deref(), Some("auto"));
+            assert_eq!(status.active_profile_name.as_deref(), Some("MeshHarbor VPN"));
+            assert_eq!(status.subscription_node_count, 2);
+            assert_eq!(status.subscription_revision, 12);
+            assert_eq!(status.subscription_userinfo.unwrap().download, 8192);
+
+            let pre = mgr.preflight_validate_gateway_config().await.unwrap();
+            assert!(pre.ok, "preflight must pass with native subscription: {:?}", pre.errors);
+            assert!(pre.tls_fallback_ok);
+
+            // 2. Revoke auto profile -> cache purged immediately & preflight fails closed!
+            revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+            let rev_view = mgr.local_subscription_sync(Some("auto")).await.unwrap();
+            assert!(!rev_view.auto_profile.as_ref().unwrap().allowed);
+            let pre_rev = mgr.preflight_validate_gateway_config().await.unwrap();
+            assert!(!pre_rev.ok, "revoked subscription MUST fail preflight fail-closed");
+
+            // 3. Upsert external feed, select it, verify preflight passes, then remove it!
+            let up_view = mgr
+                .local_subscription_upsert(
+                    Some("ext-1"),
+                    "Airport",
+                    &format!("{base_url}/airport.yaml"),
+                    true,
+                    12,
+                )
+                .await
+                .unwrap();
+            assert_eq!(up_view.custom_subscriptions.len(), 1);
+            assert_eq!(up_view.custom_subscriptions[0].node_count, 1);
+
+            let sel_view = mgr.local_subscription_select("ext-1").await.unwrap();
+            assert_eq!(sel_view.active_subscription_id, "ext-1");
+            let pre_ext = mgr.preflight_validate_gateway_config().await.unwrap();
+            assert!(pre_ext.ok, "enabled external subscription must pass preflight: {:?}", pre_ext.errors);
+
+            let rm_view = mgr.local_subscription_remove("ext-1").await.unwrap();
+            assert!(rm_view.custom_subscriptions.is_empty());
+            assert_eq!(rm_view.active_subscription_id, "auto");
+
+            mgr.shutdown().await;
+            srv.abort();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn mihomo_t_validation_failure_fails_closed_without_silent_engine_substitution() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.tenant_id = "tenant-failclosed".into();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            cfg.vpn_template_preset = "xboard".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            // Stage a fake cached Mihomo binary whose `-t` ALWAYS exits non-zero.
+            let vpn_dir = tmp.path().join("vpn");
+            let cores_dir = mihomo_core::cores_dir(&vpn_dir);
+            std::fs::create_dir_all(&cores_dir).unwrap();
+            let bin_name = "mihomo-itachi-v1.19.32-test";
+            let fake_bin = cores_dir.join(bin_name);
+            let script = "#!/bin/sh\necho 'invalid proxy config' >&2\nexit 1\n";
+            std::fs::write(&fake_bin, script).unwrap();
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+            // Compute exact SHA-256 of fake_bin so `inspect_cached_core` accepts it as warm cache.
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(script.as_bytes());
+            let sha = hex::encode(hasher.finalize());
+            let meta = mihomo_core::InstalledCoreMeta {
+                engine: "mihomo-itachi".into(),
+                edition: "itachi-tls-fallback".into(),
+                version: "v1.19.32-test".into(),
+                platform: mihomo_core::platform_token().unwrap().into(),
+                binary_filename: bin_name.into(),
+                binary_sha256: sha,
+            };
+            std::fs::write(
+                mihomo_core::core_meta_path(&vpn_dir),
+                serde_json::to_vec_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+            // Seed a valid native subscription profile.
+            {
+                let mut sub = mgr.subscriptions.lock().await;
+                sub.apply_server_payload(
+                    subscriptions::ServerVpnSubscriptionsPayload {
+                        revision: 1,
+                        prefs_revision: 1,
+                        active_subscription_id: "auto".into(),
+                        custom_subscriptions: vec![],
+                        auto_profile: Some(subscriptions::ServerAutoProfile {
+                            subscription_id: "sub-fc".into(),
+                            label: "MeshHarbor VPN".into(),
+                            revision: 1,
+                            expires_at_ms: None,
+                            allowed: true,
+                            deny_reason: None,
+                            userinfo: None,
+                            confirmed_ip_groups: vec![],
+                            nodes: vec![subscriptions::ServerCanonicalProxyNode {
+                                name: "Singapore(po0-gz)".into(),
+                                server: "po0-gz.itachi.fans".into(),
+                                port: 58120,
+                                city: "Singapore".into(),
+                                country: "SG".into(),
+                                region: "SG".into(),
+                                line_name: "po0-gz".into(),
+                                exit_name: "legend-sg".into(),
+                                verified_exit_ip: None,
+                                multiplier_ppm: 1_000_000,
+                                protocol: subscriptions::ServerCanonicalProxyProtocol::Ss2022 {
+                                    cipher: "2022-blake3-aes-256-gcm".into(),
+                                    server_psk_b64: "srv".into(),
+                                    user_psk_b64: "usr".into(),
+                                },
+                            }],
+                        }),
+                    },
+                    subscriptions::now_unix_ms(),
+                );
+            }
+
+            let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let err = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    route_mode: Some("rule".into()),
+                    listen_port: Some(free_port),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("mihomo -t rejection MUST fail closed, never silently fall back to rust-builtin");
+            assert!(
+                err.to_string().contains("mihomo -t"),
+                "unexpected error message: {err}"
+            );
+            let st = mgr.local_status().await;
+            assert!(
+                !st.running,
+                "gateway must remain stopped/rolled back after mihomo -t rejection"
+            );
+            assert_eq!(st.apply_state, "failed");
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn local_web_ui_configure_starts_rebinds_persists_and_stops_cleanly() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_path = tmp.path().join("config.toml");
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            cfg.vpn_enabled = false;
+            cfg.vpn_gateway_mode = "off".into();
+            crate::config::save(&cfg_path, &cfg).unwrap();
+
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+            // Desktop default is OFF!
+            let init = mgr.local_status().await;
+            assert!(!init.web_ui_enabled);
+            assert!(init.web_ui_listen.is_none());
+
+            // Pick a free ephemeral high port (>= 1024).
+            let port1 = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port().max(1024)
+            };
+
+            let st_on = mgr
+                .local_web_ui_configure(LocalVpnWebUiReq {
+                    enabled: Some(true),
+                    port: Some(port1),
+                    allow_lan: Some(false),
+                    secret: Some("s3cr3t".into()),
+                })
+                .await
+                .unwrap();
+            assert!(st_on.web_ui_enabled);
+            assert_eq!(
+                st_on.web_ui_listen.as_deref(),
+                Some(format!("127.0.0.1:{port1}").as_str())
+            );
+            assert!(st_on.web_ui_auth_required);
+            assert!(
+                st_on
+                    .web_ui_urls
+                    .contains(&format!("http://127.0.0.1:{port1}/"))
+            );
+
+            // Live HTTP endpoint responds cleanly with Bearer secret!
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let resp = http
+                .get(format!("http://127.0.0.1:{port1}/api/local-vpn/status"))
+                .bearer_auth("s3cr3t")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+            // Turn OFF cleanly!
+            let st_off = mgr
+                .local_web_ui_configure(LocalVpnWebUiReq {
+                    enabled: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(!st_off.web_ui_enabled);
+            assert!(st_off.web_ui_listen.is_none());
+
+            mgr.shutdown().await;
+        }
     }
 }
 
@@ -12702,6 +13545,54 @@ mod stub {
 
         pub async fn local_sync_core(&self) -> Result<LocalVpnStatus> {
             bail!("smart VPN is not compiled into this build")
+        }
+
+        pub async fn local_subscriptions_list(&self) -> LocalVpnSubscriptionsView {
+            LocalVpnSubscriptionsView {
+                active_subscription_id: "auto".into(),
+                applied_profile_name: "MeshHarbor VPN".into(),
+                last_sync_error: Some("VPN subscriptions are not compiled into this build".into()),
+                ..Default::default()
+            }
+        }
+
+        pub async fn local_subscription_sync(
+            &self,
+            _profile_id: Option<&str>,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            bail!("VPN subscriptions are not compiled into this build")
+        }
+
+        pub async fn local_subscription_select(
+            &self,
+            _profile_id: &str,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            bail!("VPN subscriptions are not compiled into this build")
+        }
+
+        pub async fn local_subscription_upsert(
+            &self,
+            _id: Option<&str>,
+            _name: &str,
+            _url: &str,
+            _enabled: bool,
+            _update_interval_hours: u32,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            bail!("VPN subscriptions are not compiled into this build")
+        }
+
+        pub async fn local_subscription_remove(
+            &self,
+            _profile_id: &str,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            bail!("VPN subscriptions are not compiled into this build")
+        }
+
+        pub async fn local_web_ui_configure(
+            &self,
+            _req: LocalVpnWebUiReq,
+        ) -> Result<LocalVpnStatus> {
+            bail!("VPN local Web panel is not compiled into this build")
         }
     }
 }

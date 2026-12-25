@@ -417,6 +417,14 @@ pub fn apply_host_state_to_meta(meta: &mut SessionMetadataV2, hs: &HostStateResp
 /// Update both the in-memory registry entry AND durable Target B catalog from a
 /// live host state push or query.
 pub fn sync_host_state_into_registry(sid: &SessionId, hs: &HostStateRespV2) -> Option<SessionMetadataV2> {
+    sync_host_state_into_registry_in_dir(&state_dir(), sid, hs)
+}
+
+fn sync_host_state_into_registry_in_dir(
+    base_dir: &Path,
+    sid: &SessionId,
+    hs: &HostStateRespV2,
+) -> Option<SessionMetadataV2> {
     let updated = {
         let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.sessions.get_mut(sid)?;
@@ -425,7 +433,7 @@ pub fn sync_host_state_into_registry(sid: &SessionId, hs: &HostStateRespV2) -> O
         entry.child_pid = hs.child_pid;
         entry.meta.clone()
     };
-    persist_meta(&updated);
+    persist_meta_in_dir(base_dir, &updated);
     Some(updated)
 }
 
@@ -602,7 +610,12 @@ fn resolve_scoped_session(
     Err(format!("session `{session_ref}` not found"))
 }
 
-/// List Target B's durable SSH v2 sessions along with evaluated host warnings.
+const LIST_FRESH_PER_HOST_TIMEOUT: Duration = Duration::from_millis(500);
+const LIST_FRESH_OVERALL_BUDGET: Duration = Duration::from_secs(3);
+const LIST_FRESH_MAX_CONCURRENCY: usize = 16;
+
+/// List Target B's durable SSH sessions from cached registry/catalog state along
+/// with evaluated host warnings.
 pub fn list_sessions_v2(
     org_id: Option<&str>,
     principal: Option<&str>,
@@ -610,6 +623,83 @@ pub fn list_sessions_v2(
 ) -> (Vec<SessionMetadataV2>, Vec<SessionWarning>) {
     let sessions = collect_all_metadata(org_id, principal, include_exited);
     let warnings = evaluate_live_host_warnings(org_id, principal);
+    (sessions, warnings)
+}
+
+/// List Target B's durable SSH sessions with fresh live OS metadata (`cwd`,
+/// `fg_process`, `fg_cmdline`, `title`, `state`, `attached_clients`, `s2c_head`)
+/// queried concurrently from live `ssh-pty-host` endpoints under bounded
+/// per-host (`500ms`) and overall (`3s`) budgets.
+///
+/// Preserves stale rows cleanly if any individual PTY host fails or times out.
+pub async fn list_sessions_fresh(
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    include_exited: bool,
+) -> (Vec<SessionMetadataV2>, Vec<SessionWarning>) {
+    list_sessions_fresh_in_dir(&state_dir(), org_id, principal, include_exited).await
+}
+
+async fn list_sessions_fresh_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    include_exited: bool,
+) -> (Vec<SessionMetadataV2>, Vec<SessionWarning>) {
+    let targets: Vec<(SessionId, String)> = {
+        let g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.sessions
+            .values()
+            .filter(|entry| {
+                !entry.revoking
+                    && org_id.is_none_or(|o| entry.descriptor.org_id == o)
+                    && principal.is_none_or(|p| entry.descriptor.principal == p)
+            })
+            .map(|entry| (entry.sid, entry.endpoint.clone()))
+            .collect()
+    };
+
+    if !targets.is_empty() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(LIST_FRESH_MAX_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for (sid, endpoint) in targets {
+            let sem = sem.clone();
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (sid, None);
+                };
+                let resp = tokio::time::timeout(
+                    LIST_FRESH_PER_HOST_TIMEOUT,
+                    query_host_v2(&endpoint, HostQueryV2::QueryMeta),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                (sid, resp)
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + LIST_FRESH_OVERALL_BUDGET;
+        loop {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok((sid, Some(hs))))) => {
+                    let _ = sync_host_state_into_registry_in_dir(base_dir, &sid, &hs);
+                }
+                Ok(Some(Ok((_, None)))) | Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+    }
+
+    let sessions = collect_all_metadata_in_dir(base_dir, org_id, principal, include_exited);
+    let all_for_warnings = collect_all_metadata_in_dir(base_dir, org_id, None, false);
+    let now_ms = now_unix_ms();
+    let (policy, snapshot) = build_host_warning_context(&all_for_warnings, now_ms);
+    let warnings = evaluate_host_warnings(&policy, &all_for_warnings, principal, &snapshot);
     (sessions, warnings)
 }
 
@@ -1150,6 +1240,151 @@ pub async fn kill_session_v2(
         .await
 }
 
+/// Delete a session record ONLY if it has already ended (`Exited` / `Terminated`).
+/// Fails closed with `session_still_live:` if the session is still live so Web
+/// delete never silently terminates running processes.
+async fn delete_ended_session_v2_in_dir(
+    base_dir: &Path,
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+) -> Result<SessionId, String> {
+    let (mut meta, live_opt) = resolve_scoped_session_in_dir(
+        base_dir,
+        org_id,
+        principal,
+        bound_sid_only,
+        session_ref,
+        true,
+    )?;
+    if let Some(entry) = live_opt {
+        if let Ok(Ok(hs)) = tokio::time::timeout(
+            LIST_FRESH_PER_HOST_TIMEOUT,
+            query_host_v2(&entry.endpoint, HostQueryV2::QueryMeta),
+        )
+        .await
+        {
+            apply_host_state_to_meta(&mut meta, &hs);
+            let _ = sync_host_state_into_registry_in_dir(base_dir, &entry.sid, &hs);
+        }
+        if !meta.state.is_terminal() {
+            return Err(format!(
+                "session_still_live: session {} is still {} — kill it explicitly before deleting",
+                meta.session_id.short_hex(),
+                meta.state.as_str()
+            ));
+        }
+    } else if !meta.state.is_terminal() {
+        return Err(format!(
+            "session_still_live: session {} is {} — kill it explicitly before deleting",
+            meta.session_id.short_hex(),
+            meta.state.as_str()
+        ));
+    }
+    if let Ok(cat) = open_host_catalog_in_dir(base_dir) {
+        let _ = cat.remove(&meta.session_id);
+    }
+    {
+        let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+        g.sessions.remove(&meta.session_id);
+    }
+    Ok(meta.session_id)
+}
+
+/// Delete an already-ended session record from Target B's catalog (refusing live sessions).
+pub async fn delete_ended_session_v2(
+    org_id: Option<&str>,
+    principal: Option<&str>,
+    bound_sid_only: Option<SessionId>,
+    session_ref: &str,
+) -> Result<SessionId, String> {
+    delete_ended_session_v2_in_dir(&state_dir(), org_id, principal, bound_sid_only, session_ref)
+        .await
+}
+
+/// Server-initiated (Web UI) durable SSH management RPC handler.
+pub async fn handle_server_ssh_mgmt_request(
+    org_id: &str,
+    op: &str,
+    principal: Option<&str>,
+    session_ref: Option<&str>,
+    force: bool,
+    include_exited: bool,
+) -> MgmtResponseV2 {
+    match op {
+        "list" => {
+            let (sessions, warnings) =
+                list_sessions_fresh(Some(org_id), principal, include_exited).await;
+            MgmtResponseV2 {
+                ok: true,
+                error: None,
+                sessions,
+                session: None,
+                warnings,
+                text: None,
+                killed_verified: None,
+                doctor: None,
+            }
+        }
+        "detach" => {
+            let Some(sref) = session_ref else {
+                return MgmtResponseV2::err("missing session_id for detach");
+            };
+            match detach_session_v2(Some(org_id), principal, None, sref).await {
+                Ok(()) => MgmtResponseV2 {
+                    ok: true,
+                    error: None,
+                    sessions: Vec::new(),
+                    session: None,
+                    warnings: Vec::new(),
+                    text: None,
+                    killed_verified: None,
+                    doctor: None,
+                },
+                Err(e) => MgmtResponseV2::err(e),
+            }
+        }
+        "kill" => {
+            let Some(sref) = session_ref else {
+                return MgmtResponseV2::err("missing session_id for kill");
+            };
+            match kill_session_v2(Some(org_id), principal, None, sref, force).await {
+                Ok(s) => MgmtResponseV2 {
+                    ok: true,
+                    error: None,
+                    sessions: Vec::new(),
+                    session: Some(s),
+                    warnings: Vec::new(),
+                    text: None,
+                    killed_verified: Some(true),
+                    doctor: None,
+                },
+                Err(e) => MgmtResponseV2::err(e),
+            }
+        }
+        "delete_ended" => {
+            let Some(sref) = session_ref else {
+                return MgmtResponseV2::err("missing session_id for delete_ended");
+            };
+            match delete_ended_session_v2(Some(org_id), principal, None, sref).await {
+                Ok(_) => MgmtResponseV2 {
+                    ok: true,
+                    error: None,
+                    sessions: Vec::new(),
+                    session: None,
+                    warnings: Vec::new(),
+                    text: None,
+                    killed_verified: None,
+                    doctor: None,
+                },
+                Err(e) => MgmtResponseV2::err(e),
+            }
+        }
+        other => MgmtResponseV2::err(format!("unsupported server ssh mgmt op `{other}`")),
+    }
+}
+
 /// Kill if live (verified!) and permanently delete the session record from Target B's catalog.
 pub async fn delete_session_v2(
     org_id: Option<&str>,
@@ -1317,7 +1552,8 @@ pub async fn handle_mgmt_request_v2(
 ) -> MgmtResponseV2 {
     match req {
         MgmtRequestV2::List { include_exited } => {
-            let (mut sessions, warnings) = list_sessions_v2(Some(org_id), principal, include_exited);
+            let (mut sessions, warnings) =
+                list_sessions_fresh(Some(org_id), principal, include_exited).await;
             if let Some(bound) = bound_sid_only {
                 sessions.retain(|s| s.session_id == bound);
             }
@@ -1560,7 +1796,7 @@ pub async fn localapi_ssh_sessions_list(
     node: Option<&str>,
     include_exited: bool,
 ) -> LocalApiResponse {
-    let (mut sessions, warnings) = list_sessions_v2(None, None, include_exited);
+    let (mut sessions, warnings) = list_sessions_fresh(None, None, include_exited).await;
     if let Some(host_filter) = node.map(str::trim).filter(|s| !s.is_empty()) {
         sessions.retain(|s| {
             s.host_name.eq_ignore_ascii_case(host_filter)
@@ -1945,5 +2181,238 @@ mod tests {
         .expect("OS reap marker verifies termination");
         assert_eq!(verified.state, SessionStateV2::Terminated);
         assert!(!reaped_marker.exists(), "reap marker cleaned up");
+    }
+
+    #[tokio::test]
+    async fn delete_ended_rejects_live_and_deletes_exited() {
+        let _lock = super::super::tests::SSH_PERSIST_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+        std::fs::create_dir_all(super::super::sessions_dir_for(base_dir)).unwrap();
+        let cat = open_host_catalog_in_dir(base_dir).unwrap();
+
+        let live_sid = SessionId::generate();
+        let mut live_meta = sample_catalog_meta(live_sid, SessionStateV2::Detached);
+        live_meta.org_id = format!("org-del-{}", live_sid.short_hex());
+        let org = live_meta.org_id.clone();
+        cat.upsert(live_meta, 5_000).unwrap();
+
+        let err = delete_ended_session_v2_in_dir(
+            base_dir,
+            Some(&org),
+            Some("alice"),
+            None,
+            &live_sid.to_hex(),
+        )
+        .await
+        .expect_err("live session must be refused by delete_ended");
+        assert!(
+            err.contains("session_still_live"),
+            "unexpected error: {err}"
+        );
+        assert!(cat.get_by_id(&live_sid).unwrap().is_some());
+
+        let exited_sid = SessionId::generate();
+        let mut exited_meta = sample_catalog_meta(exited_sid, SessionStateV2::Exited);
+        exited_meta.org_id = org.clone();
+        cat.upsert(exited_meta, 6_000).unwrap();
+
+        let deleted = delete_ended_session_v2_in_dir(
+            base_dir,
+            Some(&org),
+            Some("alice"),
+            None,
+            &exited_sid.to_hex(),
+        )
+        .await
+        .expect("exited session must delete cleanly");
+        assert_eq!(deleted, exited_sid);
+        assert!(cat.get_by_id(&exited_sid).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_sessions_fresh_queries_live_pty_hosts_and_preserves_timed_out_rows() {
+        use meshharbor_node_core::pty_resume::ipc::{HostHelloFrame, IpcFrame};
+        use meshharbor_node_core::pty_resume::SessionMode;
+
+        let _lock = super::super::tests::SSH_PERSIST_TEST_LOCK.lock().await;
+
+        struct RegistryCleanup(Vec<SessionId>);
+        impl Drop for RegistryCleanup {
+            fn drop(&mut self) {
+                let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+                for sid in &self.0 {
+                    g.sessions.remove(sid);
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+        std::fs::create_dir_all(super::super::sessions_dir_for(base_dir)).unwrap();
+
+        let live_sid = SessionId::generate();
+        let slow_sid = SessionId::generate();
+        let org = format!("org-fresh-{}", live_sid.short_hex());
+
+        let live_sock = base_dir.join("live-host.sock");
+        let slow_sock = base_dir.join("slow-host.sock");
+        let live_listener = tokio::net::UnixListener::bind(&live_sock).unwrap();
+        let slow_listener = tokio::net::UnixListener::bind(&slow_sock).unwrap();
+
+        let make_entry = |sid: SessionId, ep: &Path, cwd: Option<&str>, fg: Option<&str>| {
+            let desc = SessionDescriptor {
+                sid,
+                org_id: org.clone(),
+                agent_id: "agent-test".into(),
+                principal: "alice".into(),
+                grant_id: None,
+                client_key_fp: "SHA256:client".into(),
+                host_key_fp: "SHA256:host".into(),
+                run_as: RunAsDescriptor::Daemon,
+                mode: SessionMode::Pty,
+                cmd_digest: None,
+                created_ms: 1_000,
+                deadline_ms: u64::MAX,
+                detach_ttl_ms: u64::MAX,
+                orphan_ttl_ms: u64::MAX,
+                two_factor_at_ms: None,
+                offline_iat_ms: None,
+                offline_exp_ms: None,
+                via_service: false,
+                key_list_auth: false,
+                policy_digest: "p".into(),
+                epoch: 1,
+            };
+            let mut meta = sample_catalog_meta(sid, SessionStateV2::Detached);
+            meta.org_id = org.clone();
+            meta.cwd = cwd.map(str::to_string);
+            meta.fg_process = fg.map(str::to_string);
+            meta.fg_cmdline = None;
+            meta.title = None;
+            SessionEntry {
+                sid,
+                endpoint: ep.to_string_lossy().into_owned(),
+                descriptor: desc,
+                descriptor_json: Vec::new(),
+                seal: [0u8; 32],
+                persist: PersistStatus::survives(),
+                host_supports_resize_px: true,
+                host_supports_v2: true,
+                scope_unit: None,
+                job_name: None,
+                child_pid: Some(4242),
+                attached: false,
+                attach_gen: 1,
+                last_detached_ms: 2_000,
+                revoking: false,
+                failed_revoke: false,
+                meta,
+            }
+        };
+
+        // Seed live session with EMPTY cwd/fg_process (just like before inspect is ever called!)
+        // and slow session with stale cached cwd/fg_process.
+        let live_entry = make_entry(live_sid, &live_sock, None, None);
+        let slow_entry = make_entry(slow_sid, &slow_sock, Some("/var/stale"), Some("vim"));
+        let _cleanup = RegistryCleanup(vec![live_sid, slow_sid]);
+        {
+            let mut g = reg().lock().unwrap_or_else(|e| e.into_inner());
+            g.sessions.insert(live_sid, live_entry);
+            g.sessions.insert(slow_sid, slow_entry);
+        }
+
+        // Mock live `ssh-pty-host` responding with fresh `/tmp` & `sleep`.
+        let live_server = tokio::spawn(async move {
+            let (mut stream, _) = live_listener.accept().await.unwrap();
+            let hello = IpcFrame::HostHello(HostHelloFrame {
+                ipc_min: 1,
+                ipc_max: crate::ssh_pty_host::HOST_IPC_MAX_V2,
+                build: "test".into(),
+                descriptor_json: Vec::new(),
+                seal: [0u8; 32],
+                state: HostState::Running,
+                s2c_head: 2048,
+                c2s_next: 32,
+                attached: false,
+                child_pid: Some(4242),
+                exit_status: None,
+                persist: PersistStatus::survives(),
+                scope_unit: None,
+                job_name: None,
+            });
+            hello.write_to(&mut stream).await.unwrap();
+            let (ty, body) = read_raw_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(ty, IPC_V2_QUERY_STATE);
+            let q: HostQueryV2 = serde_json::from_slice(&body).unwrap();
+            assert!(matches!(q, HostQueryV2::QueryMeta));
+            let resp = HostStateRespV2 {
+                ok: true,
+                error: None,
+                cwd: Some("/tmp".into()),
+                fg_process: Some("sleep".into()),
+                fg_cmdline: Some("sleep 60".into()),
+                title: Some("sleeping".into()),
+                shell_integration: None,
+                meta_revision: 3,
+                s2c_head: 2048,
+                c2s_acked: 32,
+                attached_clients: 0,
+                watcher_clients: 0,
+                alt_screen: false,
+                child_pid: Some(4242),
+                state: HostState::Running,
+                persistence: PersistenceClass::SurvivesDaemonRestart,
+                ttl: SessionTtl::default(),
+                expires_at_ms: Some(9_000_000),
+                text: None,
+            };
+            let resp_bytes = serde_json::to_vec(&resp).unwrap();
+            write_raw_frame(&mut stream, IPC_V2_STATE_RESP, &resp_bytes)
+                .await
+                .unwrap();
+        });
+
+        // Mock stalling PTY host that accepts and never replies (tests per-host 500ms timeout).
+        let slow_server = tokio::spawn(async move {
+            let (_stream, _) = slow_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let (sessions, _warnings) =
+            list_sessions_fresh_in_dir(base_dir, Some(&org), Some("alice"), false).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "list_sessions_fresh should bound slow host to ~500ms, took {elapsed:?}"
+        );
+        live_server.await.unwrap();
+        slow_server.abort();
+
+        let live_out = sessions
+            .iter()
+            .find(|s| s.session_id == live_sid)
+            .expect("live session present");
+        assert_eq!(live_out.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(live_out.fg_process.as_deref(), Some("sleep"));
+        assert_eq!(live_out.fg_cmdline.as_deref(), Some("sleep 60"));
+        assert_eq!(live_out.title.as_deref(), Some("sleeping"));
+        assert_eq!(live_out.s2c_head, 2048);
+
+        // Fresh metadata was also persisted into Target B's durable catalog.
+        let cat = open_host_catalog_in_dir(base_dir).unwrap();
+        let persisted = cat.get_by_id(&live_sid).unwrap().unwrap().meta;
+        assert_eq!(persisted.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(persisted.fg_process.as_deref(), Some("sleep"));
+
+        // Timed-out host's stale row was preserved cleanly without disappearing.
+        let slow_out = sessions
+            .iter()
+            .find(|s| s.session_id == slow_sid)
+            .expect("timed-out session row preserved");
+        assert_eq!(slow_out.cwd.as_deref(), Some("/var/stale"));
+        assert_eq!(slow_out.fg_process.as_deref(), Some("vim"));
     }
 }

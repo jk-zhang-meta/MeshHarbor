@@ -1838,6 +1838,12 @@
     :tenant-id="rowTenantId(sshPolicyTarget)"
     :agent="sshPolicyTarget"
   />
+  <SshSessionsDialog
+    v-if="sshSessionsTarget"
+    v-model="sshSessionsDialogOpen"
+    :tenant-id="rowTenantId(sshSessionsTarget)"
+    :agent="sshSessionsTarget"
+  />
   <!-- Calm right-hand device settings drawer (access policy, 2FA, SSH/exec
        policies, mesh/network controls, remote config, and ownership). -->
   <DeviceSettingsDrawer
@@ -2222,6 +2228,7 @@ import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
 import ExecPolicyDialog from './ExecPolicyDialog.vue'
 import SshPolicyDialog from './SshPolicyDialog.vue'
+import SshSessionsDialog from './SshSessionsDialog.vue'
 import TwoFactorDialog from './TwoFactorDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import RemoteConfigDialog from './RemoteConfigDialog.vue'
@@ -3319,6 +3326,7 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
     case 'crashes': return openCrashes(a)
     case 'logs': return openLogs(a)
     case 'console': return openConsole(a)
+    case 'ssh-sessions': return caps.has('network') ? openSshSessions(a) : undefined
     case 'ssh-policy': return mayManageAgents.value && caps.has('network') ? openSshPolicy(a) : undefined
     case 'exec-policy': return mayManageAgents.value ? openExecPolicy(a) : undefined
     case 'remote-config': return mayManageAgents.value ? openRemoteConfig(a) : undefined
@@ -3978,6 +3986,14 @@ const sshPolicyTarget = ref<Agent | null>(null)
 function openSshPolicy(a: Agent) {
   sshPolicyTarget.value = a
   sshPolicyDialogOpen.value = true
+}
+
+const sshSessionsDialogOpen = ref(false)
+const sshSessionsTarget = ref<Agent | null>(null)
+
+function openSshSessions(a: Agent) {
+  sshSessionsTarget.value = a
+  sshSessionsDialogOpen.value = true
 }
 
 const twoFactorDialogOpen = ref(false)

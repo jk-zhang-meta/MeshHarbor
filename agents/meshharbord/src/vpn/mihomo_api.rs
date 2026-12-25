@@ -2361,6 +2361,7 @@ mod tests {
                 template_preset: "xboard",
                 custom_rules: &[],
                 topology: Some(&topo),
+                subscription_profile: None,
                 template: None,
                 bridge_port: 49999,
                 bridge_secret: "bridge-secret",

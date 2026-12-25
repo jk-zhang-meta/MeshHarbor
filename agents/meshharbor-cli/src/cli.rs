@@ -166,9 +166,9 @@ enum Command {
         /// behave as `auto`. Omit for normal operation.
         #[arg(long, value_enum)]
         start_transport: Option<CliTransport>,
-        /// Diagnostic switch: disable `meshharbor-stream@v2` resumable TCP
-        /// framing on this forward and use raw carrier passthrough.
-        #[arg(long)]
+        /// Diagnostic switch: disable resumable TCP stream framing on this
+        /// forward and use raw carrier passthrough.
+        #[arg(long, hide = true)]
         no_stream_v2: bool,
     },
     /// Run a local SOCKS5 proxy ("userspace mode"): apps point at
@@ -195,9 +195,9 @@ enum Command {
         /// slice); returns immediately, manage with `flows` / `kill`.
         #[arg(long)]
         daemon: bool,
-        /// Diagnostic switch: disable `meshharbor-stream@v2` resumable TCP
-        /// framing on this SOCKS5 proxy and use raw carrier passthrough.
-        #[arg(long)]
+        /// Diagnostic switch: disable resumable TCP stream framing on this
+        /// SOCKS5 proxy and use raw carrier passthrough.
+        #[arg(long, hide = true)]
         no_stream_v2: bool,
     },
     /// Stop a daemon-run forward / SOCKS5 listener by its flow id (from
@@ -480,7 +480,7 @@ enum Command {
     /// `mh exec build-box --detach -- ./long-job.sh`
     /// `mh exec ls` / `mh exec logs <job-id> -f` / `mh exec cancel <job-id>`
     Exec(crate::execcmd::ExecArgs),
-    /// Open a durable SSH v2 session to a device in this org (over the overlay)
+    /// Open a durable SSH session to a device in this org (over the overlay)
     /// or a cross-account device shared with you, or manage saved sessions
     /// (`ls`, `resume`, `attach`, `watch`, `peek`, `tail`, `inspect`, `detach`,
     /// `rename`, `tag`, `untag`, `set-ttl`, `signal`, `kill`, `delete`,
@@ -493,7 +493,7 @@ enum Command {
     ///   mh ssh resume
     #[command(args_conflicts_with_subcommands = true)]
     Ssh {
-        /// SSH v2 session management subcommand.
+        /// Durable SSH session management subcommand.
         #[command(subcommand)]
         subcommand: Option<SshSubcommand>,
         /// Target device (`<device>`, `<user>@<device>`, `<owner>/<device>`,
@@ -505,10 +505,10 @@ enum Command {
         /// Session lifetime in seconds. 0 = the server's ceiling.
         #[arg(long, default_value_t = 0)]
         session_secs: u64,
-        /// Friendly name for this new durable SSH v2 session.
+        /// Friendly name for this new durable SSH session.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Repeatable tag attached to this new durable SSH v2 session.
+        /// Repeatable tag attached to this new durable SSH session.
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
         /// Detached session retention TTL (`7d`, `24h`, `30m`, `forever`).
@@ -576,9 +576,9 @@ enum Command {
         /// host key before connecting.
         #[arg(long)]
         grant: bool,
-        /// Diagnostic switch: disable `meshharbor-stream@v2` probing and pipe
+        /// Diagnostic switch: disable resumable TCP stream probing and pipe
         /// raw TCP stdio directly.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_stream_v2: bool,
         /// Device name (bare, `<name>.mh`, `<name>.meshharbor`, or MagicDNS) or
         /// overlay address (OpenSSH passes `%h`).
@@ -614,10 +614,10 @@ enum Command {
     },
 }
 
-/// `mh ssh <subcommand>` — SSH v2 durable session management surface.
+/// `mh ssh <subcommand>` — durable SSH session management surface.
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 enum SshSubcommand {
-    /// List durable SSH v2 sessions across known hosts.
+    /// List durable SSH sessions across known hosts.
     Ls {
         /// Filter by target host name or agent id.
         #[arg(long)]
@@ -638,7 +638,7 @@ enum SshSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Explicitly resume a detached SSH v2 session (or open the interactive picker).
+    /// Explicitly resume a detached durable SSH session (or open the interactive picker).
     Resume {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: Option<String>,
@@ -655,7 +655,7 @@ enum SshSubcommand {
         #[arg(long)]
         takeover: bool,
     },
-    /// Attach to a specific durable SSH v2 session by reference.
+    /// Attach to a specific durable SSH session by reference.
     Attach {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
@@ -666,7 +666,7 @@ enum SshSubcommand {
         #[arg(long)]
         takeover: bool,
     },
-    /// Attach as a read-only live observer to an SSH v2 session.
+    /// Attach as a read-only live observer to a durable SSH session.
     Watch {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
@@ -703,14 +703,14 @@ enum SshSubcommand {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
     },
-    /// Rename an SSH v2 session.
+    /// Rename a durable SSH session.
     Rename {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
         /// New friendly session name.
         new_name: String,
     },
-    /// Add one or more tags to an SSH v2 session.
+    /// Add one or more tags to a durable SSH session.
     Tag {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
@@ -718,7 +718,7 @@ enum SshSubcommand {
         #[arg(required = true, num_args = 1..)]
         tags: Vec<String>,
     },
-    /// Remove one or more tags from an SSH v2 session.
+    /// Remove one or more tags from a durable SSH session.
     Untag {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
@@ -741,7 +741,7 @@ enum SshSubcommand {
         /// Signal name (`INT`, `TERM`, `HUP`, `KILL`, …).
         signal: String,
     },
-    /// Terminate a remote SSH v2 session without attaching (verifies process exit).
+    /// Terminate a remote durable SSH session without attaching (verifies process exit).
     Kill {
         /// Session ID prefix, name, or `<host>/<name>`.
         reference: String,
@@ -774,7 +774,7 @@ enum SshSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Diagnose SSH v2 persistence, memory, systemd KillMode, and session health.
+    /// Diagnose durable SSH persistence, memory, systemd KillMode, and session health.
     Doctor {
         /// Optional target host to diagnose (defaults to local/known hosts).
         host: Option<String>,

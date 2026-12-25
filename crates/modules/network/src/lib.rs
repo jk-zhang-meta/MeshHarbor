@@ -909,6 +909,7 @@ impl Module for NetworkState {
                 get(vpn_cores::get_artifact),
             )
             .merge(vpn::matrix_top_level_routes())
+            .merge(routes::agent_ssh::web_ssh_session_routes())
             .route(
                 "/agent/self/services",
                 get(routes::service::list_self).post(routes::service::expose_self),

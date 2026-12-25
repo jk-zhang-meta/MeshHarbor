@@ -11,7 +11,10 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use tunnel_core::localapi::{LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, NodeStatus};
+use tunnel_core::localapi::{
+    LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, LocalVpnSubscriptionUserinfo,
+    LocalVpnSubscriptionsView, LocalVpnWebUiReq, NodeStatus,
+};
 
 use crate::localclient;
 
@@ -103,6 +106,144 @@ pub enum VpnRulesAction {
     Rm {
         /// Exact rule entry to remove.
         rule: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `mh vpn sub`.
+#[derive(Debug, Subcommand)]
+pub enum VpnSubAction {
+    /// List assigned MeshHarbor VPN and custom external subscription profiles.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Emit raw JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed status, traffic quota, and expiry for the assigned and active subscriptions.
+    Info {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sync assigned and external subscriptions (or one specific profile) and reconcile Mihomo.
+    Sync {
+        /// Optional subscription profile ID (`auto` or a custom profile ID; omit to sync all).
+        profile_id: Option<String>,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch the active subscription profile (`auto` or an enabled external profile ID).
+    Use {
+        /// Target subscription profile ID (`auto` or a custom profile ID).
+        profile_id: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a custom external subscription feed (Clash YAML or proxy URI list).
+    Add {
+        /// Display name for the subscription profile.
+        name: String,
+        /// HTTPS/HTTP subscription feed URL.
+        url: String,
+        /// Optional custom profile ID (auto-generated when omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Automatic background refresh interval in hours (1..=168, default 12).
+        #[arg(long, default_value_t = 12)]
+        interval: u32,
+        /// Add the subscription in disabled state without fetching immediately.
+        #[arg(long)]
+        disabled: bool,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a disabled external subscription profile.
+    Enable {
+        /// Custom subscription profile ID to enable.
+        profile_id: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable an external subscription profile (switches active back to `auto` if needed).
+    Disable {
+        /// Custom subscription profile ID to disable.
+        profile_id: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a custom external subscription profile and purge its local cache.
+    #[command(visible_alias = "remove", visible_alias = "delete")]
+    Rm {
+        /// Custom subscription profile ID to remove.
+        profile_id: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `mh vpn web`.
+#[derive(Debug, Subcommand)]
+pub enum VpnWebAction {
+    /// Show embedded local LAN Web panel status, listen address, URLs, and auth state.
+    Status {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the embedded local LAN Web management panel.
+    On {
+        /// Optional TCP port (`1024..=65535`, default `19090`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Allow LAN & mesh peers (`true`/`false`).
+        #[arg(long)]
+        lan: Option<bool>,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable the embedded local LAN Web management panel.
+    Off {
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change the TCP port (`1024..=65535`) for the local LAN Web panel.
+    Port {
+        /// TCP port between `1024` and `65535`.
+        port: u16,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Toggle LAN access (`on` or `off`) for the local Web panel (`0.0.0.0` vs `127.0.0.1`).
+    Lan {
+        /// `on` (bind LAN + mesh allowlist) or `off` (loopback only).
+        state: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set an access secret required to unlock the local LAN Web panel.
+    Secret {
+        /// Access secret (stored locally with `0600` permissions; never echoed).
+        secret: String,
+        /// Emit raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the configured access secret from the local LAN Web panel.
+    #[command(name = "clear-secret")]
+    ClearSecret {
         /// Emit raw JSON instead of a human-readable summary.
         #[arg(long)]
         json: bool,
@@ -250,6 +391,23 @@ pub enum VpnAction {
         #[command(subcommand)]
         action: Option<VpnConnectionsAction>,
         /// Emit raw JSON when invoked without a subcommand (`mh vpn connections --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage MeshHarbor VPN subscriptions (`ls`, `info`, `sync`, `use`, `add`, `enable`, `disable`, `rm`).
+    #[command(visible_alias = "subscriptions")]
+    Sub {
+        #[command(subcommand)]
+        action: Option<VpnSubAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn sub --json`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control the embedded local LAN Web management panel (`status`, `on`, `off`, `port`, `lan`, `secret`, `clear-secret`).
+    Web {
+        #[command(subcommand)]
+        action: Option<VpnWebAction>,
+        /// Emit raw JSON when invoked without a subcommand (`mh vpn web --json`).
         #[arg(long)]
         json: bool,
     },
@@ -807,7 +965,278 @@ pub async fn run_vpn(action: VpnAction) -> Result<()> {
                 print_vpn_status(&status, j || json)
             }
         },
+        VpnAction::Sub { action, json } => match action {
+            None | Some(VpnSubAction::Ls { .. }) => {
+                let want_json = match action {
+                    Some(VpnSubAction::Ls { json: j }) => j || json,
+                    _ => json,
+                };
+                let view = localclient::vpn_subscriptions_list_raw().await?;
+                if want_json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Info { json: j }) => {
+                let view = localclient::vpn_subscriptions_list_raw().await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscription_info(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Sync { profile_id, json: j }) => {
+                let clean = profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let view = localclient::vpn_subscription_sync_raw(clean).await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Use { profile_id, json: j }) => {
+                let clean = profile_id.trim().to_string();
+                if clean.is_empty() {
+                    bail!("subscription profile ID cannot be empty");
+                }
+                let view = localclient::vpn_subscription_select_raw(clean).await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Add {
+                name,
+                url,
+                id,
+                interval,
+                disabled,
+                json: j,
+            }) => {
+                if interval == 0 || interval > 168 {
+                    bail!("--interval must be between 1 and 168 hours");
+                }
+                let view = localclient::vpn_subscription_upsert_raw(
+                    id,
+                    name,
+                    url,
+                    !disabled,
+                    interval,
+                )
+                .await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Enable { profile_id, json: j }) => {
+                let target = profile_id.trim();
+                if target.is_empty() || target.eq_ignore_ascii_case("auto") {
+                    bail!("specify a custom subscription profile ID to enable");
+                }
+                let current = localclient::vpn_subscriptions_list_raw().await?;
+                let existing = current
+                    .custom_subscriptions
+                    .into_iter()
+                    .find(|c| c.id == target)
+                    .ok_or_else(|| anyhow::anyhow!("custom subscription {target:?} not found"))?;
+                let view = localclient::vpn_subscription_upsert_raw(
+                    Some(existing.id),
+                    existing.name,
+                    existing.url,
+                    true,
+                    existing.update_interval_hours,
+                )
+                .await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Disable { profile_id, json: j }) => {
+                let target = profile_id.trim();
+                if target.is_empty() || target.eq_ignore_ascii_case("auto") {
+                    bail!("cannot disable the assigned MeshHarbor VPN subscription (`auto`)");
+                }
+                let current = localclient::vpn_subscriptions_list_raw().await?;
+                let existing = current
+                    .custom_subscriptions
+                    .into_iter()
+                    .find(|c| c.id == target)
+                    .ok_or_else(|| anyhow::anyhow!("custom subscription {target:?} not found"))?;
+                let view = localclient::vpn_subscription_upsert_raw(
+                    Some(existing.id),
+                    existing.name,
+                    existing.url,
+                    false,
+                    existing.update_interval_hours,
+                )
+                .await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+            Some(VpnSubAction::Rm { profile_id, json: j }) => {
+                let target = profile_id.trim().to_string();
+                if target.is_empty() {
+                    bail!("subscription profile ID cannot be empty");
+                }
+                let view = localclient::vpn_subscription_remove_raw(target).await?;
+                if j || json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    print!("{}", format_vpn_subscriptions_list(&view));
+                }
+                Ok(())
+            }
+        },
+        VpnAction::Web { action, json } => match action {
+            None | Some(VpnWebAction::Status { .. }) => {
+                let want_json = match action {
+                    Some(VpnWebAction::Status { json: j }) => j || json,
+                    _ => json,
+                };
+                let status = localclient::vpn_status_raw().await?;
+                print_vpn_web_status(&status, want_json)
+            }
+            Some(VpnWebAction::On { port, lan, json: j }) => {
+                if let Some(p) = port
+                    && p < 1024
+                {
+                    bail!("--port must be between 1024 and 65535");
+                }
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    enabled: Some(true),
+                    port,
+                    allow_lan: lan,
+                    secret: None,
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+            Some(VpnWebAction::Off { json: j }) => {
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    enabled: Some(false),
+                    ..Default::default()
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+            Some(VpnWebAction::Port { port, json: j }) => {
+                if port < 1024 {
+                    bail!("port must be between 1024 and 65535");
+                }
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    port: Some(port),
+                    ..Default::default()
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+            Some(VpnWebAction::Lan { state, json: j }) => {
+                let allow_lan = parse_on_off_flag(&state)?;
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    allow_lan: Some(allow_lan),
+                    ..Default::default()
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+            Some(VpnWebAction::Secret { secret, json: j }) => {
+                let trimmed = secret.trim();
+                if trimmed.is_empty() {
+                    bail!("secret cannot be blank; use `mh vpn web clear-secret` to remove it");
+                }
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    secret: Some(trimmed.to_string()),
+                    ..Default::default()
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+            Some(VpnWebAction::ClearSecret { json: j }) => {
+                let status = localclient::vpn_web_ui_configure_raw(LocalVpnWebUiReq {
+                    secret: Some(String::new()),
+                    ..Default::default()
+                })
+                .await?;
+                print_vpn_web_status(&status, j || json)
+            }
+        },
     }
+}
+
+/// Parse an `on`/`off`/`true`/`false` toggle flag.
+pub fn parse_on_off_flag(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => bail!("invalid toggle value {other:?}: expected on or off"),
+    }
+}
+
+fn print_vpn_web_status(status: &LocalVpnStatus, json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "web_ui_enabled": status.web_ui_enabled,
+                "web_ui_listen": status.web_ui_listen,
+                "web_ui_urls": status.web_ui_urls,
+                "web_ui_auth_required": status.web_ui_auth_required,
+            }))?
+        );
+    } else {
+        print!("{}", format_vpn_web_status(status));
+    }
+    Ok(())
+}
+
+/// Pure human-readable formatter for `mh vpn web [status]`.
+pub fn format_vpn_web_status(st: &LocalVpnStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "local web panel: {}",
+        if st.web_ui_enabled { "running" } else { "stopped" }
+    );
+    let _ = writeln!(
+        out,
+        "listen:          {}",
+        st.web_ui_listen.as_deref().unwrap_or(DASH)
+    );
+    let _ = writeln!(
+        out,
+        "auth secret:     {}",
+        if st.web_ui_auth_required {
+            "required"
+        } else {
+            "none (LAN allowlist only)"
+        }
+    );
+    if st.web_ui_urls.is_empty() {
+        let _ = writeln!(out, "urls:            {DASH}");
+    } else {
+        let _ = writeln!(out, "urls:            {}", st.web_ui_urls.join("  "));
+    }
+    out
 }
 
 /// Validate an optional connection ID passed to `mh vpn connections close [ID]`.
@@ -1091,6 +1520,246 @@ pub fn format_vpn_connections(st: &LocalVpnStatus) -> String {
     out
 }
 
+/// Format a Unix expiry timestamp in seconds (`0` = never) as `YYYY-MM-DD UTC`.
+pub fn format_subscription_expiry(expire_secs: i64) -> String {
+    if expire_secs <= 0 {
+        return "never".to_string();
+    }
+    // Civil date from Unix days (Howard Hinnant algorithm, pure stdlib).
+    let z = expire_secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} UTC")
+}
+
+/// Format subscription traffic usage, quota, and expiry compactly.
+pub fn format_subscription_userinfo(ui: &LocalVpnSubscriptionUserinfo) -> String {
+    let used = ui.upload.saturating_add(ui.download);
+    let quota_part = if ui.total > 0 {
+        let pct = ((used as f64 / ui.total as f64) * 100.0).min(100.0);
+        format!(
+            "{} / {} ({pct:.1}%)",
+            format_bytes(used),
+            format_bytes(ui.total)
+        )
+    } else {
+        format!("{} / unlimited", format_bytes(used))
+    };
+    format!(
+        "{quota_part} [↑{} / ↓{}] · expires {}",
+        format_bytes(ui.upload),
+        format_bytes(ui.download),
+        format_subscription_expiry(ui.expire)
+    )
+}
+
+/// Pure human-readable table formatter for `mh vpn sub ls`.
+pub fn format_vpn_subscriptions_list(view: &LocalVpnSubscriptionsView) -> String {
+    let mut out = String::new();
+    let active_id = if view.active_subscription_id.is_empty() {
+        "auto"
+    } else {
+        view.active_subscription_id.as_str()
+    };
+    let active_name = if view.applied_profile_name.is_empty() {
+        "MeshHarbor VPN"
+    } else {
+        view.applied_profile_name.as_str()
+    };
+    let _ = writeln!(
+        out,
+        "active profile: {active_name} ({active_id}, rev {}, prefs rev {})",
+        view.applied_revision, view.prefs_revision
+    );
+    if let Some(err) = view.last_sync_error.as_deref() {
+        let _ = writeln!(out, "last sync err:  {err}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<2} {:<16} {:<24} {:<10} {:<7} DETAIL",
+        "", "ID", "NAME", "STATUS", "NODES"
+    );
+
+    let auto_mark = if active_id == "auto" { "*" } else { " " };
+    match view.auto_profile.as_ref() {
+        Some(auto) => {
+            let status = if auto.allowed {
+                "ready".to_string()
+            } else {
+                format!(
+                    "denied({})",
+                    auto.deny_reason.as_deref().unwrap_or("blocked")
+                )
+            };
+            let detail = auto
+                .userinfo
+                .as_ref()
+                .map(format_subscription_userinfo)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} confirmed IP groups",
+                        auto.confirmed_ip_group_count
+                    )
+                });
+            let _ = writeln!(
+                out,
+                "{auto_mark:<2} {:<16} {:<24} {:<10} {:<7} {detail}",
+                "auto",
+                if auto.label.is_empty() {
+                    "MeshHarbor VPN"
+                } else {
+                    auto.label.as_str()
+                },
+                status,
+                auto.node_count
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "{auto_mark:<2} {:<16} {:<24} {:<10} {:<7} (not synced yet)",
+                "auto", "MeshHarbor VPN", "pending", 0
+            );
+        }
+    }
+
+    for custom in &view.custom_subscriptions {
+        let mark = if active_id == custom.id { "*" } else { " " };
+        let status = if !custom.enabled {
+            "disabled"
+        } else if custom.last_error.is_some() {
+            "error"
+        } else if custom.node_count > 0 {
+            "ready"
+        } else {
+            "pending"
+        };
+        let detail = if let Some(err) = custom.last_error.as_deref() {
+            format!("err: {err}")
+        } else if let Some(ref ui) = custom.userinfo {
+            format_subscription_userinfo(ui)
+        } else {
+            format!("every {}h · {}", custom.update_interval_hours, custom.url)
+        };
+        let _ = writeln!(
+            out,
+            "{mark:<2} {:<16} {:<24} {:<10} {:<7} {detail}",
+            custom.id, custom.name, status, custom.node_count
+        );
+    }
+    out
+}
+
+/// Pure human-readable detailed formatter for `mh vpn sub info`.
+pub fn format_vpn_subscription_info(view: &LocalVpnSubscriptionsView) -> String {
+    let mut out = String::new();
+    let active_id = if view.active_subscription_id.is_empty() {
+        "auto"
+    } else {
+        view.active_subscription_id.as_str()
+    };
+    let _ = writeln!(out, "=== MeshHarbor VPN Subscriptions ===");
+    let _ = writeln!(
+        out,
+        "Active Profile: {} ({active_id})",
+        if view.applied_profile_name.is_empty() {
+            "MeshHarbor VPN"
+        } else {
+            view.applied_profile_name.as_str()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Revisions:      subscription rev {} / prefs rev {}",
+        view.applied_revision, view.prefs_revision
+    );
+    if let Some(err) = view.last_sync_error.as_deref() {
+        let _ = writeln!(out, "Last Sync Err:  {err}");
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "--- Assigned Subscription (auto) ---");
+    match view.auto_profile.as_ref() {
+        Some(auto) => {
+            let _ = writeln!(
+                out,
+                "Label:          {}",
+                if auto.label.is_empty() {
+                    "MeshHarbor VPN"
+                } else {
+                    auto.label.as_str()
+                }
+            );
+            let _ = writeln!(
+                out,
+                "Access:         {}",
+                if auto.allowed {
+                    "allowed".to_string()
+                } else {
+                    format!(
+                        "denied ({})",
+                        auto.deny_reason.as_deref().unwrap_or("revoked")
+                    )
+                }
+            );
+            let _ = writeln!(
+                out,
+                "Nodes / Groups: {} nodes, {} confirmed exit-IP groups",
+                auto.node_count, auto.confirmed_ip_group_count
+            );
+            if let Some(ref ui) = auto.userinfo {
+                let _ = writeln!(out, "Traffic Quota:  {}", format_subscription_userinfo(ui));
+            } else if let Some(exp_ms) = auto.expires_at_ms {
+                let _ = writeln!(
+                    out,
+                    "Expires:        {}",
+                    format_subscription_expiry(exp_ms / 1_000)
+                );
+            }
+            if let Some(err) = auto.last_error.as_deref() {
+                let _ = writeln!(out, "Last Error:     {err}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "Status:         not synced yet (run `mh vpn sub sync`)");
+        }
+    }
+
+    if !view.custom_subscriptions.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "--- Custom External Subscriptions ({}) ---",
+            view.custom_subscriptions.len()
+        );
+        for c in &view.custom_subscriptions {
+            let active_tag = if active_id == c.id { " [ACTIVE]" } else { "" };
+            let state = if c.enabled { "enabled" } else { "disabled" };
+            let _ = writeln!(
+                out,
+                "• {} ({}){active_tag} — {state}, {} nodes, refresh {}h",
+                c.name, c.id, c.node_count, c.update_interval_hours
+            );
+            let _ = writeln!(out, "  URL:   {}", c.url);
+            if let Some(ref ui) = c.userinfo {
+                let _ = writeln!(out, "  Quota: {}", format_subscription_userinfo(ui));
+            }
+            if let Some(err) = c.last_error.as_deref() {
+                let _ = writeln!(out, "  Error: {err}");
+            }
+        }
+    }
+    out
+}
+
 /// Pure human-readable formatter for `LocalVpnStatus`.
 pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
     let mut out = String::new();
@@ -1141,6 +1810,40 @@ pub fn format_vpn_status(st: &LocalVpnStatus) -> String {
         effective_template_label(st),
         tpl_sha
     );
+    if let Some(sub_id) = st.active_subscription_id.as_deref() {
+        let prof_name = st
+            .active_profile_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MeshHarbor VPN");
+        let _ = writeln!(
+            out,
+            "subscription:   {prof_name} ({sub_id}, rev {}, {} nodes)",
+            st.subscription_revision, st.subscription_node_count
+        );
+    }
+    if let Some(ref ui) = st.subscription_userinfo {
+        let _ = writeln!(out, "quota:          {}", format_subscription_userinfo(ui));
+    }
+    if let Some(err) = st.subscription_last_error.as_deref() {
+        let _ = writeln!(out, "sub error:      {err}");
+    }
+    if st.web_ui_enabled {
+        let urls = if st.web_ui_urls.is_empty() {
+            st.web_ui_listen
+                .as_deref()
+                .unwrap_or(DASH)
+                .to_string()
+        } else {
+            st.web_ui_urls.join(", ")
+        };
+        let auth_tag = if st.web_ui_auth_required {
+            " [secret]"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "web panel:      {urls}{auth_tag}");
+    }
     let _ = writeln!(
         out,
         "options:        cn_bypass={} adblock={} ipv6={}",
@@ -1970,5 +2673,237 @@ mod tests {
                 .contains("connection_id must not be blank; omit ID to close all"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn vpn_sub_cli_parsing_and_formatters_cover_all_commands_without_version_labels() {
+        use clap::Parser;
+        use tunnel_core::localapi::{
+            LocalVpnAutoProfileSummary, LocalVpnCustomSubscriptionSummary,
+            LocalVpnSubscriptionUserinfo, LocalVpnSubscriptionsView,
+        };
+
+        #[derive(Debug, Parser)]
+        struct TestVpnCli {
+            #[command(subcommand)]
+            action: VpnAction,
+        }
+
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "ls"]).unwrap().action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Ls { json: false }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "info", "--json"])
+                .unwrap()
+                .action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Info { json: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "sync"]).unwrap().action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Sync {
+                    profile_id: None,
+                    json: false
+                }),
+                ..
+            }
+        ));
+        match TestVpnCli::try_parse_from(["vpn", "sub", "use", "ext-1"])
+            .unwrap()
+            .action
+        {
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Use { profile_id, .. }),
+                ..
+            } => assert_eq!(profile_id, "ext-1"),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        match TestVpnCli::try_parse_from([
+            "vpn",
+            "sub",
+            "add",
+            "My Airport",
+            "https://sub.example.com/clash",
+            "--interval",
+            "6",
+        ])
+        .unwrap()
+        .action
+        {
+            VpnAction::Sub {
+                action:
+                    Some(VpnSubAction::Add {
+                        name,
+                        url,
+                        interval,
+                        disabled,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(name, "My Airport");
+                assert_eq!(url, "https://sub.example.com/clash");
+                assert_eq!(interval, 6);
+                assert!(!disabled);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "enable", "ext-1"])
+                .unwrap()
+                .action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Enable { .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "disable", "ext-1"])
+                .unwrap()
+                .action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Disable { .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "sub", "rm", "ext-1"])
+                .unwrap()
+                .action,
+            VpnAction::Sub {
+                action: Some(VpnSubAction::Rm { .. }),
+                ..
+            }
+        ));
+
+        let view = LocalVpnSubscriptionsView {
+            active_subscription_id: "auto".into(),
+            applied_profile_name: "MeshHarbor VPN".into(),
+            applied_revision: 12,
+            prefs_revision: 3,
+            auto_profile: Some(LocalVpnAutoProfileSummary {
+                subscription_id: "sub-1".into(),
+                label: "MeshHarbor VPN".into(),
+                revision: 12,
+                allowed: true,
+                userinfo: Some(LocalVpnSubscriptionUserinfo {
+                    upload: 1024 * 1024,
+                    download: 9 * 1024 * 1024,
+                    total: 100 * 1024 * 1024,
+                    expire: 1_893_456_000,
+                }),
+                node_count: 21,
+                confirmed_ip_group_count: 7,
+                ..Default::default()
+            }),
+            custom_subscriptions: vec![LocalVpnCustomSubscriptionSummary {
+                id: "ext-1".into(),
+                name: "My Airport".into(),
+                url: "https://sub.example.com/clash".into(),
+                enabled: true,
+                update_interval_hours: 12,
+                node_count: 8,
+                ..Default::default()
+            }],
+            last_sync_error: None,
+        };
+
+        let list_txt = format_vpn_subscriptions_list(&view);
+        assert!(list_txt.contains("MeshHarbor VPN"));
+        assert!(list_txt.contains("My Airport"));
+        assert!(list_txt.contains("21"));
+        assert!(list_txt.contains("2030-01-01 UTC"));
+        assert!(!list_txt.to_ascii_lowercase().contains("v1"));
+        assert!(!list_txt.to_ascii_lowercase().contains("v2"));
+
+        let info_txt = format_vpn_subscription_info(&view);
+        assert!(info_txt.contains("21 nodes, 7 confirmed exit-IP groups"));
+        assert!(info_txt.contains("10.00 MiB / 100.00 MiB (10.0%)"));
+        assert!(!info_txt.to_ascii_lowercase().contains("v1"));
+        assert!(!info_txt.to_ascii_lowercase().contains("v2"));
+    }
+
+    #[test]
+    fn vpn_web_cli_parsing_and_formatter_cover_all_commands_without_version_labels() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestVpnCli {
+            #[command(subcommand)]
+            action: VpnAction,
+        }
+
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web"]).unwrap().action,
+            VpnAction::Web { action: None, json: false }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "status", "--json"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::Status { json: true }), .. }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "on", "--port", "19090", "--lan", "true"])
+                .unwrap()
+                .action,
+            VpnAction::Web {
+                action: Some(VpnWebAction::On {
+                    port: Some(19090),
+                    lan: Some(true),
+                    json: false
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "off"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::Off { .. }), .. }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "port", "19191"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::Port { port: 19191, .. }), .. }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "lan", "on"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::Lan { .. }), .. }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "secret", "my-pass"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::Secret { .. }), .. }
+        ));
+        assert!(matches!(
+            TestVpnCli::try_parse_from(["vpn", "web", "clear-secret"]).unwrap().action,
+            VpnAction::Web { action: Some(VpnWebAction::ClearSecret { .. }), .. }
+        ));
+
+        assert_eq!(parse_on_off_flag("on").unwrap(), true);
+        assert_eq!(parse_on_off_flag("off").unwrap(), false);
+        assert!(parse_on_off_flag("maybe").is_err());
+
+        let st = LocalVpnStatus {
+            web_ui_enabled: true,
+            web_ui_listen: Some("0.0.0.0:19090".into()),
+            web_ui_urls: vec![
+                "http://192.168.1.1:19090/".into(),
+                "http://127.0.0.1:19090/".into(),
+            ],
+            web_ui_auth_required: true,
+            ..Default::default()
+        };
+        let web_txt = format_vpn_web_status(&st);
+        assert!(web_txt.contains("running"));
+        assert!(web_txt.contains("http://192.168.1.1:19090/"));
+        assert!(web_txt.contains("required"));
+        assert!(!web_txt.to_ascii_lowercase().contains("v1"));
+        assert!(!web_txt.to_ascii_lowercase().contains("v2"));
+
+        let status_txt = format_vpn_status(&st);
+        assert!(status_txt.contains("web panel:      http://192.168.1.1:19090/, http://127.0.0.1:19090/ [secret]"));
     }
 }

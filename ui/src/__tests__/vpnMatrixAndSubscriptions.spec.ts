@@ -46,6 +46,15 @@ const FIXED_NOW_MS = 1_798_000_000_000
 function mkMatrixPayload(): VpnAdminMatrixPayload {
   return {
     revision: 3,
+    fabric_status: {
+      business_id: 'meshharbor-vpn',
+      configured: true,
+      applied_revision: 3,
+      edges_count: 21,
+      converged_paths: 21,
+      last_error: null,
+      updated_at_ms: FIXED_NOW_MS,
+    },
     lines: [
       {
         id: 'line-hk-bgp',
@@ -99,7 +108,7 @@ function mkMatrixPayload(): VpnAdminMatrixPayload {
         exit_id: 'exit-tyo',
         traffic_class: 'interactive',
         multiplier_ppm: 1_000_000,
-        protocols: ['ss2022', 'vless_reality_vision'],
+        protocols: ['ss2022', 'vless-reality'],
         public_port: 44301,
         enabled: true,
       },
@@ -118,6 +127,14 @@ function mkMatrixPayload(): VpnAdminMatrixPayload {
 }
 
 function mkSubscriptionRecord(over: Partial<VpnSubscriptionRecord> = {}): VpnSubscriptionRecord {
+  const urls = {
+    auto: 'https://sub.example.net/api/vpn/sub/tok-alice',
+    clash: 'https://sub.example.net/api/vpn/sub/tok-alice?format=clash',
+    shadowrocket: 'https://sub.example.net/api/vpn/sub/tok-alice?format=shadowrocket',
+    v2ray: 'https://sub.example.net/api/vpn/sub/tok-alice?format=v2ray',
+    singbox: 'https://sub.example.net/api/vpn/sub/tok-alice?format=singbox',
+    native: 'https://sub.example.net/api/vpn/sub/tok-alice?format=native',
+  }
   return {
     user_id: 'u-alice',
     username: 'alice',
@@ -133,34 +150,67 @@ function mkSubscriptionRecord(over: Partial<VpnSubscriptionRecord> = {}): VpnSub
     device_limit: 5,
     active_devices: 2,
     sub_token_rev: 4,
-    sub_urls: {
-      clash: 'https://sub.example.net/v1/sub/tok-alice?format=clash',
-      shadowrocket: 'https://sub.example.net/v1/sub/tok-alice?format=shadowrocket',
-      v2ray: 'https://sub.example.net/v1/sub/tok-alice?format=v2ray',
-      singbox: 'https://sub.example.net/v1/sub/tok-alice?format=singbox',
-      native: 'https://sub.example.net/v1/sub/tok-alice?format=native',
-    },
+    urls,
+    sub_urls: urls,
     ...over,
   }
 }
 
 function mkUserMatrix(over: Partial<VpnUserMatrixResponse> = {}): VpnUserMatrixResponse {
   const base = mkMatrixPayload()
+  const urls = {
+    auto: 'https://sub.example.net/api/vpn/sub/tok-alice',
+    clash: 'https://sub.example.net/api/vpn/sub/tok-alice?format=clash',
+    shadowrocket: 'https://sub.example.net/api/vpn/sub/tok-alice?format=shadowrocket',
+    v2ray: 'https://sub.example.net/api/vpn/sub/tok-alice?format=v2ray',
+    singbox: 'https://sub.example.net/api/vpn/sub/tok-alice?format=singbox',
+    native: 'https://sub.example.net/api/vpn/sub/tok-alice?format=native',
+  }
   return {
+    tenant_id: TENANT_ID,
+    user_id: 'u-alice',
     lines: base.lines,
     exits: base.exits,
     cells: base.cells.filter((c) => c.enabled),
-    subscription: mkSubscriptionRecord(),
-    active_profile_id: 'auto',
-    custom_profiles: [
-      {
-        id: 'sub-ext-1',
-        name: 'External Backup',
-        url: 'https://airport.example.org/clash?token=abc',
-        updated_at_ms: FIXED_NOW_MS - 300_000,
-        enabled: true,
-      },
-    ],
+    subscription: {
+      id: 'sub-alice',
+      label: 'Alice Chen',
+      revision: 4,
+      group_ids: ['grp-pro'],
+      extra_cell_ids: [],
+      has_legacy_xboard_token: false,
+      urls,
+    },
+    limits: {
+      status: 'active',
+      allowed: true,
+      denial_reason: null,
+      suspended: false,
+      expires_at_ms: FIXED_NOW_MS + 30 * 24 * 60 * 60 * 1000,
+      traffic_quota_bytes: 200 * BYTES_PER_GB,
+      traffic_used_bytes: 50 * BYTES_PER_GB,
+      traffic_remaining_bytes: 150 * BYTES_PER_GB,
+      traffic_reset_day: 15,
+      next_reset_at_ms: FIXED_NOW_MS + 15 * 24 * 60 * 60 * 1000,
+      speed_limit_mbps: 500,
+      device_limit: 5,
+      active_devices: 2,
+      max_concurrent_flows: 256,
+    },
+    profiles: {
+      active_subscription_id: 'auto',
+      auto_subscription_url: urls.auto,
+      custom_subscriptions: [
+        {
+          id: 'sub-ext-1',
+          name: 'External Backup',
+          url: 'https://airport.example.org/clash?token=abc',
+          updated_at_ms: FIXED_NOW_MS - 300_000,
+          enabled: true,
+        },
+      ],
+      revision: 2,
+    },
     revision: 3,
     synced_at_ms: FIXED_NOW_MS,
     ...over,
@@ -322,31 +372,42 @@ describe('useVpnStore matrix, permission groups, subscriptions & LKG rollback ac
     expect(store.matrixApiSupported).toBe(false)
     expect(store.error).toBeNull()
 
-    // Modern MB1 server response
+    // Authoritative matrix response using response.profiles, response.limits, response.subscription.urls
     mockApi.get.mockResolvedValueOnce(mkUserMatrix())
     const loaded = await store.fetchUserMatrix(TENANT_ID)
     expect(mockApi.get).toHaveBeenLastCalledWith(`/tenant/${TENANT_ID}/vpn/matrix`)
     expect(loaded?.cells).toHaveLength(1)
     expect(store.matrixApiSupported).toBe(true)
     expect(store.userAssignedCells).toHaveLength(1)
+    expect(store.userSubscription?.urls?.clash).toContain('format=clash')
     expect(store.userSubscription?.sub_urls.clash).toContain('format=clash')
+    expect(store.userLimits?.traffic_quota_bytes).toBe(200 * BYTES_PER_GB)
     expect(store.activeSubscriptionProfileId).toBe('auto')
+    expect(store.subscriptionProfilesRevision).toBe(2)
     expect(store.customSubscriptions).toHaveLength(1)
 
-    // Switch active profile to external subscription
+    // Switch active profile to external subscription using exact backend DTO fields
     mockApi.put.mockResolvedValueOnce({
-      active_profile_id: 'sub-ext-1',
-      profiles: store.customSubscriptions,
+      active_subscription_id: 'sub-ext-1',
+      custom_subscriptions: store.customSubscriptions,
+      revision: 3,
     })
     await store.saveCustomSubscriptions(TENANT_ID, {
-      active_profile_id: 'sub-ext-1',
-      profiles: store.customSubscriptions,
+      active_subscription_id: 'sub-ext-1',
+      custom_subscriptions: store.customSubscriptions,
+      expected_revision: 2,
     })
     expect(mockApi.put).toHaveBeenCalledWith(
       `/tenant/${TENANT_ID}/vpn/profiles/subscriptions`,
-      expect.objectContaining({ active_profile_id: 'sub-ext-1' }),
+      expect.objectContaining({
+        active_subscription_id: 'sub-ext-1',
+        custom_subscriptions: expect.any(Array),
+        expected_revision: 2,
+      }),
     )
     expect(store.activeSubscriptionProfileId).toBe('sub-ext-1')
+    expect(store.subscriptionProfilesRevision).toBe(3)
+    expect(store.userMatrix?.profiles?.active_subscription_id).toBe('sub-ext-1')
   })
 
   it('performs full admin matrix, permission group, subscription, token rotation, usage summary, and LKG rollback flows', async () => {
@@ -420,11 +481,12 @@ describe('useVpnStore matrix, permission groups, subscriptions & LKG rollback ac
     mockApi.post.mockResolvedValueOnce({
       ...sub,
       sub_token_rev: 5,
-      sub_urls: { ...sub.sub_urls, clash: 'https://sub.example.net/v1/sub/tok-alice-v5?format=clash' },
+      urls: { ...sub.urls, clash: 'https://sub.example.net/api/vpn/sub/tok-alice-new?format=clash' },
+      sub_urls: { ...sub.sub_urls, clash: 'https://sub.example.net/api/vpn/sub/tok-alice-new?format=clash' },
     })
     const rotated = await store.rotateSubscriptionToken(TENANT_ID, 'u-alice')
     expect(rotated.sub_token_rev).toBe(5)
-    expect(store.adminSubscriptions[0].sub_urls.clash).toContain('tok-alice-v5')
+    expect(store.adminSubscriptions[0].sub_urls.clash).toContain('tok-alice-new')
 
     // Gateway LKG rollback
     mockApi.post.mockResolvedValueOnce(
@@ -470,11 +532,13 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     return vuetify
   }
 
-  it('renders VpnSubscriptionsCard with multi-format copy URLs, Sync Now, and Clash Verge custom profile switching', async () => {
+  it('renders VpnSubscriptionsCard with multi-format copy URLs, real Sync Now, and authoritative Clash Verge custom profile switching', async () => {
     const store = useVpnStore()
-    store.userMatrix = mkUserMatrix()
-    store.activeSubscriptionProfileId = 'auto'
-    store.customSubscriptions = [...(store.userMatrix.custom_profiles ?? [])]
+    const userMatrix = mkUserMatrix()
+    store.userMatrix = userMatrix
+    store.activeSubscriptionProfileId = userMatrix.profiles?.active_subscription_id ?? 'auto'
+    store.customSubscriptions = [...(userMatrix.profiles?.custom_subscriptions ?? [])]
+    store.subscriptionProfilesRevision = userMatrix.profiles?.revision ?? 0
 
     const w = mount(VpnSubscriptionsCard, {
       props: { tenantId: TENANT_ID },
@@ -488,22 +552,53 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     expect(w.find('[data-testid="vpn-sub-status-badge"]').text()).toContain('Active')
     expect(w.find('[data-testid="vpn-sub-cell-count"]').text()).toContain('1')
     expect(w.find('[data-testid="vpn-sub-quota-text"]').text()).toContain('50.0 GB / 200.0 GB')
+    expect(w.find('[data-testid="vpn-sub-reconcile-status"]').text()).toContain('rev 2')
 
-    // Copy Clash & sing-box subscription URLs
+    // Copy Clash & sing-box subscription URLs from subscription.urls
     await w.find('[data-testid="vpn-sub-copy-clash"]').trigger('click')
-    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/v1/sub/tok-alice?format=clash')
+    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/api/vpn/sub/tok-alice?format=clash')
 
     await w.find('[data-testid="vpn-sub-copy-singbox"]').trigger('click')
-    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/v1/sub/tok-alice?format=singbox')
+    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/api/vpn/sub/tok-alice?format=singbox')
 
-    // Switch active profile to custom external subscription
+    // Switch active profile to custom external subscription using authoritative backend DTO keys
     mockApi.put.mockResolvedValueOnce({
-      active_profile_id: 'sub-ext-1',
-      profiles: store.customSubscriptions,
+      active_subscription_id: 'sub-ext-1',
+      custom_subscriptions: store.customSubscriptions,
+      revision: 3,
     })
     await w.find('[data-testid="vpn-sub-activate-sub-ext-1"]').trigger('click')
     await flushPromises()
+    expect(mockApi.put).toHaveBeenLastCalledWith(
+      `/tenant/${TENANT_ID}/vpn/profiles/subscriptions`,
+      expect.objectContaining({
+        active_subscription_id: 'sub-ext-1',
+        custom_subscriptions: expect.any(Array),
+        expected_revision: 2,
+      }),
+    )
     expect(store.activeSubscriptionProfileId).toBe('sub-ext-1')
+    expect(store.subscriptionProfilesRevision).toBe(3)
+
+    // Refresh external profile runs real server sync (GET /vpn/matrix + topology) — NO fake PUT timestamp mutation!
+    const putCountBeforeRefresh = mockApi.put.mock.calls.length
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/vpn/matrix')) {
+        return mkUserMatrix({
+          profiles: {
+            active_subscription_id: 'sub-ext-1',
+            custom_subscriptions: store.customSubscriptions,
+            revision: 3,
+          },
+        })
+      }
+      if (path.endsWith('/vpn/topology')) return mkTopology()
+      return {}
+    })
+    await w.find('[data-testid="vpn-sub-refresh-sub-ext-1"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put.mock.calls.length).toBe(putCountBeforeRefresh)
+    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/vpn/matrix`)
 
     // Import new custom external subscription (first reject invalid URL, then accept valid HTTPS)
     await w.find('[data-testid="vpn-sub-add-toggle"]').trigger('click')
@@ -511,7 +606,10 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     await w.find('[data-testid="vpn-sub-add-submit"]').trigger('click')
     expect(w.find('[data-testid="vpn-sub-error-alert"]').exists()).toBe(true)
 
-    mockApi.put.mockImplementationOnce(async (_url, body) => body as Record<string, unknown>)
+    mockApi.put.mockImplementationOnce(async (_url, body) => ({
+      ...(body as Record<string, unknown>),
+      revision: 4,
+    }))
     await w.find('[data-testid="vpn-sub-add-name"] input').setValue('My Clash Sub')
     await w.find('[data-testid="vpn-sub-add-url"] input').setValue('https://my-sub.example.com/profile.yaml')
     await w.find('[data-testid="vpn-sub-add-submit"]').trigger('click')
@@ -519,8 +617,11 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     expect(store.customSubscriptions).toHaveLength(2)
     expect(store.customSubscriptions[1].name).toBe('My Clash Sub')
 
-    // Removing the currently active custom profile reverts active_profile_id cleanly to 'auto'
-    mockApi.put.mockImplementationOnce(async (_url, body) => body as Record<string, unknown>)
+    // Removing the currently active custom profile reverts active_subscription_id cleanly to 'auto'
+    mockApi.put.mockImplementationOnce(async (_url, body) => ({
+      ...(body as Record<string, unknown>),
+      revision: 5,
+    }))
     await w.find('[data-testid="vpn-sub-remove-sub-ext-1"]').trigger('click')
     await flushPromises()
     expect(store.activeSubscriptionProfileId).toBe('auto')
@@ -574,21 +675,28 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     // Zero raw checkbox inputs
     expect(w.findAll('input[type="checkbox"]')).toHaveLength(0)
 
+    // HarborFabric convergence status displayed cleanly
+    expect(w.find('[data-testid="vpn-matrix-fabric-status"]').text()).toContain('HarborFabric')
+    expect(w.find('[data-testid="vpn-matrix-fabric-status"]').text()).toContain('21/21')
+
     // Verified outbound IP freshness badges on column headers
     expect(w.find('[data-testid="vpn-matrix-col-ip-exit-tyo"]').classes()).toContain('vpn-ip-fresh-badge--fresh')
     expect(w.find('[data-testid="vpn-matrix-col-ip-exit-sjc"]').classes()).toContain('vpn-ip-fresh-badge--stale')
 
-    // Toggle disabled cell (JP-IEPL × SanJose) on via styled role="switch", change multiplier to 2x, save
+    // Toggle disabled cell (JP-IEPL × SanJose) on via styled role="switch", change multiplier to 2x, enable vless-reality, save
     const cellSwitch = w.find('[data-testid="vpn-matrix-cell-toggle-line-jp-iepl-exit-sjc"]')
     expect(cellSwitch.attributes('role')).toBe('switch')
     expect(cellSwitch.attributes('aria-checked')).toBe('false')
     await cellSwitch.trigger('click')
     expect(cellSwitch.attributes('aria-checked')).toBe('true')
 
-    // Inspector opens automatically for toggled cell; set multiplier to 2x & enable VLESS-Reality-Vision
+    // Inspector opens automatically for toggled cell; set multiplier to 2x & enable VLESS-Reality
     expect(w.find('[data-testid="vpn-matrix-cell-inspector"]').exists()).toBe(true)
     await w.find('[data-testid="vpn-matrix-mult-2x"]').trigger('click')
-    await w.find('[data-testid="vpn-matrix-proto-vless_reality_vision"]').trigger('click')
+    await w.find('[data-testid="vpn-matrix-proto-vless-reality"]').trigger('click')
+
+    // Enabling a brand-new cell (HK-BGP × SanJose) defaults to ['ss2022', 'vless-reality'] (NOT vless_reality_vision!)
+    await w.find('[data-testid="vpn-matrix-cell-toggle-line-hk-bgp-exit-sjc"]').trigger('click')
 
     mockApi.put.mockImplementationOnce(async (_url, body) => ({ ...(body as VpnAdminMatrixPayload), revision: 4 }))
     await w.find('[data-testid="vpn-matrix-save-btn"]').trigger('click')
@@ -602,7 +710,13 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
             exit_id: 'exit-sjc',
             enabled: true,
             multiplier_ppm: 2_000_000,
-            protocols: expect.arrayContaining(['ss2022', 'vless_reality_vision']),
+            protocols: expect.arrayContaining(['ss2022', 'vless-reality']),
+          }),
+          expect.objectContaining({
+            line_id: 'line-hk-bgp',
+            exit_id: 'exit-sjc',
+            enabled: true,
+            protocols: ['ss2022', 'vless-reality'],
           }),
         ]),
       }),
@@ -625,7 +739,7 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     await w.find('[data-testid="vpn-admin-sub-rotate-u-alice"]').trigger('click')
     await flushPromises()
     expect(mockApi.post).toHaveBeenCalledWith(
-      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice/rotate-token`,
+      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice/rotate`,
       {},
     )
   })
@@ -754,13 +868,13 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     expect(grpSwitch.attributes('aria-checked')).toBe('true')
 
     await w.find('[data-testid="vpn-admin-grant-sub-copy-clash"]').trigger('click')
-    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/v1/sub/tok-alice?format=clash')
+    expect(writeTextMock).toHaveBeenCalledWith('https://sub.example.net/api/vpn/sub/tok-alice?format=clash')
 
     mockApi.post.mockResolvedValueOnce(mkSubscriptionRecord({ sub_token_rev: 5 }))
     await w.find('[data-testid="vpn-admin-grant-rotate-token-btn"]').trigger('click')
     await flushPromises()
     expect(mockApi.post).toHaveBeenCalledWith(
-      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice/rotate-token`,
+      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice/rotate`,
       {},
     )
 

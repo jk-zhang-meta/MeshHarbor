@@ -2653,6 +2653,14 @@ pub enum ClientMsg {
         error: Option<String>,
     },
 
+    /// Durable SSH — correlated reply to a server `rc:ssh.mgmt_req` Web UI
+    /// session management RPC.
+    #[serde(rename = "rc:ssh.mgmt_resp")]
+    SshMgmtResponse {
+        request_id: String,
+        payload: serde_json::Value,
+    },
+
     /// Unified Smart Mesh VPN — periodic (~30 s) per-account traffic & active device
     /// usage accounting report sent by Entry/Exit nodes, plus additive per-node
     /// carrier usage & live host telemetry.
@@ -2834,6 +2842,7 @@ impl ClientMsg {
             ClientMsg::AgentGpuReport { .. } => "rc:agent.gpu_report",
             ClientMsg::VpnGatewayStatus { .. } => "rc:vpn.gateway_status",
             ClientMsg::VpnGatewayProbeResult { .. } => "rc:vpn.gateway_probe_result",
+            ClientMsg::SshMgmtResponse { .. } => "rc:ssh.mgmt_resp",
             ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
             ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
             ClientMsg::PublicIngressDial { .. } => "rc:ingress.dial",
@@ -2941,6 +2950,7 @@ impl ClientMsg {
             | ClientMsg::OverlayNetmapAck { .. }
             | ClientMsg::VpnGatewayStatus { .. }
             | ClientMsg::VpnGatewayProbeResult { .. }
+            | ClientMsg::SshMgmtResponse { .. }
             | ClientMsg::VpnUsageReport { .. }
             | ClientMsg::PublicIngressTelemetry { .. }
             | ClientMsg::PublicIngressDial { .. } => Owner::Network,
@@ -3043,6 +3053,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:agent.gpu_report", Owner::Fleet),
     ("rc:vpn.gateway_status", Owner::Network),
     ("rc:vpn.gateway_probe_result", Owner::Network),
+    ("rc:ssh.mgmt_resp", Owner::Network),
     ("rc:vpn.usage_report", Owner::Network),
     ("rc:ingress.telemetry", Owner::Network),
     ("rc:ingress.dial", Owner::Network),
@@ -5051,6 +5062,22 @@ pub enum ServerMsg {
         group_or_exits: Vec<String>,
         #[serde(default)]
         timeout_ms: u32,
+    },
+
+    /// Durable SSH — correlated Web UI session management RPC sent to an
+    /// ssh-resume-capable agent (answered by `rc:ssh.mgmt_resp`).
+    #[serde(rename = "rc:ssh.mgmt_req")]
+    SshMgmtRequest {
+        request_id: String,
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_ref: Option<String>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        include_exited: bool,
     },
 
     /// Public Ingress — authoritative edge reverse-proxy route table pushed to

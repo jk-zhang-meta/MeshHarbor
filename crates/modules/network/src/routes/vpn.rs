@@ -26,13 +26,14 @@ use meshharbor_id::{DateTimeExt, ObjectId};
 use meshharbor_id::now_ms_truncated;
 use meshharbor_core::{ApiError, extractors::auth::AuthUser};
 use meshharbor_db::models::vpn::{
-    DEFAULT_GATEWAY_DNS_PORT, DEFAULT_TEMPLATE_PRESET, DEFAULT_TRAFFIC_RESET_DAY,
-    MAX_TEMPLATE_YAML_BYTES, MAX_TRANSIT_CHAIN_HOPS, MAX_TRANSIT_CHAIN_NAME_LEN,
-    MAX_TRANSIT_CHAINS_PER_POLICY, NONE_TEMPLATE_PRESET, VpnGatewayConfig,
-    VpnNodeCarrierUsageDoc, VpnTransitChainSpecDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
-    validate_custom_rules, validate_group_selections, validate_ipv6_policy, validate_template_id,
-    validate_traffic_multiplier, validate_traffic_reset_day, validate_vpn_protocol,
-    validate_vpn_region,
+    AUTO_SUBSCRIPTION_PROFILE_ID, DEFAULT_GATEWAY_DNS_PORT, DEFAULT_TEMPLATE_PRESET,
+    DEFAULT_TRAFFIC_RESET_DAY, MAX_TEMPLATE_YAML_BYTES, MAX_TRANSIT_CHAIN_HOPS,
+    MAX_TRANSIT_CHAIN_NAME_LEN, MAX_TRANSIT_CHAINS_PER_POLICY, NONE_TEMPLATE_PRESET,
+    VpnCustomSubscriptionProfile, VpnGatewayConfig, VpnNodeCarrierUsageDoc,
+    VpnTransitChainSpecDb, VpnTransitPolicy, VpnUserGrant, VpnUserProfile,
+    VpnUserSubscriptionPrefs, validate_custom_rules, validate_group_selections,
+    validate_ipv6_policy, validate_template_id, validate_traffic_multiplier,
+    validate_traffic_reset_day, validate_vpn_protocol, validate_vpn_region,
 };
 use meshharbor_remote_control::error::Error as HubError;
 use meshharbor_remote_control::models::{
@@ -270,6 +271,211 @@ pub async fn get_agent_self_topology(
         payload.scope_rev = gateway_config_scope_rev(cfg);
     }
     Ok(Json(payload))
+}
+
+/// Auto-synced Admin-Assigned subscription projection delivered to authenticated agents.
+///
+/// Uses the exact [`crate::vpn_subscribe::CanonicalProxyNode`] serialization from
+/// `vpn_subscribe.rs` and **NEVER** distributes raw bearer subscription URLs/tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAutoSubscriptionProfileDto {
+    pub subscription_id: String,
+    pub label: String,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_reason: Option<String>,
+    pub userinfo: crate::vpn_subscribe::SubscriptionUserinfo,
+    pub confirmed_ip_groups: Vec<crate::vpn_subscribe::ConfirmedExitIpGroup>,
+    pub nodes: Vec<crate::vpn_subscribe::CanonicalProxyNode>,
+}
+
+/// Authoritative response returned by `GET` and `PUT /api/agent/self/vpn/subscriptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSubscriptionsSyncResponse {
+    pub revision: u64,
+    pub prefs_revision: u64,
+    pub active_subscription_id: String,
+    pub custom_subscriptions: Vec<VpnCustomSubscriptionProfile>,
+    pub auto_profile: Option<AgentAutoSubscriptionProfileDto>,
+}
+
+/// Pure assembler turning DB subscription preferences + canonical subscription into the
+/// agent-safe sync response (fail-closed on `!limits.allowed`, zero bearer-token leakage).
+pub fn build_agent_subscriptions_response(
+    tenant_vpn_revision: u64,
+    prefs: VpnUserSubscriptionPrefs,
+    canonical: Option<crate::vpn_subscribe::CanonicalSubscription>,
+) -> AgentSubscriptionsSyncResponse {
+    let prefs_revision = prefs.revision;
+    let active_subscription_id = prefs
+        .active_subscription_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| AUTO_SUBSCRIPTION_PROFILE_ID.to_string());
+    let sub_revision = canonical.as_ref().map(|c| c.revision).unwrap_or(0);
+    let auto_profile = canonical.map(|c| {
+        let allowed = c.limits.allowed;
+        AgentAutoSubscriptionProfileDto {
+            subscription_id: c.subscription_id,
+            label: c.label,
+            revision: c.revision,
+            expires_at_ms: c.limits.expires_at_ms,
+            allowed,
+            deny_reason: c.limits.denial_reason.map(|r| r.as_str().to_string()),
+            userinfo: c.userinfo,
+            confirmed_ip_groups: if allowed {
+                c.confirmed_ip_groups
+            } else {
+                Vec::new()
+            },
+            nodes: if allowed { c.nodes } else { Vec::new() },
+        }
+    });
+    let revision = tenant_vpn_revision
+        .saturating_add(sub_revision)
+        .saturating_add(prefs_revision);
+    AgentSubscriptionsSyncResponse {
+        revision,
+        prefs_revision,
+        active_subscription_id,
+        custom_subscriptions: prefs.custom_subscriptions,
+        auto_profile,
+    }
+}
+
+async fn authenticate_agent_for_vpn_subscriptions(
+    state: &NetworkState,
+    headers: &HeaderMap,
+) -> Result<(ObjectId, ObjectId), ApiError> {
+    let auth_agent = meshharbor_mod_fleet::auth_agent::authenticate(&state.fleet, headers).await?;
+    let invite_grant =
+        meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, auth_agent.agent_id)
+            .await
+            .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        auth_agent.agent_id,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(auth_agent.tenant_id, auth_agent.agent_id)
+        .await?;
+    if invite_grant.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some()) {
+        return Err(ApiError::Forbidden(
+            "invited/guest or externally contained (receive-only) devices are forbidden from Smart Mesh VPN"
+                .to_string(),
+        ));
+    }
+
+    let gw_cfg = state
+        .vpn
+        .find_gateway_config(auth_agent.tenant_id, auth_agent.agent_id)
+        .await?;
+    let entitlement_uid = match gw_cfg.as_ref() {
+        Some(cfg) => cfg.entitlement_user_id,
+        None => auth_agent.agent.owner_user_id,
+    };
+    let effective_tid = match resolve_effective_vpn_tenant(
+        state,
+        auth_agent.tenant_id,
+        entitlement_uid,
+    )
+    .await
+    {
+        Ok(eff) => eff.tenant_id(),
+        Err(ApiError::NotAMember | ApiError::NotFound(_)) => auth_agent.tenant_id,
+        Err(e) => return Err(e),
+    };
+    Ok((effective_tid, entitlement_uid))
+}
+
+async fn load_agent_subscriptions_response(
+    state: &NetworkState,
+    effective_tid: ObjectId,
+    entitlement_uid: ObjectId,
+    prefs: VpnUserSubscriptionPrefs,
+) -> Result<AgentSubscriptionsSyncResponse, ApiError> {
+    let tenant_rev = state
+        .vpn
+        .current_tenant_vpn_revision(effective_tid)
+        .await
+        .unwrap_or(0);
+    let canonical = match crate::vpn_matrix::find_subscription_by_user(
+        &state.db,
+        effective_tid,
+        entitlement_uid,
+    )
+    .await?
+    {
+        Some(sub) => Some(crate::vpn_subscribe::load_canonical_subscription(state, &sub).await?),
+        None => None,
+    };
+    Ok(build_agent_subscriptions_response(
+        tenant_rev, prefs, canonical,
+    ))
+}
+
+/// `GET /api/agent/self/vpn/subscriptions`
+///
+/// Agent-JWT-authenticated endpoint returning the user's authoritative custom
+/// subscription profiles and canonical Admin-Assigned subscription nodes (reusing
+/// `vpn_subscribe::load_canonical_subscription`, never exposing raw bearer token URLs).
+pub async fn get_agent_self_subscriptions(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+) -> Result<Json<AgentSubscriptionsSyncResponse>, ApiError> {
+    let (effective_tid, entitlement_uid) =
+        authenticate_agent_for_vpn_subscriptions(&state, &headers).await?;
+    let prefs =
+        crate::vpn_matrix::load_user_subscription_prefs(&state.db, effective_tid, entitlement_uid)
+            .await?;
+    let resp =
+        load_agent_subscriptions_response(&state, effective_tid, entitlement_uid, prefs).await?;
+    Ok(Json(resp))
+}
+
+/// `PUT /api/agent/self/vpn/subscriptions`
+///
+/// Agent-JWT-authenticated update for `active_subscription_id` and `custom_subscriptions`
+/// with strict schema validation (HTTP 400 on missing/malformed fields), optimistic
+/// `expected_revision` fencing (HTTP 409 on mismatch), live connected-agent sync
+/// notification, and authoritative updated response.
+pub async fn put_agent_self_subscriptions(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+    Json(raw): Json<serde_json::Value>,
+) -> Result<Json<AgentSubscriptionsSyncResponse>, ApiError> {
+    let body = crate::vpn_matrix::parse_put_profile_subscriptions_body(raw)?;
+    let (effective_tid, entitlement_uid) =
+        authenticate_agent_for_vpn_subscriptions(&state, &headers).await?;
+    let saved_prefs = crate::vpn_matrix::save_user_subscription_prefs(
+        &state.db,
+        effective_tid,
+        entitlement_uid,
+        &body,
+    )
+    .await?;
+    let _ = state.vpn.bump_tenant_vpn_revision(effective_tid).await;
+    notify_vpn_sync(
+        &state,
+        effective_tid,
+        "topology",
+        Some(&[entitlement_uid]),
+        None,
+    )
+    .await;
+    let resp = load_agent_subscriptions_response(
+        &state,
+        effective_tid,
+        entitlement_uid,
+        saved_prefs,
+    )
+    .await?;
+    Ok(Json(resp))
 }
 
 // ── 2. User VPN Routing Profile ─────────────────────────────────────────────
@@ -3488,5 +3694,120 @@ mod tests {
         );
         assert_eq!(capped_admin.max_concurrent_flows, Some(64));
         assert_eq!(capped_admin.effective_max_concurrent_flows, Some(64));
+    }
+
+    #[test]
+    fn agent_subscriptions_sync_response_uses_canonical_nodes_and_never_leaks_bearer_token() {
+        use crate::vpn_matrix::{AccessDenialReason, VpnAccountLimitsView};
+        use crate::vpn_subscribe::{
+            CanonicalProxyNode, CanonicalProxyProtocol, CanonicalSubscription,
+            ConfirmedExitIpGroup, SS2022_CIPHER_AES_256_GCM, SubscriptionUserinfo,
+        };
+
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let now = now_ms_truncated();
+        let prefs = VpnUserSubscriptionPrefs {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            custom_subscriptions: vec![VpnCustomSubscriptionProfile {
+                id: "ext-1".into(),
+                name: "Backup".into(),
+                url: "https://external.example/sub.yaml".into(),
+                updated_at_ms: 1_700_000_000_000,
+                enabled: true,
+            }],
+            active_subscription_id: Some("auto".into()),
+            revision: 3,
+            updated_at: now,
+        };
+        let node = CanonicalProxyNode {
+            name: "Tokyo(po0-gz)".into(),
+            cell_id: ObjectId::new().to_hex(),
+            line_id: ObjectId::new().to_hex(),
+            line_name: "po0-gz".into(),
+            exit_id: ObjectId::new().to_hex(),
+            exit_name: "tokyo-home".into(),
+            city: "Tokyo".into(),
+            country: "JP".into(),
+            region: "JP".into(),
+            traffic_class: "interactive".into(),
+            multiplier_ppm: 1_000_000,
+            rate_rev: 1,
+            server: "81.71.126.162".into(),
+            port: 24001,
+            verified_exit_ip: Some("219.62.10.238".into()),
+            verified_exit_ip_observed_at: Some(now),
+            protocol: CanonicalProxyProtocol::Ss2022 {
+                cipher: SS2022_CIPHER_AES_256_GCM.into(),
+                server_psk_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                user_psk_b64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            },
+        };
+        let canonical = CanonicalSubscription {
+            label: "Alice".into(),
+            subscription_id: ObjectId::new().to_hex(),
+            revision: 7,
+            generated_at: now,
+            userinfo: SubscriptionUserinfo {
+                upload: 100,
+                download: 200,
+                total: 10_000,
+                expire: 1_900_000_000,
+            },
+            limits: VpnAccountLimitsView {
+                status: "active".into(),
+                allowed: true,
+                denial_reason: None,
+                suspended: false,
+                expires_at_ms: Some(1_900_000_000_000),
+                traffic_quota_bytes: Some(10_000),
+                traffic_used_bytes: 300,
+                traffic_remaining_bytes: Some(9_700),
+                traffic_reset_day: 1,
+                next_reset_at_ms: 1_900_000_000_000,
+                speed_limit_mbps: Some(200),
+                device_limit: Some(5),
+                active_devices: 1,
+                max_concurrent_flows: Some(256),
+            },
+            nodes: vec![node],
+            confirmed_ip_groups: vec![ConfirmedExitIpGroup {
+                group_name: "📍 Tokyo [219.62.10.238]".into(),
+                verified_exit_ip: "219.62.10.238".into(),
+                city: "Tokyo".into(),
+                node_names: vec!["Tokyo(po0-gz)".into()],
+            }],
+        };
+
+        let resp = build_agent_subscriptions_response(10, prefs.clone(), Some(canonical.clone()));
+        assert_eq!(resp.revision, 20);
+        assert_eq!(resp.prefs_revision, 3);
+        assert_eq!(resp.active_subscription_id, "auto");
+        assert_eq!(resp.custom_subscriptions.len(), 1);
+        let auto = resp.auto_profile.as_ref().unwrap();
+        assert!(auto.allowed);
+        assert_eq!(auto.deny_reason, None);
+        assert_eq!(auto.nodes.len(), 1);
+        assert_eq!(auto.nodes[0].name, "Tokyo(po0-gz)");
+        assert_eq!(auto.confirmed_ip_groups.len(), 1);
+
+        // Verify exact JSON schema and zero bearer token URL leakage!
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(!json.contains("/api/vpn/sub/"));
+        assert!(!json.contains("auto_subscription_url"));
+        assert!(!json.contains("token_digest"));
+
+        // Denied subscription MUST fail closed with empty nodes & confirmed_ip_groups!
+        let mut denied_canonical = canonical;
+        denied_canonical.limits.allowed = false;
+        denied_canonical.limits.denial_reason = Some(AccessDenialReason::Expired);
+        let denied_resp = build_agent_subscriptions_response(10, prefs, Some(denied_canonical));
+        let denied_auto = denied_resp.auto_profile.as_ref().unwrap();
+        assert!(!denied_auto.allowed);
+        assert_eq!(denied_auto.deny_reason.as_deref(), Some("expired"));
+        assert!(denied_auto.nodes.is_empty());
+        assert!(denied_auto.confirmed_ip_groups.is_empty());
     }
 }

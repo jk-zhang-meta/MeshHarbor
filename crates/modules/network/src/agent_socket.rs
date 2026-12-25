@@ -473,6 +473,23 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 }
                 None
             }
+            ClientMsg::SshMgmtResponse {
+                request_id,
+                payload,
+            } => {
+                let delivered = state
+                    .fleet
+                    .rc_hub
+                    .deliver_ssh_mgmt_response(&request_id, payload);
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "ssh: mgmt response arrived with no awaiting caller"
+                    );
+                }
+                None
+            }
             ClientMsg::VpnUsageReport {
                 node_id,
                 period_ms,

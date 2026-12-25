@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MeshHarbor VPN · Local Panel</title>
+<style>
+:root{
+  --bg:#f5f5f7;--surface:#ffffff;--surface-2:#f2f2f7;--border:rgba(0,0,0,.09);
+  --text:#1d1d1f;--muted:#6e6e73;--accent:#007aff;--accent-bg:rgba(0,122,255,.11);
+  --green:#28a745;--green-bg:rgba(52,199,89,.14);--orange:#d97706;--orange-bg:rgba(255,149,0,.15);
+  --red:#dc2626;--red-bg:rgba(255,59,48,.13);--radius:14px;--shadow:0 1px 3px rgba(0,0,0,.06);
+  --bar:rgba(245,245,247,.84);
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --bg:#000000;--surface:#1c1c1e;--surface-2:#2c2c2e;--border:rgba(255,255,255,.12);
+    --text:#f5f5f7;--muted:#98989d;--accent:#0a84ff;--accent-bg:rgba(10,132,255,.18);
+    --green:#30d158;--green-bg:rgba(48,209,88,.18);--orange:#ff9f0a;--orange-bg:rgba(255,159,10,.18);
+    --red:#ff453a;--red-bg:rgba(255,69,58,.18);--shadow:0 1px 3px rgba(0,0,0,.45);
+    --bar:rgba(28,28,30,.82);
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+.topbar{position:sticky;top:0;z-index:20;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(18px);backdrop-filter:saturate(180%) blur(18px);border-bottom:1px solid var(--border)}
+.topbar-in{max-width:1120px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on{background:var(--green);box-shadow:0 0 0 3px var(--green-bg)}
+.dot.warn{background:var(--orange)}
+.seg{display:inline-flex;background:var(--surface-2);padding:3px;border-radius:10px;gap:2px;flex-wrap:wrap}
+.seg button{border:0;background:transparent;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:500;color:var(--muted);transition:background .12s,color .12s}
+.seg button.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+.top-actions{display:flex;align-items:center;gap:8px}
+.wrap{max-width:1120px;margin:0 auto;padding:18px 16px 48px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);margin-bottom:14px}
+.card h2,.card h3{margin:0 0 10px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:4px}
+.v{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums;word-break:break-word}
+.sub{font-size:12px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;word-break:break-word}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--surface-2);color:var(--muted);font-variant-numeric:tabular-nums}
+.pill.ok{background:var(--green-bg);color:var(--green)}
+.pill.warn{background:var(--orange-bg);color:var(--orange)}
+.pill.err{background:var(--red-bg);color:var(--red)}
+.pill.accent{background:var(--accent-bg);color:var(--accent)}
+.btn{border:1px solid var(--border);background:var(--surface);padding:7px 13px;border-radius:9px;cursor:pointer;font-weight:500;font-size:13px;transition:background .12s,border-color .12s}
+.btn:hover{background:var(--surface-2)}
+.btn.primary{background:var(--accent);border-color:transparent;color:#fff}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.danger{color:var(--red);border-color:var(--red-bg);background:var(--red-bg)}
+.btn.sm{padding:4px 9px;font-size:12px;border-radius:7px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.input{border:1px solid var(--border);background:var(--surface-2);padding:7px 11px;border-radius:9px;outline:none;min-width:0}
+.input:focus{border-color:var(--accent);background:var(--surface)}
+.bar-track{height:7px;background:var(--surface-2);border-radius:999px;overflow:hidden;margin-top:8px}
+.bar-fill{height:100%;background:var(--accent);border-radius:999px;transition:width .2s}
+.panel{display:none}.panel.active{display:block}
+.group-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:10px;overflow:hidden}
+.group-head{width:100%;border:0;background:transparent;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
+.group-head:hover{background:var(--surface-2)}
+.group-title{font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.group-body{padding:0 12px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
+.group-card.collapsed .group-body{display:none}
+.node-tile{border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:9px 11px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;text-align:left;min-height:42px;transition:border-color .12s,background .12s}
+.node-tile:hover{border-color:var(--accent)}
+.node-tile.selected{border-color:var(--accent);background:var(--accent-bg);box-shadow:inset 0 0 0 1px var(--accent)}
+.node-name{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rtt{font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;flex:none}
+.rtt.fast{color:var(--green)}.rtt.mid{color:var(--orange)}.rtt.slow{color:var(--red)}.rtt.none{color:var(--muted)}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);font-weight:600}
+.rule-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-bottom:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
+.toast{position:fixed;right:16px;bottom:16px;z-index:50;padding:10px 14px;border-radius:10px;background:var(--text);color:var(--bg);font-size:13px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.22);display:none;max-width:90vw}
+.toast.show{display:block}
+.modal-bg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
+.modal-bg.show{display:flex}
+.modal{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.3)}
+.form-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.form-row .input{flex:1;min-width:160px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.switch-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span id="hdr-dot" class="dot"></span>
+      <span>MeshHarbor VPN</span>
+      <span id="hdr-central" class="pill">Local</span>
+    </div>
+    <nav class="seg" id="tabs" role="tablist">
+      <button type="button" data-tab="overview" class="active">Overview</button>
+      <button type="button" data-tab="groups">Groups</button>
+      <button type="button" data-tab="subs">Subscriptions</button>
+      <button type="button" data-tab="conns">Connections</button>
+      <button type="button" data-tab="rules">Rules</button>
+    </nav>
+    <div class="top-actions">
+      <button type="button" id="btn-refresh" class="btn sm">Refresh</button>
+      <button type="button" id="btn-logout" class="btn sm" style="display:none">Lock</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="tab-overview" class="panel active">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h2 id="ov-title">VPN Gateway</h2>
+          <div id="ov-sub" class="sub">Loading local gateway status...</div>
+        </div>
+        <div class="switch-row">
+          <button type="button" id="btn-toggle" class="btn primary">Start VPN</button>
+          <button type="button" id="btn-rollback" class="btn">Rollback LKG</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <div class="switch-row">
+          <span class="k" style="margin:0">Route</span>
+          <div class="seg" id="route-seg">
+            <button type="button" data-route="rule">Rule</button>
+            <button type="button" data-route="global">Global</button>
+            <button type="button" data-route="direct">Direct</button>
+          </div>
+        </div>
+        <div class="switch-row">
+          <span class="k" style="margin:0">Gateway</span>
+          <div class="seg" id="gw-seg">
+            <button type="button" data-gw="proxy">Proxy</button>
+            <button type="button" data-gw="tun">TUN</button>
+            <button type="button" data-gw="router_mix">RouterMix</button>
+          </div>
+        </div>
+        <div class="switch-row">
+          <button type="button" id="btn-cn" class="btn sm">CN Bypass: On</button>
+          <button type="button" id="btn-ad" class="btn sm">AdBlock: Off</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="k">Core Engine</div>
+        <div id="m-core" class="v">—</div>
+        <div id="m-tls" class="sub">Smart TLS fallback: —</div>
+      </div>
+      <div class="card">
+        <div class="k">Active Subscription</div>
+        <div id="m-sub" class="v">—</div>
+        <div id="m-quota" class="sub">—</div>
+        <div class="bar-track"><div id="m-quota-bar" class="bar-fill" style="width:0%"></div></div>
+      </div>
+      <div class="card">
+        <div class="k">Live Throughput</div>
+        <div id="m-speed" class="v">↑0 B/s · ↓0 B/s</div>
+        <div id="m-traffic" class="sub">Total: ↑0 B / ↓0 B · 0 flows</div>
+      </div>
+      <div class="card">
+        <div class="k">Local Access</div>
+        <div id="m-listen" class="v">—</div>
+        <div id="m-urls" class="sub">—</div>
+      </div>
+    </div>
+    <div id="ov-err-card" class="card" style="display:none;border-color:var(--red)">
+      <div class="k" style="color:var(--red)">Last Notice / Error</div>
+      <div id="ov-err" class="mono"></div>
+    </div>
+  </section>
+
+  <section id="tab-groups" class="panel">
+    <div class="card">
+      <div class="row">
+        <input id="group-filter" class="input" type="search" placeholder="Filter groups or nodes..." style="flex:1;min-width:180px">
+        <div class="switch-row">
+          <button type="button" id="btn-expand-all" class="btn sm">Expand All</button>
+          <button type="button" id="btn-collapse-all" class="btn sm">Collapse All</button>
+          <button type="button" id="btn-probe-main" class="btn sm primary">Test Latency</button>
+        </div>
+      </div>
+    </div>
+    <div id="groups-container"></div>
+  </section>
+
+  <section id="tab-subs" class="panel">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h2>Subscriptions</h2>
+          <div id="sub-summary" class="sub">Assigned MeshHarbor VPN + external feeds</div>
+        </div>
+        <button type="button" id="btn-sub-sync-all" class="btn primary sm">Sync All</button>
+      </div>
+      <div id="sub-list" style="margin-top:12px"></div>
+    </div>
+    <div class="card">
+      <h3>Add External Subscription</h3>
+      <form id="form-add-sub" class="form-row">
+        <input id="sub-name" class="input" type="text" placeholder="Profile name (e.g. Airport)" required maxlength="128">
+        <input id="sub-url" class="input" type="url" placeholder="https://example.com/subscribe" required maxlength="2048" style="flex:2">
+        <input id="sub-interval" class="input" type="number" min="1" max="168" value="12" style="max-width:96px" title="Auto-refresh interval (hours)">
+        <button type="submit" class="btn primary">Add</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="tab-conns" class="panel">
+    <div class="card">
+      <div class="row">
+        <input id="conn-filter" class="input" type="search" placeholder="Filter host, rule, chain, or process..." style="flex:1;min-width:180px">
+        <div class="switch-row">
+          <span id="conn-count" class="pill">0 live</span>
+          <button type="button" id="btn-close-all-conns" class="btn danger sm">Close All</button>
+        </div>
+      </div>
+      <div class="table-wrap" style="margin-top:10px">
+        <table>
+          <thead><tr><th>Net</th><th>Host</th><th>Rule</th><th>Chain</th><th>Traffic</th><th></th></tr></thead>
+          <tbody id="conn-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-rules" class="panel">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h2>Custom Routing Rules</h2>
+          <div id="rules-meta" class="sub">Evaluated ahead of template rules</div>
+        </div>
+      </div>
+      <form id="form-add-rule" class="form-row">
+        <input id="rule-input" class="input mono" type="text" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" required maxlength="256">
+        <button type="submit" class="btn primary">Add Rule</button>
+      </form>
+      <div id="custom-rules-list" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <h3>Active Compiled Rules</h3>
+        <input id="active-rule-filter" class="input" type="search" placeholder="Search active rules..." style="max-width:260px">
+      </div>
+      <div id="active-rules-list" style="margin-top:8px;max-height:360px;overflow:auto"></div>
+    </div>
+  </section>
+</main>
+
+<div id="auth-modal" class="modal-bg" role="dialog" aria-modal="true">
+  <div class="modal">
+    <h2>Local Panel Sign-In</h2>
+    <div class="sub">Enter the configured local panel secret to manage this gateway.</div>
+    <form id="form-auth" style="margin-top:12px">
+      <input id="auth-secret" class="input" type="password" placeholder="Access secret" required style="width:100%">
+      <div id="auth-err" class="sub" style="color:var(--red);min-height:18px;margin-top:6px"></div>
+      <button type="submit" class="btn primary" style="width:100%;margin-top:8px">Unlock Panel</button>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    tab: 'overview',
+    status: null,
+    subs: null,
+    groups: [],
+    conns: [],
+    customRules: [],
+    activeRules: [],
+    collapsed: new Set(),
+    delayMap: new Map(),
+    authRequired: false,
+    pollTimer: null
+  };
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
+  }
+
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MiB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return n + ' B';
+  }
+
+  function fmtExpire(sec) {
+    const s = Number(sec || 0);
+    if (s <= 0) return 'never';
+    try { return new Date(s * 1000).toISOString().slice(0, 10) + ' UTC'; }
+    catch (_) { return String(s); }
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    let data = null;
+    try { data = await res.json(); } catch (_) {}
+    if (res.status === 401) {
+      $('auth-modal').classList.add('show');
+      $('auth-secret').focus();
+      throw new Error((data && data.error) || 'Authentication required');
+    }
+    if (!res.ok) {
+      throw new Error((data && data.error) || ('HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function renderOverview(d) {
+    const st = d.status || {};
+    state.status = st;
+    state.authRequired = Boolean(d.auth_required);
+    $('btn-logout').style.display = state.authRequired ? '' : 'none';
+
+    const dot = $('hdr-dot');
+    dot.className = 'dot ' + (st.running ? 'on' : '');
+    const central = $('hdr-central');
+    if (d.central_server_online) {
+      central.textContent = 'Central Online';
+      central.className = 'pill ok';
+    } else {
+      central.textContent = 'Offline · Local Mode';
+      central.className = 'pill warn';
+    }
+
+    $('ov-title').textContent = st.running ? 'VPN Running' : 'VPN Stopped';
+    $('ov-sub').textContent =
+      'Gateway: ' + (st.gateway_mode || 'off') +
+      ' · Route: ' + (st.route_mode || 'rule') +
+      ' · Template: ' + (st.template_preset || 'xboard') +
+      ' · Rev ' + (st.applied_rev || 0);
+
+    const toggle = $('btn-toggle');
+    toggle.textContent = st.running ? 'Stop VPN' : 'Start VPN';
+    toggle.className = st.running ? 'btn danger' : 'btn primary';
+
+    document.querySelectorAll('#route-seg button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.route === (st.route_mode || 'rule'));
+    });
+    document.querySelectorAll('#gw-seg button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.gw === (st.gateway_mode || 'off'));
+    });
+    $('btn-cn').textContent = 'CN Bypass: ' + (st.cn_bypass ? 'On' : 'Off');
+    $('btn-ad').textContent = 'AdBlock: ' + (st.adblock_enabled ? 'On' : 'Off');
+
+    $('m-core').textContent = (st.core_version || st.core_engine || 'Mihomo');
+    $('m-tls').textContent = 'Smart TLS fallback (🐟 漏网之鱼): ' + (st.tls_fallback_enabled ? 'Active' : 'Off');
+
+    const profName = st.active_profile_name || 'MeshHarbor VPN';
+    const subId = st.active_subscription_id || 'auto';
+    $('m-sub').textContent = profName + ' (' + subId + ')';
+    const ui = st.subscription_userinfo;
+    if (ui) {
+      const used = (ui.upload || 0) + (ui.download || 0);
+      const total = ui.total || 0;
+      const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+      $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · ' +
+        fmtBytes(used) + (total > 0 ? ' / ' + fmtBytes(total) : ' / unlimited') +
+        ' · exp ' + fmtExpire(ui.expire);
+      $('m-quota-bar').style.width = pct.toFixed(1) + '%';
+    } else {
+      $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · rev ' + (st.subscription_revision || 0);
+      $('m-quota-bar').style.width = '0%';
+    }
+
+    $('m-speed').textContent = '↑' + fmtBytes(st.tx_bps) + '/s · ↓' + fmtBytes(st.rx_bps) + '/s';
+    $('m-traffic').textContent = 'Total: ↑' + fmtBytes(st.bytes_tx) + ' / ↓' + fmtBytes(st.bytes_rx) +
+      ' · ' + ((st.active_flows_tcp || 0) + (st.active_flows_udp || 0)) + ' flows';
+
+    $('m-listen').textContent = st.listen_addr || 'Stopped';
+    const urls = (d.lan_urls && d.lan_urls.length) ? d.lan_urls.join(' · ') : (st.web_ui_listen || 'Local');
+    $('m-urls').textContent = urls;
+
+    const errText = st.apply_error || st.subscription_last_error || st.last_error || '';
+    $('ov-err-card').style.display = errText ? '' : 'none';
+    $('ov-err').textContent = errText;
+  }
+
+  function rttClass(ms) {
+    if (ms === null || ms === undefined) return 'none';
+    if (ms < 120) return 'fast';
+    if (ms < 300) return 'mid';
+    return 'slow';
+  }
+
+  function renderGroups() {
+    const container = $('groups-container');
+    clear(container);
+    const q = ($('group-filter').value || '').trim().toLowerCase();
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+
+    for (const g of state.groups) {
+      const members = Array.isArray(g.members) ? g.members : [];
+      const groupMatch = !q || g.name.toLowerCase().includes(q);
+      const filteredMembers = groupMatch
+        ? members
+        : members.filter((m) => ((m && m.name) || String(m)).toLowerCase().includes(q));
+      if (!groupMatch && filteredMembers.length === 0) continue;
+      shown++;
+
+      const card = el('div', 'group-card' + (state.collapsed.has(g.name) ? ' collapsed' : ''));
+      card.dataset.group = g.name;
+
+      const head = el('button', 'group-head');
+      head.type = 'button';
+      head.dataset.action = 'toggle-group';
+      head.dataset.group = g.name;
+
+      const left = el('div', 'group-title');
+      left.appendChild(el('span', '', g.name));
+      left.appendChild(el('span', 'pill', g.type || g.kind || 'select'));
+      if (g.selected) left.appendChild(el('span', 'pill accent', g.selected));
+
+      const right = el('div', 'switch-row');
+      right.appendChild(el('span', 'sub', filteredMembers.length + ' nodes'));
+      const probeBtn = el('button', 'btn sm', 'Probe');
+      probeBtn.type = 'button';
+      probeBtn.dataset.action = 'probe-group';
+      probeBtn.dataset.group = g.name;
+      right.appendChild(probeBtn);
+
+      head.appendChild(left);
+      head.appendChild(right);
+      card.appendChild(head);
+
+      const body = el('div', 'group-body');
+      for (const m of filteredMembers) {
+        const mName = (typeof m === 'string') ? m : (m.name || '');
+        const rtt = state.delayMap.has(mName) ? state.delayMap.get(mName) : (m && m.rtt_ms);
+        const tile = el('button', 'node-tile' + (g.selected === mName ? ' selected' : ''));
+        tile.type = 'button';
+        tile.dataset.action = 'select-node';
+        tile.dataset.group = g.name;
+        tile.dataset.member = mName;
+        tile.title = mName;
+        tile.appendChild(el('span', 'node-name', mName));
+        const rttLabel = (rtt === null || rtt === undefined) ? '—' : (rtt === -1 ? 'timeout' : rtt + 'ms');
+        tile.appendChild(el('span', 'rtt ' + (rtt === -1 ? 'slow' : rttClass(rtt)), rttLabel));
+        body.appendChild(tile);
+      }
+      card.appendChild(body);
+      frag.appendChild(card);
+    }
+
+    if (shown === 0) {
+      frag.appendChild(el('div', 'card sub', 'No policy groups available.'));
+    }
+    container.appendChild(frag);
+  }
+
+  function renderSubs(view) {
+    state.subs = view;
+    const active = view.active_subscription_id || 'auto';
+    $('sub-summary').textContent = 'Active: ' + (view.applied_profile_name || active) +
+      ' · Subscription rev ' + (view.applied_revision || 0) + ' · Prefs rev ' + (view.prefs_revision || 0);
+
+    const list = $('sub-list');
+    clear(list);
+    const frag = document.createDocumentFragment();
+
+    // Assigned MeshHarbor VPN (auto)
+    const auto = view.auto_profile;
+    const autoCard = el('div', 'card');
+    const autoRow = el('div', 'row');
+    const autoInfo = el('div');
+    const autoTitle = el('div', 'group-title');
+    autoTitle.appendChild(el('span', '', (auto && auto.label) || 'MeshHarbor VPN'));
+    autoTitle.appendChild(el('span', 'pill accent', 'auto'));
+    if (active === 'auto') autoTitle.appendChild(el('span', 'pill ok', 'Active'));
+    if (auto && !auto.allowed) autoTitle.appendChild(el('span', 'pill err', 'Denied: ' + (auto.deny_reason || 'blocked')));
+    autoInfo.appendChild(autoTitle);
+    const autoDetail = auto
+      ? ((auto.node_count || 0) + ' nodes · ' + (auto.confirmed_ip_group_count || 0) + ' verified IP groups' +
+         (auto.userinfo ? ' · ' + fmtBytes((auto.userinfo.upload || 0) + (auto.userinfo.download || 0)) +
+         (auto.userinfo.total > 0 ? ' / ' + fmtBytes(auto.userinfo.total) : '') + ' · exp ' + fmtExpire(auto.userinfo.expire) : ''))
+      : 'Not synced yet (works offline once cached)';
+    autoInfo.appendChild(el('div', 'sub', autoDetail));
+    autoRow.appendChild(autoInfo);
+
+    const autoBtns = el('div', 'switch-row');
+    if (active !== 'auto') {
+      const useBtn = el('button', 'btn sm primary', 'Use');
+      useBtn.type = 'button';
+      useBtn.dataset.subAction = 'use';
+      useBtn.dataset.subId = 'auto';
+      autoBtns.appendChild(useBtn);
+    }
+    const syncAuto = el('button', 'btn sm', 'Sync');
+    syncAuto.type = 'button';
+    syncAuto.dataset.subAction = 'sync';
+    syncAuto.dataset.subId = 'auto';
+    autoBtns.appendChild(syncAuto);
+    autoRow.appendChild(autoBtns);
+    autoCard.appendChild(autoRow);
+    frag.appendChild(autoCard);
+
+    for (const c of (view.custom_subscriptions || [])) {
+      const card = el('div', 'card');
+      const row = el('div', 'row');
+      const info = el('div');
+      const title = el('div', 'group-title');
+      title.appendChild(el('span', '', c.name));
+      title.appendChild(el('span', 'pill', c.id));
+      if (active === c.id) title.appendChild(el('span', 'pill ok', 'Active'));
+      if (!c.enabled) title.appendChild(el('span', 'pill warn', 'Disabled'));
+      info.appendChild(title);
+      info.appendChild(el('div', 'sub mono', c.url));
+      const meta = (c.node_count || 0) + ' nodes · every ' + (c.update_interval_hours || 12) + 'h' +
+        (c.last_error ? ' · err: ' + c.last_error : '');
+      info.appendChild(el('div', 'sub', meta));
+      row.appendChild(info);
+
+      const btns = el('div', 'switch-row');
+      if (c.enabled && active !== c.id) {
+        const useB = el('button', 'btn sm primary', 'Use');
+        useB.type = 'button';
+        useB.dataset.subAction = 'use';
+        useB.dataset.subId = c.id;
+        btns.appendChild(useB);
+      }
+      const syncB = el('button', 'btn sm', 'Sync');
+      syncB.type = 'button';
+      syncB.dataset.subAction = 'sync';
+      syncB.dataset.subId = c.id;
+      btns.appendChild(syncB);
+
+      const togB = el('button', 'btn sm', c.enabled ? 'Disable' : 'Enable');
+      togB.type = 'button';
+      togB.dataset.subAction = 'toggle';
+      togB.dataset.subId = c.id;
+      btns.appendChild(togB);
+
+      const rmB = el('button', 'btn sm danger', 'Remove');
+      rmB.type = 'button';
+      rmB.dataset.subAction = 'rm';
+      rmB.dataset.subId = c.id;
+      btns.appendChild(rmB);
+
+      row.appendChild(btns);
+      card.appendChild(row);
+      frag.appendChild(card);
+    }
+    list.appendChild(frag);
+  }
+
+  function renderConns() {
+    const tbody = $('conn-tbody');
+    clear(tbody);
+    const q = ($('conn-filter').value || '').trim().toLowerCase();
+    const frag = document.createDocumentFragment();
+    let count = 0;
+
+    for (const c of state.conns) {
+      const host = (c.host || c.dst_ip || '—') + (c.dst_port ? ':' + c.dst_port : '');
+      const rule = [c.rule, c.rule_payload].filter(Boolean).join(' · ') || '—';
+      const chain = (c.chains || []).join(' → ') || '—';
+      const hay = (host + ' ' + rule + ' ' + chain + ' ' + (c.process || '')).toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      count++;
+
+      const tr = el('tr');
+      tr.appendChild(el('td', '', c.network || '—'));
+      tr.appendChild(el('td', 'mono', host));
+      tr.appendChild(el('td', '', rule));
+      tr.appendChild(el('td', '', chain));
+      tr.appendChild(el('td', '', '↑' + fmtBytes(c.upload) + ' / ↓' + fmtBytes(c.download)));
+      const tdAct = el('td');
+      const b = el('button', 'btn sm danger', 'Close');
+      b.type = 'button';
+      b.dataset.closeConn = c.id;
+      tdAct.appendChild(b);
+      tr.appendChild(tdAct);
+      frag.appendChild(tr);
+    }
+    $('conn-count').textContent = count + ' live';
+    if (count === 0) {
+      const tr = el('tr');
+      const td = el('td', 'sub', 'No active connections.');
+      td.colSpan = 6;
+      tr.appendChild(td);
+      frag.appendChild(tr);
+    }
+    tbody.appendChild(frag);
+  }
+
+  function renderRules() {
+    const cList = $('custom-rules-list');
+    clear(cList);
+    const cFrag = document.createDocumentFragment();
+    if (state.customRules.length === 0) {
+      cFrag.appendChild(el('div', 'sub', 'No custom rules configured.'));
+    } else {
+      state.customRules.forEach((rule, idx) => {
+        const row = el('div', 'rule-item');
+        row.appendChild(el('span', '', rule));
+        const rm = el('button', 'btn sm danger', 'Remove');
+        rm.type = 'button';
+        rm.dataset.rmRuleIdx = String(idx);
+        row.appendChild(rm);
+        cFrag.appendChild(row);
+      });
+    }
+    cList.appendChild(cFrag);
+
+    const aList = $('active-rules-list');
+    clear(aList);
+    const q = ($('active-rule-filter').value || '').trim().toLowerCase();
+    const aFrag = document.createDocumentFragment();
+    let shown = 0;
+    for (const r of state.activeRules) {
+      if (q && !r.toLowerCase().includes(q)) continue;
+      if (shown >= 200) break;
+      aFrag.appendChild(el('div', 'rule-item', r));
+      shown++;
+    }
+    $('rules-meta').textContent = state.customRules.length + ' custom · ' + state.activeRules.length + ' active compiled rules';
+    aList.appendChild(aFrag);
+  }
+
+  async function refreshCurrent(forceAll) {
+    try {
+      const stData = await api('GET', '/api/local-vpn/status');
+      renderOverview(stData);
+      if (forceAll || state.tab === 'groups') {
+        const gData = await api('GET', '/api/local-vpn/groups');
+        state.groups = (gData && gData.groups && Array.isArray(gData.groups.groups))
+          ? gData.groups.groups
+          : (Array.isArray(gData && gData.groups) ? gData.groups : []);
+        renderGroups();
+      }
+      if (forceAll || state.tab === 'subs') {
+        renderSubs(await api('GET', '/api/local-vpn/subscriptions'));
+      }
+      if (forceAll || state.tab === 'conns') {
+        const cData = await api('GET', '/api/local-vpn/connections');
+        state.conns = (cData && cData.connections) || [];
+        renderConns();
+      }
+      if (forceAll || state.tab === 'rules') {
+        const rData = await api('GET', '/api/local-vpn/rules');
+        state.customRules = (rData && rData.custom_rules) || [];
+        state.activeRules = (rData && rData.active_rules) || [];
+        renderRules();
+      }
+    } catch (e) {
+      if (!String(e.message || '').includes('Authentication')) toast(e.message || 'Refresh failed');
+    }
+  }
+
+  // Tab navigation
+  $('tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-tab]');
+    if (!btn) return;
+    state.tab = btn.dataset.tab;
+    document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + state.tab));
+    refreshCurrent(false);
+  });
+
+  $('btn-refresh').addEventListener('click', () => refreshCurrent(true));
+
+  $('btn-logout').addEventListener('click', async () => {
+    await api('POST', '/api/local-vpn/logout').catch(() => {});
+    $('auth-modal').classList.add('show');
+    toast('Panel locked');
+  });
+
+  $('form-auth').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('auth-err').textContent = '';
+    try {
+      await api('POST', '/api/local-vpn/auth', { secret: $('auth-secret').value });
+      $('auth-secret').value = '';
+      $('auth-modal').classList.remove('show');
+      toast('Unlocked');
+      refreshCurrent(true);
+    } catch (err) {
+      $('auth-err').textContent = err.message || 'Invalid secret';
+    }
+  });
+
+  $('btn-toggle').addEventListener('click', async () => {
+    try {
+      const next = !(state.status && state.status.running);
+      await api('POST', '/api/local-vpn/toggle', { enabled: next });
+      toast(next ? 'VPN started' : 'VPN stopped');
+      refreshCurrent(true);
+    } catch (e) { toast(e.message); }
+  });
+
+  $('btn-rollback').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/local-vpn/rollback');
+      toast('Restored Last-Known-Good state');
+      refreshCurrent(true);
+    } catch (e) { toast(e.message); }
+  });
+
+  $('route-seg').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-route]');
+    if (!b) return;
+    try {
+      await api('POST', '/api/local-vpn/mode', { route_mode: b.dataset.route });
+      toast('Route mode -> ' + b.dataset.route);
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('gw-seg').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-gw]');
+    if (!b) return;
+    try {
+      await api('POST', '/api/local-vpn/mode', { gateway_mode: b.dataset.gw });
+      toast('Gateway mode -> ' + b.dataset.gw);
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('btn-cn').addEventListener('click', async () => {
+    try {
+      const next = !(state.status && state.status.cn_bypass);
+      await api('POST', '/api/local-vpn/mode', { cn_bypass: next });
+      toast('CN Bypass -> ' + (next ? 'On' : 'Off'));
+      refreshCurrent(false);
+    } catch (e) { toast(e.message); }
+  });
+
+  $('btn-ad').addEventListener('click', async () => {
+    try {
+      const next = !(state.status && state.status.adblock_enabled);
+      await api('POST', '/api/local-vpn/mode', { adblock_enabled: next });
+      toast('AdBlock -> ' + (next ? 'On' : 'Off'));
+      refreshCurrent(false);
+    } catch (e) { toast(e.message); }
+  });
+
+  // Delegated zero-jank Groups interactions
+  $('groups-container').addEventListener('click', async (e) => {
+    const probeBtn = e.target.closest('button[data-action="probe-group"]');
+    if (probeBtn) {
+      e.stopPropagation();
+      const group = probeBtn.dataset.group;
+      probeBtn.disabled = true;
+      probeBtn.textContent = '...';
+      try {
+        const items = await api('POST', '/api/local-vpn/probe', { group });
+        for (const it of (items || [])) {
+          state.delayMap.set(it.target, it.ok && it.rtt_ms !== null ? it.rtt_ms : -1);
+        }
+        renderGroups();
+        toast('Probed ' + group);
+      } catch (err) {
+        toast(err.message);
+        probeBtn.disabled = false;
+        probeBtn.textContent = 'Probe';
+      }
+      return;
+    }
+
+    const tile = e.target.closest('button[data-action="select-node"]');
+    if (tile) {
+      const group = tile.dataset.group;
+      const member = tile.dataset.member;
+      try {
+        await api('POST', '/api/local-vpn/groups/select', { group, member });
+        for (const g of state.groups) { if (g.name === group) g.selected = member; }
+        renderGroups();
+        toast(group + ' → ' + member);
+      } catch (err) { toast(err.message); }
+      return;
+    }
+
+    const head = e.target.closest('button[data-action="toggle-group"]');
+    if (head) {
+      const gName = head.dataset.group;
+      if (state.collapsed.has(gName)) state.collapsed.delete(gName);
+      else state.collapsed.add(gName);
+      head.closest('.group-card').classList.toggle('collapsed', state.collapsed.has(gName));
+    }
+  });
+
+  $('group-filter').addEventListener('input', renderGroups);
+  $('btn-expand-all').addEventListener('click', () => { state.collapsed.clear(); renderGroups(); });
+  $('btn-collapse-all').addEventListener('click', () => {
+    for (const g of state.groups) state.collapsed.add(g.name);
+    renderGroups();
+  });
+  $('btn-probe-main').addEventListener('click', async () => {
+    const g = (state.groups[0] && state.groups[0].name) || '🚀 节点选择';
+    try {
+      const items = await api('POST', '/api/local-vpn/probe', { group: g });
+      for (const it of (items || [])) {
+        state.delayMap.set(it.target, it.ok && it.rtt_ms !== null ? it.rtt_ms : -1);
+      }
+      renderGroups();
+      toast('Latency test complete');
+    } catch (e) { toast(e.message); }
+  });
+
+  // Subscriptions actions
+  $('btn-sub-sync-all').addEventListener('click', async () => {
+    try {
+      renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', {}));
+      toast('Subscriptions synced');
+    } catch (e) { toast(e.message); }
+  });
+
+  $('sub-list').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-sub-action]');
+    if (!btn) return;
+    const act = btn.dataset.subAction;
+    const id = btn.dataset.subId;
+    try {
+      if (act === 'use') {
+        renderSubs(await api('POST', '/api/local-vpn/subscriptions/select', { profile_id: id }));
+        toast('Switched profile -> ' + id);
+      } else if (act === 'sync') {
+        renderSubs(await api('POST', '/api/local-vpn/subscriptions/sync', { profile_id: id }));
+        toast('Synced ' + id);
+      } else if (act === 'toggle') {
+        const cur = (state.subs && state.subs.custom_subscriptions || []).find((c) => c.id === id);
+        if (!cur) return;
+        renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', {
+          id: cur.id, name: cur.name, url: cur.url,
+          enabled: !cur.enabled, update_interval_hours: cur.update_interval_hours || 12
+        }));
+        toast((cur.enabled ? 'Disabled ' : 'Enabled ') + id);
+      } else if (act === 'rm') {
+        renderSubs(await api('DELETE', '/api/local-vpn/subscriptions/' + encodeURIComponent(id)));
+        toast('Removed ' + id);
+      }
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('form-add-sub').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const name = $('sub-name').value.trim();
+      const url = $('sub-url').value.trim();
+      const interval = parseInt($('sub-interval').value, 10) || 12;
+      renderSubs(await api('POST', '/api/local-vpn/subscriptions/upsert', {
+        name, url, enabled: true, update_interval_hours: interval
+      }));
+      $('sub-name').value = '';
+      $('sub-url').value = '';
+      toast('Added subscription ' + name);
+    } catch (err) { toast(err.message); }
+  });
+
+  // Connections actions
+  $('conn-filter').addEventListener('input', renderConns);
+  $('btn-close-all-conns').addEventListener('click', async () => {
+    try {
+      await api('DELETE', '/api/local-vpn/connections');
+      toast('Closed all connections');
+      refreshCurrent(false);
+    } catch (e) { toast(e.message); }
+  });
+  $('conn-tbody').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-close-conn]');
+    if (!b) return;
+    try {
+      await api('DELETE', '/api/local-vpn/connections/' + encodeURIComponent(b.dataset.closeConn));
+      toast('Connection closed');
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+
+  // Rules actions
+  $('active-rule-filter').addEventListener('input', renderRules);
+  $('form-add-rule').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const raw = $('rule-input').value.trim();
+    if (!raw) return;
+    const next = state.customRules.includes(raw) ? state.customRules.slice() : state.customRules.concat([raw]);
+    try {
+      await api('PUT', '/api/local-vpn/rules', { custom_rules: next });
+      $('rule-input').value = '';
+      toast('Rule added');
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+  $('custom-rules-list').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-rm-rule-idx]');
+    if (!b) return;
+    const idx = parseInt(b.dataset.rmRuleIdx, 10);
+    const next = state.customRules.filter((_, i) => i !== idx);
+    try {
+      await api('PUT', '/api/local-vpn/rules', { custom_rules: next });
+      toast('Rule removed');
+      refreshCurrent(false);
+    } catch (err) { toast(err.message); }
+  });
+
+  refreshCurrent(true);
+  state.pollTimer = setInterval(() => {
+    if (!document.hidden && !$('auth-modal').classList.contains('show')) {
+      refreshCurrent(false);
+    }
+  }, 4000);
+})();
+</script>
+</body>
+</html>

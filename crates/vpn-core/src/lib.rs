@@ -1091,10 +1091,16 @@ impl VpnEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "client-outbounds", feature = "subscriptions"))]
     use crate::dns::{QTYPE_A, build_dns_query, parse_dns_response_ips};
+    #[cfg(all(feature = "client-outbounds", feature = "subscriptions"))]
     use crate::fake_ip::{VIRTUAL_DNS_IPV4, is_fake_ip_v4};
+    #[cfg(not(all(feature = "client-outbounds", feature = "subscriptions")))]
+    use crate::fake_ip::is_fake_ip_v4;
+    #[cfg(all(feature = "client-outbounds", feature = "subscriptions"))]
     use crate::tun_loop::build_udp_ip_packet;
     use std::net::{IpAddr, Ipv4Addr};
+    #[cfg(all(feature = "client-outbounds", feature = "subscriptions"))]
     use std::time::Duration;
 
     struct DummyOverlay;

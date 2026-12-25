@@ -19,13 +19,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tunnel_core::localapi::{LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, NodeStatus};
+use tunnel_core::localapi::{
+    LocalVpnApplyReq, LocalVpnProbeItem, LocalVpnStatus, LocalVpnSubscriptionsView,
+    LocalVpnWebUiReq, NodeStatus,
+};
 
 use crate::{localclient, vpncmd};
 
 const DASH: &str = "—";
 const GROUP_FINAL: &str = "🐟 漏网之鱼";
-const DEFAULT_MAIN_GROUP: &str = "🚀 节点选择";
 const ENV_ROUTER_LKG_PATH: &str = "MESHHARBOR_ROUTER_LKG_PATH";
 const ENV_MIHOMO_CONFIG_PATH: &str = "MESHHARBOR_MIHOMO_CONFIG";
 const ENV_MIHOMO_BIN_PATH: &str = "MESHHARBOR_MIHOMO_BIN";
@@ -284,6 +286,22 @@ pub trait RouterMenuBackend: Send + Sync {
     async fn vpn_select_group(&self, group: String, target: String) -> Result<LocalVpnStatus>;
     async fn vpn_probe(&self, group: String) -> Result<Vec<LocalVpnProbeItem>>;
     async fn vpn_sync_core(&self) -> Result<LocalVpnStatus>;
+    async fn vpn_subscriptions_list(&self) -> Result<LocalVpnSubscriptionsView>;
+    async fn vpn_subscription_sync(
+        &self,
+        profile_id: Option<String>,
+    ) -> Result<LocalVpnSubscriptionsView>;
+    async fn vpn_subscription_select(&self, profile_id: String) -> Result<LocalVpnSubscriptionsView>;
+    async fn vpn_subscription_upsert(
+        &self,
+        id: Option<String>,
+        name: String,
+        url: String,
+        enabled: bool,
+        update_interval_hours: u32,
+    ) -> Result<LocalVpnSubscriptionsView>;
+    async fn vpn_subscription_remove(&self, profile_id: String) -> Result<LocalVpnSubscriptionsView>;
+    async fn vpn_web_ui_configure(&self, req: LocalVpnWebUiReq) -> Result<LocalVpnStatus>;
     async fn validate_config(&self, status: &LocalVpnStatus) -> Result<PreflightCheckReport>;
     async fn save_lkg(&self, status: &LocalVpnStatus) -> Result<()>;
     async fn load_lkg(&self) -> Result<Option<RouterLkgSnapshot>>;
@@ -768,6 +786,41 @@ impl RouterMenuBackend for LocalApiRouterBackend {
         vpncmd::vpn_sync_core_raw().await
     }
 
+    async fn vpn_subscriptions_list(&self) -> Result<LocalVpnSubscriptionsView> {
+        localclient::vpn_subscriptions_list_raw().await
+    }
+
+    async fn vpn_subscription_sync(
+        &self,
+        profile_id: Option<String>,
+    ) -> Result<LocalVpnSubscriptionsView> {
+        localclient::vpn_subscription_sync_raw(profile_id).await
+    }
+
+    async fn vpn_subscription_select(&self, profile_id: String) -> Result<LocalVpnSubscriptionsView> {
+        localclient::vpn_subscription_select_raw(profile_id).await
+    }
+
+    async fn vpn_subscription_upsert(
+        &self,
+        id: Option<String>,
+        name: String,
+        url: String,
+        enabled: bool,
+        update_interval_hours: u32,
+    ) -> Result<LocalVpnSubscriptionsView> {
+        localclient::vpn_subscription_upsert_raw(id, name, url, enabled, update_interval_hours)
+            .await
+    }
+
+    async fn vpn_subscription_remove(&self, profile_id: String) -> Result<LocalVpnSubscriptionsView> {
+        localclient::vpn_subscription_remove_raw(profile_id).await
+    }
+
+    async fn vpn_web_ui_configure(&self, req: LocalVpnWebUiReq) -> Result<LocalVpnStatus> {
+        localclient::vpn_web_ui_configure_raw(req).await
+    }
+
     async fn validate_config(&self, status: &LocalVpnStatus) -> Result<PreflightCheckReport> {
         Ok(run_preflight_validation_host(status))
     }
@@ -1114,6 +1167,46 @@ fn write_status_diagnostics<W: Write>(
         },
         vpn.active_rules.len()
     )?;
+    if let Some(sub_id) = vpn.active_subscription_id.as_deref() {
+        let prof_name = vpn
+            .active_profile_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MeshHarbor VPN");
+        writeln!(
+            w,
+            "Subscription:   {prof_name} ({sub_id}, rev {}, {} nodes)",
+            vpn.subscription_revision, vpn.subscription_node_count
+        )?;
+    }
+    if let Some(ref ui) = vpn.subscription_userinfo {
+        writeln!(
+            w,
+            "Traffic Quota:  {}",
+            vpncmd::format_subscription_userinfo(ui)
+        )?;
+    }
+    if let Some(err) = vpn.subscription_last_error.as_deref() {
+        writeln!(w, "Sub Sync Err:   {err}")?;
+    }
+    if vpn.web_ui_enabled {
+        let urls = if vpn.web_ui_urls.is_empty() {
+            vpn.web_ui_listen.as_deref().unwrap_or(DASH).to_string()
+        } else {
+            vpn.web_ui_urls.join(", ")
+        };
+        writeln!(
+            w,
+            "Local Web UI:   {urls} (auth={})",
+            if vpn.web_ui_auth_required {
+                "secret"
+            } else {
+                "lan-only"
+            }
+        )?;
+    } else {
+        writeln!(w, "Local Web UI:   off")?;
+    }
     if let Some(err) = vpn.apply_error.as_deref().or(vpn.last_error.as_deref()) {
         writeln!(w, "Warning/Error:  {err}")?;
     }
@@ -1194,8 +1287,19 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
             format!("{yellow}stopped{reset}")
         };
         writeln!(w)?;
-        writeln!(w, "{bold}{cyan}MeshHarbor Router{reset}")?;
+        writeln!(w, "{bold}{cyan}MeshHarbor VPN & Router{reset}")?;
         writeln!(w, "─────────────────────────────")?;
+        let sub_summary = match status.active_subscription_id.as_deref() {
+            Some(id) => {
+                let label = status
+                    .active_profile_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("MeshHarbor VPN");
+                format!("{label} ({id}, {} nodes)", status.subscription_node_count)
+            }
+            None => "MeshHarbor VPN (auto)".to_string(),
+        };
         writeln!(
             w,
             "State: {state_badge} | Mode: {} / {} | Rev: {} | LKG: {}",
@@ -1214,13 +1318,22 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
                 .map(|s| format!("rev {}", s.applied_rev))
                 .unwrap_or_else(|| "none".to_string())
         )?;
+        writeln!(w, "Subscription: {sub_summary}")?;
+        if status.web_ui_enabled {
+            let web_label = if status.web_ui_urls.is_empty() {
+                status.web_ui_listen.as_deref().unwrap_or(DASH).to_string()
+            } else {
+                status.web_ui_urls.join("  ")
+            };
+            writeln!(w, "Local Web UI: {web_label}")?;
+        }
         writeln!(w, "─────────────────────────────")?;
         writeln!(w, "1  Status & Diagnostics")?;
         writeln!(w, "2  Toggle Transparent Proxy / Gateway Mode (Off / Proxy / TUN / RouterMix)")?;
         writeln!(w, "3  Switch Routing Mode (Rule / Global / Direct)")?;
-        writeln!(w, "4  Select Ingress Line & Exit Node / Subscription Profile")?;
+        writeln!(w, "4  Subscriptions & Exit Profile Management")?;
         writeln!(w, "5  Proxy Groups & Live Latency Test")?;
-        writeln!(w, "6  DNS / LAN Bypass / Firewall Settings")?;
+        writeln!(w, "6  DNS / LAN Bypass / Firewall / Local Web Panel")?;
         writeln!(w, "7  Sync Subscriptions & Rules")?;
         writeln!(w, "8  Preflight Validate Config (-t, nft -c -f, tls-fallback)")?;
         writeln!(w, "9  Restore Last-Known-Good (LKG) State")?;
@@ -1362,85 +1475,8 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
                 writeln!(w, "Route mode updated -> {}", next.route_mode)?;
             }
             "4" => {
-                writeln!(
-                    w,
-                    "Line/Exit & Profile: [1] Auto-Synced Smart (xboard)  [2] Single/Minimal (none)  [3] Custom profile slug  [4] Select exit in {DEFAULT_MAIN_GROUP}"
-                )?;
-                let Some(sel) = input.read_prompt(w, "Choice [1-4]: ").await? else {
+                if !run_subscriptions_submenu(backend, input, w).await? {
                     return Ok(());
-                };
-                match sel.as_str() {
-                    "1" => {
-                        let st = backend
-                            .vpn_apply(LocalVpnApplyReq {
-                                template_preset: Some("xboard".to_string()),
-                                force_template_sync: Some(true),
-                                ..Default::default()
-                            })
-                            .await?;
-                        writeln!(w, "Switched to Auto-Synced Admin profile: {}", st.template_preset)?;
-                    }
-                    "2" => {
-                        let st = backend
-                            .vpn_apply(LocalVpnApplyReq {
-                                template_preset: Some("none".to_string()),
-                                force_template_sync: Some(true),
-                                ..Default::default()
-                            })
-                            .await?;
-                        writeln!(w, "Switched to Single/Minimal profile: {}", st.template_preset)?;
-                    }
-                    "3" => {
-                        let Some(slug) = input.read_prompt(w, "Custom profile slug: ").await? else {
-                            return Ok(());
-                        };
-                        match vpncmd::normalize_template_preset(&slug) {
-                            Ok(norm) => {
-                                let st = backend
-                                    .vpn_apply(LocalVpnApplyReq {
-                                        template_preset: Some(norm),
-                                        force_template_sync: Some(true),
-                                        ..Default::default()
-                                    })
-                                    .await?;
-                                writeln!(w, "Switched to profile: {}", st.template_preset)?;
-                            }
-                            Err(e) => writeln!(w, "Invalid profile slug: {e}")?,
-                        }
-                    }
-                    "4" => {
-                        let groups = extract_group_list(&status);
-                        let main = groups
-                            .iter()
-                            .find(|(n, _, _)| n == DEFAULT_MAIN_GROUP)
-                            .or_else(|| groups.first());
-                        let Some((gname, current, members)) = main else {
-                            writeln!(w, "No policy groups loaded.")?;
-                            continue;
-                        };
-                        writeln!(w, "Group {gname} (current: {current}):")?;
-                        for (idx, m) in members.iter().enumerate() {
-                            writeln!(w, "  [{}] {m}", idx + 1)?;
-                        }
-                        let Some(pick) =
-                            input.read_prompt(w, "Pick member number or name: ").await?
-                        else {
-                            return Ok(());
-                        };
-                        let chosen = pick
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .and_then(|idx| members.get(idx).cloned())
-                            .unwrap_or(pick);
-                        if chosen.is_empty() {
-                            writeln!(w, "Cancelled.")?;
-                            continue;
-                        }
-                        let _ = backend.vpn_select_group(gname.clone(), chosen.clone()).await?;
-                        writeln!(w, "Selected `{chosen}` in `{gname}`.")?;
-                    }
-                    other => writeln!(w, "Unknown option {other:?}; cancelled.")?,
                 }
             }
             "5" => {
@@ -1478,16 +1514,26 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
                 let cur = backend.vpn_status().await?;
                 writeln!(
                     w,
-                    "Current: allow_lan={} cn_bypass={} adblock={} ipv6={}",
-                    cur.allow_lan, cur.cn_bypass, cur.adblock_enabled, cur.ipv6_policy
+                    "Current: allow_lan={} cn_bypass={} adblock={} ipv6={} web_ui={}",
+                    cur.allow_lan,
+                    cur.cn_bypass,
+                    cur.adblock_enabled,
+                    cur.ipv6_policy,
+                    if cur.web_ui_enabled { "on" } else { "off" }
                 )?;
                 writeln!(
                     w,
-                    "[1] Toggle allow_lan  [2] Toggle cn_bypass  [3] Toggle adblock  [4] Set IPv6 policy"
+                    "[1] Toggle allow_lan  [2] Toggle cn_bypass  [3] Toggle adblock  [4] Set IPv6 policy  [5] Configure Local LAN Web Panel"
                 )?;
-                let Some(sel) = input.read_prompt(w, "Setting [1-4]: ").await? else {
+                let Some(sel) = input.read_prompt(w, "Setting [1-5]: ").await? else {
                     return Ok(());
                 };
+                if sel == "5" {
+                    if !run_web_ui_submenu(backend, input, w).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 let req = match sel.as_str() {
                     "1" => LocalVpnApplyReq {
                         allow_lan: Some(!cur.allow_lan),
@@ -1538,7 +1584,21 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
                 )?;
             }
             "7" => {
-                writeln!(w, "Syncing subscription templates and routing rules...")?;
+                writeln!(w, "Syncing MeshHarbor VPN subscriptions and routing rules...")?;
+                match backend.vpn_subscription_sync(None).await {
+                    Ok(sub_view) => {
+                        writeln!(
+                            w,
+                            "Synced subscriptions: active={} ({}, rev {}).",
+                            sub_view.applied_profile_name,
+                            sub_view.active_subscription_id,
+                            sub_view.applied_revision
+                        )?;
+                    }
+                    Err(e) => {
+                        writeln!(w, "Subscription sync warning: {e}")?;
+                    }
+                }
                 let next = backend
                     .vpn_apply(LocalVpnApplyReq {
                         force_template_sync: Some(true),
@@ -1577,9 +1637,461 @@ async fn run_interactive_loop<R: BufRead, W: Write>(
                     restored.applied_rev
                 )?;
             }
+            "w" | "web" => {
+                if !run_web_ui_submenu(backend, input, w).await? {
+                    return Ok(());
+                }
+            }
             other => {
                 writeln!(w, "Invalid selection {other:?}; please choose 0-9.")?;
             }
+        }
+    }
+}
+
+/// Interactive Subscriptions & Exit Profile submenu (`mh vpn menu` / `mh router` option 4).
+/// Returns `Ok(false)` on EOF so the outer loop exits cleanly.
+async fn run_subscriptions_submenu<R: BufRead, W: Write>(
+    backend: &dyn RouterMenuBackend,
+    input: &mut MenuLineInput<'_, R>,
+    w: &mut W,
+) -> Result<bool> {
+    loop {
+        let view = match backend.vpn_subscriptions_list().await {
+            Ok(v) => v,
+            Err(e) => {
+                writeln!(w, "Unable to read subscriptions: {e}")?;
+                return Ok(true);
+            }
+        };
+        writeln!(w)?;
+        write!(w, "{}", vpncmd::format_vpn_subscription_info(&view))?;
+        writeln!(w, "─────────────────────────────")?;
+        writeln!(w, "1  Switch Active Subscription Profile")?;
+        writeln!(w, "2  Add External Subscription (Name + URL)")?;
+        writeln!(w, "3  Refresh / Sync Subscriptions")?;
+        writeln!(w, "4  Enable / Disable External Subscription")?;
+        writeln!(w, "5  Remove External Subscription")?;
+        writeln!(w, "6  Switch Routing Template (Smart / Single / Custom)")?;
+        writeln!(w, "7  Select Node in Policy Group & Probe Latency")?;
+        writeln!(w, "0  Back")?;
+
+        let Some(choice) = input.read_prompt(w, "\nSubscriptions [0-7]: ").await? else {
+            return Ok(false);
+        };
+        match choice.as_str() {
+            "0" | "b" | "back" => return Ok(true),
+            "1" => {
+                let mut candidates: Vec<(String, String)> =
+                    vec![("auto".to_string(), "MeshHarbor VPN (assigned)".to_string())];
+                for c in &view.custom_subscriptions {
+                    if c.enabled {
+                        candidates.push((c.id.clone(), format!("{} ({} nodes)", c.name, c.node_count)));
+                    }
+                }
+                writeln!(w, "Available active profiles:")?;
+                for (idx, (id, label)) in candidates.iter().enumerate() {
+                    let active = if view.active_subscription_id == *id {
+                        " *"
+                    } else {
+                        ""
+                    };
+                    writeln!(w, "  [{}] {id} — {label}{active}", idx + 1)?;
+                }
+                let Some(pick) = input.read_prompt(w, "Profile number or ID (Enter to cancel): ").await? else {
+                    return Ok(false);
+                };
+                if pick.is_empty() {
+                    continue;
+                }
+                let target_id = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| candidates.get(idx).map(|(id, _)| id.clone()))
+                    .unwrap_or(pick);
+                match backend.vpn_subscription_select(target_id.clone()).await {
+                    Ok(updated) => writeln!(
+                        w,
+                        "Active subscription switched -> {} ({}).",
+                        updated.applied_profile_name, updated.active_subscription_id
+                    )?,
+                    Err(e) => writeln!(w, "Switch failed: {e}")?,
+                }
+            }
+            "2" => {
+                let Some(name) = input.read_prompt(w, "Subscription name: ").await? else {
+                    return Ok(false);
+                };
+                if name.is_empty() {
+                    writeln!(w, "Cancelled.")?;
+                    continue;
+                }
+                let Some(url) = input.read_prompt(w, "Subscription URL (https://...): ").await? else {
+                    return Ok(false);
+                };
+                if url.is_empty() {
+                    writeln!(w, "Cancelled.")?;
+                    continue;
+                }
+                let Some(int_raw) =
+                    input.read_prompt(w, "Auto-refresh interval hours [12]: ").await?
+                else {
+                    return Ok(false);
+                };
+                let interval = if int_raw.is_empty() {
+                    12u32
+                } else {
+                    match int_raw.parse::<u32>() {
+                        Ok(h) if (1..=168).contains(&h) => h,
+                        _ => {
+                            writeln!(w, "Invalid interval {int_raw:?}; expected 1..=168.")?;
+                            continue;
+                        }
+                    }
+                };
+                match backend
+                    .vpn_subscription_upsert(None, name, url, true, interval)
+                    .await
+                {
+                    Ok(updated) => {
+                        writeln!(
+                            w,
+                            "Saved external subscription ({} total custom profiles).",
+                            updated.custom_subscriptions.len()
+                        )?;
+                    }
+                    Err(e) => writeln!(w, "Add failed: {e}")?,
+                }
+            }
+            "3" => {
+                let Some(target) =
+                    input.read_prompt(w, "Profile ID to refresh (Enter for all): ").await?
+                else {
+                    return Ok(false);
+                };
+                let opt = (!target.is_empty()).then_some(target);
+                match backend.vpn_subscription_sync(opt).await {
+                    Ok(updated) => writeln!(
+                        w,
+                        "Subscriptions synced (rev {}, active={}).",
+                        updated.applied_revision, updated.active_subscription_id
+                    )?,
+                    Err(e) => writeln!(w, "Sync failed: {e}")?,
+                }
+            }
+            "4" => {
+                if view.custom_subscriptions.is_empty() {
+                    writeln!(w, "No custom external subscriptions configured.")?;
+                    continue;
+                }
+                for (idx, c) in view.custom_subscriptions.iter().enumerate() {
+                    writeln!(
+                        w,
+                        "  [{}] {} ({}) — {}",
+                        idx + 1,
+                        c.name,
+                        c.id,
+                        if c.enabled { "enabled" } else { "disabled" }
+                    )?;
+                }
+                let Some(pick) =
+                    input.read_prompt(w, "Pick number or ID to toggle (Enter to cancel): ").await?
+                else {
+                    return Ok(false);
+                };
+                if pick.is_empty() {
+                    continue;
+                }
+                let matched = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| view.custom_subscriptions.get(idx))
+                    .or_else(|| view.custom_subscriptions.iter().find(|c| c.id == pick));
+                let Some(c) = matched else {
+                    writeln!(w, "Subscription {pick:?} not found.")?;
+                    continue;
+                };
+                let next_enabled = !c.enabled;
+                match backend
+                    .vpn_subscription_upsert(
+                        Some(c.id.clone()),
+                        c.name.clone(),
+                        c.url.clone(),
+                        next_enabled,
+                        c.update_interval_hours,
+                    )
+                    .await
+                {
+                    Ok(_) => writeln!(
+                        w,
+                        "Updated {} -> {}.",
+                        c.id,
+                        if next_enabled { "enabled" } else { "disabled" }
+                    )?,
+                    Err(e) => writeln!(w, "Update failed: {e}")?,
+                }
+            }
+            "5" => {
+                if view.custom_subscriptions.is_empty() {
+                    writeln!(w, "No custom external subscriptions configured.")?;
+                    continue;
+                }
+                for (idx, c) in view.custom_subscriptions.iter().enumerate() {
+                    writeln!(w, "  [{}] {} ({})", idx + 1, c.name, c.id)?;
+                }
+                let Some(pick) =
+                    input.read_prompt(w, "Pick number or ID to remove (Enter to cancel): ").await?
+                else {
+                    return Ok(false);
+                };
+                if pick.is_empty() {
+                    continue;
+                }
+                let target_id = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| view.custom_subscriptions.get(idx).map(|c| c.id.clone()))
+                    .unwrap_or(pick);
+                match backend.vpn_subscription_remove(target_id.clone()).await {
+                    Ok(_) => writeln!(w, "Removed subscription `{target_id}`.")?,
+                    Err(e) => writeln!(w, "Remove failed: {e}")?,
+                }
+            }
+            "6" => {
+                writeln!(
+                    w,
+                    "Routing Template: [1] Smart Groups (xboard)  [2] Single/Minimal (none)  [3] Custom slug"
+                )?;
+                let Some(sel) = input.read_prompt(w, "Choice [1-3]: ").await? else {
+                    return Ok(false);
+                };
+                let preset_res = match sel.as_str() {
+                    "1" => Ok("xboard".to_string()),
+                    "2" => Ok("none".to_string()),
+                    "3" => {
+                        let Some(slug) = input.read_prompt(w, "Custom template slug: ").await? else {
+                            return Ok(false);
+                        };
+                        vpncmd::normalize_template_preset(&slug)
+                    }
+                    other => {
+                        writeln!(w, "Unknown option {other:?}; cancelled.")?;
+                        continue;
+                    }
+                };
+                match preset_res {
+                    Ok(norm) => match backend
+                        .vpn_apply(LocalVpnApplyReq {
+                            template_preset: Some(norm),
+                            force_template_sync: Some(true),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        Ok(st) => writeln!(w, "Switched routing template -> {}", st.template_preset)?,
+                        Err(e) => writeln!(w, "Template switch failed: {e}")?,
+                    },
+                    Err(e) => writeln!(w, "Invalid template: {e}")?,
+                }
+            }
+            "7" => {
+                let status = backend.vpn_status().await.unwrap_or_default();
+                let groups = extract_group_list(&status);
+                if groups.is_empty() {
+                    writeln!(w, "No policy groups loaded.")?;
+                    continue;
+                }
+                for (idx, (name, selected, members)) in groups.iter().enumerate() {
+                    writeln!(
+                        w,
+                        "  [{}] {name} -> {selected} ({} members)",
+                        idx + 1,
+                        members.len()
+                    )?;
+                }
+                let Some(g_pick) =
+                    input.read_prompt(w, "Group number [1] (Enter to cancel): ").await?
+                else {
+                    return Ok(false);
+                };
+                if g_pick.is_empty() {
+                    continue;
+                }
+                let Some((gname, current, members)) = g_pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| groups.get(idx))
+                    .or_else(|| groups.iter().find(|(n, _, _)| n == &g_pick))
+                else {
+                    writeln!(w, "Group {g_pick:?} not found.")?;
+                    continue;
+                };
+                writeln!(w, "Group {gname} (current: {current}):")?;
+                for (idx, m) in members.iter().enumerate() {
+                    writeln!(w, "  [{}] {m}", idx + 1)?;
+                }
+                writeln!(w, "  [p] Probe latency across this group")?;
+                let Some(pick) =
+                    input.read_prompt(w, "Pick member number, name, or `p` to probe: ").await?
+                else {
+                    return Ok(false);
+                };
+                if pick.is_empty() {
+                    continue;
+                }
+                if pick.eq_ignore_ascii_case("p") || pick.eq_ignore_ascii_case("probe") {
+                    match backend.vpn_probe(gname.clone()).await {
+                        Ok(items) => write!(w, "{}", vpncmd::format_vpn_probe(gname, &items))?,
+                        Err(e) => writeln!(w, "Probe failed: {e}")?,
+                    }
+                    continue;
+                }
+                let chosen = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| members.get(idx).cloned())
+                    .unwrap_or(pick);
+                match backend.vpn_select_group(gname.clone(), chosen.clone()).await {
+                    Ok(_) => writeln!(w, "Selected `{chosen}` in `{gname}`.")?,
+                    Err(e) => writeln!(w, "Select failed: {e}")?,
+                }
+            }
+            other => writeln!(w, "Invalid selection {other:?}; choose 0-7.")?,
+        }
+    }
+}
+
+/// Interactive Local LAN Web Management Panel configuration submenu (`6 -> 5` or `w`).
+async fn run_web_ui_submenu<R: BufRead, W: Write>(
+    backend: &dyn RouterMenuBackend,
+    input: &mut MenuLineInput<'_, R>,
+    w: &mut W,
+) -> Result<bool> {
+    loop {
+        let st = backend.vpn_status().await?;
+        writeln!(w)?;
+        writeln!(w, "=== Local LAN Web Management Panel ===")?;
+        write!(w, "{}", vpncmd::format_vpn_web_status(&st))?;
+        writeln!(w, "─────────────────────────────")?;
+        writeln!(
+            w,
+            "1  {} Local Web Panel",
+            if st.web_ui_enabled { "Disable" } else { "Enable" }
+        )?;
+        writeln!(w, "2  Change Port (1024..=65535)")?;
+        writeln!(w, "3  Set LAN Access (on / off)")?;
+        writeln!(w, "4  Set Access Secret")?;
+        writeln!(w, "5  Clear Access Secret")?;
+        writeln!(w, "0  Back")?;
+
+        let Some(choice) = input.read_prompt(w, "\nLocal Web Panel [0-5]: ").await? else {
+            return Ok(false);
+        };
+        match choice.as_str() {
+            "0" | "b" | "back" => return Ok(true),
+            "1" => {
+                let next_en = !st.web_ui_enabled;
+                match backend
+                    .vpn_web_ui_configure(LocalVpnWebUiReq {
+                        enabled: Some(next_en),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(updated) => writeln!(
+                        w,
+                        "Local Web Panel -> {} ({})",
+                        if updated.web_ui_enabled { "running" } else { "stopped" },
+                        updated.web_ui_urls.join(", ")
+                    )?,
+                    Err(e) => writeln!(w, "Update failed: {e}")?,
+                }
+            }
+            "2" => {
+                let Some(raw) = input.read_prompt(w, "Port [19090]: ").await? else {
+                    return Ok(false);
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                match raw.parse::<u16>() {
+                    Ok(p) if p >= 1024 => match backend
+                        .vpn_web_ui_configure(LocalVpnWebUiReq {
+                            port: Some(p),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        Ok(updated) => writeln!(
+                            w,
+                            "Local Web Panel port updated -> {}",
+                            updated.web_ui_listen.as_deref().unwrap_or(DASH)
+                        )?,
+                        Err(e) => writeln!(w, "Port update failed: {e}")?,
+                    },
+                    _ => writeln!(w, "Invalid port {raw:?}; expected 1024..=65535.")?,
+                }
+            }
+            "3" => {
+                let Some(raw) = input.read_prompt(w, "Allow LAN access [on/off]: ").await? else {
+                    return Ok(false);
+                };
+                match vpncmd::parse_on_off_flag(&raw) {
+                    Ok(lan) => match backend
+                        .vpn_web_ui_configure(LocalVpnWebUiReq {
+                            allow_lan: Some(lan),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        Ok(updated) => writeln!(
+                            w,
+                            "Local Web Panel LAN access -> {} ({})",
+                            if lan { "on" } else { "off" },
+                            updated.web_ui_urls.join(", ")
+                        )?,
+                        Err(e) => writeln!(w, "Update failed: {e}")?,
+                    },
+                    Err(e) => writeln!(w, "{e}")?,
+                }
+            }
+            "4" => {
+                let Some(sec) = input.read_prompt(w, "New access secret (Enter to cancel): ").await?
+                else {
+                    return Ok(false);
+                };
+                if sec.is_empty() {
+                    continue;
+                }
+                match backend
+                    .vpn_web_ui_configure(LocalVpnWebUiReq {
+                        secret: Some(sec),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(_) => writeln!(w, "Access secret configured (stored with 0600 permissions).")?,
+                    Err(e) => writeln!(w, "Update failed: {e}")?,
+                }
+            }
+            "5" => {
+                match backend
+                    .vpn_web_ui_configure(LocalVpnWebUiReq {
+                        secret: Some(String::new()),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(_) => writeln!(w, "Access secret cleared.")?,
+                    Err(e) => writeln!(w, "Clear failed: {e}")?,
+                }
+            }
+            other => writeln!(w, "Invalid selection {other:?}; choose 0-5.")?,
         }
     }
 }
@@ -1592,6 +2104,7 @@ mod tests {
 
     struct MockRouterBackend {
         status: Mutex<LocalVpnStatus>,
+        subscriptions: Mutex<LocalVpnSubscriptionsView>,
         lkg: Mutex<Option<RouterLkgSnapshot>>,
         preflight_ok: Mutex<bool>,
         applied_reqs: Mutex<Vec<LocalVpnApplyReq>>,
@@ -1604,6 +2117,29 @@ mod tests {
         fn new(initial: LocalVpnStatus) -> Self {
             Self {
                 status: Mutex::new(initial),
+                subscriptions: Mutex::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: "auto".into(),
+                    applied_profile_name: "MeshHarbor VPN".into(),
+                    applied_revision: 12,
+                    prefs_revision: 1,
+                    auto_profile: Some(tunnel_core::localapi::LocalVpnAutoProfileSummary {
+                        subscription_id: "sub-auto".into(),
+                        label: "MeshHarbor VPN".into(),
+                        revision: 12,
+                        allowed: true,
+                        userinfo: Some(tunnel_core::localapi::LocalVpnSubscriptionUserinfo {
+                            upload: 512 * 1024,
+                            download: 1536 * 1024,
+                            total: 50 * 1024 * 1024,
+                            expire: 1_893_456_000,
+                        }),
+                        node_count: 21,
+                        confirmed_ip_group_count: 7,
+                        ..Default::default()
+                    }),
+                    custom_subscriptions: vec![],
+                    last_sync_error: None,
+                }),
                 lkg: Mutex::new(None),
                 preflight_ok: Mutex::new(true),
                 applied_reqs: Mutex::new(Vec::new()),
@@ -1704,6 +2240,123 @@ mod tests {
 
         async fn vpn_sync_core(&self) -> Result<LocalVpnStatus> {
             Ok(self.status.lock().unwrap().clone())
+        }
+
+        async fn vpn_subscriptions_list(&self) -> Result<LocalVpnSubscriptionsView> {
+            Ok(self.subscriptions.lock().unwrap().clone())
+        }
+
+        async fn vpn_subscription_sync(
+            &self,
+            _profile_id: Option<String>,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let mut s = self.subscriptions.lock().unwrap();
+            s.applied_revision += 1;
+            Ok(s.clone())
+        }
+
+        async fn vpn_subscription_select(
+            &self,
+            profile_id: String,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let mut s = self.subscriptions.lock().unwrap();
+            let name = if profile_id == "auto" {
+                "MeshHarbor VPN".to_string()
+            } else {
+                s.custom_subscriptions
+                    .iter()
+                    .find(|c| c.id == profile_id && c.enabled)
+                    .map(|c| c.name.clone())
+                    .ok_or_else(|| anyhow!("profile {profile_id} not found or disabled"))?
+            };
+            s.active_subscription_id = profile_id;
+            s.applied_profile_name = name;
+            s.prefs_revision += 1;
+            Ok(s.clone())
+        }
+
+        async fn vpn_subscription_upsert(
+            &self,
+            id: Option<String>,
+            name: String,
+            url: String,
+            enabled: bool,
+            update_interval_hours: u32,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let mut s = self.subscriptions.lock().unwrap();
+            let pid = id.unwrap_or_else(|| format!("ext-{}", s.custom_subscriptions.len() + 1));
+            if let Some(existing) = s.custom_subscriptions.iter_mut().find(|c| c.id == pid) {
+                existing.name = name;
+                existing.url = url;
+                existing.enabled = enabled;
+                existing.update_interval_hours = update_interval_hours;
+            } else {
+                s.custom_subscriptions
+                    .push(tunnel_core::localapi::LocalVpnCustomSubscriptionSummary {
+                        id: pid,
+                        name,
+                        url,
+                        enabled,
+                        update_interval_hours,
+                        node_count: 6,
+                        ..Default::default()
+                    });
+            }
+            s.prefs_revision += 1;
+            Ok(s.clone())
+        }
+
+        async fn vpn_subscription_remove(
+            &self,
+            profile_id: String,
+        ) -> Result<LocalVpnSubscriptionsView> {
+            let mut s = self.subscriptions.lock().unwrap();
+            s.custom_subscriptions.retain(|c| c.id != profile_id);
+            if s.active_subscription_id == profile_id {
+                s.active_subscription_id = "auto".into();
+                s.applied_profile_name = "MeshHarbor VPN".into();
+            }
+            s.prefs_revision += 1;
+            Ok(s.clone())
+        }
+
+        async fn vpn_web_ui_configure(&self, req: LocalVpnWebUiReq) -> Result<LocalVpnStatus> {
+            let mut st = self.status.lock().unwrap();
+            if let Some(en) = req.enabled {
+                st.web_ui_enabled = en;
+            }
+            let prev_port = st
+                .web_ui_listen
+                .as_deref()
+                .and_then(|s| s.rsplit_once(':'))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .unwrap_or(19090);
+            let prev_lan = st
+                .web_ui_listen
+                .as_deref()
+                .map(|s| s.starts_with("0.0.0.0:"))
+                .unwrap_or(true);
+            let port = req.port.unwrap_or(prev_port);
+            let allow_lan = req.allow_lan.unwrap_or(prev_lan);
+            if st.web_ui_enabled {
+                let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+                st.web_ui_listen = Some(format!("{host}:{port}"));
+                st.web_ui_urls = if allow_lan {
+                    vec![
+                        format!("http://192.168.1.1:{port}/"),
+                        format!("http://127.0.0.1:{port}/"),
+                    ]
+                } else {
+                    vec![format!("http://127.0.0.1:{port}/")]
+                };
+            } else {
+                st.web_ui_listen = None;
+                st.web_ui_urls.clear();
+            }
+            if let Some(sec) = req.secret {
+                st.web_ui_auth_required = !sec.trim().is_empty();
+            }
+            Ok(st.clone())
         }
 
         async fn validate_config(&self, _status: &LocalVpnStatus) -> Result<PreflightCheckReport> {
@@ -2025,5 +2678,70 @@ tls-fallback:
         assert_eq!(backend.rollbacks.load(Ordering::SeqCst), 0);
         assert_eq!(backend.status.lock().unwrap().gateway_mode, "tun");
         assert_eq!(backend.status.lock().unwrap().apply_state, "applied");
+    }
+
+    #[tokio::test]
+    async fn interactive_subscriptions_submenu_adds_switches_refreshes_and_removes_profiles() {
+        let backend = MockRouterBackend::new(sample_vpn_status());
+        // Script:
+        // 4 -> Enter Subscriptions submenu
+        //   2 -> Add external subscription ("Airport A", "https://airport.example.com/sub", default 12h)
+        //   1 -> Switch active profile -> pick 2 (`ext-1`)
+        //   3 -> Refresh all (empty Enter)
+        //   5 -> Remove profile -> pick 1 (`ext-1`) -> automatically resets active to `auto`
+        //   0 -> Back to main menu
+        // 0 -> Exit
+        let input = "4\n2\nAirport A\nhttps://airport.example.com/sub\n\n1\n2\n3\n\n5\n1\n0\n0\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        run_interactive_with_io(&backend, &mut reader, &mut out, false)
+            .await
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+
+        assert!(rendered.contains("=== MeshHarbor VPN Subscriptions ==="), "{rendered}");
+        assert!(rendered.contains("21 nodes, 7 confirmed exit-IP groups"), "{rendered}");
+        assert!(rendered.contains("Saved external subscription (1 total custom profiles)."), "{rendered}");
+        assert!(rendered.contains("Active subscription switched -> Airport A (ext-1)."), "{rendered}");
+        assert!(rendered.contains("Subscriptions synced (rev 13, active=ext-1)."), "{rendered}");
+        assert!(rendered.contains("Removed subscription `ext-1`."), "{rendered}");
+        assert!(!rendered.contains("v1") && !rendered.contains("v2"), "no v1/v2 labels allowed: {rendered}");
+
+        let final_subs = backend.subscriptions.lock().unwrap().clone();
+        assert_eq!(final_subs.active_subscription_id, "auto");
+        assert!(final_subs.custom_subscriptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interactive_local_web_panel_submenu_configures_enable_port_secret_and_clear() {
+        let backend = MockRouterBackend::new(sample_vpn_status());
+        // Script:
+        // 6 -> Settings -> 5 -> Local LAN Web Panel submenu
+        //   1 -> Enable Web Panel
+        //   2 -> Set port 19191
+        //   4 -> Set secret "lan-pass"
+        //   5 -> Clear secret
+        //   0 -> Back
+        // 0 -> Exit
+        let input = "6\n5\n1\n2\n19191\n4\nlan-pass\n5\n0\n0\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        run_interactive_with_io(&backend, &mut reader, &mut out, false)
+            .await
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+
+        assert!(rendered.contains("=== Local LAN Web Management Panel ==="), "{rendered}");
+        assert!(rendered.contains("http://192.168.1.1:19090/"), "{rendered}");
+        assert!(rendered.contains("Local Web Panel port updated -> 0.0.0.0:19191"), "{rendered}");
+        assert!(rendered.contains("Access secret configured"), "{rendered}");
+        assert!(!rendered.contains("lan-pass"), "secret must never be echoed back in menu output");
+        assert!(rendered.contains("Access secret cleared."), "{rendered}");
+        assert!(!rendered.contains("v1") && !rendered.contains("v2"), "no v1/v2 labels allowed");
+
+        let st = backend.status.lock().unwrap().clone();
+        assert!(st.web_ui_enabled);
+        assert_eq!(st.web_ui_listen.as_deref(), Some("0.0.0.0:19191"));
+        assert!(!st.web_ui_auth_required);
     }
 }

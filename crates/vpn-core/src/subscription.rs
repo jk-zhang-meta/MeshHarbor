@@ -245,6 +245,7 @@ fn default_wg_keepalive() -> u16 {
     25
 }
 
+#[cfg_attr(not(feature = "ingress-servers"), allow(dead_code))]
 pub(crate) fn decode_b64_flexible(raw: &str) -> Result<Vec<u8>> {
     let s: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     let padded = match s.len() % 4 {

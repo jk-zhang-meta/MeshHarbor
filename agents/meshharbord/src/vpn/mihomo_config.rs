@@ -19,6 +19,9 @@ use meshharbor_vpn_core::templates::{
 use meshharbor_vpn_core::topology::{CANONICAL_REGION_ORDER, VpnTopologySnapshot};
 
 use super::mihomo_core::{DEFAULT_GEOIP_URL, DEFAULT_GEOSITE_URL};
+use super::subscriptions::{
+    NormalizedProxyNode, NormalizedProxyProtocol, ResolvedSubscriptionProfile,
+};
 
 /// Fixed direct group name retained for legacy callers (not emitted in XBoard proxy-groups).
 #[allow(dead_code)]
@@ -453,6 +456,7 @@ pub struct MihomoConfigInput<'a> {
     pub template_preset: &'a str,
     pub custom_rules: &'a [String],
     pub topology: Option<&'a VpnTopologySnapshot>,
+    pub subscription_profile: Option<&'a ResolvedSubscriptionProfile>,
     pub template: Option<&'a VpnTemplatePayload>,
     pub bridge_port: u16,
     pub bridge_secret: &'a str,
@@ -469,14 +473,30 @@ pub struct MihomoRenderedConfig {
     pub effective_rules: Vec<String>,
     pub proxy_names: Vec<String>,
     pub group_names: Vec<String>,
+    /// `true` only when falling back to the legacy loopback SmartExitBridge (`mhvf1`).
+    /// `false` when rendering native direct subscription proxies (the primary path).
+    pub uses_legacy_bridge: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RenderedProxyTransport {
+    LegacyBridge {
+        node_id: String,
+    },
+    Native {
+        server: String,
+        port: u16,
+        protocol: NormalizedProxyProtocol,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct RenderedProxy {
     name: String,
-    node_id: String,
     region_code: String,
     region_label: Option<String>,
+    city: Option<String>,
+    transport: RenderedProxyTransport,
 }
 
 #[derive(Debug, Clone)]
@@ -590,10 +610,32 @@ fn is_reserved_builtin(name: &str) -> bool {
     name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT")
 }
 
-/// Build deduplicated, ClashMeta-sorted proxy entries for all visible authorized Exit nodes.
-fn build_proxies(topology: Option<&VpnTopologySnapshot>) -> Vec<RenderedProxy> {
+/// Build deduplicated proxy entries.
+///
+/// Primary path: direct native Mihomo proxies from `subscription_profile` (when
+/// present, allowed, and non-empty).
+/// Legacy fallback: loopback `mhvf1` SmartExitBridge entries from `topology` ONLY
+/// when no subscription profile exists yet.
+fn build_proxies(
+    subscription_profile: Option<&ResolvedSubscriptionProfile>,
+    topology: Option<&VpnTopologySnapshot>,
+) -> (Vec<RenderedProxy>, bool) {
+    if let Some(sub) = subscription_profile
+        && sub.allowed
+        && !sub.nodes.is_empty()
+    {
+        let mut used_names: HashSet<String> = HashSet::new();
+        let mut out = Vec::with_capacity(sub.nodes.len());
+        for node in &sub.nodes {
+            if let Some(rp) = build_native_proxy(node, &mut used_names) {
+                out.push(rp);
+            }
+        }
+        return (out, false);
+    }
+
     let Some(topo) = topology else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut exits: Vec<_> = topo.visible_exits.iter().collect();
     exits.sort_by(|a, b| {
@@ -625,12 +667,60 @@ fn build_proxies(topology: Option<&VpnTopologySnapshot>) -> Vec<RenderedProxy> {
         }
         out.push(RenderedProxy {
             name: candidate,
-            node_id: ex.node_id.clone(),
             region_code: ex.region_code.trim().to_ascii_uppercase(),
             region_label: ex.region_label.clone(),
+            city: None,
+            transport: RenderedProxyTransport::LegacyBridge {
+                node_id: ex.node_id.clone(),
+            },
         });
     }
-    out
+    let uses_legacy = !out.is_empty();
+    (out, uses_legacy)
+}
+
+fn build_native_proxy(
+    node: &NormalizedProxyNode,
+    used_names: &mut HashSet<String>,
+) -> Option<RenderedProxy> {
+    let server = node.server.trim();
+    if server.is_empty() || node.port == 0 {
+        return None;
+    }
+    let base_raw = node.name.trim().trim_start_matches("📍").trim();
+    let mut candidate = if base_raw.is_empty() || is_reserved_builtin(base_raw) {
+        format!("{server}:{}", node.port)
+    } else {
+        base_raw.to_string()
+    };
+    if !used_names.insert(candidate.clone()) {
+        let mut idx = 2usize;
+        loop {
+            let next = format!("{candidate} #{idx}");
+            if used_names.insert(next.clone()) {
+                candidate = next;
+                break;
+            }
+            idx += 1;
+        }
+    }
+    let region_code = if !node.country.trim().is_empty() {
+        node.country.trim().to_ascii_uppercase()
+    } else {
+        node.region.trim().to_ascii_uppercase()
+    };
+    let city = (!node.city.trim().is_empty()).then(|| node.city.trim().to_string());
+    Some(RenderedProxy {
+        name: candidate,
+        region_code,
+        region_label: None,
+        city,
+        transport: RenderedProxyTransport::Native {
+            server: server.to_string(),
+            port: node.port,
+            protocol: node.protocol.clone(),
+        },
+    })
 }
 
 fn push_unique(vec: &mut Vec<String>, item: impl Into<String>) {
@@ -909,6 +999,21 @@ pub fn preflight_validate_rendered_mihomo_yaml(
     Ok(())
 }
 
+/// Single shared compilation + invariant verification entrypoint used by BOTH
+/// `preflight_validate_gateway_config()` and `try_reconcile_mihomo_locked()`.
+///
+/// Enforces: `sanitize_tls_fallback()` -> `verify_tls_fallback_invariant()` ->
+/// mandatory mesh/control-plane bypasses & terminal `MATCH` rule.
+pub fn compile_candidate(input: &MihomoConfigInput<'_>) -> Result<MihomoRenderedConfig, String> {
+    let preset_trim = input.template_preset.trim();
+    let smart_routing_enabled = !(preset_trim.eq_ignore_ascii_case(NONE_TEMPLATE_ID)
+        || preset_trim.eq_ignore_ascii_case("minimal")
+        || preset_trim.eq_ignore_ascii_case("single"));
+    let rendered = render_mihomo_config(input);
+    preflight_validate_rendered_mihomo_yaml(&rendered, smart_routing_enabled)?;
+    Ok(rendered)
+}
+
 /// Select the Mihomo TUN packet stack for a gateway mode:
 /// - Desktop/server `tun`: `mixed` (native OS TCP stack + userspace UDP = 2x+ higher throughput)
 /// - OpenWrt `router_mix`: `mips` (preserving OpenWrt router compatibility)
@@ -922,6 +1027,7 @@ pub fn tun_stack_for_gateway_mode(gateway_mode: &str) -> &'static str {
 
 fn build_tun_exclude_cidrs(
     topology: Option<&VpnTopologySnapshot>,
+    subscription_profile: Option<&ResolvedSubscriptionProfile>,
     extra_exclude_ips: &[String],
 ) -> Vec<String> {
     let mut set: BTreeSet<String> = BTreeSet::new();
@@ -975,6 +1081,11 @@ fn build_tun_exclude_cidrs(
             }
         }
     }
+    if let Some(sub) = subscription_profile {
+        for node in &sub.nodes {
+            add_ip_or_cidr(&node.server);
+        }
+    }
     for ip in extra_exclude_ips {
         add_ip_or_cidr(ip);
     }
@@ -982,7 +1093,10 @@ fn build_tun_exclude_cidrs(
     set.into_iter().collect()
 }
 
-fn build_fake_ip_filters(topology: Option<&VpnTopologySnapshot>) -> Vec<String> {
+fn build_fake_ip_filters(
+    topology: Option<&VpnTopologySnapshot>,
+    subscription_profile: Option<&ResolvedSubscriptionProfile>,
+) -> Vec<String> {
     let mut filters = vec![
         "+.itachi.fans".to_string(),
         "*.lan".to_string(),
@@ -994,15 +1108,28 @@ fn build_fake_ip_filters(topology: Option<&VpnTopologySnapshot>) -> Vec<String> 
         "localhost.sec.qq.com".to_string(),
         "localhost.work.weixin.qq.com".to_string(),
     ];
+    let mut push_host = |raw: &str| {
+        let h = raw.trim().to_ascii_lowercase();
+        if h.is_empty()
+            || h.parse::<IpAddr>().is_ok()
+            || h == "itachi.fans"
+            || h.ends_with(".itachi.fans")
+        {
+            return;
+        }
+        let pat = format!("+.{h}");
+        if !filters.iter().any(|f| f.eq_ignore_ascii_case(&pat)) {
+            filters.push(pat);
+        }
+    };
     if let Some(topo) = topology {
         for host in &topo.control_plane_hosts {
-            let h = host.trim().to_ascii_lowercase();
-            if !h.is_empty() && h.parse::<IpAddr>().is_err() {
-                let pat = format!("+.{h}");
-                if !filters.iter().any(|f| f.eq_ignore_ascii_case(&pat)) {
-                    filters.push(pat);
-                }
-            }
+            push_host(host);
+        }
+    }
+    if let Some(sub) = subscription_profile {
+        for node in &sub.nodes {
+            push_host(&node.server);
         }
     }
     filters
@@ -1293,7 +1420,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         input.listen_port
     };
 
-    let proxies = build_proxies(input.topology);
+    let (proxies, uses_legacy_bridge) = build_proxies(input.subscription_profile, input.topology);
     let proxy_names_vec: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
     let proxy_names_set: HashSet<String> = proxy_names_vec.iter().cloned().collect();
     let exits_or_direct: Vec<String> = if proxy_names_vec.is_empty() {
@@ -1301,6 +1428,46 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
     } else {
         proxy_names_vec.clone()
     };
+
+    // Confirmed exit-IP groups supplied by the server-assigned subscription (`📍 City [IP]`).
+    let confirmed_ip_groups: Vec<RenderedGroup> = input
+        .subscription_profile
+        .filter(|s| s.allowed)
+        .map(|sub| {
+            let mut seen_g = HashSet::new();
+            let mut list: Vec<RenderedGroup> = sub
+                .confirmed_ip_groups
+                .iter()
+                .filter_map(|g| {
+                    let gname = g.group_name.trim();
+                    if gname.is_empty()
+                        || proxy_names_set.contains(gname)
+                        || !seen_g.insert(gname.to_string())
+                    {
+                        return None;
+                    }
+                    let members: Vec<String> = g
+                        .node_names
+                        .iter()
+                        .filter(|m| proxy_names_set.contains(m.as_str()))
+                        .cloned()
+                        .collect();
+                    (!members.is_empty()).then(|| RenderedGroup {
+                        name: gname.to_string(),
+                        kind: "url-test",
+                        proxies: members,
+                        url: Some(DEFAULT_TEST_URL),
+                        interval: Some(300),
+                        tolerance: Some(50),
+                        strategy: None,
+                        lazy: true,
+                    })
+                })
+                .collect();
+            list.sort_by(|a, b| compare_node_names(&a.name, &b.name));
+            list
+        })
+        .unwrap_or_default();
 
     // Build proxy-groups cleanly for Single (`none`/`minimal`/`single`) vs Smart Groups (`xboard`/custom).
     let mut groups: Vec<RenderedGroup> = Vec::new();
@@ -1312,10 +1479,15 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         tls_fallback_val = None;
         effective_rule_providers = None;
 
-        // `🚀 节点选择`: sorted via exact `$choiceRank` (`[exits A-Z..., ♻️ 自动选择, DIRECT]`)
+        // `🚀 节点选择`: sorted via exact `$choiceRank` (`[exits A-Z..., 📍 City [IP]..., ♻️ 自动选择, DIRECT]`)
         let mut node_select_members = Vec::new();
         for p in &proxy_names_vec {
             push_unique(&mut node_select_members, p.clone());
+        }
+        let mut confirmed_set: HashSet<String> = HashSet::new();
+        for cg in &confirmed_ip_groups {
+            confirmed_set.insert(cg.name.clone());
+            push_unique(&mut node_select_members, cg.name.clone());
         }
         push_unique(&mut node_select_members, GROUP_AUTO_SELECT);
         push_unique(&mut node_select_members, "DIRECT");
@@ -1323,7 +1495,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         sort_select_candidates(
             &mut node_select_members,
             &proxy_names_set,
-            &empty_set,
+            &confirmed_set,
             &empty_set,
         );
 
@@ -1347,6 +1519,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             strategy: None,
             lazy: true,
         });
+        groups.extend(confirmed_ip_groups);
     } else {
         tls_fallback_val = Some(sanitize_tls_fallback(
             input.template.and_then(|t| t.tls_fallback.as_ref()),
@@ -1369,18 +1542,27 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         //    and strictly omitting empty regions!).
         let mut by_region: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_city: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let use_confirmed_ip_groups = !confirmed_ip_groups.is_empty();
         for p in &proxies {
             let rname =
                 resolve_exit_region_group(&p.name, &p.region_code, p.region_label.as_deref());
             by_region.entry(rname).or_default().push(p.name.clone());
 
-            if let Some(city) = infer_exit_city_name(&p.name) {
-                let city_group_name = format!("📍 {city}");
-                if !proxy_names_set.contains(&city_group_name) {
-                    by_city
-                        .entry(city_group_name)
-                        .or_default()
-                        .push(p.name.clone());
+            if !use_confirmed_ip_groups {
+                let city_opt = p
+                    .city
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| infer_exit_city_name(&p.name));
+                if let Some(city) = city_opt {
+                    let city_group_name = format!("📍 {city}");
+                    if !proxy_names_set.contains(&city_group_name) {
+                        by_city
+                            .entry(city_group_name)
+                            .or_default()
+                            .push(p.name.clone());
+                    }
                 }
             }
         }
@@ -1428,26 +1610,37 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             region_groups.iter().map(|g| g.name.clone()).collect();
         let country_set: HashSet<String> = region_group_names.iter().cloned().collect();
 
-        // 2. Populated City/Exit url-test groups (`📍 Frankfurt`, `📍 HongKong`, `📍 Houston`, ...),
-        //    sorted A-Z and placed immediately AFTER country groups and BEFORE business groups!
-        let mut city_group_names: Vec<String> = by_city.keys().cloned().collect();
-        city_group_names.sort_by(|a, b| compare_node_names(a, b));
-        let city_groups: Vec<RenderedGroup> = city_group_names
-            .iter()
-            .filter_map(|cname| {
-                let members = by_city.get(cname)?;
-                (!members.is_empty()).then(|| RenderedGroup {
-                    name: cname.clone(),
-                    kind: "url-test",
-                    proxies: members.clone(),
-                    url: Some(DEFAULT_TEST_URL),
-                    interval: Some(300),
-                    tolerance: Some(50),
-                    strategy: None,
-                    lazy: true,
-                })
-            })
-            .collect();
+        // 2. Populated Verified Exit-IP groups (`📍 City [IP]`) OR inferred City/Exit url-test
+        //    groups (`📍 Frankfurt`, `📍 HongKong`, ...), sorted A-Z and placed immediately
+        //    AFTER country groups and BEFORE business groups!
+        let (city_group_names, city_groups): (Vec<String>, Vec<RenderedGroup>) =
+            if use_confirmed_ip_groups {
+                let names: Vec<String> = confirmed_ip_groups
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .collect();
+                (names, confirmed_ip_groups)
+            } else {
+                let mut names: Vec<String> = by_city.keys().cloned().collect();
+                names.sort_by(|a, b| compare_node_names(a, b));
+                let grps: Vec<RenderedGroup> = names
+                    .iter()
+                    .filter_map(|cname| {
+                        let members = by_city.get(cname)?;
+                        (!members.is_empty()).then(|| RenderedGroup {
+                            name: cname.clone(),
+                            kind: "url-test",
+                            proxies: members.clone(),
+                            url: Some(DEFAULT_TEST_URL),
+                            interval: Some(300),
+                            tolerance: Some(50),
+                            strategy: None,
+                            lazy: true,
+                        })
+                    })
+                    .collect();
+                (names, grps)
+            };
         let city_set: HashSet<String> = city_group_names.iter().cloned().collect();
 
         // Helper to assemble + `$choiceRank`-sort candidates for any non-fixed `select` group.
@@ -1813,6 +2006,23 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
             }
         }
     }
+    if let Some(sub) = input.subscription_profile {
+        for node in &sub.nodes {
+            let h = node.server.trim();
+            if h.is_empty() || h.eq_ignore_ascii_case("itachi.fans") || h.ends_with(".itachi.fans")
+            {
+                continue;
+            }
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => push_rule(format!("IP-CIDR,{v4}/32,DIRECT,no-resolve")),
+                    IpAddr::V6(v6) => push_rule(format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve")),
+                }
+            } else {
+                push_rule(format!("DOMAIN,{h},DIRECT"));
+            }
+        }
+    }
     for ip_s in input.extra_exclude_ips {
         if let Ok(ip) = ip_s.trim().parse::<IpAddr>() {
             match ip {
@@ -1962,7 +2172,11 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
 
     // TUN section ONLY when gateway_mode == "tun".
     if input.gateway_mode.eq_ignore_ascii_case("tun") {
-        let excludes = build_tun_exclude_cidrs(input.topology, input.extra_exclude_ips);
+        let excludes = build_tun_exclude_cidrs(
+            input.topology,
+            input.subscription_profile,
+            input.extra_exclude_ips,
+        );
         let tun_stack = tun_stack_for_gateway_mode(input.gateway_mode);
         yaml.push_str("tun:\n");
         yaml.push_str("  enable: true\n");
@@ -1979,7 +2193,7 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
     }
 
     // DNS section (Fake-IP with MeshHarbor control-plane / internal filters).
-    let fake_ip_filters = build_fake_ip_filters(input.topology);
+    let fake_ip_filters = build_fake_ip_filters(input.topology, input.subscription_profile);
     yaml.push_str("dns:\n");
     yaml.push_str("  enable: true\n");
     if input.gateway_mode.eq_ignore_ascii_case("router_mix") && input.dns_port > 0 {
@@ -2027,19 +2241,14 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         emit_json_as_yaml(&mut yaml, rp, 2);
     }
 
-    // `proxies` pointing strictly at our authenticated Loopback Smart-Bridge (`127.0.0.1:<bridge_port>`).
+    // `proxies`: primary path renders direct native Mihomo protocols (SS2022, VLESS-REALITY,
+    // external VMess/Trojan/Hysteria2/SS/etc.); legacy fallback uses authenticated Loopback Smart-Bridge.
     if proxies.is_empty() {
         yaml.push_str("proxies: []\n");
     } else {
         yaml.push_str("proxies:\n");
         for p in &proxies {
-            yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
-            yaml.push_str("    type: socks5\n");
-            yaml.push_str("    server: \"127.0.0.1\"\n");
-            yaml.push_str(&format!("    port: {}\n", input.bridge_port));
-            yaml.push_str(&format!("    username: {}\n", yaml_str(&p.node_id)));
-            yaml.push_str(&format!("    password: {}\n", yaml_str(input.bridge_secret)));
-            yaml.push_str("    udp: true\n");
+            emit_rendered_proxy_yaml(&mut yaml, p, input.bridge_port, input.bridge_secret);
         }
     }
 
@@ -2081,6 +2290,326 @@ pub fn render_mihomo_config(input: &MihomoConfigInput<'_>) -> MihomoRenderedConf
         effective_rules,
         proxy_names: proxy_names_vec,
         group_names: group_names_vec,
+        uses_legacy_bridge,
+    }
+}
+
+fn emit_transport_opts_yaml(
+    yaml: &mut String,
+    network: &str,
+    ws_path: Option<&str>,
+    ws_host: Option<&str>,
+    grpc_service_name: Option<&str>,
+) {
+    if network.eq_ignore_ascii_case("ws") {
+        let path = ws_path.filter(|s| !s.is_empty()).unwrap_or("/");
+        yaml.push_str("    ws-opts:\n");
+        yaml.push_str(&format!("      path: {}\n", yaml_str(path)));
+        if let Some(h) = ws_host.filter(|s| !s.is_empty()) {
+            yaml.push_str("      headers:\n");
+            yaml.push_str(&format!("        Host: {}\n", yaml_str(h)));
+        }
+    } else if network.eq_ignore_ascii_case("grpc")
+        && let Some(svc) = grpc_service_name.filter(|s| !s.is_empty())
+    {
+        yaml.push_str("    grpc-opts:\n");
+        yaml.push_str(&format!("      grpc-service-name: {}\n", yaml_str(svc)));
+    }
+}
+
+fn emit_alpn_yaml(yaml: &mut String, alpn: &[String]) {
+    if alpn.is_empty() {
+        return;
+    }
+    yaml.push_str("    alpn:\n");
+    for a in alpn {
+        yaml.push_str(&format!("      - {}\n", yaml_str(a)));
+    }
+}
+
+fn emit_rendered_proxy_yaml(
+    yaml: &mut String,
+    p: &RenderedProxy,
+    bridge_port: u16,
+    bridge_secret: &str,
+) {
+    match &p.transport {
+        RenderedProxyTransport::LegacyBridge { node_id } => {
+            yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+            yaml.push_str("    type: socks5\n");
+            yaml.push_str("    server: \"127.0.0.1\"\n");
+            yaml.push_str(&format!("    port: {bridge_port}\n"));
+            yaml.push_str(&format!("    username: {}\n", yaml_str(node_id)));
+            yaml.push_str(&format!("    password: {}\n", yaml_str(bridge_secret)));
+            yaml.push_str("    udp: true\n");
+        }
+        RenderedProxyTransport::Native {
+            server,
+            port,
+            protocol,
+        } => match protocol {
+            NormalizedProxyProtocol::Ss2022 {
+                cipher,
+                server_psk_b64,
+                user_psk_b64,
+            } => {
+                let password = format!("{server_psk_b64}:{user_psk_b64}");
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: ss\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    cipher: {}\n", yaml_str(cipher)));
+                yaml.push_str(&format!("    password: {}\n", yaml_str(&password)));
+                yaml.push_str("    udp: true\n");
+            }
+            NormalizedProxyProtocol::Shadowsocks {
+                cipher,
+                password,
+                udp,
+                plugin,
+                plugin_opts,
+            } => {
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: ss\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    cipher: {}\n", yaml_str(cipher)));
+                yaml.push_str(&format!("    password: {}\n", yaml_str(password)));
+                yaml.push_str(&format!("    udp: {udp}\n"));
+                if let Some(pl) = plugin.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    plugin: {}\n", yaml_str(pl)));
+                    if !plugin_opts.is_empty() {
+                        let map: serde_json::Map<String, serde_json::Value> = plugin_opts
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        yaml.push_str("    plugin-opts:\n");
+                        emit_json_as_yaml(yaml, &serde_json::Value::Object(map), 6);
+                    }
+                }
+            }
+            NormalizedProxyProtocol::VlessReality {
+                uuid,
+                sni,
+                public_key,
+                short_id,
+                vision,
+                fingerprint,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+            } => {
+                let fp = if fingerprint.trim().is_empty() {
+                    "chrome"
+                } else {
+                    fingerprint.trim()
+                };
+                let net = if network.trim().is_empty() {
+                    "tcp"
+                } else {
+                    network.trim()
+                };
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: vless\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    uuid: {}\n", yaml_str(uuid)));
+                yaml.push_str(&format!("    network: {}\n", yaml_str(net)));
+                yaml.push_str("    tls: true\n");
+                yaml.push_str("    udp: true\n");
+                yaml.push_str(&format!("    servername: {}\n", yaml_str(sni)));
+                yaml.push_str(&format!("    client-fingerprint: {}\n", yaml_str(fp)));
+                if *vision {
+                    yaml.push_str("    flow: \"xtls-rprx-vision\"\n");
+                }
+                yaml.push_str("    reality-opts:\n");
+                yaml.push_str(&format!("      public-key: {}\n", yaml_str(public_key)));
+                yaml.push_str(&format!("      short-id: {}\n", yaml_str(short_id)));
+                emit_transport_opts_yaml(
+                    yaml,
+                    net,
+                    ws_path.as_deref(),
+                    ws_host.as_deref(),
+                    grpc_service_name.as_deref(),
+                );
+            }
+            NormalizedProxyProtocol::Vless {
+                uuid,
+                tls,
+                sni,
+                flow,
+                fingerprint,
+                skip_cert_verify,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+                alpn,
+            } => {
+                let net = if network.trim().is_empty() {
+                    "tcp"
+                } else {
+                    network.trim()
+                };
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: vless\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    uuid: {}\n", yaml_str(uuid)));
+                yaml.push_str(&format!("    network: {}\n", yaml_str(net)));
+                yaml.push_str(&format!("    tls: {tls}\n"));
+                yaml.push_str("    udp: true\n");
+                if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    servername: {}\n", yaml_str(s)));
+                }
+                if let Some(f) = flow.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    flow: {}\n", yaml_str(f)));
+                }
+                if let Some(fp) = fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    client-fingerprint: {}\n", yaml_str(fp)));
+                }
+                if *skip_cert_verify {
+                    yaml.push_str("    skip-cert-verify: true\n");
+                }
+                emit_alpn_yaml(yaml, alpn);
+                emit_transport_opts_yaml(
+                    yaml,
+                    net,
+                    ws_path.as_deref(),
+                    ws_host.as_deref(),
+                    grpc_service_name.as_deref(),
+                );
+            }
+            NormalizedProxyProtocol::Vmess {
+                uuid,
+                alter_id,
+                cipher,
+                tls,
+                sni,
+                skip_cert_verify,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+            } => {
+                let net = if network.trim().is_empty() {
+                    "tcp"
+                } else {
+                    network.trim()
+                };
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: vmess\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    uuid: {}\n", yaml_str(uuid)));
+                yaml.push_str(&format!("    alterId: {alter_id}\n"));
+                yaml.push_str(&format!("    cipher: {}\n", yaml_str(cipher)));
+                yaml.push_str(&format!("    tls: {tls}\n"));
+                yaml.push_str("    udp: true\n");
+                yaml.push_str(&format!("    network: {}\n", yaml_str(net)));
+                if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    servername: {}\n", yaml_str(s)));
+                }
+                if *skip_cert_verify {
+                    yaml.push_str("    skip-cert-verify: true\n");
+                }
+                emit_transport_opts_yaml(
+                    yaml,
+                    net,
+                    ws_path.as_deref(),
+                    ws_host.as_deref(),
+                    grpc_service_name.as_deref(),
+                );
+            }
+            NormalizedProxyProtocol::Trojan {
+                password,
+                sni,
+                skip_cert_verify,
+                fingerprint,
+                alpn,
+                network,
+                ws_path,
+                ws_host,
+                grpc_service_name,
+            } => {
+                let net = if network.trim().is_empty() {
+                    "tcp"
+                } else {
+                    network.trim()
+                };
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: trojan\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    password: {}\n", yaml_str(password)));
+                yaml.push_str("    udp: true\n");
+                if net != "tcp" {
+                    yaml.push_str(&format!("    network: {}\n", yaml_str(net)));
+                }
+                if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    sni: {}\n", yaml_str(s)));
+                }
+                if *skip_cert_verify {
+                    yaml.push_str("    skip-cert-verify: true\n");
+                }
+                if let Some(fp) = fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    client-fingerprint: {}\n", yaml_str(fp)));
+                }
+                emit_alpn_yaml(yaml, alpn);
+                emit_transport_opts_yaml(
+                    yaml,
+                    net,
+                    ws_path.as_deref(),
+                    ws_host.as_deref(),
+                    grpc_service_name.as_deref(),
+                );
+            }
+            NormalizedProxyProtocol::Hysteria2 {
+                password,
+                sni,
+                skip_cert_verify,
+                obfs,
+                obfs_password,
+                alpn,
+                ports,
+            } => {
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str("    type: hysteria2\n");
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                yaml.push_str(&format!("    password: {}\n", yaml_str(password)));
+                if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    sni: {}\n", yaml_str(s)));
+                }
+                if *skip_cert_verify {
+                    yaml.push_str("    skip-cert-verify: true\n");
+                }
+                if let Some(o) = obfs.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    obfs: {}\n", yaml_str(o)));
+                }
+                if let Some(opw) = obfs_password.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    obfs-password: {}\n", yaml_str(opw)));
+                }
+                if let Some(pt) = ports.as_deref().filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    ports: {}\n", yaml_str(pt)));
+                }
+                emit_alpn_yaml(yaml, alpn);
+            }
+            NormalizedProxyProtocol::GenericClash { proxy_type, fields } => {
+                yaml.push_str(&format!("  - name: {}\n", yaml_str(&p.name)));
+                yaml.push_str(&format!("    type: {}\n", yaml_str(proxy_type)));
+                yaml.push_str(&format!("    server: {}\n", yaml_str(server)));
+                yaml.push_str(&format!("    port: {port}\n"));
+                if !fields.is_empty() {
+                    let map: serde_json::Map<String, serde_json::Value> = fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    emit_json_as_yaml(yaml, &serde_json::Value::Object(map), 4);
+                }
+            }
+        },
     }
 }
 
@@ -2294,6 +2823,7 @@ mod tests {
             template_preset: "none",
             custom_rules: &["DOMAIN,custom.example.com,🚀 节点选择".into()],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2340,6 +2870,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2402,6 +2933,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &custom,
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2442,6 +2974,7 @@ mod tests {
             template_preset: "none",
             custom_rules: &custom,
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2485,6 +3018,7 @@ mod tests {
                 "MATCH,REJECT".into(),
             ],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2539,6 +3073,7 @@ mod tests {
                 "FINAL,DIRECT".into(),
             ],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2576,6 +3111,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &["final, UnknownGroup".into()],
             topology: Some(&topo),
+            subscription_profile: None,
             template: None,
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2648,6 +3184,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2674,6 +3211,7 @@ mod tests {
             template_preset: "none",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2738,6 +3276,7 @@ mod tests {
                 template_preset: preset,
                 custom_rules: &[],
                 topology: Some(&topo),
+                subscription_profile: None,
                 template: use_tpl.then_some(&tpl),
                 bridge_port: 41234,
                 bridge_secret: "secret-bridge",
@@ -2782,6 +3321,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2827,6 +3367,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: None,
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -2909,6 +3450,7 @@ mod tests {
             template_preset: "smart",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: None,
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -3064,6 +3606,7 @@ mod tests {
             template_preset: "xboard",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: Some(&poisoned_tpl),
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -3091,6 +3634,7 @@ mod tests {
             template_preset: "none",
             custom_rules: &[],
             topology: Some(&topo),
+            subscription_profile: None,
             template: None,
             bridge_port: 41234,
             bridge_secret: "secret-bridge",
@@ -3131,5 +3675,168 @@ tls-fallback:
             verify_tls_fallback_invariant(wrong_mode_yaml, true).is_err(),
             "non-direct-race-proxies mode MUST be rejected"
         );
+    }
+
+    #[test]
+    fn compile_candidate_renders_all_21_native_ss2022_and_vless_reality_nodes_with_strict_tls_fallback() {
+        use super::super::subscriptions::{
+            NormalizedProxyNode, NormalizedProxyProtocol, ResolvedConfirmedIpGroup,
+            ResolvedSubscriptionProfile,
+        };
+
+        // Construct a realistic 21-node production subscription (3 lines x 7 exits = 21 cells,
+        // mixing SIP022 SS2022 and VLESS+XTLS-REALITY+Vision) with confirmed exit-IP groups.
+        let exits = [
+            ("Singapore", "SG", "legend-sg", "217.116.175.208"),
+            ("HongKong", "HK", "hyonix-hk", "45.145.229.10"),
+            ("Tokyo", "JP", "hyonix-tyo", "103.178.55.12"),
+            ("LosAngeles", "US", "hyonix-la", "23.94.88.14"),
+            ("Frankfurt", "DE", "ruvds-fra", "194.87.210.22"),
+            ("Sydney", "AU", "hyonix-syd", "103.214.20.18"),
+            ("London", "GB", "hyonix-lon", "185.199.10.30"),
+        ];
+        let lines = [
+            ("po0-gz", "po0-gz.itachi.fans", 58120u16, true),
+            ("tencent-sh", "tencent-sh.itachi.fans", 58220u16, false),
+            ("iepl-sz", "iepl-sz.itachi.fans", 58320u16, true),
+        ];
+
+        let mut nodes = Vec::new();
+        let mut by_ip: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        let mut port_offset = 0u16;
+        for (line_name, host, base_port, use_ss2022) in lines {
+            for (city, country, exit_name, verified_ip) in exits {
+                let name = format!("{city}({line_name})");
+                let protocol = if use_ss2022 {
+                    NormalizedProxyProtocol::Ss2022 {
+                        cipher: "2022-blake3-aes-256-gcm".into(),
+                        server_psk_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                        user_psk_b64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                    }
+                } else {
+                    NormalizedProxyProtocol::VlessReality {
+                        uuid: "11111111-2222-3333-4444-555555555555".into(),
+                        sni: "www.microsoft.com".into(),
+                        public_key: "r0A2N2J8M3vL9sK4tQ5wX6yZ7aB8cD9eF0gH1iJ2kL0".into(),
+                        short_id: "a1b2c3d4".into(),
+                        vision: true,
+                        fingerprint: "chrome".into(),
+                        network: "tcp".into(),
+                        ws_path: None,
+                        ws_host: None,
+                        grpc_service_name: None,
+                    }
+                };
+                nodes.push(NormalizedProxyNode {
+                    name: name.clone(),
+                    server: host.to_string(),
+                    port: base_port + port_offset,
+                    city: city.to_string(),
+                    country: country.to_string(),
+                    region: country.to_string(),
+                    line_name: line_name.to_string(),
+                    exit_name: exit_name.to_string(),
+                    verified_exit_ip: Some(verified_ip.to_string()),
+                    multiplier_ppm: 1_000_000,
+                    protocol,
+                });
+                by_ip
+                    .entry(verified_ip.to_string())
+                    .or_insert_with(|| (city.to_string(), Vec::new()))
+                    .1
+                    .push(name);
+                port_offset += 1;
+            }
+        }
+        assert_eq!(nodes.len(), 21);
+
+        let confirmed_ip_groups: Vec<ResolvedConfirmedIpGroup> = by_ip
+            .into_iter()
+            .map(|(ip, (city, node_names))| ResolvedConfirmedIpGroup {
+                group_name: format!("📍 {city} [{ip}]"),
+                verified_exit_ip: ip,
+                city,
+                node_names,
+            })
+            .collect();
+
+        let sub = ResolvedSubscriptionProfile {
+            profile_id: "auto".into(),
+            subscription_id: "sub-21".into(),
+            label: "MeshHarbor VPN".into(),
+            revision: 12,
+            allowed: true,
+            deny_reason: None,
+            expires_at_ms: None,
+            userinfo: None,
+            confirmed_ip_groups,
+            nodes,
+            fetched_at_ms: 1_750_000_000_000,
+        };
+
+        let rendered = compile_candidate(&MihomoConfigInput {
+            gateway_mode: "tun",
+            route_mode: "rule",
+            listen_port: 7890,
+            redir_port: DEFAULT_REDIR_PORT,
+            tproxy_port: DEFAULT_TPROXY_PORT,
+            dns_port: 1053,
+            routing_mark: None,
+            allow_lan: false,
+            ipv6_policy: "prefer_ipv4",
+            cn_bypass: true,
+            adblock_enabled: true,
+            template_preset: "xboard",
+            custom_rules: &[],
+            topology: None,
+            subscription_profile: Some(&sub),
+            template: None,
+            bridge_port: 0,
+            bridge_secret: "",
+            ctrl_port: 49090,
+            ctrl_secret: "secret-ctrl",
+            extra_exclude_ips: &[],
+        })
+        .expect("21-node native subscription compile_candidate must succeed");
+
+        assert!(!rendered.uses_legacy_bridge, "must NOT use legacy mhvf1 loopback bridge");
+        assert_eq!(rendered.proxy_names.len(), 21);
+        assert!(rendered.tls_fallback_enabled);
+        verify_tls_fallback_invariant(&rendered.yaml, true).unwrap();
+
+        // Direct native SS2022 + VLESS-REALITY-Vision proxies rendered (zero 127.0.0.1 socks5 bridge!)
+        assert!(!rendered.yaml.contains("type: socks5"));
+        assert!(rendered.yaml.contains("type: ss\n"));
+        assert!(rendered.yaml.contains("cipher: \"2022-blake3-aes-256-gcm\""));
+        assert!(rendered.yaml.contains(
+            "password: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\""
+        ));
+        assert!(rendered.yaml.contains("type: vless\n"));
+        assert!(rendered.yaml.contains("flow: \"xtls-rprx-vision\""));
+        assert!(rendered.yaml.contains("client-fingerprint: \"chrome\""));
+        assert!(rendered.yaml.contains("reality-opts:\n"));
+        assert!(rendered.yaml.contains("public-key: \"r0A2N2J8M3vL9sK4tQ5wX6yZ7aB8cD9eF0gH1iJ2kL0\""));
+        assert!(rendered.yaml.contains("short-id: \"a1b2c3d4\""));
+
+        // Confirmed exit-IP groups present (`📍 City [IP]`) and included in groups
+        assert!(rendered.group_names.contains(&"📍 Singapore [217.116.175.208]".to_string()));
+        assert!(rendered.group_names.contains(&"📍 Frankfurt [194.87.210.22]".to_string()));
+        assert!(rendered.group_names.contains(&GROUP_NODE_SELECT.to_string()));
+        assert!(rendered.group_names.contains(&GROUP_AUTO_SELECT.to_string()));
+        assert!(rendered.group_names.contains(&GROUP_FINAL.to_string()));
+
+        // Strictly ONE profile under tls-fallback (`🐟 漏网之鱼`)
+        let tf_section = rendered
+            .yaml
+            .split("tls-fallback:\n")
+            .nth(1)
+            .unwrap()
+            .split("rule-providers:\n")
+            .next()
+            .unwrap();
+        assert!(tf_section.contains(GROUP_FINAL));
+        assert!(tf_section.contains("direct-race-proxies"));
+        assert!(!tf_section.contains("OpenAI · ChatGPT"));
+        assert!(!tf_section.contains(GROUP_DOMESTIC));
     }
 }

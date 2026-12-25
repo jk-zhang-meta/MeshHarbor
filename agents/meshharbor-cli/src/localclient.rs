@@ -4211,6 +4211,69 @@ pub(crate) async fn vpn_probe_raw(
     client.vpn_probe(group).await.map_err(daemon_err)
 }
 
+/// List assigned and custom VPN subscriptions over LocalAPI (`mh vpn sub ls`).
+pub(crate) async fn vpn_subscriptions_list_raw()
+-> Result<tunnel_core::localapi::LocalVpnSubscriptionsView> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_subscriptions_list().await.map_err(daemon_err)
+}
+
+/// Sync assigned and custom VPN subscriptions over LocalAPI (`mh vpn sub sync`).
+pub(crate) async fn vpn_subscription_sync_raw(
+    profile_id: Option<String>,
+) -> Result<tunnel_core::localapi::LocalVpnSubscriptionsView> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client
+        .vpn_subscription_sync(profile_id)
+        .await
+        .map_err(daemon_err)
+}
+
+/// Switch active VPN subscription profile over LocalAPI (`mh vpn sub use`).
+pub(crate) async fn vpn_subscription_select_raw(
+    profile_id: String,
+) -> Result<tunnel_core::localapi::LocalVpnSubscriptionsView> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client
+        .vpn_subscription_select(profile_id)
+        .await
+        .map_err(daemon_err)
+}
+
+/// Create or update a custom external VPN subscription over LocalAPI (`mh vpn sub add|enable|disable`).
+pub(crate) async fn vpn_subscription_upsert_raw(
+    id: Option<String>,
+    name: String,
+    url: String,
+    enabled: bool,
+    update_interval_hours: u32,
+) -> Result<tunnel_core::localapi::LocalVpnSubscriptionsView> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client
+        .vpn_subscription_upsert(id, name, url, enabled, update_interval_hours)
+        .await
+        .map_err(daemon_err)
+}
+
+/// Remove a custom external VPN subscription over LocalAPI (`mh vpn sub rm`).
+pub(crate) async fn vpn_subscription_remove_raw(
+    profile_id: String,
+) -> Result<tunnel_core::localapi::LocalVpnSubscriptionsView> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client
+        .vpn_subscription_remove(profile_id)
+        .await
+        .map_err(daemon_err)
+}
+
+/// Configure the embedded local LAN Web management panel over LocalAPI (`mh vpn web`).
+pub(crate) async fn vpn_web_ui_configure_raw(
+    req: tunnel_core::localapi::LocalVpnWebUiReq,
+) -> Result<tunnel_core::localapi::LocalVpnStatus> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    client.vpn_web_ui_configure(req).await.map_err(daemon_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

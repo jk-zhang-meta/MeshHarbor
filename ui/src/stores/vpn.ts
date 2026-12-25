@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, markRaw, ref, shallowRef } from 'vue'
 import {
   BUILTIN_NONE_TEMPLATE,
   DEFAULT_TEMPLATE_PRESET,
@@ -20,6 +20,7 @@ import {
   type UpdateAdminVpnGrantRequest,
   type UpdateAdminVpnNodeRequest,
   type UpsertTransitPolicyRequest,
+  type VpnAccountLimitsView,
   type VpnAdminMatrixPayload,
   type VpnAdminMemberGrantView,
   type VpnAdminNodeView,
@@ -27,12 +28,15 @@ import {
   type VpnCell,
   type VpnCustomSubscriptionProfile,
   type VpnEntryLoadInfo,
+  type VpnExit,
   type VpnGatewayProbeAnswer,
   type VpnGatewayProbeItem,
   type VpnGatewayStatusResponse,
+  type VpnLine,
   type VpnLiveConnection,
   type VpnPermissionGroup,
   type VpnSubscriptionRecord,
+  type VpnSubscriptionUrls,
   type VpnTemplatePayload,
   type VpnTemplateSummary,
   type VpnTopologyPayload,
@@ -198,31 +202,77 @@ function normalizeLiveConnection(
   }
 }
 
+function isStructurallyEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  const aIsArr = Array.isArray(a)
+  const bIsArr = Array.isArray(b)
+  if (aIsArr !== bIsArr) return false
+  if (aIsArr) {
+    const arrA = a as unknown[]
+    const arrB = b as unknown[]
+    if (arrA.length !== arrB.length) return false
+    for (let i = 0; i < arrA.length; i++) {
+      if (!isStructurallyEqual(arrA[i], arrB[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA)
+  const keysB = Object.keys(objB)
+  let definedA = 0
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    const va = objA[k]
+    if (va === undefined) continue
+    definedA += 1
+    if (!isStructurallyEqual(va, objB[k])) return false
+  }
+  let definedB = 0
+  for (let i = 0; i < keysB.length; i++) {
+    if (objB[keysB[i]] !== undefined) definedB += 1
+  }
+  return definedA === definedB
+}
+
+const EMPTY_NODES: VpnTopologyPayload['exits'] = []
+const EMPTY_REGIONS: VpnTopologyPayload['regions'] = []
+const EMPTY_GATEWAYS: VpnTopologyPayload['manageable_gateways'] = []
+const EMPTY_TRANSIT: VpnTransitPolicyWire[] = []
+
 export const useVpnStore = defineStore('vpn', () => {
   const activeTenantId = ref<string | null>(null)
-  const topology = ref<VpnTopologyPayload | null>(null)
-  const profile = ref<VpnUserProfileWire | null>(null)
+  const topology = shallowRef<VpnTopologyPayload | null>(null)
+  const profile = shallowRef<VpnUserProfileWire | null>(null)
 
-  const adminNodes = ref<VpnAdminNodeView[]>([])
-  const adminGrants = ref<VpnAdminMemberGrantView[]>([])
-  const transitPolicies = ref<VpnAdminTransitPolicyView[]>([])
+  const adminNodes = shallowRef<VpnAdminNodeView[]>([])
+  const adminGrants = shallowRef<VpnAdminMemberGrantView[]>([])
+  const transitPolicies = shallowRef<VpnAdminTransitPolicyView[]>([])
 
   // 2D Matrix, Permission Groups, Subscriptions & Clash Verge External Profiles
-  const userMatrix = ref<VpnUserMatrixResponse | null>(null)
+  const userMatrix = shallowRef<VpnUserMatrixResponse | null>(null)
   const activeSubscriptionProfileId = ref<string>('auto')
-  const customSubscriptions = ref<VpnCustomSubscriptionProfile[]>([])
+  const customSubscriptions = shallowRef<VpnCustomSubscriptionProfile[]>([])
+  const subscriptionProfilesRevision = ref<number>(0)
   const matrixApiSupported = ref(true)
-  const adminMatrix = ref<VpnAdminMatrixPayload>({ lines: [], exits: [], cells: [], revision: 0 })
-  const adminGroups = ref<VpnPermissionGroup[]>([])
-  const adminSubscriptions = ref<VpnSubscriptionRecord[]>([])
-  const adminUsageSummary = ref<VpnUsageSummaryRow[]>([])
+  const adminMatrix = shallowRef<VpnAdminMatrixPayload>({
+    lines: [],
+    exits: [],
+    cells: [],
+    revision: 0,
+    fabric_status: null,
+  })
+  const adminGroups = shallowRef<VpnPermissionGroup[]>([])
+  const adminSubscriptions = shallowRef<VpnSubscriptionRecord[]>([])
+  const adminUsageSummary = shallowRef<VpnUsageSummaryRow[]>([])
 
-  const gatewaysById = ref<Record<string, VpnGatewayStatusResponse>>({})
-  const gatewayMutationGen = ref<Record<string, number>>({})
+  const gatewaysById = shallowRef<Record<string, VpnGatewayStatusResponse>>({})
+  const gatewayMutationGen = shallowRef<Record<string, number>>({})
   const gatewayProbesById = ref<Record<string, VpnGatewayProbeAnswer>>({})
 
-  const templates = ref<VpnTemplateSummary[]>([])
-  const templatesById = ref<Record<string, VpnTemplatePayload>>({
+  const templates = shallowRef<VpnTemplateSummary[]>([])
+  const templatesById = shallowRef<Record<string, VpnTemplatePayload>>({
     [NONE_TEMPLATE_PRESET]: BUILTIN_NONE_TEMPLATE,
   })
   const loadingTemplate = ref(false)
@@ -273,19 +323,32 @@ export const useVpnStore = defineStore('vpn', () => {
   const inFlightProbesByGateway = new Map<string, number>()
 
   const isAdmin = computed(() => topology.value?.is_admin === true)
-  const exits = computed(() => topology.value?.exits ?? [])
-  const entries = computed(() => topology.value?.entries ?? [])
-  const regions = computed(() => topology.value?.regions ?? [])
+  const exits = computed<VpnTopologyPayload['exits']>((prev) => {
+    const next = topology.value?.exits ?? EMPTY_NODES
+    return prev && isStructurallyEqual(prev, next) ? prev : next
+  })
+  const entries = computed<VpnTopologyPayload['entries']>((prev) => {
+    const next = topology.value?.entries ?? EMPTY_NODES
+    return prev && isStructurallyEqual(prev, next) ? prev : next
+  })
+  const regions = computed<VpnTopologyPayload['regions']>((prev) => {
+    const next = topology.value?.regions ?? EMPTY_REGIONS
+    return prev && isStructurallyEqual(prev, next) ? prev : next
+  })
   const clientRegionCode = computed(() => {
     const raw = (topology.value?.client_region_code ?? topology.value?.client_region ?? '').trim().toUpperCase()
     return raw || null
   })
-  const manageableGateways = computed(() => topology.value?.manageable_gateways ?? [])
-  const topologyTransitPolicies = computed<VpnTransitPolicyWire[]>(
-    () => topology.value?.transit_policies ?? [],
-  )
+  const manageableGateways = computed<VpnTopologyPayload['manageable_gateways']>((prev) => {
+    const next = topology.value?.manageable_gateways ?? EMPTY_GATEWAYS
+    return prev && isStructurallyEqual(prev, next) ? prev : next
+  })
+  const topologyTransitPolicies = computed<VpnTransitPolicyWire[]>((prev) => {
+    const next = topology.value?.transit_policies ?? EMPTY_TRANSIT
+    return prev && isStructurallyEqual(prev, next) ? prev : next
+  })
 
-  const activePaths = computed<VpnDisplayedActivePath[]>(() => {
+  const activePaths = computed<VpnDisplayedActivePath[]>((prev) => {
     const out: VpnDisplayedActivePath[] = []
     const topo = topology.value
     const exitNameById = new Map((topo?.exits ?? []).map((e) => [e.node_id, e.name]))
@@ -362,7 +425,7 @@ export const useVpnStore = defineStore('vpn', () => {
       }
     }
 
-    return out
+    return prev && isStructurallyEqual(prev, out) ? prev : out
   })
 
   const entryLoads = computed<VpnDisplayedEntryLoad[]>(() => {
@@ -554,7 +617,15 @@ export const useVpnStore = defineStore('vpn', () => {
     }
   })
 
-  const liveConnections = computed<VpnDisplayedLiveConnection[]>(() => {
+  const liveConnectionsCount = computed<number>(() => {
+    let total = topology.value?.live_connections?.length ?? 0
+    for (const gw of Object.values(gatewaysById.value)) {
+      total += gw.live_connections?.length ?? 0
+    }
+    return total
+  })
+
+  const liveConnections = computed<VpnDisplayedLiveConnection[]>((prev) => {
     const out: VpnDisplayedLiveConnection[] = []
     const topo = topology.value
     for (const [idx, conn] of (topo?.live_connections ?? []).entries()) {
@@ -565,24 +636,133 @@ export const useVpnStore = defineStore('vpn', () => {
         out.push(normalizeLiveConnection(conn, idx, `gw:${gw.agent_id}`, gw.agent_name))
       }
     }
-    return out
+    return prev && isStructurallyEqual(prev, out) ? prev : out
   })
 
   const userAssignedCells = computed<VpnCell[]>(() =>
     (userMatrix.value?.cells ?? []).filter((c) => c && c.enabled !== false),
   )
 
+  const userLimits = computed<VpnAccountLimitsView | null>(
+    () => userMatrix.value?.limits ?? null,
+  )
+
+  function normalizeAdminSubscriptionRecord(
+    raw: Partial<VpnSubscriptionRecord> & {
+      urls?: VpnSubscriptionUrls | null
+      limits?: VpnAccountLimitsView | null
+    },
+  ): VpnSubscriptionRecord {
+    const normalizedUrls = normalizeSubscriptionUrls(raw.urls ?? raw.sub_urls)
+    const lim = raw.limits ?? null
+    return {
+      user_id: String(raw.user_id ?? ''),
+      id: raw.id,
+      label: raw.label ?? null,
+      username: raw.username ?? null,
+      display_name: raw.display_name ?? raw.label ?? null,
+      email: raw.email ?? null,
+      group_ids: Array.isArray(raw.group_ids) ? [...raw.group_ids] : [],
+      suspended: Boolean(lim?.suspended ?? raw.suspended),
+      expires_at_ms: lim?.expires_at_ms ?? raw.expires_at_ms ?? null,
+      traffic_quota_bytes: lim?.traffic_quota_bytes ?? raw.traffic_quota_bytes ?? null,
+      traffic_used_bytes: lim?.traffic_used_bytes ?? raw.traffic_used_bytes ?? 0,
+      traffic_reset_day: lim?.traffic_reset_day ?? raw.traffic_reset_day ?? 1,
+      next_reset_at_ms: lim?.next_reset_at_ms ?? raw.next_reset_at_ms ?? null,
+      speed_limit_mbps: lim?.speed_limit_mbps ?? raw.speed_limit_mbps ?? null,
+      device_limit: lim?.device_limit ?? raw.device_limit ?? null,
+      active_devices: lim?.active_devices ?? raw.active_devices ?? 0,
+      sub_token_rev: raw.sub_token_rev ?? raw.revision ?? null,
+      revision: raw.revision ?? raw.sub_token_rev ?? null,
+      urls: normalizedUrls,
+      sub_urls: normalizedUrls,
+      limits: lim,
+      updated_at_ms: raw.updated_at_ms ?? null,
+    }
+  }
+
   const userSubscription = computed<VpnSubscriptionRecord | null>(() => {
-    const direct = userMatrix.value?.subscription
-    if (direct && typeof direct === 'object' && direct.user_id) {
+    const matrix = userMatrix.value
+    const direct = matrix?.subscription
+    const limits = matrix?.limits ?? null
+    const topo = topology.value
+    if (direct && typeof direct === 'object') {
+      const normalizedUrls = normalizeSubscriptionUrls(
+        (direct as { urls?: VpnSubscriptionUrls | null }).urls ??
+          (direct as { sub_urls?: VpnSubscriptionUrls | null }).sub_urls,
+      )
       return {
-        ...direct,
-        sub_urls: normalizeSubscriptionUrls(direct.sub_urls),
+        user_id: direct.user_id || matrix?.user_id || topo?.user_id || '',
+        id: direct.id,
+        label: direct.label ?? null,
+        username: direct.username ?? null,
+        display_name: direct.display_name ?? direct.label ?? null,
+        email: direct.email ?? null,
+        group_ids: Array.isArray(direct.group_ids) ? [...direct.group_ids] : [],
+        suspended: Boolean(limits?.suspended ?? direct.suspended ?? topo?.usage?.suspended),
+        expires_at_ms:
+          limits?.expires_at_ms ?? direct.expires_at_ms ?? topo?.usage?.expires_at_ms ?? null,
+        traffic_quota_bytes:
+          limits?.traffic_quota_bytes ??
+          direct.traffic_quota_bytes ??
+          topo?.usage?.traffic_quota_bytes ??
+          null,
+        traffic_used_bytes:
+          limits?.traffic_used_bytes ??
+          direct.traffic_used_bytes ??
+          topo?.usage?.traffic_used_bytes ??
+          0,
+        traffic_reset_day:
+          limits?.traffic_reset_day ??
+          direct.traffic_reset_day ??
+          topo?.usage?.traffic_reset_day ??
+          1,
+        next_reset_at_ms:
+          limits?.next_reset_at_ms ??
+          direct.next_reset_at_ms ??
+          topo?.usage?.next_reset_at_ms ??
+          null,
+        speed_limit_mbps:
+          limits?.speed_limit_mbps ??
+          direct.speed_limit_mbps ??
+          topo?.usage?.speed_limit_mbps ??
+          null,
+        device_limit:
+          limits?.device_limit ?? direct.device_limit ?? topo?.usage?.device_limit ?? null,
+        active_devices:
+          limits?.active_devices ?? direct.active_devices ?? topo?.usage?.active_devices ?? 0,
+        sub_token_rev: direct.sub_token_rev ?? direct.revision ?? topo?.credential_rev ?? null,
+        revision: direct.revision ?? direct.sub_token_rev ?? null,
+        urls: normalizedUrls,
+        sub_urls: normalizedUrls,
+        limits,
+        updated_at_ms: direct.updated_at_ms ?? null,
       }
     }
-    const topo = topology.value
+    if (limits) {
+      const emptyUrls = normalizeSubscriptionUrls(null)
+      return {
+        user_id: matrix?.user_id || topo?.user_id || '',
+        group_ids: [],
+        suspended: Boolean(limits.suspended),
+        expires_at_ms: limits.expires_at_ms ?? null,
+        traffic_quota_bytes: limits.traffic_quota_bytes ?? null,
+        traffic_used_bytes: limits.traffic_used_bytes ?? 0,
+        traffic_reset_day: limits.traffic_reset_day ?? 1,
+        next_reset_at_ms: limits.next_reset_at_ms ?? null,
+        speed_limit_mbps: limits.speed_limit_mbps ?? null,
+        device_limit: limits.device_limit ?? null,
+        active_devices: limits.active_devices ?? 0,
+        sub_token_rev: topo?.credential_rev ?? null,
+        urls: emptyUrls,
+        sub_urls: emptyUrls,
+        limits,
+        updated_at_ms: null,
+      }
+    }
     if (!topo) return null
     const usage = topo.usage
+    const emptyUrls = normalizeSubscriptionUrls(null)
     return {
       user_id: topo.user_id,
       group_ids: [],
@@ -596,7 +776,9 @@ export const useVpnStore = defineStore('vpn', () => {
       device_limit: usage?.device_limit ?? null,
       active_devices: usage?.active_devices ?? 0,
       sub_token_rev: topo.credential_rev ?? null,
-      sub_urls: normalizeSubscriptionUrls(null),
+      urls: emptyUrls,
+      sub_urls: emptyUrls,
+      limits: null,
       updated_at_ms: null,
     }
   })
@@ -615,7 +797,7 @@ export const useVpnStore = defineStore('vpn', () => {
     adminNodes.value = []
     adminGrants.value = []
     transitPolicies.value = []
-    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0 }
+    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0, fabric_status: null }
     adminGroups.value = []
     adminSubscriptions.value = []
     adminUsageSummary.value = []
@@ -656,11 +838,12 @@ export const useVpnStore = defineStore('vpn', () => {
     userMatrix.value = null
     activeSubscriptionProfileId.value = 'auto'
     customSubscriptions.value = []
+    subscriptionProfilesRevision.value = 0
     matrixApiSupported.value = true
     adminNodes.value = []
     adminGrants.value = []
     transitPolicies.value = []
-    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0 }
+    adminMatrix.value = { lines: [], exits: [], cells: [], revision: 0, fabric_status: null }
     adminGroups.value = []
     adminSubscriptions.value = []
     adminUsageSummary.value = []
@@ -730,13 +913,20 @@ export const useVpnStore = defineStore('vpn', () => {
     try {
       const payload = await vpnApi.getTopology(tenantId)
       if (seq !== topologySeq || !isActiveTenantEpoch(tenantId, epoch)) return null
-      topology.value = payload
-      profile.value = payload.profile ?? null
+      if (!isStructurallyEqual(topology.value, payload)) {
+        topology.value = payload
+      }
+      const nextProfile = payload.profile ?? null
+      if (!isStructurallyEqual(profile.value, nextProfile)) {
+        profile.value = nextProfile
+      }
       if (!payload.is_admin) {
         clearAdminState()
       }
       if (Array.isArray(payload.available_templates) && payload.available_templates.length > 0) {
-        templates.value = payload.available_templates
+        if (!isStructurallyEqual(templates.value, payload.available_templates)) {
+          templates.value = payload.available_templates
+        }
       }
       const wantedId = normalizeTemplatePreset(
         payload.template_id || payload.profile?.template_preset || DEFAULT_TEMPLATE_PRESET,
@@ -969,11 +1159,13 @@ export const useVpnStore = defineStore('vpn', () => {
       const updated = await vpnApi.updateAdminNode(tenantId, nodeId, req)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminNodes.value.findIndex((n) => n.node_id === nodeId)
+        const next = [...adminNodes.value]
         if (idx >= 0) {
-          adminNodes.value.splice(idx, 1, updated)
+          next[idx] = updated
         } else {
-          adminNodes.value.push(updated)
+          next.push(updated)
         }
+        adminNodes.value = next
         await fetchTopology(tenantId).catch(() => {})
       }
       return updated
@@ -1006,11 +1198,13 @@ export const useVpnStore = defineStore('vpn', () => {
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         if (updated?.node_id) {
           const idx = adminNodes.value.findIndex((n) => n.node_id === nodeId)
+          const next = [...adminNodes.value]
           if (idx >= 0) {
-            adminNodes.value.splice(idx, 1, updated)
+            next[idx] = updated
           } else {
-            adminNodes.value.push(updated)
+            next.push(updated)
           }
+          adminNodes.value = next
         }
         const seq = ++adminSeq
         await Promise.all([
@@ -1059,11 +1253,13 @@ export const useVpnStore = defineStore('vpn', () => {
       const updated = await vpnApi.updateAdminGrant(tenantId, userId, req)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminGrants.value.findIndex((m) => m.user_id === userId)
+        const next = [...adminGrants.value]
         if (idx >= 0) {
-          adminGrants.value.splice(idx, 1, updated)
+          next[idx] = updated
         } else {
-          adminGrants.value.push(updated)
+          next.push(updated)
         }
+        adminGrants.value = next
         await fetchTopology(tenantId).catch(() => {})
       }
       return updated
@@ -1094,11 +1290,13 @@ export const useVpnStore = defineStore('vpn', () => {
       const updated = await vpnApi.resetAdminGrantTraffic(tenantId, userId)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminGrants.value.findIndex((m) => m.user_id === userId)
+        const next = [...adminGrants.value]
         if (idx >= 0) {
-          adminGrants.value.splice(idx, 1, updated)
+          next[idx] = updated
         } else {
-          adminGrants.value.push(updated)
+          next.push(updated)
         }
+        adminGrants.value = next
         await fetchTopology(tenantId).catch(() => {})
       }
       return updated
@@ -1152,27 +1350,30 @@ export const useVpnStore = defineStore('vpn', () => {
 
   function syncGatewaySummary(gw: VpnGatewayStatusResponse) {
     if (!topology.value) return
-    const nextList = topology.value.manageable_gateways.map((item) =>
-      item.agent_id === gw.agent_id
-        ? {
-            ...item,
-            online: gw.online,
-            enabled: gw.enabled,
-            gateway_mode: gw.gateway_mode,
-            desired_rev: gw.desired_rev,
-            applied_rev: gw.applied_rev,
-            apply_state: gw.apply_state,
-            firewall_backend: gw.live_caps?.firewall_backend ?? item.firewall_backend,
-            gateway_modes: gw.live_caps?.gateway_modes ?? item.gateway_modes,
-            allowed_exit_node_ids: Array.isArray(gw.allowed_exit_node_ids)
-              ? [...gw.allowed_exit_node_ids]
-              : item.allowed_exit_node_ids,
-            grant_exit_node_ids: Array.isArray(gw.grant_exit_node_ids)
-              ? [...gw.grant_exit_node_ids]
-              : item.grant_exit_node_ids,
-          }
-        : item,
-    )
+    const list = topology.value.manageable_gateways
+    const idx = list.findIndex((item) => item.agent_id === gw.agent_id)
+    if (idx < 0) return
+    const item = list[idx]
+    const nextItem = {
+      ...item,
+      online: gw.online,
+      enabled: gw.enabled,
+      gateway_mode: gw.gateway_mode,
+      desired_rev: gw.desired_rev,
+      applied_rev: gw.applied_rev,
+      apply_state: gw.apply_state,
+      firewall_backend: gw.live_caps?.firewall_backend ?? item.firewall_backend,
+      gateway_modes: gw.live_caps?.gateway_modes ?? item.gateway_modes,
+      allowed_exit_node_ids: Array.isArray(gw.allowed_exit_node_ids)
+        ? [...gw.allowed_exit_node_ids]
+        : item.allowed_exit_node_ids,
+      grant_exit_node_ids: Array.isArray(gw.grant_exit_node_ids)
+        ? [...gw.grant_exit_node_ids]
+        : item.grant_exit_node_ids,
+    }
+    if (isStructurallyEqual(item, nextItem)) return
+    const nextList = [...list]
+    nextList[idx] = nextItem
     topology.value = { ...topology.value, manageable_gateways: nextList }
   }
 
@@ -1196,7 +1397,9 @@ export const useVpnStore = defineStore('vpn', () => {
         if ((gatewayMutationGen.value[agentId] ?? 0) !== startGen) {
           return gatewaysById.value[agentId] ?? gw
         }
-        gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
+        if (!isStructurallyEqual(gatewaysById.value[agentId], gw)) {
+          gatewaysById.value = { ...gatewaysById.value, [agentId]: gw }
+        }
         syncGatewaySummary(gw)
       }
       return gw
@@ -1324,12 +1527,14 @@ export const useVpnStore = defineStore('vpn', () => {
             mergedByTarget.set(item.target_id, item)
           }
         }
-        const mergedAnswer: VpnGatewayProbeAnswer = {
+        const mergedAnswer: VpnGatewayProbeAnswer = markRaw({
           request_id: answer.request_id ?? existing?.request_id ?? '',
           results: [...mergedByTarget.values()],
           error: answer.error ?? null,
+        })
+        if (!isStructurallyEqual(existing, mergedAnswer)) {
+          gatewayProbesById.value = { ...gatewayProbesById.value, [agentId]: mergedAnswer }
         }
-        gatewayProbesById.value = { ...gatewayProbesById.value, [agentId]: mergedAnswer }
       }
       return answer
     } catch (err) {
@@ -1402,25 +1607,59 @@ export const useVpnStore = defineStore('vpn', () => {
     try {
       const res = await vpnApi.getUserMatrix(tenantId)
       if (!isActive || seq !== userMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
-      if (!res || typeof res !== 'object' || (!Array.isArray(res.cells) && !res.subscription)) {
+      if (
+        !res ||
+        typeof res !== 'object' ||
+        (!Array.isArray(res.cells) && !res.subscription && !res.profiles)
+      ) {
         return null
       }
       matrixApiSupported.value = true
+      const profiles = res.profiles
+      const activeSubId =
+        (profiles?.active_subscription_id ?? 'auto').trim() || 'auto'
+      const customList = Array.isArray(profiles?.custom_subscriptions)
+        ? profiles.custom_subscriptions.map((p) => ({ ...p }))
+        : []
+      const profilesRev =
+        typeof profiles?.revision === 'number' && Number.isFinite(profiles.revision)
+          ? profiles.revision
+          : 0
+      const subRaw = res.subscription
+      const normalizedSub = subRaw
+        ? {
+            ...subRaw,
+            urls: normalizeSubscriptionUrls(
+              (subRaw as { urls?: VpnSubscriptionUrls | null }).urls ??
+                (subRaw as { sub_urls?: VpnSubscriptionUrls | null }).sub_urls,
+            ),
+            sub_urls: normalizeSubscriptionUrls(
+              (subRaw as { urls?: VpnSubscriptionUrls | null }).urls ??
+                (subRaw as { sub_urls?: VpnSubscriptionUrls | null }).sub_urls,
+            ),
+          }
+        : null
       const normalized: VpnUserMatrixResponse = {
+        tenant_id: res.tenant_id,
+        user_id: res.user_id,
         lines: Array.isArray(res.lines) ? res.lines : [],
         exits: Array.isArray(res.exits) ? res.exits : [],
         cells: Array.isArray(res.cells) ? res.cells : [],
-        subscription: res.subscription
-          ? { ...res.subscription, sub_urls: normalizeSubscriptionUrls(res.subscription.sub_urls) }
-          : null,
-        active_profile_id: (res.active_profile_id || 'auto').trim() || 'auto',
-        custom_profiles: Array.isArray(res.custom_profiles) ? res.custom_profiles : [],
+        subscription: normalizedSub,
+        limits: res.limits ?? null,
+        profiles: {
+          active_subscription_id: activeSubId,
+          auto_subscription_url: profiles?.auto_subscription_url ?? null,
+          custom_subscriptions: customList,
+          revision: profilesRev,
+        },
         revision: res.revision ?? 0,
         synced_at_ms: res.synced_at_ms ?? Date.now(),
       }
       userMatrix.value = normalized
-      activeSubscriptionProfileId.value = normalized.active_profile_id || 'auto'
-      customSubscriptions.value = [...(normalized.custom_profiles ?? [])]
+      activeSubscriptionProfileId.value = activeSubId
+      customSubscriptions.value = [...customList]
+      subscriptionProfilesRevision.value = profilesRev
       return normalized
     } catch (err) {
       if (!isActive || seq !== userMatrixSeq || !isActiveTenantEpoch(tenantId, epoch)) return null
@@ -1451,21 +1690,45 @@ export const useVpnStore = defineStore('vpn', () => {
       error.value = null
     }
     try {
-      const saved = await vpnApi.saveCustomSubscriptions(tenantId, req)
-      const nextActive = (saved?.active_profile_id || req.active_profile_id || 'auto').trim() || 'auto'
-      const nextProfiles = Array.isArray(saved?.profiles) ? saved.profiles : [...req.profiles]
+      const wireBody: SaveCustomSubscriptionsRequest = {
+        active_subscription_id: req.active_subscription_id,
+        custom_subscriptions: req.custom_subscriptions,
+        ...(req.expected_revision != null ? { expected_revision: req.expected_revision } : {}),
+      }
+      const saved = await vpnApi.saveCustomSubscriptions(tenantId, wireBody)
+      const nextActive =
+        (saved?.active_subscription_id || req.active_subscription_id || 'auto').trim() || 'auto'
+      const nextProfiles = Array.isArray(saved?.custom_subscriptions)
+        ? saved.custom_subscriptions.map((p) => ({ ...p }))
+        : [...req.custom_subscriptions]
+      const nextRev =
+        typeof saved?.revision === 'number' && Number.isFinite(saved.revision)
+          ? saved.revision
+          : subscriptionProfilesRevision.value + 1
+      const nextAutoUrl =
+        saved?.auto_subscription_url ?? userMatrix.value?.profiles?.auto_subscription_url ?? null
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         activeSubscriptionProfileId.value = nextActive
         customSubscriptions.value = [...nextProfiles]
+        subscriptionProfilesRevision.value = nextRev
         if (userMatrix.value) {
           userMatrix.value = {
             ...userMatrix.value,
-            active_profile_id: nextActive,
-            custom_profiles: [...nextProfiles],
+            profiles: {
+              active_subscription_id: nextActive,
+              auto_subscription_url: nextAutoUrl,
+              custom_subscriptions: [...nextProfiles],
+              revision: nextRev,
+            },
           }
         }
       }
-      return { active_profile_id: nextActive, profiles: nextProfiles }
+      return {
+        active_subscription_id: nextActive,
+        auto_subscription_url: nextAutoUrl,
+        custom_subscriptions: nextProfiles,
+        revision: nextRev,
+      }
     } catch (err) {
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         error.value = err instanceof Error ? err.message : String(err)
@@ -1475,6 +1738,65 @@ export const useVpnStore = defineStore('vpn', () => {
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         savingCustomSubscriptions.value = false
       }
+    }
+  }
+
+  function normalizeAdminMatrixPayload(
+    res: Omit<Partial<VpnAdminMatrixPayload>, 'lines' | 'exits' | 'cells'> & {
+      lines?: (VpnLine & { _id?: string; ingress_node_id?: string })[]
+      exits?: (VpnExit & { _id?: string; display_name?: string })[]
+      cells?: (VpnCell & { _id?: string })[]
+      observations?: {
+        exit_id: string
+        observed_ip: string
+        observed_at?: string | null
+      }[]
+    },
+    fallback?: VpnAdminMatrixPayload,
+  ): VpnAdminMatrixPayload {
+    const obsByExit = new Map<string, { ip: string; observedAtMs: number | null }>()
+    for (const obs of res.observations ?? []) {
+      if (obs?.exit_id && obs?.observed_ip) {
+        const parsedMs = obs.observed_at ? Date.parse(obs.observed_at) : NaN
+        obsByExit.set(obs.exit_id, {
+          ip: obs.observed_ip,
+          observedAtMs: Number.isFinite(parsedMs) ? parsedMs : null,
+        })
+      }
+    }
+    const lines: VpnLine[] = Array.isArray(res.lines)
+      ? res.lines.map((l) => ({
+          ...l,
+          id: l.id || l._id || '',
+          node_id: l.node_id || l.ingress_node_id || '',
+        }))
+      : [...(fallback?.lines ?? [])]
+    const exits: VpnExit[] = Array.isArray(res.exits)
+      ? res.exits.map((e) => {
+          const id = e.id || e._id || ''
+          const obs = obsByExit.get(id)
+          return {
+            ...e,
+            id,
+            name: e.name || e.display_name || '',
+            verified_outbound_ip: e.verified_outbound_ip ?? obs?.ip ?? null,
+            verified_ip_at_ms: e.verified_ip_at_ms ?? obs?.observedAtMs ?? null,
+          }
+        })
+      : [...(fallback?.exits ?? [])]
+    const cells: VpnCell[] = Array.isArray(res.cells)
+      ? res.cells.map((c) => ({
+          ...c,
+          id: c.id || c._id || '',
+          protocols: Array.isArray(c.protocols) ? [...c.protocols] : [],
+        }))
+      : [...(fallback?.cells ?? [])]
+    return {
+      lines,
+      exits,
+      cells,
+      revision: res.revision ?? fallback?.revision ?? 0,
+      fabric_status: res.fabric_status ?? fallback?.fabric_status ?? null,
     }
   }
 
@@ -1496,12 +1818,7 @@ export const useVpnStore = defineStore('vpn', () => {
         return null
       }
       matrixApiSupported.value = true
-      const normalized: VpnAdminMatrixPayload = {
-        lines: Array.isArray(res.lines) ? res.lines : [],
-        exits: Array.isArray(res.exits) ? res.exits : [],
-        cells: Array.isArray(res.cells) ? res.cells : [],
-        revision: res.revision ?? 0,
-      }
+      const normalized = normalizeAdminMatrixPayload(res)
       adminMatrix.value = normalized
       return normalized
     } catch (err) {
@@ -1534,12 +1851,10 @@ export const useVpnStore = defineStore('vpn', () => {
     }
     try {
       const saved = await vpnApi.saveAdminMatrix(tenantId, payload)
-      const normalized: VpnAdminMatrixPayload = {
-        lines: Array.isArray(saved?.lines) ? saved.lines : [...payload.lines],
-        exits: Array.isArray(saved?.exits) ? saved.exits : [...payload.exits],
-        cells: Array.isArray(saved?.cells) ? saved.cells : [...payload.cells],
-        revision: saved?.revision ?? (payload.revision ?? 0) + 1,
-      }
+      const normalized = normalizeAdminMatrixPayload(saved ?? {}, {
+        ...payload,
+        revision: (payload.revision ?? 0) + 1,
+      })
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         adminMatrix.value = normalized
       }
@@ -1612,11 +1927,13 @@ export const useVpnStore = defineStore('vpn', () => {
         savedGroup = res as VpnPermissionGroup
         if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
           const idx = adminGroups.value.findIndex((g) => g.id === savedGroup.id)
+          const next = [...adminGroups.value]
           if (idx >= 0) {
-            adminGroups.value.splice(idx, 1, savedGroup)
+            next[idx] = savedGroup
           } else {
-            adminGroups.value.push(savedGroup)
+            next.push(savedGroup)
           }
+          adminGroups.value = next
         }
       }
       return savedGroup
@@ -1676,7 +1993,7 @@ export const useVpnStore = defineStore('vpn', () => {
       const res = await vpnApi.listAdminSubscriptions(tenantId)
       if (seq !== adminSubscriptionsSeq || !isActiveTenantEpoch(tenantId, epoch)) return []
       const list = Array.isArray(res?.subscriptions)
-        ? res.subscriptions.map((s) => ({ ...s, sub_urls: normalizeSubscriptionUrls(s.sub_urls) }))
+        ? res.subscriptions.map((s) => normalizeAdminSubscriptionRecord(s))
         : []
       adminSubscriptions.value = list
       return list
@@ -1708,17 +2025,16 @@ export const useVpnStore = defineStore('vpn', () => {
     }
     try {
       const raw = await vpnApi.saveAdminSubscription(tenantId, userId, req)
-      const saved: VpnSubscriptionRecord = {
-        ...raw,
-        sub_urls: normalizeSubscriptionUrls(raw.sub_urls),
-      }
+      const saved = normalizeAdminSubscriptionRecord(raw)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminSubscriptions.value.findIndex((s) => s.user_id === userId)
+        const next = [...adminSubscriptions.value]
         if (idx >= 0) {
-          adminSubscriptions.value.splice(idx, 1, saved)
+          next[idx] = saved
         } else {
-          adminSubscriptions.value.push(saved)
+          next.push(saved)
         }
+        adminSubscriptions.value = next
       }
       return saved
     } catch (err) {
@@ -1750,17 +2066,16 @@ export const useVpnStore = defineStore('vpn', () => {
     }
     try {
       const raw = await vpnApi.rotateSubscriptionToken(tenantId, userId)
-      const rotated: VpnSubscriptionRecord = {
-        ...raw,
-        sub_urls: normalizeSubscriptionUrls(raw.sub_urls),
-      }
+      const rotated = normalizeAdminSubscriptionRecord(raw)
       if (isActive && isActiveTenantEpoch(tenantId, epoch)) {
         const idx = adminSubscriptions.value.findIndex((s) => s.user_id === userId)
+        const next = [...adminSubscriptions.value]
         if (idx >= 0) {
-          adminSubscriptions.value.splice(idx, 1, rotated)
+          next[idx] = rotated
         } else {
-          adminSubscriptions.value.push(rotated)
+          next.push(rotated)
         }
+        adminSubscriptions.value = next
         if (userMatrix.value?.subscription?.user_id === userId) {
           userMatrix.value = {
             ...userMatrix.value,
@@ -1823,6 +2138,7 @@ export const useVpnStore = defineStore('vpn', () => {
     userMatrix,
     activeSubscriptionProfileId,
     customSubscriptions,
+    subscriptionProfilesRevision,
     matrixApiSupported,
     adminMatrix,
     adminGroups,
@@ -1873,8 +2189,10 @@ export const useVpnStore = defineStore('vpn', () => {
     activePaths,
     entryLoads,
     coreInfo,
+    liveConnectionsCount,
     liveConnections,
     userAssignedCells,
+    userLimits,
     userSubscription,
     clearAdminState,
     reset,

@@ -432,25 +432,69 @@ impl SessionCatalog {
                     report.inserted += 1;
                 }
                 Some(local) => {
-                    let accept = if remote.revision > local.meta.revision {
-                        true
+                    let merged_meta = if remote.revision > local.meta.revision {
+                        Some(remote.clone())
                     } else if remote.revision == local.meta.revision
                         && now_ms >= local.last_synced_ms
                     {
-                        let recovered_reachability = local.meta.state == SessionStateV2::Unreachable
-                            && remote.state != SessionStateV2::Unreachable;
-                        let terminal_progress =
-                            !local.meta.state.is_terminal() && remote.state.is_terminal();
-                        let activity_progress = remote.last_output_ms > local.meta.last_output_ms
-                            || remote.last_attached_ms > local.meta.last_attached_ms
-                            || remote.s2c_head > local.meta.s2c_head;
-                        recovered_reachability || terminal_progress || activity_progress
+                        // Never regress a locally terminal session back to live at equal revision.
+                        if local.meta.state.is_terminal() && !remote.state.is_terminal() {
+                            None
+                        } else {
+                            let recovered_reachability = local.meta.state
+                                == SessionStateV2::Unreachable
+                                && remote.state != SessionStateV2::Unreachable;
+                            let terminal_progress =
+                                !local.meta.state.is_terminal() && remote.state.is_terminal();
+                            let activity_progress = remote.last_output_ms
+                                > local.meta.last_output_ms
+                                || remote.last_attached_ms > local.meta.last_attached_ms
+                                || remote.s2c_head > local.meta.s2c_head;
+                            let metadata_changed = (remote.cwd.is_some()
+                                && remote.cwd != local.meta.cwd)
+                                || (remote.fg_process.is_some()
+                                    && remote.fg_process != local.meta.fg_process)
+                                || (remote.fg_cmdline.is_some()
+                                    && remote.fg_cmdline != local.meta.fg_cmdline)
+                                || (remote.title.is_some() && remote.title != local.meta.title)
+                                || (remote.state != local.meta.state
+                                    && remote.state != SessionStateV2::Unreachable)
+                                || remote.attached_clients != local.meta.attached_clients
+                                || remote.watcher_clients != local.meta.watcher_clients;
+                            if recovered_reachability
+                                || terminal_progress
+                                || activity_progress
+                                || metadata_changed
+                            {
+                                let mut merged = remote.clone();
+                                if merged.cwd.is_none() {
+                                    merged.cwd = local.meta.cwd.clone();
+                                }
+                                if merged.fg_process.is_none() {
+                                    merged.fg_process = local.meta.fg_process.clone();
+                                }
+                                if merged.fg_cmdline.is_none() {
+                                    merged.fg_cmdline = local.meta.fg_cmdline.clone();
+                                }
+                                if merged.title.is_none() {
+                                    merged.title = local.meta.title.clone();
+                                }
+                                merged.s2c_head = merged.s2c_head.max(local.meta.s2c_head);
+                                merged.last_output_ms =
+                                    merged.last_output_ms.max(local.meta.last_output_ms);
+                                merged.last_attached_ms =
+                                    merged.last_attached_ms.max(local.meta.last_attached_ms);
+                                Some(merged)
+                            } else {
+                                None
+                            }
+                        }
                     } else {
-                        false
+                        None
                     };
-                    if accept {
+                    if let Some(meta) = merged_meta {
                         let entry = CatalogEntry {
-                            meta: remote.clone(),
+                            meta,
                             local_secret_ref: local.local_secret_ref.clone(),
                             last_synced_ms: now_ms,
                             locally_dirty: false,
@@ -994,5 +1038,69 @@ mod tests {
         let cat = SessionCatalog::open(&root).unwrap();
         let all = cat.list_filtered(&CatalogFilter::default()).unwrap();
         assert_eq!(all.len(), 40);
+    }
+
+    #[test]
+    fn catalog_equal_revision_metadata_updates_merge_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = SessionCatalog::open(dir.path()).unwrap();
+
+        let id = SessionId::generate();
+        let mut initial = make_session(id, Some("worker"), "siat63", SessionStateV2::Detached, 2, 2_000);
+        initial.cwd = None;
+        initial.fg_process = None;
+        initial.fg_cmdline = None;
+        initial.title = None;
+        cat.upsert(initial.clone(), 2_000).unwrap();
+
+        // Equal-revision metadata-only refresh carrying live CWD/foreground/title/state MUST merge.
+        let mut fresh = initial.clone();
+        fresh.cwd = Some("/tmp".into());
+        fresh.fg_process = Some("sleep".into());
+        fresh.fg_cmdline = Some("sleep 60".into());
+        fresh.title = Some("running sleep".into());
+        fresh.state = SessionStateV2::Active;
+        fresh.attached_clients = 1;
+
+        let rep = cat.reconcile_remote(&[fresh.clone()], 3_000).unwrap();
+        assert_eq!(rep.updated, 1);
+        assert_eq!(rep.skipped_stale, 0);
+
+        let stored = cat.get_by_id(&id).unwrap().unwrap().meta;
+        assert_eq!(stored.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(stored.fg_process.as_deref(), Some("sleep"));
+        assert_eq!(stored.fg_cmdline.as_deref(), Some("sleep 60"));
+        assert_eq!(stored.title.as_deref(), Some("running sleep"));
+        assert_eq!(stored.state, SessionStateV2::Active);
+        assert_eq!(stored.attached_clients, 1);
+
+        // Equal-revision refresh with missing optional fields preserves existing CWD/foreground
+        // while still accepting a live state transition (Active -> Detached).
+        let mut partial = fresh.clone();
+        partial.cwd = None;
+        partial.fg_process = None;
+        partial.state = SessionStateV2::Detached;
+        partial.attached_clients = 0;
+
+        let rep2 = cat.reconcile_remote(&[partial], 4_000).unwrap();
+        assert_eq!(rep2.updated, 1);
+        let stored2 = cat.get_by_id(&id).unwrap().unwrap().meta;
+        assert_eq!(stored2.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(stored2.fg_process.as_deref(), Some("sleep"));
+        assert_eq!(stored2.state, SessionStateV2::Detached);
+
+        // Terminal state must never regress back to live at equal revision.
+        let mut exited = stored2.clone();
+        exited.state = SessionStateV2::Exited;
+        assert_eq!(cat.reconcile_remote(&[exited], 5_000).unwrap().updated, 1);
+
+        let mut live_stale = stored2;
+        live_stale.state = SessionStateV2::Active;
+        let rep3 = cat.reconcile_remote(&[live_stale], 6_000).unwrap();
+        assert_eq!(rep3.skipped_stale, 1);
+        assert_eq!(
+            cat.get_by_id(&id).unwrap().unwrap().meta.state,
+            SessionStateV2::Exited
+        );
     }
 }

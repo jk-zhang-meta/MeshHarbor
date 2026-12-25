@@ -21,6 +21,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
+use meshharbor_core::ApiError;
 use meshharbor_db::models::vpn::{
     DEFAULT_TRAFFIC_RESET_DAY, VpnCell, VpnExit, VpnExitObservation, VpnLine, VpnPermissionGroup,
     VpnSubscription, VpnUserGrant,
@@ -993,6 +994,59 @@ pub struct SubscribeQuery {
     pub flag: Option<String>,
 }
 
+/// Single authoritative loader building a [`CanonicalSubscription`] for `sub`,
+/// shared by public `/api/vpn/sub/{token}`, `/api/vpn/client/subscribe`, and
+/// authenticated `/api/agent/self/vpn/subscriptions` (including Exit-node key
+/// reconciliation via [`reconcile_cells_with_exit_nodes`]).
+pub async fn load_canonical_subscription(
+    state: &NetworkState,
+    sub: &VpnSubscription,
+) -> Result<CanonicalSubscription, ApiError> {
+    let (lines, exits, mut cells) = load_tenant_matrix(&state.db, sub.tenant_id).await?;
+    if let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(sub.tenant_id).await {
+        reconcile_cells_with_exit_nodes(&exits, &mut cells, &live_nodes);
+    }
+    let groups = load_tenant_groups(&state.db, sub.tenant_id)
+        .await
+        .unwrap_or_default();
+    let observations = load_tenant_observations(&state.db, sub.tenant_id)
+        .await
+        .unwrap_or_default();
+    let grant = state
+        .vpn
+        .find_grant(sub.tenant_id, sub.user_id)
+        .await
+        .ok()
+        .flatten();
+
+    let now = now_ms_truncated();
+    let now_ms = now_unix_ms() as i64;
+    let reset_day = grant
+        .as_ref()
+        .map(|g| g.traffic_reset_day.clamp(1, 28))
+        .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
+    let period_ym = period_ym_for_ms(now_ms, reset_day);
+    let (period_up, period_down) =
+        load_user_period_directional_usage(&state.db, sub.tenant_id, sub.user_id, &period_ym)
+            .await
+            .unwrap_or((0, 0));
+    let active_devices = active_device_count_for_user(sub.tenant_id, sub.user_id, now_ms);
+
+    Ok(build_canonical_subscription(
+        sub,
+        grant.as_ref(),
+        &groups,
+        &lines,
+        &exits,
+        &cells,
+        &observations,
+        period_up,
+        period_down,
+        active_devices,
+        now,
+    ))
+}
+
 async fn serve_subscription_for_raw_token(
     state: &NetworkState,
     raw_token: &str,
@@ -1030,8 +1084,8 @@ async fn serve_subscription_for_raw_token(
         }
     };
 
-    let (lines, exits, mut cells) = match load_tenant_matrix(&state.db, sub.tenant_id).await {
-        Ok(v) => v,
+    let canonical = match load_canonical_subscription(state, &sub).await {
+        Ok(c) => c,
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1041,48 +1095,6 @@ async fn serve_subscription_for_raw_token(
                 .into_response();
         }
     };
-    if let Ok(live_nodes) = state.vpn.list_live_nodes_for_tenant(sub.tenant_id).await {
-        reconcile_cells_with_exit_nodes(&exits, &mut cells, &live_nodes);
-    }
-    let groups = load_tenant_groups(&state.db, sub.tenant_id)
-        .await
-        .unwrap_or_default();
-    let observations = load_tenant_observations(&state.db, sub.tenant_id)
-        .await
-        .unwrap_or_default();
-    let grant = state
-        .vpn
-        .find_grant(sub.tenant_id, sub.user_id)
-        .await
-        .ok()
-        .flatten();
-
-    let now = now_ms_truncated();
-    let now_ms = now_unix_ms() as i64;
-    let reset_day = grant
-        .as_ref()
-        .map(|g| g.traffic_reset_day.clamp(1, 28))
-        .unwrap_or(DEFAULT_TRAFFIC_RESET_DAY);
-    let period_ym = period_ym_for_ms(now_ms, reset_day);
-    let (period_up, period_down) =
-        load_user_period_directional_usage(&state.db, sub.tenant_id, sub.user_id, &period_ym)
-            .await
-            .unwrap_or((0, 0));
-    let active_devices = active_device_count_for_user(sub.tenant_id, sub.user_id, now_ms);
-
-    let canonical = build_canonical_subscription(
-        &sub,
-        grant.as_ref(),
-        &groups,
-        &lines,
-        &exits,
-        &cells,
-        &observations,
-        period_up,
-        period_down,
-        active_devices,
-        now,
-    );
 
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
     let format = detect_subscription_format(query.format.as_deref(), query.flag.as_deref(), ua);

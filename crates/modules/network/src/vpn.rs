@@ -48,6 +48,9 @@ use tracing::{debug, info, warn};
 
 use crate::NetworkState;
 
+#[path = "vpn_fabric.rs"]
+pub mod vpn_fabric;
+
 /// Sliding window for cross-node active client IP tracking (120 seconds).
 pub const ACTIVE_DEVICE_WINDOW_MS: i64 = 120_000;
 const MAX_TRACKED_IPS_PER_USER: usize = 1024;
@@ -278,6 +281,10 @@ pub fn matrix_tenant_routes() -> axum::Router<NetworkState> {
             post(crate::vpn_matrix::rotate_tenant_admin_subscription),
         )
         .route(
+            "/admin/subscriptions/{user_id}/rotate-token",
+            post(crate::vpn_matrix::rotate_tenant_admin_subscription),
+        )
+        .route(
             "/admin/mirror-xboard",
             post(crate::vpn_matrix::mirror_tenant_xboard),
         )
@@ -324,6 +331,10 @@ pub fn matrix_top_level_routes() -> axum::Router<NetworkState> {
             post(crate::vpn_matrix::rotate_admin_subscription),
         )
         .route(
+            "/vpn/admin/subscriptions/{user_id}/rotate-token",
+            post(crate::vpn_matrix::rotate_admin_subscription),
+        )
+        .route(
             "/vpn/admin/mirror-xboard",
             post(crate::vpn_matrix::mirror_xboard),
         )
@@ -343,6 +354,11 @@ pub fn matrix_top_level_routes() -> axum::Router<NetworkState> {
         .route(
             "/vpn/client/subscribe",
             get(crate::vpn_subscribe::subscribe_by_query_token),
+        )
+        .route(
+            "/agent/self/vpn/subscriptions",
+            get(crate::routes::vpn::get_agent_self_subscriptions)
+                .put(crate::routes::vpn::put_agent_self_subscriptions),
         )
         .route(
             "/agent/self/vpn/usage-batches",
@@ -3110,6 +3126,29 @@ pub fn apply_subscription_credentials_to_auth_table(
         let Some(sub) = subs_by_user.get(&uid) else {
             continue;
         };
+
+        // Propagate the earliest non-zero expiry of `min(grant.expires_at_ms, sub.expires_at_ms)`
+        // into the Exit `VpnNodeAuthEntry` so subscription expiry is strictly enforced on live
+        // Exit data planes too (even when `grant.expires_at_ms` is unset or later).
+        let sub_exp = sub.expires_at_ms.filter(|&e| e > 0);
+        let grant_exp = entry.account_expires_at_ms.filter(|&e| e > 0);
+        let effective_exp = match (grant_exp, sub_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        entry.account_expires_at_ms = effective_exp;
+        if let Some(exp) = effective_exp {
+            let exp_u64 = exp as u64;
+            if entry.expires_at_ms == 0 || exp_u64 < entry.expires_at_ms {
+                entry.expires_at_ms = exp_u64;
+            }
+        }
+        if sub.suspended || sub.revoked_at.is_some() {
+            entry.suspended = true;
+        }
+
         if sub.revoked_at.is_some()
             || sub.suspended
             || sub.expires_at_ms.is_some_and(|exp| exp <= now_ms)
@@ -6386,6 +6425,7 @@ impl VpnRefreshScheduler {
 /// accumulators, billing-period rollovers, and per-tenant periodic / UTC-midnight
 /// VPN auth table & topology refreshes.
 pub fn spawn_sync_applier(state: NetworkState, mut rx: mpsc::Receiver<serde_json::Value>) {
+    vpn_fabric::spawn_periodic_reconciler(state.clone());
     let flusher_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -11398,5 +11438,145 @@ mod tests {
         // 5. Disconnecting `t_c` returns `t_c` for cleanup.
         let disconnected = sched.sync_connected(&[t_a, t_b], 20_501, 20_501, t_recover);
         assert_eq!(disconnected, vec![t_c]);
+    }
+
+    #[test]
+    fn apply_subscription_credentials_propagates_earliest_expiry_and_suspend_into_exit_auth_table()
+    {
+        use meshharbor_db::models::vpn::VpnSubscription;
+
+        let tid = ObjectId::new();
+        let uid_sub_earlier = ObjectId::new();
+        let uid_grant_earlier = ObjectId::new();
+        let uid_sub_only = ObjectId::new();
+        let uid_suspended = ObjectId::new();
+        let now_ms: i64 = 1_800_000_000_000;
+
+        let mk_entry = |uid: ObjectId, grant_exp: Option<i64>| VpnNodeAuthEntry {
+            user_id: uid.to_hex(),
+            token_sha256: "00".repeat(32),
+            prev_token_sha256: None,
+            next_token_sha256: None,
+            allowed_exit_ids: vec![ObjectId::new().to_hex()],
+            allowed_exit_ips: vec!["100.65.72.27".into()],
+            allowed_exit_addrs: vec!["100.65.72.27:18443".into()],
+            allow_direct_exit: false,
+            vless_uuid_hex: Some("11".repeat(16)),
+            prev_vless_uuid_hex: None,
+            next_vless_uuid_hex: None,
+            hy2_auth_token: None,
+            prev_hy2_auth_token: None,
+            next_hy2_auth_token: None,
+            ss2022_user_psk_hex: Some("22".repeat(32)),
+            prev_ss2022_user_psk_hex: None,
+            next_ss2022_user_psk_hex: None,
+            authorized_entry_ips: vec![],
+            relay_token_hex: None,
+            credential_rev: 1,
+            expires_at_ms: (now_ms + 48 * 3_600_000) as u64,
+            is_admin: false,
+            speed_limit_mbps: None,
+            remaining_quota_bytes: None,
+            device_limit: None,
+            max_concurrent_flows: Some(256),
+            suspended: false,
+            quota_exceeded: false,
+            account_expires_at_ms: grant_exp,
+        };
+
+        let mk_sub = |uid: ObjectId, sub_exp: Option<i64>, suspended: bool| VpnSubscription {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            label: "user".into(),
+            token_digest: "aa".repeat(32),
+            token_ciphertext_or_preview: String::new(),
+            group_ids: vec![],
+            extra_cell_ids: vec![],
+            protocol_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            ss2022_user_psk_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            legacy_xboard_token_digest: None,
+            revision: 1,
+            suspended,
+            expires_at_ms: sub_exp,
+            revoked_at: None,
+            updated_at: now_ms_truncated(),
+        };
+
+        let mut table = VpnNodeAuthTablePayload {
+            tenant_id: tid.to_hex(),
+            node_id: ObjectId::new().to_hex(),
+            role: VpnNodeRole::Exit,
+            revision: 5,
+            generated_at_ms: now_ms as u64,
+            entries: vec![
+                mk_entry(uid_sub_earlier, Some(now_ms + 20 * 3_600_000)),
+                mk_entry(uid_grant_earlier, Some(now_ms + 2 * 3_600_000)),
+                mk_entry(uid_sub_only, None),
+                mk_entry(uid_suspended, None),
+            ],
+            node_secret_config: None,
+            transit_routes: vec![],
+            transit_relay_ips: vec![],
+            carrier_billing_mode: CarrierBillingMode::default(),
+            carrier_hard_remaining_bytes: None,
+            carrier_hard_exhausted: false,
+            carrier_period_uplink_bytes: 0,
+            carrier_period_downlink_bytes: 0,
+        };
+
+        let mut subs = HashMap::new();
+        // Sub expires earlier (+1h) than grant (+20h) -> MUST clamp to +1h!
+        subs.insert(uid_sub_earlier, mk_sub(uid_sub_earlier, Some(now_ms + 3_600_000), false));
+        // Grant expires earlier (+2h) than sub (+10h) -> MUST keep +2h!
+        subs.insert(
+            uid_grant_earlier,
+            mk_sub(uid_grant_earlier, Some(now_ms + 10 * 3_600_000), false),
+        );
+        // Grant has None, sub expires in +30m -> MUST propagate +30m into both account_expires_at_ms & expires_at_ms!
+        subs.insert(uid_sub_only, mk_sub(uid_sub_only, Some(now_ms + 1_800_000), false));
+        // Sub is suspended -> MUST set entry.suspended = true and NOT install stable credentials!
+        subs.insert(uid_suspended, mk_sub(uid_suspended, None, true));
+
+        apply_subscription_credentials_to_auth_table(&mut table, &subs, None, now_ms);
+
+        let e1 = table
+            .entries
+            .iter()
+            .find(|e| e.user_id == uid_sub_earlier.to_hex())
+            .unwrap();
+        assert_eq!(e1.account_expires_at_ms, Some(now_ms + 3_600_000));
+        assert_eq!(e1.expires_at_ms, (now_ms + 3_600_000) as u64);
+        assert_eq!(
+            e1.vless_uuid_hex.as_deref(),
+            Some("11111111222243338444555555555555")
+        );
+
+        let e2 = table
+            .entries
+            .iter()
+            .find(|e| e.user_id == uid_grant_earlier.to_hex())
+            .unwrap();
+        assert_eq!(e2.account_expires_at_ms, Some(now_ms + 2 * 3_600_000));
+        assert_eq!(e2.expires_at_ms, (now_ms + 2 * 3_600_000) as u64);
+
+        let e3 = table
+            .entries
+            .iter()
+            .find(|e| e.user_id == uid_sub_only.to_hex())
+            .unwrap();
+        assert_eq!(e3.account_expires_at_ms, Some(now_ms + 1_800_000));
+        assert_eq!(e3.expires_at_ms, (now_ms + 1_800_000) as u64);
+
+        let e4 = table
+            .entries
+            .iter()
+            .find(|e| e.user_id == uid_suspended.to_hex())
+            .unwrap();
+        assert!(e4.suspended);
+        assert_ne!(
+            e4.vless_uuid_hex.as_deref(),
+            Some("11111111222243338444555555555555")
+        );
     }
 }

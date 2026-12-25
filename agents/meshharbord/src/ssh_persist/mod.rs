@@ -13,8 +13,9 @@ pub mod v2_proto;
 
 #[cfg(feature = "ssh-server")]
 pub use catalog_ops::{
-    SpawnV2Options, delete_session_v2, detach_session_v2, doctor_host_v2,
-    evaluate_live_host_warnings, handle_mgmt_request_v2, inspect_session_v2, kill_session_v2,
+    SpawnV2Options, delete_ended_session_v2, delete_session_v2, detach_session_v2,
+    doctor_host_v2, evaluate_live_host_warnings, handle_mgmt_request_v2,
+    handle_server_ssh_mgmt_request, inspect_session_v2, kill_session_v2, list_sessions_fresh,
     list_sessions_v2, localapi_ssh_session_inspect, localapi_ssh_session_mutate,
     localapi_ssh_sessions_list, peek_session_v2, rename_session_v2, resolve_session_ttl,
     set_ttl_session_v2, signal_session_v2, tag_session_v2, tail_session_v2, untag_session_v2,
@@ -3861,7 +3862,7 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
 
     /// Serialize real-PTY registry tests because `REGISTRY` is process-global.
-    static SSH_PERSIST_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+    pub(super) static SSH_PERSIST_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
     fn make_test_descriptor(org_id: &str, client_key_fp: &str, deadline_offset_ms: u64) -> SessionDescriptor {
         let now = now_unix_ms();

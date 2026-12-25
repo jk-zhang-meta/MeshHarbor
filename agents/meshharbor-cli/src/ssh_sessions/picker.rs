@@ -145,7 +145,7 @@ impl PickerState {
         let mut out = String::new();
         out.push_str("\x1b[2J\x1b[H");
         out.push_str(&fit_line(
-            "MeshHarbor SSH v2 — Select session to resume",
+            "MeshHarbor Durable SSH — Select session to resume",
             cols,
         ));
         out.push_str("\r\n");

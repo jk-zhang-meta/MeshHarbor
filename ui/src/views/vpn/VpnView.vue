@@ -250,7 +250,7 @@
       </v-alert>
 
       <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 1: HOME — CLASH VERGE REV v2.6.0 3-ROW LAYOUT (NO SUBSCRIPTION, NO CLASH INFO)
+           TAB 1: HOME — CLASH VERGE REV 3-ROW LAYOUT (NO SUBSCRIPTION, NO CLASH INFO)
       ═══════════════════════════════════════════════════════════════════════ -->
       <template v-if="activeTab === 'home'">
         <!-- REMOTE DEVICE HOME SURFACE (When a specific device is selected in top switcher) -->
@@ -1301,8 +1301,18 @@
               </thead>
               <tbody>
                 <tr
-                  v-for="conn in filteredLiveConnections"
+                  v-for="conn in visibleLiveConnections"
                   :key="conn.key"
+                  v-memo="[
+                    conn.hostPort,
+                    conn.network,
+                    conn.rule,
+                    conn.displayChain,
+                    conn.sourceLabel,
+                    conn.process,
+                    conn.uploadBytes,
+                    conn.downloadBytes,
+                  ]"
                   data-testid="vpn-live-connection-row"
                 >
                   <td class="mh-mono text-caption vpn-rule-payload">
@@ -1339,6 +1349,24 @@
             </v-table>
             <div v-else class="text-caption text-medium-emphasis py-6 text-center">
               {{ t('mh.vpn.connections.searchEmpty') }}
+            </div>
+            <div
+              v-if="filteredLiveConnections.length > connectionDisplayLimit"
+              class="vpn-table-foot"
+              data-testid="vpn-live-connections-pagination"
+            >
+              <span class="text-caption text-medium-emphasis mh-tabular">
+                {{ visibleLiveConnections.length }} / {{ filteredLiveConnections.length }}
+              </span>
+              <v-btn
+                size="small"
+                variant="text"
+                color="primary"
+                data-testid="vpn-live-connections-load-more"
+                @click="connectionDisplayLimit += 100"
+              >
+                {{ t('common.loadMore') }}
+              </v-btn>
             </div>
           </section>
 
@@ -2872,7 +2900,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -3295,39 +3323,85 @@ const selectedDeviceExitScopeSummaryLabel = computed(() => {
     : t('mh.vpn.device.exitScopeCountBadge', { count })
 })
 
-const effectiveDeviceProxiesTopology = computed<VpnTopologyPayload | null>(() => {
-  const topo = vpnStore.topology
-  if (!topo) return null
-  if (!isDeviceMode.value) return topo
-  const grantIds = selectedDeviceGrantExitIds.value
-  const allowedIds = selectedDeviceSavedExitScopeIds.value
-  if (grantIds.length === 0 && allowedIds.length === 0) return topo
-  const grantSet = grantIds.length > 0 ? new Set(grantIds) : null
-  const allowedSet = allowedIds.length > 0 ? new Set(allowedIds) : null
-  const isEffectiveExit = (nodeId: string) =>
-    (!grantSet || grantSet.has(nodeId)) && (!allowedSet || allowedSet.has(nodeId))
-  const filteredExits = topo.exits.filter((e) => isEffectiveExit(e.node_id))
-  const onlineById = new Map(filteredExits.map((e) => [e.node_id, e.online]))
-  const filteredRegions = (topo.regions ?? [])
-    .map((r) => {
-      const nextExitIds = (r.exit_node_ids ?? []).filter((id) => isEffectiveExit(id))
-      const onlineCount = nextExitIds.reduce(
-        (acc, id) => acc + (onlineById.get(id) ? 1 : 0),
-        0,
-      )
-      return {
-        ...r,
-        exit_node_ids: nextExitIds,
-        online_count: onlineCount,
-      }
-    })
-    .filter((r) => r.exit_node_ids.length > 0)
-  return {
-    ...topo,
-    exits: filteredExits,
-    regions: filteredRegions,
+function sameShallowNumberMap(
+  a: Record<string, number | null> | undefined,
+  b: Record<string, number | null>,
+): boolean {
+  if (!a) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false
   }
-})
+  return true
+}
+
+const effectiveDeviceProxiesTopology = computed<Pick<VpnTopologyPayload, 'exits' | 'regions'> | null>(
+  (prev) => {
+    if (!vpnStore.topology) return null
+    const allExits = vpnStore.exits
+    const allRegions = vpnStore.regions
+    let nextExits = allExits
+    let nextRegions = allRegions
+
+    if (isDeviceMode.value) {
+      const grantIds = selectedDeviceGrantExitIds.value
+      const allowedIds = selectedDeviceSavedExitScopeIds.value
+      if (grantIds.length > 0 || allowedIds.length > 0) {
+        const grantSet = grantIds.length > 0 ? new Set(grantIds) : null
+        const allowedSet = allowedIds.length > 0 ? new Set(allowedIds) : null
+        const isEffectiveExit = (nodeId: string) =>
+          (!grantSet || grantSet.has(nodeId)) && (!allowedSet || allowedSet.has(nodeId))
+        nextExits = allExits.filter((e) => isEffectiveExit(e.node_id))
+        const onlineById = new Map(nextExits.map((e) => [e.node_id, e.online]))
+        nextRegions = allRegions
+          .map((r) => {
+            const nextExitIds = (r.exit_node_ids ?? []).filter((id) => isEffectiveExit(id))
+            const onlineCount = nextExitIds.reduce(
+              (acc, id) => acc + (onlineById.get(id) ? 1 : 0),
+              0,
+            )
+            return {
+              ...r,
+              exit_node_ids: nextExitIds,
+              online_count: onlineCount,
+            }
+          })
+          .filter((r) => r.exit_node_ids.length > 0)
+      }
+    }
+
+    if (
+      prev &&
+      prev.exits === nextExits &&
+      prev.regions === nextRegions
+    ) {
+      return prev
+    }
+    if (
+      prev &&
+      prev.exits.length === nextExits.length &&
+      prev.regions.length === nextRegions.length &&
+      prev.exits.every((e, i) => e === nextExits[i]) &&
+      prev.regions.every(
+        (r, i) =>
+          r.region === nextRegions[i].region &&
+          r.label === nextRegions[i].label &&
+          r.online_count === nextRegions[i].online_count &&
+          r.exit_node_ids.length === nextRegions[i].exit_node_ids.length &&
+          r.exit_node_ids.every((id, j) => id === nextRegions[i].exit_node_ids[j]),
+      )
+    ) {
+      return prev
+    }
+    return {
+      exits: nextExits,
+      regions: nextRegions,
+    }
+  },
+)
 
 const selectedDeviceDisplayName = computed(
   () =>
@@ -3515,8 +3589,8 @@ watch(
 const adminSubTab = ref<VpnAdminSubTab>('nodes')
 const profileSavedNotice = ref<string | null>(null)
 const probingAll = ref(false)
-const testingNodeMap = ref<Record<string, boolean>>({})
-const liveNodeLatencies = ref<Record<string, number | null>>({})
+const testingNodeMap = shallowRef<Record<string, boolean>>({})
+const liveNodeLatencies = shallowRef<Record<string, number | null>>({})
 const activeBatchCount = ref(0)
 const sortingFrozen = computed(() => activeBatchCount.value > 0)
 const memberProbeEpochs = new Map<string, number>()
@@ -3536,6 +3610,10 @@ watch(
 )
 
 const connectionSearch = ref('')
+const connectionDisplayLimit = ref(100)
+watch(connectionSearch, () => {
+  connectionDisplayLimit.value = 100
+})
 const rulesSubTab = ref<VpnRulesSubTab>('rules')
 const ruleSearch = ref('')
 const ruleTestInput = ref('')
@@ -3546,7 +3624,7 @@ const newCustomRulePolicy = ref<string>('DIRECT')
 const customRuleError = ref<string | null>(null)
 const ruleDisplayLimit = ref(120)
 const providerSearch = ref('')
-const liveRuleProviders = ref<Record<string, VpnRuleProviderEntry>>({})
+const liveRuleProviders = shallowRef<Record<string, VpnRuleProviderEntry>>({})
 const updatingProviders = reactive<Record<string, boolean>>({})
 const updatingAllProviders = ref(false)
 const providerUpdateNotice = ref<string | null>(null)
@@ -3568,7 +3646,7 @@ function resetAdminTemplateDraft() {
 }
 
 const sparklineGradientId = `vpn-spark-${Math.random().toString(36).slice(2, 8)}`
-const throughputSamples = ref<number[]>([])
+const throughputSamples = shallowRef<number[]>([])
 let lastThroughputSource: 'topology' | 'gateways' | 'paths' | 'entries' | 'none' = 'none'
 
 function defaultProfileFields(): PutVpnProfileRequest {
@@ -4127,9 +4205,22 @@ const scopedLiveConnections = computed(() => {
   return vpnStore.liveConnections.filter((c) => c.key.startsWith(prefix))
 })
 
-const connectionsTabBadgeCount = computed(
-  () => scopedLiveConnections.value.length || scopedActivePaths.value.length,
-)
+const connectionsTabBadgeCount = computed(() => {
+  if (selectedDeviceId.value) {
+    const gw = selectedDeviceGateway.value
+    const connCount = gw?.live_connections?.length ?? 0
+    if (connCount > 0) return connCount
+    return gw?.active_paths?.length ?? 0
+  }
+  const rawConnCount = vpnStore.liveConnectionsCount
+  if (rawConnCount > 0) return rawConnCount
+  const topo = vpnStore.topology
+  let pathCount = (topo?.active_path ? 1 : 0) + (topo?.active_paths?.length ?? 0)
+  for (const gw of Object.values(vpnStore.gatewaysById)) {
+    pathCount += gw.active_paths?.length ?? 0
+  }
+  return pathCount
+})
 
 const coreEngineBadgeLabel = computed(() => {
   const info = vpnStore.coreInfo
@@ -4321,6 +4412,10 @@ const filteredLiveConnections = computed(() => {
   )
 })
 
+const visibleLiveConnections = computed(() =>
+  filteredLiveConnections.value.slice(0, connectionDisplayLimit.value),
+)
+
 const liveConnectionsTotals = computed(() => {
   let upload = 0
   let download = 0
@@ -4357,14 +4452,15 @@ function setLatencyAliases(
     write(resolvedStripped)
     const isKnownExit =
       cleaned.startsWith('📍') ||
-      vpnStore.exits.some((e) => e.node_id === stripped || e.name === resolvedStripped)
+      exitByIdMap.value.has(stripped) ||
+      exitByNameMap.value.has(resolvedStripped)
     if (isKnownExit) {
       write(`📍 ${resolvedStripped}`)
     }
   }
 }
 
-const latenciesByOptionName = computed<Record<string, number | null>>(() => {
+const latenciesByOptionName = computed<Record<string, number | null>>((prev) => {
   const map: Record<string, number | null> = {}
   if (selectedDeviceId.value) {
     const gw = selectedDeviceGateway.value
@@ -4423,7 +4519,7 @@ const latenciesByOptionName = computed<Record<string, number | null>>(() => {
       map[key] = val
     }
   }
-  return map
+  return sameShallowNumberMap(prev, map) ? prev! : map
 })
 
 const liveThroughput = computed<{
@@ -4740,22 +4836,46 @@ function topologyNodeLabel(node: { name: string; display_name?: string | null })
   return (node.display_name || '').trim() || node.name
 }
 
+const exitByIdMap = computed(() => {
+  const map = new Map<string, VpnTopologyNode>()
+  for (const e of vpnStore.exits) map.set(e.node_id, e)
+  return map
+})
+
+const exitByNameMap = computed(() => {
+  const map = new Map<string, VpnTopologyNode>()
+  for (const e of vpnStore.exits) map.set(e.name, e)
+  return map
+})
+
+const entryByIdMap = computed(() => {
+  const map = new Map<string, VpnTopologyNode>()
+  for (const e of vpnStore.entries) map.set(e.node_id, e)
+  return map
+})
+
+const adminNodeByIdMap = computed(() => {
+  const map = new Map<string, (typeof vpnStore.adminNodes)[number]>()
+  for (const n of vpnStore.adminNodes) map.set(n.node_id, n)
+  return map
+})
+
 function resolveNodeName(nodeId: string): string {
-  const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
+  const exit = exitByIdMap.value.get(nodeId)
   if (exit) return exit.name
-  const entry = vpnStore.entries.find((e) => e.node_id === nodeId)
+  const entry = entryByIdMap.value.get(nodeId)
   if (entry) return entry.name
-  const adminNode = vpnStore.adminNodes.find((n) => n.node_id === nodeId)
+  const adminNode = adminNodeByIdMap.value.get(nodeId)
   if (adminNode) return adminNode.name
   return nodeId
 }
 
 function resolveNodeDisplayName(nodeId: string): string {
-  const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
+  const exit = exitByIdMap.value.get(nodeId)
   if (exit) return topologyNodeLabel(exit)
-  const entry = vpnStore.entries.find((e) => e.node_id === nodeId)
+  const entry = entryByIdMap.value.get(nodeId)
   if (entry) return topologyNodeLabel(entry)
-  const adminNode = vpnStore.adminNodes.find((n) => n.node_id === nodeId)
+  const adminNode = adminNodeByIdMap.value.get(nodeId)
   if (adminNode) return topologyNodeLabel(adminNode)
   return nodeId
 }
@@ -5139,8 +5259,15 @@ function shouldPollDevice(gw: VpnGatewayStatusResponse | null | undefined): bool
   const isPending =
     (gw.apply_state === 'pending' && gw.desired_rev > 0) ||
     gw.applied_rev < gw.desired_rev
+  if (isPending) return true
   const isActive = gw.online && gw.enabled && gw.gateway_mode !== 'off'
-  return isPending || isActive
+  if (!isActive) return false
+  // Steady-state live telemetry polling only runs on tabs that render live device state/connections.
+  return (
+    activeTab.value === 'home' ||
+    activeTab.value === 'connections' ||
+    activeTab.value === 'settings'
+  )
 }
 
 function scheduleSelectedDevicePollIfNeeded(
@@ -5747,7 +5874,7 @@ function testingAliasesFor(member: string): string[] {
   const stripped = cleaned.replace(/^📍\s*/, '').trim()
   const keys = new Set<string>([cleaned])
   if (stripped && stripped !== cleaned) keys.add(stripped)
-  const matchedExit = vpnStore.exits.find((e) => e.node_id === stripped || e.name === stripped)
+  const matchedExit = exitByIdMap.value.get(stripped) ?? exitByNameMap.value.get(stripped)
   if (matchedExit) {
     keys.add(matchedExit.name)
     keys.add(`📍 ${matchedExit.name}`)
@@ -5773,17 +5900,25 @@ function isMemberCurrentlyTesting(member: string): boolean {
 }
 
 function markNodesTesting(members: string[], testing: boolean) {
-  const next = { ...testingNodeMap.value }
+  const cur = testingNodeMap.value
+  let changed = false
+  const next = { ...cur }
   for (const member of members) {
     for (const key of testingAliasesFor(member)) {
       if (testing) {
-        next[key] = true
-      } else {
+        if (next[key] !== true) {
+          next[key] = true
+          changed = true
+        }
+      } else if (Object.prototype.hasOwnProperty.call(next, key)) {
         delete next[key]
+        changed = true
       }
     }
   }
-  testingNodeMap.value = next
+  if (changed) {
+    testingNodeMap.value = next
+  }
 }
 
 function updateLiveLatency(rawTarget: string, value: number | null, opts: { onlyIfAbsent?: boolean } = {}) {
@@ -6531,11 +6666,19 @@ async function saveProfile(): Promise<void> {
   return promise
 }
 
+watch(activeTab, () => {
+  const tid = tenantId.value
+  const aid = selectedDeviceId.value
+  if (!tid || !aid) return
+  scheduleSelectedDevicePollIfNeeded(tid, aid, vpnStore.gatewaysById[aid], tenantGeneration)
+})
+
 watch(selectedDeviceId, (aid) => {
   probeGeneration += 1
   devicePollGeneration += 1
   devicePollConsecutiveErrors = 0
   clearDevicePollTimer()
+  connectionDisplayLimit.value = 100
   for (const key of Object.keys(deviceDnsPortDirty)) {
     delete deviceDnsPortDirty[key]
   }
@@ -6626,6 +6769,7 @@ watch(
     profileSavedNotice.value = null
     customRuleError.value = null
     connectionSearch.value = ''
+    connectionDisplayLimit.value = 100
     rulesSubTab.value = 'rules'
     showAddRuleForm.value = false
     newCustomRuleType.value = 'DOMAIN-SUFFIX'
@@ -6844,7 +6988,7 @@ onUnmounted(() => {
   color: rgb(var(--v-theme-warning));
 }
 
-/* ── Home Layout: Clash Verge Rev v2.6.0 3-Row Grid ── */
+/* ── Home Layout: Clash Verge Rev 3-Row Grid ── */
 .vpn-home-layout {
   display: flex;
   flex-direction: column;

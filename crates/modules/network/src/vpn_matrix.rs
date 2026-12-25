@@ -1439,7 +1439,7 @@ pub(crate) async fn load_user_period_directional_usage(
     Ok((up.max(0) as u64, down.max(0) as u64))
 }
 
-async fn load_user_subscription_prefs(
+pub(crate) async fn load_user_subscription_prefs(
     db: &Database,
     tenant_id: ObjectId,
     user_id: ObjectId,
@@ -1742,12 +1742,15 @@ pub struct AdminMatrixResponse {
     pub exits: Vec<VpnExit>,
     pub cells: Vec<VpnCell>,
     pub observations: Vec<VpnExitObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_status: Option<crate::vpn::vpn_fabric::FabricReconcileStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AdminLineInput {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(alias = "node_id")]
     pub ingress_node_id: String,
     pub name: String,
     pub public_host: String,
@@ -1764,7 +1767,9 @@ pub struct AdminExitInput {
     #[serde(default)]
     pub id: Option<String>,
     pub node_id: String,
+    #[serde(alias = "name")]
     pub display_name: String,
+    #[serde(default)]
     pub city: String,
     #[serde(default)]
     pub country: String,
@@ -1899,12 +1904,65 @@ pub struct PostExitObservationRequest {
     pub expires_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutProfileSubscriptionsRequest {
-    #[serde(default)]
     pub custom_subscriptions: Vec<VpnCustomSubscriptionProfile>,
+    pub active_subscription_id: String,
     #[serde(default)]
-    pub active_subscription_id: Option<String>,
+    pub expected_revision: Option<u64>,
+}
+
+/// Strictly parse a `PUT /api/vpn/profiles/subscriptions` or
+/// `PUT /api/agent/self/vpn/subscriptions` JSON payload.
+///
+/// Fails closed with HTTP 400 (`ApiError::BadRequest`) whenever `active_subscription_id`
+/// or `custom_subscriptions` is missing, null, malformed, or when unknown/legacy fields
+/// (such as stale `active_profile_id`/`profiles`) are passed — preventing silent erasure
+/// of saved profiles.
+pub fn parse_put_profile_subscriptions_body(
+    raw: serde_json::Value,
+) -> Result<PutProfileSubscriptionsRequest, ApiError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ApiError::BadRequest(
+            "request body must be a JSON object with active_subscription_id and custom_subscriptions"
+                .to_string(),
+        ));
+    };
+    if obj
+        .get("active_subscription_id")
+        .is_none_or(|v| v.is_null())
+    {
+        return Err(ApiError::BadRequest(
+            "missing required field 'active_subscription_id'".to_string(),
+        ));
+    }
+    if obj
+        .get("custom_subscriptions")
+        .is_none_or(|v| v.is_null())
+    {
+        return Err(ApiError::BadRequest(
+            "missing required field 'custom_subscriptions'".to_string(),
+        ));
+    }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "active_subscription_id" | "custom_subscriptions" | "expected_revision"
+        ) {
+            return Err(ApiError::BadRequest(format!(
+                "unknown field '{key}' in subscription profiles payload"
+            )));
+        }
+    }
+    let req: PutProfileSubscriptionsRequest = serde_json::from_value(raw).map_err(|e| {
+        ApiError::BadRequest(format!("invalid subscription profiles payload: {e}"))
+    })?;
+    if req.active_subscription_id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "active_subscription_id must not be empty".to_string(),
+        ));
+    }
+    Ok(req)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2189,6 +2247,7 @@ async fn handle_get_admin_matrix(
         exits,
         cells,
         observations,
+        fabric_status: Some(crate::vpn::vpn_fabric::last_reconcile_status(tenant_id)),
     }))
 }
 
@@ -2235,12 +2294,18 @@ fn build_validated_matrix_entities(
             None => ObjectId::new(),
         };
         let node_id = parse_oid(&e.node_id, "exit.node_id")?;
+        let display_name = e.display_name.trim().to_string();
+        let city = if e.city.trim().is_empty() {
+            display_name.clone()
+        } else {
+            e.city.trim().to_string()
+        };
         exits.push(VpnExit {
             id: Some(id),
             tenant_id,
             node_id,
-            display_name: e.display_name.trim().to_string(),
-            city: e.city.trim().to_string(),
+            display_name,
+            city,
             country: e.country.trim().to_ascii_uppercase(),
             region: e.region.trim().to_ascii_uppercase(),
             enabled: e.enabled,
@@ -2473,6 +2538,7 @@ async fn handle_put_admin_matrix(
         .await
         .unwrap_or(1);
     notify_vpn_sync(state, tenant_id, "all", None, None).await;
+    crate::vpn::vpn_fabric::spawn_reconcile_for_tenant(state.clone(), tenant_id);
     let observations = load_tenant_observations(&state.db, tenant_id).await?;
 
     Ok(Json(AdminMatrixResponse {
@@ -2482,6 +2548,7 @@ async fn handle_put_admin_matrix(
         exits,
         cells,
         observations,
+        fabric_status: Some(crate::vpn::vpn_fabric::last_reconcile_status(tenant_id)),
     }))
 }
 
@@ -3076,6 +3143,7 @@ async fn handle_mirror_xboard(
             cells_upserted += 1;
         }
         tx.commit().await.map_err(map_pg_err)?;
+        crate::vpn::vpn_fabric::spawn_reconcile_for_tenant(state.clone(), tenant_id);
         existing_lines.extend(new_lines);
         existing_exits.extend(new_exits);
     }
@@ -3420,30 +3488,49 @@ async fn handle_get_profile_subscriptions(
     }))
 }
 
-async fn handle_put_profile_subscriptions(
-    state: &NetworkState,
+/// Transactionally persist per-user subscription profile preferences with optional
+/// optimistic `expected_revision` fencing (returning HTTP 409 Conflict on mismatch).
+pub(crate) async fn save_user_subscription_prefs(
+    db: &Database,
     tenant_id: ObjectId,
     user_id: ObjectId,
-    body: PutProfileSubscriptionsRequest,
-) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
-    let _ = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
-    let effective_tid = resolve_effective_vpn_tenant(state, tenant_id, user_id)
-        .await?
-        .tenant_id();
-    ensure_matrix_tables(&state.db).await?;
+    req: &PutProfileSubscriptionsRequest,
+) -> Result<VpnUserSubscriptionPrefs, ApiError> {
+    ensure_matrix_tables(db).await?;
 
     let (validated_list, validated_active) = validate_custom_subscriptions(
-        &body.custom_subscriptions,
-        body.active_subscription_id.as_deref(),
+        &req.custom_subscriptions,
+        Some(req.active_subscription_id.as_str()),
     )
     .map_err(ApiError::Validation)?;
 
     let custom_json = serde_json::to_value(&validated_list)
         .map_err(|e| ApiError::Internal(format!("encode custom_subscriptions: {e}")))?;
     let active_stored = validated_active
-        .clone()
         .unwrap_or_else(|| AUTO_SUBSCRIPTION_PROFILE_ID.to_string());
     let now = now_ms_truncated();
+
+    let mut tx = db.pool().begin().await.map_err(map_pg_err)?;
+    let existing_rev: Option<i64> = sqlx::query_scalar(
+        "SELECT revision
+         FROM vpn_user_subscription_prefs
+         WHERE tenant_id = $1 AND user_id = $2
+         FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_pg_err)?;
+
+    let cur_rev = existing_rev.map(|r| r.max(0) as u64).unwrap_or(0);
+    if let Some(exp) = req.expected_revision
+        && cur_rev != exp
+    {
+        return Err(ApiError::Conflict(format!(
+            "subscription profiles revision mismatch: expected {exp}, current {cur_rev}"
+        )));
+    }
 
     let row = sqlx::query(
         "INSERT INTO vpn_user_subscription_prefs (
@@ -3460,15 +3547,32 @@ async fn handle_put_profile_subscriptions(
                    revision, updated_at",
     )
     .bind(ObjectId::new())
-    .bind(effective_tid)
+    .bind(tenant_id)
     .bind(user_id)
     .bind(custom_json)
     .bind(&active_stored)
     .bind(now)
-    .fetch_one(state.db.pool())
+    .fetch_one(&mut *tx)
     .await
     .map_err(map_pg_err)?;
-    let saved = row_to_sub_prefs(&row)?;
+    tx.commit().await.map_err(map_pg_err)?;
+    row_to_sub_prefs(&row)
+}
+
+async fn handle_put_profile_subscriptions(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    user_id: ObjectId,
+    body: PutProfileSubscriptionsRequest,
+) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
+    let _ = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
+    let effective_tid = resolve_effective_vpn_tenant(state, tenant_id, user_id)
+        .await?
+        .tenant_id();
+
+    let saved = save_user_subscription_prefs(&state.db, effective_tid, user_id, &body).await?;
+    let _ = state.vpn.bump_tenant_vpn_revision(effective_tid).await;
+    notify_vpn_sync(state, effective_tid, "topology", Some(&[user_id]), None).await;
 
     let sub_opt = find_subscription_by_user(&state.db, effective_tid, user_id).await?;
     let auto_url = if let Some(sub) = sub_opt {
@@ -3775,8 +3879,9 @@ pub async fn put_profile_subscriptions(
     auth: AuthUser,
     headers: HeaderMap,
     Query(q): Query<OptionalTenantQuery>,
-    Json(body): Json<PutProfileSubscriptionsRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
+    let body = parse_put_profile_subscriptions_body(raw)?;
     let tid = resolve_request_tenant(&state, auth.user_id, q.tenant_id.as_deref(), &headers).await?;
     handle_put_profile_subscriptions(&state, tid, auth.user_id, body).await
 }
@@ -3786,8 +3891,9 @@ pub async fn put_tenant_profile_subscriptions(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<PutProfileSubscriptionsRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<UserSubscriptionProfilesDto>, ApiError> {
+    let body = parse_put_profile_subscriptions_body(raw)?;
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     handle_put_profile_subscriptions(&state, tid, auth.user_id, body).await
 }
@@ -3981,7 +4087,10 @@ pub async fn post_agent_usage_batches(
                          WHEN vpn_user_grants.traffic_period_start_ms > 0
                           AND vpn_user_grants.traffic_period_start_ms < EXCLUDED.traffic_period_start_ms
                          THEN EXCLUDED.traffic_used_bytes
-                         ELSE vpn_user_grants.traffic_used_bytes + EXCLUDED.traffic_used_bytes
+                         ELSE LEAST(
+                             9223372036854775807::NUMERIC,
+                             vpn_user_grants.traffic_used_bytes::NUMERIC + EXCLUDED.traffic_used_bytes::NUMERIC
+                         )::BIGINT
                      END,
                      traffic_period_start_ms = CASE
                          WHEN vpn_user_grants.traffic_period_start_ms = 0
@@ -4902,5 +5011,46 @@ mod tests {
         assert_eq!(replay.deduplicated, 2);
         assert_eq!(replay.billed_bytes_total, 0);
         assert_eq!(ledger.grants[&uid].traffic_used_bytes, 3_000);
+    }
+
+    #[test]
+    fn put_profile_subscriptions_strictly_rejects_missing_or_legacy_fields_with_400() {
+        for bad_payload in [
+            serde_json::json!({}),
+            serde_json::json!({ "active_subscription_id": "auto" }),
+            serde_json::json!({ "custom_subscriptions": [] }),
+            serde_json::json!({ "active_subscription_id": "", "custom_subscriptions": [] }),
+            serde_json::json!({ "active_subscription_id": null, "custom_subscriptions": [] }),
+            serde_json::json!({ "active_profile_id": "sub-1", "profiles": [] }),
+            serde_json::json!({
+                "active_subscription_id": "auto",
+                "custom_subscriptions": [],
+                "profiles": []
+            }),
+        ] {
+            let err = parse_put_profile_subscriptions_body(bad_payload).unwrap_err();
+            assert!(
+                matches!(err, ApiError::BadRequest(_)),
+                "expected ApiError::BadRequest (HTTP 400), got {err:?}"
+            );
+        }
+
+        let valid = parse_put_profile_subscriptions_body(serde_json::json!({
+            "active_subscription_id": "ext-1",
+            "custom_subscriptions": [
+                {
+                    "id": "ext-1",
+                    "name": "Backup",
+                    "url": "https://example.com/sub.yaml",
+                    "updated_at_ms": 1700000000000i64,
+                    "enabled": true
+                }
+            ],
+            "expected_revision": 4
+        }))
+        .unwrap();
+        assert_eq!(valid.active_subscription_id, "ext-1");
+        assert_eq!(valid.custom_subscriptions.len(), 1);
+        assert_eq!(valid.expected_revision, Some(4));
     }
 }

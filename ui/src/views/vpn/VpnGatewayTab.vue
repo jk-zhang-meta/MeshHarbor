@@ -267,6 +267,7 @@
                 <div
                   v-for="(p, idx) in activeGateway.active_paths"
                   :key="`${idx}:${p.group}:${p.target}`"
+                  v-memo="[p.group, p.target, p.entry_node_id, p.transport, p.rtt_ms, p.healthy]"
                   class="d-flex align-center justify-space-between ga-2 pa-2 rounded border"
                 >
                   <div class="text-truncate">
@@ -321,6 +322,7 @@
                 <div
                   v-for="(item, idx) in activeProbe.results"
                   :key="`${idx}:${item.target_id}`"
+                  v-memo="[item.target_id, item.entry_node_id, item.transport, item.ok, item.rtt_ms, item.error]"
                   class="d-flex align-center justify-space-between ga-2 pa-2 rounded border"
                 >
                   <div class="text-truncate">
@@ -691,12 +693,15 @@ function convergenceLabel(gw: VpnGatewayStatusResponse): string {
   return t('mh.vpn.state.pending')
 }
 
+const nodeNameByIdMap = computed(() => {
+  const map = new Map<string, string>()
+  for (const entry of vpnStore.entries) map.set(entry.node_id, entry.name)
+  for (const exit of vpnStore.exits) map.set(exit.node_id, exit.name)
+  return map
+})
+
 function resolveNodeName(nodeId: string): string {
-  const exit = vpnStore.exits.find((e) => e.node_id === nodeId)
-  if (exit) return exit.name
-  const entry = vpnStore.entries.find((e) => e.node_id === nodeId)
-  if (entry) return entry.name
-  return nodeId
+  return nodeNameByIdMap.value.get(nodeId) ?? nodeId
 }
 
 function formatPathDetail(entryId: string | null | undefined, transport: string, rttMs: number | null | undefined): string {

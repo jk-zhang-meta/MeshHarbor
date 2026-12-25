@@ -2030,6 +2030,34 @@ pub enum Request {
     },
     /// Smart Mesh VPN — force download/verification sync of the managed Mihomo core binary.
     VpnSyncCore,
+    /// MeshHarbor VPN — list assigned and custom subscription profiles, quota, and sync state.
+    VpnSubscriptionsList,
+    /// MeshHarbor VPN — sync assigned and custom subscriptions (or one specific profile) and reconcile.
+    VpnSubscriptionSync {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+    },
+    /// MeshHarbor VPN — switch the active subscription profile (`auto` or an enabled custom profile).
+    VpnSubscriptionSelect {
+        profile_id: String,
+    },
+    /// MeshHarbor VPN — create or update a custom external subscription profile.
+    VpnSubscriptionUpsert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        url: String,
+        #[serde(default = "default_vpn_sub_enabled")]
+        enabled: bool,
+        #[serde(default = "default_vpn_sub_interval_hours")]
+        update_interval_hours: u32,
+    },
+    /// MeshHarbor VPN — remove a custom external subscription profile.
+    VpnSubscriptionRemove {
+        profile_id: String,
+    },
+    /// MeshHarbor VPN — configure the embedded local LAN Web management panel.
+    VpnWebUiConfigure(LocalVpnWebUiReq),
     /// Subscribe to monotonic [`EventRevisions`] push updates over a dedicated
     /// LocalAPI connection. The daemon immediately pushes the current snapshot
     /// (`Response::Events`) and then pushes a new `Response::Events` frame
@@ -2105,6 +2133,14 @@ pub enum Request {
 
 fn default_exec_job_log_max_bytes() -> usize {
     64 * 1024
+}
+
+fn default_vpn_sub_enabled() -> bool {
+    true
+}
+
+fn default_vpn_sub_interval_hours() -> u32 {
+    12
 }
 
 /// Lifecycle/metadata mutation action for [`Request::SshSessionMutate`].
@@ -2312,6 +2348,73 @@ pub struct LocalVpnRuleProvider {
     pub updated_at: String,
 }
 
+/// Standard subscription traffic and expiration metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnSubscriptionUserinfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    /// Unix timestamp in seconds (`0` = permanent / no expiry).
+    pub expire: i64,
+}
+
+/// Summary of the server-assigned MeshHarbor VPN subscription profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnAutoProfileSummary {
+    pub subscription_id: String,
+    pub label: String,
+    pub revision: u64,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<LocalVpnSubscriptionUserinfo>,
+    pub node_count: usize,
+    pub confirmed_ip_group_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Summary of one user-imported external subscription profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnCustomSubscriptionSummary {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub update_interval_hours: u32,
+    pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<LocalVpnSubscriptionUserinfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Snapshot of all MeshHarbor VPN subscriptions (assigned + custom) returned by LocalAPI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnSubscriptionsView {
+    pub active_subscription_id: String,
+    pub applied_profile_name: String,
+    pub applied_revision: u64,
+    pub prefs_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_profile: Option<LocalVpnAutoProfileSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_subscriptions: Vec<LocalVpnCustomSubscriptionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_error: Option<String>,
+}
+
 /// Live Smart Mesh VPN runtime status returned by [`Client::vpn_status`],
 /// [`Client::vpn_apply`], and [`Client::vpn_select_group`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2362,6 +2465,41 @@ pub struct LocalVpnStatus {
     pub live_connections: Vec<LocalVpnLiveConnection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_providers: Vec<LocalVpnRuleProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_subscription_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub subscription_node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_userinfo: Option<LocalVpnSubscriptionUserinfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_last_error: Option<String>,
+    #[serde(default)]
+    pub subscription_revision: u64,
+    #[serde(default)]
+    pub web_ui_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_ui_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_ui_urls: Vec<String>,
+    #[serde(default)]
+    pub web_ui_auth_required: bool,
+}
+
+/// Declarative patch request for [`Request::VpnWebUiConfigure`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalVpnWebUiReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lan: Option<bool>,
+    /// `Some("")` clears the secret; `Some(non_empty)` updates the secret; `None` leaves unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 /// Declarative patch request for [`Request::VpnApply`].
@@ -3406,6 +3544,8 @@ pub enum Response {
     VpnStatus(Box<LocalVpnStatus>),
     /// Answer to [`Request::VpnProbe`].
     VpnProbe(Vec<LocalVpnProbeItem>),
+    /// Answer to subscription list/sync/select/upsert/remove requests.
+    VpnSubscriptions(Box<LocalVpnSubscriptionsView>),
     /// Streaming push frame for [`Request::SubscribeEvents`].
     Events(EventRevisions),
     /// Answer to [`Request::SshSessionsList`].
@@ -4985,6 +5125,49 @@ pub trait LocalApiState: Send + Sync {
             message: "smart VPN core sync is not supported on this daemon".into(),
         }
     }
+    /// MeshHarbor VPN — list assigned and custom subscriptions.
+    async fn vpn_subscriptions_list(&self) -> Response {
+        Response::Error {
+            message: "VPN subscriptions are not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — sync subscriptions and reconcile Mihomo.
+    async fn vpn_subscription_sync(&self, _profile_id: Option<&str>) -> Response {
+        Response::Error {
+            message: "VPN subscription sync is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — select active subscription profile.
+    async fn vpn_subscription_select(&self, _profile_id: &str) -> Response {
+        Response::Error {
+            message: "VPN subscription selection is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — add or update a custom external subscription profile.
+    async fn vpn_subscription_upsert(
+        &self,
+        _id: Option<&str>,
+        _name: &str,
+        _url: &str,
+        _enabled: bool,
+        _update_interval_hours: u32,
+    ) -> Response {
+        Response::Error {
+            message: "VPN subscription upsert is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — remove a custom external subscription profile.
+    async fn vpn_subscription_remove(&self, _profile_id: &str) -> Response {
+        Response::Error {
+            message: "VPN subscription removal is not supported on this daemon".into(),
+        }
+    }
+    /// MeshHarbor VPN — configure the embedded local LAN Web management panel.
+    async fn vpn_web_ui_configure(&self, _req: LocalVpnWebUiReq) -> Response {
+        Response::Error {
+            message: "VPN local Web panel is not supported on this daemon".into(),
+        }
+    }
     /// Subscribe to streaming [`EventRevisions`] push updates. Default:
     /// unsupported so existing mocks and older/delegated modes fail closed.
     fn subscribe_events(&self) -> Result<EventSubscription, EventSubscribeError> {
@@ -5338,6 +5521,12 @@ pub fn person_may(req: &Request) -> bool {
         | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
         | Request::VpnSyncCore
+        | Request::VpnSubscriptionsList
+        | Request::VpnSubscriptionSync { .. }
+        | Request::VpnSubscriptionSelect { .. }
+        | Request::VpnSubscriptionUpsert { .. }
+        | Request::VpnSubscriptionRemove { .. }
+        | Request::VpnWebUiConfigure(_)
         // Opaque monotonic revision counters only (no secrets or endpoints):
         // lets desktop companions on Linux system installs and macOS single-daemon
         // root installs park idle polling loops over the person socket.
@@ -5510,7 +5699,13 @@ pub fn receive_only_may(req: &Request) -> bool {
         | Request::VpnProbe { .. }
         | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
-        | Request::VpnSyncCore => false,
+        | Request::VpnSyncCore
+        | Request::VpnSubscriptionsList
+        | Request::VpnSubscriptionSync { .. }
+        | Request::VpnSubscriptionSelect { .. }
+        | Request::VpnSubscriptionUpsert { .. }
+        | Request::VpnSubscriptionRemove { .. }
+        | Request::VpnWebUiConfigure(_) => false,
     }
 }
 
@@ -5721,6 +5916,12 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::VpnRefreshRuleProvider { .. }
         | Request::VpnCloseConnections { .. }
         | Request::VpnSyncCore
+        | Request::VpnSubscriptionsList
+        | Request::VpnSubscriptionSync { .. }
+        | Request::VpnSubscriptionSelect { .. }
+        | Request::VpnSubscriptionUpsert { .. }
+        | Request::VpnSubscriptionRemove { .. }
+        | Request::VpnWebUiConfigure(_)
         | Request::SshSessionsList { .. }
         | Request::SshSessionInspect { .. }
         | Request::SshSessionMutate { .. }
@@ -6379,6 +6580,34 @@ where
                     state.vpn_close_connections(connection_id.as_deref()).await
                 }
                 Ok(Request::VpnSyncCore) => state.vpn_sync_core().await,
+                Ok(Request::VpnSubscriptionsList) => state.vpn_subscriptions_list().await,
+                Ok(Request::VpnSubscriptionSync { profile_id }) => {
+                    state.vpn_subscription_sync(profile_id.as_deref()).await
+                }
+                Ok(Request::VpnSubscriptionSelect { profile_id }) => {
+                    state.vpn_subscription_select(&profile_id).await
+                }
+                Ok(Request::VpnSubscriptionUpsert {
+                    id,
+                    name,
+                    url,
+                    enabled,
+                    update_interval_hours,
+                }) => {
+                    state
+                        .vpn_subscription_upsert(
+                            id.as_deref(),
+                            &name,
+                            &url,
+                            enabled,
+                            update_interval_hours,
+                        )
+                        .await
+                }
+                Ok(Request::VpnSubscriptionRemove { profile_id }) => {
+                    state.vpn_subscription_remove(&profile_id).await
+                }
+                Ok(Request::VpnWebUiConfigure(req)) => state.vpn_web_ui_configure(req).await,
                 Ok(Request::SshSessionsList {
                     node,
                     include_exited,
@@ -8863,6 +9092,83 @@ impl Client {
     /// Smart Mesh VPN — force download/verification sync of the managed Mihomo core binary.
     pub async fn vpn_sync_core(&mut self) -> std::io::Result<LocalVpnStatus> {
         match self.request(&Request::VpnSyncCore).await? {
+            Response::VpnStatus(status) => Ok(*status),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — list assigned and custom subscription profiles.
+    pub async fn vpn_subscriptions_list(&mut self) -> std::io::Result<LocalVpnSubscriptionsView> {
+        match self.request(&Request::VpnSubscriptionsList).await? {
+            Response::VpnSubscriptions(view) => Ok(*view),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — sync assigned and custom subscription profiles (or one profile).
+    pub async fn vpn_subscription_sync(
+        &mut self,
+        profile_id: Option<String>,
+    ) -> std::io::Result<LocalVpnSubscriptionsView> {
+        let req = Request::VpnSubscriptionSync { profile_id };
+        match self.request(&req).await? {
+            Response::VpnSubscriptions(view) => Ok(*view),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — switch the active subscription profile (`auto` or a custom profile ID).
+    pub async fn vpn_subscription_select(
+        &mut self,
+        profile_id: String,
+    ) -> std::io::Result<LocalVpnSubscriptionsView> {
+        let req = Request::VpnSubscriptionSelect { profile_id };
+        match self.request(&req).await? {
+            Response::VpnSubscriptions(view) => Ok(*view),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — create or update a custom external subscription profile.
+    pub async fn vpn_subscription_upsert(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        url: String,
+        enabled: bool,
+        update_interval_hours: u32,
+    ) -> std::io::Result<LocalVpnSubscriptionsView> {
+        let req = Request::VpnSubscriptionUpsert {
+            id,
+            name,
+            url,
+            enabled,
+            update_interval_hours,
+        };
+        match self.request(&req).await? {
+            Response::VpnSubscriptions(view) => Ok(*view),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — remove a custom external subscription profile.
+    pub async fn vpn_subscription_remove(
+        &mut self,
+        profile_id: String,
+    ) -> std::io::Result<LocalVpnSubscriptionsView> {
+        let req = Request::VpnSubscriptionRemove { profile_id };
+        match self.request(&req).await? {
+            Response::VpnSubscriptions(view) => Ok(*view),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// MeshHarbor VPN — configure the embedded local LAN Web management panel.
+    pub async fn vpn_web_ui_configure(
+        &mut self,
+        req: LocalVpnWebUiReq,
+    ) -> std::io::Result<LocalVpnStatus> {
+        match self.request(&Request::VpnWebUiConfigure(req)).await? {
             Response::VpnStatus(status) => Ok(*status),
             other => Err(unexpected_response(other)),
         }
@@ -14673,6 +14979,7 @@ mod personal_system_status_tests {
                     tls_fallback_enabled: true,
                     live_connections: vec![],
                     rule_providers: vec![],
+                    ..Default::default()
                 }))
             }
             async fn vpn_apply(&self, req: LocalVpnApplyReq) -> Response {
@@ -16236,6 +16543,207 @@ mod personal_system_status_tests {
             .unwrap();
         assert!(!ok);
         assert!(err.is_some());
+
+        drop(client);
+        srv.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn vpn_subscription_requests_roundtrip_and_respect_acl_policies() {
+        let reqs = [
+            Request::VpnSubscriptionsList,
+            Request::VpnSubscriptionSync { profile_id: None },
+            Request::VpnSubscriptionSync {
+                profile_id: Some("ext-1".into()),
+            },
+            Request::VpnSubscriptionSelect {
+                profile_id: "auto".into(),
+            },
+            Request::VpnSubscriptionUpsert {
+                id: None,
+                name: "Airport".into(),
+                url: "https://sub.example.com/clash".into(),
+                enabled: true,
+                update_interval_hours: 12,
+            },
+            Request::VpnSubscriptionRemove {
+                profile_id: "ext-1".into(),
+            },
+            Request::VpnWebUiConfigure(LocalVpnWebUiReq {
+                enabled: Some(true),
+                port: Some(19090),
+                allow_lan: Some(true),
+                secret: None,
+            }),
+        ];
+        for r in &reqs {
+            assert!(person_may(r), "person socket must allow {r:?}");
+            assert!(!receive_only_may(r), "receive_only must deny {r:?}");
+            let enc = serde_json::to_string(r).unwrap();
+            let dec: Request = serde_json::from_str(&enc).unwrap();
+            assert_eq!(serde_json::to_value(r).unwrap(), serde_json::to_value(&dec).unwrap());
+        }
+
+        // Backward compatibility: older LocalVpnStatus JSON without subscription fields parses cleanly.
+        let legacy: LocalVpnStatus =
+            serde_json::from_str(r#"{"running":true,"gateway_mode":"proxy","route_mode":"rule"}"#)
+                .unwrap();
+        assert_eq!(legacy.active_subscription_id, None);
+        assert_eq!(legacy.subscription_node_count, 0);
+        assert_eq!(legacy.subscription_userinfo, None);
+
+        // Serve a mock implementing the 5 VPN subscription verbs over an in-memory duplex pipe.
+        struct SubMock;
+        #[async_trait]
+        impl LocalApiState for SubMock {
+            fn status(&self) -> NodeStatus {
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "n1",
+                    "name": "box",
+                    "version": "1.0.0",
+                    "mode": "user",
+                    "connected": true
+                }))
+                .unwrap()
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+            async fn vpn_subscriptions_list(&self) -> Response {
+                Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: "auto".into(),
+                    applied_profile_name: "MeshHarbor VPN".into(),
+                    applied_revision: 12,
+                    prefs_revision: 3,
+                    auto_profile: Some(LocalVpnAutoProfileSummary {
+                        subscription_id: "sub-1".into(),
+                        label: "MeshHarbor VPN".into(),
+                        revision: 12,
+                        allowed: true,
+                        userinfo: Some(LocalVpnSubscriptionUserinfo {
+                            upload: 1024,
+                            download: 2048,
+                            total: 1024 * 1024 * 1024,
+                            expire: 1_893_456_000,
+                        }),
+                        node_count: 21,
+                        confirmed_ip_group_count: 4,
+                        ..Default::default()
+                    }),
+                    custom_subscriptions: vec![],
+                    last_sync_error: None,
+                }))
+            }
+            async fn vpn_subscription_sync(&self, profile_id: Option<&str>) -> Response {
+                Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: profile_id.unwrap_or("auto").into(),
+                    applied_profile_name: "MeshHarbor VPN".into(),
+                    applied_revision: 13,
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_subscription_select(&self, profile_id: &str) -> Response {
+                Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: profile_id.into(),
+                    applied_profile_name: profile_id.into(),
+                    applied_revision: 14,
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_subscription_upsert(
+                &self,
+                id: Option<&str>,
+                name: &str,
+                url: &str,
+                enabled: bool,
+                update_interval_hours: u32,
+            ) -> Response {
+                Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: "auto".into(),
+                    custom_subscriptions: vec![LocalVpnCustomSubscriptionSummary {
+                        id: id.unwrap_or("ext-1").into(),
+                        name: name.into(),
+                        url: url.into(),
+                        enabled,
+                        update_interval_hours,
+                        node_count: 5,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_subscription_remove(&self, _profile_id: &str) -> Response {
+                Response::VpnSubscriptions(Box::new(LocalVpnSubscriptionsView {
+                    active_subscription_id: "auto".into(),
+                    ..Default::default()
+                }))
+            }
+            async fn vpn_web_ui_configure(&self, req: LocalVpnWebUiReq) -> Response {
+                let en = req.enabled.unwrap_or(true);
+                let port = req.port.unwrap_or(19090);
+                Response::VpnStatus(Box::new(LocalVpnStatus {
+                    web_ui_enabled: en,
+                    web_ui_listen: en.then(|| format!("0.0.0.0:{port}")),
+                    web_ui_urls: if en {
+                        vec![format!("http://127.0.0.1:{port}/")]
+                    } else {
+                        vec![]
+                    },
+                    web_ui_auth_required: req
+                        .secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let (c_end, s_end) = tokio::io::duplex(16 * 1024);
+        let srv = tokio::spawn(async move { serve_connection(s_end, &SubMock).await });
+        let mut client = Client::from_stream(c_end);
+
+        let list = client.vpn_subscriptions_list().await.unwrap();
+        assert_eq!(list.active_subscription_id, "auto");
+        assert_eq!(list.auto_profile.as_ref().unwrap().node_count, 21);
+
+        let synced = client.vpn_subscription_sync(Some("ext-1".into())).await.unwrap();
+        assert_eq!(synced.active_subscription_id, "ext-1");
+        assert_eq!(synced.applied_revision, 13);
+
+        let selected = client.vpn_subscription_select("ext-1".into()).await.unwrap();
+        assert_eq!(selected.active_subscription_id, "ext-1");
+
+        let upserted = client
+            .vpn_subscription_upsert(
+                None,
+                "My Airport".into(),
+                "https://sub.example.com/feed".into(),
+                true,
+                12,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upserted.custom_subscriptions.len(), 1);
+        assert_eq!(upserted.custom_subscriptions[0].name, "My Airport");
+
+        let removed = client.vpn_subscription_remove("ext-1".into()).await.unwrap();
+        assert!(removed.custom_subscriptions.is_empty());
+
+        let web_st = client
+            .vpn_web_ui_configure(LocalVpnWebUiReq {
+                enabled: Some(true),
+                port: Some(19123),
+                allow_lan: Some(true),
+                secret: Some("pass".into()),
+            })
+            .await
+            .unwrap();
+        assert!(web_st.web_ui_enabled);
+        assert_eq!(web_st.web_ui_listen.as_deref(), Some("0.0.0.0:19123"));
+        assert!(web_st.web_ui_auth_required);
 
         drop(client);
         srv.await.unwrap().unwrap();

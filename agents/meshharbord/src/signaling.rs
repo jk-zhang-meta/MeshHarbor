@@ -9067,6 +9067,51 @@ async fn handle_server_msg(
                 });
             }
         }
+        ServerMsg::SshMgmtRequest {
+            request_id,
+            op,
+            principal,
+            session_ref,
+            force,
+            include_exited,
+        } => {
+            let org_id = agent_cfg.org_runtime_key();
+            let tx = outbound_tx.clone();
+            tokio::spawn(async move {
+                #[cfg(feature = "ssh-server")]
+                let payload = {
+                    let resp = crate::ssh_persist::handle_server_ssh_mgmt_request(
+                        &org_id,
+                        &op,
+                        principal.as_deref(),
+                        session_ref.as_deref(),
+                        force,
+                        include_exited,
+                    )
+                    .await;
+                    serde_json::to_value(resp).unwrap_or_else(|e| {
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("failed to serialize ssh mgmt response: {e}")
+                        })
+                    })
+                };
+                #[cfg(not(feature = "ssh-server"))]
+                let payload = {
+                    let _ = (org_id, op, principal, session_ref, force, include_exited);
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "durable SSH server is not enabled in this agent build"
+                    })
+                };
+                let _ = tx
+                    .send(ClientMsg::SshMgmtResponse {
+                        request_id,
+                        payload,
+                    })
+                    .await;
+            });
+        }
         ServerMsg::PublicIngressMap {
             revision,
             hmac_key_b64,

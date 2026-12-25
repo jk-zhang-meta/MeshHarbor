@@ -33,6 +33,13 @@
         @click="emit('action', 'console')"
       />
       <v-list-item
+        v-if="networkMounted && row.is_online && isSshCapable"
+        prepend-icon="mdi-console-line"
+        :title="trOr('mh.devMenu.sshSessions', 'SSH Sessions', 'SSH 会话')"
+        data-testid="menu-ssh-sessions"
+        @click="emit('action', 'ssh-sessions')"
+      />
+      <v-list-item
         v-if="networkMounted && canManageAgents !== false"
         prepend-icon="mdi-console-network-outline"
         :title="t('mh.devMenu.sshPolicy')"
@@ -141,6 +148,7 @@ export type DeviceAction =
   | 'settings'
   | 'edit'
   | 'console'
+  | 'ssh-sessions'
   | 'ssh-policy'
   | 'expose-service'
   | 'exec-policy'
@@ -179,8 +187,21 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{ action: [action: DeviceAction] }>()
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
+
+function trOr(key: string, enFallback: string, zhFallback: string): string {
+  if (te(key)) return t(key)
+  return String(locale.value).toLowerCase().startsWith('zh') ? zhFallback : enFallback
+}
 
 const label = computed(() => props.row.display_name || props.row.name)
 const isGpuServer = computed(() => Boolean(props.agent?.gpu_server ?? props.row.gpu_server))
+const isSshCapable = computed(() => {
+  const rpc = props.agent?.capabilities?.rpc
+  if (Array.isArray(rpc)) {
+    return rpc.some((w) => w === 'ssh' || w === 'ssh-resume')
+  }
+  const os = (props.agent?.os ?? props.row.os ?? '').toLowerCase()
+  return os !== 'android' && os !== 'ios'
+})
 </script>

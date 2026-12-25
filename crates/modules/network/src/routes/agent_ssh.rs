@@ -64,10 +64,11 @@
 //! [`agent_exec`]: super::agent_exec
 
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
@@ -3520,6 +3521,846 @@ pub async fn activity(
     }))
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Web UI Durable SSH Session Manager
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Mountable sub-router exposing the Web UI durable SSH session management API:
+/// - `GET    /tenant/{tenant_id}/agents/{agent_id}/ssh-sessions`
+/// - `POST   /tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/detach`
+/// - `POST   /tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/kill`
+/// - `DELETE /tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}`
+///
+/// Main Agent mounts this inside `NetworkState::routes()` with 1 line:
+/// `.merge(routes::agent_ssh::web_ssh_session_routes())`.
+pub fn web_ssh_session_routes() -> Router<NetworkState> {
+    Router::new()
+        .route(
+            "/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions",
+            get(list_web_ssh_sessions),
+        )
+        .route(
+            "/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/detach",
+            post(detach_web_ssh_session),
+        )
+        .route(
+            "/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/kill",
+            post(kill_web_ssh_session),
+        )
+        .route(
+            "/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}",
+            delete(delete_web_ssh_session),
+        )
+}
+
+fn default_include_exited_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WebSshSessionsQuery {
+    #[serde(default = "default_include_exited_true")]
+    pub include_exited: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WebSshKillBody {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSshSessionWarning {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSshSession {
+    pub session_id: String,
+    pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub state: String,
+    pub is_live: bool,
+    pub is_terminal: bool,
+    pub run_as_user: String,
+    pub principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_or_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub persistence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    pub created_ms: u64,
+    pub age_secs: u64,
+    pub last_attached_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_detached_ms: Option<u64>,
+    pub last_output_ms: u64,
+    pub ttl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub attached_clients: u32,
+    pub watcher_clients: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSshSessionsResponse {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub sessions: Vec<WebSshSession>,
+    pub warnings: Vec<WebSshSessionWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSshSessionActionResponse {
+    pub ok: bool,
+    pub action: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<WebSshSession>,
+}
+
+/// Wire mirror of `meshharbord`'s `MgmtResponseV2` JSON returned by
+/// `ssh_persist::catalog_ops::handle_server_ssh_mgmt_request`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentSshMgmtResponseWire {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub sessions: Vec<AgentSshSessionMetaWire>,
+    #[serde(default)]
+    pub session: Option<AgentSshSessionMetaWire>,
+    #[serde(default)]
+    pub warnings: Vec<AgentSshWarningWire>,
+    #[serde(default)]
+    pub killed_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSshExitStatusWire {
+    #[serde(default)]
+    pub code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSshSessionMetaWire {
+    pub session_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub run_as_user: String,
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub fg_process: Option<String>,
+    #[serde(default)]
+    pub fg_cmdline: Option<String>,
+    #[serde(default)]
+    pub shell_or_cmd: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub persistence: serde_json::Value,
+    #[serde(default)]
+    pub carrier: Option<String>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub last_attached_ms: u64,
+    #[serde(default)]
+    pub last_detached_ms: Option<u64>,
+    #[serde(default)]
+    pub last_output_ms: u64,
+    #[serde(default)]
+    pub ttl: serde_json::Value,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub attached_clients: u32,
+    #[serde(default)]
+    pub watcher_clients: u32,
+    #[serde(default)]
+    pub exit_status: Option<AgentSshExitStatusWire>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSshWarningWire {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSshMgmtOp {
+    List { include_exited: bool },
+    Detach { session_id: String },
+    Kill { session_id: String, force: bool },
+    DeleteEnded { session_id: String },
+}
+
+#[async_trait::async_trait]
+pub trait WebSshMgmtTransport: Send + Sync {
+    async fn call(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        principal: Option<&str>,
+        op: WebSshMgmtOp,
+    ) -> Result<AgentSshMgmtResponseWire, ApiError>;
+}
+
+struct LiveAgentSshMgmtTransport<'a> {
+    state: &'a NetworkState,
+    agent_supports_resume: bool,
+}
+
+#[async_trait::async_trait]
+impl WebSshMgmtTransport for LiveAgentSshMgmtTransport<'_> {
+    async fn call(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        principal: Option<&str>,
+        op: WebSshMgmtOp,
+    ) -> Result<AgentSshMgmtResponseWire, ApiError> {
+        if !self.state.fleet.rc_hub.is_agent_online(agent_id)
+            || self.state.fleet.rc_hub.agent_org(agent_id) != Some(tenant_id)
+        {
+            return Err(ApiError::Conflict(
+                "Target device is offline or not connected to this server".into(),
+            ));
+        }
+        if !self.agent_supports_resume {
+            return Err(ApiError::BadRequest(
+                "Target device agent does not support durable SSH sessions".into(),
+            ));
+        }
+        let (op_name, session_ref, force, include_exited) = match op {
+            WebSshMgmtOp::List { include_exited } => ("list", None, false, include_exited),
+            WebSshMgmtOp::Detach { session_id } => ("detach", Some(session_id), false, false),
+            WebSshMgmtOp::Kill { session_id, force } => ("kill", Some(session_id), force, false),
+            WebSshMgmtOp::DeleteEnded { session_id } => {
+                ("delete_ended", Some(session_id), false, true)
+            }
+        };
+        let raw = self
+            .state
+            .fleet
+            .rc_hub
+            .ssh_mgmt_on_agent(
+                agent_id,
+                tenant_id,
+                op_name.to_string(),
+                principal.map(str::to_string),
+                session_ref,
+                force,
+                include_exited,
+            )
+            .await
+            .map_err(|err| match err {
+                meshharbor_remote_control::error::Error::AgentOffline(_) => ApiError::Conflict(
+                    "Target device is offline or not connected to this server".into(),
+                ),
+                meshharbor_remote_control::error::Error::ExecUnsupported(_) => {
+                    ApiError::BadRequest(
+                        "Target device agent does not support durable SSH sessions".into(),
+                    )
+                }
+                meshharbor_remote_control::error::Error::ExecTimeout(_) => {
+                    ApiError::ServiceUnavailable(
+                        "Timed out waiting for durable SSH management reply from target device"
+                            .into(),
+                    )
+                }
+                other => ApiError::Internal(format!("durable SSH management RPC failed: {other}")),
+            })?;
+        serde_json::from_value(raw).map_err(|e| {
+            ApiError::Internal(format!(
+                "invalid durable SSH management response from target device: {e}"
+            ))
+        })
+    }
+}
+
+fn is_terminal_session_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "exited" | "terminated"
+    )
+}
+
+fn is_live_session_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "active" | "detached" | "orphaned"
+    )
+}
+
+fn format_persistence_label(v: &serde_json::Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    match v.get("kind").and_then(|k| k.as_str()) {
+        Some("survives_daemon_restart") => "durable".to_string(),
+        Some("survives_network_only") => "network-only".to_string(),
+        Some("ephemeral") => "ephemeral".to_string(),
+        _ => "durable".to_string(),
+    }
+}
+
+/// Project internal wire carrier tags onto clean user-facing transport labels
+/// (zero `v1`/`v2` generation branding in Web UI).
+fn format_carrier_label(raw: Option<&str>) -> Option<String> {
+    let tag = raw?.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    let lower = tag.to_ascii_lowercase();
+    let clean = match lower.as_str() {
+        "quic_v2" | "quic" => "quic",
+        "stream_v2_ssh" | "tcp" => "tcp",
+        "kwg_fast_lane" | "kwg" => "kwg",
+        "fabric_interactive" | "fabric" => "fabric",
+        "classic_ssh" | "classic" => "classic",
+        other => other,
+    };
+    Some(clean.to_string())
+}
+
+fn format_ttl_label(v: &serde_json::Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    match v.get("kind").and_then(|k| k.as_str()) {
+        Some("forever") => "forever".to_string(),
+        Some("duration_secs") => {
+            let secs = v.get("secs").and_then(|n| n.as_u64()).unwrap_or(0);
+            if secs == 0 {
+                "0s".to_string()
+            } else if secs.is_multiple_of(86_400) {
+                format!("{}d", secs / 86_400)
+            } else if secs.is_multiple_of(3_600) {
+                format!("{}h", secs / 3_600)
+            } else if secs.is_multiple_of(60) {
+                format!("{}m", secs / 60)
+            } else {
+                format!("{secs}s")
+            }
+        }
+        _ => "7d".to_string(),
+    }
+}
+
+fn project_web_ssh_session(raw: AgentSshSessionMetaWire, current_ms: u64) -> WebSshSession {
+    let short_id = raw.session_id.chars().take(16).collect::<String>();
+    let state = raw.state.trim().to_ascii_lowercase();
+    let is_live = is_live_session_state(&state);
+    let is_terminal = is_terminal_session_state(&state);
+    let age_secs = current_ms.saturating_sub(raw.created_ms) / 1000;
+    WebSshSession {
+        session_id: raw.session_id,
+        short_id,
+        name: raw.name,
+        tags: raw.tags,
+        state,
+        is_live,
+        is_terminal,
+        run_as_user: raw.run_as_user,
+        principal: raw.principal,
+        cwd: raw.cwd,
+        fg_process: raw.fg_process,
+        fg_cmdline: raw.fg_cmdline,
+        shell_or_cmd: raw.shell_or_cmd,
+        title: raw.title,
+        persistence: format_persistence_label(&raw.persistence),
+        carrier: format_carrier_label(raw.carrier.as_deref()),
+        created_ms: raw.created_ms,
+        age_secs,
+        last_attached_ms: raw.last_attached_ms,
+        last_detached_ms: raw.last_detached_ms,
+        last_output_ms: raw.last_output_ms,
+        ttl: format_ttl_label(&raw.ttl),
+        expires_at_ms: raw.expires_at_ms,
+        attached_clients: raw.attached_clients,
+        watcher_clients: raw.watcher_clients,
+        exit_code: raw.exit_status.as_ref().and_then(|s| s.code),
+        exit_signal: raw.exit_status.and_then(|s| s.signal),
+    }
+}
+
+fn validate_web_session_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(
+            "Invalid SSH session id (expected 32 hex characters)".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn map_agent_mgmt_error(err: Option<String>, fallback: &str) -> ApiError {
+    let msg = err
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string());
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("session_still_live") {
+        ApiError::Conflict(msg)
+    } else if lower.contains("not found") {
+        ApiError::NotFound(msg)
+    } else if lower.contains("ambiguous") {
+        ApiError::Conflict(msg)
+    } else {
+        ApiError::BadRequest(msg)
+    }
+}
+
+struct AuthorizedWebSshMgmt {
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    agent_name: String,
+    agent_supports_resume: bool,
+    caller: Caller,
+    /// `None` for authorized admins (view/manage all org sessions on the device);
+    /// `Some(user_id_hex)` for ordinary SSH users (scoped strictly to their own sessions).
+    principal_scope: Option<String>,
+}
+
+async fn authorize_web_ssh_session_mgmt(
+    state: &NetworkState,
+    auth: &AuthUser,
+    tenant_id: &str,
+    agent_id: &str,
+) -> Result<AuthorizedWebSshMgmt, ApiError> {
+    let tid = member_tenant(state, tenant_id, auth).await?;
+    let agent = load_agent(state, tid, agent_id).await?;
+    let aid = agent
+        .id
+        .ok_or_else(|| ApiError::NotFound("Agent not found".into()))?;
+    let caller = http_caller(state, auth).await;
+
+    let tenant = state
+        .tenants
+        .find_by_id(tid)
+        .await
+        .map_err(|_| ApiError::NotFound("Tenant not found".into()))?;
+    if tenant.deleted_at.is_some() || tenant.is_archived {
+        return Err(ApiError::Forbidden("Organization is disabled".into()));
+    }
+
+    let is_padmin = operator_for_target(state, aid, &caller).await;
+    let member_perms = if is_padmin {
+        permissions::ADMINISTRATOR
+    } else {
+        state
+            .tenants
+            .get_member_permissions(tid, auth.user_id)
+            .await
+            .unwrap_or(0)
+    };
+    let is_device_admin = is_padmin
+        || (permissions::has(member_perms, permissions::MANAGE_AGENTS)
+            && grants::access(&state.core, tid, auth.user_id, None, aid)
+                .await
+                .allows(Capability::Manage));
+
+    let principal_scope = if is_device_admin {
+        None
+    } else {
+        let (gates, _) = agent.ssh_policy.clone().split();
+        if agent.is_guest {
+            return Err(ApiError::Forbidden(
+                SshDenyReason::CallerNotAllowed.message().into(),
+            ));
+        }
+        if !ssh_feature_allowed(state, aid, &caller, false).await {
+            return Err(ApiError::Forbidden(
+                SshDenyReason::CallerNotAllowed.message().into(),
+            ));
+        }
+        authorize_as(state, tid, &gates, &caller, false)
+            .await
+            .map_err(|r| ApiError::Forbidden(r.message().into()))?;
+        ssh_revision(state, tid, &caller, aid)
+            .await
+            .map_err(|r| ApiError::Forbidden(r.message().into()))?;
+        Some(auth.user_id.to_hex())
+    };
+
+    Ok(AuthorizedWebSshMgmt {
+        tenant_id: tid,
+        agent_id: aid,
+        agent_name: agent.name,
+        agent_supports_resume: agent.capabilities.has_rpc(RpcCap::SshResume),
+        caller,
+        principal_scope,
+    })
+}
+
+async fn record_web_ssh_mgmt_audit(
+    state: &NetworkState,
+    ctx: &AuthorizedWebSshMgmt,
+    kind: SshActivityKind,
+    action: &str,
+    session_id: &str,
+) {
+    let event = SshActivityEvent {
+        id: None,
+        tenant_id: ctx.tenant_id,
+        agent_id: ctx.agent_id,
+        grant_id: Some(session_id.to_string()),
+        caller: format!("{} (web)", ctx.caller.display),
+        kind,
+        detail: Some(format!("web_ssh_mgmt:{action}:{session_id}")),
+        exit_code: None,
+        allowed: true,
+        at: now_ms_truncated(),
+    };
+    if let Err(e) = state.ssh_activity.record(event).await {
+        warn!(agent = %ctx.agent_id, %action, %session_id, %e, "ssh: web mgmt audit write failed");
+    }
+}
+
+pub async fn list_web_ssh_sessions_core(
+    transport: &dyn WebSshMgmtTransport,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    agent_name: String,
+    principal_scope: Option<&str>,
+    include_exited: bool,
+    current_ms: u64,
+) -> Result<WebSshSessionsResponse, ApiError> {
+    let resp = transport
+        .call(
+            tenant_id,
+            agent_id,
+            principal_scope,
+            WebSshMgmtOp::List { include_exited },
+        )
+        .await?;
+    if !resp.ok {
+        return Err(map_agent_mgmt_error(
+            resp.error,
+            "Target device refused to list SSH sessions",
+        ));
+    }
+    let sessions = resp
+        .sessions
+        .into_iter()
+        .map(|s| project_web_ssh_session(s, current_ms))
+        .collect();
+    let warnings = resp
+        .warnings
+        .into_iter()
+        .map(|w| WebSshSessionWarning {
+            code: w.code,
+            severity: w.severity,
+            message: w.message,
+            session_id: w.session_id,
+        })
+        .collect();
+    Ok(WebSshSessionsResponse {
+        agent_id: agent_id.to_hex(),
+        agent_name,
+        sessions,
+        warnings,
+    })
+}
+
+pub async fn detach_web_ssh_session_core(
+    transport: &dyn WebSshMgmtTransport,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    principal_scope: Option<&str>,
+    session_id: &str,
+    current_ms: u64,
+) -> Result<WebSshSessionActionResponse, ApiError> {
+    let sid = validate_web_session_id(session_id)?;
+    let resp = transport
+        .call(
+            tenant_id,
+            agent_id,
+            principal_scope,
+            WebSshMgmtOp::Detach {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+    if !resp.ok {
+        return Err(map_agent_mgmt_error(
+            resp.error,
+            "Target device could not detach SSH session",
+        ));
+    }
+    Ok(WebSshSessionActionResponse {
+        ok: true,
+        action: "detach".into(),
+        session_id: sid,
+        killed_verified: None,
+        session: resp
+            .session
+            .map(|s| project_web_ssh_session(s, current_ms)),
+    })
+}
+
+pub async fn kill_web_ssh_session_core(
+    transport: &dyn WebSshMgmtTransport,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    principal_scope: Option<&str>,
+    session_id: &str,
+    force: bool,
+    current_ms: u64,
+) -> Result<WebSshSessionActionResponse, ApiError> {
+    let sid = validate_web_session_id(session_id)?;
+    let resp = transport
+        .call(
+            tenant_id,
+            agent_id,
+            principal_scope,
+            WebSshMgmtOp::Kill {
+                session_id: sid.clone(),
+                force,
+            },
+        )
+        .await?;
+    if !resp.ok {
+        return Err(map_agent_mgmt_error(
+            resp.error,
+            "Target device could not terminate SSH session",
+        ));
+    }
+    if resp.killed_verified != Some(true) {
+        return Err(ApiError::Conflict(
+            "Target device could not verify process termination for this SSH session".into(),
+        ));
+    }
+    Ok(WebSshSessionActionResponse {
+        ok: true,
+        action: "kill".into(),
+        session_id: sid,
+        killed_verified: Some(true),
+        session: resp
+            .session
+            .map(|s| project_web_ssh_session(s, current_ms)),
+    })
+}
+
+/// Delete an SSH session record ONLY after confirming it has already ended/exited.
+/// Fails closed with HTTP 409 Conflict if the session is still live so Web delete
+/// never silently kills running processes!
+pub async fn delete_web_ssh_session_core(
+    transport: &dyn WebSshMgmtTransport,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    principal_scope: Option<&str>,
+    session_id: &str,
+) -> Result<WebSshSessionActionResponse, ApiError> {
+    let sid = validate_web_session_id(session_id)?;
+    let listed = transport
+        .call(
+            tenant_id,
+            agent_id,
+            principal_scope,
+            WebSshMgmtOp::List {
+                include_exited: true,
+            },
+        )
+        .await?;
+    if !listed.ok {
+        return Err(map_agent_mgmt_error(
+            listed.error,
+            "Could not verify SSH session state before delete",
+        ));
+    }
+    let Some(existing) = listed
+        .sessions
+        .into_iter()
+        .find(|s| s.session_id.eq_ignore_ascii_case(&sid))
+    else {
+        return Err(ApiError::NotFound(format!("SSH session `{sid}` not found")));
+    };
+    if !is_terminal_session_state(&existing.state) {
+        return Err(ApiError::Conflict(format!(
+            "Cannot delete live SSH session ({}); kill the session explicitly first",
+            existing.state
+        )));
+    }
+    let resp = transport
+        .call(
+            tenant_id,
+            agent_id,
+            principal_scope,
+            WebSshMgmtOp::DeleteEnded {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+    if !resp.ok {
+        return Err(map_agent_mgmt_error(
+            resp.error,
+            "Target device refused to delete ended SSH session",
+        ));
+    }
+    Ok(WebSshSessionActionResponse {
+        ok: true,
+        action: "delete".into(),
+        session_id: sid,
+        killed_verified: None,
+        session: None,
+    })
+}
+
+/// `GET /api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions`
+pub async fn list_web_ssh_sessions(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+    Query(query): Query<WebSshSessionsQuery>,
+) -> Result<Json<WebSshSessionsResponse>, ApiError> {
+    let ctx = authorize_web_ssh_session_mgmt(&state, &auth, &tenant_id, &agent_id).await?;
+    let transport = LiveAgentSshMgmtTransport {
+        state: &state,
+        agent_supports_resume: ctx.agent_supports_resume,
+    };
+    let out = list_web_ssh_sessions_core(
+        &transport,
+        ctx.tenant_id,
+        ctx.agent_id,
+        ctx.agent_name,
+        ctx.principal_scope.as_deref(),
+        query.include_exited,
+        now_ms(),
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+/// `POST /api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/detach`
+pub async fn detach_web_ssh_session(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id, session_id)): Path<(String, String, String)>,
+) -> Result<Json<WebSshSessionActionResponse>, ApiError> {
+    let ctx = authorize_web_ssh_session_mgmt(&state, &auth, &tenant_id, &agent_id).await?;
+    let transport = LiveAgentSshMgmtTransport {
+        state: &state,
+        agent_supports_resume: ctx.agent_supports_resume,
+    };
+    let out = detach_web_ssh_session_core(
+        &transport,
+        ctx.tenant_id,
+        ctx.agent_id,
+        ctx.principal_scope.as_deref(),
+        &session_id,
+        now_ms(),
+    )
+    .await?;
+    info!(
+        agent = %ctx.agent_id,
+        caller = %ctx.caller.display,
+        session_id = %out.session_id,
+        "ssh: detached active controller via web session manager"
+    );
+    record_web_ssh_mgmt_audit(&state, &ctx, SshActivityKind::Detached, "detach", &out.session_id)
+        .await;
+    Ok(Json(out))
+}
+
+/// `POST /api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}/kill`
+pub async fn kill_web_ssh_session(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id, session_id)): Path<(String, String, String)>,
+    body: Option<Json<WebSshKillBody>>,
+) -> Result<Json<WebSshSessionActionResponse>, ApiError> {
+    let ctx = authorize_web_ssh_session_mgmt(&state, &auth, &tenant_id, &agent_id).await?;
+    let force = body.map(|b| b.force).unwrap_or(false);
+    let transport = LiveAgentSshMgmtTransport {
+        state: &state,
+        agent_supports_resume: ctx.agent_supports_resume,
+    };
+    let out = kill_web_ssh_session_core(
+        &transport,
+        ctx.tenant_id,
+        ctx.agent_id,
+        ctx.principal_scope.as_deref(),
+        &session_id,
+        force,
+        now_ms(),
+    )
+    .await?;
+    info!(
+        agent = %ctx.agent_id,
+        caller = %ctx.caller.display,
+        session_id = %out.session_id,
+        force,
+        "ssh: killed durable session via web session manager (verified)"
+    );
+    record_web_ssh_mgmt_audit(&state, &ctx, SshActivityKind::Ended, "kill", &out.session_id).await;
+    Ok(Json(out))
+}
+
+/// `DELETE /api/tenant/{tenant_id}/agents/{agent_id}/ssh-sessions/{session_id}`
+pub async fn delete_web_ssh_session(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id, session_id)): Path<(String, String, String)>,
+) -> Result<Json<WebSshSessionActionResponse>, ApiError> {
+    let ctx = authorize_web_ssh_session_mgmt(&state, &auth, &tenant_id, &agent_id).await?;
+    let transport = LiveAgentSshMgmtTransport {
+        state: &state,
+        agent_supports_resume: ctx.agent_supports_resume,
+    };
+    let out = delete_web_ssh_session_core(
+        &transport,
+        ctx.tenant_id,
+        ctx.agent_id,
+        ctx.principal_scope.as_deref(),
+        &session_id,
+    )
+    .await?;
+    info!(
+        agent = %ctx.agent_id,
+        caller = %ctx.caller.display,
+        session_id = %out.session_id,
+        "ssh: deleted ended session record via web session manager"
+    );
+    record_web_ssh_mgmt_audit(&state, &ctx, SshActivityKind::Ended, "delete", &out.session_id)
+        .await;
+    Ok(Json(out))
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
@@ -4820,5 +5661,242 @@ mod service_route_tests {
             ),
             LeaseWatchAction::Revoke("target_agent_not_found")
         );
+    }
+
+    struct MockWebSshTransport {
+        sessions: std::sync::Mutex<Vec<AgentSshSessionMetaWire>>,
+        warnings: Vec<AgentSshWarningWire>,
+        calls: std::sync::Mutex<Vec<WebSshMgmtOp>>,
+        verify_kill: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl WebSshMgmtTransport for MockWebSshTransport {
+        async fn call(
+            &self,
+            _tenant_id: ObjectId,
+            _agent_id: ObjectId,
+            _principal: Option<&str>,
+            op: WebSshMgmtOp,
+        ) -> Result<AgentSshMgmtResponseWire, ApiError> {
+            self.calls.lock().unwrap().push(op.clone());
+            match op {
+                WebSshMgmtOp::List { include_exited } => {
+                    let list = self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| include_exited || !is_terminal_session_state(&s.state))
+                        .cloned()
+                        .collect();
+                    Ok(AgentSshMgmtResponseWire {
+                        ok: true,
+                        error: None,
+                        sessions: list,
+                        session: None,
+                        warnings: self.warnings.clone(),
+                        killed_verified: None,
+                    })
+                }
+                WebSshMgmtOp::Detach { session_id } => {
+                    let mut guard = self.sessions.lock().unwrap();
+                    if let Some(s) = guard.iter_mut().find(|s| s.session_id == session_id) {
+                        s.state = "detached".into();
+                        s.attached_clients = 0;
+                        Ok(AgentSshMgmtResponseWire {
+                            ok: true,
+                            session: Some(s.clone()),
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(AgentSshMgmtResponseWire {
+                            ok: false,
+                            error: Some("session not found".into()),
+                            ..Default::default()
+                        })
+                    }
+                }
+                WebSshMgmtOp::Kill { session_id, .. } => {
+                    let mut guard = self.sessions.lock().unwrap();
+                    if let Some(s) = guard.iter_mut().find(|s| s.session_id == session_id) {
+                        s.state = "terminated".into();
+                        s.attached_clients = 0;
+                        Ok(AgentSshMgmtResponseWire {
+                            ok: true,
+                            session: Some(s.clone()),
+                            killed_verified: Some(self.verify_kill),
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(AgentSshMgmtResponseWire {
+                            ok: false,
+                            error: Some("session not found".into()),
+                            ..Default::default()
+                        })
+                    }
+                }
+                WebSshMgmtOp::DeleteEnded { session_id } => {
+                    let mut guard = self.sessions.lock().unwrap();
+                    let before = guard.len();
+                    guard.retain(|s| s.session_id != session_id);
+                    Ok(AgentSshMgmtResponseWire {
+                        ok: guard.len() < before,
+                        error: (guard.len() == before).then(|| "session not found".into()),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+    }
+
+    fn sample_wire_session(sid: &str, state: &str, carrier: &str) -> AgentSshSessionMetaWire {
+        AgentSshSessionMetaWire {
+            session_id: sid.into(),
+            name: Some("train-job".into()),
+            tags: vec!["gpu".into(), "ml".into()],
+            run_as_user: "alice".into(),
+            principal: "user-1".into(),
+            cwd: Some("/tmp".into()),
+            fg_process: Some("sleep".into()),
+            fg_cmdline: Some("sleep 60".into()),
+            shell_or_cmd: Some("/bin/bash".into()),
+            title: Some("work".into()),
+            state: state.into(),
+            persistence: serde_json::json!({ "kind": "survives_daemon_restart" }),
+            carrier: Some(carrier.into()),
+            created_ms: 100_000,
+            last_attached_ms: 150_000,
+            last_detached_ms: Some(155_000),
+            last_output_ms: 155_000,
+            ttl: serde_json::json!({ "kind": "duration_secs", "secs": 7 * 86_400 }),
+            expires_at_ms: Some(100_000 + 7 * 86_400 * 1000),
+            attached_clients: u32::from(state == "active"),
+            watcher_clients: 0,
+            exit_status: (state == "exited").then_some(AgentSshExitStatusWire {
+                code: Some(0),
+                signal: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn web_ssh_sessions_list_detach_kill_and_ended_only_delete_guard() {
+        let tid = ObjectId::new();
+        let aid = ObjectId::new();
+        let live_sid = "0123456789abcdef0123456789abcdef";
+        let exited_sid = "fedcba9876543210fedcba9876543210";
+
+        let transport = MockWebSshTransport {
+            sessions: std::sync::Mutex::new(vec![
+                sample_wire_session(live_sid, "active", "quic_v2"),
+                sample_wire_session(exited_sid, "exited", "stream_v2_ssh"),
+            ]),
+            warnings: vec![AgentSshWarningWire {
+                code: "host_detached_count".into(),
+                severity: "warn".into(),
+                message: "High detached session count".into(),
+                session_id: None,
+            }],
+            calls: std::sync::Mutex::new(Vec::new()),
+            verify_kill: true,
+        };
+
+        // 1. List returns live metadata (cwd/fg_process/tags/ttl/warnings) with scrubbed carrier labels.
+        let listed = list_web_ssh_sessions_core(
+            &transport,
+            tid,
+            aid,
+            "gpu-box".into(),
+            None,
+            true,
+            160_000,
+        )
+        .await
+        .expect("list succeeds");
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(listed.warnings.len(), 1);
+        assert_eq!(listed.sessions[0].cwd.as_deref(), Some("/tmp"));
+        assert_eq!(listed.sessions[0].fg_process.as_deref(), Some("sleep"));
+        assert_eq!(listed.sessions[0].carrier.as_deref(), Some("quic"));
+        assert_eq!(listed.sessions[0].ttl, "7d");
+        assert_eq!(listed.sessions[0].age_secs, 60);
+        assert_eq!(listed.sessions[1].carrier.as_deref(), Some("tcp"));
+        assert!(listed.sessions[1].is_terminal);
+
+        // 2. DELETE on a LIVE session MUST fail closed with 409 Conflict and NEVER invoke DeleteEnded.
+        let del_live = delete_web_ssh_session_core(&transport, tid, aid, None, live_sid)
+            .await
+            .expect_err("deleting a live session must fail closed with 409 Conflict");
+        assert!(
+            matches!(del_live, ApiError::Conflict(_)),
+            "expected Conflict (409), got {del_live:?}"
+        );
+        assert!(
+            !transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, WebSshMgmtOp::DeleteEnded { .. })),
+            "DeleteEnded must never be sent for a live session"
+        );
+
+        // 3. Detach transitions active -> detached without killing.
+        let det = detach_web_ssh_session_core(&transport, tid, aid, None, live_sid, 165_000)
+            .await
+            .expect("detach succeeds");
+        assert!(det.ok);
+        assert_eq!(det.session.as_ref().unwrap().state, "detached");
+
+        // 4. DELETE on a DETACHED (still live!) session MUST STILL fail with 409 Conflict!
+        let del_detached = delete_web_ssh_session_core(&transport, tid, aid, None, live_sid)
+            .await
+            .expect_err("deleting a detached live session must still fail with 409");
+        assert!(matches!(del_detached, ApiError::Conflict(_)));
+
+        // 5. Verified kill terminates live session, after which DELETE succeeds cleanly!
+        let killed = kill_web_ssh_session_core(&transport, tid, aid, None, live_sid, false, 170_000)
+            .await
+            .expect("verified kill succeeds");
+        assert_eq!(killed.killed_verified, Some(true));
+        assert_eq!(killed.session.as_ref().unwrap().state, "terminated");
+
+        let deleted_after_kill = delete_web_ssh_session_core(&transport, tid, aid, None, live_sid)
+            .await
+            .expect("deleting terminated session succeeds");
+        assert!(deleted_after_kill.ok);
+
+        // 6. DELETE on already-exited session succeeds cleanly.
+        let deleted_exited = delete_web_ssh_session_core(&transport, tid, aid, None, exited_sid)
+            .await
+            .expect("deleting exited session succeeds");
+        assert!(deleted_exited.ok);
+
+        // 7. Malformed session ID fails closed with 400 BadRequest.
+        let bad = delete_web_ssh_session_core(&transport, tid, aid, None, "../bad-id")
+            .await
+            .expect_err("malformed session id must be rejected");
+        assert!(matches!(bad, ApiError::BadRequest(_)));
+
+        // 8. Unverified kill fails closed with 409 Conflict.
+        let unverified_transport = MockWebSshTransport {
+            sessions: std::sync::Mutex::new(vec![sample_wire_session(
+                live_sid,
+                "detached",
+                "quic_v2",
+            )]),
+            warnings: Vec::new(),
+            calls: std::sync::Mutex::new(Vec::new()),
+            verify_kill: false,
+        };
+        let kill_err =
+            kill_web_ssh_session_core(&unverified_transport, tid, aid, None, live_sid, true, 180_000)
+                .await
+                .expect_err("unverified kill must fail closed");
+        assert!(matches!(kill_err, ApiError::Conflict(_)));
+
+        // 9. Sub-router helper builds cleanly.
+        let _router: Router<NetworkState> = web_ssh_session_routes();
     }
 }

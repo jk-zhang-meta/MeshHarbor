@@ -1171,7 +1171,7 @@ pub async fn run_open_with_forwards(
         channel = handle
             .channel_open_session()
             .await
-            .context("opening SSH session channel for v1 fallback")?;
+            .context("opening SSH session channel for legacy durable fallback")?;
         if forwards
             .iter()
             .any(|f| matches!(f, ResumeForwardSpec::AgentForward))
@@ -1188,9 +1188,9 @@ pub async fn run_open_with_forwards(
         // Explicit visible warning banner when target lacks BOTH v2 and v1!
         let zh = prefers_zh();
         let notice = if zh {
-            "meshharbor: persistence = ephemeral — 目标设备不支持 meshharbor-pty@v2/v1，已回退为经典交互会话。\r\n"
+            "meshharbor: persistence = ephemeral — 目标设备不支持持久化 SSH 会话，已回退为经典交互会话。\r\n"
         } else {
-            "meshharbor: persistence = ephemeral — target lacks meshharbor-pty@v2/v1; falling back to classic interactive shell.\r\n"
+            "meshharbor: persistence = ephemeral — target does not support durable SSH sessions; falling back to classic interactive shell.\r\n"
         };
         let _ = std::io::stderr().write_all(format!("\x1b[33m{notice}\x1b[0m").as_bytes());
         let rc = run_classic_fallback(
@@ -1260,13 +1260,13 @@ pub async fn run_open_with_forwards(
                 t.abort();
             }
             bail!(
-                "failed sending OpenRequestV2 (open outcome unknown — refusing duplicate classic fallback): {e}"
+                "failed sending durable SSH open request (open outcome unknown — refusing duplicate classic fallback): {e}"
             );
         }
         match read_raw_from_channel(&mut channel, &mut decoder, Duration::from_secs(35)).await {
             Ok(Some((WIRE_V2_OPENED, body))) => {
                 let opened: OpenedV2 =
-                    serde_json::from_slice(&body).context("decoding OpenedV2")?;
+                    serde_json::from_slice(&body).context("decoding durable SSH open response")?;
                 if opened.detached_count_on_host > 0 {
                     let hint = format!(
                         "\x1b[2mStarted {}#{} · {} detached on {} · mh ssh resume --host {}\x1b[0m\r\n",
@@ -1334,7 +1334,7 @@ pub async fn run_open_with_forwards(
                         t.abort();
                     }
                     bail!(
-                        "target refused durable SSH v2 session: {}",
+                        "target refused durable SSH session: {}",
                         format_refuse(&reason, prefers_zh())
                     );
                 }
@@ -1343,7 +1343,7 @@ pub async fn run_open_with_forwards(
                     t.abort();
                 }
                 bail!(
-                    "unexpected v2 Open reply frame type 0x{ty:02x}; outcome unknown — refusing duplicate classic fallback"
+                    "unexpected durable SSH open reply frame type 0x{ty:02x}; outcome unknown — refusing duplicate classic fallback"
                 );
             }
             Ok(None) => {
@@ -1352,7 +1352,7 @@ pub async fn run_open_with_forwards(
                     t.abort();
                 }
                 bail!(
-                    "connection closed after OpenRequestV2; outcome unknown — refusing duplicate classic fallback"
+                    "connection closed after durable SSH open request; outcome unknown — refusing duplicate classic fallback"
                 );
             }
             Err(e) => {
@@ -1361,7 +1361,7 @@ pub async fn run_open_with_forwards(
                     t.abort();
                 }
                 bail!(
-                    "OpenRequestV2 outcome unknown after transport drop ({e}); refusing duplicate classic fallback"
+                    "durable SSH open outcome unknown after transport drop ({e}); refusing duplicate classic fallback"
                 );
             }
         }
@@ -1722,6 +1722,9 @@ pub(crate) async fn send_v2_mgmt_on_host(
     send_v2_mgmt_on_handle(handle, req).await
 }
 
+const MGMT_RPC_UNSUPPORTED_MSG: &str =
+    "target does not support remote durable SSH session management";
+
 async fn send_v2_mgmt_on_handle(
     handle: russh::client::Handle<PinnedHostKey>,
     req: &MgmtRequestV2,
@@ -1729,28 +1732,27 @@ async fn send_v2_mgmt_on_handle(
     let mut channel = handle
         .channel_open_session()
         .await
-        .context("opening SSH channel for v2 mgmt RPC")?;
+        .context("opening SSH channel for durable session management")?;
     channel
         .request_subsystem(true, SUBSYSTEM_NAME_V2)
         .await
-        .context("requesting meshharbor-pty@v2 subsystem")?;
+        .context("requesting durable SSH session management subsystem")?;
     if !wait_subsystem_accepted(&mut channel).await {
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
-        bail!("target does not support `meshharbor-pty@v2` management RPC");
+        bail!("{MGMT_RPC_UNSUPPORTED_MSG}");
     }
     let mut dec = FrameDecoder::new();
     match read_wire_from_channel(&mut channel, &mut dec, Duration::from_secs(5)).await? {
         Some(WireFrame::Hello(_)) => {}
-        other => bail!("expected Hello on v2 mgmt channel, got {other:?}"),
+        other => bail!("expected Hello on durable session management channel, got {other:?}"),
     }
     send_raw_json_to_channel(&channel, WIRE_V2_MGMT_REQ, req).await?;
     let resp = match read_raw_from_channel(&mut channel, &mut dec, Duration::from_secs(8)).await? {
-        Some((WIRE_V2_MGMT_RESP, body)) => {
-            serde_json::from_slice::<MgmtResponseV2>(&body).context("decoding MgmtResponseV2")?
-        }
-        other => bail!("unexpected v2 mgmt reply: {other:?}"),
+        Some((WIRE_V2_MGMT_RESP, body)) => serde_json::from_slice::<MgmtResponseV2>(&body)
+            .context("decoding durable session management response")?,
+        other => bail!("unexpected durable session management reply: {other:?}"),
     };
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "", "")
@@ -1807,8 +1809,8 @@ pub async fn run_kill(device: &str, prefix: &str) -> Result<i32> {
                 stored.sid.short_hex()
             );
         }
-        Err(e) if e.to_string().contains("does not support `meshharbor-pty@v2`") => {
-            // Fall through cleanly to legacy v1 path below.
+        Err(e) if e.to_string().contains(MGMT_RPC_UNSUPPORTED_MSG) => {
+            // Fall through cleanly to legacy durable attach+terminate path below.
         }
         Err(e) => {
             bail!(
@@ -2054,7 +2056,7 @@ async fn dial_and_attach_inner(
     if !use_v2 {
         if role == AttachRole::Watch {
             return Err(AttachError::TerminalRefused(RefuseReason::Policy {
-                detail: "target does not support `meshharbor-pty@v2` required for read-only `--watch`".into(),
+                detail: "target does not support read-only `--watch` for durable SSH sessions".into(),
             }));
         }
         if try_v2 {
@@ -2070,7 +2072,7 @@ async fn dial_and_attach_inner(
             .map_err(|e| AttachError::Transient(e.to_string()))?;
         if !wait_subsystem_accepted(&mut channel).await {
             return Err(AttachError::Transient(
-                "subsystem meshharbor-pty@v1 refused during reconnect".into(),
+                "durable SSH subsystem refused during reconnect".into(),
             ));
         }
     }
@@ -2130,7 +2132,7 @@ async fn dial_and_attach_inner(
         {
             Some((WIRE_V2_ATTACHED, body)) => {
                 let a2: AttachedV2 = serde_json::from_slice(&body)
-                    .map_err(|e| AttachError::Transient(format!("bad AttachedV2: {e}")))?;
+                    .map_err(|e| AttachError::Transient(format!("bad durable attach reply: {e}")))?;
                 if !verify_server_proof(
                     resume_secret,
                     &stored.sid,
@@ -2173,10 +2175,12 @@ async fn dial_and_attach_inner(
                     return Err(AttachError::Transient(format!("{reason:?}")));
                 }
                 Err(AttachError::Transient(format!(
-                    "unexpected v2 attach reply tag 0x{ty:02x}"
+                    "unexpected durable attach reply tag 0x{ty:02x}"
                 )))
             }
-            None => Err(AttachError::Transient("EOF waiting for AttachedV2".into())),
+            None => Err(AttachError::Transient(
+                "EOF waiting for durable attach reply".into(),
+            )),
         }
     } else {
         send_wire_to_channel(
@@ -3981,12 +3985,12 @@ async fn send_raw_json_to_channel<T: serde::Serialize>(
     frame_type: u8,
     val: &T,
 ) -> Result<()> {
-    let body = serde_json::to_vec(val).context("encoding v2 JSON wire payload")?;
+    let body = serde_json::to_vec(val).context("encoding durable SSH JSON payload")?;
     let raw = encode_raw(frame_type, &body).context("encoding raw wire frame")?;
     tokio::time::timeout(Duration::from_secs(3), channel.data(&raw[..]))
         .await
-        .map_err(|_| anyhow!("sending v2 wire frame over SSH channel timed out"))?
-        .map_err(|e| anyhow!("sending v2 wire frame over SSH channel: {e}"))
+        .map_err(|_| anyhow!("sending durable SSH frame over channel timed out"))?
+        .map_err(|e| anyhow!("sending durable SSH frame over channel: {e}"))
 }
 
 async fn read_raw_from_channel(

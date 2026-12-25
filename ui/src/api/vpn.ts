@@ -650,12 +650,17 @@ export interface VpnGatewayStatusResponse {
 // ── 2D Ingress Line × Exit Node Matrix, Permission Groups & Multi-Format Subscriptions ──
 
 export type VpnMatrixTrafficClass = 'interactive' | 'bulk'
-export type VpnMatrixProtocol = 'ss2022' | 'vless_reality_vision' | string
+export type VpnMatrixProtocol =
+  | 'ss2022'
+  | 'vless-reality'
+  | 'vless-reality-vision'
+  | 'vless_reality_vision'
+  | string
 export type VpnSubscriptionFormat = 'clash' | 'shadowrocket' | 'v2ray' | 'singbox' | 'native'
 
 export const VPN_MATRIX_PROTOCOLS: readonly { id: VpnMatrixProtocol; label: string }[] = [
   { id: 'ss2022', label: 'SS2022' },
-  { id: 'vless_reality_vision', label: 'VLESS-Reality-Vision' },
+  { id: 'vless-reality', label: 'VLESS-Reality' },
 ]
 
 export const VPN_MULTIPLIER_PRESETS: readonly { ppm: number; label: string }[] = [
@@ -715,15 +720,63 @@ export interface VpnPermissionGroup {
 }
 
 export interface VpnSubscriptionUrls {
+  auto?: string | null
   clash?: string | null
   shadowrocket?: string | null
   v2ray?: string | null
   singbox?: string | null
   native?: string | null
+  xboard_compat?: string | null
+}
+
+export interface VpnAccountLimitsView {
+  status: string
+  allowed: boolean
+  denial_reason?: 'revoked' | 'suspended' | 'expired' | 'quota_exceeded' | string | null
+  suspended: boolean
+  expires_at_ms?: number | null
+  traffic_quota_bytes?: number | null
+  traffic_used_bytes: number
+  traffic_remaining_bytes?: number | null
+  traffic_reset_day: number
+  next_reset_at_ms?: number | null
+  speed_limit_mbps?: number | null
+  device_limit?: number | null
+  active_devices: number
+  max_concurrent_flows?: number | null
+}
+
+export interface UserSubscriptionSummaryDto {
+  id: string
+  label?: string | null
+  revision?: number | null
+  group_ids: string[]
+  extra_cell_ids?: string[]
+  has_legacy_xboard_token?: boolean
+  urls?: VpnSubscriptionUrls | null
+}
+
+export interface UserSubscriptionProfilesDto {
+  active_subscription_id: string
+  auto_subscription_url?: string | null
+  custom_subscriptions: VpnCustomSubscriptionProfile[]
+  revision?: number
+}
+
+export interface FabricReconcileStatus {
+  business_id: string
+  configured: boolean
+  applied_revision: number
+  edges_count: number
+  converged_paths: number
+  last_error?: string | null
+  updated_at_ms: number
 }
 
 export interface VpnSubscriptionRecord {
   user_id: string
+  id?: string
+  label?: string | null
   username?: string | null
   display_name?: string | null
   email?: string | null
@@ -738,7 +791,10 @@ export interface VpnSubscriptionRecord {
   device_limit?: number | null
   active_devices?: number | null
   sub_token_rev?: number | null
+  revision?: number | null
+  urls?: VpnSubscriptionUrls | null
   sub_urls: VpnSubscriptionUrls
+  limits?: VpnAccountLimitsView | null
   updated_at_ms?: number | null
 }
 
@@ -765,12 +821,14 @@ export interface VpnUsageSummaryRow {
 }
 
 export interface VpnUserMatrixResponse {
+  tenant_id?: string
+  user_id?: string
   lines: VpnLine[]
   exits: VpnExit[]
   cells: VpnCell[]
-  subscription?: VpnSubscriptionRecord | null
-  active_profile_id?: string | null
-  custom_profiles?: VpnCustomSubscriptionProfile[]
+  subscription?: (Partial<VpnSubscriptionRecord> & Partial<UserSubscriptionSummaryDto>) | null
+  limits?: VpnAccountLimitsView | null
+  profiles?: UserSubscriptionProfilesDto | null
   revision?: number
   synced_at_ms?: number | null
 }
@@ -780,6 +838,7 @@ export interface VpnAdminMatrixPayload {
   exits: VpnExit[]
   cells: VpnCell[]
   revision?: number
+  fabric_status?: FabricReconcileStatus | null
 }
 
 export interface VpnAdminGroupsResponse {
@@ -806,14 +865,12 @@ export interface VpnAdminUsageSummaryResponse {
 }
 
 export interface SaveCustomSubscriptionsRequest {
-  active_profile_id: string
-  profiles: VpnCustomSubscriptionProfile[]
+  active_subscription_id: string
+  custom_subscriptions: VpnCustomSubscriptionProfile[]
+  expected_revision?: number | null
 }
 
-export interface SaveCustomSubscriptionsResponse {
-  active_profile_id: string
-  profiles: VpnCustomSubscriptionProfile[]
-}
+export type SaveCustomSubscriptionsResponse = UserSubscriptionProfilesDto
 
 export function formatMultiplierPpm(ppm: number | null | undefined): string {
   if (typeof ppm !== 'number' || !Number.isFinite(ppm) || ppm <= 0) return '1x'
@@ -862,11 +919,13 @@ export function normalizeSubscriptionUrls(urls?: VpnSubscriptionUrls | null): Vp
     return s || null
   }
   return {
+    auto: clean(urls?.auto),
     clash: clean(urls?.clash),
     shadowrocket: clean(urls?.shadowrocket),
     v2ray: clean(urls?.v2ray),
     singbox: clean(urls?.singbox),
     native: clean(urls?.native),
+    xboard_compat: clean(urls?.xboard_compat),
   }
 }
 
@@ -2716,7 +2775,7 @@ export const vpnApi = {
     group: VpnPermissionGroup,
   ): Promise<VpnPermissionGroup | VpnAdminGroupsResponse> {
     return api.put<VpnPermissionGroup | VpnAdminGroupsResponse>(
-      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/groups`,
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/groups/${encodeURIComponent(group.id)}`,
       group,
     )
   },
@@ -2752,7 +2811,7 @@ export const vpnApi = {
     userId: string,
   ): Promise<VpnSubscriptionRecord> {
     return api.post<VpnSubscriptionRecord>(
-      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/subscriptions/${encodeURIComponent(userId)}/rotate-token`,
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/admin/subscriptions/${encodeURIComponent(userId)}/rotate`,
       {},
     )
   },

@@ -142,7 +142,7 @@ pub fn render_sessions_table(
 ) -> String {
     let mut out = String::new();
     if sessions.is_empty() {
-        out.push_str("No SSH v2 sessions found.\n");
+        out.push_str("No durable SSH sessions found.\n");
     } else {
         let headers = [
             "ID / NAME",
@@ -317,9 +317,9 @@ pub fn render_doctor_report(
     local_warnings: &[SessionWarning],
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("SSH v2 Doctor — {host}\n"));
+    out.push_str(&format!("Durable SSH Doctor — {host}\n"));
     out.push_str(&format!(
-        "  Protocol v2:       {}\n",
+        "  Durable sessions:  {}\n",
         if info.v2_supported { "supported" } else { "legacy-only" }
     ));
     out.push_str(&format!(

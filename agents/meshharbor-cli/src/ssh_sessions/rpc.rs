@@ -17,7 +17,10 @@ use meshharbor_node_core::pty_resume::{
     ExitStatusInfo, SessionId,
     v2::{
         catalog::{CatalogFilter, SessionCatalog},
-        types::{PersistenceClass, SessionMetadataV2, SessionStateV2, SessionWarning},
+        types::{
+            PersistenceClass, SessionMetadataV2, SessionStateV2, SessionWarning, WarningCode,
+            WarningSeverity,
+        },
     },
 };
 
@@ -93,10 +96,21 @@ async fn try_localapi_mgmt(req: &MgmtRequestV2) -> Result<Option<MgmtResponseV2>
                 include_exited: *include_ended,
             };
             match client.request(&api_req).await {
-                Ok(tunnel_core::localapi::Response::SshSessionsList { sessions, .. }) => {
+                Ok(tunnel_core::localapi::Response::SshSessionsList { sessions, warnings }) => {
                     let metas = sessions
                         .into_iter()
                         .filter_map(summary_to_metadata_best_effort)
+                        .collect();
+                    let warnings = warnings
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, message)| SessionWarning {
+                            code: WarningCode::Other,
+                            severity: WarningSeverity::Warn,
+                            dedup_key: format!("localapi:{idx}"),
+                            message,
+                            session_id: None,
+                        })
                         .collect();
                     Ok(Some(MgmtResponseV2 {
                         ok: true,
@@ -105,7 +119,7 @@ async fn try_localapi_mgmt(req: &MgmtRequestV2) -> Result<Option<MgmtResponseV2>
                         session: None,
                         output: None,
                         killed_verified: None,
-                        warnings: Vec::new(),
+                        warnings,
                         doctor: None,
                     }))
                 }
@@ -250,7 +264,15 @@ pub async fn reconcile_host_into_catalog(
                 }
             }
             let count = resp.sessions.len();
-            let _ = catalog.reconcile_remote(&resp.sessions, now_ms);
+            if let Err(e) = catalog.reconcile_remote(&resp.sessions, now_ms) {
+                return HostReconcileReport {
+                    host: host.to_string(),
+                    reachable: true,
+                    session_count: count,
+                    warnings: resp.warnings,
+                    error: Some(format!("failed to merge session catalog for `{host}`: {e}")),
+                };
+            }
             HostReconcileReport {
                 host: host.to_string(),
                 reachable: true,

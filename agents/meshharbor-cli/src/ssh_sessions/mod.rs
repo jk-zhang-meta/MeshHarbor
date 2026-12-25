@@ -22,7 +22,8 @@ use meshharbor_node_core::pty_resume::{
         catalog::{CatalogError, CatalogFilter, SessionCatalog},
         types::{
             AttachRole, CarrierKind, PersistenceClass, SessionMetadataV2, SessionStateV2,
-            SessionTtl, SessionWarning, SessionWarningPolicy, evaluate_client_warnings,
+            SessionTtl, SessionWarning, SessionWarningPolicy, WarningCode, WarningSeverity,
+            evaluate_client_warnings,
         },
     },
 };
@@ -367,6 +368,33 @@ fn collect_client_warnings(sessions: &[SessionMetadataV2], now_ms: u64) -> Vec<S
     evaluate_client_warnings(&policy, sessions, now_ms)
 }
 
+/// Collect host-returned warnings plus explicit refresh failure warnings so
+/// `mh ssh ls --refresh` never silently drops a failed host refresh.
+pub fn host_reconcile_warnings(reports: &[rpc::HostReconcileReport]) -> Vec<SessionWarning> {
+    let mut out = Vec::new();
+    for r in reports {
+        out.extend(r.warnings.iter().cloned());
+        if !r.reachable || r.error.is_some() {
+            let detail = r
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("host unreachable");
+            out.push(SessionWarning {
+                code: WarningCode::HostRefreshFailed,
+                severity: WarningSeverity::Warn,
+                dedup_key: format!("host_refresh_failed:{}", r.host),
+                message: format!(
+                    "failed to refresh durable SSH sessions on `{}`: {detail} (showing cached catalog)",
+                    r.host
+                ),
+                session_id: None,
+            });
+        }
+    }
+    out
+}
+
 /// `mh ssh ls [--host <HOST>] [--tag <TAG>] [--all] [--local] [--refresh] [--json]`
 pub async fn cmd_ls(
     host: Option<&str>,
@@ -380,13 +408,12 @@ pub async fn cmd_ls(
     seed_catalog_from_legacy_store(&catalog);
     let now_ms = now_unix_ms();
 
-    let mut host_warnings = Vec::new();
-    if !local_only || refresh {
+    let host_warnings = if !local_only || refresh {
         let reports = reconcile_known_hosts(&catalog, host, now_ms).await;
-        for r in reports {
-            host_warnings.extend(r.warnings);
-        }
-    }
+        host_reconcile_warnings(&reports)
+    } else {
+        Vec::new()
+    };
 
     let sessions = list_catalog_sessions(&catalog, host, tag, all);
     let all_live = list_catalog_sessions(&catalog, None, None, false);
@@ -1007,7 +1034,7 @@ pub async fn cmd_doctor(host: Option<&str>, json: bool) -> Result<i32> {
                 }))?
             );
         } else {
-            println!("MeshHarbor SSH v2 Local Doctor");
+            println!("MeshHarbor Durable SSH Local Doctor");
             println!(
                 "  Catalog dir:       {}",
                 store::default_catalog_dir()
@@ -1029,7 +1056,7 @@ pub async fn cmd_doctor(host: Option<&str>, json: bool) -> Result<i32> {
         "doctor",
     )?;
     let Some(doctor) = resp.doctor else {
-        bail!("target `{target_host}` did not return SSH v2 doctor diagnostics");
+        bail!("target `{target_host}` did not return durable SSH diagnostics");
     };
     if json {
         println!(
@@ -1186,5 +1213,67 @@ mod tests {
             !picked.iter().any(|m| m.session_id == stale_forever.session_id),
             "forever sessions must NEVER be pruned by --stale"
         );
+    }
+
+    #[test]
+    fn first_refresh_merges_live_cwd_and_foreground_and_surfaces_host_refresh_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = SessionCatalog::open(dir.path()).unwrap();
+
+        // Client A initially only has cached catalog metadata without live CWD/fg_process
+        // (just like right after opening a session, before `inspect` is ever called).
+        let mut initial = sample_meta(
+            "gpu-1",
+            Some("work"),
+            SessionTtl::default(),
+            SessionStateV2::Detached,
+            10_000,
+        );
+        initial.cwd = None;
+        initial.fg_process = None;
+        initial.fg_cmdline = None;
+        cat.upsert(initial.clone(), 10_000).unwrap();
+
+        // Very first remote refresh returns live `/tmp` & `sleep` at the same revision.
+        let mut refreshed = initial.clone();
+        refreshed.cwd = Some("/tmp".into());
+        refreshed.fg_process = Some("sleep".into());
+        refreshed.fg_cmdline = Some("sleep 60".into());
+
+        let rep = cat.reconcile_remote(&[refreshed], 12_000).unwrap();
+        assert_eq!(rep.updated, 1);
+
+        let listed = list_catalog_sessions(&cat, None, None, false);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cwd.as_deref(), Some("/tmp"));
+        assert_eq!(listed[0].fg_process.as_deref(), Some("sleep"));
+
+        // Failed refresh on another host surfaces an explicit warning in BOTH table & JSON.
+        let reports = vec![rpc::HostReconcileReport {
+            host: "gpu-offline".into(),
+            reachable: false,
+            session_count: 0,
+            warnings: Vec::new(),
+            error: Some("timed out querying target host".into()),
+        }];
+        let warnings = host_reconcile_warnings(&reports);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::HostRefreshFailed);
+        assert!(warnings[0].message.contains("gpu-offline"));
+        assert!(warnings[0].message.contains("timed out querying target host"));
+
+        let table = render_sessions_table(&listed, &warnings, 15_000);
+        assert!(table.contains("/tmp"));
+        assert!(table.contains("sleep"));
+        assert!(table.contains("gpu-offline"));
+        assert!(!table.contains("SSH v2"));
+
+        let json_payload = serde_json::json!({
+            "sessions": listed,
+            "warnings": warnings,
+        });
+        assert_eq!(json_payload["sessions"][0]["cwd"], "/tmp");
+        assert_eq!(json_payload["sessions"][0]["fg_process"], "sleep");
+        assert_eq!(json_payload["warnings"][0]["code"], "host_refresh_failed");
     }
 }

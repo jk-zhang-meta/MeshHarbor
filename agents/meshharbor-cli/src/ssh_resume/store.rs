@@ -99,7 +99,7 @@ pub fn default_catalog_dir() -> Result<PathBuf> {
 
 pub fn open_client_catalog() -> Result<SessionCatalog> {
     let dir = default_catalog_dir()?;
-    SessionCatalog::open(dir).context("opening client A SSH v2 session catalog")
+    SessionCatalog::open(dir).context("opening durable SSH session catalog")
 }
 
 /// Best-effort upsert of a `SessionMetadataV2` record into Client A's persistent
