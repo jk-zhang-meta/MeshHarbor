@@ -79,7 +79,6 @@
     return !(st && st.has_invitations === true);
   }
 
-  let routesActive = null; // painted by tunnels.js via the shared event below
   let grantHintActive = false;
   let encSeq = 0;
   let filesSeq = 0;
@@ -137,7 +136,6 @@
     updateSeq += 1;
     stopEncPoll();
     stopUpdatePoll();
-    routesActive = null;
     grantHintActive = false;
     grantAskedAt = 0;
     lastOverviewGrants = [];
@@ -1292,18 +1290,11 @@
     const selfOnline = Boolean(hasSelf && dv.status.connected);
     const total = peers.length + (hasSelf ? 1 : 0);
     const online = peers.filter((p) => p.online).length + (selfOnline ? 1 : 0);
-    let text = t(
+    const text = t(
       'ov.device.counts',
       { online, total },
       online + ' of ' + total + ' devices online',
     );
-    if (routesActive !== null) {
-      text += t(
-        'ov.device.countsRoutes',
-        { routes: routesActive },
-        ' · ' + routesActive + ' routes active',
-      );
-    }
     setText('ov-counts', total ? text : '—');
   }
 
@@ -2604,15 +2595,6 @@
     }
     window.addEventListener('meshharbor-update-check', consumePendingUpdateCheckResult);
     consumePendingUpdateCheckResult();
-
-    // tunnels.js broadcasts its route list; the overview only needs the count.
-    document.addEventListener('meshharbor:routes', (ev) => {
-      const routes = ev.detail || [];
-      routesActive = routes.filter(
-        (r) => r.state && r.state.state === 'active',
-      ).length;
-      paintCounts(get('deviceView'));
-    });
 
     paintStatus(get('status'));
   });

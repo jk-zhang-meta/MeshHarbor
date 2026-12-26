@@ -47,6 +47,13 @@
         @click="emit('action', 'ssh-policy')"
       />
       <v-list-item
+        v-if="networkMounted && canOpenVpnPanel && !row.is_guest && !row.ephemeral"
+        prepend-icon="mdi-shield-lock-outline"
+        :title="t('mh.devMenu.vpnPanel')"
+        data-testid="menu-vpn-panel"
+        @click="emit('action', 'vpn-panel')"
+      />
+      <v-list-item
         v-if="networkMounted"
         prepend-icon="mdi-web-plus"
         :title="t('mh.devMenu.exposeService')"
@@ -150,6 +157,7 @@ export type DeviceAction =
   | 'console'
   | 'ssh-sessions'
   | 'ssh-policy'
+  | 'vpn-panel'
   | 'expose-service'
   | 'exec-policy'
   | 'remote-config'
@@ -174,6 +182,8 @@ const props = withDefaults(
     node?: OverlayNode
     /** Caller holds MANAGE_AGENTS (AgentsSection passes `mayManageAgents`). */
     canManageAgents?: boolean
+    /** Caller is permitted to open this device's built-in VPN panel (owner or trusted Super-Admin). */
+    canOpenVpnPanel?: boolean
     /** FR-69 P9 — hide network-module items (SSH policy) when `network` is not mounted. */
     networkMounted?: boolean
     updateBusy?: boolean
@@ -182,6 +192,7 @@ const props = withDefaults(
   }>(),
   {
     canManageAgents: true,
+    canOpenVpnPanel: false,
     networkMounted: true,
   },
 )

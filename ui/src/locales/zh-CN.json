@@ -942,6 +942,15 @@
       "complete": "账号邮箱已改为 {email}。请使用该邮箱及当前密码或你刚设置的新密码登录。",
       "confirmFailed": "此处无法确认修改结果。链接可能已过期、被更新的申请替代，或响应被中断。请先尝试用新邮箱登录；否则重新申请验证链接。此页面不会自动重复提交。"
     },
+    "activate": {
+      "title": "激活账号",
+      "intro": "正在验证您的邮箱激活链接以启用 MeshHarbor 账号登录。",
+      "activating": "正在激活账号…",
+      "button": "激活账号",
+      "success": "账号已成功激活，现在可以登录。",
+      "invalidLink": "激活链接不完整或无效。请从邮件中打开完整链接，或联系管理员重新发送激活邮件。",
+      "failed": "无法激活该账号，链接可能已过期或已被使用。"
+    },
     "forgotPassword": "忘记密码？",
     "noAccount": "还没有账号？",
     "hasAccount": "已有账号？",
@@ -1134,6 +1143,59 @@
       "title": "VPN 与代理",
       "subtitle": "零订阅智能组网分流、远程路由器透明网关，以及双维度账号授权管理。",
       "selectOrgFirst": "请先选择一个组织以管理智能组网 VPN 配置。",
+      "superAdmin": {
+        "title": "全局 VPN 管理台",
+        "subtitle": "统一管理入口专线与落地矩阵、全站账号唯一订阅、权限分组、路由模板、转发策略及全网设备 VPN 控制面板。",
+        "tabs": {
+          "matrixNodes": "线路矩阵与节点",
+          "subscriptions": "账号订阅",
+          "policies": "权限分组、模板与转发策略",
+          "devicePanels": "全网设备 VPN 面板"
+        },
+        "sub": {
+          "matrixLines": "二维矩阵与线路",
+          "groups": "权限分组"
+        }
+      },
+      "devicePanels": {
+        "adminTitle": "全网设备 VPN 控制面板",
+        "adminSubtitle": "无需开放额外端口，通过 MeshHarbor HTTPS 直连管理任意在线设备的内置 VPN 面板。",
+        "personalTitle": "我的设备 VPN 控制面板",
+        "personalSubtitle": "随时远程控制自己设备的代理切换、运行模式、订阅配置、实时连接、规则与日志。",
+        "searchPlaceholder": "搜索设备、系统或归属账号...",
+        "emptyTitle": "暂无可用 VPN 设备",
+        "emptyBody": "在电脑、服务器或路由器安装并登录 MeshHarbor 后，即可在此直接打开其内置 VPN 控制面板。",
+        "col": {
+          "device": "设备",
+          "account": "归属账号",
+          "status": "状态",
+          "exitScope": "落地范围",
+          "actions": "操作"
+        },
+        "upgradeNeeded": "需升级客户端",
+        "primaryOrgBadge": "仅限主空间",
+        "scopedCount": "{count} 个落地",
+        "allExits": "全部落地",
+        "openPanel": "打开面板",
+        "newTab": "新标签页",
+        "scopeSaved": "设备落地范围已更新。"
+      },
+      "devicePanel": {
+        "title": "设备 VPN 面板",
+        "back": "返回",
+        "openStandalone": "新标签页全屏打开",
+        "loadErrorTitle": "无法加载设备 VPN 面板",
+        "offlineTitle": "设备当前离线",
+        "offlineBody": "{name} 当前不在线，请等待设备重新上线后刷新即可打开其 VPN 面板。",
+        "upgradeTitle": "需要升级客户端",
+        "upgradeBody": "{name} 当前版本为 {version}，请升级到 v8 或更新版本以使用内置远程 VPN 控制面板。",
+        "primaryOrgTitle": "需在主空间管理",
+        "primaryOrgBody": "{name} 当前为次级绑定设备，请前往其主归属空间打开内置远程 VPN 控制面板。",
+        "updateNow": "立即升级客户端",
+        "updateRequested": "已下发客户端升级指令，请等待设备重启重连后刷新。",
+        "updateNotDelivered": "设备当前未能接收升级指令，请确认设备在线且允许自动更新后重试。",
+        "scopeSaveFailed": "保存设备落地范围失败：{error}"
+      },
       "badge": {
         "admin": "VPN 管理员 · 全部节点",
         "member": "成员授权视图"
@@ -1716,16 +1778,109 @@
       "label": "语言"
     },
     "nav": {
+      "accounts": "账号管理",
       "myDevices": "我的设备与分享",
       "deviceShares": "设备分享",
       "accountApprovals": "账号审批",
       "overview": "概览",
       "devices": "设备",
+      "sharing": "分享与邀请",
       "publicIngress": "公网服务",
       "monitoring": "连接监控",
       "organization": "组织管理",
       "sectionOperations": "运维监控",
       "sectionAdmin": "管理"
+    },
+    "sharing": {
+      "title": "分享与邀请",
+      "subtitle": "统一管理我发出与收到的设备分享授权，以及本空间的临时设备邀请码。",
+      "tabs": {
+        "shares": "设备分享",
+        "invitations": "临时设备邀请"
+      }
+    },
+    "accounts": {
+      "title": "账号管理",
+      "subtitle": "统一管理全站用户账号、注册审批与密码重置，并直达每个账号的唯一 VPN 订阅配置。",
+      "createBtn": "新建账号",
+      "searchPlaceholder": "搜索邮箱、用户名或昵称...",
+      "empty": "未找到匹配的账号。",
+      "filter": {
+        "all": "全部",
+        "pending": "待审批",
+        "approved": "已启用",
+        "suspended": "已停用",
+        "rejected": "已拒绝"
+      },
+      "col": {
+        "account": "账号",
+        "status": "状态",
+        "devices": "设备数",
+        "vpnSub": "VPN 订阅",
+        "created": "创建时间",
+        "actions": "操作"
+      },
+      "badge": {
+        "superAdmin": "超级管理员",
+        "you": "当前账号"
+      },
+      "status": {
+        "approved": "已启用",
+        "pending": "待审批",
+        "suspended": "已停用",
+        "rejected": "已拒绝"
+      },
+      "vpn": {
+        "active": "已开通",
+        "suspended": "已暂停",
+        "expired": "已过期",
+        "quotaExceeded": "流量耗尽",
+        "unconfigured": "未配置"
+      },
+      "action": {
+        "approve": "通过",
+        "reject": "拒绝",
+        "vpnSub": "VPN 订阅",
+        "more": "更多操作",
+        "resendActivation": "重发激活邮件",
+        "resetPassword": "重置密码",
+        "suspend": "停用账号",
+        "enable": "重新启用",
+        "delete": "删除账号"
+      },
+      "createDialog": {
+        "title": "新建账号",
+        "hint": "创建立即生效的账号，并在后台自动为其分配独立的个人设备空间。",
+        "email": "邮箱",
+        "displayName": "显示名称（可选）",
+        "password": "登录密码",
+        "passwordHint": "至少 8 位字符",
+        "submit": "创建账号"
+      },
+      "resetPwDialog": {
+        "title": "重置密码",
+        "subtitle": "为 {email} 设置新密码，原有登录会话将立即失效。",
+        "newPassword": "新密码",
+        "submit": "确认重置"
+      },
+      "deleteDialog": {
+        "title": "删除账号",
+        "body": "确定要永久删除账号 {email} 吗？此操作无法撤销。"
+      },
+      "notice": {
+        "created": "已创建账号 {email}。",
+        "approve": "已启用账号 {email}。",
+        "reject": "已拒绝账号 {email}。",
+        "suspend": "已停用账号 {email}。",
+        "passwordReset": "已重置 {email} 的登录密码。",
+        "activationSent": "已向 {email} 重新发送激活邮件。",
+        "deleted": "已删除账号 {email}。"
+      },
+      "err": {
+        "load": "加载账号列表失败。",
+        "create": "创建账号失败。",
+        "action": "账号操作失败。"
+      }
     },
     "monitoring": {
       "title": "连接监控与审计",
@@ -2884,6 +3039,8 @@
       "reassign": "更换所有者",
       "execPolicy": "命令执行策略",
       "sshPolicy": "SSH 策略",
+      "vpnPanel": "VPN 控制",
+      "vpnPanelFor": "打开 {name} 的 VPN 控制面板",
       "exposeService": "暴露服务",
       "twoFactor": "两步验证（2FA）",
       "twoFactorOn": "已开启",

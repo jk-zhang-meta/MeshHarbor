@@ -8579,6 +8579,17 @@ pub struct VpnGatewayProbeAnswer {
     pub error: Option<String>,
 }
 
+/// Correlated local VPN panel HTTP API proxy response delivered via
+/// `rc:vpn.local_api_proxy_resp`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VpnLocalApiProxyResponse {
+    pub request_id: String,
+    pub status: u16,
+    pub content_type: String,
+    #[serde(default)]
+    pub body: String,
+}
+
 pub const MAX_NETWORK_ZONES: usize = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]

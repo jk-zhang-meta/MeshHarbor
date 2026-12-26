@@ -9067,6 +9067,66 @@ async fn handle_server_msg(
                 });
             }
         }
+        ServerMsg::VpnLocalApiProxyReq {
+            request_id,
+            method,
+            path,
+            query,
+            body,
+        } => {
+            let tx = outbound_tx.clone();
+            #[cfg(feature = "vpn-client")]
+            let vpn_opt = if ctx.is_primary {
+                ctx.vpn.clone()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                #[cfg(feature = "vpn-client")]
+                let (status, content_type, resp_body) = if let Some(vpn) = vpn_opt {
+                    let resp = crate::vpn::local_web_ui::dispatch_local_vpn_api(
+                        &vpn,
+                        &method,
+                        &path,
+                        query.as_deref(),
+                        body.as_bytes(),
+                        true,
+                    )
+                    .await;
+                    match String::from_utf8(resp.body) {
+                        Ok(s) => (resp.status, resp.content_type, s),
+                        Err(_) => (
+                            502,
+                            "application/json; charset=utf-8".to_string(),
+                            r#"{"error":"invalid_utf8_response"}"#.to_string(),
+                        ),
+                    }
+                } else {
+                    (
+                        501,
+                        "application/json; charset=utf-8".to_string(),
+                        r#"{"error":"vpn_unavailable"}"#.to_string(),
+                    )
+                };
+                #[cfg(not(feature = "vpn-client"))]
+                let (status, content_type, resp_body) = {
+                    let _ = (method, path, query, body);
+                    (
+                        501,
+                        "application/json; charset=utf-8".to_string(),
+                        r#"{"error":"vpn_unavailable"}"#.to_string(),
+                    )
+                };
+                let _ = tx
+                    .send(ClientMsg::VpnLocalApiProxyResp {
+                        request_id,
+                        status,
+                        content_type,
+                        body: resp_body,
+                    })
+                    .await;
+            });
+        }
         ServerMsg::SshMgmtRequest {
             request_id,
             op,

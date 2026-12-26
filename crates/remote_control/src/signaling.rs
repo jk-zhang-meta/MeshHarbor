@@ -2653,6 +2653,17 @@ pub enum ClientMsg {
         error: Option<String>,
     },
 
+    /// Unified Smart Mesh VPN — correlated local panel API proxy reply to a
+    /// server `rc:vpn.local_api_proxy_req` RPC.
+    #[serde(rename = "rc:vpn.local_api_proxy_resp")]
+    VpnLocalApiProxyResp {
+        request_id: String,
+        status: u16,
+        content_type: String,
+        #[serde(default)]
+        body: String,
+    },
+
     /// Durable SSH — correlated reply to a server `rc:ssh.mgmt_req` Web UI
     /// session management RPC.
     #[serde(rename = "rc:ssh.mgmt_resp")]
@@ -2842,6 +2853,7 @@ impl ClientMsg {
             ClientMsg::AgentGpuReport { .. } => "rc:agent.gpu_report",
             ClientMsg::VpnGatewayStatus { .. } => "rc:vpn.gateway_status",
             ClientMsg::VpnGatewayProbeResult { .. } => "rc:vpn.gateway_probe_result",
+            ClientMsg::VpnLocalApiProxyResp { .. } => "rc:vpn.local_api_proxy_resp",
             ClientMsg::SshMgmtResponse { .. } => "rc:ssh.mgmt_resp",
             ClientMsg::VpnUsageReport { .. } => "rc:vpn.usage_report",
             ClientMsg::PublicIngressTelemetry { .. } => "rc:ingress.telemetry",
@@ -2950,6 +2962,7 @@ impl ClientMsg {
             | ClientMsg::OverlayNetmapAck { .. }
             | ClientMsg::VpnGatewayStatus { .. }
             | ClientMsg::VpnGatewayProbeResult { .. }
+            | ClientMsg::VpnLocalApiProxyResp { .. }
             | ClientMsg::SshMgmtResponse { .. }
             | ClientMsg::VpnUsageReport { .. }
             | ClientMsg::PublicIngressTelemetry { .. }
@@ -3053,6 +3066,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:agent.gpu_report", Owner::Fleet),
     ("rc:vpn.gateway_status", Owner::Network),
     ("rc:vpn.gateway_probe_result", Owner::Network),
+    ("rc:vpn.local_api_proxy_resp", Owner::Network),
     ("rc:ssh.mgmt_resp", Owner::Network),
     ("rc:vpn.usage_report", Owner::Network),
     ("rc:ingress.telemetry", Owner::Network),
@@ -5062,6 +5076,19 @@ pub enum ServerMsg {
         group_or_exits: Vec<String>,
         #[serde(default)]
         timeout_ms: u32,
+    },
+
+    /// Unified Smart Mesh VPN — correlated authenticated local panel API proxy
+    /// RPC sent to a VPN-capable device (answered by `rc:vpn.local_api_proxy_resp`).
+    #[serde(rename = "rc:vpn.local_api_proxy_req")]
+    VpnLocalApiProxyReq {
+        request_id: String,
+        method: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default)]
+        body: String,
     },
 
     /// Durable SSH — correlated Web UI session management RPC sent to an
@@ -12718,6 +12745,19 @@ mod fr130_wire_tests {
         let probe_res_back: ClientMsg = serde_json::from_str(&probe_res_json).unwrap();
         assert_eq!(probe_res_back.wire_tag(), "rc:vpn.gateway_probe_result");
 
+        let proxy_resp = ClientMsg::VpnLocalApiProxyResp {
+            request_id: "proxy-req-1".into(),
+            status: 200,
+            content_type: "application/json; charset=utf-8".into(),
+            body: r#"{"ok":true}"#.into(),
+        };
+        assert_eq!(proxy_resp.wire_tag(), "rc:vpn.local_api_proxy_resp");
+        assert_eq!(proxy_resp.namespace(), Owner::Network);
+        let proxy_resp_json = serde_json::to_string(&proxy_resp).unwrap();
+        assert!(proxy_resp_json.contains(r#""t":"rc:vpn.local_api_proxy_resp""#));
+        let proxy_resp_back: ClientMsg = serde_json::from_str(&proxy_resp_json).unwrap();
+        assert_eq!(proxy_resp_back.wire_tag(), "rc:vpn.local_api_proxy_resp");
+
         let usage_report = ClientMsg::VpnUsageReport {
             node_id: "n1".into(),
             period_ms: 30_000,
@@ -13026,6 +13066,25 @@ mod fr130_wire_tests {
         assert!(matches!(
             serde_json::from_str::<ServerMsg>(&probe_json).unwrap(),
             ServerMsg::VpnGatewayProbe { timeout_ms: 5000, .. }
+        ));
+
+        let proxy_req = ServerMsg::VpnLocalApiProxyReq {
+            request_id: "proxy-req-1".into(),
+            method: "GET".into(),
+            path: "/api/local-vpn/status".into(),
+            query: Some("level=info".into()),
+            body: String::new(),
+        };
+        let proxy_req_json = serde_json::to_string(&proxy_req).unwrap();
+        assert!(proxy_req_json.contains(r#""t":"rc:vpn.local_api_proxy_req""#));
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(&proxy_req_json).unwrap(),
+            ServerMsg::VpnLocalApiProxyReq {
+                ref method,
+                ref path,
+                query: Some(ref q),
+                ..
+            } if method == "GET" && path == "/api/local-vpn/status" && q == "level=info"
         ));
     }
 

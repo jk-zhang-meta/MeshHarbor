@@ -448,8 +448,13 @@ impl TenantDao {
             .await
     }
 
-    pub async fn create(
+    /// Create a tenant, seed its managed roles, and add `owner_id` as an owner
+    /// member inside an existing transaction (preserves `TenantDao` as the single
+    /// writer boundary for the `tenants` table while supporting atomic account
+    /// provisioning).
+    pub async fn create_in_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         name: String,
         slug: String,
         owner_id: ObjectId,
@@ -457,8 +462,6 @@ impl TenantDao {
         let tenant_id = ObjectId::new();
         let now = now_ms_truncated();
         let settings_json = PgDaoHelpers::to_jsonb(&TenantSettings::default())?;
-
-        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
 
         let insert_tenant_sql = format!(
             "INSERT INTO tenants ({TENANT_COLUMNS}) \
@@ -474,7 +477,7 @@ impl TenantDao {
             .bind(owner_id)
             .bind(settings_json)
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(map_pg_err)?;
 
@@ -501,7 +504,7 @@ impl TenantDao {
                 .bind(def.is_mentionable)
                 .bind(def.is_hoisted)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(map_pg_err)?;
         }
@@ -519,12 +522,51 @@ impl TenantDao {
             .bind(owner_id)
             .bind(&owner_role_ids)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(map_pg_err)?;
 
-        tx.commit().await.map_err(map_pg_err)?;
         row_to_tenant(&tenant_row)
+    }
+
+    /// Ensure `owner_id` owns at least one active (non-deleted, non-archived)
+    /// personal tenant inside an existing transaction; membership in someone
+    /// else's organization does not satisfy this requirement.
+    pub async fn ensure_owned_active_tenant_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner_id: ObjectId,
+        fallback_name: String,
+        fallback_slug: String,
+    ) -> DaoResult<ObjectId> {
+        let existing: Option<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM tenants \
+             WHERE owner_id = $1 AND deleted_at IS NULL AND NOT is_archived \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_pg_err)?;
+        if let Some(tid) = existing {
+            return Ok(tid);
+        }
+        let created = self
+            .create_in_tx(tx, fallback_name, fallback_slug, owner_id)
+            .await?;
+        created.id.ok_or(DaoError::NotFound)
+    }
+
+    pub async fn create(
+        &self,
+        name: String,
+        slug: String,
+        owner_id: ObjectId,
+    ) -> DaoResult<Tenant> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let tenant = self.create_in_tx(&mut tx, name, slug, owner_id).await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(tenant)
     }
 
     pub async fn get_role_by_name(&self, tenant_id: ObjectId, name: &str) -> DaoResult<Role> {

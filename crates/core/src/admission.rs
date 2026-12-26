@@ -114,6 +114,16 @@ pub fn verdict(
     revision: u32,
     presented_revision: Option<u32>,
 ) -> Result<(), ApiError> {
+    // Explicit administrative suspension or rejection ALWAYS blocks access,
+    // even when optional new-signup approval (`policy.enabled`) is disabled.
+    if matches!(
+        state,
+        AccountApprovalState::Rejected | AccountApprovalState::Suspended
+    ) {
+        return Err(ApiError::Forbidden(format!(
+            "Account approval required: {state:?}"
+        )));
+    }
     let Some(owner) = owner_id(policy)? else {
         return Ok(());
     };
@@ -413,6 +423,25 @@ mod tests {
             )
             .is_ok()
         );
+        // Explicit administrative suspension/rejection must still deny login
+        // and session admission even when optional signup approval is disabled.
+        for state in [
+            AccountApprovalState::Suspended,
+            AccountApprovalState::Rejected,
+        ] {
+            assert!(
+                verdict(
+                    &AccountApprovalSettings::default(),
+                    ObjectId::new(),
+                    state,
+                    false,
+                    1,
+                    None
+                )
+                .is_err(),
+                "{state:?} must fail closed when policy.enabled is false"
+            );
+        }
     }
     #[test]
     fn account_approval_is_owner_only_and_fail_closed() {

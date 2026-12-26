@@ -195,9 +195,9 @@ function createHarness(invokeHandler, initialHash) {
   const tauriEvents = {};
   const eventTimeline = [];
   const navLinks = {};
-  const protectedByDefault = new Set(['devices', 'gpu', 'account', 'tunnels']);
+  const protectedByDefault = new Set(['devices', 'gpu', 'account']);
 
-  for (const v of ['overview', 'devices', 'gpu', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']) {
+  for (const v of ['overview', 'devices', 'gpu', 'account', 'recordings', 'settings', 'onboarding']) {
     const a = new FakeElement('a');
     a.dataset.view = v;
     if (protectedByDefault.has(v)) a.hidden = true;
@@ -256,10 +256,13 @@ function createHarness(invokeHandler, initialHash) {
     'st-config-dir', 'btn-goto-onboarding', 'btn-config-cleanup', 'btn-service-install',
     'btn-service-uninstall', 'btn-open-logs', 'btn-open-config', 'btn-log-refresh',
     'log-source', 'log-filter', 'log-follow', 'log-path', 'log-view', 'settings-result',
-    'tn-stale', 'tn-empty', 'tn-table', 'tn-body', 'tn-add', 'tn-form', 'tn-form-title',
-    'tn-node', 'tn-custom-node', 'tn-local', 'tn-remote', 'tn-transport', 'tn-id',
-    'tn-submit', 'tn-cancel', 'tn-form-error', 'tn-flows-card', 'tn-flows-body',
-    'account-devices', 'account-received', 'account-sent', 'account-error',
+    'account-received', 'account-sent', 'account-error', 'account-notice',
+    'acc-refresh-btn', 'acc-received-count', 'acc-received-empty', 'acc-received-list',
+    'acc-sent-count', 'acc-sent-empty', 'acc-sent-list', 'acc-share-form',
+    'acc-share-device', 'acc-share-recipient', 'acc-share-view', 'acc-share-control',
+    'acc-share-files', 'acc-share-duration', 'acc-share-submit', 'acc-share-form-msg',
+    'acc-inv-count', 'acc-inv-empty', 'acc-inv-list', 'acc-join-form',
+    'acc-join-code', 'acc-join-preview-btn', 'acc-join-preview-box', 'acc-join-msg',
     'wl-dev-enrolled', 'wl-dev-unenrolled', 'wl-dev-unenrolled-title', 'wl-dev-unenrolled-body',
     'wl-dev-name', 'wl-dev-server', 'wl-dev-offline',
     'wl-btn-next', 'wl-btn-back', 'wl-btn-skip', 'wl-btn-enroll', 'wl-btn-invite', 'wl-btn-net-enable',
@@ -280,9 +283,8 @@ function createHarness(invokeHandler, initialHash) {
   ensureId('sb-account-notice').hidden = true;
   ensureId('sb-account-error').hidden = true;
   ensureId('devices-invited-gate').appendChild(new FakeElement('p'));
-  ensureId('tn-node').options = [];
 
-  for (const v of ['overview', 'devices', 'gpu', 'account', 'tunnels', 'recordings', 'settings', 'onboarding', 'welcome']) {
+  for (const v of ['overview', 'devices', 'gpu', 'account', 'recordings', 'settings', 'onboarding', 'welcome']) {
     const sec = ensureId('view-' + v, 'section');
     sec.hidden = true;
   }
@@ -422,7 +424,6 @@ function createHarness(invokeHandler, initialHash) {
   load('gpu.js');
   load('onboarding.js');
   load('settings.js');
-  load('tunnels.js');
   load('account.js');
   load('welcome.js');
 
@@ -494,12 +495,13 @@ function makeSnapshot(overrides) {
 (async () => {
   // 0. Static checks: protected nav links hidden by default in index.html & zero token copy in onboarding/overview/settings/welcome.
   const indexHtml = fs.readFileSync(path.join(frontDir, 'index.html'), 'utf8');
-  for (const v of ['devices', 'gpu', 'account', 'tunnels']) {
+  for (const v of ['devices', 'gpu', 'account']) {
     assert.ok(
       new RegExp(`<a\\b[^>]*data-view="${v}"[^>]*\\bhidden\\b`).test(indexHtml),
       `index.html must mark nav link data-view="${v}" hidden by default`,
     );
   }
+  assert.ok(!indexHtml.includes('data-view="tunnels"'), 'index.html must not contain removed Routes nav link');
   assert.ok(!/Enroll it with a\s+token/i.test(indexHtml), 'index.html must not contain stale enrollment token copy');
   assert.ok(!/Need a new token/i.test(indexHtml), 'index.html must not contain stale token refresh copy');
 
@@ -582,18 +584,17 @@ function makeSnapshot(overrides) {
     const fetchIdx = h.eventTimeline.indexOf('invoke:cmd_account_state');
     assert.ok(listenIdx >= 0 && fetchIdx > listenIdx, 'must subscribe to meshharbor:auth-changed BEFORE initial cmd_account_state');
 
-    // State C populated across Devices, GPU, Settings, Tunnels, Overview, Sidebar!
+    // State C populated across Devices, GPU, Settings, Account, Overview, Sidebar!
     assert.equal(h.navLinks.devices.hidden, false);
     assert.equal(h.navLinks.gpu.hidden, false);
     assert.equal(h.navLinks.account.hidden, false);
-    assert.equal(h.navLinks.tunnels.hidden, false);
     assert.equal(h.byId.get('sb-account-label').textContent, 'alice@example.com');
     assert.equal(h.byId.get('conn-label').textContent, 'Connected');
     assert.equal(h.byId.get('ov-btn-open-web').hidden, false);
     assert.equal(h.byId.get('ov-exit-card').hidden, false);
     assert.equal(h.byId.get('ov-dns').hidden, false);
 
-    // Visit GPU, Settings, Tunnels, Account to populate their caches & DOM, then return to Devices.
+    // Visit GPU, Settings, Account to populate their caches & DOM, then return to Devices.
     h.win.MeshHarbor.navigate('gpu');
     await flush();
     assert.ok(collectText(h.byId.get('gpu-hosts')).includes('alice-gpu-box'));
@@ -604,13 +605,14 @@ function makeSnapshot(overrides) {
     h.win.MeshHarbor.settingsPendingRestart.add('overlay_enabled');
     assert.equal(h.byId.get('cfg-restart-bar').hidden, false);
 
+    // Navigating to removed #/tunnels gracefully falls back to overview.
     h.win.MeshHarbor.navigate('tunnels');
     await flush();
-    assert.equal(h.byId.get('tn-body').children.length, 1);
+    assert.equal(h.win.MeshHarbor.currentView(), 'overview');
 
     h.win.MeshHarbor.navigate('account');
     await flush();
-    h.byId.get('account-devices').click();
+    h.byId.get('account-sent').click();
     await flush();
     assert.equal(h.byId.get('account-error').hidden, false);
     assert.equal(h.byId.get('account-error').textContent, 'Couldn’t reach the server. Try again.',
@@ -638,7 +640,7 @@ function makeSnapshot(overrides) {
     // Verify immediate C -> A results!
     assert.equal(h.byId.get('sb-signout-modal').hidden, true);
     assert.equal(h.win.MeshHarbor.currentView(), 'overview', 'Logout from #/devices must immediately redirect to overview');
-    for (const v of ['devices', 'gpu', 'account', 'tunnels']) {
+    for (const v of ['devices', 'gpu', 'account']) {
       assert.equal(h.navLinks[v].hidden, true, `nav link ${v} must hide on logout`);
     }
     assert.equal(h.byId.get('conn-label').textContent, 'Not signed in', 'State A standby daemon must show Not signed in');
@@ -663,8 +665,8 @@ function makeSnapshot(overrides) {
     assert.equal(h.byId.get('st-rename-card').hidden, true, 'Settings rename card hidden when signed out');
     assert.equal(h.byId.get('st-cfg-card').hidden, true, 'Settings config card hidden when signed out');
     assert.equal(h.byId.get('enroll-result').hidden, true, 'Onboarding enroll-result hidden');
-    assert.equal(h.byId.get('tn-body').children.length, 0, 'Tunnels rows cleared');
-    assert.deepEqual(Array.from(h.routesEvents[h.routesEvents.length - 1] || []), [], 'Tunnels must dispatch empty routes on logout');
+    assert.equal(h.byId.get('acc-received-list').children.length, 0, 'Received shares cleared');
+    assert.equal(h.byId.get('acc-sent-list').children.length, 0, 'Sent shares cleared');
     assert.equal(h.byId.get('account-error').hidden, true, 'Account error cleared');
 
     // Monotonic revision guard: an older snapshot (revision 9 < 11) MUST be discarded!
@@ -693,7 +695,7 @@ function makeSnapshot(overrides) {
     await flush();
     assert.equal(h.win.MeshHarbor.isPersonalSignedIn(), true, 'A -> C must sign in');
     assert.equal(h.navLinks.devices.hidden, false);
-    assert.equal(h.navLinks.tunnels.hidden, false);
+    assert.equal(h.navLinks.account.hidden, false);
     assert.equal(h.byId.get('sb-account-label').textContent, 'bob@example.com');
     assert.equal(h.byId.get('conn-label').textContent, 'Connected');
   }
@@ -798,7 +800,7 @@ function makeSnapshot(overrides) {
     assert.equal(h.byId.get('conn-label').textContent, 'Guest connected');
     assert.equal(h.byId.get('ov-counts').hidden, true);
     assert.equal(h.byId.get('ov-invites-card').hidden, false, 'Invitations must survive D -> B logout');
-    for (const v of ['devices', 'gpu', 'account', 'tunnels']) {
+    for (const v of ['devices', 'gpu', 'account']) {
       assert.equal(h.navLinks[v].hidden, true);
     }
 

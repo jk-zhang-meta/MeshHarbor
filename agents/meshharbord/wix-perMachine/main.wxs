@@ -82,6 +82,7 @@
             SummaryCodepage='1252' />
 
         <Icon Id='MeshHarborProductIcon' SourceFile='agents\meshharbord\wix\meshharbor.ico' />
+        <Icon Id='MeshHarborDesktopIcon.exe' SourceFile='agents\meshharbord\wix\meshharbor.ico' />
         <Property Id='ARPPRODUCTICON' Value='MeshHarborProductIcon' />
 
         <MajorUpgrade
@@ -191,7 +192,17 @@
                             Name='meshharbor-desktop.exe'
                             DiskId='1'
                             KeyPath='yes'
-                            Source='target\release\meshharbor-desktop.exe' />
+                            Source='target\release\meshharbor-desktop.exe'>
+                            <Shortcut
+                                Id='AgentShortcut'
+                                Directory='ProgramMenuSubfolder'
+                                Name='MeshHarbor'
+                                Description='MeshHarbor — private mesh network + secure remote control'
+                                Advertise='yes'
+                                WorkingDirectory='APPLICATIONFOLDER'
+                                Icon='MeshHarborDesktopIcon.exe' />
+                        </File>
+                        <RemoveFolder Id='RemoveProgramMenuSubfolder' Directory='ProgramMenuSubfolder' On='uninstall' />
                         <RemoveFile Id='RemoveDesktopVersion' Name='meshharbor-desktop.exe.version' On='uninstall' />
                         <RemoveFile Id='RemoveDesktopOld' Name='meshharbor-desktop.exe.old' On='uninstall' />
                         <RemoveFile Id='RemoveDesktopNew' Name='meshharbor-desktop.exe.new' On='uninstall' />
@@ -304,17 +315,14 @@
                 </Directory>
             </Directory>
 
-            <!--
-              No Start Menu shortcut on the perMachine flavour. The
-              ProgramMenuFolder + ApplicationShortcut combo trips
-              ICE38 / ICE43 / ICE57 (per-user vs per-machine
-              ambiguity around the Start Menu folder semantics)
-              even with a HKLM KeyPath. Per-Machine deployments are
-              fleet / IT installs where operators reach the agent
-              via Get-Service or sc.exe rather than by clicking a
-              shortcut, so dropping it is a non-loss. The per-User
-              MSI continues to ship a shortcut.
-            -->
+            <!-- All-Users Start Menu shortcut folder (`ALLUSERS=1` / `perMachine`).
+                 The advertised shortcut lives directly under `DesktopExe`
+                 (`meshharbor_desktop_exe` KeyPath) so ICE38/ICE43/ICE57/ICE64
+                 stay 100% clean and every user gets the Start Menu icon after
+                 fresh install or auto-update. -->
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ProgramMenuSubfolder' Name='MeshHarbor' />
+            </Directory>
         </Directory>
 
         <Feature

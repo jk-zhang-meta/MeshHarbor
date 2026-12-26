@@ -673,6 +673,7 @@ export const useVpnStore = defineStore('vpn', () => {
       email: raw.email ?? null,
       group_ids: Array.isArray(raw.group_ids) ? [...raw.group_ids] : [],
       suspended: Boolean(lim?.suspended ?? raw.suspended),
+      allow_direct_exit: Boolean(raw.allow_direct_exit),
       expires_at_ms: lim?.expires_at_ms ?? raw.expires_at_ms ?? null,
       traffic_quota_bytes: lim?.traffic_quota_bytes ?? raw.traffic_quota_bytes ?? null,
       traffic_used_bytes: lim?.traffic_used_bytes ?? raw.traffic_used_bytes ?? 0,
@@ -680,6 +681,16 @@ export const useVpnStore = defineStore('vpn', () => {
       next_reset_at_ms: lim?.next_reset_at_ms ?? raw.next_reset_at_ms ?? null,
       speed_limit_mbps: lim?.speed_limit_mbps ?? raw.speed_limit_mbps ?? null,
       device_limit: lim?.device_limit ?? raw.device_limit ?? null,
+      max_concurrent_flows:
+        raw.configured_max_concurrent_flows !== undefined
+          ? raw.configured_max_concurrent_flows
+          : raw.max_concurrent_flows !== undefined
+            ? raw.max_concurrent_flows
+            : (lim?.max_concurrent_flows ?? null),
+      configured_max_concurrent_flows:
+        raw.configured_max_concurrent_flows !== undefined
+          ? raw.configured_max_concurrent_flows
+          : undefined,
       active_devices: lim?.active_devices ?? raw.active_devices ?? 0,
       sub_token_rev: raw.sub_token_rev ?? raw.revision ?? null,
       revision: raw.revision ?? raw.sub_token_rev ?? null,

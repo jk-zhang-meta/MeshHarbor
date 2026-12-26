@@ -772,6 +772,16 @@ pub struct HubInner {
         ),
     >,
 
+    /// Unified Smart Mesh VPN — callers parked on a `rc:vpn.local_api_proxy_resp`,
+    /// keyed by `request_id` and bound to the target `agent_id`.
+    vpn_local_api_waiters: DashMap<
+        String,
+        (
+            ObjectId,
+            oneshot::Sender<meshharbor_remote_control::models::VpnLocalApiProxyResponse>,
+        ),
+    >,
+
     /// Durable SSH — callers parked on a `rc:ssh.mgmt_resp` Web UI session
     /// management reply, keyed by `request_id`. Same-pod only.
     ssh_mgmt_waiters: DashMap<String, (ObjectId, oneshot::Sender<serde_json::Value>)>,
@@ -1056,6 +1066,7 @@ impl Hub {
                 exec_results_cache: DashMap::new(),
                 account_waiters: DashMap::new(),
                 vpn_probe_waiters: DashMap::new(),
+                vpn_local_api_waiters: DashMap::new(),
                 ssh_mgmt_waiters: DashMap::new(),
                 vpn_sync_tx: std::sync::OnceLock::new(),
                 session_slots: std::sync::OnceLock::new(),
@@ -2230,6 +2241,16 @@ impl Hub {
             .collect();
         for req_id in dead_probes {
             let _ = self.inner.vpn_probe_waiters.remove(&req_id);
+        }
+
+        let dead_local_api: Vec<String> = self
+            .inner
+            .vpn_local_api_waiters
+            .iter()
+            .filter_map(|e| (e.value().0 == agent_id).then(|| e.key().clone()))
+            .collect();
+        for req_id in dead_local_api {
+            let _ = self.inner.vpn_local_api_waiters.remove(&req_id);
         }
 
         let dead_ssh_mgmt: Vec<String> = self
@@ -5617,6 +5638,99 @@ impl Hub {
             Some((_, (_, tx))) => tx.send(answer).is_ok(),
             None => false,
         }
+    }
+
+    /// Maximum accepted proxied response body size from an agent (`2 MiB`).
+    pub const MAX_VPN_LOCAL_API_PROXY_RESP_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Unified Smart Mesh VPN — proxy one authenticated local panel HTTP API
+    /// request (`rc:vpn.local_api_proxy_req` → `rc:vpn.local_api_proxy_resp`)
+    /// to a VPN-capable device connected to this pod.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_vpn_local_api(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        method: String,
+        path: String,
+        query: Option<String>,
+        body: String,
+        timeout: std::time::Duration,
+    ) -> Result<meshharbor_remote_control::models::VpnLocalApiProxyResponse> {
+        {
+            let entry = self
+                .inner
+                .agents
+                .get(&agent_id)
+                .ok_or_else(|| Error::AgentOffline(agent_id.to_hex()))?;
+            if entry.tenant_id != tenant_id {
+                return Err(Error::AgentOffline(agent_id.to_hex()));
+            }
+            let Some(vpn) = entry.vpn_caps.as_ref() else {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            };
+            if !vpn.gateway && !vpn.client {
+                return Err(Error::ExecUnsupported(agent_id.to_hex()));
+            }
+        }
+        let request_id = ObjectId::new().to_hex();
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .vpn_local_api_waiters
+            .insert(request_id.clone(), (agent_id, tx));
+        struct Unpark<'a>(&'a Hub, String);
+        impl Drop for Unpark<'_> {
+            fn drop(&mut self) {
+                self.0.inner.vpn_local_api_waiters.remove(&self.1);
+            }
+        }
+        let _unpark = Unpark(self, request_id.clone());
+        self.send_to_agent(
+            agent_id,
+            ServerMsg::VpnLocalApiProxyReq {
+                request_id,
+                method,
+                path,
+                query,
+                body,
+            },
+        )?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(Error::AgentOffline(agent_id.to_hex())),
+            Err(_) => Err(Error::ExecTimeout(agent_id.to_hex())),
+        }
+    }
+
+    /// Deliver a `rc:vpn.local_api_proxy_resp` frame to the parked HTTP caller.
+    /// Rejects replies arriving from any agent other than the target `agent_id`
+    /// that owns `request_id`, and bounds response payloads to `<= 2 MiB`.
+    pub fn deliver_vpn_local_api_proxy_resp(
+        &self,
+        sender_agent_id: ObjectId,
+        mut resp: meshharbor_remote_control::models::VpnLocalApiProxyResponse,
+    ) -> bool {
+        let Some(existing) = self.inner.vpn_local_api_waiters.get(&resp.request_id) else {
+            return false;
+        };
+        if existing.value().0 != sender_agent_id {
+            return false;
+        }
+        drop(existing);
+        let Some((_, (expected_agent_id, tx))) =
+            self.inner.vpn_local_api_waiters.remove(&resp.request_id)
+        else {
+            return false;
+        };
+        if expected_agent_id != sender_agent_id {
+            return false;
+        }
+        if resp.body.len() > Self::MAX_VPN_LOCAL_API_PROXY_RESP_BYTES {
+            resp.status = 502;
+            resp.content_type = "application/json; charset=utf-8".to_string();
+            resp.body = r#"{"error":"device response exceeded 2 MiB limit"}"#.to_string();
+        }
+        tx.send(resp).is_ok()
     }
 
     /// Durable SSH — run a bounded correlated Web UI session management RPC
@@ -13699,5 +13813,123 @@ mod ice_zone_gate_tests {
         ));
         let resp = call.await.unwrap().unwrap();
         assert_eq!(resp["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn vpn_local_api_proxy_rpc_enforces_agent_binding_and_body_cap() {
+        use meshharbor_remote_control::models::{VpnCaps, VpnLocalApiProxyResponse};
+        use std::time::Duration;
+
+        let (audit, _ev) = AuditSink::channel_for_tests();
+        let hub = Hub::new(audit, None);
+        let tenant = ObjectId::new();
+        let owner = ObjectId::new();
+        let target_agent = ObjectId::new();
+        let impostor_agent = ObjectId::new();
+
+        let (_t_tx, _t_cancel, mut t_rx) =
+            hub.register_agent(target_agent, tenant, owner, OsKind::Linux, 1, false, false);
+        hub.set_agent_vpn_caps(
+            target_agent,
+            Some(VpnCaps {
+                protocol_version: 2,
+                client: true,
+                gateway: true,
+                ..Default::default()
+            }),
+        );
+        let (_i_tx, _i_cancel, _i_rx) =
+            hub.register_agent(impostor_agent, tenant, owner, OsKind::Linux, 1, false, false);
+
+        // 1. Roundtrip succeeds and rejects cross-agent spoofing on the same request_id!
+        let hub_bg = hub.clone();
+        let call = tokio::spawn(async move {
+            hub_bg
+                .proxy_vpn_local_api(
+                    target_agent,
+                    tenant,
+                    "GET".into(),
+                    "/api/local-vpn/status".into(),
+                    Some("full=1".into()),
+                    String::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        let req_id = match t_rx.recv().await {
+            Some(ServerMsg::VpnLocalApiProxyReq {
+                request_id,
+                method,
+                path,
+                query,
+                body,
+            }) => {
+                assert_eq!(method, "GET");
+                assert_eq!(path, "/api/local-vpn/status");
+                assert_eq!(query.as_deref(), Some("full=1"));
+                assert!(body.is_empty());
+                request_id
+            }
+            other => panic!("expected VpnLocalApiProxyReq, got {other:?}"),
+        };
+
+        // Impostor agent attempting to answer another agent's request_id MUST be rejected!
+        assert!(!hub.deliver_vpn_local_api_proxy_resp(
+            impostor_agent,
+            VpnLocalApiProxyResponse {
+                request_id: req_id.clone(),
+                status: 200,
+                content_type: "application/json".into(),
+                body: r#"{"spoofed":true}"#.into(),
+            },
+        ));
+
+        // Legitimate target agent reply succeeds.
+        assert!(hub.deliver_vpn_local_api_proxy_resp(
+            target_agent,
+            VpnLocalApiProxyResponse {
+                request_id: req_id.clone(),
+                status: 200,
+                content_type: "application/json; charset=utf-8".into(),
+                body: r#"{"running":true}"#.into(),
+            },
+        ));
+        let resp = call.await.unwrap().unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, r#"{"running":true}"#);
+
+        // 2. Oversized >2 MiB response is clamped fail-closed to 502!
+        let hub_bg2 = hub.clone();
+        let call2 = tokio::spawn(async move {
+            hub_bg2
+                .proxy_vpn_local_api(
+                    target_agent,
+                    tenant,
+                    "GET".into(),
+                    "/api/local-vpn/logs".into(),
+                    None,
+                    String::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let req_id2 = match t_rx.recv().await {
+            Some(ServerMsg::VpnLocalApiProxyReq { request_id, .. }) => request_id,
+            other => panic!("expected VpnLocalApiProxyReq, got {other:?}"),
+        };
+        let huge = "x".repeat(Hub::MAX_VPN_LOCAL_API_PROXY_RESP_BYTES + 1);
+        assert!(hub.deliver_vpn_local_api_proxy_resp(
+            target_agent,
+            VpnLocalApiProxyResponse {
+                request_id: req_id2,
+                status: 200,
+                content_type: "application/json".into(),
+                body: huge,
+            },
+        ));
+        let resp2 = call2.await.unwrap().unwrap();
+        assert_eq!(resp2.status, 502);
+        assert!(resp2.body.contains("2 MiB"));
     }
 }

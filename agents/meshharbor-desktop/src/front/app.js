@@ -9,8 +9,8 @@
  * exposed because tauri.conf.json has `withGlobalTauri: true`.
  *
  * Views are sections of index.html (`#view-<name>`), one visible at a
- * time. Routes are `#/overview`, `#/devices`, `#/gpu`, `#/account`,
- * `#/tunnels`, `#/recordings`, `#/settings`, `#/onboarding`, `#/welcome`;
+ * time. Routes are `#/overview`, `#/devices`, `#/gpu`, `#/vpn`, `#/account`,
+ * `#/recordings`, `#/settings`, `#/onboarding`, `#/welcome`;
  * tray.rs navigates by evaluating `location.hash`. FR-84 D6: the view the
  * app was LAUNCHED on (`--view=`, `--first-run`, a first run's Welcome)
  * comes from `cmd_launch_intent`, read once before the first route is
@@ -100,8 +100,8 @@ window.MeshHarbor = (function () {
 
   /* ── unified auth store + pollers ───────────────────────────────── */
 
-  const VIEWS = ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding', 'welcome'];
-  const PROTECTED_VIEWS = new Set(['devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings']);
+  const VIEWS = ['overview', 'devices', 'gpu', 'vpn', 'account', 'recordings', 'settings', 'onboarding', 'welcome'];
+  const PROTECTED_VIEWS = new Set(['devices', 'gpu', 'vpn', 'account', 'recordings']);
   const DEFAULT_SERVER_STORAGE_KEY = 'meshharbor-desktop:default-server-url';
   const GUI_ERROR_PREFIX = '__MH_GUI_ERR__:';
   const GUI_ERROR_I18N = {
@@ -1538,10 +1538,10 @@ window.MeshHarbor = (function () {
       idle: new Set(['overview', 'settings']),
       guest: new Set(['overview', 'onboarding', 'settings']),
       reauthRequired: new Set(['overview', 'settings']),
-      signedIn: new Set(['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']),
+      signedIn: new Set(['overview', 'devices', 'gpu', 'vpn', 'account', 'recordings', 'settings', 'onboarding']),
     };
     const allowed = visibleByMode[mode] || visibleByMode.idle;
-    for (const v of ['overview', 'devices', 'gpu', 'vpn', 'account', 'tunnels', 'recordings', 'settings', 'onboarding']) {
+    for (const v of ['overview', 'devices', 'gpu', 'vpn', 'account', 'recordings', 'settings', 'onboarding']) {
       const link = document.querySelector('#nav a[data-view="' + v + '"]');
       if (link) link.hidden = !allowed.has(v);
     }

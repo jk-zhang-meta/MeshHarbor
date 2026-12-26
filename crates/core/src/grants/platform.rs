@@ -52,6 +52,61 @@ pub fn is_trusted_workspace_for(core: &Core, actor: ObjectId) -> bool {
         && matches!(domain::administrator(core, actor), Ok(Some(_)))
 }
 
+/// Strict trusted-workspace Super-Admin authorization gate.
+///
+/// Returns `Some(home_tenant_id)` ONLY when ALL four invariants hold:
+/// 1. The request carries a live trusted-workspace proof (`is_trusted_workspace_for`),
+/// 2. `operator(core, actor, None).await` succeeds,
+/// 3. A configured management home tenant exists (`domain::administrator(core, actor)`),
+/// 4. Live management authority holds on that home tenant (`require_manage(core, home, actor)`).
+///
+/// Direct `:443` sessions, legacy paired-only browser sessions, Desktop sessions,
+/// and deployments without a configured management domain all fail closed to `None`.
+pub async fn trusted_superadmin_home(core: &Core, actor: ObjectId) -> Option<ObjectId> {
+    if !is_trusted_workspace_for(core, actor) {
+        return None;
+    }
+    if !operator(core, actor, None).await {
+        return None;
+    }
+    let home = domain::administrator(core, actor).ok().flatten()?;
+    require_manage(core, home, actor).await.ok()?;
+    Some(home)
+}
+
+/// Revalidate a previously verified trusted-workspace Super-Admin identity on a
+/// background delivery task (such as agent-report GPU WebSocket fan-out) where
+/// the original HTTP/WS task-local `BrowserProof` is not in scope.
+///
+/// Checks live proxy-secret presence, live configured super-admin binding, and
+/// live active (non-deleted, non-archived) home tenant ownership in PostgreSQL.
+pub async fn revalidate_trusted_superadmin(core: &Core, actor: ObjectId) -> bool {
+    if core
+        .settings
+        .auth
+        .active_trusted_platform_proxy_secret()
+        .is_none()
+    {
+        return false;
+    }
+    let Ok(Some(home)) = domain::administrator(core, actor) else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(\
+            SELECT 1 FROM tenants t \
+            JOIN users u ON u.id = t.owner_id AND u.deleted_at IS NULL \
+            WHERE t.id = $1 AND t.owner_id = $2 \
+              AND t.deleted_at IS NULL AND NOT t.is_archived\
+        )",
+    )
+    .bind(home)
+    .bind(actor)
+    .fetch_one(core.db.pool())
+    .await
+    .unwrap_or(false)
+}
+
 async fn manager(
     core: &Core,
     home: ObjectId,

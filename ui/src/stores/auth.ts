@@ -55,6 +55,14 @@ export const useAuthStore = defineStore('auth', () => {
   const signedIn = ref(looksSignedIn())
   const isAuthenticated = computed(() => signedIn.value)
   const isPlatformAdmin = computed(() => Boolean(user.value?.is_platform_admin))
+  /** True ONLY inside the PersonalWeb Super-Admin trusted workspace (`:57006`).
+   *  Direct `:443` browser access and Desktop are ALWAYS strictly personal account mode. */
+  const isSuperAdminWorkspace = computed(
+    () =>
+      platform.platformActive.value &&
+      isPlatformAdmin.value &&
+      platform.platformAccess.value?.trusted_workspace === true,
+  )
 
   async function login(email: string, password: string) {
     loading.value = true
@@ -262,6 +270,7 @@ export const useAuthStore = defineStore('auth', () => {
     error,
     isAuthenticated,
     isPlatformAdmin,
+    isSuperAdminWorkspace,
     platformAccess: platform.platformAccess,
     platformActive: platform.platformActive,
     leavingPlatform: platform.leavingPlatform,

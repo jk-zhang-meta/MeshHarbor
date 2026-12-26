@@ -473,6 +473,30 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 }
                 None
             }
+            ClientMsg::VpnLocalApiProxyResp {
+                request_id,
+                status,
+                content_type,
+                body,
+            } => {
+                let delivered = state.fleet.rc_hub.deliver_vpn_local_api_proxy_resp(
+                    ctx.agent_id,
+                    meshharbor_remote_control::models::VpnLocalApiProxyResponse {
+                        request_id: request_id.clone(),
+                        status,
+                        content_type,
+                        body,
+                    },
+                );
+                if !delivered {
+                    debug!(
+                        agent_id = %ctx.agent_id,
+                        %request_id,
+                        "vpn: local API proxy response arrived with no awaiting caller or agent mismatch"
+                    );
+                }
+                None
+            }
             ClientMsg::SshMgmtResponse {
                 request_id,
                 payload,

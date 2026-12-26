@@ -153,6 +153,20 @@
               <v-btn
                 size="small"
                 variant="tonal"
+                color="primary"
+                class="ml-1"
+                prepend-icon="mdi-shield-lock-outline"
+                :data-testid="'vpn-device-' + device.id"
+                :to="nativeDesktop ? undefined : { name: 'device-vpn', params: { tenantId: device.tenant_id, agentId: device.id } }"
+                :href="nativeDesktop ? vpnPanelUrl(device) : undefined"
+                :target="nativeDesktop ? '_blank' : undefined"
+                :rel="nativeDesktop ? 'noopener noreferrer' : undefined"
+              >
+                {{ $t('mh.devMenu.vpnPanel') }}
+              </v-btn>
+              <v-btn
+                size="small"
+                variant="tonal"
                 class="ml-1"
                 :data-testid="'share-device-' + device.id"
                 :to="{ path: '/device-shares', query: { ...(nativeDesktop ? { desktop: '1' } : {}), direction: 'sent', share_device: device.id } }"
@@ -311,6 +325,9 @@ const buckets = [
 const base = appOrigin(window.location.origin).replace(/\/$/, '')
 function remoteUrl(device: OwnedDevice) {
   return `${base}/tenant/${encodeURIComponent(device.tenant_id)}/agent/${encodeURIComponent(device.id)}/remote`
+}
+function vpnPanelUrl(device: OwnedDevice) {
+  return `${base}/tenant/${encodeURIComponent(device.tenant_id)}/devices/${encodeURIComponent(device.id)}/vpn?embed=1`
 }
 let generation = 0
 let alive = true

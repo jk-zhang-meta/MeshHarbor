@@ -8065,15 +8065,10 @@ pub async fn cmd_open_shared_remote(
     .map_err(|e| gui_text_err("open_shared_remote", &e))
 }
 
-/// Fetch cross-tenant device shares received by the signed-in user from the
-/// primary enrollment server (`GET /api/device-shares?direction=received`).
-/// Paginates through up to 20 pages (`per_page=100`) and gracefully returns an
-/// empty page when sign-out is in progress, the auth epoch changes, or the
-/// server has device sharing disabled (403/404/503) so the Devices view never
-/// breaks.
-#[tauri::command]
-pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
-    const SURFACE: &str = "received_device_shares";
+async fn fetch_device_shares_by_direction(
+    direction: &str,
+    surface: &str,
+) -> Result<serde_json::Value, String> {
     const PER_PAGE: usize = 100;
     const MAX_PAGES: usize = 20;
     if is_sign_out_in_progress() {
@@ -8082,15 +8077,15 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
     let epoch_before = current_auth_epoch();
     ensure_personal_web_access_live()
         .await
-        .map_err(|e| gui_text_err(SURFACE, &e))?;
+        .map_err(|e| gui_text_err(surface, &e))?;
     let server = server_origin()
         .await
-        .map_err(|e| gui_text_err(SURFACE, &e))?;
+        .map_err(|e| gui_text_err(surface, &e))?;
     let client = meshharbor_node_core::http_client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+        .map_err(|e| gui_text_err(surface, &e.to_string()))?;
 
     let mut all_items: Vec<serde_json::Value> = Vec::new();
     let mut total: u64 = 0;
@@ -8100,9 +8095,9 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
             return Ok(serde_json::json!({ "items": [], "total": 0 }));
         }
         let mut url = vpn_endpoint_url(&server, "/api/device-shares")
-            .map_err(|e| gui_text_err(SURFACE, &e))?;
+            .map_err(|e| gui_text_err(surface, &e))?;
         url.query_pairs_mut()
-            .append_pair("direction", "received")
+            .append_pair("direction", direction)
             .append_pair("page", &page.to_string())
             .append_pair("per_page", &PER_PAGE.to_string());
 
@@ -8113,13 +8108,13 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
             }
             let token = vpn_user_access_token(&server, attempt > 0)
                 .await
-                .map_err(|e| gui_text_err(SURFACE, &e))?;
+                .map_err(|e| gui_text_err(surface, &e))?;
             let resp = client
                 .get(url.clone())
                 .bearer_auth(&token)
                 .send()
                 .await
-                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+                .map_err(|e| gui_text_err(surface, &e.to_string()))?;
             let status = resp.status();
             if status.as_u16() == 401 && attempt == 0 {
                 continue;
@@ -8135,7 +8130,7 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         format!(
-                            "Received device shares request failed (HTTP {})",
+                            "Device shares ({direction}) request failed (HTTP {})",
                             status.as_u16()
                         )
                     });
@@ -8147,12 +8142,12 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
             let val = resp
                 .json::<serde_json::Value>()
                 .await
-                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+                .map_err(|e| gui_text_err(surface, &e.to_string()))?;
             page_val = Some(val);
             break;
         }
         let Some(val) = page_val else {
-            return Err(gui_text_err(SURFACE, "Authentication failed"));
+            return Err(gui_text_err(surface, "Authentication failed"));
         };
         if let Some(t) = val.get("total").and_then(|v| v.as_u64()) {
             total = t;
@@ -8178,6 +8173,309 @@ pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
         total = all_items.len() as u64;
     }
     Ok(serde_json::json!({ "items": all_items, "total": total }))
+}
+
+/// Fetch cross-tenant device shares received by the signed-in user from the
+/// primary enrollment server (`GET /api/device-shares?direction=received`).
+#[tauri::command]
+pub async fn cmd_received_device_shares() -> Result<serde_json::Value, String> {
+    fetch_device_shares_by_direction("received", "received_device_shares").await
+}
+
+/// Fetch device shares sent by the signed-in user (`GET /api/device-shares?direction=sent`).
+#[tauri::command]
+pub async fn cmd_sent_device_shares() -> Result<serde_json::Value, String> {
+    fetch_device_shares_by_direction("sent", "sent_device_shares").await
+}
+
+/// Fetch devices owned by the signed-in account (`GET /api/account/devices`) for
+/// the native Desktop Sharing & Invitations form (never exposes bearer tokens over IPC).
+/// Paginates through up to 20 pages (`per_page=100`) so accounts with > 100 devices
+/// see their complete inventory.
+#[tauri::command]
+pub async fn cmd_owned_account_devices() -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "owned_account_devices";
+    const PER_PAGE: usize = 100;
+    const MAX_PAGES: usize = 50;
+    if is_sign_out_in_progress() {
+        return Ok(serde_json::json!({ "items": [], "total": 0 }));
+    }
+    let epoch_before = current_auth_epoch();
+    ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+
+    let mut all_items: Vec<serde_json::Value> = Vec::new();
+    let mut total: u64 = 0;
+
+    for page in 1..=MAX_PAGES {
+        if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+            return Ok(serde_json::json!({ "items": [], "total": 0 }));
+        }
+        let mut url = vpn_endpoint_url(&server, "/api/account/devices")
+            .map_err(|e| gui_text_err(SURFACE, &e))?;
+        url.query_pairs_mut()
+            .append_pair("page", &page.to_string())
+            .append_pair("per_page", &PER_PAGE.to_string());
+
+        let mut page_val: Option<serde_json::Value> = None;
+        for attempt in 0..2 {
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            let token = vpn_user_access_token(&server, attempt > 0)
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e))?;
+            let resp = client
+                .get(url.clone())
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+            let status = resp.status();
+            if status.as_u16() == 401 && attempt == 0 {
+                continue;
+            }
+            if matches!(status.as_u16(), 403 | 404 | 503) {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            if !status.is_success() {
+                return Err(gui_text_err(
+                    SURFACE,
+                    &format!("Owned devices request failed (HTTP {})", status.as_u16()),
+                ));
+            }
+            if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+                return Ok(serde_json::json!({ "items": [], "total": 0 }));
+            }
+            let val = resp
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+            page_val = Some(val);
+            break;
+        }
+        let Some(val) = page_val else {
+            return Err(gui_text_err(SURFACE, "Authentication failed"));
+        };
+        if let Some(t) = val.get("total").and_then(|v| v.as_u64()) {
+            total = t;
+        }
+        let count = if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+            let n = arr.len();
+            all_items.extend(arr.iter().cloned());
+            n
+        } else {
+            0
+        };
+        if count < PER_PAGE || (total > 0 && all_items.len() as u64 >= total) {
+            break;
+        }
+    }
+    let effective_total = total.max(all_items.len() as u64);
+    let truncated = effective_total > all_items.len() as u64;
+    Ok(serde_json::json!({
+        "items": all_items,
+        "total": effective_total,
+        "truncated": truncated,
+    }))
+}
+
+/// Create a single-device share grant (`POST /api/device-shares`) natively from
+/// the Desktop Sharing & Invitations view.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_create_device_share(
+    device_id: String,
+    recipient: String,
+    desktop_view: bool,
+    desktop_control: bool,
+    files: bool,
+    expires_in_secs: Option<u64>,
+    permanent: bool,
+) -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "create_device_share";
+    if is_sign_out_in_progress() {
+        return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+    }
+    let epoch_before = current_auth_epoch();
+    ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+
+    let did = validate_vpn_oid(&device_id, "device_id")?;
+    let recip = recipient.trim();
+    if recip.is_empty() || recip.len() > 320 {
+        return Err(gui_err(
+            crate::error_map::CODE_INVALID_INPUT,
+            SURFACE,
+            false,
+            Some("Enter a recipient email address or username"),
+        ));
+    }
+    if !desktop_view && !desktop_control && !files {
+        return Err(gui_err(
+            crate::error_map::CODE_INVALID_INPUT,
+            SURFACE,
+            false,
+            Some("Select at least one permission to share"),
+        ));
+    }
+    if !permanent && expires_in_secs.is_none_or(|s| s == 0) {
+        return Err(gui_err(
+            crate::error_map::CODE_INVALID_INPUT,
+            SURFACE,
+            false,
+            Some("Choose a valid share duration"),
+        ));
+    }
+
+    let mut payload = serde_json::json!({
+        "device_id": did,
+        "recipient": recip,
+        "permissions": {
+            "desktop_view": desktop_view || desktop_control,
+            "desktop_control": desktop_control,
+            "files_read": files,
+            "files_write": files,
+            "ssh": false
+        },
+        "permanent": permanent,
+    });
+    if !permanent
+        && let Some(secs) = expires_in_secs
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("expires_in_secs".to_string(), serde_json::json!(secs));
+    }
+
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+    let url = vpn_endpoint_url(&server, "/api/device-shares")
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+
+    for attempt in 0..2 {
+        if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+            return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+        }
+        let token = vpn_user_access_token(&server, attempt > 0)
+            .await
+            .map_err(|e| gui_text_err(SURFACE, &e))?;
+        let resp = client
+            .post(url.clone())
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 401 && attempt == 0 {
+            continue;
+        }
+        if !status.is_success() {
+            let err_val = resp.json::<serde_json::Value>().await.ok();
+            let msg = err_val
+                .as_ref()
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str())
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("Create device share failed (HTTP {})", status.as_u16())
+                });
+            return Err(msg);
+        }
+        let val = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+        return Ok(val);
+    }
+    Err(gui_text_err(SURFACE, "Authentication failed"))
+}
+
+/// Revoke an active device share grant (`POST /api/device-shares/{share_id}/revoke`).
+#[tauri::command]
+pub async fn cmd_revoke_device_share(
+    share_id: String,
+    expected_revision: u32,
+) -> Result<serde_json::Value, String> {
+    const SURFACE: &str = "revoke_device_share";
+    if is_sign_out_in_progress() {
+        return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+    }
+    let epoch_before = current_auth_epoch();
+    ensure_personal_web_access_live()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let sid = validate_vpn_oid(&share_id, "share_id")?;
+    let server = server_origin()
+        .await
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+    let client = meshharbor_node_core::http_client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+    let url = vpn_endpoint_url(&server, &format!("/api/device-shares/{sid}/revoke"))
+        .map_err(|e| gui_text_err(SURFACE, &e))?;
+
+    for attempt in 0..2 {
+        if is_sign_out_in_progress() || current_auth_epoch() != epoch_before {
+            return Err(gui_text_err(SURFACE, NOT_SIGNED_IN_PERSONAL_ERR));
+        }
+        let token = vpn_user_access_token(&server, attempt > 0)
+            .await
+            .map_err(|e| gui_text_err(SURFACE, &e))?;
+        let resp = client
+            .post(url.clone())
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "expected_revision": expected_revision }))
+            .send()
+            .await
+            .map_err(|e| gui_text_err(SURFACE, &e.to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 401 && attempt == 0 {
+            continue;
+        }
+        if !status.is_success() {
+            let err_val = resp.json::<serde_json::Value>().await.ok();
+            let msg = err_val
+                .as_ref()
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str())
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("Revoke device share failed (HTTP {})", status.as_u16())
+                });
+            return Err(msg);
+        }
+        let val = resp
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+        return Ok(val);
+    }
+    Err(gui_text_err(SURFACE, "Authentication failed"))
 }
 
 /// The `(server origin, tenant id)` of the enrollment `org` names, from
@@ -11874,115 +12172,6 @@ pub async fn cmd_vpn_device_exit_scope_save(
         reqwest::Method::PUT,
         &format!("/gateway/{aid}/exit-scope"),
         Some(&payload),
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — list all permanent overlay nodes with VPN roles & protocols.
-#[tauri::command]
-pub async fn cmd_vpn_admin_nodes() -> Result<serde_json::Value, String> {
-    vpn_api_request("vpn_admin_nodes", reqwest::Method::GET, "/admin/nodes", None).await
-}
-
-/// Smart Mesh VPN (Admin) — update a node's VPN role, region, host, protocols, and carrier capacity/quota.
-#[tauri::command]
-pub async fn cmd_vpn_admin_node_update(
-    node_id: String,
-    update: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let nid = validate_vpn_oid(&node_id, "node_id")?;
-    vpn_api_request(
-        "vpn_admin_node_update",
-        reqwest::Method::PUT,
-        &format!("/admin/nodes/{nid}"),
-        Some(&update),
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — calibrate or reset a node's current-period carrier traffic usage.
-#[tauri::command]
-pub async fn cmd_vpn_admin_node_calibrate_quota(
-    node_id: String,
-    used_bytes_billed: Option<u64>,
-    reset: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let nid = validate_vpn_oid(&node_id, "node_id")?;
-    let mut body = serde_json::Map::new();
-    if let Some(bytes) = used_bytes_billed {
-        body.insert("used_bytes_billed".to_string(), serde_json::json!(bytes));
-    }
-    if let Some(r) = reset {
-        body.insert("reset".to_string(), serde_json::json!(r));
-    }
-    let payload = serde_json::Value::Object(body);
-    vpn_api_request(
-        "vpn_admin_node_calibrate_quota",
-        reqwest::Method::POST,
-        &format!("/admin/nodes/{nid}/calibrate-quota"),
-        Some(&payload),
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — list dual-dimension per-account VPN grants.
-#[tauri::command]
-pub async fn cmd_vpn_admin_grants() -> Result<serde_json::Value, String> {
-    vpn_api_request("vpn_admin_grants", reqwest::Method::GET, "/admin/grants", None).await
-}
-
-/// Smart Mesh VPN (Admin) — update an account's allowed exits, entries, and direct-exit flag.
-#[tauri::command]
-pub async fn cmd_vpn_admin_grant_update(
-    user_id: String,
-    update: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let uid = validate_vpn_oid(&user_id, "user_id")?;
-    vpn_api_request(
-        "vpn_admin_grant_update",
-        reqwest::Method::PUT,
-        &format!("/admin/grants/{uid}"),
-        Some(&update),
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — reset an account's current billing-cycle traffic usage to zero.
-#[tauri::command]
-pub async fn cmd_vpn_admin_grant_reset_traffic(user_id: String) -> Result<serde_json::Value, String> {
-    let uid = validate_vpn_oid(&user_id, "user_id")?;
-    let empty = serde_json::json!({});
-    vpn_api_request(
-        "vpn_admin_grant_reset_traffic",
-        reqwest::Method::POST,
-        &format!("/admin/grants/{uid}/reset-traffic"),
-        Some(&empty),
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — list transit path policies.
-#[tauri::command]
-pub async fn cmd_vpn_admin_transit_list() -> Result<serde_json::Value, String> {
-    vpn_api_request(
-        "vpn_admin_transit_list",
-        reqwest::Method::GET,
-        "/admin/transit-policies",
-        None,
-    )
-    .await
-}
-
-/// Smart Mesh VPN (Admin) — create, update, or delete a transit path policy.
-#[tauri::command]
-pub async fn cmd_vpn_admin_transit_upsert(
-    policy: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    vpn_api_request(
-        "vpn_admin_transit_upsert",
-        reqwest::Method::PUT,
-        "/admin/transit-policies",
-        Some(&policy),
     )
     .await
 }

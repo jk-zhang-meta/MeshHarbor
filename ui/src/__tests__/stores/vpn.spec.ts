@@ -50,6 +50,7 @@ import {
   type VpnTopologyPayload,
 } from '@/api/vpn'
 import { useVpnStore } from '@/stores/vpn'
+import { useAuthStore } from '@/stores/auth'
 import VpnView from '@/views/vpn/VpnView.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
@@ -944,13 +945,35 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
 
   async function mountVpnView(
     initialTenantId: string,
-    opts: { stubAdminNodes?: boolean } = {},
+    opts: { stubAdminNodes?: boolean; superAdmin?: boolean } = {},
   ) {
     const pinia = createPinia()
     setActivePinia(pinia)
+    if (opts.superAdmin) {
+      const auth = useAuthStore()
+      auth.user = {
+        id: 'u-admin',
+        email: 'admin@example.test',
+        username: 'admin',
+        display_name: 'Admin',
+        is_platform_admin: true,
+      } as never
+      auth.platformActive = true
+      auth.platformAccess = {
+        eligible: true,
+        tenant_id: initialTenantId,
+        paired: true,
+        active: true,
+        expires_at: Math.floor(Date.now() / 1000) + 86_400,
+        trusted_workspace: true,
+      }
+    }
     const router = createRouter({
       history: createMemoryHistory(),
-      routes: [{ path: '/tenant/:tenantId/vpn', name: 'vpn', component: { template: '<div />' } }],
+      routes: [
+        { path: '/tenant/:tenantId/vpn', name: 'vpn', component: { template: '<div />' } },
+        { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
+      ],
     })
     await router.push(`/tenant/${initialTenantId}/vpn`)
     await router.isReady()
@@ -959,9 +982,10 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
         plugins: [pinia, vuetify, router],
         stubs: {
           VpnGatewayTab: true,
+          VpnDevicePanelsTab: true,
           ...(opts.stubAdminNodes === false ? {} : { VpnAdminNodesTab: true }),
           VpnAdminTransitTab: true,
-          VpnAdminGrantsTab: true,
+          VpnAdminMatrixTab: true,
         },
       },
     })
@@ -1402,41 +1426,32 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       return {}
     })
 
-    const { wrapper: w } = await mountVpnView(TENANT_A)
-    const store = useVpnStore()
+    const { wrapper: w } = await mountVpnView(TENANT_A, { superAdmin: true })
+    const auth = useAuthStore()
     const vm = w.vm as unknown as {
-      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
-      adminSubTab: 'nodes' | 'transit' | 'grants' | 'templates'
+      superAdminTab: 'matrix' | 'subscriptions' | 'policies' | 'devices'
+      saPoliciesSub: 'groups' | 'templates' | 'transit'
     }
 
-    // Admin sees 6th Admin tab
-    expect(w.find('[data-testid="vpn-tab-admin"]').exists()).toBe(true)
+    // PersonalWeb Super-Admin renders directly as the 4-tab Global VPN Super-Admin Console (ZERO personal tabs)
+    expect(w.find('[data-testid="vpn-superadmin-console"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-sa-tab-matrix"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-sa-tab-subscriptions"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-sa-tab-policies"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-sa-tab-devices"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-tab-home"]').exists()).toBe(false)
 
-    // Settings shows Router Gateways when manageableGateways is non-empty, still NO Admin or Templates
-    vm.activeTab = 'settings'
-    await flushPromises()
-    expect(w.find('[data-testid="vpn-settings-gateways-card"]').exists()).toBe(true)
-    expect(w.find('[data-testid="vpn-admin-panel"]').exists()).toBe(false)
-    expect(w.find('[data-testid="vpn-admin-template-editor"]').exists()).toBe(false)
-
-    // Admin tab exposes all 4 segmented sub-tabs including Templates YAML editor
-    vm.activeTab = 'admin'
-    await flushPromises()
-    expect(w.find('[data-testid="vpn-admin-panel"]').exists()).toBe(true)
-    expect(w.find('[data-testid="vpn-admin-subtab-nodes"]').text()).toContain('Nodes & Protocols')
-    expect(w.find('[data-testid="vpn-admin-subtab-transit"]').text()).toContain('Transit Policies')
-    expect(w.find('[data-testid="vpn-admin-subtab-grants"]').text()).toContain('Account Grants')
-    expect(w.find('[data-testid="vpn-admin-subtab-templates"]').text()).toContain('Templates')
-
-    vm.adminSubTab = 'templates'
+    vm.superAdminTab = 'policies'
+    vm.saPoliciesSub = 'templates'
     await flushPromises()
     expect(w.find('[data-testid="vpn-admin-templates-panel"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-admin-template-editor"]').exists()).toBe(true)
 
-    // Flipping isAdmin to false while on Admin tab MUST auto-reset activeTab back to 'home'
-    store.topology = { ...store.topology!, is_admin: false }
+    // Leaving trusted_workspace switches cleanly to Personal mode with ZERO Admin tab
+    auth.platformActive = false
     await flushPromises()
-    expect(vm.activeTab).toBe('home')
+    expect(w.find('[data-testid="vpn-superadmin-console"]').exists()).toBe(false)
+    expect(w.find('[data-testid="vpn-personal-console"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-tab-admin"]').exists()).toBe(false)
   })
 
@@ -1699,17 +1714,14 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(classBadge.text()).toBe('UDP')
     expect(classBadge.text()).not.toContain('realtime_udp')
 
-    // Admin sees zone-partitioned Entry Loads with `0 flows` and `6 flows` (never `99 flows`)
+    // Strict 8.0 role separation: in personal mode (`!isSuperAdminWorkspace`),
+    // even when `topology.is_admin === true`, Connections MUST NOT reveal admin-only
+    // Multi-Entry Load Balancing or internal entry nodes!
     store.topology = { ...store.topology!, is_admin: true }
     await flushPromises()
-    const entryStrip = w.find('[data-testid="vpn-connections-entry-loads"]')
-    expect(entryStrip.exists()).toBe(true)
-    expect(entryStrip.text()).toContain('po-idle-cn')
-    expect(entryStrip.text()).toContain('0 flows')
-    expect(entryStrip.text()).toContain('6 flows')
-    expect(entryStrip.text()).not.toContain('99 flows')
-    const zoneGroups = w.findAll('[data-testid="vpn-entry-zone-group"]').map((el) => el.attributes('data-zone'))
-    expect(zoneGroups).toEqual(['CN', 'JP'])
+    expect(w.find('[data-testid="vpn-connections-entry-loads"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('po-idle-cn')
+    expect(w.text()).not.toContain('po-active-cn')
   })
 
   it('clears adminTemplateDraft.raw_yaml on selectTemplateForEdit, tenant switch, and admin revocation, and purges cached admin state', async () => {
@@ -1770,17 +1782,18 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       return {}
     })
 
-    const { wrapper: w, router } = await mountVpnView(TENANT_A)
+    const { wrapper: w, router } = await mountVpnView(TENANT_A, { superAdmin: true })
+    const auth = useAuthStore()
     const store = useVpnStore()
     const vm = w.vm as unknown as {
-      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
-      adminSubTab: 'nodes' | 'transit' | 'grants' | 'templates'
+      superAdminTab: 'matrix' | 'subscriptions' | 'policies' | 'devices'
+      saPoliciesSub: 'groups' | 'templates' | 'transit'
       adminTemplateDraft: { id: string; name: string; description: string; raw_yaml: string }
     }
 
     expect(store.adminNodes).toHaveLength(1)
-    vm.activeTab = 'admin'
-    vm.adminSubTab = 'templates'
+    vm.superAdminTab = 'policies'
+    vm.saPoliciesSub = 'templates'
     await flushPromises()
 
     // Draft YAML for Template A (`xboard`)
@@ -1803,14 +1816,13 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(vm.adminTemplateDraft.id).toBe('xboard')
     expect(vm.adminTemplateDraft.raw_yaml).toBe('')
 
-    // Put YAML in draft, then revoke admin -> draft resets AND cached admin arrays clear!
+    // Put YAML in draft, then revoke super-admin workspace -> draft resets AND cached admin arrays clear!
     vm.adminTemplateDraft.raw_yaml = 'rules:\n  - MATCH,DIRECT\n'
     expect(store.adminNodes).toHaveLength(1)
-    store.topology = { ...store.topology!, is_admin: false }
+    auth.platformActive = false
     await flushPromises()
     expect(vm.adminTemplateDraft.raw_yaml).toBe('')
     expect(store.adminNodes).toEqual([])
-    expect(vm.activeTab).toBe('home')
 
     // Async role flip during loadAll() awaiting templates -> must skip fetchAdminData & keep admin state clear!
     let resolveTemplates!: (v: unknown) => void
@@ -2358,9 +2370,11 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     })
 
     const { wrapper: w } = await mountVpnView(TENANT_A, { stubAdminNodes: false })
+    const auth = useAuthStore()
     const vm = w.vm as unknown as {
-      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
-      adminSubTab: 'nodes' | 'transit' | 'grants' | 'templates'
+      activeTab: 'home' | 'proxies' | 'connections' | 'rules' | 'settings'
+      superAdminTab: 'matrix' | 'subscriptions' | 'policies' | 'devices'
+      saMatrixSub: 'matrix' | 'nodes'
     }
 
     // 1. Proxies shows subtle "Quota full" indicator ONLY for hard_exhausted exit (never healthy sg-01)
@@ -2380,9 +2394,19 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(allQuotaCards.every((c) => c.attributes('data-node-name') === '📍 jp-tokyo-01')).toBe(true)
     expect(w.find('[data-testid="vpn-admin-node-capacity-toggle-exit-jp"]').exists()).toBe(false)
 
-    // 2. Admin -> Nodes & Protocols uses compact Master-Detail Card Grid (ZERO inline inputs!) + Slide-Over Detail Drawer
-    vm.activeTab = 'admin'
-    vm.adminSubTab = 'nodes'
+    // 2. Super-Admin -> Matrix & Nodes -> Nodes & Protocols uses compact Master-Detail Card Grid + Slide-Over Detail Drawer
+    auth.user = { id: 'u-admin', email: 'a@b', username: 'admin', is_platform_admin: true } as never
+    auth.platformActive = true
+    auth.platformAccess = {
+      eligible: true,
+      tenant_id: TENANT_A,
+      paired: true,
+      active: true,
+      expires_at: Math.floor(Date.now() / 1000) + 86_400,
+      trusted_workspace: true,
+    }
+    vm.superAdminTab = 'matrix'
+    vm.saMatrixSub = 'nodes'
     await flushPromises()
 
     const nodeCard = w.find('[data-testid="vpn-admin-node-card-exit-jp"]')
@@ -2638,20 +2662,13 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     expect(w.text()).not.toContain('relay-us-west')
     expect(w.text()).not.toContain('relay-eu-fra')
 
-    // 5. Admins DO see Multi-Entry Load Balancing on Connections grouped cleanly across ALL zones (US client zone first, then alphabetical EU/JP, then OTHER — zero CN hardcoding!)
+    // 5. Strict 8.0 role separation: personal mode NEVER exposes Multi-Entry Load Balancing
+    // or internal entry node names even when `topology.is_admin === true`.
     store.topology = { ...store.topology!, is_admin: true }
     await flushPromises()
-    const entryPanel = w.find('[data-testid="vpn-connections-entry-loads"]')
-    expect(entryPanel.exists()).toBe(true)
-    const zones = w.findAll('[data-testid="vpn-entry-zone-group"]')
-    expect(zones.map((z) => z.attributes('data-zone'))).toEqual(['US', 'EU', 'JP', 'OTHER'])
-    expect(zones[0].text()).toContain('relay-us-west')
-    expect(zones[0].text()).toContain('Client Zone')
-    expect(zones[0].find('[data-testid="vpn-entry-zone-count"]').text()).toBe('1 / 1')
-    expect(zones[1].text()).toContain('relay-eu-fra')
-    expect(zones[2].text()).toContain('relay-jp-edge')
-    expect(zones[2].find('[data-testid="vpn-entry-zone-count"]').text()).toBe('0 / 1')
-    expect(zones[3].text()).toContain('relay-misc-01')
+    expect(w.find('[data-testid="vpn-connections-entry-loads"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('relay-us-west')
+    expect(w.text()).not.toContain('relay-eu-fra')
   })
 
   it('supports Clash Verge Rev v2.6.0 Proxies ergonomics: 3-way sort (name/latency/default), column layout switcher, basic/detail density, hide-unavailable filter, and per-group locate', async () => {
@@ -2992,15 +3009,16 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
     await flushPromises()
     expect(w.findAll('[data-testid="vpn-live-connection-row"]')).toHaveLength(1)
 
-    // 3. Admins DO see and search the full `po0-gz → tencent-sh` chain
+    // 3. Strict 8.0 role separation: even when `topology.is_admin === true`, personal mode
+    // MUST continue sanitizing internal relay chains (`po0-gz → tencent-sh`) and prevent search-oracle leaks!
     store.topology = { ...store.topology!, is_admin: true }
     vm.connectionSearch = 'tencent-sh'
     await flushPromises()
-    const adminRows = w.findAll('[data-testid="vpn-live-connection-row"]')
-    expect(adminRows).toHaveLength(2)
-    const adminChains = w.findAll('[data-testid="vpn-live-connection-chain"]').map((el) => el.text())
-    expect(adminChains[0]).toContain('po0-gz → tencent-sh')
-    expect(adminChains[1]).toBe('po0-gz → tencent-sh')
+    expect(w.findAll('[data-testid="vpn-live-connection-row"]')).toHaveLength(0)
+    vm.connectionSearch = ''
+    await flushPromises()
+    expect(w.text()).not.toContain('po0-gz')
+    expect(w.text()).not.toContain('tencent-sh')
   })
 
   it('merges concurrent probeGateway calls by target_id without clobbering sibling node results', async () => {
@@ -4082,10 +4100,10 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
       return {}
     })
 
-    const { wrapper: w } = await mountVpnView(TENANT_A, { stubAdminNodes: false })
-    const vm = w.vm as unknown as { activeTab: string; adminSubTab: string }
-    vm.activeTab = 'admin'
-    vm.adminSubTab = 'nodes'
+    const { wrapper: w } = await mountVpnView(TENANT_A, { stubAdminNodes: false, superAdmin: true })
+    const vm = w.vm as unknown as { superAdminTab: string; saMatrixSub: string }
+    vm.superAdminTab = 'matrix'
+    vm.saMatrixSub = 'nodes'
     await flushPromises()
 
     // 1. Default Card Grid view renders all 3 compact master cards with ZERO inline inputs!
@@ -6175,7 +6193,8 @@ describe('VpnView & VpnGatewayTab concurrency, tenant isolation, and lifecycle g
 
     const multiplierTexts = w.findAll('.vpn-multiplier-tag').map((el) => el.text().trim())
     expect(multiplierTexts).toContain('DataWave(HK) · 2.0x')
-    expect(multiplierTexts).toContain('Shenzhen Relay · 0.5x')
+    // Strict 8.0 role separation: personal mode hides internal entry multipliers even when topology.is_admin=true.
+    expect(multiplierTexts).not.toContain('Shenzhen Relay · 0.5x')
     expect(multiplierTexts.some((txt) => txt.includes('hk-raw-01'))).toBe(false)
     expect(multiplierTexts.some((txt) => txt.includes('sz-entry-raw'))).toBe(false)
 

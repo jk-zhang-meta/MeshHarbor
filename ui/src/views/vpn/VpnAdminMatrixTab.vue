@@ -6,6 +6,7 @@
     <div class="vpn-matrix-toolbar mb-4">
       <div class="d-flex align-center flex-wrap ga-2">
         <v-btn-toggle
+          v-if="visibleSections.length > 1"
           v-model="activeSection"
           mandatory
           density="compact"
@@ -14,17 +15,17 @@
           class="mh-segmented"
           data-testid="vpn-matrix-section-tabs"
         >
-          <v-btn value="matrix" size="small" data-testid="vpn-matrix-sub-grid">
+          <v-btn v-if="visibleSections.includes('matrix')" value="matrix" size="small" data-testid="vpn-matrix-sub-grid">
             {{ trOr('mh.vpn.matrix.tabGrid', '2D Matrix', '二维线路矩阵') }}
           </v-btn>
-          <v-btn value="nodes" size="small" data-testid="vpn-matrix-sub-nodes">
+          <v-btn v-if="visibleSections.includes('nodes')" value="nodes" size="small" data-testid="vpn-matrix-sub-nodes">
             {{ trOr('mh.vpn.matrix.tabNodes', 'Lines & Exits', '入口专线与落地') }}
           </v-btn>
-          <v-btn value="groups" size="small" data-testid="vpn-matrix-sub-groups">
+          <v-btn v-if="visibleSections.includes('groups')" value="groups" size="small" data-testid="vpn-matrix-sub-groups">
             {{ trOr('mh.vpn.matrix.tabGroups', 'Permission Groups', '权限分组') }}
             <span class="vpn-matrix-pill-count mh-tabular ml-1">{{ vpnStore.adminGroups.length }}</span>
           </v-btn>
-          <v-btn value="subscriptions" size="small" data-testid="vpn-matrix-sub-subscriptions">
+          <v-btn v-if="visibleSections.includes('subscriptions')" value="subscriptions" size="small" data-testid="vpn-matrix-sub-subscriptions">
             {{ trOr('mh.vpn.matrix.tabSubs', 'Subscriptions & Usage', '订阅与流量') }}
             <span class="vpn-matrix-pill-count mh-tabular ml-1">{{ mergedAccounts.length }}</span>
           </v-btn>
@@ -965,6 +966,22 @@
                 <div class="d-flex align-center flex-wrap ga-2">
                   <div class="d-flex align-center ga-1">
                     <span class="text-caption text-medium-emphasis">
+                      {{ trOr('mh.vpn.grants.allowDirect', 'Direct Exit', '允许直连落地') }}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      class="vpn-apple-switch"
+                      :class="{ 'vpn-apple-switch--on': subDraftFor(sub).allow_direct_exit }"
+                      :aria-checked="subDraftFor(sub).allow_direct_exit"
+                      :data-testid="`vpn-admin-sub-direct-${sub.user_id}`"
+                      @click="subDraftFor(sub).allow_direct_exit = !subDraftFor(sub).allow_direct_exit"
+                    >
+                      <span class="vpn-apple-switch-thumb" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div class="d-flex align-center ga-1">
+                    <span class="text-caption text-medium-emphasis">
                       {{ trOr('mh.vpn.grants.suspended', 'Suspend', '停用') }}
                     </span>
                     <button
@@ -979,6 +996,16 @@
                       <span class="vpn-apple-switch-thumb" aria-hidden="true" />
                     </button>
                   </div>
+                  <v-btn
+                    size="x-small"
+                    variant="outlined"
+                    prepend-icon="mdi-restart"
+                    :loading="vpnStore.resettingGrantUserId === sub.user_id"
+                    :data-testid="`vpn-admin-sub-reset-traffic-${sub.user_id}`"
+                    @click="resetSubTraffic(sub.user_id)"
+                  >
+                    {{ trOr('mh.vpn.grants.resetTraffic', 'Reset Traffic', '清零流量') }}
+                  </v-btn>
                   <v-btn
                     size="x-small"
                     variant="outlined"
@@ -1060,7 +1087,7 @@
                     :label="trOr('mh.vpn.grants.speedLimitMbps', 'Speed (Mbps)', '限速 (Mbps)')"
                   />
                 </v-col>
-                <v-col cols="6" sm="3">
+                <v-col cols="6" sm="2">
                   <v-text-field
                     v-model.number="subDraftFor(sub).device_limit"
                     type="number"
@@ -1071,7 +1098,21 @@
                     :label="trOr('mh.vpn.grants.deviceLimit', 'Device / IP Limit', '设备/IP 上限')"
                   />
                 </v-col>
-                <v-col cols="12" sm="3">
+                <v-col cols="6" sm="2">
+                  <v-text-field
+                    v-model="subDraftFor(sub).max_concurrent_flows"
+                    type="number"
+                    min="0"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    :placeholder="trOr('mh.vpn.grants.maxFlowsPlaceholder', '256 · 0=∞', '默认256 · 0不限')"
+                    :label="trOr('mh.vpn.grants.maxFlows', 'Max Flows', '最大并发流')"
+                    :data-testid="`vpn-admin-sub-max-flows-${sub.user_id}`"
+                    @update:model-value="subDraftFlowsTouched[sub.user_id] = true"
+                  />
+                </v-col>
+                <v-col cols="12" sm="2">
                   <v-text-field
                     v-model="subDraftFor(sub).expires_at_date"
                     type="date"
@@ -1177,17 +1218,31 @@ import {
 } from '@/api/vpn'
 import { useVpnStore } from '@/stores/vpn'
 
+type MatrixSubSection = 'matrix' | 'nodes' | 'groups' | 'subscriptions'
+
+const ALL_MATRIX_SECTIONS: readonly MatrixSubSection[] = ['matrix', 'nodes', 'groups', 'subscriptions']
+
 const props = withDefaults(
   defineProps<{
     tenantId: string
     nowMs?: number
+    initialSection?: MatrixSubSection
+    allowedSections?: readonly MatrixSubSection[]
+    focusUserId?: string | null
   }>(),
   {
     nowMs: undefined,
+    initialSection: undefined,
+    allowedSections: undefined,
+    focusUserId: null,
   },
 )
 
-type MatrixSubSection = 'matrix' | 'nodes' | 'groups' | 'subscriptions'
+const visibleSections = computed<readonly MatrixSubSection[]>(() =>
+  props.allowedSections && props.allowedSections.length > 0
+    ? props.allowedSections
+    : ALL_MATRIX_SECTIONS,
+)
 
 const ADMIN_SUB_FORMATS: readonly { key: VpnSubscriptionFormat; label: string }[] = [
   { key: 'clash', label: 'Clash' },
@@ -1200,7 +1255,22 @@ const ADMIN_SUB_FORMATS: readonly { key: VpnSubscriptionFormat; label: string }[
 const { t, te, locale } = useI18n()
 const vpnStore = useVpnStore()
 
-const activeSection = ref<MatrixSubSection>('matrix')
+const activeSection = ref<MatrixSubSection>(
+  props.initialSection && visibleSections.value.includes(props.initialSection)
+    ? props.initialSection
+    : visibleSections.value[0] ?? 'matrix',
+)
+
+watch(
+  () => [props.initialSection, visibleSections.value] as const,
+  ([init, allowed]) => {
+    if (init && allowed.includes(init)) {
+      activeSection.value = init
+    } else if (!allowed.includes(activeSection.value)) {
+      activeSection.value = allowed[0] ?? 'matrix'
+    }
+  },
+)
 const refreshing = ref(false)
 const matrixDirty = ref(false)
 const notice = ref<string | null>(null)
@@ -1259,10 +1329,12 @@ const groupDraft = reactive<{
 interface SubEditDraft {
   group_ids: string[]
   suspended: boolean
+  allow_direct_exit: boolean
   traffic_quota_gb: number | null
   traffic_reset_day: number
   speed_limit_mbps: number | null
   device_limit: number | null
+  max_concurrent_flows: number | string | null
   expires_at_date: string
 }
 
@@ -1270,6 +1342,7 @@ const subDrafts = reactive<Record<string, SubEditDraft>>({})
 const subDraftBaselines: Record<string, string> = {}
 const subDraftIsPlaceholder: Record<string, boolean> = {}
 const subDraftGroupsTouched: Record<string, boolean> = {}
+const subDraftFlowsTouched: Record<string, boolean> = {}
 const subSearch = ref('')
 const copiedAdminSubKey = ref<string | null>(null)
 let copyTimer: ReturnType<typeof setTimeout> | null = null
@@ -1665,9 +1738,29 @@ async function removeGroup(groupId: string) {
 }
 
 const mergedAccounts = computed<VpnSubscriptionRecord[]>(() => {
+  const grantsById = new Map(vpnStore.adminGrants.map((g) => [g.user_id, g]))
   const byId = new Map<string, VpnSubscriptionRecord>()
   for (const sub of vpnStore.adminSubscriptions) {
-    byId.set(sub.user_id, sub)
+    const g = grantsById.get(sub.user_id)
+    byId.set(sub.user_id, {
+      ...sub,
+      allow_direct_exit:
+        sub.allow_direct_exit !== undefined
+          ? Boolean(sub.allow_direct_exit)
+          : Boolean(g?.allow_direct_exit),
+      configured_max_concurrent_flows:
+        sub.configured_max_concurrent_flows !== undefined
+          ? sub.configured_max_concurrent_flows
+          : g
+            ? (g.max_concurrent_flows ?? null)
+            : undefined,
+      max_concurrent_flows:
+        sub.configured_max_concurrent_flows !== undefined
+          ? sub.configured_max_concurrent_flows
+          : g
+            ? (g.max_concurrent_flows ?? null)
+            : (sub.max_concurrent_flows ?? null),
+    })
   }
   for (const m of vpnStore.adminGrants) {
     if (!byId.has(m.user_id)) {
@@ -1678,12 +1771,15 @@ const mergedAccounts = computed<VpnSubscriptionRecord[]>(() => {
         email: m.email,
         group_ids: [],
         suspended: Boolean(m.suspended),
+        allow_direct_exit: Boolean(m.allow_direct_exit),
         expires_at_ms: m.expires_at_ms ?? null,
         traffic_quota_bytes: m.traffic_quota_bytes ?? null,
         traffic_used_bytes: m.traffic_used_bytes ?? 0,
         traffic_reset_day: m.traffic_reset_day ?? 1,
         speed_limit_mbps: m.speed_limit_mbps ?? null,
         device_limit: m.device_limit ?? null,
+        configured_max_concurrent_flows: m.max_concurrent_flows ?? null,
+        max_concurrent_flows: m.max_concurrent_flows ?? null,
         active_devices: m.active_devices ?? 0,
         sub_urls: {},
       })
@@ -1724,6 +1820,7 @@ function buildSubEditDraft(sub: VpnSubscriptionRecord): SubEditDraft {
   return {
     group_ids: [...(sub.group_ids ?? [])],
     suspended: Boolean(sub.suspended),
+    allow_direct_exit: Boolean(sub.allow_direct_exit),
     traffic_quota_gb:
       sub.traffic_quota_bytes && sub.traffic_quota_bytes > 0
         ? Math.round((sub.traffic_quota_bytes / BYTES_PER_GB) * 10) / 10
@@ -1731,6 +1828,13 @@ function buildSubEditDraft(sub: VpnSubscriptionRecord): SubEditDraft {
     traffic_reset_day: sub.traffic_reset_day || 1,
     speed_limit_mbps: sub.speed_limit_mbps ?? null,
     device_limit: sub.device_limit ?? null,
+    max_concurrent_flows: (() => {
+      const raw =
+        sub.configured_max_concurrent_flows !== undefined
+          ? sub.configured_max_concurrent_flows
+          : sub.max_concurrent_flows
+      return raw === 0 || (typeof raw === 'number' && raw > 0) ? raw : ''
+    })(),
     expires_at_date: msToDate(sub.expires_at_ms),
   }
 }
@@ -1762,9 +1866,18 @@ async function saveSub(sub: VpnSubscriptionRecord) {
   localError.value = null
   notice.value = null
   const quotaGb = Number(d.traffic_quota_gb)
+  const rawFlows = d.max_concurrent_flows
+  let maxFlows: number | null = null
+  if (rawFlows !== null && rawFlows !== undefined && String(rawFlows).trim() !== '') {
+    const parsedFlows = Number(rawFlows)
+    if (Number.isFinite(parsedFlows) && parsedFlows >= 0) {
+      maxFlows = Math.floor(parsedFlows)
+    }
+  }
   const req: SaveAdminSubscriptionRequest = {
     group_ids: [...d.group_ids],
     suspended: Boolean(d.suspended),
+    allow_direct_exit: Boolean(d.allow_direct_exit),
     expires_at_ms: dateToMs(d.expires_at_date),
     traffic_quota_bytes:
       d.traffic_quota_gb != null && Number.isFinite(quotaGb) && quotaGb > 0
@@ -1775,14 +1888,32 @@ async function saveSub(sub: VpnSubscriptionRecord) {
       d.speed_limit_mbps && d.speed_limit_mbps > 0 ? Math.floor(d.speed_limit_mbps) : null,
     device_limit: d.device_limit && d.device_limit > 0 ? Math.floor(d.device_limit) : null,
   }
+  // Preserve explicit `0` (unlimited) and avoid wiping an unknown server-stored
+  // limit when saving unrelated subscription fields unless configured or edited.
+  if (subDraftFlowsTouched[sub.user_id] || sub.configured_max_concurrent_flows !== undefined) {
+    req.max_concurrent_flows = maxFlows
+  }
   try {
     const saved = await vpnStore.saveAdminSubscription(props.tenantId, sub.user_id, req)
     delete subDrafts[sub.user_id]
     delete subDraftBaselines[sub.user_id]
     delete subDraftIsPlaceholder[sub.user_id]
     delete subDraftGroupsTouched[sub.user_id]
+    delete subDraftFlowsTouched[sub.user_id]
     subDraftFor(saved)
     notice.value = trOr('mh.vpn.matrix.subSaved', 'Subscription updated.', '订阅配置已更新。')
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function resetSubTraffic(userId: string) {
+  localError.value = null
+  notice.value = null
+  try {
+    await vpnStore.resetAdminGrantTraffic(props.tenantId, userId)
+    await vpnStore.fetchAdminSubscriptions(props.tenantId)
+    notice.value = trOr('mh.vpn.grants.trafficResetDone', 'Monthly traffic usage reset to zero.', '本月流量已清零。')
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err)
   }
@@ -1865,6 +1996,16 @@ watch(
       }
     }
   },
+)
+
+watch(
+  () => props.focusUserId,
+  (uid) => {
+    if (uid && uid.trim()) {
+      subSearch.value = uid.trim()
+    }
+  },
+  { immediate: true },
 )
 
 onMounted(() => {

@@ -210,6 +210,20 @@ impl UserDao {
         rows.iter().map(row_to_user).collect()
     }
 
+    /// List all non-deleted users on the platform (for flat super-admin Accounts console).
+    pub async fn list_all_active(&self) -> DaoResult<Vec<User>> {
+        let sql = format!(
+            "SELECT {USER_COLUMNS} FROM users \
+             WHERE deleted_at IS NULL \
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_user).collect()
+    }
+
     /// List all active (non-deleted, approved/non-suspended) users on the platform.
     /// Used by platform-admin cross-tenant VPN grant selection so admins can grant
     /// hub VPN access directly to isolated-tenant accounts.
@@ -236,7 +250,11 @@ impl UserDao {
         rows.iter().map(row_to_user).collect()
     }
 
-    async fn insert_user(&self, user: &User) -> DaoResult<User> {
+    async fn insert_user_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user: &User,
+    ) -> DaoResult<User> {
         let id = user.id.unwrap_or_else(ObjectId::new);
         let email_identity = email_identity_canonical(&user.email);
         let status_json = PgDaoHelpers::to_jsonb(&user.status)?;
@@ -288,11 +306,66 @@ impl UserDao {
             .bind(user.created_at)
             .bind(user.updated_at)
             .bind(user.deleted_at)
-            .fetch_one(self.db.pool())
+            .fetch_one(&mut **tx)
             .await
             .map_err(map_pg_err)?;
 
         row_to_user(&row)
+    }
+
+    async fn insert_user(&self, user: &User) -> DaoResult<User> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let created = self.insert_user_in_tx(&mut tx, user).await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(created)
+    }
+
+    /// Create an operator-approved password account inside an existing transaction.
+    ///
+    /// Leaves `is_verified = false` so mailbox ownership is still proved via the
+    /// standard activation flow rather than trusted from an admin-entered string.
+    pub async fn create_approved_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        email: String,
+        username: String,
+        display_name: String,
+        password_hash: String,
+        reviewer: ObjectId,
+    ) -> DaoResult<User> {
+        let now = now_ms_truncated();
+        let user = User {
+            id: Some(ObjectId::new()),
+            security_rev: Some(1_i64),
+            email,
+            unverified_email: None,
+            username,
+            display_name,
+            avatar: None,
+            bio: None,
+            password_hash: Some(password_hash),
+            status: UserStatusInfo::default(),
+            presence: Presence::Offline,
+            locale: "en-US".to_string(),
+            timezone: "UTC".to_string(),
+            is_verified: false,
+            account_approval: AccountApproval {
+                state: AccountApprovalState::Approved,
+                reviewed_by: Some(reviewer),
+                reviewed_at: Some(now),
+                revision: 1,
+            },
+            is_mfa_enabled: false,
+            last_active_at: None,
+            oauth_providers: Vec::new(),
+            notification_preferences: NotificationPrefs::default(),
+            tutorial: TutorialState::default(),
+            signup_attribution: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        self.insert_user_in_tx(tx, &user).await
     }
 
     /// Create a password account.
@@ -376,6 +449,40 @@ impl UserDao {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn set_password_hash(
+        &self,
+        user_id: ObjectId,
+        password_hash: String,
+    ) -> DaoResult<bool> {
+        let now = now_ms_truncated();
+        // Atomically bump BOTH `security_rev` (native/delegated sessions) AND
+        // `account_approval.revision` (browser access & refresh JWTs) while
+        // preserving the existing `account_approval.state` and reviewer metadata.
+        let sql = format!(
+            "UPDATE users \
+             SET password_hash = $1, \
+                 security_rev = {SECURITY_REV_BUMP_EXPR}, \
+                 account_approval = jsonb_set(\
+                     COALESCE(account_approval, '{{\"state\":\"legacy_unreviewed\",\"revision\":0}}'::jsonb),\
+                     '{{revision}}',\
+                     to_jsonb(COALESCE((account_approval->>'revision')::bigint, 0) + 1),\
+                     true\
+                 ), \
+                 updated_at = $2 \
+             WHERE id = $3 \
+               AND deleted_at IS NULL \
+               AND COALESCE((account_approval->>'revision')::bigint, 0) < 4294967295"
+        );
+        let res = sqlx::query(&sql)
+            .bind(password_hash)
+            .bind(now)
+            .bind(user_id)
+            .execute(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn soft_delete(&self, user_id: ObjectId) -> DaoResult<bool> {
         let now = now_ms_truncated();
         let sql = format!(
@@ -394,9 +501,10 @@ impl UserDao {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Compare-and-set an explicit owner's review; legacy missing revisions are zero.
-    pub async fn review_account_approval(
+    /// Compare-and-set an explicit owner's review inside an existing transaction.
+    pub async fn review_account_approval_in_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: ObjectId,
         expected_revision: u32,
         state: AccountApprovalState,
@@ -427,10 +535,26 @@ impl UserDao {
             .bind(now)
             .bind(user_id)
             .bind(i64::from(expected_revision))
-            .execute(self.db.pool())
+            .execute(&mut **tx)
             .await
             .map_err(map_pg_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Compare-and-set an explicit owner's review; legacy missing revisions are zero.
+    pub async fn review_account_approval(
+        &self,
+        user_id: ObjectId,
+        expected_revision: u32,
+        state: AccountApprovalState,
+        reviewer: ObjectId,
+    ) -> DaoResult<bool> {
+        let mut tx = self.db.pool().begin().await.map_err(map_pg_err)?;
+        let updated = self
+            .review_account_approval_in_tx(&mut tx, user_id, expected_revision, state, reviewer)
+            .await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(updated)
     }
 
     /// Projected admission slice for delegated-credential and watchdog checks

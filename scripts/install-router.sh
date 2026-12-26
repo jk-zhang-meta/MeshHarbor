@@ -214,6 +214,8 @@ if [ "$UNINSTALL" = "1" ]; then
     if [ "$KEEP_IDENTITY" = "1" ]; then
         rm -f "$BASE/meshharbord.xz" "$BASE/program.sha256" "$BASE/meshharbord.init" \
               "$BASE/boot.sh" "$BASE/mh" "$BASE/uninstall.sh" "$BASE/overlay" "$BASE/disabled"
+        [ -L "$BASE/vpn/cores" ] && rm -f "$BASE/vpn/cores"
+        [ -L "$BASE/vpn/mihomo-home" ] && rm -f "$BASE/vpn/mihomo-home"
         say "removed binaries and service; preserved $BASE/config.toml and $BASE/peer-auth/"
     else
         rm -rf "$BASE"
@@ -537,10 +539,25 @@ RUN=${RUN_DIR}
 ensure_unpacked() {
     [ -e "\$BASE/disabled" ] && return 1
     umask 077
-    mkdir -p "\$RUN/home" "\$RUN/overlay"
+    mkdir -p "\$RUN/home" "\$RUN/overlay" "\$BASE/vpn"
     if [ ! -L "\$BASE/overlay" ]; then
         rm -rf "\$BASE/overlay"
         ln -s "\$RUN/overlay" "\$BASE/overlay"
+    fi
+    _base_free_kb="\$(df -k "\$BASE" 2>/dev/null | awk 'NR==2{print \$4}')"
+    case "\$_base_free_kb" in
+        ''|*[!0-9]*) _base_free_kb=0 ;;
+    esac
+    _tmp_free_kb="\$(df -k /tmp 2>/dev/null | awk 'NR==2{print \$4}')"
+    case "\$_tmp_free_kb" in
+        ''|*[!0-9]*) _tmp_free_kb=0 ;;
+    esac
+    if [ "\$_base_free_kb" -lt 163840 ] && [ "\$_tmp_free_kb" -ge 163840 ] && mkdir -p "\$RUN/vpn/cores" "\$RUN/vpn/mihomo-home" 2>/dev/null; then
+        for _vdir in cores mihomo-home; do
+            if [ ! -e "\$BASE/vpn/\$_vdir" ] && [ ! -L "\$BASE/vpn/\$_vdir" ]; then
+                ln -s "\$RUN/vpn/\$_vdir" "\$BASE/vpn/\$_vdir"
+            fi
+        done
     fi
     if [ ! -x "\$RUN/meshharbord" ]; then
         (cd "\$BASE" && sha256sum -c program.sha256 >/dev/null 2>&1) || return 1
@@ -586,10 +603,25 @@ INITEOF
 fi
 
 # Unpack binary into RAM right now so we can enroll/start immediately.
-mkdir -p "$RUN_DIR/home" "$RUN_DIR/overlay"
+mkdir -p "$RUN_DIR/home" "$RUN_DIR/overlay" "$BASE/vpn"
 if [ ! -L "$BASE/overlay" ]; then
     rm -rf "$BASE/overlay"
     ln -s "$RUN_DIR/overlay" "$BASE/overlay"
+fi
+_base_free_kb="$(df -k "$BASE" 2>/dev/null | awk 'NR==2{print $4}')"
+case "$_base_free_kb" in
+    ''|*[!0-9]*) _base_free_kb=0 ;;
+esac
+_tmp_free_kb="$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')"
+case "$_tmp_free_kb" in
+    ''|*[!0-9]*) _tmp_free_kb=0 ;;
+esac
+if [ "$_base_free_kb" -lt 163840 ] && [ "$_tmp_free_kb" -ge 163840 ] && mkdir -p "$RUN_DIR/vpn/cores" "$RUN_DIR/vpn/mihomo-home" 2>/dev/null; then
+    for _vdir in cores mihomo-home; do
+        if [ ! -e "$BASE/vpn/$_vdir" ] && [ ! -L "$BASE/vpn/$_vdir" ]; then
+            ln -s "$RUN_DIR/vpn/$_vdir" "$BASE/vpn/$_vdir"
+        fi
+    done
 fi
 $UNXZ_CMD "$BASE/meshharbord.xz" > "$RUN_DIR/meshharbord.new" || die "failed to decompress meshharbord.xz into $RUN_DIR"
 chmod 700 "$RUN_DIR/meshharbord.new"

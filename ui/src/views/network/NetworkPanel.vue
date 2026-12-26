@@ -154,8 +154,8 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
-import { canManageRelays } from '@/utils/permissions'
 import ServerTopologySection from '@/components/admin/ServerTopologySection.vue'
 import NetworkZonesSection from '@/components/admin/NetworkZonesSection.vue'
 import PeerRelaysSection from '@/components/admin/PeerRelaysSection.vue'
@@ -171,13 +171,13 @@ type AdvancedSub = 'forwards' | 'inventory'
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
 const activeTab = computed(() => String(route.name || 'network-servers'))
-const isAdmin = computed(() =>
-  canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
-)
+// Platform-infra sub-tabs (`Network Zones`, `Peer Relays`) are strictly Super-Admin only.
+const isAdmin = computed(() => authStore.isSuperAdminWorkspace)
 
 const topologySub = computed<TopologySub>(() => {
   if (!isAdmin.value) return 'topology'

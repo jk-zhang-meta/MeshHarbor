@@ -1315,7 +1315,7 @@ const { showSuccess, showError } = useSnackbar()
 const tenantId = computed(() =>
   String(route.params.tenantId || tenantStore.current?.id || ''),
 )
-const isPlatformAdmin = computed(() => authStore.isPlatformAdmin)
+const isPlatformAdmin = computed(() => authStore.isSuperAdminWorkspace)
 const drawerWidth = computed(() => (xs.value ? 360 : 520))
 
 const searchQuery = ref('')

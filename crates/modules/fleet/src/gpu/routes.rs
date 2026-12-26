@@ -168,6 +168,8 @@ pub struct GpuCardFleetView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuHostFleetView {
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tenant_id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -606,6 +608,7 @@ pub(super) fn project_host_view(
 
     GpuHostFleetView {
         agent_id: agent.id.map(|i| i.to_hex()).unwrap_or_default(),
+        tenant_id: agent.tenant_id.to_hex(),
         name: agent.name.clone(),
         display_name: agent.display_name.clone(),
         os: format!("{:?}", agent.os).to_ascii_lowercase(),
@@ -683,21 +686,61 @@ fn card_from_sample(
 }
 
 /// Collect all GPU servers visible to `user_id` inside `tid`:
-/// - Org's marked permanent GPU servers (`source = "org"`)
-/// - Org's marked temporary/invited GPU servers authorized for `user_id` (`source = "invited"`)
-/// - Active received `DeviceShareGrant` GPU servers for `user_id` (`source = "shared"`, `read_only = true`)
+/// - Active Trusted-Workspace Super-Admin (`grants::platform::trusted_superadmin_home`):
+///   ALL live GPU servers across ALL active (non-deleted, non-archived) tenants.
+/// - Non-Super-Admin Personal Account:
+///   * Org's marked permanent GPU servers (`source = "org"`)
+///   * Org's marked temporary/invited GPU servers authorized for `user_id` (`source = "invited"`)
+///   * Active received `DeviceShareGrant` GPU servers for `user_id` (`source = "shared"`, `read_only = true`)
 pub(super) async fn visible_tenant_and_shared_gpu_agents(
     state: &FleetState,
     tid: ObjectId,
     user_id: ObjectId,
 ) -> Result<Vec<(Agent, &'static str, bool)>, ApiError> {
-    let perms = if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
-        meshharbor_core::guards::require_member_or_platform_admin(&state.core, tid, user_id)
-            .await?;
-        permissions::ADMINISTRATOR
-    } else {
-        state.tenants.get_member_permissions(tid, user_id).await?
-    };
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, user_id)
+            .await
+            .is_some();
+    if is_padmin {
+        meshharbor_core::guards::require_member_or_active_admin(
+            &state.core,
+            tid,
+            user_id,
+            true,
+        )
+        .await?;
+        let all_gpu_agents = state.agents.list_all_gpu_servers().await?;
+        let mut temp_by_tenant: HashMap<ObjectId, HashSet<ObjectId>> = HashMap::new();
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        let mut entries: Vec<(Agent, &'static str, bool)> = Vec::with_capacity(all_gpu_agents.len());
+        for agent in all_gpu_agents {
+            let Some(aid) = agent.id else { continue };
+            if !seen.insert(aid) {
+                continue;
+            }
+            let temp_ids = if let Some(cached) = temp_by_tenant.get(&agent.tenant_id) {
+                cached
+            } else {
+                let ids = crate::device_invite::temporary_agent_ids_in_tenant(
+                    state,
+                    agent.tenant_id,
+                )
+                .await
+                .unwrap_or_default();
+                temp_by_tenant.insert(agent.tenant_id, ids);
+                temp_by_tenant.get(&agent.tenant_id).unwrap()
+            };
+            let source = if temp_ids.contains(&aid) {
+                "invited"
+            } else {
+                "org"
+            };
+            entries.push((agent, source, false));
+        }
+        return Ok(entries);
+    }
+
+    let perms = state.tenants.get_member_permissions(tid, user_id).await?;
     let is_admin = permissions::has(perms, permissions::MANAGE_AGENTS);
     let member_roles: Vec<ObjectId> = state
         .core
@@ -778,6 +821,7 @@ pub(super) async fn is_agent_visible_to_subscriber(
     state: &FleetState,
     tid: ObjectId,
     user_id: ObjectId,
+    sub_is_trusted_superadmin: bool,
     agent: &Agent,
     source: &'static str,
 ) -> bool {
@@ -800,31 +844,43 @@ pub(super) async fn is_agent_visible_to_subscriber(
                 .is_ok_and(|access| access.agent.gpu_server)
         }
         "org" => {
-            agent.tenant_id == tid
-                && if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
-                    meshharbor_core::guards::require_member_or_platform_admin(
-                        &state.core,
-                        tid,
-                        user_id,
-                    )
-                    .await
-                    .is_ok()
-                } else {
-                    is_tenant_member_cached(state, tid, user_id).await
-                }
-        }
-        "invited" => {
-            if agent.tenant_id != tid {
-                return false;
-            }
-            if meshharbor_core::guards::is_platform_admin(&state.core, user_id) {
-                return meshharbor_core::guards::require_member_or_platform_admin(
+            if sub_is_trusted_superadmin
+                && meshharbor_core::grants::platform::revalidate_trusted_superadmin(
                     &state.core,
-                    tid,
                     user_id,
                 )
                 .await
+            {
+                return meshharbor_core::guards::require_member_or_active_admin(
+                    &state.core,
+                    agent.tenant_id,
+                    user_id,
+                    true,
+                )
+                .await
                 .is_ok();
+            }
+            agent.tenant_id == tid && is_tenant_member_cached(state, tid, user_id).await
+        }
+        "invited" => {
+            if sub_is_trusted_superadmin
+                && meshharbor_core::grants::platform::revalidate_trusted_superadmin(
+                    &state.core,
+                    user_id,
+                )
+                .await
+            {
+                return meshharbor_core::guards::require_member_or_active_admin(
+                    &state.core,
+                    agent.tenant_id,
+                    user_id,
+                    true,
+                )
+                .await
+                .is_ok();
+            }
+            if agent.tenant_id != tid {
+                return false;
             }
             let Ok(Some(member)) = state
                 .core

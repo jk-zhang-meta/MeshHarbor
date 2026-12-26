@@ -104,17 +104,21 @@ function checkStaticContracts() {
   assert.match(appSrc, /\bisPersonalSignedIn\b/, 'app.js must export isPersonalSignedIn');
   assert.match(appSrc, /\bisInvitedOnly\b/, 'app.js must export isInvitedOnly');
 
-  // 3. Sidebar placement immediately below GPU Servers (`data-view="gpu"`).
+  // 3. Sidebar placement: Devices -> Sharing & Invitations -> GPU Servers -> VPN & Proxy -> Recordings (NO Routes!).
+  const devicesLinkIdx = htmlSrc.indexOf('data-view="devices"');
+  const accountLinkIdx = htmlSrc.indexOf('data-view="account"');
   const gpuLinkIdx = htmlSrc.indexOf('data-view="gpu"');
   const vpnLinkIdx = htmlSrc.indexOf('data-view="vpn"');
-  const accountLinkIdx = htmlSrc.indexOf('data-view="account"');
-  assert.ok(gpuLinkIdx > 0 && vpnLinkIdx > gpuLinkIdx && vpnLinkIdx < accountLinkIdx);
+  assert.ok(devicesLinkIdx > 0 && accountLinkIdx > devicesLinkIdx && gpuLinkIdx > accountLinkIdx && vpnLinkIdx > gpuLinkIdx);
   assert.ok(htmlSrc.includes('<a href="#/vpn" data-view="vpn" hidden>'));
+  assert.ok(!htmlSrc.includes('data-view="tunnels"'), 'Desktop sidebar must NOT include removed Routes nav item');
+  assert.ok(!htmlSrc.includes('id="view-tunnels"'), 'Desktop index.html must NOT include removed #view-tunnels section');
+  assert.ok(!htmlSrc.includes('src="tunnels.js"'), 'Desktop index.html must NOT load removed tunnels.js');
 
   const gpuSecIdx = htmlSrc.indexOf('id="view-gpu"');
   const vpnSecIdx = htmlSrc.indexOf('id="view-vpn"');
-  const tunnelsSecIdx = htmlSrc.indexOf('id="view-tunnels"');
-  assert.ok(vpnSecIdx > gpuSecIdx && vpnSecIdx < tunnelsSecIdx);
+  const recordingsSecIdx = htmlSrc.indexOf('id="view-recordings"');
+  assert.ok(vpnSecIdx > gpuSecIdx && vpnSecIdx < recordingsSecIdx);
   assert.equal(htmlSrc.split('id="view-vpn"').length - 1, 1);
 
   const gpuScriptIdx = htmlSrc.indexOf('<script src="gpu.js"></script>');
@@ -124,32 +128,26 @@ function checkStaticContracts() {
   assert.match(appSrc, /VIEWS\s*=\s*\[[^\]]*'gpu',\s*'vpn'/);
   assert.match(appSrc, /PROTECTED_VIEWS\s*=\s*new Set\(\[[^\]]*'vpn'/);
   assert.match(appSrc, /signedIn:\s*new Set\(\[[^\]]*'gpu',\s*'vpn'/);
+  assert.doesNotMatch(appSrc, /VIEWS\s*=\s*\[[^\]]*'tunnels'/);
 
-  // 4. Parse real index.html tab structure (8 Clash Verge Rev tabs: Home, Proxies, Profiles,
-  //    Connections, Rules, Logs, Settings, Admin), Proxies unique Routing Template,
-  //    pure local Settings, and strict Admin tab with 4 sub-tabs.
+  // 4. Parse real index.html tab structure (7 Clash Verge Rev personal tabs: Home, Proxies, Profiles,
+  //    Connections, Rules, Logs, Settings; ZERO Admin tab in Desktop Companion).
   const meta = parseHtmlVpnMeta();
   assert.ok(!htmlSrc.includes('id="vpn-target-switcher"'), 'Desktop VPN header must be single-device only');
-  assert.deepEqual(meta.tabs, ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings', 'admin']);
-  assert.deepEqual(meta.adminSubs, ['nodes', 'transit', 'grants', 'templates']);
+  assert.deepEqual(meta.tabs, ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings']);
+  assert.deepEqual(meta.adminSubs, []);
   assert.deepEqual(meta.routeModes, ['rule', 'global', 'direct', 'rule', 'global', 'direct']);
   assert.deepEqual(meta.sortModes, ['default', 'latency', 'name']);
   assert.deepEqual(meta.groupLayouts, ['2', '1']);
   assert.deepEqual(meta.proxyCols, ['auto', '2', '3', '4']);
   assert.deepEqual(meta.rulesSubs, ['rules', 'providers']);
-  assert.deepEqual(meta.adminRoleFilters, ['all', 'entry', 'exit', 'both', 'none']);
-  assert.deepEqual(meta.adminNodeViews, ['cards', 'list']);
-  assert.deepEqual(meta.adminGrantsFilters, ['all', 'configured', 'unconfigured']);
-  assert.deepEqual(meta.transitModes, ['auto', 'pin_chain', 'direct_only']);
   assert.deepEqual(meta.ipv6Options, ['prefer_ipv4', 'dual_stack', 'disable']);
   for (const t of meta.tabs) {
     assert.ok(meta.allIds.includes('vpn-panel-' + t), `index.html missing #vpn-panel-${t}`);
   }
-  assert.match(
-    meta.sec,
-    /<button[^>]*data-vpn-tab="admin"[^>]*data-vpn-admin-tab="1"[^>]*\bhidden\b/,
-    'Admin top-level tab must carry data-vpn-admin-tab="1" and hidden by default',
-  );
+  assert.ok(!meta.sec.includes('data-vpn-tab="admin"'), 'Desktop must NOT expose an Admin VPN tab');
+  assert.ok(!meta.sec.includes('id="vpn-panel-admin"'), 'Desktop must NOT expose #vpn-panel-admin');
+  assert.doesNotMatch(vpnSrc, /\bcmd_vpn_admin_/, 'Desktop vpn.js must never call cmd_vpn_admin_*');
 
   // Home panel: Clash Verge Rev 3-Band layout (compact Active Profile strip linking to Profiles tab; ZERO buried #vpn-subs-card).
   const homeHtml = slicePanelHtml(meta.sec, 'vpn-panel-home', 'id="vpn-panel-proxies"');
@@ -364,7 +362,7 @@ function checkStaticContracts() {
   }
 
   // Settings panel: 100% pure local client settings — 3 Apple grouped cards with full Clash Verge Rev parity!
-  const settingsHtml = slicePanelHtml(meta.sec, 'vpn-panel-settings', 'id="vpn-panel-admin"');
+  const settingsHtml = slicePanelHtml(meta.sec, 'vpn-panel-settings', null);
   assert.equal((settingsHtml.match(/vpn-settings-card"/g) || []).length, 3, 'Settings must render 3 grouped Apple settings cards');
   for (const localId of [
     'vpn-listen-port',
@@ -411,62 +409,10 @@ function checkStaticContracts() {
     assert.ok(!settingsHtml.includes(forbidden), `Settings panel must NOT contain ${forbidden}`);
   }
 
-  // Admin panel: contains all 4 sub-tabs & panels (nodes master-detail + drawer, transit, grants, templates).
-  const adminHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin', null);
-  for (const adminId of [
-    'vpn-admin-subtabs',
-    'vpn-panel-admin-nodes',
-    'vpn-admin-nodes-toolbar',
-    'vpn-admin-nodes-search',
-    'vpn-admin-nodes-role-filter',
-    'vpn-admin-nodes-view-toggle',
-    'vpn-admin-nodes-list',
-    'vpn-admin-node-drawer',
-    'vpn-admin-drawer-panel',
-    'vpn-admin-drawer-title',
-    'vpn-admin-drawer-sub',
-    'vpn-admin-drawer-close',
-    'vpn-admin-drawer-discard-bar',
-    'vpn-admin-drawer-keep',
-    'vpn-admin-drawer-discard',
-    'vpn-admin-drawer-body',
-    'vpn-admin-drawer-reset',
-    'vpn-admin-drawer-cancel',
-    'vpn-admin-drawer-save',
-    'vpn-panel-admin-transit',
-    'vpn-transit-mode-seg',
-    'vpn-transit-entries-clear',
-    'vpn-transit-protos-clear',
-    'vpn-transit-no-udp',
-    'vpn-panel-admin-grants',
-    'vpn-admin-grants-toolbar',
-    'vpn-admin-grants-search',
-    'vpn-admin-grants-filter',
-    'vpn-grants-count-all',
-    'vpn-grants-count-configured',
-    'vpn-grants-count-unconfigured',
-    'vpn-grant-drawer',
-    'vpn-grant-drawer-panel',
-    'vpn-grant-drawer-avatar',
-    'vpn-grant-drawer-title',
-    'vpn-grant-drawer-sub',
-    'vpn-grant-drawer-rev',
-    'vpn-grant-drawer-close',
-    'vpn-grant-drawer-body',
-    'vpn-grant-drawer-reset-traffic',
-    'vpn-grant-drawer-cancel',
-    'vpn-grant-drawer-save',
-    'vpn-panel-admin-templates',
-    'vpn-btn-sync-tpl-admin',
-    'vpn-templates-list',
-  ]) {
-    assert.ok(adminHtml.includes(`id="${adminId}"`), `Admin panel missing #${adminId}`);
-  }
-  const transitHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin-transit', 'id="vpn-panel-admin-grants"');
-  const grantsHtml = slicePanelHtml(meta.sec, 'vpn-panel-admin-grants', 'id="vpn-panel-admin-templates"');
-  assert.doesNotMatch(transitHtml, /type="checkbox"/i, 'Transit Policies HTML must contain ZERO raw HTML checkboxes');
-  assert.doesNotMatch(grantsHtml, /type="checkbox"/i, 'Account Grants HTML must contain ZERO raw HTML checkboxes');
-  assert.ok(transitHtml.includes('id="vpn-admin-entry-loads" class="vpn-lb-zone-grid"'), 'Transit Multi-Entry Loads must use compact .vpn-lb-zone-grid');
+  // Desktop strictly excludes the Admin panel (Admin console is PersonalWeb Super-Admin only).
+  assert.ok(!meta.sec.includes('id="vpn-admin-subtabs"'), 'Desktop must NOT contain #vpn-admin-subtabs');
+  assert.ok(!meta.sec.includes('id="vpn-admin-nodes-list"'), 'Desktop must NOT contain #vpn-admin-nodes-list');
+  assert.ok(!meta.sec.includes('id="vpn-admin-grants-list"'), 'Desktop must NOT contain #vpn-admin-grants-list');
 
   // 5. Rust commands registration (including 13 Clash Verge Rev bridge commands + cmd_vpn_eval_rule; dead commands removed).
   for (const cmd of [
@@ -501,6 +447,20 @@ function checkStaticContracts() {
     'cmd_vpn_template_get',
     'cmd_vpn_profile_save',
     'cmd_vpn_device_exit_scope_save',
+    'cmd_received_device_shares',
+    'cmd_sent_device_shares',
+    'cmd_owned_account_devices',
+    'cmd_create_device_share',
+    'cmd_revoke_device_share',
+  ]) {
+    assert.ok(mainRs.includes('commands::' + cmd), 'main.rs must register commands::' + cmd);
+    assert.ok(commandsRs.includes('pub async fn ' + cmd), 'commands.rs must define ' + cmd);
+  }
+  for (const dead of [
+    'cmd_vpn_gateway_get',
+    'cmd_vpn_gateway_put',
+    'cmd_vpn_gateway_probe',
+    'cmd_vpn_admin_template_put',
     'cmd_vpn_admin_nodes',
     'cmd_vpn_admin_node_update',
     'cmd_vpn_admin_node_calibrate_quota',
@@ -510,17 +470,9 @@ function checkStaticContracts() {
     'cmd_vpn_admin_transit_list',
     'cmd_vpn_admin_transit_upsert',
   ]) {
-    assert.ok(mainRs.includes('commands::' + cmd), 'main.rs must register commands::' + cmd);
-    assert.ok(commandsRs.includes('pub async fn ' + cmd), 'commands.rs must define ' + cmd);
+    assert.ok(!mainRs.includes(dead), 'dead or super-admin-only command must not remain in main.rs: ' + dead);
+    assert.ok(!commandsRs.includes(dead), 'dead or super-admin-only command must not remain in commands.rs: ' + dead);
   }
-  for (const dead of ['cmd_vpn_gateway_get', 'cmd_vpn_gateway_put', 'cmd_vpn_gateway_probe', 'cmd_vpn_admin_template_put']) {
-    assert.ok(!mainRs.includes(dead), 'dead command must not remain in main.rs: ' + dead);
-    assert.ok(!commandsRs.includes(dead), 'dead command must not remain in commands.rs: ' + dead);
-  }
-  assert.ok(
-    commandsRs.includes('/admin/nodes/{nid}/calibrate-quota'),
-    'commands.rs cmd_vpn_admin_node_calibrate_quota must hit /admin/nodes/{nid}/calibrate-quota',
-  );
   assert.ok(
     commandsRs.includes('/gateway/{aid}/exit-scope'),
     'commands.rs cmd_vpn_device_exit_scope_save must hit /gateway/{aid}/exit-scope',
@@ -2419,94 +2371,24 @@ async function checkPerformanceActiveTabOnlyTransitPreservationAdminGrantsAndAut
   gSearch.dispatchEvent('input');
   h.clock.advance(130);
 
-  // Non-admin: 6th Admin tab is completely hidden, and trying to switch to 'admin' auto-reverts to 'home'!
-  assert.equal(h.adminTabBtn.hidden, true, 'Non-admin must hide 6th Admin top-level tab');
-  assert.ok(h.adminSubtabs.every((b) => b.hidden === true), 'Non-admin must hide all 4 admin sub-tabs');
+  // Desktop is strictly a 7-tab personal client: Admin tab never exists, and switchTab('admin') clamps cleanly to 'home'!
+  assert.equal(h.adminTabBtn, undefined, 'Desktop must NOT mount an Admin top-level tab');
+  assert.equal(h.adminSubtabs.length, 0, 'Desktop must NOT mount admin sub-tabs');
   h.api.switchTab('admin');
-  assert.equal(h.api.getState().tab, 'home', 'Non-admin switchTab(admin) must cleanly revert to home');
-  assert.equal(h.byId.get('vpn-panel-admin').hidden, true);
+  assert.equal(h.api.getState().tab, 'home', 'switchTab(admin) must cleanly revert to home');
 
-  // Settings tab is pure local settings (zero admin fetch); when is_admin flips true, 6th Admin tab reveals!
+  // Even when server topology flips is_admin=true, Desktop stays strictly personal and NEVER calls cmd_vpn_admin_*!
   h.api.switchTab('settings');
   assert.equal(adminFetchCount, 0);
   isAdminResp = true;
   h.clock.advance(5000);
   await flushMicrotasks();
-  assert.equal(h.adminTabBtn.hidden, false, 'Admin must reveal 6th Admin top-level tab');
-  assert.ok(h.adminSubtabs.every((b) => b.hidden === false), 'Admin must reveal all 4 admin sub-tabs');
-
-  // Switching to dedicated 6th Admin tab fetches admin data & shows all 4 sub-tabs (nodes, transit, grants, templates).
   h.api.switchTab('admin');
   await flushMicrotasks();
-  assert.equal(adminFetchCount, 1, 'Entering Admin tab must fetch admin data');
-  assert.equal(h.byId.get('vpn-panel-admin').hidden, false);
+  assert.equal(h.api.getState().tab, 'home', 'Even with is_admin=true, Desktop must clamp switchTab(admin) to home');
+  assert.equal(adminFetchCount, 0, 'Desktop must never invoke cmd_vpn_admin_* even when topology.is_admin is true');
 
-  // 4th Admin sub-tab: Templates renders server-hosted template catalog cleanly out of Settings!
-  h.api.switchAdminSubTab('templates');
-  assert.equal(h.byId.get('vpn-panel-admin-templates').hidden, false);
-  assert.ok(h.byId.get('vpn-templates-list').children.length >= 2, 'Admin Templates sub-tab must render template cards');
-
-  // Transit Policy pill chips MUST survive re-renders / refreshes (ZERO raw checkboxes)!
-  h.api.switchAdminSubTab('transit');
-  assert.equal(
-    findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
-    0,
-    'Transit entries must render zero raw checkboxes',
-  );
-  assert.equal(
-    findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
-    0,
-    'Transit protocols must render zero raw checkboxes',
-  );
-  const entryChip = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
-  entryChip.click();
-  const protoChip = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
-  protoChip.click();
-  // Trigger a refresh + re-render of Transit subtab.
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  h.api.switchAdminSubTab('transit');
-  const entryChipAfter = findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
-  const protoChipAfter = findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.classList.contains('vpn-pick-chip'))[0];
-  assert.equal(entryChipAfter.getAttribute('aria-checked'), 'true', 'Transit entry pill chip must survive re-render');
-  assert.equal(protoChipAfter.getAttribute('aria-checked'), 'true', 'Transit protocol pill chip must survive re-render');
-
-  // Admin Grants: zero raw checkboxes on cards/drawer; toggling allow_direct_exit via iOS switch and saving MUST preserve exact `traffic_quota_bytes` & `expires_at_ms`!
-  h.api.switchAdminSubTab('grants');
-  assert.equal(
-    findElements(h.byId.get('vpn-admin-grants-list'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
-    0,
-    'Account Grants cards must contain zero raw checkboxes',
-  );
-  h.api.openAdminGrantDrawer('u2');
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false, 'Grant drawer must open for non-admin member');
-  assert.equal(
-    findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length,
-    0,
-    'Account Grants drawer must contain zero raw checkboxes',
-  );
-  const directSw = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
-  assert.ok(directSw, 'Allow Direct Exit must render as an Apple-native iOS switch');
-  directSw.click();
-  await h.api.saveAdminGrant('u2');
-  await flushMicrotasks();
-  assert.ok(grantUpdatePayload, 'cmd_vpn_admin_grant_update must be called');
-  assert.equal(grantUpdatePayload.update.allow_direct_exit, true);
-  assert.equal(grantUpdatePayload.update.traffic_quota_bytes, 500_000_000, 'Exact traffic_quota_bytes must be preserved without lossy GB rounding');
-  assert.equal(grantUpdatePayload.update.expires_at_ms, 1_790_000_123_456, 'Exact expires_at_ms must be preserved without dateInputToMs rewrite');
-  assert.equal(grantUpdatePayload.update.traffic_reset_day, 15);
-  assert.equal(grantUpdatePayload.update.speed_limit_mbps, 150);
-
-  // Admin flips false while currently on Admin tab -> auto-switches cleanly back to Home!
-  isAdminResp = false;
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  assert.equal(h.api.getState().tab, 'home', 'Admin flipping false while on Admin tab must auto-switch cleanly to home');
-  assert.equal(h.adminTabBtn.hidden, true);
-  assert.equal(h.byId.get('vpn-panel-admin').hidden, true);
-  assert.equal(h.byId.get('vpn-panel-home').hidden, false);
-
-  // Guest / identityReset MUST clear timers, account DOM, admin visibility, and reset tab ARIA to Home!
+  // Guest / identityReset MUST clear timers, account DOM, and reset tab ARIA to Home!
   h.bumpAuthEpoch();
   h.setMode('guest');
   for (const fn of h.storeListeners.identityReset) fn();
@@ -2514,14 +2396,10 @@ async function checkPerformanceActiveTabOnlyTransitPreservationAdminGrantsAndAut
   assert.equal(h.clock.activeCount(), 0, 'identityReset must clear all timers');
   assert.equal(h.byId.get('vpn-invited-gate').hidden, false, 'guest mode via appMode() must show invited gate');
   assert.equal(h.byId.get('vpn-content').hidden, true);
-  assert.equal(h.adminTabBtn.hidden, true);
-  assert.ok(h.adminSubtabs.every((b) => b.hidden === true));
   assert.equal(h.byId.get('vpn-groups-grid').children.length, 0);
-  assert.equal(h.byId.get('vpn-admin-grants-list').children.length, 0);
   assert.equal(h.subtabs[0].getAttribute('aria-selected'), 'true', 'Auth reset must restore Home tab ARIA');
   assert.equal(h.byId.get('vpn-panel-home').hidden, false);
   assert.equal(h.byId.get('vpn-panel-settings').hidden, true);
-  assert.equal(h.byId.get('vpn-panel-admin').hidden, true);
 }
 
 async function checkHomeBentoSparklineCopyEnvAndConnectionsBreakdown() {
@@ -2951,10 +2829,9 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   assert.equal(tcBadges[0].textContent, 'UDP', 'P1-2: realtime_udp must render localized UDP label');
   assert.equal(tcBadges[0].classList.contains('is-udp'), true, 'P1-2: realtime_udp must carry is-udp class');
 
-  const connEntriesText = collectText(h.byId.get('vpn-conn-entry-loads'));
-  assert.ok(connEntriesText.includes('99 total'), 'P1-1: cumulative total_flows rendered as secondary badge');
-  const connLoadFills = findElements(h.byId.get('vpn-conn-entry-loads'), (el) => el.classList.contains('vpn-load-fill'));
-  assert.equal(connLoadFills[0].style.width, '0%', 'P1-1: Connections tab idle entry bar must be 0%');
+  // Desktop Connections stays strictly personal: Multi-Entry Load Balancing card stays hidden.
+  assert.equal(h.byId.get('vpn-conn-entries-card').hidden, true);
+  assert.equal(h.byId.get('vpn-conn-entry-loads').children.length, 0);
 
   // Live connections table renders both connections cleanly.
   assert.equal(h.byId.get('vpn-live-conns-count').textContent, '2');
@@ -2989,92 +2866,10 @@ async function checkCodexP1P2FixesAndMihomoLiveConnections() {
   assert.equal(h.byId.get('vpn-live-conns-empty').hidden, false);
   assert.equal(h.byId.get('vpn-btn-close-all-conns').disabled, true);
 
-  // P2-2 + P2-3: Admin saves resume polling AND never clobber concurrent edits!
+  // Desktop strictly stays on personal tabs (switchTab('admin') clamps cleanly to 'home').
   h.api.switchTab('admin');
   await flushMicrotasks();
-
-  // P2-3 on adminNodeDrafts: click compact Master card to open slide-over drawer, then verify concurrent edit keeps dirty=true!
-  const masterCards = findElements(h.byId.get('vpn-admin-nodes-list'), (el) => el.classList.contains('vpn-admin-node-item'));
-  assert.ok(masterCards.length >= 1, 'Admin Nodes master list must render compact clickable cards');
-  masterCards[0].click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Clicking master node card must open detail drawer');
-  const hostInputs = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com');
-  hostInputs[0].value = 'v1.example.com';
-  hostInputs[0].dispatchEvent('input');
-  adminNodeSaveDef = makeDeferred();
-  const nodeSaveP = h.api.saveAdminNode('e1');
-  await flushMicrotasks();
-  hostInputs[0].value = 'v2.example.com';
-  hostInputs[0].dispatchEvent('input');
-  adminNodeSaveDef.resolve({});
-  adminNodeSaveDef = null;
-  await nodeSaveP;
-  await flushMicrotasks();
-  assert.equal(h.api.getState().adminNodeDrafts.e1.dirty, true, 'P2-3: concurrent adminNode edit must stay dirty');
-  assert.equal(h.api.getState().adminNodeDrafts.e1.vpn_public_host, 'v2.example.com', 'P2-3: concurrent adminNode edit must not be clobbered');
-  h.api.getState().adminNodeDrafts.e1.dirty = false;
-  h.api.closeAdminNodeDrawer(true);
-
-  // P2-3 + P2-2 on adminGrantDrafts: concurrent edit stays dirty AND polling resumes!
-  h.api.switchAdminSubTab('grants');
-  h.api.openAdminGrantDrawer('u2');
-  const directSw1 = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
-  assert.ok(directSw1);
-  directSw1.click();
-  adminGrantSaveDef = makeDeferred();
-  const grantSaveP = h.api.saveAdminGrant('u2');
-  await flushMicrotasks();
-  // Concurrent edit while save is in flight!
-  const directSw2 = findElements(h.byId.get('vpn-grant-drawer-body'), (el) => el.dataset.vpnGrantDirectSwitch === '1')[0];
-  directSw2.click();
-  adminGrantSaveDef.resolve({ credential_rev: 4 });
-  adminGrantSaveDef = null;
-  await grantSaveP;
-  await flushMicrotasks();
-  assert.equal(h.api.getState().adminGrantDrafts.u2.dirty, true, 'P2-3: concurrent adminGrant edit must stay dirty');
-  assert.equal(h.api.hasActiveTimer(), true, 'P2-2: polling must resume after saveAdminGrant');
-  const beforeGrantPoll = statusFetchCount;
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  assert.ok(statusFetchCount > beforeGrantPoll, 'P2-2: 5s poll must fire after saveAdminGrant');
-  h.api.getState().adminGrantDrafts.u2.dirty = false;
-  h.api.closeAdminGrantDrawer();
-
-  // P2-3 + P2-2 on transitFormDraft: concurrent edit survives saveTransitPolicy AND polling resumes after save & delete!
-  h.api.switchAdminSubTab('transit');
-  const modeSel = h.byId.get('vpn-transit-mode');
-  modeSel.value = 'pin_chain';
-  modeSel.dispatchEvent('change');
-  transitSaveDef = makeDeferred();
-  const transitSaveP = h.api.saveTransitPolicy();
-  await flushMicrotasks();
-  // Concurrent edit while saveTransitPolicy is in flight!
-  modeSel.value = 'direct_only';
-  modeSel.dispatchEvent('change');
-  transitSaveDef.resolve({ policies: [{ id: 'pol-new', mode: 'pin_chain' }] });
-  transitSaveDef = null;
-  await transitSaveP;
-  await flushMicrotasks();
-  assert.equal(h.api.getState().transitFormDraft.mode, 'direct_only', 'P2-3: concurrent transitForm edit must not be reset by in-flight save');
-  assert.equal(h.api.hasActiveTimer(), true, 'P2-2: polling must resume after saveTransitPolicy');
-
-  const beforeDelPoll = statusFetchCount;
-  await h.api.deleteTransitPolicy({ id: 'pol-new', mode: 'pin_chain' });
-  await flushMicrotasks();
-  assert.equal(h.api.hasActiveTimer(), true, 'P2-2: polling must resume after deleteTransitPolicy');
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  assert.ok(statusFetchCount > beforeDelPoll, 'P2-2: 5s poll must fire after deleteTransitPolicy');
-
-  // P2-1: Dirty transitFormDraft lease MUST clear cleanly when admin is revoked!
-  assert.equal(h.api.hasDirtyDrafts(), true);
-  isAdminResp = false;
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  assert.equal(h.api.getState().transitFormDraft.mode, 'auto', 'P2-1: transitFormDraft must reset on admin revoke');
-  assert.equal(h.api.hasDirtyDrafts(), false, 'P2-1: dirty lease must clear on admin revoke');
-  assert.equal(h.leaseEvents[h.leaseEvents.length - 1].kind, 'vpn_draft_dirty');
-  assert.equal(h.leaseEvents[h.leaseEvents.length - 1].active, false, 'P2-1: vpn_draft_dirty lease must be released');
+  assert.equal(h.api.getState().tab, 'home');
 
   // P2-11: Hidden SVG teardown defers clearing until next visible Home render!
   assert.equal(h.api.getState().tab, 'home');
@@ -3311,28 +3106,12 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
   h.api.switchTab('home');
   assert.equal(findElements(h.byId.get('vpn-panel-home'), (el) => el.classList.contains('vpn-admin-cap-section')).length, 0);
 
-  // 2. Home keeps #vpn-home-entry-loads strictly hidden; Admin Connections renders zone-grouped 2-row entry cards!
+  // 2. Desktop is strictly personal: BOTH #vpn-home-entry-loads and #vpn-conn-entries-card stay hidden even when topology.is_admin=true!
   assert.equal(h.byId.get('vpn-home-entry-loads').hidden, true);
   assert.equal(h.byId.get('vpn-home-entry-loads').children.length, 0);
-
   h.api.switchTab('connections');
-  assert.equal(h.byId.get('vpn-conn-entries-card').hidden, false, 'Admin must see Multi-Entry Load Balancing on Connections');
-  const connZoneGroups = findElements(h.byId.get('vpn-conn-entry-loads'), (el) => el.classList.contains('vpn-entry-zone-group'));
-  assert.ok(connZoneGroups.length >= 1, 'Admin Connections must group entry loads by zone');
-  const connItems = findElements(h.byId.get('vpn-conn-entry-loads'), (el) => el.classList.contains('vpn-entry-load-item'));
-  assert.equal(connItems.length, 2);
-  assert.equal(connItems[0].classList.contains('is-card'), true);
-  assert.equal(connItems[0].children.length, 3, 'Connections entry card must render head + sub row + load track');
-  assert.equal(connItems[0].children[0].classList.contains('vpn-entry-load-head'), true);
-  assert.equal(connItems[0].children[1].classList.contains('vpn-entry-load-sub'), true);
-  assert.equal(connItems[0].children[2].classList.contains('vpn-load-track'), true);
-  // Head contains Entry Name + RTT only (stats moved cleanly to row 2 so name never clips to 1 char).
-  assert.ok(collectText(connItems[0].children[0]).includes('po0-gz'));
-  assert.ok(collectText(connItems[0].children[0]).includes('14 ms'));
-  assert.equal(findElements(connItems[0].children[0], (el) => el.classList.contains('vpn-entry-load-stats')).length, 0);
-  assert.ok(collectText(connItems[0].children[1]).includes('14 active') && collectText(connItems[0].children[1]).includes('412 total'));
-  assert.ok(collectText(connItems[1].children[0]).includes('tencent-sh') && collectText(connItems[1].children[0]).includes('21 ms'));
-  assert.ok(collectText(connItems[1].children[1]).includes('Ready') && collectText(connItems[1].children[1]).includes('44 total'));
+  assert.equal(h.byId.get('vpn-conn-entries-card').hidden, true, 'Desktop Connections must stay personal and hide Multi-Entry Load Balancing');
+  assert.equal(h.byId.get('vpn-conn-entry-loads').children.length, 0);
 
   // 3. Proxies tab: hard_exhausted exit renders localized "Quota full" / "流量已满" tag instead of green RTT!
   h.api.switchTab('proxies');
@@ -3357,151 +3136,14 @@ async function checkPlanAAdminCarrierQuotaEntryCardsCoreLabelAndHardExhausted() 
   i18nMod.setLang('en', { syncNative: false });
   h.doc.dispatch('meshharbor:lang');
 
-  // 4. Admin -> Nodes & Protocols: Compact Master-Detail list (ZERO inline form inputs!) -> Slide-Over Drawer with Capacity & Carrier Quota!
+  // 4. Desktop strictly forbids Admin tab & admin IPC mutations even for is_admin=true!
   h.api.switchTab('admin');
   await flushMicrotasks();
-  const adminNodesList = h.byId.get('vpn-admin-nodes-list');
-  assert.equal(
-    findElements(adminNodesList, (el) => el.tagName === 'INPUT' || el.tagName === 'SELECT').length,
-    0,
-    'Master Admin Nodes list must stay compact with ZERO inline <input>/<select> clutter',
-  );
-  const adminMasterItems = findElements(adminNodesList, (el) => el.classList.contains('vpn-admin-node-item'));
-  assert.equal(adminMasterItems.length, 1);
-  assert.ok(collectText(adminMasterItems[0]).includes('420.0 GB / 500.0 GB'));
-  assert.ok(collectText(adminMasterItems[0]).includes('P65'));
-  // Click the Master card to open the Slide-Over Detail Drawer!
-  adminMasterItems[0].click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Clicking Admin node card must open detail drawer');
-  const drawerBody = h.byId.get('vpn-admin-drawer-body');
-  const capSections = findElements(drawerBody, (el) => el.classList.contains('vpn-admin-cap-section'));
-  assert.equal(capSections.length, 1, 'Admin node detail drawer must render grouped Capacity & Carrier Quota section');
-  assert.ok(collectText(capSections[0]).includes('Capacity & Carrier Quota'));
-  assert.ok(collectText(capSections[0]).includes('Soft ≥80%'));
-  assert.ok(collectText(capSections[0]).includes('420.0 GB / 500.0 GB'));
-
-  const fieldEl = (key) => findElements(capSections[0], (el) => el.dataset && el.dataset.vpnCapField === key)[0];
-  const prioEl = fieldEl('priority');
-  const polEl = fieldEl('traffic_policy');
-  const cpuEl = fieldEl('cpu_cores');
-  const memEl = fieldEl('memory_mb');
-  const bwEl = fieldEl('max_bandwidth_mbps');
-  const quotaEl = fieldEl('monthly_quota_gb');
-  const billEl = fieldEl('billing_mode');
-  const resetDayEl = fieldEl('quota_reset_day');
-  const softEl = fieldEl('soft_limit_pct');
-  const hardEl = fieldEl('hard_limit_pct');
-  for (const el of [prioEl, polEl, cpuEl, memEl, bwEl, quotaEl, billEl, resetDayEl, softEl, hardEl]) {
-    assert.ok(el, 'All 10 carrier_config inputs/selects must render in Admin Nodes');
-  }
-  assert.equal(billEl.children.length, 6, 'Billing Mode select must expose all 6 carrier billing modes');
-  assert.equal(polEl.children.length, 3, 'Traffic Policy select must expose all 3 traffic policies');
-
-  // Validation error blocks invalid soft >= hard before invoking IPC.
-  softEl.value = '95';
-  softEl.dispatchEvent('input');
-  hardEl.value = '90';
-  hardEl.dispatchEvent('input');
-  assert.equal(h.api.hasDirtyDrafts(), true, 'Editing carrier_config marks admin node draft dirty');
-  assert.equal(h.leaseEvents[h.leaseEvents.length - 1].kind, 'vpn_draft_dirty');
-  assert.equal(h.leaseEvents[h.leaseEvents.length - 1].active, true);
+  assert.equal(h.api.getState().tab, 'home');
   await h.api.saveAdminNode('e1');
-  assert.equal(nodeUpdates.length, 0, 'Invalid carrier_config must NOT call cmd_vpn_admin_node_update');
-  assert.equal(h.byId.get('vpn-error').hidden, false);
-
-  // Set valid values and test save + concurrent editRev protection!
-  prioEl.value = '85';
-  prioEl.dispatchEvent('input');
-  polEl.value = 'interactive_only';
-  polEl.dispatchEvent('change');
-  cpuEl.value = '4';
-  cpuEl.dispatchEvent('input');
-  memEl.value = '4096';
-  memEl.dispatchEvent('input');
-  bwEl.value = '1000';
-  bwEl.dispatchEvent('input');
-  quotaEl.value = '600';
-  quotaEl.dispatchEvent('input');
-  billEl.value = 'single_leg_egress';
-  billEl.dispatchEvent('change');
-  resetDayEl.value = '15';
-  resetDayEl.dispatchEvent('input');
-  softEl.value = '80';
-  softEl.dispatchEvent('input');
-  hardEl.value = '95';
-  hardEl.dispatchEvent('input');
-
-  adminNodeSaveDef = makeDeferred();
-  const saveP = h.api.saveAdminNode('e1');
-  await flushMicrotasks();
-  assert.equal(nodeUpdates.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(nodeUpdates[0].update.carrier_config)), {
-    priority: 85,
-    cpu_cores: 4,
-    memory_mb: 4096,
-    max_bandwidth_mbps: 1000,
-    billing_mode: 'single_leg_egress',
-    monthly_quota_bytes: 600 * vpnMod.BYTES_PER_GB,
-    quota_reset_day: 15,
-    soft_limit_pct: 80,
-    hard_limit_pct: 95,
-    traffic_policy: 'interactive_only',
-  });
-  // Concurrent edit during in-flight save keeps dirty=true!
-  prioEl.value = '92';
-  prioEl.dispatchEvent('input');
-  adminNodeSaveDef.resolve(currentAdminNode());
-  adminNodeSaveDef = null;
-  await saveP;
-  await flushMicrotasks();
-  assert.equal(h.api.getState().adminNodeDrafts.e1.dirty, true, 'Concurrent carrier_config edit stays dirty via editRev');
-  assert.equal(h.api.getState().adminNodeDrafts.e1.carrier_config.priority, '92');
-  h.api.getState().adminNodeDrafts.e1.dirty = false;
-
-  // Inline Calibrate GB validation (negative rejected before IPC) inside detail drawer.
-  const calInput = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalInput === 'e1')[0];
-  const calBtn = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalApply === 'e1')[0];
-  const resetBtn = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
-  assert.ok(calInput && calBtn && resetBtn);
-  calInput.value = '-5';
-  calInput.dispatchEvent('input');
-  calBtn.click();
-  await flushMicrotasks();
-  assert.equal(calibrateCalls.length, 0, 'Negative calibrate GB must not invoke IPC');
-  assert.equal(h.byId.get('vpn-error').hidden, false);
-
-  // Inline Calibrate GB -> invokes cmd_vpn_admin_node_calibrate_quota and resumes polling!
-  calInput.value = '480';
-  calInput.dispatchEvent('input');
-  calBtn.click();
-  await flushMicrotasks();
-  assert.equal(calibrateCalls.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(calibrateCalls[0])), {
-    nodeId: 'e1',
-    usedBytesBilled: 480 * vpnMod.BYTES_PER_GB,
-    reset: null,
-  });
-  assert.equal(h.api.hasActiveTimer(), true, 'Polling must resume after calibrateAdminNodeQuota');
-  assert.ok(collectText(drawerBody).includes('Hard ≥95%'), 'Calibrated usage above 95% renders Hard badge in drawer');
-  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('480.0 GB / 500.0 GB'), 'Master list refreshes calibrated quota');
-
-  // Inline Reset button -> invokes cmd_vpn_admin_node_calibrate_quota({ reset: true }) and resumes polling!
-  const resetBtn2 = findElements(drawerBody, (el) => el.dataset && el.dataset.vpnCapCalReset === 'e1')[0];
-  const beforeResetPoll = statusFetchCount;
-  resetBtn2.click();
-  await flushMicrotasks();
-  assert.equal(calibrateCalls.length, 2);
-  assert.deepEqual(JSON.parse(JSON.stringify(calibrateCalls[1])), {
-    nodeId: 'e1',
-    usedBytesBilled: null,
-    reset: true,
-  });
-  assert.ok(collectText(drawerBody).includes('Normal'), 'Reset usage restores Normal status badge in drawer');
-  assert.ok(collectText(h.byId.get('vpn-admin-nodes-list')).includes('0 B / 500.0 GB'), 'Master list refreshes reset quota');
-  assert.equal(h.api.hasActiveTimer(), true, 'Polling must resume after reset calibration');
-  h.clock.advance(5000);
-  await flushMicrotasks();
-  assert.ok(statusFetchCount > beforeResetPoll, '5s poll must fire after carrier quota calibration/reset');
+  await h.api.calibrateAdminNodeQuota('e1', { reset: true });
+  assert.equal(nodeUpdates.length, 0, 'Desktop saveAdminNode must never invoke cmd_vpn_admin_node_update');
+  assert.equal(calibrateCalls.length, 0, 'Desktop calibrateAdminNodeQuota must never invoke cmd_vpn_admin_node_calibrate_quota');
 
   h.setView('overview');
   assert.equal(h.clock.activeCount(), 0);
@@ -3884,21 +3526,16 @@ async function checkClashVergeV26HomeProxiesSettingsAndZoneEntryIsolation() {
   connSearchEl.value = '';
   connSearchEl.dispatchEvent('input');
 
+  // Even when topology.is_admin flips true, Desktop stays strictly personal (hides internal entry hops & admin tab).
   isAdminResp = true;
   await h.api.refreshLive(true);
   await flushMicrotasks();
-  assert.equal(h.byId.get('vpn-conn-entries-card').hidden, false, 'Admin Connections must reveal zone-grouped entry loads');
-  const adminChainCells = findElements(h.byId.get('vpn-live-conns-list'), (el) => el.classList.contains('vpn-live-conn-chain'));
-  assert.ok(adminChainCells[0].textContent.includes('po0-gz → tencent-sh'), 'Admin Live Connections preserves full transit chain');
-  const zoneSections = findElements(h.byId.get('vpn-conn-entry-loads'), (el) => el.classList.contains('vpn-entry-zone-group'));
-  assert.deepEqual(zoneSections.map((el) => el.dataset.vpnEntryZone), ['CN-GD', 'HK', 'US'], 'Zones must sort neutrally alphabetically across all regions');
-
-  // Admin -> Transit also renders zone-grouped Multi-Entry Load Balancing!
+  assert.equal(h.byId.get('vpn-conn-entries-card').hidden, true, 'Desktop Connections must stay personal even when is_admin=true');
+  const personalChainCells = findElements(h.byId.get('vpn-live-conns-list'), (el) => el.classList.contains('vpn-live-conn-chain'));
+  assert.ok(!personalChainCells[0].textContent.includes('po0-gz'), 'Desktop Live Connections strips internal entry hops even for admin accounts');
   h.api.switchTab('admin');
   await flushMicrotasks();
-  h.api.switchAdminSubTab('transit');
-  const adminZones = findElements(h.byId.get('vpn-admin-entry-loads'), (el) => el.classList.contains('vpn-entry-zone-group'));
-  assert.deepEqual(adminZones.map((el) => el.dataset.vpnEntryZone), ['CN-GD', 'HK', 'US']);
+  assert.equal(h.api.getState().tab, 'home');
 
   h.setView('overview');
   assert.equal(h.clock.activeCount(), 0, 'Leaving view must clear all timers including locate highlight timer');
@@ -5064,80 +4701,11 @@ async function checkYacdMetaRedesignStreamingRulesProvidersAndMasterDetailAdmin(
   await flushMicrotasks();
   assert.equal(h.byId.get('vpn-notice').hidden, false, 'Unsupported rule provider refresh must show graceful localized notice');
 
-  // 2d. Admin -> Nodes: Compact Master-Detail (Search, Role Filter, Card/List View Toggle, Slide-Over Drawer + Unsaved Guard)!
+  // 2d. Desktop strictly forbids Admin tab even when topology.is_admin=true!
   h.api.switchTab('admin');
   await flushMicrotasks();
-  const masterList = h.byId.get('vpn-admin-nodes-list');
-  assert.equal(findElements(masterList, (el) => el.tagName === 'INPUT' || el.tagName === 'SELECT').length, 0);
-  const allItems = findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'));
-  assert.equal(allItems.length, 3);
-  assert.ok(collectText(allItems[0]).includes('Guangzhou Entry'), 'Must display display_name || name');
-  assert.ok(collectText(allItems[0]).includes('Unlimited'), 'Zero monthly quota renders Unlimited');
-  assert.ok(collectText(allItems[1]).includes('Tokyo Exit Alpha') && collectText(allItems[1]).includes('P90'));
-
-  // Search filter
-  const adminSearch = h.byId.get('vpn-admin-nodes-search');
-  adminSearch.value = 'Tokyo';
-  adminSearch.dispatchEvent('input');
-  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 1);
-  adminSearch.value = '';
-  adminSearch.dispatchEvent('input');
-
-  // Role filter chips
-  h.adminRoleFilterBtns.find((b) => b.dataset.vpnAdminRole === 'exit').click();
-  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 1);
-  h.adminRoleFilterBtns.find((b) => b.dataset.vpnAdminRole === 'all').click();
-  assert.equal(findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item')).length, 3);
-
-  // Card / List view toggle persists to localStorage!
-  assert.equal(masterList.classList.contains('is-cards'), true);
-  h.adminViewToggleBtns.find((b) => b.dataset.vpnAdminNodesView === 'list').click();
-  assert.equal(masterList.classList.contains('is-list'), true);
-  assert.equal(JSON.parse(h.localStorage.getItem('mh_vpn_admin_nodes_view')), 'list');
-  h.adminViewToggleBtns.find((b) => b.dataset.vpnAdminNodesView === 'cards').click();
-  assert.equal(masterList.classList.contains('is-cards'), true);
-
-  // Click card to open Slide-Over Drawer -> edit -> Escape shows non-blocking unsaved-change bar -> Keep Editing -> Backdrop -> Discard!
-  findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'))[1].click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
-  assert.equal(h.byId.get('vpn-admin-drawer-title').textContent, 'Tokyo Exit Alpha');
-
-  const drawerHostInput = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com')[0];
-  drawerHostInput.value = 'jp-edited.example.com';
-  drawerHostInput.dispatchEvent('input');
-  assert.equal(h.api.hasDirtyDrafts(), true);
-
-  // Escape while dirty reveals inline discard confirmation instead of silently dropping edits!
-  h.doc.dispatch('keydown', { key: 'Escape' });
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false, 'Dirty drawer must not close silently on Escape');
-  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, false, 'Dirty close attempt must show inline discard confirmation bar');
-
-  // Keep Editing hides confirmation and preserves edits
-  h.byId.get('vpn-admin-drawer-keep').click();
-  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, true);
-  assert.equal(h.api.getState().adminNodeDrafts.n2.vpn_public_host, 'jp-edited.example.com');
-
-  // Reset Draft reverts cleanly without closing drawer
-  h.byId.get('vpn-admin-drawer-reset').click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
-  assert.equal(h.api.getState().adminNodeDrafts.n2.dirty, false);
-  assert.equal(h.api.getState().adminNodeDrafts.n2.vpn_public_host, 'jp.example.com');
-
-  // Dirty again -> Backdrop click -> Discard closes drawer & resets draft!
-  const drawerHostInput2 = findElements(h.byId.get('vpn-admin-drawer-body'), (el) => el.tagName === 'INPUT' && el.placeholder === 'jp1.example.com')[0];
-  drawerHostInput2.value = 'jp-temp.example.com';
-  drawerHostInput2.dispatchEvent('input');
-  h.byId.get('vpn-admin-node-drawer').click();
-  assert.equal(h.byId.get('vpn-admin-drawer-discard-bar').hidden, false);
-  h.byId.get('vpn-admin-drawer-discard').click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, true, 'Discarding must close detail drawer');
-  assert.equal(h.api.hasDirtyDrafts(), false, 'Discarding must clear dirty draft lease');
-
-  // Open clean drawer -> Escape closes immediately!
-  findElements(masterList, (el) => el.classList.contains('vpn-admin-node-item'))[0].click();
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, false);
-  h.doc.dispatch('keydown', { key: 'Escape' });
-  assert.equal(h.byId.get('vpn-admin-node-drawer').hidden, true, 'Clean drawer must close immediately on Escape');
+  assert.equal(h.api.getState().tab, 'home', 'Desktop must clamp Admin tab back to Home');
+  assert.equal(h.byId.get('vpn-admin-nodes-list'), undefined, 'Desktop must not mount admin nodes list');
 
   h.setView('overview');
   assert.equal(h.clock.activeCount(), 0, 'Leaving VPN view must leave zero active timers');
@@ -5574,8 +5142,8 @@ async function checkNonAdminDeviceExitScopesInSettings() {
   await h.api.refreshLive(true);
   await flushMicrotasks();
 
-  // Admin tab must stay hidden for non-admin users, while Settings renders Device Exit Scopes!
-  assert.equal(h.byId.get('vpn-tab-admin').hidden, true, 'Non-admin user must NOT see Admin tab');
+  // Desktop never mounts an Admin tab, while Settings renders Device Exit Scopes!
+  assert.equal(h.byId.get('vpn-tab-admin'), undefined, 'Desktop must NOT mount #vpn-tab-admin');
   h.api.switchTab('settings');
   await flushMicrotasks();
 
@@ -5810,116 +5378,21 @@ async function checkDeviceExitScopeGrantFilterStaleRemovalAndFailedInherit() {
 }
 
 async function checkAdminGrantsAndTransitAppleNativeRedesign() {
-  let grantUpdateCalls = [];
-  let transitUpsertCalls = [];
-  let resetTrafficCalls = [];
-  let policiesState = [];
-
-  const adminNodes = [
-    { node_id: 'ex-tyo', name: 'vps-tyo-01', display_name: 'V.PS(TYO)', vpn_role: 'exit', vpn_region: 'JP', online: true },
-    { node_id: 'ex-fra', name: 'ruvds-fra-01', display_name: 'RuVDS(FRA)', vpn_role: 'exit', vpn_region: 'DE', online: true },
-    { node_id: 'en-hk', name: 'po0-hk-01', display_name: 'PO0(HK)', vpn_role: 'both', vpn_region: 'HK', online: true },
-    { node_id: 'en-hou', name: 'houston-01', display_name: 'Houston(chentao)', vpn_role: 'entry', vpn_region: 'US', online: false },
-  ];
-  let membersState = [
-    {
-      user_id: 'u-admin',
-      username: 'owner',
-      display_name: 'Owner Admin',
-      email: 'owner@example.com',
-      is_admin: true,
-      allowed_exit_node_ids: [],
-      allowed_entry_node_ids: [],
-      allow_direct_exit: true,
-      credential_rev: 3,
-      traffic_used_bytes: 0,
-      traffic_quota_bytes: null,
-    },
-    {
-      user_id: 'u-alice',
-      username: 'alice',
-      display_name: 'Alice Chen',
-      email: 'alice@example.com',
-      is_admin: false,
-      allowed_exit_node_ids: ['ex-tyo', 'ex-fra', 'en-hk'],
-      allowed_entry_node_ids: ['en-hk'],
-      allow_direct_exit: true,
-      credential_rev: 2,
-      traffic_used_bytes: 12 * 1024 * 1024,
-      traffic_quota_bytes: 500 * vpnMod.BYTES_PER_GB,
-      traffic_reset_day: 1,
-      speed_limit_mbps: 200,
-      device_limit: 5,
-      suspended: false,
-    },
-    {
-      user_id: 'u-bob',
-      username: 'bob',
-      display_name: 'Bob Guest',
-      email: 'bob@example.com',
-      is_admin: false,
-      allowed_exit_node_ids: [],
-      allowed_entry_node_ids: [],
-      allow_direct_exit: false,
-      credential_rev: 0,
-      traffic_used_bytes: 0,
-      traffic_quota_bytes: null,
-      traffic_reset_day: 1,
-      suspended: false,
-    },
-  ];
-
+  // Desktop Companion is strictly a 7-tab personal client even for super-admin accounts.
+  // Verify zero admin RPC calls are issued and all admin actions are safe no-ops.
+  let adminCalls = 0;
   const h = createHarness({
     initialView: 'vpn',
-    invoke: async (cmd, args) => {
+    invoke: async (cmd) => {
+      if (cmd.startsWith('cmd_vpn_admin_')) {
+        adminCalls += 1;
+        throw new Error('Desktop must never invoke ' + cmd);
+      }
       if (cmd === 'cmd_vpn_status') {
-        return {
-          running: true,
-          enabled: true,
-          gateway_mode: 'proxy',
-          route_mode: 'rule',
-          listen_addr: '127.0.0.1:7890',
-          template_preset: 'none',
-          group_selections: {},
-          custom_rules: [],
-          apply_state: 'applied',
-          entry_loads: [
-            { entry_node_id: 'en-gd', entry_name: 'gz-01', display_name: 'Guangzhou(CN)', zone: 'CN-GD', protocol: 'vless_reality', rtt_ms: 14, healthy: true, active_interactive: 2, active_bulk: 0, active_udp: 0 },
-            { entry_node_id: 'en-sh', entry_name: 'sh-01', display_name: 'Shanghai(CN)', zone: 'CN-SH', protocol: 'hysteria2', rtt_ms: 18, healthy: true, active_interactive: 1, active_bulk: 0, active_udp: 0 },
-            { entry_node_id: 'en-hk', entry_name: 'po0-hk-01', display_name: 'PO0(HK)', zone: 'HK', protocol: 'vless_reality', rtt_ms: 28, healthy: true, active_interactive: 3, active_bulk: 1, active_udp: 0 },
-            { entry_node_id: 'en-jp', entry_name: 'jp-01', display_name: 'V.PS(TYO)', zone: 'JP', protocol: 'wireguard', rtt_ms: 48, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
-            { entry_node_id: 'en-jpiplc', entry_name: 'jpiplc-01', display_name: 'DataWave(JP-IPLC)', zone: 'JP-IPLC', protocol: 'ss2022', rtt_ms: 35, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
-            { entry_node_id: 'en-sg', entry_name: 'sg-01', display_name: 'DataWave(SG)', zone: 'SG', protocol: 'vless_reality', rtt_ms: 52, healthy: true, active_interactive: 0, active_bulk: 0, active_udp: 0 },
-          ],
-        };
+        return defaultStatus({ running: true, enabled: true, gateway_mode: 'proxy', route_mode: 'rule' });
       }
       if (cmd === 'cmd_vpn_topology') {
-        return defaultTopology({ is_admin: true });
-      }
-      if (cmd === 'cmd_vpn_admin_nodes') return { nodes: adminNodes };
-      if (cmd === 'cmd_vpn_admin_grants') return { members: membersState };
-      if (cmd === 'cmd_vpn_admin_transit_list') return { policies: policiesState };
-      if (cmd === 'cmd_vpn_admin_grant_update') {
-        grantUpdateCalls.push(args);
-        membersState = membersState.map((m) =>
-          m.user_id === args.userId
-            ? Object.assign({}, m, args.update, { credential_rev: (m.credential_rev || 0) + 1 })
-            : m,
-        );
-        return membersState.find((m) => m.user_id === args.userId);
-      }
-      if (cmd === 'cmd_vpn_admin_grant_reset_traffic') {
-        resetTrafficCalls.push(args);
-        return { ok: true };
-      }
-      if (cmd === 'cmd_vpn_admin_transit_upsert') {
-        transitUpsertCalls.push(args.policy);
-        if (args.policy.delete) {
-          policiesState = policiesState.filter((p) => p.id !== args.policy.id);
-        } else {
-          policiesState = [Object.assign({ id: 'pol-42' }, args.policy)];
-        }
-        return { policies: policiesState };
+        return defaultTopology({ is_admin: true, can_manage_admin: true });
       }
       if (cmd === 'cmd_vpn_templates') return { templates: [] };
       return {};
@@ -5930,164 +5403,19 @@ async function checkAdminGrantsAndTransitAppleNativeRedesign() {
   await flushMicrotasks();
   h.api.switchTab('admin');
   await flushMicrotasks();
+  assert.equal(h.api.getState().tab, 'home');
+  assert.equal(await h.api.saveAdminNode('n1'), false);
+  assert.equal(await h.api.saveTransitPolicy(), false);
+  assert.equal(await h.api.deleteTransitPolicy({ id: 'p1' }), false);
+  assert.equal(await h.api.saveAdminGrant('u1'), false);
+  assert.equal(adminCalls, 0, 'Desktop must issue zero cmd_vpn_admin_* RPC calls');
 
-  // ── A. Account Grants Master-Detail (ZERO raw checkboxes!) ───────────
-  h.api.switchAdminSubTab('grants');
-  await flushMicrotasks();
-
-  assert.equal(h.byId.get('vpn-grants-count-all').textContent, '3');
-  assert.equal(h.byId.get('vpn-grants-count-configured').textContent, '2', 'Admin + Alice with grants are Configured');
-  assert.equal(h.byId.get('vpn-grants-count-unconfigured').textContent, '1', 'Bob with 0 grants & rev 0 is Unconfigured');
-
-  const grantsList = h.byId.get('vpn-admin-grants-list');
-  assert.equal(findElements(grantsList, (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length, 0);
-  const allCards = findElements(grantsList, (el) => el.classList.contains('vpn-grant-card'));
-  assert.equal(allCards.length, 3);
-
-  // Verify display_name preference & compact summary chips on Alice's card.
-  const aliceCard = allCards.find((c) => c.dataset.vpnGrantUserId === 'u-alice');
-  const aliceText = collectText(aliceCard);
-  assert.ok(aliceText.includes('Alice Chen'));
-  assert.ok(aliceText.includes('3 Exits · V.PS(TYO), RuVDS(FRA) +1'), 'Exit summary must use display_name with +M overflow, got: ' + aliceText);
-  assert.ok(aliceText.includes('1 Entries · PO0(HK)'), 'Entry summary must use display_name, got: ' + aliceText);
-  assert.ok(aliceText.includes('Direct Exit'), 'Direct Exit pill must render when enabled');
-
-  // Filter pills: Unconfigured -> only Bob; Configured -> Owner + Alice; Search -> Alice.
-  h.adminGrantsFilterBtns.find((b) => b.dataset.vpnGrantsFilter === 'unconfigured').click();
-  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card')).length, 1);
-  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card'))[0].dataset.vpnGrantUserId, 'u-bob');
-
-  h.adminGrantsFilterBtns.find((b) => b.dataset.vpnGrantsFilter === 'all').click();
-  const grantsSearch = h.byId.get('vpn-admin-grants-search');
-  grantsSearch.value = 'alice@example';
-  grantsSearch.dispatchEvent('input');
-  assert.equal(findElements(grantsList, (el) => el.classList.contains('vpn-grant-card')).length, 1);
-  grantsSearch.value = '';
-  grantsSearch.dispatchEvent('input');
-
-  // Admin card Reset Traffic works and clicking admin card never opens drawer.
-  const adminResetBtn = findElements(grantsList, (el) => el.dataset.vpnGrantReset === 'u-admin')[0];
-  assert.ok(adminResetBtn);
-  adminResetBtn.click();
-  await flushMicrotasks();
-  assert.equal(resetTrafficCalls.length, 1);
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true);
-
-  // Click Bob's card -> opens slide-over drawer -> ZERO raw checkboxes!
-  const bobCard = findElements(grantsList, (el) => el.classList.contains('vpn-grant-card') && el.dataset.vpnGrantUserId === 'u-bob')[0];
-  bobCard.click();
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
-  assert.equal(h.byId.get('vpn-grant-drawer-title').textContent, 'Bob Guest');
-  assert.equal(h.byId.get('vpn-grant-drawer-avatar').textContent, 'B');
-  const drawerBody = h.byId.get('vpn-grant-drawer-body');
-  assert.equal(findElements(drawerBody, (el) => el.tagName === 'INPUT' && el.type === 'checkbox').length, 0);
-
-  // Check node chip uses display_name + flag and tooltip includes raw name.
-  const tyoChip = findElements(drawerBody, (el) => el.dataset.vpnGrantExitId === 'ex-tyo')[0];
-  assert.ok(tyoChip && collectText(tyoChip).includes('V.PS(TYO)'), 'Exit chip must prefer display_name');
-  assert.ok(tyoChip.title.includes('vps-tyo-01'), 'Exit chip tooltip must include raw hostname when display_name differs');
-
-  // Select All Exits -> counter becomes 3 / 3 -> Clear Exits -> 0 / 3 -> toggle ex-tyo -> 1 / 3!
-  findElements(drawerBody, (el) => el.dataset.vpnGrantExitsAll === '1')[0].click();
-  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '3 / 3');
-  findElements(drawerBody, (el) => el.dataset.vpnGrantExitsClear === '1')[0].click();
-  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '0 / 3');
-  findElements(drawerBody, (el) => el.dataset.vpnGrantExitId === 'ex-tyo')[0].click();
-  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantExitsCount === '1')[0].textContent, '1 / 3');
-
-  // Select All Entries + toggle Allow Direct Exit iOS switch + edit speed limit!
-  findElements(drawerBody, (el) => el.dataset.vpnGrantEntriesAll === '1')[0].click();
-  assert.equal(findElements(drawerBody, (el) => el.dataset.vpnGrantEntriesCount === '1')[0].textContent, '2 / 2');
-  findElements(drawerBody, (el) => el.dataset.vpnGrantDirectSwitch === '1')[0].click();
-  const speedInp = findElements(drawerBody, (el) => el.dataset.vpnGrantField === 'speed_limit_mbps')[0];
-  speedInp.value = '300';
-  speedInp.dispatchEvent('input');
-
-  // Press Escape -> closes drawer while preserving dirty draft!
-  h.doc.dispatch('keydown', { key: 'Escape' });
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'Escape must close grant drawer');
-  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true, 'Closing drawer must preserve dirty draft');
-
-  // Reopen via Manage button and click Save & Push -> saves payload and closes drawer!
-  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-  assert.equal(grantUpdateCalls.length, 1);
-  assert.deepEqual(Array.from(grantUpdateCalls[0].update.allowed_exit_node_ids), ['ex-tyo']);
-  assert.deepEqual(Array.from(grantUpdateCalls[0].update.allowed_entry_node_ids), ['en-hk', 'en-hou']);
-  assert.equal(grantUpdateCalls[0].update.allow_direct_exit, true);
-  assert.equal(grantUpdateCalls[0].update.speed_limit_mbps, 300);
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'Save & Push must close grant drawer on clean success');
-
-  // ── B. Transit Policies & Compact Zone Grid (ZERO raw checkboxes!) ───
-  h.api.switchAdminSubTab('transit');
-  await flushMicrotasks();
-
-  // 6 zone cluster cards rendered with display_name labels!
-  const zoneGroups = findElements(h.byId.get('vpn-admin-entry-loads'), (el) => el.classList.contains('vpn-entry-zone-group'));
-  assert.deepEqual(zoneGroups.map((z) => z.dataset.vpnEntryZone), ['CN-GD', 'CN-SH', 'HK', 'JP', 'JP-IPLC', 'SG']);
-  assert.ok(collectText(h.byId.get('vpn-admin-entry-loads')).includes('Guangzhou(CN)'), 'Zone load card must prefer display_name');
-
-  // ZERO raw checkboxes in Transit Policies!
-  assert.equal(findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.tagName === 'INPUT').length, 0);
-  assert.equal(findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.tagName === 'INPUT').length, 0);
-
-  // Mode segmented pill clicks sync hidden select & draft!
-  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
-  assert.equal(h.api.getState().transitFormDraft.mode, 'pin_chain');
-  assert.equal(h.byId.get('vpn-transit-mode').value, 'pin_chain');
-
-  // Numbered Pinned Entry Priority chips: pick en-hou (#1), then en-hk (#2); unpick en-hou -> en-hk renumbers to #1!
-  const enHouChip = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0];
-  const enHkChip = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hk')[0];
-  assert.ok(collectText(enHouChip()).includes('Houston(chentao)'), 'Transit entry chip must prefer display_name');
-  enHouChip().click();
-  enHkChip().click();
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hou', 'en-hk']);
-  assert.equal(findElements(enHouChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '1');
-  assert.equal(findElements(enHkChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '2');
-  enHouChip().click();
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hk']);
-  assert.equal(findElements(enHkChip(), (el) => el.classList.contains('vpn-pick-order'))[0].textContent, '1', 'Removing #1 must renumber remaining entry to #1');
-
-  // Numbered Protocol Priority chips + Forbid Direct UDP iOS switch!
-  findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.dataset.transitProto === 'vless_reality')[0].click();
-  findElements(h.byId.get('vpn-transit-protos-box'), (el) => el.dataset.transitProto === 'hysteria2')[0].click();
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.protocol_order), ['vless_reality', 'hysteria2']);
-  const noUdpSw = h.byId.get('vpn-transit-no-udp');
-  assert.equal(noUdpSw.getAttribute('role'), 'switch');
-  assert.equal(noUdpSw.getAttribute('aria-checked'), 'false');
-  noUdpSw.click();
-  assert.equal(noUdpSw.getAttribute('aria-checked'), 'true');
-  assert.equal(noUdpSw.classList.contains('is-on'), true);
-
-  // Save policy -> verify payload & rendered policy card with display_name + route chips!
-  h.byId.get('vpn-transit-save').click();
-  await flushMicrotasks();
-  assert.equal(transitUpsertCalls.length, 1);
-  assert.equal(transitUpsertCalls[0].mode, 'pin_chain');
-  assert.deepEqual(Array.from(transitUpsertCalls[0].pinned_entry_node_ids), ['en-hk']);
-  assert.deepEqual(Array.from(transitUpsertCalls[0].protocol_order), ['vless_reality', 'hysteria2']);
-  assert.equal(transitUpsertCalls[0].forbid_direct_udp, true);
-  const policyText = collectText(h.byId.get('vpn-admin-transit-list'));
-  assert.ok(policyText.includes('1 PO0(HK)'), 'Saved policy must show numbered pinned chain with display_name, got: ' + policyText);
-  assert.ok(policyText.includes('VLESS-REALITY · Hysteria2'), 'Saved policy must show protocol priority chip');
-  assert.ok(policyText.includes('No Direct UDP'), 'Saved policy must show No Direct UDP chip');
-
-  // identityReset clears drawer, search, filter, and drafts cleanly!
-  h.bumpAuthEpoch();
-  h.setMode('guest');
-  for (const fn of h.storeListeners.identityReset) fn();
-  assert.equal(h.api.getState().adminGrantDrawerUserId, null);
-  assert.equal(h.api.getState().adminGrantsSearch, '');
-  assert.equal(h.api.getState().adminGrantsFilter, 'all');
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true);
+  h.setView('overview');
   assert.equal(h.clock.activeCount(), 0);
 }
 
 async function checkV72DesktopCodexAuditFixes() {
-  // ── Pure helper sanity for P1 #4 Desktop (`nonNegativeIntOrNull`) ────
+  // Pure helper sanity for `nonNegativeIntOrNull`.
   assert.equal(vpnMod.nonNegativeIntOrNull('0'), 0);
   assert.equal(vpnMod.nonNegativeIntOrNull(0), 0);
   assert.equal(vpnMod.nonNegativeIntOrNull(' 0 '), 0);
@@ -6098,317 +5426,6 @@ async function checkV72DesktopCodexAuditFixes() {
   assert.equal(vpnMod.nonNegativeIntOrNull(undefined), null);
   assert.equal(vpnMod.nonNegativeIntOrNull('-1'), null);
   assert.equal(vpnMod.nonNegativeIntOrNull('abc'), null);
-
-  let grantUpdateCalls = [];
-  let transitUpsertCalls = [];
-  let deferNextGrantsFetch = false;
-  let resolveDeferredGrantsFetch = null;
-
-  const adminNodes = [
-    { node_id: 'ex-tyo', name: 'vps-tyo-01', display_name: 'V.PS(TYO)', vpn_role: 'exit', vpn_region: 'JP', online: true },
-    { node_id: 'en-hk', name: 'po0-hk-01', display_name: 'PO0(HK)', vpn_role: 'both', vpn_region: 'HK', online: true },
-    { node_id: 'en-hou', name: 'houston-01', display_name: 'Houston', vpn_role: 'entry', vpn_region: 'US', online: true },
-  ];
-  const initialChains = [
-    {
-      name: 'GZ-HK-Chain',
-      hop_node_ids: ['en-hou', 'en-hk'],
-      client_regions: ['CN'],
-      priority: 10,
-    },
-  ];
-  let policiesState = [
-    {
-      id: 'pol-multihop',
-      target_exit_node_id: 'ex-tyo',
-      target_user_id: null,
-      mode: 'auto',
-      pinned_entry_node_ids: ['en-hk'],
-      protocol_order: ['vless_reality'],
-      forbid_direct_udp: false,
-      transit_chains: initialChains,
-      fallback_to_auto: false,
-    },
-  ];
-  let membersState = [
-    {
-      user_id: 'u-zero',
-      username: 'unlimited_user',
-      display_name: 'Zero Unlimited',
-      email: 'zero@example.com',
-      is_admin: false,
-      allowed_exit_node_ids: ['ex-tyo'],
-      allowed_entry_node_ids: ['en-hk'],
-      allow_direct_exit: true,
-      credential_rev: 1,
-      traffic_used_bytes: 0,
-      traffic_quota_bytes: null,
-      traffic_reset_day: 1,
-      max_concurrent_flows: 0,
-      suspended: false,
-    },
-    {
-      user_id: 'u-bob',
-      username: 'bob',
-      display_name: 'Bob Member',
-      email: 'bob@example.com',
-      is_admin: false,
-      allowed_exit_node_ids: ['ex-tyo'],
-      allowed_entry_node_ids: ['en-hk'],
-      allow_direct_exit: false,
-      credential_rev: 1,
-      traffic_used_bytes: 0,
-      traffic_quota_bytes: null,
-      traffic_reset_day: 1,
-      max_concurrent_flows: 256,
-      suspended: false,
-    },
-  ];
-
-  const h = createHarness({
-    initialView: 'vpn',
-    invoke: async (cmd, args) => {
-      if (cmd === 'cmd_vpn_status') {
-        return {
-          running: true,
-          enabled: true,
-          gateway_mode: 'proxy',
-          route_mode: 'rule',
-          listen_addr: '127.0.0.1:7890',
-          template_preset: 'none',
-          group_selections: {},
-          custom_rules: [],
-          apply_state: 'applied',
-        };
-      }
-      if (cmd === 'cmd_vpn_topology') return defaultTopology({ is_admin: true });
-      if (cmd === 'cmd_vpn_admin_nodes') return { nodes: adminNodes };
-      if (cmd === 'cmd_vpn_admin_grants') {
-        if (deferNextGrantsFetch) {
-          deferNextGrantsFetch = false;
-          await new Promise((resolve) => {
-            resolveDeferredGrantsFetch = resolve;
-          });
-        }
-        return { members: membersState.map((m) => Object.assign({}, m)) };
-      }
-      if (cmd === 'cmd_vpn_admin_transit_list') return { policies: policiesState };
-      if (cmd === 'cmd_vpn_admin_grant_update') {
-        grantUpdateCalls.push(args);
-        membersState = membersState.map((m) =>
-          m.user_id === args.userId
-            ? Object.assign({}, m, args.update, { credential_rev: (m.credential_rev || 0) + 1 })
-            : m,
-        );
-        return membersState.find((m) => m.user_id === args.userId);
-      }
-      if (cmd === 'cmd_vpn_admin_transit_upsert') {
-        transitUpsertCalls.push(args.policy);
-        if (args.policy.delete) {
-          policiesState = policiesState.filter((p) => p.id !== args.policy.id);
-        } else {
-          policiesState = [Object.assign({ id: 'pol-multihop' }, args.policy)];
-        }
-        return { policies: policiesState };
-      }
-      if (cmd === 'cmd_vpn_templates') return { templates: [] };
-      return {};
-    },
-  });
-
-  await h.api.refreshLive(true);
-  await flushMicrotasks();
-  h.api.switchTab('admin');
-  await flushMicrotasks();
-
-  // ── 1. P1 #1: Edit & save transit policy preserves transit_chains & fallback_to_auto ──
-  h.api.switchAdminSubTab('transit');
-  await flushMicrotasks();
-
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.transit_chains), []);
-  assert.equal(h.api.getState().transitFormDraft.fallback_to_auto, true);
-
-  const transitList = h.byId.get('vpn-admin-transit-list');
-  const editBtn = findElements(transitList, (el) => el.tagName === 'BUTTON' && el.textContent === 'Edit')[0];
-  assert.ok(editBtn, 'P1 #1: existing multi-hop transit policy card must render an Edit button');
-  editBtn.click();
-
-  const loadedDraft = h.api.getState().transitFormDraft;
-  assert.equal(loadedDraft.fallback_to_auto, false, 'P1 #1: Edit must load fallback_to_auto=false');
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(loadedDraft.transit_chains)),
-    initialChains,
-    'P1 #1: Edit must clone and preserve transit_chains',
-  );
-  assert.notEqual(loadedDraft.transit_chains, initialChains, 'P1 #1: transit_chains in draft must be cloned');
-
-  // Toggle an unrelated field (forbid_direct_udp) and save -> must preserve both fields!
-  h.byId.get('vpn-transit-no-udp').click();
-  h.byId.get('vpn-transit-save').click();
-  await flushMicrotasks();
-
-  assert.equal(transitUpsertCalls.length, 1);
-  assert.equal(transitUpsertCalls[0].forbid_direct_udp, true);
-  assert.equal(transitUpsertCalls[0].fallback_to_auto, false, 'P1 #1: save payload must preserve fallback_to_auto=false');
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(transitUpsertCalls[0].transit_chains)),
-    initialChains,
-    'P1 #1: save payload must preserve multi-hop transit_chains',
-  );
-
-  // After clean save, draft resets to fresh defaults (transit_chains: [], fallback_to_auto: true).
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.transit_chains), []);
-  assert.equal(h.api.getState().transitFormDraft.fallback_to_auto, true);
-
-  // ── 2. P2 #1: direct_only disables entry chips & Clear while preserving selections ──
-  const entryChips = () => findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.classList.contains('vpn-pick-chip'));
-  const entriesClearBtn = h.byId.get('vpn-transit-entries-clear');
-  const entriesGroup = h.byId.get('vpn-transit-entries-group');
-
-  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
-  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0].click();
-  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hk')[0].click();
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hou', 'en-hk']);
-  assert.equal(entriesClearBtn.disabled, false);
-  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'false');
-  assert.ok(entryChips().every((b) => b.disabled === false && b.getAttribute('aria-disabled') === 'false'));
-
-  // Switch to direct_only -> chips & Clear genuinely disabled; clicks are no-ops; draft selections retained!
-  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'direct_only').click();
-  assert.equal(entriesGroup.classList.contains('is-muted-section'), true);
-  assert.equal(entriesClearBtn.disabled, true, 'P2 #1: Clear button must be disabled in direct_only');
-  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'true');
-  assert.ok(
-    entryChips().length >= 2 && entryChips().every((b) => b.disabled === true && b.getAttribute('aria-disabled') === 'true'),
-    'P2 #1: All entry chips must be disabled with aria-disabled=true in direct_only',
-  );
-
-  // Attempt clicks on disabled entry chip & Clear button -> strict no-op, draft preserved!
-  const revBeforeDisabledClicks = h.api.getState().transitFormDraft.editRev;
-  entryChips()[0].click();
-  entriesClearBtn.click();
-  assert.deepEqual(
-    Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids),
-    ['en-hou', 'en-hk'],
-    'P2 #1: Clicking disabled entry chip or Clear in direct_only must be a no-op',
-  );
-  assert.equal(h.api.getState().transitFormDraft.editRev, revBeforeDisabledClicks);
-
-  // Switch back to pin_chain -> selections restored & controls re-enabled!
-  h.transitModeSegBtns.find((b) => b.dataset.vpnTransitMode === 'pin_chain').click();
-  assert.equal(entriesGroup.classList.contains('is-muted-section'), false);
-  assert.deepEqual(
-    Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids),
-    ['en-hou', 'en-hk'],
-    'P2 #1: Switching back from direct_only to pin_chain must retain pinned_entry_node_ids',
-  );
-  assert.equal(entriesClearBtn.disabled, false);
-  assert.equal(entriesClearBtn.getAttribute('aria-disabled'), 'false');
-  assert.ok(entryChips().every((b) => b.disabled === false && b.getAttribute('aria-disabled') === 'false'));
-
-  // Clicking an entry chip works again once re-enabled.
-  findElements(h.byId.get('vpn-transit-entries-box'), (el) => el.dataset.transitEntryId === 'en-hou')[0].click();
-  assert.deepEqual(Array.from(h.api.getState().transitFormDraft.pinned_entry_node_ids), ['en-hk']);
-
-  // ── 3. P1 #4 Desktop: max_concurrent_flows preserves 0 (unlimited) vs null (blank/default) ──
-  h.api.switchAdminSubTab('grants');
-  await flushMicrotasks();
-
-  const grantsList = h.byId.get('vpn-admin-grants-list');
-  const drawerBody = h.byId.get('vpn-grant-drawer-body');
-  const getGrantField = (name) => findElements(drawerBody, (el) => el.dataset.vpnGrantField === name)[0];
-
-  // Member with server max_concurrent_flows === 0: input shows '0' and untouched save sends 0!
-  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-zero')[0].click();
-  assert.equal(getGrantField('max_concurrent_flows').value, '0', 'P1 #4: server max_concurrent_flows=0 must render as "0"');
-  const zeroSpeed = getGrantField('speed_limit_mbps');
-  zeroSpeed.value = '100';
-  zeroSpeed.dispatchEvent('input');
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-
-  assert.equal(grantUpdateCalls.length, 1);
-  assert.strictEqual(grantUpdateCalls[0].update.max_concurrent_flows, 0, 'P1 #4: untouched max_concurrent_flows=0 must stay 0');
-
-  // Member u-bob (256): explicitly enter '0' -> MUST send 0 (NOT null)!
-  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
-  assert.equal(getGrantField('max_concurrent_flows').value, '256');
-  const bobMaxFlows = getGrantField('max_concurrent_flows');
-  bobMaxFlows.value = '0';
-  bobMaxFlows.dispatchEvent('input');
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-
-  assert.equal(grantUpdateCalls.length, 2);
-  assert.strictEqual(grantUpdateCalls[1].update.max_concurrent_flows, 0, 'P1 #4: entering "0" must send 0 (explicit unlimited), NOT null');
-
-  // Reopen u-bob (now 0 on server) -> explicitly clear to blank '' -> MUST send null!
-  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
-  assert.equal(getGrantField('max_concurrent_flows').value, '0');
-  const bobMaxFlowsClear = getGrantField('max_concurrent_flows');
-  bobMaxFlowsClear.value = '';
-  bobMaxFlowsClear.dispatchEvent('input');
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-
-  assert.equal(grantUpdateCalls.length, 3);
-  assert.strictEqual(grantUpdateCalls[2].update.max_concurrent_flows, null, 'P1 #4: blank input must send null (server default cap)');
-
-  // ── 4. P2 #2: Edit during pending fetchAdminData() keeps grant drawer open & preserves draft ──
-  findElements(grantsList, (el) => el.dataset.vpnGrantManage === 'u-bob')[0].click();
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false);
-  const bobSpeed1 = getGrantField('speed_limit_mbps');
-  bobSpeed1.value = '300';
-  bobSpeed1.dispatchEvent('input');
-
-  deferNextGrantsFetch = true;
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-
-  // cmd_vpn_admin_grant_update has resolved, and fetchAdminData() is now suspended on cmd_vpn_admin_grants!
-  assert.equal(grantUpdateCalls.length, 4);
-  assert.equal(grantUpdateCalls[3].update.speed_limit_mbps, 300);
-  assert.ok(resolveDeferredGrantsFetch, 'P2 #2: fetchAdminData() must be awaiting deferred cmd_vpn_admin_grants');
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, false, 'P2 #2: drawer is still open while fetchAdminData() is pending');
-
-  // User makes a newer edit while fetchAdminData() is in flight!
-  const bobSpeed2 = getGrantField('speed_limit_mbps');
-  bobSpeed2.value = '777';
-  bobSpeed2.dispatchEvent('input');
-  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true);
-  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].speed_limit_mbps, '777');
-
-  // Now finish fetchAdminData() -> drawer MUST stay open and preserve '777'!
-  const doneFetch = resolveDeferredGrantsFetch;
-  resolveDeferredGrantsFetch = null;
-  doneFetch();
-  await flushMicrotasks();
-
-  assert.equal(
-    h.byId.get('vpn-grant-drawer').hidden,
-    false,
-    'P2 #2: editing grant drawer during pending fetchAdminData() must keep drawer open',
-  );
-  assert.equal(h.api.getState().adminGrantDrawerUserId, 'u-bob');
-  assert.equal(
-    h.api.getState().adminGrantDrafts['u-bob'].speed_limit_mbps,
-    '777',
-    'P2 #2: newer unsaved draft edit made during fetchAdminData() must be preserved',
-  );
-  assert.equal(h.api.getState().adminGrantDrafts['u-bob'].dirty, true);
-  assert.equal(getGrantField('speed_limit_mbps').value, '777');
-  assert.equal(h.byId.get('vpn-grant-drawer-save').disabled, false);
-
-  // Subsequent clean save pushes '777' and closes the drawer normally!
-  h.byId.get('vpn-grant-drawer-save').click();
-  await flushMicrotasks();
-  assert.equal(grantUpdateCalls.length, 5);
-  assert.equal(grantUpdateCalls[4].update.speed_limit_mbps, 777);
-  assert.equal(h.byId.get('vpn-grant-drawer').hidden, true, 'P2 #2: clean follow-up save must close drawer');
-  assert.equal(h.api.getState().adminGrantDrawerUserId, null);
-
-  h.setView('overview');
-  assert.equal(h.clock.activeCount(), 0);
 }
 
 async function checkDesktopSubscriptionsAndProfilesManager() {

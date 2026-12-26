@@ -1357,6 +1357,20 @@ mod runtime {
         }
     }
 
+    /// Cooldown between calm router Mihomo core pre-warm attempts when offline at boot.
+    const CORE_PREWARM_COOLDOWN: Duration = Duration::from_secs(30);
+
+    #[derive(Default)]
+    struct CorePrewarmState {
+        in_flight: bool,
+        last_attempt_at: Option<std::time::Instant>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    fn is_router_host() -> bool {
+        cfg!(feature = "router") || openwrt_mix::is_openwrt_host()
+    }
+
     type WsSinkSlot = Arc<std::sync::RwLock<Option<(u64, tokio::sync::mpsc::Sender<ClientMsg>)>>>;
 
     /// Top-level Smart Mesh VPN daemon runtime shared by `signaling`, `LocalAPI`, and `main`.
@@ -1364,6 +1378,7 @@ mod runtime {
         self_weak: std::sync::Weak<Self>,
         shutting_down: std::sync::atomic::AtomicBool,
         mihomo_recovery: Arc<std::sync::Mutex<MihomoRecoveryState>>,
+        core_prewarm: Arc<std::sync::Mutex<CorePrewarmState>>,
         netwatch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
         sub_sync_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
         subscriptions: tokio::sync::Mutex<subscriptions::SubscriptionResolver>,
@@ -1548,6 +1563,7 @@ mod runtime {
                 self_weak: weak.clone(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 mihomo_recovery: Arc::new(std::sync::Mutex::new(MihomoRecoveryState::default())),
+                core_prewarm: Arc::new(std::sync::Mutex::new(CorePrewarmState::default())),
                 netwatch_task: std::sync::Mutex::new(None),
                 sub_sync_task: std::sync::Mutex::new(None),
                 subscriptions: tokio::sync::Mutex::new(subscriptions_resolver),
@@ -1688,10 +1704,172 @@ mod runtime {
                         .await;
                 });
             }
+            // Pre-warm Mihomo core on low-flash routers (e.g. after reboot clears /tmp).
+            self.maybe_spawn_router_core_prewarm("ws_connect");
             VpnWsSinkGuard {
                 slot: Arc::clone(&self.ws_sink),
                 sink_gen,
             }
+        }
+
+        /// Spawn a single non-blocking, serialized, cooldown-gated background task on
+        /// router hosts to download and verify the managed Mihomo core into RAM `/tmp`
+        /// before the user clicks Start VPN.
+        fn maybe_spawn_router_core_prewarm(&self, trigger: &'static str) {
+            self.maybe_spawn_router_core_prewarm_for(trigger, is_router_host());
+        }
+
+        fn maybe_spawn_router_core_prewarm_for(
+            &self,
+            trigger: &'static str,
+            router_host: bool,
+        ) -> bool {
+            if !router_host
+                || self.server_url.is_empty()
+                || self.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return false;
+            }
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return false;
+            };
+            let Some(mgr) = self.self_weak.upgrade() else {
+                return false;
+            };
+            {
+                let mut g = self
+                    .core_prewarm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if g.in_flight {
+                    return false;
+                }
+                if g.last_attempt_at
+                    .is_some_and(|t| t.elapsed() < CORE_PREWARM_COOLDOWN)
+                {
+                    return false;
+                }
+                g.in_flight = true;
+                g.last_attempt_at = Some(std::time::Instant::now());
+            }
+            let prewarm_slot = Arc::clone(&self.core_prewarm);
+            let handle = rt.spawn(async move {
+                struct PrewarmInFlightGuard(Arc<std::sync::Mutex<CorePrewarmState>>);
+                impl Drop for PrewarmInFlightGuard {
+                    fn drop(&mut self) {
+                        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        g.in_flight = false;
+                        g.task = None;
+                    }
+                }
+                let _guard = PrewarmInFlightGuard(prewarm_slot);
+
+                if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if mgr.state.lock().await.core_installed {
+                    return;
+                }
+
+                match mihomo_core::ensure_mihomo_core(&mgr.server_url, &mgr.vpn_data_dir, false)
+                    .await
+                {
+                    Ok(installed) => {
+                        let installed_ver = installed.meta.display_version();
+                        let should_reconcile_stopped_enabled = {
+                            let mut st = mgr.state.lock().await;
+                            st.core_installed = true;
+                            if !st.running && st.mihomo.is_none() {
+                                st.core_engine = installed.meta.engine.clone();
+                                st.core_version = Some(installed_ver.clone());
+                            }
+                            st.cfg.enabled
+                                && st.cfg.gateway_mode != "off"
+                                && !st.running
+                                && st.mihomo.is_none()
+                        };
+                        tracing::info!(
+                            trigger,
+                            version = %installed_ver,
+                            path = %installed.binary_path.display(),
+                            should_reconcile_stopped_enabled,
+                            "vpn: router Mihomo core pre-warmed and verified"
+                        );
+                        if should_reconcile_stopped_enabled
+                            && !mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _reconcile_guard = mgr.reconcile_lock.lock().await;
+                            let still_needs_start = {
+                                let st = mgr.state.lock().await;
+                                st.cfg.enabled
+                                    && st.cfg.gateway_mode != "off"
+                                    && !st.running
+                                    && st.mihomo.is_none()
+                            };
+                            if still_needs_start {
+                                let epoch = mgr
+                                    .lifecycle_epoch
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                    .wrapping_add(1);
+                                if let Err(e) = mgr.reconcile_gateway_locked(epoch).await {
+                                    tracing::warn!(
+                                        trigger,
+                                        %e,
+                                        "vpn: post-prewarm gateway reconciliation failed"
+                                    );
+                                }
+                            }
+                        }
+                        mgr.notify_gateway_status_async();
+                    }
+                    Err(e) => {
+                        tracing::info!(
+                            trigger,
+                            %e,
+                            "vpn: router Mihomo core pre-warm deferred; will retry on reconnect/roam"
+                        );
+                    }
+                }
+            });
+            let mut g = self
+                .core_prewarm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.in_flight {
+                g.task = Some(handle);
+            }
+            true
+        }
+
+        /// Best-effort, non-blocking push of `ClientMsg::VpnGatewayStatus` over the
+        /// attached central management WebSocket so MeshHarbor device cards stay fresh
+        /// immediately after LocalAPI or local Web UI state changes.
+        fn notify_gateway_status_async(&self) {
+            if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let tx = self
+                .ws_sink
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, tx)| tx.clone());
+            let Some(tx) = tx else {
+                return;
+            };
+            let Some(mgr) = self.self_weak.upgrade() else {
+                return;
+            };
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            rt.spawn(async move {
+                if mgr.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let msg = mgr.build_server_gateway_status_with_heavy(false).await;
+                let _ = tx.try_send(msg);
+            });
         }
 
         /// Whether the primary central management WebSocket is currently attached.
@@ -1709,7 +1887,7 @@ mod runtime {
                 return Ok(());
             }
             let gw_mode = self.state.lock().await.cfg.gateway_mode.clone();
-            let is_router_host = cfg!(feature = "router") || openwrt_mix::is_openwrt_host();
+            let is_router_host = is_router_host();
             let env_override = std::env::var(local_web_ui::ENV_VPN_WEB_UI).ok();
             let (pol, secret) = {
                 let cfg = self.web_ui_cfg.lock().await;
@@ -1797,6 +1975,9 @@ mod runtime {
                 st.cfg.enabled && st.cfg.gateway_mode != "off"
             };
             if !should_start {
+                // On router hosts whose RAM `/tmp` was cleared on reboot, quietly pre-warm
+                // the managed Mihomo core in the background so it is ready before Start VPN.
+                self.maybe_spawn_router_core_prewarm("bootstrap");
                 return;
             }
             let epoch = self
@@ -2237,6 +2418,15 @@ mod runtime {
             if let Some(web_ui) = self.web_ui_server.lock().await.take() {
                 web_ui.stop().await;
             }
+            if let Some(task) = self
+                .core_prewarm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .task
+                .take()
+            {
+                task.abort();
+            }
             self.log_collector.shutdown();
             self.clear_pending_mihomo_recovery();
             let _reconcile_guard = self.reconcile_lock.lock().await;
@@ -2390,7 +2580,16 @@ mod runtime {
                     }
                 });
             } else {
-                let force_reapply_drift = self.state.lock().await.cfg.advanced.system_proxy_guard;
+                let (force_reapply_drift, needs_router_prewarm) = {
+                    let st = self.state.lock().await;
+                    (
+                        st.cfg.advanced.system_proxy_guard,
+                        !st.core_installed && !st.cfg.enabled,
+                    )
+                };
+                if needs_router_prewarm {
+                    self.maybe_spawn_router_core_prewarm("network_roam");
+                }
                 self.reconcile_system_proxy_drift_if_active(force_reapply_drift)
                     .await;
             }
@@ -4468,6 +4667,7 @@ mod runtime {
             }
             self.persist_gateway_config(&restored_cfg).await;
             res?;
+            self.notify_gateway_status_async();
             Ok(self.local_status().await)
         }
 
@@ -5851,6 +6051,7 @@ mod runtime {
             if !disarmed {
                 bail!("no pending rollback watchdog matches apply_id {expected_id}");
             }
+            self.notify_gateway_status_async();
             Ok(self.local_status().await)
         }
 
@@ -6409,6 +6610,7 @@ mod runtime {
                     self.runtime_rev
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.persist_gateway_config(&next_cfg).await;
+                    self.notify_gateway_status_async();
                     return Ok((self.local_status().await, None));
                 }
             }
@@ -6490,6 +6692,7 @@ mod runtime {
                         let tx_id = self
                             .arm_router_rollback_watchdog(window, wd_reason)
                             .await;
+                        self.notify_gateway_status_async();
                         return Ok((self.local_status().await, Some(tx_id)));
                     }
 
@@ -6583,6 +6786,7 @@ mod runtime {
                 }
             }
             res?;
+            self.notify_gateway_status_async();
             Ok((self.local_status().await, None))
         }
 
@@ -6630,12 +6834,12 @@ mod runtime {
                 }
                 true
             } else if is_running {
-                let start_cfg = {
-                    let mut st = self.state.lock().await;
-                    st.cfg.route_mode = norm.clone();
-                    build_vpn_start_config(&st.cfg)
+                let core_mode = match norm.as_str() {
+                    "global" => RouteMode::Global,
+                    "direct" => RouteMode::Direct,
+                    _ => RouteMode::Rule,
                 };
-                self.engine.update_config(start_cfg).await?;
+                self.engine.set_route_mode(core_mode)?;
                 true
             } else {
                 false
@@ -6650,6 +6854,7 @@ mod runtime {
             self.runtime_rev
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.persist_gateway_config(&cfg_to_persist).await;
+            self.notify_gateway_status_async();
             Ok(LocalVpnModeResult {
                 ok: true,
                 mode: norm,
@@ -6763,6 +6968,7 @@ mod runtime {
                 .runtime_rev
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .wrapping_add(1);
+            self.notify_gateway_status_async();
             Ok(LocalVpnSelectMemberResult {
                 revision,
                 group: group.to_string(),
@@ -6783,6 +6989,7 @@ mod runtime {
             let _ = self.select_group_member_core(group, member).await?;
             self.runtime_rev
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.notify_gateway_status_async();
             Ok(self.local_status_with_heavy(false).await)
         }
 
@@ -7302,6 +7509,7 @@ mod runtime {
                         st.last_error = st.sys_proxy_error.clone();
                         st.mihomo.is_some()
                     };
+                    self.notify_gateway_status_async();
                     if has_mihomo {
                         LocalVpnActionResult {
                             ok: true,
@@ -7665,6 +7873,7 @@ mod runtime {
                     st.last_error = st.sys_proxy_error.clone();
                 }
             }
+            self.notify_gateway_status_async();
             Ok(self.local_status().await)
         }
 
@@ -10106,7 +10315,11 @@ mod runtime {
         }
 
         async fn build_server_gateway_status(&self) -> ClientMsg {
-            let local = self.local_status().await;
+            self.build_server_gateway_status_with_heavy(true).await
+        }
+
+        async fn build_server_gateway_status_with_heavy(&self, include_heavy: bool) -> ClientMsg {
+            let local = self.local_status_with_heavy(include_heavy).await;
             let apply_state = match local.apply_state.as_str() {
                 "applied" => VpnGatewayApplyState::Applied,
                 "failed" => VpnGatewayApplyState::Failed,
@@ -16979,6 +17192,7 @@ mod runtime {
                 platform: mihomo_core::platform_token().unwrap().into(),
                 binary_filename: bin_name.into(),
                 binary_sha256: sha,
+                installed_at_ms: 0,
             };
             std::fs::write(
                 mihomo_core::core_meta_path(&vpn_dir),
@@ -18951,6 +19165,90 @@ prepend-rules:
             let mix = build_openwrt_mix_config(&gw, None, true);
             assert!(mix.strict_udp);
             assert!(!mix.availability_first);
+        }
+
+        #[tokio::test]
+        async fn local_mutations_push_non_blocking_gateway_status_over_ws_sink() {
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            cfg.agent_token = String::new();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            mgr.handle_topology(sample_topology()).await.unwrap();
+
+            let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(8);
+            let _ws_guard = mgr.attach_ws_sink(ws_tx);
+
+            // 1. local_apply pushes VpnGatewayStatus non-blockingly.
+            let st = mgr
+                .local_apply(LocalVpnApplyReq {
+                    enabled: Some(true),
+                    gateway_mode: Some("proxy".into()),
+                    route_mode: Some("rule".into()),
+                    listen_port: Some(17991),
+                    system_proxy: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(st.running);
+            let msg1 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+                .await
+                .expect("expected VpnGatewayStatus after local_apply")
+                .expect("ws channel open");
+            assert!(matches!(msg1, ClientMsg::VpnGatewayStatus { .. }));
+
+            // 2. local_set_mode pushes VpnGatewayStatus non-blockingly.
+            let mres = mgr.local_set_mode("global").await.unwrap();
+            assert!(mres.ok);
+            let msg2 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+                .await
+                .expect("expected VpnGatewayStatus after local_set_mode")
+                .expect("ws channel open");
+            assert!(matches!(msg2, ClientMsg::VpnGatewayStatus { .. }));
+
+            // 3. local_select_member pushes VpnGatewayStatus non-blockingly.
+            let sres = mgr
+                .local_select_member(GROUP_NODE_SELECT, "🇭🇰 香港")
+                .await
+                .unwrap();
+            assert_eq!(sres.group, GROUP_NODE_SELECT);
+            let msg3 = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+                .await
+                .expect("expected VpnGatewayStatus after local_select_member")
+                .expect("ws channel open");
+            assert!(matches!(msg3, ClientMsg::VpnGatewayStatus { .. }));
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn router_core_prewarm_guard_serializes_and_respects_cooldown() {
+            let mut cfg = crate::config::test_fixture();
+            cfg.server_url = String::new();
+            let (_tx, rx) = watch::channel(OverlayView::default());
+            let mgr_no_url = VpnRuntimeManager::new(&cfg, rx.clone(), None);
+            assert!(
+                !mgr_no_url.maybe_spawn_router_core_prewarm_for("test", true),
+                "empty server_url must never spawn pre-warm"
+            );
+            mgr_no_url.shutdown().await;
+
+            cfg.server_url = "http://127.0.0.1:9".into();
+            let mgr = VpnRuntimeManager::new(&cfg, rx, None);
+            assert!(
+                !mgr.maybe_spawn_router_core_prewarm_for("test", false),
+                "non-router host must not spawn router core pre-warm"
+            );
+            assert!(
+                mgr.maybe_spawn_router_core_prewarm_for("bootstrap", true),
+                "first router pre-warm trigger should spawn once"
+            );
+            assert!(
+                !mgr.maybe_spawn_router_core_prewarm_for("ws_connect", true),
+                "immediate second trigger must be debounced by in_flight / cooldown guard"
+            );
+            mgr.shutdown().await;
         }
     }
 }

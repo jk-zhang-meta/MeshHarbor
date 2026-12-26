@@ -33,6 +33,7 @@ import {
   type VpnUserMatrixResponse,
 } from '@/api/vpn'
 import { useVpnStore } from '@/stores/vpn'
+import { useAuthStore } from '@/stores/auth'
 import VpnSubscriptionsCard from '@/views/vpn/VpnSubscriptionsCard.vue'
 import VpnAdminMatrixTab from '@/views/vpn/VpnAdminMatrixTab.vue'
 import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
@@ -536,6 +537,7 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     const store = useVpnStore()
     const userMatrix = mkUserMatrix()
     store.userMatrix = userMatrix
+    store.userMatrixLoaded = true
     store.activeSubscriptionProfileId = userMatrix.profiles?.active_subscription_id ?? 'auto'
     store.customSubscriptions = [...(userMatrix.profiles?.custom_subscriptions ?? [])]
     store.subscriptionProfilesRevision = userMatrix.profiles?.revision ?? 0
@@ -729,11 +731,55 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     await w.find('[data-testid="vpn-group-row-grp-pro"]').trigger('click')
     expect(w.find('[data-testid="vpn-group-cell-switch-cell-hk-tyo"]').attributes('role')).toBe('switch')
 
-    // Switch to Subscriptions & Usage sub-section and verify usage table + token rotation
+    // Switch to Subscriptions & Usage sub-section and verify usage table, direct-exit, max-flows, traffic reset & token rotation
     await w.find('[data-testid="vpn-matrix-sub-subscriptions"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="vpn-matrix-usage-table"]').text()).toContain('Alice Chen')
     expect(w.find('[data-testid="vpn-matrix-usage-table"]').text()).toContain('24.0 GB')
+
+    const directSwitch = w.find('[data-testid="vpn-admin-sub-direct-u-alice"]')
+    expect(directSwitch.exists()).toBe(true)
+    await directSwitch.trigger('click')
+    mockApi.put.mockResolvedValueOnce({ ...sub, allow_direct_exit: true, configured_max_concurrent_flows: 0 })
+    await w.find('[data-testid="vpn-admin-sub-save-u-alice"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenCalledWith(
+      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice`,
+      expect.objectContaining({ allow_direct_exit: true }),
+    )
+    // Saving again after server returned `configured_max_concurrent_flows: 0` (explicit unlimited)
+    // must preserve `max_concurrent_flows: 0` rather than clearing it to null.
+    mockApi.put.mockResolvedValueOnce({ ...sub, allow_direct_exit: true, configured_max_concurrent_flows: 0 })
+    await w.find('[data-testid="vpn-admin-sub-save-u-alice"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.put).toHaveBeenLastCalledWith(
+      `/tenant/${TENANT_ID}/vpn/admin/subscriptions/u-alice`,
+      expect.objectContaining({ allow_direct_exit: true, max_concurrent_flows: 0 }),
+    )
+
+    mockApi.post.mockResolvedValueOnce({
+      user_id: 'u-alice',
+      username: 'alice',
+      display_name: 'Alice Chen',
+      email: 'alice@example.com',
+      is_admin: false,
+      allowed_exit_node_ids: [],
+      allowed_entry_node_ids: [],
+      allow_direct_exit: true,
+      credential_rev: 3,
+      traffic_used_bytes: 0,
+    })
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/vpn/admin/subscriptions')) return { subscriptions: [{ ...sub, traffic_used_bytes: 0 }] }
+      if (path.endsWith('/vpn/topology')) return mkTopology()
+      return {}
+    })
+    await w.find('[data-testid="vpn-admin-sub-reset-traffic-u-alice"]').trigger('click')
+    await flushPromises()
+    expect(mockApi.post).toHaveBeenCalledWith(
+      `/tenant/${TENANT_ID}/vpn/admin/grants/u-alice/reset-traffic`,
+      {},
+    )
 
     mockApi.post.mockResolvedValueOnce({ ...sub, sub_token_rev: 5 })
     await w.find('[data-testid="vpn-admin-sub-rotate-u-alice"]').trigger('click')
@@ -794,7 +840,10 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
 
     const router = createRouter({
       history: createMemoryHistory(),
-      routes: [{ path: '/tenant/:tenantId/vpn', name: 'vpn', component: VpnView }],
+      routes: [
+        { path: '/tenant/:tenantId/vpn', name: 'vpn', component: VpnView },
+        { path: '/tenant/:tenantId/devices/:agentId/vpn', name: 'device-vpn', component: { template: '<div />' } },
+      ],
     })
     await router.push(`/tenant/${TENANT_ID}/vpn`)
     await router.isReady()
@@ -805,15 +854,24 @@ describe('Mounted UI components: VpnSubscriptionsCard, VpnAdminMatrixTab, VpnGat
     wrappers.push(w)
     await flushPromises()
 
+    // Personal mode: renders VpnSubscriptionsCard with ZERO Admin tab
     expect(w.find('[data-testid="vpn-subscriptions-card"]').exists()).toBe(true)
+    expect(w.find('[data-testid="vpn-tab-admin"]').exists()).toBe(false)
 
-    const vm = w.vm as unknown as { activeTab: string; adminSubTab: string }
-    vm.activeTab = 'admin'
+    // PersonalWeb Super-Admin mode: renders directly as 4-tab Global VPN Console with Matrix tab
+    const auth = useAuthStore()
+    auth.user = { id: 'u-admin', email: 'a@b', username: 'admin', is_platform_admin: true } as never
+    auth.platformActive = true
+    auth.platformAccess = {
+      eligible: true,
+      tenant_id: TENANT_ID,
+      paired: true,
+      active: true,
+      expires_at: Math.floor(Date.now() / 1000) + 86_400,
+      trusted_workspace: true,
+    }
     await flushPromises()
-    expect(w.find('[data-testid="vpn-admin-subtab-matrix"]').exists()).toBe(true)
-
-    vm.adminSubTab = 'matrix'
-    await flushPromises()
+    expect(w.find('[data-testid="vpn-superadmin-console"]').exists()).toBe(true)
     expect(w.find('[data-testid="vpn-admin-matrix-tab"]').exists()).toBe(true)
   })
 

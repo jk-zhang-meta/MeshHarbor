@@ -1841,6 +1841,28 @@ impl AgentDao {
         rows.iter().map(row_to_agent).collect()
     }
 
+    /// List all live marked GPU servers across all active (non-deleted, non-archived)
+    /// organizations for PersonalWeb Super-Admin ownership view.
+    pub async fn list_all_gpu_servers(&self) -> DaoResult<Vec<Agent>> {
+        let cols: String = AGENT_SELECT_COLS
+            .split(',')
+            .map(|c| format!("a.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols} FROM agents a \
+             JOIN tenants t ON t.id = a.tenant_id \
+             WHERE a.gpu_server = TRUE AND a.deleted_at IS NULL \
+               AND t.deleted_at IS NULL AND NOT t.is_archived \
+             ORDER BY a.name ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(row_to_agent).collect()
+    }
+
     /// Phase A-1 graceful shutdown: bulk-offline the agents whose WSs
     /// this pod held (belt-and-braces behind the per-socket teardowns).
     pub async fn mark_status_many(&self, ids: &[ObjectId], status: AgentStatus) -> DaoResult<u64> {

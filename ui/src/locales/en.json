@@ -942,6 +942,15 @@
       "complete": "Your account email is now {email}. Sign in with this email and your current or newly chosen password.",
       "confirmFailed": "The change could not be confirmed here. The link may be expired or superseded, or the response may have been interrupted. Try signing in with the new email; otherwise request a new verification link. This page will not submit it again automatically."
     },
+    "activate": {
+      "title": "Activate account",
+      "intro": "Confirming your activation link to enable sign-in for your MeshHarbor account.",
+      "activating": "Activating your account…",
+      "button": "Activate account",
+      "success": "Account activated successfully. You can now sign in.",
+      "invalidLink": "This activation link is incomplete or invalid. Open the full link from your email or ask your administrator to resend it.",
+      "failed": "Could not activate this account. The link may have expired or already been used."
+    },
     "forgotPassword": "Forgot password?",
     "noAccount": "Don't have an account?",
     "hasAccount": "Already have an account?",
@@ -1134,6 +1143,59 @@
       "title": "VPN & Proxy",
       "subtitle": "Zero-subscription smart mesh routing, remote router gateways, and dual-dimension access control.",
       "selectOrgFirst": "Select an organization to manage Smart Mesh VPN settings.",
+      "superAdmin": {
+        "title": "Global VPN Console",
+        "subtitle": "Manage ingress lines, exit matrix, account subscriptions, permission groups, templates, transit policies, and device VPN panels across all accounts.",
+        "tabs": {
+          "matrixNodes": "Matrix & Nodes",
+          "subscriptions": "Account Subscriptions",
+          "policies": "Groups, Templates & Transit",
+          "devicePanels": "Device VPN Panels"
+        },
+        "sub": {
+          "matrixLines": "2D Matrix & Lines",
+          "groups": "Permission Groups"
+        }
+      },
+      "devicePanels": {
+        "adminTitle": "All Managed Device VPN Panels",
+        "adminSubtitle": "Open any online device's built-in VPN control panel directly over MeshHarbor HTTPS without opening extra ports.",
+        "personalTitle": "My Device VPN Panels",
+        "personalSubtitle": "Control Clash proxies, modes, profiles, connections, rules, and logs on your own devices from anywhere.",
+        "searchPlaceholder": "Search device, OS, or account...",
+        "emptyTitle": "No VPN-capable devices found",
+        "emptyBody": "Install and sign in with MeshHarbor on a desktop, server, or router to control its built-in VPN panel here.",
+        "col": {
+          "device": "Device",
+          "account": "Account",
+          "status": "Status",
+          "exitScope": "Exit Scope",
+          "actions": "Actions"
+        },
+        "upgradeNeeded": "Upgrade required",
+        "primaryOrgBadge": "Primary org only",
+        "scopedCount": "{count} exits",
+        "allExits": "All exits",
+        "openPanel": "Open Panel",
+        "newTab": "New Tab",
+        "scopeSaved": "Device exit scope updated."
+      },
+      "devicePanel": {
+        "title": "Device VPN Panel",
+        "back": "Back",
+        "openStandalone": "Open in New Tab",
+        "loadErrorTitle": "Unable to load device VPN panel",
+        "offlineTitle": "Device is offline",
+        "offlineBody": "{name} is currently offline. Bring the device online and refresh to open its VPN panel.",
+        "upgradeTitle": "Agent upgrade required",
+        "upgradeBody": "{name} is running {version}. Upgrade to v8 or newer to use the built-in remote VPN panel.",
+        "primaryOrgTitle": "Primary organization required",
+        "primaryOrgBody": "{name} is attached here as a secondary enrollment. Open its built-in VPN panel from its primary organization instead.",
+        "updateNow": "Update Agent Now",
+        "updateRequested": "Agent update requested. Refresh once the device reconnects.",
+        "updateNotDelivered": "Device did not accept the update command right now. Verify it is online and try again.",
+        "scopeSaveFailed": "Failed to save device exit scope: {error}"
+      },
       "badge": {
         "admin": "VPN Admin · All Nodes",
         "member": "Member Scope"
@@ -1716,16 +1778,109 @@
       "label": "Language"
     },
     "nav": {
+      "accounts": "Accounts",
       "myDevices": "My devices & sharing",
       "deviceShares": "Device shares",
       "accountApprovals": "Account approvals",
       "overview": "Overview",
       "devices": "Devices",
+      "sharing": "Sharing & Invitations",
       "publicIngress": "Public Ingress",
       "monitoring": "Monitoring",
       "organization": "Organization",
       "sectionOperations": "Operations",
       "sectionAdmin": "Admin"
+    },
+    "sharing": {
+      "title": "Sharing & Invitations",
+      "subtitle": "Share specific devices with other accounts and manage temporary device invitation codes in one place.",
+      "tabs": {
+        "shares": "Device Shares",
+        "invitations": "Temporary Invitations"
+      }
+    },
+    "accounts": {
+      "title": "Accounts",
+      "subtitle": "Manage all platform accounts, approvals, credentials, and jump directly to each account's unique VPN subscription.",
+      "createBtn": "Create Account",
+      "searchPlaceholder": "Search email, username, or display name...",
+      "empty": "No matching accounts found.",
+      "filter": {
+        "all": "All",
+        "pending": "Pending",
+        "approved": "Approved",
+        "suspended": "Suspended",
+        "rejected": "Rejected"
+      },
+      "col": {
+        "account": "Account",
+        "status": "Status",
+        "devices": "Devices",
+        "vpnSub": "VPN Subscription",
+        "created": "Created",
+        "actions": "Actions"
+      },
+      "badge": {
+        "superAdmin": "Super-Admin",
+        "you": "You"
+      },
+      "status": {
+        "approved": "Approved",
+        "pending": "Pending",
+        "suspended": "Suspended",
+        "rejected": "Rejected"
+      },
+      "vpn": {
+        "active": "Active",
+        "suspended": "Suspended",
+        "expired": "Expired",
+        "quotaExceeded": "Quota Exceeded",
+        "unconfigured": "Unconfigured"
+      },
+      "action": {
+        "approve": "Approve",
+        "reject": "Reject",
+        "vpnSub": "VPN Subscription",
+        "more": "More actions",
+        "resendActivation": "Resend activation email",
+        "resetPassword": "Reset password",
+        "suspend": "Suspend account",
+        "enable": "Enable account",
+        "delete": "Delete account"
+      },
+      "createDialog": {
+        "title": "Create Account",
+        "hint": "Creates an active account with its own isolated personal device workspace.",
+        "email": "Email",
+        "displayName": "Display name (optional)",
+        "password": "Password",
+        "passwordHint": "At least 8 characters",
+        "submit": "Create Account"
+      },
+      "resetPwDialog": {
+        "title": "Reset Password",
+        "subtitle": "Set a new password for {email}. Active sessions will be invalidated.",
+        "newPassword": "New password",
+        "submit": "Reset Password"
+      },
+      "deleteDialog": {
+        "title": "Delete Account",
+        "body": "Permanently delete account {email}? This action cannot be undone."
+      },
+      "notice": {
+        "created": "Account {email} created.",
+        "approve": "Account {email} approved.",
+        "reject": "Account {email} rejected.",
+        "suspend": "Account {email} suspended.",
+        "passwordReset": "Password reset for {email}.",
+        "activationSent": "Activation email sent to {email}.",
+        "deleted": "Account {email} deleted."
+      },
+      "err": {
+        "load": "Failed to load accounts.",
+        "create": "Failed to create account.",
+        "action": "Account action failed."
+      }
     },
     "monitoring": {
       "title": "Connection Monitoring & Audit",
@@ -2884,6 +3039,8 @@
       "reassign": "Reassign owner",
       "execPolicy": "Execution policy",
       "sshPolicy": "SSH policy",
+      "vpnPanel": "VPN Control",
+      "vpnPanelFor": "Open VPN control panel for {name}",
       "exposeService": "Expose service",
       "twoFactor": "Two-factor (2FA)",
       "twoFactorOn": "On",

@@ -5,8 +5,8 @@ import type { RouteRecordRaw } from 'vue-router'
 import { looksSignedIn } from '@/api/session'
 import { currentPlatformView, platformHistoryHint, rememberPlatformView } from '@/api/platformView'
 import { useAuthStore } from '@/stores/auth'
-import { useAccountApprovalStore } from '@/stores/accountApproval'
 import { useCapabilitiesStore } from '@/stores/capabilities'
+import { useTenantStore } from '@/stores/tenant'
 import type { ModuleId } from '@/modules/registry'
 
 declare module 'vue-router' {
@@ -52,10 +52,20 @@ const routes: RouteRecordRaw[] = [
     meta: { guest: true, titleKey: 'auth.login' },
   },
   {
+    path: '/auth/login',
+    redirect: { name: 'login' },
+  },
+  {
     path: '/register',
     name: 'register',
     component: () => import('@/views/auth/RegisterView.vue'),
     meta: { guest: true, titleKey: 'auth.register' },
+  },
+  {
+    path: '/auth/activate',
+    name: 'activate',
+    component: () => import('@/views/auth/ActivateView.vue'),
+    meta: { titleKey: 'auth.activate.title' },
   },
   {
     path: '/verify-email-change',
@@ -160,7 +170,14 @@ const routes: RouteRecordRaw[] = [
         meta: { module: 'remote', remountOn: 'shareId', titleKey: 'mh.nav.deviceShares' },
       },
       {
-        // Global, not tenant membership. The view asks the server for owner access.
+        // Flat Platform Accounts console — PersonalWeb Super-Admin (trusted_workspace) ONLY.
+        path: 'accounts',
+        name: 'platform-accounts',
+        component: () => import('@/views/admin/PlatformAccountsView.vue'),
+        meta: { titleKey: 'mh.nav.accounts' },
+      },
+      {
+        // Global, not tenant membership. Redirects Super-Admin to unified Accounts view.
         path: 'account-approval',
         name: 'account-approval',
         component: () => import('@/views/account/AccountApprovalView.vue'),
@@ -213,6 +230,26 @@ const routes: RouteRecordRaw[] = [
             name: 'devices',
             component: () => import('@/views/devices/DevicesView.vue'),
             meta: { module: 'fleet', titleKey: 'mh.nav.devices' },
+          },
+          {
+            // Unified standalone Sharing & Invitations module (Device Shares + Temporary Invitations).
+            path: 'sharing',
+            name: 'sharing',
+            component: () => import('@/views/sharing/SharingInvitationsView.vue'),
+            meta: { module: 'fleet', titleKey: 'mh.nav.sharing' },
+          },
+          {
+            // Built-in Account-Scoped Per-Device VPN Panel (fused with local_web_ui; supports ?embed=1).
+            path: 'devices/:agentId/vpn',
+            name: 'device-vpn',
+            component: () => import('@/views/vpn/DeviceVpnPanelView.vue'),
+            meta: {
+              auth: true,
+              module: 'network',
+              remountOn: 'agentId',
+              allowEmbed: true,
+              titleKey: 'mh.vpn.devicePanel.title',
+            },
           },
           {
             // FR-139 — GPU servers at a glance (fleet, history, users, alerts, bots).
@@ -440,8 +477,11 @@ router.beforeEach((to) => {
 router.beforeEach(async (to, from) => {
   const personal = ['my-devices', 'device-shares', 'shared-remote', 'device-login'].includes(String(to.name))
   const view = currentPlatformView()
+  const auth = useAuthStore()
   if (view && (personal || !to.meta.auth)) {
-    const auth = useAuthStore()
+    if (to.name === 'device-shares' && (to.query.platform === '1' || auth.platformAccess?.trusted_workspace === true)) {
+      return { name: 'sharing', params: { tenantId: view.tenantId }, query: to.query }
+    }
     if (to.name === 'my-devices' && (to.query.platform === '1' || auth.platformAccess?.trusted_workspace === true)) {
       return { name: 'devices', params: { tenantId: view.tenantId } }
     }
@@ -450,29 +490,101 @@ router.beforeEach(async (to, from) => {
   }
   if (!to.meta.auth) return
   const hint = !view && !from.name && !personal && to.query.platform !== '1' ? platformHistoryHint() : null
+
+  const ensureAuthAndPlatform = async () => {
+    if (!auth.user) await auth.fetchMe()
+    if (!auth.user) return false
+    if (hint) await auth.restorePlatform(hint)
+    if (!auth.platformAccess) await auth.refreshPlatformAccess()
+    return true
+  }
+
+  const resolveDefaultTenantId = async (): Promise<string | null> => {
+    const tenantStore = useTenantStore()
+    if (tenantStore.current?.id) return tenantStore.current.id
+    if (auth.platformAccess?.tenant_id && auth.isSuperAdminWorkspace) {
+      return auth.platformAccess.tenant_id
+    }
+    if (tenantStore.tenants.length === 0) {
+      try {
+        await tenantStore.fetchTenants()
+      } catch {
+        return null
+      }
+    }
+    return tenantStore.current?.id || tenantStore.tenants[0]?.id || null
+  }
+
+  // Route `/device-shares` cleanly into the dedicated unified Sharing & Invitations
+  // module (`/tenant/:tid/sharing`, preserving `?direction=sent|received`, `share_device`,
+  // `invite`, and `desktop=1`). Route `/my-devices` (when not `?desktop=1`) to Devices.
+  if (to.name === 'device-shares') {
+    await ensureAuthAndPlatform()
+    const tid =
+      auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id
+        ? auth.platformAccess.tenant_id
+        : await resolveDefaultTenantId()
+    if (tid) {
+      return { name: 'sharing', params: { tenantId: tid }, query: to.query, hash: to.hash }
+    }
+    return
+  }
+  if (to.name === 'my-devices' && to.query.desktop !== '1') {
+    await ensureAuthAndPlatform()
+    if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
+      return { name: 'devices', params: { tenantId: auth.platformAccess.tenant_id } }
+    }
+    const tid = await resolveDefaultTenantId()
+    if (tid) {
+      return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
+    }
+    return
+  }
+
   // Keep the organization picker reachable from the app's Home link.
   if (to.name === 'dashboard' && !hint &&
     (!from.name || from.meta.guest || from.name === 'native-session-complete' || to.query.platform === '1')) {
+    await ensureAuthAndPlatform()
+    const tid = await resolveDefaultTenantId()
+    if (tid) {
+      return { name: 'devices', params: { tenantId: tid }, query: to.query, hash: to.hash }
+    }
     return { name: 'my-devices', query: to.query, hash: to.hash }
   }
 
-  const operatorPage = to.name === 'account-approval' || to.name === 'observability'
-  if (!hint && !operatorPage) return
-  const auth = useAuthStore()
-  if (!auth.user) await auth.fetchMe()
-  const home = { name: 'my-devices', query: to.query.platform === '1' ? { platform: '1' } : {} }
-  if (!auth.user) return home
-  if (hint && !await auth.restorePlatform(hint)) return home
-  if (to.name === 'observability') {
-    if (!auth.isPlatformAdmin && !auth.platformAccess) {
-      await auth.refreshPlatformAccess()
+  const isTenantAdminRoute =
+    to.name === 'admin-members' ||
+    to.name === 'admin-settings' ||
+    to.name === 'admin-grants' ||
+    to.name === 'admin-roles' ||
+    to.name === 'invites'
+  const operatorPage =
+    to.name === 'platform-accounts' ||
+    to.name === 'account-approval' ||
+    to.name === 'observability'
+
+  if (!hint && !operatorPage && !isTenantAdminRoute) return
+  const authed = await ensureAuthAndPlatform()
+  if (!authed) return { name: 'my-devices' }
+
+  if (operatorPage) {
+    if (!auth.isSuperAdminWorkspace) {
+      const tid = await resolveDefaultTenantId()
+      return tid
+        ? { name: 'devices', params: { tenantId: tid } }
+        : { name: 'my-devices' }
     }
-    if (!auth.isPlatformAdmin) return home
+    if (to.name === 'account-approval') {
+      return { name: 'platform-accounts', query: { status: 'pending' } }
+    }
+    return
   }
-  if (to.name === 'account-approval') {
-    const status = auth.platformAccess ?? await auth.refreshPlatformAccess()
-    if (!status || (status.eligible && !auth.platformActive)) return home
-    if (!await useAccountApprovalStore().loadAccess(auth.user.id)) return home
+
+  if (isTenantAdminRoute && !auth.isSuperAdminWorkspace) {
+    const tid = String(to.params.tenantId || '') || (await resolveDefaultTenantId())
+    return tid
+      ? { name: 'devices', params: { tenantId: tid } }
+      : { name: 'my-devices' }
   }
 })
 

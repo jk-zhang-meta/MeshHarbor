@@ -1592,12 +1592,20 @@ async fn require_matrix_admin(
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<(), ApiError> {
-    let (_tenant, _perms, is_admin) = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
-    if !is_admin {
+    let Some(_home) =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, user_id).await
+    else {
         return Err(ApiError::Forbidden(
-            "VPN admin permission (owner, ADMINISTRATOR, or MANAGE_AGENTS) required".to_string(),
+            "Trusted super-admin workspace is required for VPN administration".to_string(),
         ));
-    }
+    };
+    meshharbor_core::guards::require_member_or_active_admin(
+        &state.core,
+        tenant_id,
+        user_id,
+        true,
+    )
+    .await?;
     meshharbor_core::grants::require_manage(&state.core, tenant_id, user_id).await?;
     Ok(())
 }
@@ -1859,6 +1867,14 @@ pub struct AdminSubscriptionView {
     pub has_legacy_xboard_token: bool,
     pub revision: u64,
     pub suspended: bool,
+    #[serde(default)]
+    pub allow_direct_exit: bool,
+    /// Raw configured per-account concurrent flow cap (`None` = use role default,
+    /// `Some(0)` = explicitly unlimited, `Some(n)` = cap `n`). Kept separate from
+    /// `limits.max_concurrent_flows` (the evaluated limit) so saving unrelated
+    /// subscription fields never clears an explicit `Some(0)` unlimited setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_max_concurrent_flows: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1880,6 +1896,9 @@ pub struct PutAdminSubscriptionRequest {
     pub extra_cell_ids: Option<Vec<String>>,
     #[serde(default)]
     pub suspended: bool,
+    /// When omitted (`None`), preserve the account's existing direct-exit grant flag.
+    #[serde(default)]
+    pub allow_direct_exit: Option<bool>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
     #[serde(default)]
@@ -2745,6 +2764,8 @@ fn build_admin_subscription_view(
         has_legacy_xboard_token: sub.legacy_xboard_token_digest.is_some(),
         revision: sub.revision,
         suspended: sub.suspended,
+        allow_direct_exit: grant.is_some_and(|g| g.allow_direct_exit),
+        configured_max_concurrent_flows: grant.and_then(|g| g.max_concurrent_flows),
         expires_at_ms: sub.expires_at_ms,
         revoked_at: sub.revoked_at,
         urls,
@@ -2977,6 +2998,12 @@ async fn handle_upsert_admin_subscription(
     };
 
     // Persist unified practical limits + projected matrix node entitlements onto VpnUserGrant.
+    let allow_direct_exit = body.allow_direct_exit.unwrap_or_else(|| {
+        existing_grant
+            .as_ref()
+            .map(|g| g.allow_direct_exit)
+            .unwrap_or(false)
+    });
     let saved_grant = state
         .vpn
         .upsert_grant_with_quotas(
@@ -2984,10 +3011,7 @@ async fn handle_upsert_admin_subscription(
             target_user_id,
             allowed_exits,
             allowed_entries,
-            existing_grant
-                .as_ref()
-                .map(|g| g.allow_direct_exit)
-                .unwrap_or(false),
+            allow_direct_exit,
             VpnGrantQuotaUpdate {
                 speed_limit_mbps,
                 traffic_quota_bytes,
@@ -5138,9 +5162,65 @@ mod tests {
 
         let s_zero: PutAdminSubscriptionRequest = serde_json::from_value(serde_json::json!({
             "group_ids": [],
-            "max_concurrent_flows": 0
+            "max_concurrent_flows": 0,
+            "allow_direct_exit": true
         }))
         .unwrap();
         assert_eq!(s_zero.max_concurrent_flows, Some(Some(0)));
+        assert_eq!(s_zero.allow_direct_exit, Some(true));
+
+        // AdminSubscriptionView preserves raw `configured_max_concurrent_flows: Some(0)`
+        // distinctly from evaluated `limits.max_concurrent_flows: None` (unlimited).
+        let now = now_ms_truncated();
+        let tid = ObjectId::new();
+        let uid = ObjectId::new();
+        let sub = VpnSubscription {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            label: "alice".into(),
+            group_ids: Vec::new(),
+            extra_cell_ids: Vec::new(),
+            token_digest: "d".into(),
+            token_ciphertext_or_preview: String::new(),
+            protocol_uuid: "uuid".into(),
+            ss2022_user_psk_b64: String::new(),
+            legacy_xboard_token_digest: None,
+            revision: 1,
+            suspended: false,
+            expires_at_ms: None,
+            revoked_at: None,
+            updated_at: now,
+        };
+        let grant_unlimited = VpnUserGrant {
+            id: Some(ObjectId::new()),
+            tenant_id: tid,
+            user_id: uid,
+            allowed_exit_node_ids: Vec::new(),
+            allowed_entry_node_ids: Vec::new(),
+            allow_direct_exit: true,
+            credential_rev: 1,
+            speed_limit_mbps: None,
+            traffic_quota_bytes: None,
+            traffic_used_bytes: 0,
+            traffic_reset_day: 1,
+            traffic_period_start_ms: 0,
+            device_limit: None,
+            max_concurrent_flows: Some(0),
+            expires_at_ms: None,
+            suspended: false,
+            updated_by: uid,
+            updated_at: now,
+        };
+        let view_unlimited = build_admin_subscription_view(
+            &sub,
+            Some(&grant_unlimited),
+            None,
+            "https://example.com",
+            now.timestamp_millis(),
+        );
+        assert_eq!(view_unlimited.limits.max_concurrent_flows, None);
+        assert_eq!(view_unlimited.configured_max_concurrent_flows, Some(0));
+        assert!(view_unlimited.allow_direct_exit);
     }
 }

@@ -254,9 +254,13 @@ fn main() {
             editor::cmd_export_cancel,
             editor::cmd_pick_music,
             editor::cmd_preview_src,
-            // FR-84 D5c — the Devices page's grid and mesh.
+            // FR-84 D5c — the Devices page's grid, mesh, and native Sharing & Invitations.
             commands::cmd_devices,
             commands::cmd_received_device_shares,
+            commands::cmd_sent_device_shares,
+            commands::cmd_owned_account_devices,
+            commands::cmd_create_device_share,
+            commands::cmd_revoke_device_share,
             commands::cmd_mesh,
             // FR-139 — the GPU Servers view (fleet telemetry + per-user usage).
             commands::cmd_gpu_fleet,
@@ -295,14 +299,6 @@ fn main() {
             commands::cmd_vpn_template_get,
             commands::cmd_vpn_profile_save,
             commands::cmd_vpn_device_exit_scope_save,
-            commands::cmd_vpn_admin_nodes,
-            commands::cmd_vpn_admin_node_update,
-            commands::cmd_vpn_admin_node_calibrate_quota,
-            commands::cmd_vpn_admin_grants,
-            commands::cmd_vpn_admin_grant_update,
-            commands::cmd_vpn_admin_grant_reset_traffic,
-            commands::cmd_vpn_admin_transit_list,
-            commands::cmd_vpn_admin_transit_upsert,
             // FR-84 D6 — the Welcome tour and the login start.
             first_run::cmd_launch_intent,
             first_run::cmd_desktop_state,

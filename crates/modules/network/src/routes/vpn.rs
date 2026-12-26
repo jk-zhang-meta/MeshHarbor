@@ -91,14 +91,25 @@ async fn require_vpn_admin(
     tenant_id: ObjectId,
     user_id: ObjectId,
 ) -> Result<meshharbor_db::models::tenant::Tenant, ApiError> {
-    let (tenant, _perms, is_admin) = resolve_member_vpn_admin(state, tenant_id, user_id).await?;
-    if !is_admin {
+    let Some(_home) =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, user_id).await
+    else {
         return Err(ApiError::Forbidden(
-            "VPN admin permission (owner, ADMINISTRATOR, or MANAGE_AGENTS) required".to_string(),
+            "Trusted super-admin workspace is required for VPN administration".to_string(),
         ));
-    }
-    // Keep ordinary VPN use independent of the paired management plane.
+    };
+    meshharbor_core::guards::require_member_or_active_admin(
+        &state.core,
+        tenant_id,
+        user_id,
+        true,
+    )
+    .await?;
     meshharbor_core::grants::require_manage(&state.core, tenant_id, user_id).await?;
+    let tenant = state.tenants.find_by_id(tenant_id).await?;
+    if tenant.deleted_at.is_some() || tenant.is_archived {
+        return Err(ApiError::NotFound("Organization not found".to_string()));
+    }
     Ok(tenant)
 }
 
@@ -169,10 +180,13 @@ pub async fn get_topology(
     let client_region_code = http_request_country(&state, &headers, peer);
     let mut payload =
         build_topology_for_user(&state, tid, auth.user_id, false, true, client_region_code).await?;
+    let is_trusted_superadmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     if payload.is_admin {
-        // Advisory UI hint only; every `/vpn/admin/*` route still enforces `require_manage`.
-        payload.can_manage_admin =
-            Some(meshharbor_core::grants::can_manage(&state.core, tid, auth.user_id).await);
+        // Advisory UI hint only; every `/vpn/admin/*` route enforces `trusted_superadmin_home`.
+        payload.can_manage_admin = Some(is_trusted_superadmin);
     }
     Ok((
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -1343,7 +1357,10 @@ pub async fn list_admin_grants(
 ) -> Result<Json<VpnAdminGrantListResponse>, ApiError> {
     let tid = parse_oid(&tenant_id, "tenant_id")?;
     let tenant = require_vpn_admin(&state, tid, auth.user_id).await?;
-    let caller_is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let caller_is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
 
     let mut member_ids: Vec<ObjectId> = state.tenants.member_user_ids(tid).await?;
     if !member_ids.contains(&tenant.owner_id) {
@@ -1354,11 +1371,15 @@ pub async fn list_admin_grants(
     let member_set: HashSet<ObjectId> = member_ids.iter().copied().collect();
 
     let grants = state.vpn.list_grants(tid).await?;
-    let mut cross_tenant_grant_ids: Vec<ObjectId> = grants
-        .iter()
-        .map(|g| g.user_id)
-        .filter(|uid| !member_set.contains(uid))
-        .collect();
+    let mut cross_tenant_grant_ids: Vec<ObjectId> = if caller_is_padmin {
+        grants
+            .iter()
+            .map(|g| g.user_id)
+            .filter(|uid| !member_set.contains(uid))
+            .collect()
+    } else {
+        Vec::new()
+    };
     cross_tenant_grant_ids.sort();
     cross_tenant_grant_ids.dedup();
     let cross_grant_set: HashSet<ObjectId> = cross_tenant_grant_ids.iter().copied().collect();
@@ -1446,7 +1467,10 @@ pub async fn update_admin_grant(
 
     let is_member = target_uid == tenant.owner_id
         || state.tenants.is_member(tid, target_uid).await?;
-    let caller_is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let caller_is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let preloaded_user = if !is_member && caller_is_padmin {
         state.users.find_by_id(target_uid).await.ok()
     } else {
@@ -1566,7 +1590,10 @@ pub async fn reset_admin_grant_traffic(
 
     let is_member = target_uid == tenant.owner_id
         || state.tenants.is_member(tid, target_uid).await?;
-    let caller_is_padmin = meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+    let caller_is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let preloaded_user = if !is_member && caller_is_padmin {
         state.users.find_by_id(target_uid).await.ok()
     } else {
@@ -1939,8 +1966,12 @@ pub async fn upsert_transit_policy(
     if let Some(uid) = target_user {
         let is_member = uid == tenant.owner_id || state.tenants.is_member(tid, uid).await?;
         if !is_member {
-            let caller_is_padmin =
-                meshharbor_core::guards::is_platform_admin(&state.core, auth.user_id);
+            let caller_is_padmin = meshharbor_core::grants::platform::trusted_superadmin_home(
+                &state.core,
+                auth.user_id,
+            )
+            .await
+            .is_some();
             if !caller_is_padmin {
                 return Err(ApiError::Validation(
                     "target_user_id is not a member of this organization".to_string(),
@@ -2610,6 +2641,1098 @@ pub async fn probe_gateway(
         })?;
 
     Ok(Json(answer))
+}
+
+// ── 6b. Built-in Account-Scoped Per-Device VPN Panel & WS API Proxy ─────────
+
+const EMBEDDED_DEVICE_VPN_PANEL_HTML: &str =
+    include_str!("../../../../../agents/meshharbord/src/vpn/local_web_ui.html");
+const VPN_LOCAL_API_PROXY_MAX_BODY_BYTES: usize = 256 * 1024;
+const VPN_LOCAL_API_PROXY_MAX_PROFILE_DOC_BYTES: usize = 2 * 1024 * 1024;
+const VPN_LOCAL_API_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const VPN_LOCAL_API_PROXY_LONG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const VPN_PANEL_CENTRAL_CSP_BASE: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'";
+
+fn extract_csp_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let uri: axum::http::Uri = trimmed.parse().ok()?;
+    let scheme = uri.scheme_str()?;
+    if !matches!(scheme, "https" | "http") {
+        return None;
+    }
+    let auth = uri.authority()?;
+    let auth_str = auth.as_str();
+    if auth_str.contains('@')
+        || auth_str.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b';' | b'\'' | b'"' | b'\\')
+        })
+    {
+        return None;
+    }
+    let host = auth.host();
+    if host.is_empty() {
+        return None;
+    }
+    match auth.port_u16() {
+        Some(p) => Some(format!("{scheme}://{host}:{p}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+/// Build the exact per-response CSP for `/api/tenant/{tid}/vpn/device/{aid}/panel`.
+///
+/// - Ordinary `:443` personal sessions strictly enforce `frame-ancestors 'self'`.
+/// - Trusted PersonalWeb super-admin workspace sessions permit `'self'` plus the
+///   exact configured ancestor origins (`frontend_url`, `public_ingress.base_public_url`,
+///   and `app.cors_origins`) so `PersonalWeb -> MeshHarbor -> panel` multi-level
+///   embedding succeeds without wildcards.
+pub(crate) fn build_central_panel_csp(
+    is_trusted_superadmin: bool,
+    frontend_url: &str,
+    base_public_url: &str,
+    cors_origins: &[String],
+) -> String {
+    let mut ancestors: Vec<String> = vec!["'self'".to_string()];
+    if is_trusted_superadmin {
+        for candidate in [frontend_url, base_public_url]
+            .into_iter()
+            .chain(cors_origins.iter().map(String::as_str))
+        {
+            if let Some(origin) = extract_csp_origin(candidate)
+                && !ancestors.contains(&origin)
+            {
+                ancestors.push(origin);
+            }
+        }
+    }
+    format!(
+        "{VPN_PANEL_CENTRAL_CSP_BASE}; frame-ancestors {}",
+        ancestors.join(" ")
+    )
+}
+
+/// Parse `(major, minor, patch)` from a semver string (optional leading `v`).
+fn parse_agent_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_secondary_enrollment(agent: &Agent) -> bool {
+    agent.capabilities.update_mode.as_deref() == Some("primary_org")
+}
+
+/// Returns `true` when an agent advertises VPN client/gateway capability AND is
+/// new enough (`>= 8.0.0` or `protocol_version >= 2`) to handle `rc:vpn.local_api_proxy_req`.
+pub(crate) fn agent_supports_vpn_local_api_proxy(
+    agent_version: &str,
+    caps: Option<&VpnCaps>,
+) -> bool {
+    let Some(c) = caps else {
+        return false;
+    };
+    if !c.client && !c.gateway {
+        return false;
+    }
+    if c.protocol_version >= 2 {
+        return true;
+    }
+    parse_agent_semver_triple(agent_version).is_some_and(|v| v >= (8, 0, 0))
+}
+
+fn agent_panel_support_state(
+    agent: &Agent,
+    caps: Option<&VpnCaps>,
+) -> (bool, Option<&'static str>) {
+    if is_secondary_enrollment(agent) {
+        return (false, Some("primary_org_required"));
+    }
+    if agent_supports_vpn_local_api_proxy(&agent.agent_version, caps) {
+        (true, None)
+    } else {
+        (false, Some("agent_upgrade_required"))
+    }
+}
+
+fn decode_percent_once(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ApiError::BadRequest("Malformed percent-encoding in path".into()));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err(ApiError::BadRequest("Malformed percent-encoding in path".into()));
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            // Never permit decoded path separators, backslashes, NUL, or control bytes.
+            if decoded == 0
+                || decoded < 0x20
+                || decoded == 0x7f
+                || matches!(decoded, b'/' | b'\\' | b'?' | b'#')
+            {
+                return Err(ApiError::BadRequest(
+                    "Encoded control or path separator bytes are forbidden".into(),
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ApiError::BadRequest("Invalid UTF-8 in local VPN API path".into()))
+}
+
+/// Strictly validate and canonicalize the RAW undecoded `*rest` subpath under
+/// `/api/tenant/{tid}/vpn/device/{aid}/panel/api/local-vpn/{*rest}`.
+///
+/// Enforces:
+/// - Rejects leading/trailing/repeated `/` separators before any normalization
+/// - Rejects encoded traversal/separator bytes (`%2e`, `%2f`, `%5c`, `%00`) on raw input
+/// - Decodes percent-encoding exactly once and rejects `.`/`..`/control chars/`?`/`#`/`\`
+/// - Explicitly forbids local-secret / auth endpoints (`auth`, `logout`, `web-ui`)
+/// - Strict allowlist of local VPN API root resources
+pub(crate) fn validate_local_vpn_proxy_rest(method: &str, raw_rest: &str) -> Result<String, ApiError> {
+    if raw_rest.is_empty()
+        || raw_rest.len() > 256
+        || raw_rest.starts_with('/')
+        || raw_rest.ends_with('/')
+        || raw_rest.contains("//")
+    {
+        return Err(ApiError::BadRequest("Invalid local VPN API path".into()));
+    }
+    if raw_rest
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'?' | b'#'))
+    {
+        return Err(ApiError::BadRequest("Invalid characters in local VPN API path".into()));
+    }
+    let lower_raw = raw_rest.to_ascii_lowercase();
+    if lower_raw.contains("%2e")
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
+        || lower_raw.contains("%00")
+    {
+        return Err(ApiError::BadRequest("Encoded traversal sequences are forbidden".into()));
+    }
+
+    let raw_segments: Vec<&str> = raw_rest.split('/').collect();
+    if raw_segments.is_empty()
+        || raw_segments
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(ApiError::BadRequest("Path traversal is forbidden".into()));
+    }
+    // Root action segment must be plain ASCII (no percent-encoding) so static
+    // allowlists, body caps, and timeout selectors cannot be bypassed via %xx.
+    if raw_segments[0].contains('%') {
+        return Err(ApiError::BadRequest(
+            "Percent-encoding is not allowed in local VPN root path segment".into(),
+        ));
+    }
+    let first = raw_segments[0].to_ascii_lowercase();
+    if matches!(first.as_str(), "auth" | "logout" | "web-ui" | "web_ui") {
+        return Err(ApiError::Forbidden(
+            "Local panel auth and secret management endpoints are disabled over central proxy"
+                .into(),
+        ));
+    }
+    const ALLOWED_ROOTS: &[&str] = &[
+        "status",
+        "toggle",
+        "mode",
+        "settings",
+        "confirm",
+        "rollback",
+        "core",
+        "subscriptions",
+        "profile-doc",
+        "groups",
+        "probe",
+        "connections",
+        "rules",
+        "providers",
+        "logs",
+        "maintenance",
+    ];
+    if !ALLOWED_ROOTS.contains(&first.as_str()) {
+        return Err(ApiError::NotFound("Local VPN endpoint not found".into()));
+    }
+    // Only resource-ID DELETE endpoints (`DELETE subscriptions/{id}` /
+    // `DELETE connections/{id}`) may carry percent-encoded characters; all
+    // static sub-actions remain plain ASCII so encoded action names such as
+    // `POST subscriptions/%73ync` are rejected cleanly.
+    let allows_encoded_id = method == "DELETE"
+        && matches!(first.as_str(), "subscriptions" | "connections")
+        && raw_segments.len() == 2;
+    if !allows_encoded_id && raw_segments[1..].iter().any(|s| s.contains('%')) {
+        return Err(ApiError::BadRequest(
+            "Percent-encoding is only permitted on resource identifier segments".into(),
+        ));
+    }
+
+    // Validate single-pass decoding without stripping encoding from the forwarded
+    // path — `dispatch_local_vpn_api` on the agent is the sole percent-decoding
+    // owner, matching direct `:19090` HTTP path handling.
+    let decoded = decode_percent_once(raw_rest)?;
+    if decoded.is_empty() || decoded.len() > 256 {
+        return Err(ApiError::BadRequest("Invalid local VPN API path".into()));
+    }
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') || seg.contains('\0') {
+            return Err(ApiError::BadRequest("Path traversal is forbidden".into()));
+        }
+    }
+    Ok(format!("/api/local-vpn/{raw_rest}"))
+}
+
+/// Extract the RAW undecoded suffix after `/panel/api/local-vpn/` from an HTTP
+/// request's `OriginalUri::path()` before passing it to `validate_local_vpn_proxy_rest`.
+pub(crate) fn extract_raw_local_vpn_proxy_rest(orig_uri_path: &str) -> Result<&str, ApiError> {
+    const MARKER: &str = "/panel/api/local-vpn/";
+    let Some(idx) = orig_uri_path.find(MARKER) else {
+        return Err(ApiError::BadRequest("Invalid local VPN proxy URI".into()));
+    };
+    Ok(&orig_uri_path[idx + MARKER.len()..])
+}
+
+/// Choose a bounded operation-specific deadline for proxied local VPN API calls.
+pub(crate) fn proxy_timeout_for_local_vpn_path(canonical_path: &str) -> std::time::Duration {
+    if canonical_path == "/api/local-vpn/core/sync"
+        || canonical_path == "/api/local-vpn/maintenance/update-geodata"
+    {
+        VPN_LOCAL_API_PROXY_LONG_TIMEOUT
+    } else {
+        VPN_LOCAL_API_PROXY_TIMEOUT
+    }
+}
+
+/// Sanitize agent-returned `Content-Type` on proxied API responses so an agent
+/// can never inject `text/html` or script-executing MIME types under API routes.
+pub(crate) fn sanitize_proxy_api_content_type(raw: &str) -> &'static str {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "text/plain" => "text/plain; charset=utf-8",
+        _ => "application/json; charset=utf-8",
+    }
+}
+
+/// Inject the dynamic central proxy bootstrap script into the shared zero-dependency
+/// `local_web_ui.html` so it routes API calls through the exact subpath-safe proxy URL
+/// (`window.location.pathname.replace(/\/+$/,'')`) and hides the local-secret auth gate.
+pub(crate) fn render_central_proxied_panel_html(base_html: &str) -> String {
+    const INJECTED: &str = r#"<script>window.__MH_VPN_API_BASE__=window.location.pathname.replace(/\/+$/,'');window.__MH_VPN_CENTRAL_AUTH__=true;</script>"#;
+    if let Some(idx) = base_html.find("</head>") {
+        let mut out = String::with_capacity(base_html.len() + INJECTED.len() + 1);
+        out.push_str(&base_html[..idx]);
+        out.push_str(INJECTED);
+        out.push('\n');
+        out.push_str(&base_html[idx..]);
+        out
+    } else {
+        format!("{INJECTED}\n{base_html}")
+    }
+}
+
+/// Authorize opening or proxying a device's built-in VPN management panel:
+/// - **PersonalWeb Super-Admin (`trusted_superadmin_home.is_some()`)**: ANY live,
+///   non-temporary, non-guest, non-contained device in any active tenant
+///   (enforcing `grants::require(..., Capability::Manage)`).
+/// - **Personal Account (`!is_padmin`)**: STRICTLY the caller's OWN live,
+///   non-temporary, non-guest, non-contained personal device inside `tid`,
+///   reusing `can_manage_vpn_gateway` + `lookup_agent_personal_owner` +
+///   `grants::require(..., Capability::Manage)` to match `authorize_gateway_caller`.
+async fn authorize_device_vpn_panel_caller(
+    state: &NetworkState,
+    tid: ObjectId,
+    aid: ObjectId,
+    caller_user_id: ObjectId,
+) -> Result<(Agent, bool), ApiError> {
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, caller_user_id)
+            .await
+            .is_some();
+
+    let (agent, personal_tenant_ctx) = if is_padmin {
+        let candidate = match state.fleet.agents.find_live_in_tenant(tid, aid).await {
+            Ok(a) => a,
+            Err(_) => {
+                let a = state
+                    .fleet
+                    .agents
+                    .find_by_id(aid)
+                    .await
+                    .map_err(|_| ApiError::NotFound("Device not found".to_string()))?;
+                if a.deleted_at.is_some() {
+                    return Err(ApiError::NotFound("Device not found".to_string()));
+                }
+                a
+            }
+        };
+        meshharbor_core::guards::require_member_or_active_admin(
+            &state.core,
+            candidate.tenant_id,
+            caller_user_id,
+            true,
+        )
+        .await?;
+        (candidate, None)
+    } else {
+        let (tenant, perms, _is_admin) =
+            resolve_member_vpn_admin(state, tid, caller_user_id).await?;
+        let candidate = state
+            .fleet
+            .agents
+            .find_live_in_tenant(tid, aid)
+            .await
+            .map_err(|_| ApiError::NotFound("Device not found".to_string()))?;
+        if candidate.owner_user_id != caller_user_id {
+            return Err(ApiError::Forbidden(
+                "You can only open the VPN panel for your own devices".to_string(),
+            ));
+        }
+        (candidate, Some((tenant.owner_id, perms)))
+    };
+
+    if agent.is_guest || agent.external_contained {
+        return Err(ApiError::Forbidden(
+            "Guest or externally contained devices cannot use Smart Mesh VPN".to_string(),
+        ));
+    }
+    let invite = meshharbor_mod_fleet::device_invite::grant_for_agent(&state.fleet, aid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+    let contained = meshharbor_core::containment::is_agent_contained(
+        &state.core,
+        aid,
+        meshharbor_id::now_ms_truncated(),
+    )
+    .await?;
+    let node = state
+        .overlay_nodes
+        .find_live_by_agent(agent.tenant_id, aid)
+        .await?;
+    let is_temp =
+        invite.is_some() || contained || node.as_ref().is_some_and(|n| n.temporary.is_some());
+    if is_temp {
+        return Err(ApiError::Forbidden(
+            "Temporary or externally contained devices cannot use Smart Mesh VPN".to_string(),
+        ));
+    }
+
+    if let Some((tenant_owner_id, perms)) = personal_tenant_ctx {
+        let personal_owner =
+            lookup_agent_personal_owner(state, agent.tenant_id, aid, node.as_ref()).await;
+        if !can_manage_vpn_gateway(
+            tenant_owner_id,
+            caller_user_id,
+            perms,
+            agent.owner_user_id,
+            personal_owner,
+            is_temp,
+        ) {
+            return Err(ApiError::Forbidden(
+                "Managing this device's VPN panel requires personal device ownership or organization admin authority"
+                    .to_string(),
+            ));
+        }
+    }
+
+    meshharbor_core::grants::require(
+        &state.core,
+        agent.tenant_id,
+        caller_user_id,
+        aid,
+        meshharbor_core::grants::Capability::Manage,
+    )
+    .await?;
+
+    Ok((agent, is_padmin))
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnDeviceSummaryItem {
+    pub agent_id: String,
+    pub tenant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
+    pub owner_user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub os: String,
+    pub version: String,
+    pub online: bool,
+    pub supports_local_panel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_block_reason: Option<String>,
+    pub enabled: bool,
+    pub gateway_mode: VpnGatewayMode,
+    pub route_mode: VpnRouteMode,
+    #[serde(default)]
+    pub gateway_modes: Vec<String>,
+    #[serde(default)]
+    pub allowed_exit_node_ids: Vec<String>,
+    #[serde(default)]
+    pub grant_exit_node_ids: Vec<String>,
+    pub applied_rev: u64,
+    pub apply_state: VpnGatewayApplyState,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnDeviceListResponse {
+    pub is_super_admin: bool,
+    pub devices: Vec<VpnDeviceSummaryItem>,
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/devices` — list VPN-capable devices with
+/// built-in panel availability:
+/// - PersonalWeb Super-Admin (`trusted_superadmin_home.is_some()`): ALL non-temporary,
+///   non-guest VPN devices across ALL active tenants.
+/// - Personal Account: STRICTLY the caller's own eligible non-temporary, non-guest
+///   VPN devices inside `tenant_id`.
+pub async fn list_vpn_devices(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<VpnDeviceListResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
+
+    let mut tenants_by_id: HashMap<ObjectId, meshharbor_db::models::tenant::Tenant> =
+        HashMap::new();
+    let mut personal_ctx: Option<(ObjectId, u64)> = None;
+    let agents: Vec<Agent> = if is_padmin {
+        meshharbor_core::guards::require_member_or_active_admin(
+            &state.core,
+            tid,
+            auth.user_id,
+            true,
+        )
+        .await?;
+        let active_tids: Vec<ObjectId> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE deleted_at IS NULL AND NOT is_archived",
+        )
+        .fetch_all(state.core.db.pool())
+        .await
+        .map_err(meshharbor_services::dao::base::map_pg_err)?;
+        for t in state.tenants.find_by_ids(&active_tids).await? {
+            if let Some(id) = t.id {
+                tenants_by_id.insert(id, t);
+            }
+        }
+        state
+            .fleet
+            .agents
+            .list_all_active()
+            .await?
+            .into_iter()
+            .filter(|a| {
+                !a.is_guest
+                    && !a.external_contained
+                    && tenants_by_id.contains_key(&a.tenant_id)
+            })
+            .collect()
+    } else {
+        let (tenant, perms, _is_admin) =
+            resolve_member_vpn_admin(&state, tid, auth.user_id).await?;
+        personal_ctx = Some((tenant.owner_id, perms));
+        tenants_by_id.insert(tid, tenant);
+        state
+            .fleet
+            .agents
+            .list_all_active_for_tenant(tid)
+            .await?
+            .into_iter()
+            .filter(|a| {
+                !a.is_guest
+                    && !a.external_contained
+                    && a.owner_user_id == auth.user_id
+            })
+            .collect()
+    };
+
+    // Collect tenant-scoped temporary agents, overlay nodes, and gateway configs in batches.
+    // Propagate temporary-device lookup errors fail-closed (never silently swallow).
+    let touched_tids: HashSet<ObjectId> = agents.iter().map(|a| a.tenant_id).collect();
+    let mut temp_agents: HashSet<ObjectId> = HashSet::new();
+    let mut cfg_by_agent: HashMap<ObjectId, VpnGatewayConfig> = HashMap::new();
+    let mut node_by_agent: HashMap<ObjectId, OverlayNode> = HashMap::new();
+    for t_id in &touched_tids {
+        let tset = meshharbor_mod_fleet::device_invite::temporary_agent_ids_in_tenant(
+            &state.fleet,
+            *t_id,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("temporary device check: {e:?}")))?;
+        temp_agents.extend(tset);
+
+        let nodes = state.vpn.list_live_nodes_for_tenant(*t_id).await?;
+        for n in nodes {
+            if let NodeRef::Agent { agent_id } = n.node_ref {
+                if n.temporary.is_some() {
+                    temp_agents.insert(agent_id);
+                }
+                node_by_agent.insert(agent_id, n);
+            }
+        }
+
+        let cfgs = state.vpn.list_gateway_configs(*t_id).await?;
+        for cfg in cfgs {
+            cfg_by_agent.insert(cfg.agent_id, cfg);
+        }
+    }
+
+    let owner_ids: Vec<ObjectId> = agents
+        .iter()
+        .map(|a| a.owner_user_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let users_by_id: HashMap<ObjectId, meshharbor_db::models::user::User> = if owner_ids.is_empty()
+    {
+        HashMap::new()
+    } else {
+        state
+            .users
+            .find_by_ids(&owner_ids)
+            .await?
+            .into_iter()
+            .filter_map(|u| u.id.map(|id| (id, u)))
+            .collect()
+    };
+
+    let now_ts = meshharbor_id::now_ms_truncated();
+    let mut devices = Vec::new();
+    for agent in agents {
+        let Some(aid) = agent.id else { continue };
+        if temp_agents.contains(&aid) {
+            continue;
+        }
+        if meshharbor_core::containment::is_agent_contained(&state.core, aid, now_ts).await? {
+            continue;
+        }
+        if let Some((tenant_owner_id, perms)) = personal_ctx {
+            let personal_owner = lookup_agent_personal_owner(
+                &state,
+                agent.tenant_id,
+                aid,
+                node_by_agent.get(&aid),
+            )
+            .await;
+            if !can_manage_vpn_gateway(
+                tenant_owner_id,
+                auth.user_id,
+                perms,
+                agent.owner_user_id,
+                personal_owner,
+                false,
+            ) {
+                continue;
+            }
+        }
+        let cfg = cfg_by_agent.get(&aid);
+        let live_caps = state
+            .fleet
+            .rc_hub
+            .agent_vpn_caps(aid)
+            .or_else(|| agent.capabilities.vpn.clone())
+            .or_else(|| cfg.and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire)));
+        if !is_remote_vpn_manageable(live_caps.as_ref(), cfg.is_some()) {
+            continue;
+        }
+        let online =
+            matches!(agent.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
+        let (supports_local_panel, panel_block_reason) =
+            agent_panel_support_state(&agent, live_caps.as_ref());
+        let gateway_modes = live_caps
+            .as_ref()
+            .map(|c| c.gateway_modes.clone())
+            .unwrap_or_default();
+        let tenant_name = tenants_by_id.get(&agent.tenant_id).map(|t| t.name.clone());
+        let owner = users_by_id.get(&agent.owner_user_id);
+        let owner_email = owner.map(|u| u.email.clone()).filter(|s| !s.is_empty());
+        let owner_display_name = owner
+            .map(|u| u.display_name.clone())
+            .filter(|s| !s.is_empty());
+
+        let (enabled, gateway_mode, route_mode, allowed_exit_node_ids, applied_rev, apply_state) =
+            match cfg {
+                Some(c) => (
+                    c.enabled,
+                    gateway_mode_to_wire(c.gateway_mode),
+                    route_mode_to_wire(c.route_mode),
+                    c.allowed_exit_node_ids
+                        .iter()
+                        .map(ObjectId::to_hex)
+                        .collect(),
+                    c.applied_rev,
+                    apply_state_to_wire(c.apply_state),
+                ),
+                None => (
+                    false,
+                    VpnGatewayMode::Off,
+                    VpnRouteMode::Rule,
+                    Vec::new(),
+                    0,
+                    VpnGatewayApplyState::Pending,
+                ),
+            };
+
+        devices.push(VpnDeviceSummaryItem {
+            agent_id: aid.to_hex(),
+            tenant_id: agent.tenant_id.to_hex(),
+            tenant_name,
+            owner_user_id: agent.owner_user_id.to_hex(),
+            owner_email,
+            owner_display_name,
+            name: agent.name.clone(),
+            display_name: agent.display_name.clone(),
+            os: format!("{:?}", agent.os).to_ascii_lowercase(),
+            version: agent.agent_version.clone(),
+            online,
+            supports_local_panel,
+            panel_block_reason: panel_block_reason.map(str::to_string),
+            enabled,
+            gateway_mode,
+            route_mode,
+            gateway_modes,
+            allowed_exit_node_ids,
+            grant_exit_node_ids: Vec::new(),
+            applied_rev,
+            apply_state,
+        });
+    }
+
+    devices.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.enabled.cmp(&a.enabled))
+            .then_with(|| {
+                let al = a.display_name.as_deref().unwrap_or(&a.name).to_lowercase();
+                let bl = b.display_name.as_deref().unwrap_or(&b.name).to_lowercase();
+                al.cmp(&bl)
+            })
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+
+    Ok(Json(VpnDeviceListResponse {
+        is_super_admin: is_padmin,
+        devices,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnSelectableExitSummary {
+    pub node_id: String,
+    pub display_name: String,
+    pub region: String,
+    pub region_label: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VpnDevicePanelMetaResponse {
+    pub agent_id: String,
+    pub tenant_id: String,
+    pub agent_name: String,
+    pub os: String,
+    pub version: String,
+    pub online: bool,
+    pub supports_local_panel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_block_reason: Option<String>,
+    pub is_super_admin: bool,
+    pub can_update: bool,
+    pub allowed_exit_node_ids: Vec<String>,
+    pub grant_exit_node_ids: Vec<String>,
+    pub selectable_exits: Vec<VpnSelectableExitSummary>,
+}
+
+async fn resolve_device_selectable_exits(
+    state: &NetworkState,
+    device_tenant_id: ObjectId,
+    entitlement_user_id: ObjectId,
+) -> Result<Vec<VpnSelectableExitSummary>, ApiError> {
+    let eff_tenant =
+        resolve_effective_vpn_tenant(state, device_tenant_id, entitlement_user_id).await?;
+    let eff_tid = eff_tenant.tenant_id();
+    let allowed_ids =
+        resolve_entitlement_allowed_exit_ids(state, device_tenant_id, entitlement_user_id).await?;
+    if allowed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let live_nodes = state.vpn.list_live_nodes_for_tenant(eff_tid).await?;
+    let eff_agents = state
+        .fleet
+        .agents
+        .list_all_active_for_tenant(eff_tid)
+        .await
+        .unwrap_or_default();
+    let display_names = build_display_name_map(&eff_agents);
+    let mut exits: Vec<VpnSelectableExitSummary> = live_nodes
+        .into_iter()
+        .filter_map(|node| {
+            let nid = node.id?;
+            if !allowed_ids.contains(&nid) {
+                return None;
+            }
+            let agent_id = match node.node_ref {
+                NodeRef::Agent { agent_id } => Some(agent_id),
+                NodeRef::TunnelClient { .. } => None,
+            };
+            let display_name = normalize_node_display_name(
+                agent_id.and_then(|aid| display_names.get(&aid).map(String::as_str)),
+                &node.name,
+            )
+            .unwrap_or_else(|| node.name.clone());
+            Some(VpnSelectableExitSummary {
+                node_id: nid.to_hex(),
+                display_name,
+                region: node.vpn_region.unwrap_or_default(),
+                region_label: node.vpn_region_label.unwrap_or_default(),
+                online: matches!(node.status, AgentStatus::Online),
+            })
+        })
+        .collect();
+    exits.sort_by(|a, b| {
+        a.region
+            .cmp(&b.region)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    Ok(exits)
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/device/{agent_id}/panel-meta`
+pub async fn get_device_vpn_panel_meta(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+) -> Result<Json<VpnDevicePanelMetaResponse>, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (agent, is_padmin) =
+        authorize_device_vpn_panel_caller(&state, tid, aid, auth.user_id).await?;
+    let cfg = state.vpn.find_gateway_config(agent.tenant_id, aid).await?;
+    let live_caps = state
+        .fleet
+        .rc_hub
+        .agent_vpn_caps(aid)
+        .or_else(|| agent.capabilities.vpn.clone())
+        .or_else(|| {
+            cfg.as_ref()
+                .and_then(|c| c.live_caps.clone().map(vpn_caps_to_wire))
+        });
+    let online =
+        matches!(agent.status, AgentStatus::Online) || state.fleet.rc_hub.is_agent_online(aid);
+    let (supports_local_panel, panel_block_reason) =
+        agent_panel_support_state(&agent, live_caps.as_ref());
+    let agent_name = agent
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&agent.name)
+        .to_string();
+    let entitlement_uid = cfg
+        .as_ref()
+        .map(|c| c.entitlement_user_id)
+        .unwrap_or(agent.owner_user_id);
+    let grant_exit_node_ids =
+        resolve_entitlement_grant_exit_node_ids(&state, agent.tenant_id, entitlement_uid)
+            .await
+            .unwrap_or_default();
+    let selectable_exits =
+        resolve_device_selectable_exits(&state, agent.tenant_id, entitlement_uid)
+            .await
+            .unwrap_or_default();
+    let allowed_exit_node_ids = cfg
+        .map(|c| {
+            c.allowed_exit_node_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(Json(VpnDevicePanelMetaResponse {
+        agent_id: aid.to_hex(),
+        tenant_id: agent.tenant_id.to_hex(),
+        agent_name,
+        os: format!("{:?}", agent.os).to_ascii_lowercase(),
+        version: agent.agent_version.clone(),
+        online,
+        supports_local_panel,
+        panel_block_reason: panel_block_reason.map(str::to_string),
+        is_super_admin: is_padmin,
+        can_update: is_padmin && online && agent.capabilities.update_refusal().is_none(),
+        allowed_exit_node_ids,
+        grant_exit_node_ids,
+        selectable_exits,
+    }))
+}
+
+/// `GET /api/tenant/{tenant_id}/vpn/device/{agent_id}/panel`
+///
+/// Serves the unified single-file zero-dependency VPN management panel HTML with
+/// `window.__MH_VPN_API_BASE__` & `window.__MH_VPN_CENTRAL_AUTH__ = true`.
+/// Deliberately omits `X-Frame-Options` and emits an explicit per-mode
+/// `Content-Security-Policy` (`frame-ancestors 'self'` for personal sessions,
+/// configured PersonalWeb ancestor origins for trusted super-admin sessions)
+/// without affecting direct `:19090` `DENY` protection.
+pub async fn get_device_vpn_panel(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    Path((tenant_id, agent_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (_agent, is_padmin) =
+        authorize_device_vpn_panel_caller(&state, tid, aid, auth.user_id).await?;
+    let html = render_central_proxied_panel_html(EMBEDDED_DEVICE_VPN_PANEL_HTML);
+    let csp = build_central_panel_csp(
+        is_padmin,
+        &state.core.settings.app.frontend_url,
+        &state.core.settings.public_ingress.base_public_url,
+        &state.core.settings.app.cors_origins,
+    );
+    let csp_header = HeaderValue::from_str(&csp)
+        .unwrap_or_else(|_| HeaderValue::from_static(VPN_PANEL_CENTRAL_CSP_BASE));
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+            (header::CONTENT_SECURITY_POLICY, csp_header),
+        ],
+        html,
+    )
+        .into_response())
+}
+
+/// `GET|POST|PUT|DELETE /api/tenant/{tenant_id}/vpn/device/{agent_id}/panel/api/local-vpn/{*rest}`
+pub async fn proxy_device_vpn_local_api(
+    State(state): State<NetworkState>,
+    auth: AuthUser,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    axum::extract::OriginalUri(orig_uri): axum::extract::OriginalUri,
+    Path((tenant_id, agent_id, _rest)): Path<(String, String, String)>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let method_str = match method.as_str() {
+        "GET" | "POST" | "PUT" | "DELETE" => method.as_str().to_string(),
+        _ => {
+            return Ok((
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(serde_json::json!({ "error": "method not allowed" })),
+            )
+                .into_response());
+        }
+    };
+    if method_str != "GET" {
+        let has_xrw = headers
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        let is_json_ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+        if !has_xrw && !is_json_ct {
+            return Err(ApiError::Forbidden(
+                "Cross-site form mutations are forbidden on device VPN proxy API".into(),
+            ));
+        }
+    }
+
+    let tid = parse_oid(&tenant_id, "tenant_id")?;
+    let aid = parse_oid(&agent_id, "agent_id")?;
+    let (agent, _is_padmin) =
+        authorize_device_vpn_panel_caller(&state, tid, aid, auth.user_id).await?;
+
+    let raw_rest = extract_raw_local_vpn_proxy_rest(orig_uri.path())?;
+    let canonical_path = validate_local_vpn_proxy_rest(&method_str, raw_rest)?;
+    let max_bytes = if canonical_path == "/api/local-vpn/profile-doc" {
+        VPN_LOCAL_API_PROXY_MAX_PROFILE_DOC_BYTES
+    } else {
+        VPN_LOCAL_API_PROXY_MAX_BODY_BYTES
+    };
+    if body.len() > max_bytes {
+        return Ok((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(serde_json::json!({
+                "error": format!("request body exceeds {} KiB limit", max_bytes / 1024),
+            })),
+        )
+            .into_response());
+    }
+    let body_str = String::from_utf8(body.to_vec())
+        .map_err(|_| ApiError::BadRequest("Request body must be valid UTF-8".into()))?;
+
+    // Hydrate Hub VPN caps from the live agent row if hello reconciliation is still racing.
+    if state.fleet.rc_hub.agent_vpn_caps(aid).is_none()
+        && let Some(caps) = agent.capabilities.vpn.clone()
+    {
+        state.fleet.rc_hub.set_agent_vpn_caps(aid, Some(caps));
+    }
+    let live_caps = state
+        .fleet
+        .rc_hub
+        .agent_vpn_caps(aid)
+        .or_else(|| agent.capabilities.vpn.clone());
+    let (supports_panel, block_reason) = agent_panel_support_state(&agent, live_caps.as_ref());
+    if !supports_panel {
+        let code = block_reason.unwrap_or("agent_upgrade_required");
+        let message = if code == "primary_org_required" {
+            "Built-in VPN panel is only available on the device's primary organization enrollment"
+        } else {
+            "Device agent must be updated to v8 or newer to use the built-in VPN panel"
+        };
+        return Ok((
+            StatusCode::NOT_IMPLEMENTED,
+            [
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+            ],
+            Json(serde_json::json!({
+                "error": code,
+                "message": message,
+                "version": agent.agent_version,
+            })),
+        )
+            .into_response());
+    }
+
+    let timeout = proxy_timeout_for_local_vpn_path(&canonical_path);
+    let query = raw_query.filter(|q| !q.is_empty());
+    let resp = match state
+        .fleet
+        .rc_hub
+        .proxy_vpn_local_api(
+            aid,
+            agent.tenant_id,
+            method_str,
+            canonical_path,
+            query,
+            body_str,
+            timeout,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(HubError::AgentOffline(_)) => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(serde_json::json!({
+                    "error": "device_offline",
+                    "message": "Device is currently offline",
+                })),
+            )
+                .into_response());
+        }
+        Err(HubError::ExecTimeout(_)) => {
+            return Ok((
+                StatusCode::GATEWAY_TIMEOUT,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(serde_json::json!({
+                    "error": "proxy_timeout",
+                    "message": "Device VPN panel request timed out",
+                })),
+            )
+                .into_response());
+        }
+        Err(HubError::ExecUnsupported(_)) => {
+            return Ok((
+                StatusCode::NOT_IMPLEMENTED,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(serde_json::json!({
+                    "error": "agent_upgrade_required",
+                    "message": "Device does not advertise VPN local panel capability",
+                })),
+            )
+                .into_response());
+        }
+        Err(other) => {
+            return Err(ApiError::Internal(format!(
+                "VPN local API proxy failed: {other}"
+            )));
+        }
+    };
+
+    let status = StatusCode::from_u16(resp.status)
+        .ok()
+        .filter(|s| s.as_u16() >= 200 && s.as_u16() < 600)
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = sanitize_proxy_api_content_type(&resp.content_type);
+    Ok((
+        status,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        resp.body,
+    )
+        .into_response())
 }
 
 // ── 7. Server-Hosted Downloadable VPN Routing Templates ─────────────────────
@@ -3841,5 +4964,174 @@ mod tests {
         assert_eq!(denied_auto.deny_reason.as_deref(), Some("expired"));
         assert!(denied_auto.nodes.is_empty());
         assert!(denied_auto.confirmed_ip_groups.is_empty());
+    }
+
+    #[test]
+    fn local_vpn_proxy_rest_validation_blocks_traversal_and_secret_endpoints() {
+        for ok in [
+            "status",
+            "toggle",
+            "mode",
+            "settings",
+            "confirm",
+            "rollback",
+            "subscriptions",
+            "subscriptions/sync",
+            "subscriptions/sub-1",
+            "profile-doc",
+            "groups",
+            "groups/select",
+            "probe",
+            "connections",
+            "connections/conn-123",
+            "rules",
+            "providers/refresh",
+            "logs",
+            "logs/clear",
+            "maintenance/flush-fakeip",
+        ] {
+            let path = validate_local_vpn_proxy_rest("GET", ok)
+                .unwrap_or_else(|e| panic!("expected {ok} to pass, got {e:?}"));
+            assert_eq!(path, format!("/api/local-vpn/{ok}"));
+        }
+
+        // Auth / secret endpoints strictly forbidden (403)
+        for forbidden in ["auth", "AUTH", "logout", "web-ui", "web-ui/secret", "web_ui"] {
+            assert!(
+                matches!(
+                    validate_local_vpn_proxy_rest("GET", forbidden),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "expected {forbidden} to be Forbidden"
+            );
+        }
+
+        // Traversal, NUL, leading/double-slash, query/fragment injection strictly BadRequest (400)
+        for bad in [
+            "",
+            "/status",
+            "//status",
+            "status/",
+            "../etc/passwd",
+            "status/../auth",
+            "status/%2e%2e/auth",
+            "status/%2fauth",
+            "status\\auth",
+            "status\0",
+            "status?foo=1",
+            "status#frag",
+            "status//sub",
+            "./status",
+            "status/%ZZ",
+        ] {
+            assert!(
+                matches!(
+                    validate_local_vpn_proxy_rest("GET", bad),
+                    Err(ApiError::BadRequest(_))
+                ),
+                "expected {bad:?} to be BadRequest"
+            );
+        }
+
+        assert_eq!(
+            extract_raw_local_vpn_proxy_rest(
+                "/api/tenant/000000000000000000000001/vpn/device/000000000000000000000002/panel/api/local-vpn/core/sync"
+            )
+            .unwrap(),
+            "core/sync"
+        );
+        assert_eq!(
+            proxy_timeout_for_local_vpn_path("/api/local-vpn/core/sync"),
+            VPN_LOCAL_API_PROXY_LONG_TIMEOUT
+        );
+        assert_eq!(
+            proxy_timeout_for_local_vpn_path("/api/local-vpn/status"),
+            VPN_LOCAL_API_PROXY_TIMEOUT
+        );
+        let personal_csp = build_central_panel_csp(
+            false,
+            "https://meshharbor.itachi.fans",
+            "https://www.itachi.fans/meshharbor",
+            &["https://www.itachi.fans".to_string()],
+        );
+        assert!(personal_csp.ends_with("frame-ancestors 'self'"));
+        let admin_csp = build_central_panel_csp(
+            true,
+            "https://meshharbor.itachi.fans",
+            "https://www.itachi.fans/meshharbor",
+            &["https://www.itachi.fans".to_string()],
+        );
+        assert!(admin_csp.contains("frame-ancestors 'self' https://meshharbor.itachi.fans https://www.itachi.fans"));
+
+        // Unknown root endpoints rejected with NotFound (404)
+        assert!(matches!(
+            validate_local_vpn_proxy_rest("GET", "internal-debug"),
+            Err(ApiError::NotFound(_))
+        ));
+
+        // P1-1 & P2-1: Single decoding owner — preserve single-encoded resource IDs
+        // raw ONLY on DELETE subscriptions/{id} and DELETE connections/{id}, while
+        // rejecting percent-encoded static action names regardless of method.
+        assert_eq!(
+            validate_local_vpn_proxy_rest("DELETE", "subscriptions/sub%2520a").unwrap(),
+            "/api/local-vpn/subscriptions/sub%2520a"
+        );
+        assert!(matches!(
+            validate_local_vpn_proxy_rest("POST", "subscriptions/%73ync"),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_local_vpn_proxy_rest("GET", "%70rofile-doc"),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_local_vpn_proxy_rest("POST", "core/%73ync"),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn local_vpn_proxy_version_gate_and_content_type_sanitization() {
+        let client_caps = VpnCaps {
+            protocol_version: 1,
+            client: true,
+            ..Default::default()
+        };
+        let v2_caps = VpnCaps {
+            protocol_version: 2,
+            client: true,
+            ..Default::default()
+        };
+        let entry_only = VpnCaps {
+            protocol_version: 2,
+            entry: true,
+            ..Default::default()
+        };
+
+        assert!(!agent_supports_vpn_local_api_proxy("7.26.0", Some(&client_caps)));
+        assert!(!agent_supports_vpn_local_api_proxy("7.27.0", Some(&client_caps)));
+        assert!(agent_supports_vpn_local_api_proxy("8.0.0", Some(&client_caps)));
+        assert!(agent_supports_vpn_local_api_proxy("v8.1.0", Some(&client_caps)));
+        assert!(agent_supports_vpn_local_api_proxy("7.26.0", Some(&v2_caps)));
+        assert!(!agent_supports_vpn_local_api_proxy("8.0.0", Some(&entry_only)));
+        assert!(!agent_supports_vpn_local_api_proxy("8.0.0", None));
+
+        assert_eq!(
+            sanitize_proxy_api_content_type("text/html; charset=utf-8"),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            sanitize_proxy_api_content_type("application/json"),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            sanitize_proxy_api_content_type("text/plain; charset=utf-8"),
+            "text/plain; charset=utf-8"
+        );
+
+        let rendered = render_central_proxied_panel_html("<html><head><title>X</title></head><body></body></html>");
+        assert!(rendered.contains("window.__MH_VPN_API_BASE__=window.location.pathname.replace(/\\/+$/,'');"));
+        assert!(rendered.contains("window.__MH_VPN_CENTRAL_AUTH__=true;"));
+        assert!(rendered.find("window.__MH_VPN_CENTRAL_AUTH__").unwrap() < rendered.find("</head>").unwrap());
     }
 }

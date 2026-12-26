@@ -25,7 +25,7 @@ import { ApiError } from '@/api/client'
 import { usePublicIngressStore } from '@/stores/publicIngress'
 
 const hoisted = vi.hoisted(() => ({
-  auth: null as unknown as { isPlatformAdmin: boolean },
+  auth: null as unknown as { isPlatformAdmin: boolean; isSuperAdminWorkspace: boolean },
   tenant: null as unknown as { current: { id: string; name: string; slug: string } | null },
   snackbarSuccess: vi.fn(),
   snackbarError: vi.fn(),
@@ -242,7 +242,7 @@ beforeEach(async () => {
   mockClipboard(vi.fn().mockResolvedValue(undefined))
   hoisted.snackbarSuccess.mockClear()
   hoisted.snackbarError.mockClear()
-  hoisted.auth = reactive({ isPlatformAdmin: true })
+  hoisted.auth = reactive({ isPlatformAdmin: true, isSuperAdminWorkspace: true })
   hoisted.tenant = reactive({ current: { id: TENANT_ID, name: 'Lab', slug: 'lab' } })
   await setLocale('en')
 })
@@ -450,6 +450,7 @@ describe('PublicIngressView', () => {
 
   it('shows empty state with quick-start buttons and opens drawer pre-selected from ?device=<id>&new=1', async () => {
     hoisted.auth.isPlatformAdmin = false
+    hoisted.auth.isSuperAdminWorkspace = false
     const listRoutesSpy = vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
       base_public_url: 'https://www.itachi.fans/meshharbor',
       routes: [],
@@ -689,6 +690,7 @@ describe('PublicIngressView', () => {
 
   it('clears state immediately on organization switch, resets drawer, discards stale responses, and blocks premature mutations', async () => {
     hoisted.auth.isPlatformAdmin = false
+    hoisted.auth.isSuperAdminWorkspace = false
     const TENANT_B = 'tenant-second-02'
     const DEVICE_B = 'agent-org-b'
     const edgesA: PublicIngressEdgesResponse = {
@@ -1170,5 +1172,18 @@ describe('PublicIngressView', () => {
     expect(wrapper!.find('[data-testid="ingress-region-copied-route-reg"]').text()).toContain(
       'Copied CN',
     )
+  })
+
+  it('keeps :443 personal sessions strictly tenant-scoped even when user isPlatformAdmin is true', async () => {
+    hoisted.auth.isPlatformAdmin = true
+    hoisted.auth.isSuperAdminWorkspace = false
+    const listRoutesSpy = vi.spyOn(publicIngressApi, 'listRoutes').mockResolvedValue({
+      base_public_url: 'https://www.itachi.fans/meshharbor',
+      routes: [],
+    })
+    vi.spyOn(publicIngressApi, 'listEdges').mockResolvedValue(makeEdgesResponse())
+
+    await mountView(`/tenant/${TENANT_ID}/public-ingress`)
+    expect(listRoutesSpy).toHaveBeenCalledWith({ tenantId: TENANT_ID, scope: 'tenant' })
   })
 })

@@ -15,7 +15,7 @@
 //!   Secrets are NEVER echoed in logs, `Debug` output, LocalAPI status, or HTTP responses.
 //! - Mandatory security response headers (`Content-Security-Policy`, `X-Frame-Options: DENY`,
 //!   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
-//! - 100% offline-capable: single embedded HTML/CSS/JS asset (`< 75 KB`, zero CDNs),
+//! - 100% offline-capable: single embedded HTML/CSS/JS asset (`< 95 KB`, zero CDNs),
 //!   talking directly to `VpnRuntimeManager` in-process without contacting any central server.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,10 +58,59 @@ const SESSION_COOKIE_NAME: &str = "mh_vpn_session";
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 /// Bounded request body limit (2 MiB) specifically for local YAML / override document saves.
 const MAX_PROFILE_DOC_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum serialized response body size (2 MiB) returned by `dispatch_local_vpn_api`.
+const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default 60-second rollback watchdog window for risky router gateway / firewall mutations.
 const DEFAULT_WEB_UI_ROLLBACK_SECS: u64 = 60;
-/// Embedded single-file zero-dependency Apple-Native Web Management Panel.
+/// Embedded single-file zero-dependency Web Management Panel.
 pub const EMBEDDED_WEB_UI_HTML: &str = include_str!("local_web_ui.html");
+
+/// Frozen HTTP-like response returned by [`dispatch_local_vpn_api`] for both the
+/// local LAN `:19090` server and the account-scoped central WebSocket proxy.
+#[derive(Debug, Clone)]
+pub struct LocalVpnProxyResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Host VPN capability flags advertised by `GET /api/local-vpn/status` so the panel
+/// adapts seamlessly across OpenWrt routers, macOS/Windows desktops, and Linux servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HostVpnCapabilities {
+    pub host_os: &'static str,
+    pub is_router: bool,
+    pub supports_router_mix: bool,
+    pub supports_system_proxy: bool,
+    pub supports_tun: bool,
+}
+
+pub fn detect_host_capabilities(status: &LocalVpnStatus) -> HostVpnCapabilities {
+    let is_router = cfg!(feature = "router") || super::openwrt_mix::is_openwrt_host();
+    #[cfg(target_os = "linux")]
+    let supports_router_mix = is_router
+        || Path::new("/sys/class/net/br-lan").exists()
+        || !status.router_lan_interfaces.is_empty()
+        || status.gateway_mode == "router_mix";
+    #[cfg(not(target_os = "linux"))]
+    let supports_router_mix = {
+        let _ = status;
+        false
+    };
+    let supports_system_proxy = !is_router && super::sys_proxy::desktop_system_proxy_supported();
+    #[cfg(target_os = "linux")]
+    let supports_tun = Path::new("/dev/net/tun").exists() || cfg!(feature = "overlay-l3");
+    #[cfg(not(target_os = "linux"))]
+    let supports_tun = true;
+
+    HostVpnCapabilities {
+        host_os: std::env::consts::OS,
+        is_router,
+        supports_router_mix,
+        supports_system_proxy,
+        supports_tun,
+    }
+}
 
 const CSP_HEADER: &str =
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'";
@@ -271,16 +320,21 @@ pub fn is_loopback_peer(ip: IpAddr) -> bool {
     }
 }
 
-fn redact_connections_for_peer(peer_ip: IpAddr, conns: &mut [LocalVpnLiveConnection]) {
-    if !is_loopback_peer(peer_ip) {
+fn redact_connections_if_needed(redact_host_paths: bool, conns: &mut [LocalVpnLiveConnection]) {
+    if redact_host_paths {
         for c in conns {
             c.process_path = None;
         }
     }
 }
 
-fn redact_status_for_peer(peer_ip: IpAddr, st: &mut LocalVpnStatus) {
-    redact_connections_for_peer(peer_ip, &mut st.live_connections);
+fn redact_status_if_needed(redact_host_paths: bool, st: &mut LocalVpnStatus) {
+    redact_connections_if_needed(redact_host_paths, &mut st.live_connections);
+}
+
+#[cfg(test)]
+fn redact_connections_for_peer(peer_ip: IpAddr, conns: &mut [LocalVpnLiveConnection]) {
+    redact_connections_if_needed(!is_loopback_peer(peer_ip), conns);
 }
 
 fn is_risky_settings_patch(req: &LocalVpnApplyReq) -> bool {
@@ -541,13 +595,15 @@ pub fn start_local_web_ui_server(
 
 fn build_response(
     status: StatusCode,
-    content_type: &'static str,
+    content_type: &str,
     body: Bytes,
     extra_cookie: Option<String>,
 ) -> Response<Full<Bytes>> {
+    let ct_hv = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/json; charset=utf-8"));
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, ct_hv)
         .header(header::CONTENT_SECURITY_POLICY, CSP_HEADER)
         .header(header::X_FRAME_OPTIONS, "DENY")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
@@ -576,6 +632,814 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response<Full<Bytes
     json_response(status, &serde_json::json!({ "error": msg.into() }))
 }
 
+fn proxy_json_response(status: StatusCode, val: &serde_json::Value) -> LocalVpnProxyResponse {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    if bytes.len() > MAX_RESPONSE_BODY_BYTES {
+        let err = serde_json::to_vec(&serde_json::json!({
+            "error": format!(
+                "response body exceeds {} MiB limit",
+                MAX_RESPONSE_BODY_BYTES / (1024 * 1024)
+            )
+        }))
+        .unwrap_or_else(|_| br#"{"error":"response too large"}"#.to_vec());
+        return LocalVpnProxyResponse {
+            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            content_type: "application/json; charset=utf-8".to_string(),
+            body: err,
+        };
+    }
+    LocalVpnProxyResponse {
+        status: status.as_u16(),
+        content_type: "application/json; charset=utf-8".to_string(),
+        body: bytes,
+    }
+}
+
+fn proxy_json_error(status: StatusCode, msg: impl Into<String>) -> LocalVpnProxyResponse {
+    proxy_json_response(status, &serde_json::json!({ "error": msg.into() }))
+}
+
+fn parse_bounded_json_slice(
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<serde_json::Value, LocalVpnProxyResponse> {
+    if body.len() > max_bytes {
+        return Err(proxy_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {} KiB limit", max_bytes / 1024),
+        ));
+    }
+    if body.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_slice(body).map_err(|e| {
+        proxy_json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}"))
+    })
+}
+
+async fn read_bounded_bytes(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Response<Full<Bytes>>> {
+    let mut body = req.into_body();
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
+        if let Ok(chunk) = frame.into_data() {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {} KiB limit", max_bytes / 1024),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_json(
+    req: Request<Incoming>,
+) -> Result<serde_json::Value, Response<Full<Bytes>>> {
+    let buf = read_bounded_bytes(req, MAX_REQUEST_BODY_BYTES).await?;
+    if buf.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+}
+
+fn is_forbidden_proxy_path(candidate: &str) -> bool {
+    let norm = candidate.trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "/api/local-vpn/auth" | "/api/local-vpn/logout" | "/api/local-vpn/web-ui"
+    ) || norm.starts_with("/api/local-vpn/auth/")
+        || norm.starts_with("/api/local-vpn/logout/")
+        || norm.starts_with("/api/local-vpn/web-ui/")
+}
+
+fn validate_local_vpn_api_path(
+    path: &str,
+    query: Option<&str>,
+) -> Result<(), LocalVpnProxyResponse> {
+    if !path.starts_with("/api/local-vpn/") {
+        return Err(proxy_json_error(
+            StatusCode::BAD_REQUEST,
+            "path must start with /api/local-vpn/",
+        ));
+    }
+    if path.contains("..")
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("//")
+        || path.chars().any(char::is_control)
+    {
+        return Err(proxy_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid characters or path traversal in request path",
+        ));
+    }
+    let decoded = percent_decode_segment(path);
+    if !decoded.starts_with("/api/local-vpn/")
+        || decoded.contains("..")
+        || decoded.contains('\0')
+        || decoded.contains('\\')
+        || decoded.contains('?')
+        || decoded.contains('#')
+        || decoded.chars().any(char::is_control)
+    {
+        return Err(proxy_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid encoded sequence in request path",
+        ));
+    }
+    if is_forbidden_proxy_path(path) || is_forbidden_proxy_path(&decoded) {
+        return Err(proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "endpoint is restricted to direct local administration",
+        ));
+    }
+    if let Some(q) = query
+        && (q.contains('\0') || q.chars().any(char::is_control))
+    {
+        return Err(proxy_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid control characters in query string",
+        ));
+    }
+    Ok(())
+}
+
+struct LocalStatusOverride {
+    lan_urls: Vec<String>,
+    auth_required: bool,
+}
+
+/// Unified fail-closed dispatcher for `/api/local-vpn/*` REST endpoints.
+///
+/// Used both by the embedded local LAN `:19090` server (after LAN CIDR + secret auth)
+/// and by the account-scoped central WebSocket proxy for remote device management.
+/// Rejects path traversal, control characters, oversized bodies, and local-secret
+/// management routes (`/auth`, `/logout`, `/web-ui`).
+pub async fn dispatch_local_vpn_api(
+    mgr: &VpnRuntimeManager,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+    redact_host_paths: bool,
+) -> LocalVpnProxyResponse {
+    dispatch_local_vpn_api_inner(mgr, method, path, query, body, redact_host_paths, None).await
+}
+
+async fn dispatch_local_vpn_api_inner(
+    mgr: &VpnRuntimeManager,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+    redact_host_paths: bool,
+    local_override: Option<LocalStatusOverride>,
+) -> LocalVpnProxyResponse {
+    if method.is_empty() || method.chars().any(|c| !c.is_ascii_alphabetic()) {
+        return proxy_json_error(StatusCode::BAD_REQUEST, "invalid HTTP method");
+    }
+    if let Err(resp) = validate_local_vpn_api_path(path, query) {
+        return resp;
+    }
+
+    let max_body = if path == "/api/local-vpn/profile-doc" {
+        MAX_PROFILE_DOC_BODY_BYTES
+    } else {
+        MAX_REQUEST_BODY_BYTES
+    };
+    if body.len() > max_body {
+        return proxy_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {} KiB limit", max_body / 1024),
+        );
+    }
+
+    let upper_method = method.to_ascii_uppercase();
+    match (upper_method.as_str(), path) {
+        ("GET", "/api/local-vpn/status") => {
+            let mut status = mgr.local_status().await;
+            let caps = detect_host_capabilities(&status);
+            redact_status_if_needed(redact_host_paths, &mut status);
+            let (lan_urls, auth_required) = match local_override {
+                Some(ov) => (ov.lan_urls, ov.auth_required),
+                None => (status.web_ui_urls.clone(), status.web_ui_auth_required),
+            };
+            let central_server_online = mgr.is_central_ws_connected();
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "status": status,
+                    "smart_routing_final_group": "🐟 漏网之鱼",
+                    "lan_urls": lan_urls,
+                    "central_server_online": central_server_online,
+                    "auth_required": auth_required,
+                    "host_os": caps.host_os,
+                    "is_router": caps.is_router,
+                    "supports_router_mix": caps.supports_router_mix,
+                    "supports_system_proxy": caps.supports_system_proxy,
+                    "supports_tun": caps.supports_tun,
+                }),
+            )
+        }
+        ("POST", "/api/local-vpn/toggle") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let enabled = parsed.get("enabled").and_then(|v| v.as_bool());
+            let system_proxy = parsed
+                .get("system_proxy")
+                .or_else(|| parsed.get("system_proxy_enabled"))
+                .and_then(|v| v.as_bool());
+            if enabled.is_none() && system_proxy.is_none() {
+                return proxy_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "missing boolean `enabled` or `system_proxy`",
+                );
+            }
+            let confirm_rollback = parsed
+                .get("confirm_rollback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(enabled.is_some());
+            let gateway_mode = parsed
+                .get("gateway_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| (enabled == Some(false)).then(|| "off".to_string()));
+            let mutates_gateway = enabled.is_some() || gateway_mode.is_some();
+            let apply_req = LocalVpnApplyReq {
+                enabled,
+                gateway_mode,
+                system_proxy,
+                ..Default::default()
+            };
+            let res = if mutates_gateway && confirm_rollback {
+                mgr.local_apply_with_rollback(
+                    apply_req,
+                    Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
+                )
+                .await
+            } else {
+                mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_id)) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/mode") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let confirm_rollback = parsed
+                .get("confirm_rollback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let gateway_mode = parsed
+                .get("gateway_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let route_mode = parsed
+                .get("route_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cn_bypass = parsed.get("cn_bypass").and_then(|v| v.as_bool());
+            let adblock_enabled = parsed.get("adblock_enabled").and_then(|v| v.as_bool());
+            let allow_lan = parsed.get("allow_lan").and_then(|v| v.as_bool());
+            let system_proxy = parsed
+                .get("system_proxy")
+                .or_else(|| parsed.get("system_proxy_enabled"))
+                .and_then(|v| v.as_bool());
+            let ipv6_policy = parsed
+                .get("ipv6_policy")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let template_preset = parsed
+                .get("template_preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            // Fast-path route mode switch when ONLY `route_mode` is patched.
+            if let Some(ref rm) = route_mode
+                && gateway_mode.is_none()
+                && cn_bypass.is_none()
+                && adblock_enabled.is_none()
+                && allow_lan.is_none()
+                && system_proxy.is_none()
+                && ipv6_policy.is_none()
+                && template_preset.is_none()
+            {
+                match mgr.local_set_mode(rm).await {
+                    Ok(res) if res.ok => {
+                        let mut st = mgr.local_status().await;
+                        redact_status_if_needed(redact_host_paths, &mut st);
+                        return proxy_json_response(
+                            StatusCode::OK,
+                            &status_json_with_pending(&st, None),
+                        );
+                    }
+                    Ok(res) => {
+                        return proxy_json_error(
+                            StatusCode::BAD_REQUEST,
+                            res.error.unwrap_or_else(|| "mode switch failed".into()),
+                        );
+                    }
+                    Err(e) => return proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+                }
+            }
+
+            let changing_gateway = gateway_mode.is_some();
+            let enabled = gateway_mode.as_deref().map(|gm| gm != "off");
+            let apply_req = LocalVpnApplyReq {
+                enabled,
+                gateway_mode,
+                route_mode,
+                cn_bypass,
+                adblock_enabled,
+                allow_lan,
+                system_proxy,
+                ipv6_policy,
+                template_preset,
+                ..Default::default()
+            };
+            let res = if changing_gateway && confirm_rollback {
+                mgr.local_apply_with_rollback(
+                    apply_req,
+                    Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
+                )
+                .await
+            } else {
+                mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_id)) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/settings") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let use_rollback = parsed.get("use_rollback").and_then(|v| v.as_bool());
+            let rollback_secs = parsed
+                .get("rollback_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(15, 300))
+                .unwrap_or(DEFAULT_WEB_UI_ROLLBACK_SECS);
+            let system_proxy_alias = parsed
+                .get("system_proxy")
+                .or_else(|| parsed.get("system_proxy_enabled"))
+                .and_then(|v| v.as_bool());
+            let mut apply_req: LocalVpnApplyReq = match serde_json::from_value(parsed) {
+                Ok(r) => r,
+                Err(e) => {
+                    return proxy_json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid settings payload: {e}"),
+                    );
+                }
+            };
+            if apply_req.system_proxy.is_none() {
+                apply_req.system_proxy = system_proxy_alias;
+            }
+            let arm_rollback = use_rollback.unwrap_or_else(|| is_risky_settings_patch(&apply_req));
+            let res = if arm_rollback {
+                mgr.local_apply_with_rollback(apply_req, Duration::from_secs(rollback_secs))
+                    .await
+            } else {
+                mgr.local_apply(apply_req).await.map(|st| (st, None))
+            };
+            match res {
+                Ok((mut st, pending_apply_id)) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    let effective_pending = pending_apply_id.or(st.rollback_pending_apply_id);
+                    let expires_at = st.rollback_expires_at_ms;
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "status": st,
+                            "pending_apply_id": effective_pending,
+                            "rollback_expires_at_ms": expires_at,
+                        }),
+                    )
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/confirm") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(apply_id) = parsed.get("apply_id").and_then(|v| v.as_u64()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing required `apply_id`");
+            };
+            match mgr.local_confirm_apply(Some(apply_id)).await {
+                Ok(mut st) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(st).unwrap_or_default(),
+                    )
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    let status = if lower.contains("no pending rollback")
+                        || lower.contains("mismatch")
+                        || lower.contains("expired")
+                    {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    proxy_json_error(status, msg)
+                }
+            }
+        }
+        ("POST", "/api/local-vpn/rollback") => match mgr.rollback_to_last_known_good().await {
+            Ok(mut st) => {
+                redact_status_if_needed(redact_host_paths, &mut st);
+                proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(st).unwrap_or_default(),
+                )
+            }
+            Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        ("POST", "/api/local-vpn/core/sync") => match mgr.local_sync_core().await {
+            Ok(mut st) => {
+                redact_status_if_needed(redact_host_paths, &mut st);
+                proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "ok": true,
+                        "status": st,
+                    }),
+                )
+            }
+            Err(e) => proxy_json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+        },
+        ("GET", "/api/local-vpn/subscriptions") => {
+            let view = mgr.local_subscriptions_list().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::to_value(view).unwrap_or_default(),
+            )
+        }
+        ("POST", "/api/local-vpn/subscriptions/sync") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let profile_id = parsed
+                .get("profile_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match mgr.local_subscription_sync(profile_id).await {
+                Ok(view) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(view).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/subscriptions/select") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(pid) = parsed.get("profile_id").and_then(|v| v.as_str()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing `profile_id`");
+            };
+            match mgr.local_subscription_select(pid).await {
+                Ok(view) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(view).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/subscriptions/upsert") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let id = parsed.get("id").and_then(|v| v.as_str());
+            let Some(name) = parsed.get("name").and_then(|v| v.as_str()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing `name`");
+            };
+            let Some(url) = parsed.get("url").and_then(|v| v.as_str()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing `url`");
+            };
+            let enabled = parsed
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let interval = parsed
+                .get("update_interval_hours")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(12);
+            match mgr
+                .local_subscription_upsert(id, name, url, enabled, interval)
+                .await
+            {
+                Ok(view) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(view).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/local-vpn/subscriptions/") => {
+            let raw_id = p.trim_start_matches("/api/local-vpn/subscriptions/");
+            let id = percent_decode_segment(raw_id);
+            match mgr.local_subscription_remove(&id).await {
+                Ok(view) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(view).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("GET", "/api/local-vpn/profile-doc") => {
+            let params = parse_query_params(query);
+            let profile_id = params
+                .get("profile_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(pid) = profile_id else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing query `profile_id`");
+            };
+            match mgr.local_profile_doc_get(pid).await {
+                Ok(doc) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(doc).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("PUT", "/api/local-vpn/profile-doc") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_PROFILE_DOC_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let save_req: LocalVpnProfileDocSaveReq = match serde_json::from_value(parsed) {
+                Ok(r) => r,
+                Err(e) => {
+                    return proxy_json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid profile-doc payload: {e}"),
+                    );
+                }
+            };
+            match mgr.local_profile_doc_save(save_req).await {
+                Ok(res) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(res).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("GET", "/api/local-vpn/groups") => {
+            let st = mgr.local_status().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "running": st.running,
+                    "route_mode": st.route_mode,
+                    "groups": st.groups,
+                    "groups_source": st.groups_source,
+                    "groups_stale": st.groups_stale,
+                    "groups_profile_id": st.groups_profile_id,
+                    "groups_revision": st.groups_revision,
+                }),
+            )
+        }
+        ("POST", "/api/local-vpn/groups/select") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(group) = parsed.get("group").and_then(|v| v.as_str()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing `group`");
+            };
+            let Some(member) = parsed.get("member").and_then(|v| v.as_str()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing `member`");
+            };
+            match mgr.local_select_group(group, member).await {
+                Ok(mut st) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(st).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/probe") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let group = parsed
+                .get("group")
+                .and_then(|v| v.as_str())
+                .unwrap_or("🚀 节点选择");
+            let proxy = parsed.get("proxy").and_then(|v| v.as_str());
+            let url = parsed.get("url").and_then(|v| v.as_str());
+            let timeout_ms = parsed
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            match mgr
+                .local_probe_with_options(group, proxy, url, timeout_ms)
+                .await
+            {
+                Ok(items) => proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(items).unwrap_or_default(),
+                ),
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("GET", "/api/local-vpn/connections") => {
+            let mut fast = mgr.local_connections_fast().await;
+            redact_connections_if_needed(redact_host_paths, &mut fast.connections);
+            let mut val = serde_json::to_value(&fast).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("bytes_tx".to_string(), serde_json::json!(fast.upload_total));
+                obj.insert(
+                    "bytes_rx".to_string(),
+                    serde_json::json!(fast.download_total),
+                );
+            }
+            proxy_json_response(StatusCode::OK, &val)
+        }
+        ("DELETE", "/api/local-vpn/connections") => match mgr.local_close_connections(None).await {
+            Ok(mut st) => {
+                redact_status_if_needed(redact_host_paths, &mut st);
+                proxy_json_response(
+                    StatusCode::OK,
+                    &serde_json::to_value(st).unwrap_or_default(),
+                )
+            }
+            Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        ("DELETE", p) if p.starts_with("/api/local-vpn/connections/") => {
+            let raw_id = p.trim_start_matches("/api/local-vpn/connections/");
+            let id = percent_decode_segment(raw_id);
+            if id.trim().is_empty() {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "connection ID cannot be empty");
+            }
+            match mgr.local_close_connections(Some(&id)).await {
+                Ok(mut st) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(st).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("GET", "/api/local-vpn/rules") => {
+            let st = mgr.local_status().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "custom_rules": st.custom_rules.unwrap_or_default(),
+                    "active_rules": st.active_rules,
+                    "template_preset": st.template_preset,
+                    "rule_providers": st.rule_providers,
+                }),
+            )
+        }
+        ("PUT", "/api/local-vpn/rules") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let Some(arr) = parsed.get("custom_rules").and_then(|v| v.as_array()) else {
+                return proxy_json_error(StatusCode::BAD_REQUEST, "missing array `custom_rules`");
+            };
+            let mut rules = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return proxy_json_error(
+                        StatusCode::BAD_REQUEST,
+                        "every rule must be a string",
+                    );
+                };
+                rules.push(s.to_string());
+            }
+            match mgr
+                .local_apply(LocalVpnApplyReq {
+                    custom_rules: Some(rules),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(mut st) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(st).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("POST", "/api/local-vpn/providers/refresh") => {
+            let parsed = match parse_bounded_json_slice(body, MAX_REQUEST_BODY_BYTES) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let name = parsed
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match mgr.local_refresh_rule_provider(name).await {
+                Ok(mut st) => {
+                    redact_status_if_needed(redact_host_paths, &mut st);
+                    proxy_json_response(
+                        StatusCode::OK,
+                        &serde_json::to_value(st).unwrap_or_default(),
+                    )
+                }
+                Err(e) => proxy_json_error(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        ("GET", "/api/local-vpn/logs") => {
+            let params = parse_query_params(query);
+            let level = params
+                .get("level")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let since_seq = params
+                .get("since_seq")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(1, 2000));
+            let page = mgr.local_logs_get(level, since_seq, limit);
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::to_value(page).unwrap_or_default(),
+            )
+        }
+        ("POST", "/api/local-vpn/logs/clear") => {
+            let ok = mgr.local_logs_clear();
+            proxy_json_response(StatusCode::OK, &serde_json::json!({ "ok": ok }))
+        }
+        ("POST", "/api/local-vpn/maintenance/flush-fakeip") => {
+            let res = mgr.local_flush_fakeip().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
+        }
+        ("POST", "/api/local-vpn/maintenance/update-geodata") => {
+            let res = mgr.local_update_geodata().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
+        }
+        ("POST", "/api/local-vpn/maintenance/restart-core") => {
+            let res = mgr.local_restart_core().await;
+            proxy_json_response(
+                StatusCode::OK,
+                &serde_json::to_value(res).unwrap_or_default(),
+            )
+        }
+        _ => proxy_json_error(StatusCode::NOT_FOUND, "endpoint not found"),
+    }
+}
+
 fn status_json_with_pending(
     st: &LocalVpnStatus,
     pending_apply_id: Option<u64>,
@@ -593,38 +1457,6 @@ fn status_json_with_pending(
         );
     }
     out
-}
-
-async fn read_bounded_json_with_limit(
-    req: Request<Incoming>,
-    max_bytes: usize,
-) -> Result<serde_json::Value, Response<Full<Bytes>>> {
-    let mut body = req.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res
-            .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("read body failed: {e}")))?;
-        if let Ok(chunk) = frame.into_data() {
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("request body exceeds {} KiB limit", max_bytes / 1024),
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-    }
-    if buf.is_empty() {
-        return Ok(serde_json::json!({}));
-    }
-    serde_json::from_slice(&buf)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
-}
-
-async fn read_bounded_json(
-    req: Request<Incoming>,
-) -> Result<serde_json::Value, Response<Full<Bytes>>> {
-    read_bounded_json_with_limit(req, MAX_REQUEST_BODY_BYTES).await
 }
 
 fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
@@ -762,563 +1594,39 @@ async fn handle_http_request(
         );
     }
 
-    // 5. Local VPN REST API (`/api/local-vpn/*`) backed directly by `VpnRuntimeManager`.
-    match (method, path.as_str()) {
-        (Method::GET, "/api/local-vpn/status") => {
-            let mut status = ctx.mgr.local_status().await;
-            redact_status_for_peer(peer_ip, &mut status);
-            let lan_urls = compute_web_ui_urls(ctx.bound_port, ctx.allow_lan);
-            let central_server_online = ctx.mgr.is_central_ws_connected();
-            let auth_required = secret_snap.is_some();
-            json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "status": status,
-                    "smart_routing_final_group": "🐟 漏网之鱼",
-                    "lan_urls": lan_urls,
-                    "central_server_online": central_server_online,
-                    "auth_required": auth_required,
-                }),
-            )
-        }
-        (Method::POST, "/api/local-vpn/toggle") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let enabled = match body.get("enabled").and_then(|v| v.as_bool()) {
-                Some(b) => b,
-                None => return json_error(StatusCode::BAD_REQUEST, "missing boolean `enabled`"),
-            };
-            let confirm_rollback = body
-                .get("confirm_rollback")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let gateway_mode = body
-                .get("gateway_mode")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or_else(|| (!enabled).then(|| "off".to_string()));
-            let apply_req = LocalVpnApplyReq {
-                enabled: Some(enabled),
-                gateway_mode,
-                ..Default::default()
-            };
-            let res = if confirm_rollback {
-                ctx.mgr
-                    .local_apply_with_rollback(
-                        apply_req,
-                        Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
-                    )
-                    .await
-            } else {
-                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
-            };
-            match res {
-                Ok((mut st, pending_id)) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/mode") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let confirm_rollback = body
-                .get("confirm_rollback")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let gateway_mode = body
-                .get("gateway_mode")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let route_mode = body
-                .get("route_mode")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let cn_bypass = body.get("cn_bypass").and_then(|v| v.as_bool());
-            let adblock_enabled = body.get("adblock_enabled").and_then(|v| v.as_bool());
-            let allow_lan = body.get("allow_lan").and_then(|v| v.as_bool());
-            let ipv6_policy = body
-                .get("ipv6_policy")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let template_preset = body
-                .get("template_preset")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-
-            // Fast-path route mode switch when ONLY `route_mode` is patched.
-            if let Some(ref rm) = route_mode
-                && gateway_mode.is_none()
-                && cn_bypass.is_none()
-                && adblock_enabled.is_none()
-                && allow_lan.is_none()
-                && ipv6_policy.is_none()
-                && template_preset.is_none()
-            {
-                match ctx.mgr.local_set_mode(rm).await {
-                    Ok(res) if res.ok => {
-                        let mut st = ctx.mgr.local_status().await;
-                        redact_status_for_peer(peer_ip, &mut st);
-                        return json_response(StatusCode::OK, &status_json_with_pending(&st, None));
-                    }
-                    Ok(res) => {
-                        return json_error(
-                            StatusCode::BAD_REQUEST,
-                            res.error.unwrap_or_else(|| "mode switch failed".into()),
-                        );
-                    }
-                    Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
-                }
-            }
-
-            let changing_gateway = gateway_mode.is_some();
-            let enabled = gateway_mode.as_deref().map(|gm| gm != "off");
-            let apply_req = LocalVpnApplyReq {
-                enabled,
-                gateway_mode,
-                route_mode,
-                cn_bypass,
-                adblock_enabled,
-                allow_lan,
-                ipv6_policy,
-                template_preset,
-                ..Default::default()
-            };
-            let res = if changing_gateway && confirm_rollback {
-                ctx.mgr
-                    .local_apply_with_rollback(
-                        apply_req,
-                        Duration::from_secs(DEFAULT_WEB_UI_ROLLBACK_SECS),
-                    )
-                    .await
-            } else {
-                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
-            };
-            match res {
-                Ok((mut st, pending_id)) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &status_json_with_pending(&st, pending_id))
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/settings") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let use_rollback = body.get("use_rollback").and_then(|v| v.as_bool());
-            let rollback_secs = body
-                .get("rollback_secs")
-                .and_then(|v| v.as_u64())
-                .map(|s| s.clamp(15, 300))
-                .unwrap_or(DEFAULT_WEB_UI_ROLLBACK_SECS);
-            let apply_req: LocalVpnApplyReq = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid settings payload: {e}"),
-                    );
-                }
-            };
-            let arm_rollback = use_rollback.unwrap_or_else(|| is_risky_settings_patch(&apply_req));
-            let res = if arm_rollback {
-                ctx.mgr
-                    .local_apply_with_rollback(apply_req, Duration::from_secs(rollback_secs))
-                    .await
-            } else {
-                ctx.mgr.local_apply(apply_req).await.map(|st| (st, None))
-            };
-            match res {
-                Ok((mut st, pending_apply_id)) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    let effective_pending = pending_apply_id.or(st.rollback_pending_apply_id);
-                    let expires_at = st.rollback_expires_at_ms;
-                    json_response(
-                        StatusCode::OK,
-                        &serde_json::json!({
-                            "status": st,
-                            "pending_apply_id": effective_pending,
-                            "rollback_expires_at_ms": expires_at,
-                        }),
-                    )
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/confirm") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let Some(apply_id) = body.get("apply_id").and_then(|v| v.as_u64()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing required `apply_id`");
-            };
-            match ctx.mgr.local_confirm_apply(Some(apply_id)).await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let lower = msg.to_ascii_lowercase();
-                    let status = if lower.contains("no pending rollback")
-                        || lower.contains("mismatch")
-                        || lower.contains("expired")
-                    {
-                        StatusCode::CONFLICT
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    };
-                    json_error(status, msg)
-                }
-            }
-        }
-        (Method::POST, "/api/local-vpn/rollback") => {
-            match ctx.mgr.rollback_to_last_known_good().await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/subscriptions") => {
-            let view = ctx.mgr.local_subscriptions_list().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::to_value(view).unwrap_or_default(),
-            )
-        }
-        (Method::POST, "/api/local-vpn/subscriptions/sync") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let profile_id = body
-                .get("profile_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match ctx.mgr.local_subscription_sync(profile_id).await {
-                Ok(view) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(view).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/subscriptions/select") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let Some(pid) = body.get("profile_id").and_then(|v| v.as_str()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing `profile_id`");
-            };
-            match ctx.mgr.local_subscription_select(pid).await {
-                Ok(view) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(view).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/subscriptions/upsert") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let id = body.get("id").and_then(|v| v.as_str());
-            let Some(name) = body.get("name").and_then(|v| v.as_str()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing `name`");
-            };
-            let Some(url) = body.get("url").and_then(|v| v.as_str()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing `url`");
-            };
-            let enabled = body
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let interval = body
-                .get("update_interval_hours")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(12);
-            match ctx
-                .mgr
-                .local_subscription_upsert(id, name, url, enabled, interval)
-                .await
-            {
-                Ok(view) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(view).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::DELETE, p) if p.starts_with("/api/local-vpn/subscriptions/") => {
-            let raw_id = p.trim_start_matches("/api/local-vpn/subscriptions/");
-            let id = percent_decode_segment(raw_id);
-            match ctx.mgr.local_subscription_remove(&id).await {
-                Ok(view) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(view).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/profile-doc") => {
-            let params = parse_query_params(query.as_deref());
-            let profile_id = params
-                .get("profile_id")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty());
-            let Some(pid) = profile_id else {
-                return json_error(StatusCode::BAD_REQUEST, "missing query `profile_id`");
-            };
-            match ctx.mgr.local_profile_doc_get(pid).await {
-                Ok(doc) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(doc).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::PUT, "/api/local-vpn/profile-doc") => {
-            let body = match read_bounded_json_with_limit(req, MAX_PROFILE_DOC_BODY_BYTES).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let save_req: LocalVpnProfileDocSaveReq = match serde_json::from_value(body) {
-                Ok(r) => r,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid profile-doc payload: {e}"),
-                    );
-                }
-            };
-            match ctx.mgr.local_profile_doc_save(save_req).await {
-                Ok(res) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(res).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/groups") => {
-            let st = ctx.mgr.local_status().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "running": st.running,
-                    "route_mode": st.route_mode,
-                    "groups": st.groups,
-                    "groups_source": st.groups_source,
-                    "groups_stale": st.groups_stale,
-                    "groups_profile_id": st.groups_profile_id,
-                    "groups_revision": st.groups_revision,
-                }),
-            )
-        }
-        (Method::POST, "/api/local-vpn/groups/select") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let Some(group) = body.get("group").and_then(|v| v.as_str()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing `group`");
-            };
-            let Some(member) = body.get("member").and_then(|v| v.as_str()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing `member`");
-            };
-            match ctx.mgr.local_select_group(group, member).await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/probe") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let group = body
-                .get("group")
-                .and_then(|v| v.as_str())
-                .unwrap_or("🚀 节点选择");
-            let proxy = body.get("proxy").and_then(|v| v.as_str());
-            let url = body.get("url").and_then(|v| v.as_str());
-            let timeout_ms = body
-                .get("timeout_ms")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            match ctx
-                .mgr
-                .local_probe_with_options(group, proxy, url, timeout_ms)
-                .await
-            {
-                Ok(items) => json_response(
-                    StatusCode::OK,
-                    &serde_json::to_value(items).unwrap_or_default(),
-                ),
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/connections") => {
-            let mut fast = ctx.mgr.local_connections_fast().await;
-            redact_connections_for_peer(peer_ip, &mut fast.connections);
-            let mut val = serde_json::to_value(&fast).unwrap_or_default();
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "bytes_tx".to_string(),
-                    serde_json::json!(fast.upload_total),
-                );
-                obj.insert(
-                    "bytes_rx".to_string(),
-                    serde_json::json!(fast.download_total),
-                );
-            }
-            json_response(StatusCode::OK, &val)
-        }
-        (Method::DELETE, "/api/local-vpn/connections") => {
-            match ctx.mgr.local_close_connections(None).await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::DELETE, p) if p.starts_with("/api/local-vpn/connections/") => {
-            let raw_id = p.trim_start_matches("/api/local-vpn/connections/");
-            let id = percent_decode_segment(raw_id);
-            if id.trim().is_empty() {
-                return json_error(StatusCode::BAD_REQUEST, "connection ID cannot be empty");
-            }
-            match ctx.mgr.local_close_connections(Some(&id)).await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/rules") => {
-            let st = ctx.mgr.local_status().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "custom_rules": st.custom_rules.unwrap_or_default(),
-                    "active_rules": st.active_rules,
-                    "template_preset": st.template_preset,
-                    "rule_providers": st.rule_providers,
-                }),
-            )
-        }
-        (Method::PUT, "/api/local-vpn/rules") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let Some(arr) = body.get("custom_rules").and_then(|v| v.as_array()) else {
-                return json_error(StatusCode::BAD_REQUEST, "missing array `custom_rules`");
-            };
-            let mut rules = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return json_error(StatusCode::BAD_REQUEST, "every rule must be a string");
-                };
-                rules.push(s.to_string());
-            }
-            match ctx
-                .mgr
-                .local_apply(LocalVpnApplyReq {
-                    custom_rules: Some(rules),
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::POST, "/api/local-vpn/providers/refresh") => {
-            let body = match read_bounded_json(req).await {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let name = body
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match ctx.mgr.local_refresh_rule_provider(name).await {
-                Ok(mut st) => {
-                    redact_status_for_peer(peer_ip, &mut st);
-                    json_response(StatusCode::OK, &serde_json::to_value(st).unwrap_or_default())
-                }
-                Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
-            }
-        }
-        (Method::GET, "/api/local-vpn/logs") => {
-            let params = parse_query_params(query.as_deref());
-            let level = params
-                .get("level")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty());
-            let since_seq = params
-                .get("since_seq")
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let limit = params
-                .get("limit")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .map(|n| n.clamp(1, 2000));
-            let page = ctx.mgr.local_logs_get(level, since_seq, limit);
-            json_response(
-                StatusCode::OK,
-                &serde_json::to_value(page).unwrap_or_default(),
-            )
-        }
-        (Method::POST, "/api/local-vpn/logs/clear") => {
-            let ok = ctx.mgr.local_logs_clear();
-            json_response(StatusCode::OK, &serde_json::json!({ "ok": ok }))
-        }
-        (Method::POST, "/api/local-vpn/maintenance/flush-fakeip") => {
-            let res = ctx.mgr.local_flush_fakeip().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::to_value(res).unwrap_or_default(),
-            )
-        }
-        (Method::POST, "/api/local-vpn/maintenance/update-geodata") => {
-            let res = ctx.mgr.local_update_geodata().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::to_value(res).unwrap_or_default(),
-            )
-        }
-        (Method::POST, "/api/local-vpn/maintenance/restart-core") => {
-            let res = ctx.mgr.local_restart_core().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::to_value(res).unwrap_or_default(),
-            )
-        }
-        _ => json_error(StatusCode::NOT_FOUND, "endpoint not found"),
+    // 5. Delegate all `/api/local-vpn/*` REST calls through the shared fail-closed dispatcher.
+    if !path.starts_with("/api/local-vpn/") {
+        return json_error(StatusCode::NOT_FOUND, "endpoint not found");
     }
+    let max_body = if path == "/api/local-vpn/profile-doc" {
+        MAX_PROFILE_DOC_BODY_BYTES
+    } else {
+        MAX_REQUEST_BODY_BYTES
+    };
+    let body_bytes = match read_bounded_bytes(req, max_body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let proxy_resp = dispatch_local_vpn_api_inner(
+        &ctx.mgr,
+        method.as_str(),
+        &path,
+        query.as_deref(),
+        &body_bytes,
+        !is_loopback_peer(peer_ip),
+        Some(LocalStatusOverride {
+            lan_urls: compute_web_ui_urls(ctx.bound_port, ctx.allow_lan),
+            auth_required: secret_snap.is_some(),
+        }),
+    )
+    .await;
+    let status = StatusCode::from_u16(proxy_resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    build_response(
+        status,
+        &proxy_resp.content_type,
+        Bytes::from(proxy_resp.body),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1432,8 +1740,8 @@ mod tests {
     #[test]
     fn embedded_html_is_offline_small_safe_and_free_of_version_labels() {
         assert!(
-            EMBEDDED_WEB_UI_HTML.len() < 75 * 1024,
-            "embedded panel must be < 75 KB, got {} bytes",
+            EMBEDDED_WEB_UI_HTML.len() < 95 * 1024,
+            "embedded panel must be < 95 KB, got {} bytes",
             EMBEDDED_WEB_UI_HTML.len()
         );
         assert!(
@@ -1452,6 +1760,8 @@ mod tests {
             "no v1/v2 labels allowed in panel"
         );
         assert!(EMBEDDED_WEB_UI_HTML.contains("🐟 漏网之鱼"));
+        assert!(EMBEDDED_WEB_UI_HTML.contains("__MH_VPN_API_BASE__"));
+        assert!(EMBEDDED_WEB_UI_HTML.contains("__MH_VPN_CENTRAL_AUTH__"));
     }
 
     #[test]
@@ -1815,6 +2125,130 @@ mod tests {
             .await
             .expect("WAN 403 handler task should close connection immediately")
             .unwrap();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_vpn_api_enforces_path_safety_limits_capabilities_system_proxy_and_core_sync()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = String::new();
+        cfg.agent_token = String::new();
+        cfg.vpn_enabled = false;
+        cfg.vpn_gateway_mode = "off".into();
+        crate::config::save(&cfg_path, &cfg).unwrap();
+
+        let (_tx, rx) = watch::channel(OverlayView::default());
+        let write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let mgr = VpnRuntimeManager::new(&cfg, rx, Some((cfg_path, write_lock)));
+
+        // 1. Path traversal, control chars, NUL, and non-prefix paths rejected fail-closed (400).
+        for bad_path in [
+            "/etc/passwd",
+            "/",
+            "/api/other/status",
+            "/api/local-vpn/../secret",
+            "/api/local-vpn/%2e%2e/secret",
+            "/api/local-vpn/status\0",
+            "/api/local-vpn/status%00",
+            "/api/local-vpn/status\r\n",
+            "/api/local-vpn/status\\evil",
+            "/api/local-vpn//status",
+        ] {
+            let resp = dispatch_local_vpn_api(&mgr, "GET", bad_path, None, b"", true).await;
+            assert_eq!(
+                resp.status, 400,
+                "malformed/traversal path {bad_path:?} must be rejected with 400"
+            );
+        }
+
+        // 2. Local secret/auth routes strictly forbidden via proxy dispatcher (403).
+        for forbidden in [
+            "/api/local-vpn/auth",
+            "/api/local-vpn/auth/",
+            "/api/local-vpn/%61uth",
+            "/api/local-vpn/logout",
+            "/api/local-vpn/web-ui",
+            "/api/local-vpn/WEB-UI",
+            "/api/local-vpn/web%2dui/secret",
+        ] {
+            let resp = dispatch_local_vpn_api(&mgr, "POST", forbidden, None, b"{}", true).await;
+            assert_eq!(
+                resp.status, 403,
+                "local-secret path {forbidden:?} must be rejected with 403"
+            );
+        }
+
+        // 3. Body size limits enforced (256 KiB default, 2 MiB for /profile-doc).
+        let over_256k = vec![b' '; MAX_REQUEST_BODY_BYTES + 1];
+        let resp_too_big =
+            dispatch_local_vpn_api(&mgr, "POST", "/api/local-vpn/settings", None, &over_256k, true)
+                .await;
+        assert_eq!(resp_too_big.status, 413);
+
+        let over_2m = vec![b' '; MAX_PROFILE_DOC_BODY_BYTES + 1];
+        let resp_doc_big =
+            dispatch_local_vpn_api(&mgr, "PUT", "/api/local-vpn/profile-doc", None, &over_2m, true)
+                .await;
+        assert_eq!(resp_doc_big.status, 413);
+
+        // 4. GET /api/local-vpn/status exposes all host capability flags.
+        let st_resp =
+            dispatch_local_vpn_api(&mgr, "GET", "/api/local-vpn/status", None, b"", true).await;
+        assert_eq!(st_resp.status, 200);
+        assert_eq!(st_resp.content_type, "application/json; charset=utf-8");
+        let st_json: serde_json::Value = serde_json::from_slice(&st_resp.body).unwrap();
+        assert_eq!(st_json["host_os"], std::env::consts::OS);
+        assert!(st_json["is_router"].is_boolean());
+        assert!(st_json["supports_router_mix"].is_boolean());
+        assert!(st_json["supports_system_proxy"].is_boolean());
+        assert!(st_json["supports_tun"].is_boolean());
+
+        // 5. system_proxy support in /toggle and /settings.
+        let toggle_sp = dispatch_local_vpn_api(
+            &mgr,
+            "POST",
+            "/api/local-vpn/toggle",
+            None,
+            br#"{"system_proxy":false,"confirm_rollback":false}"#,
+            true,
+        )
+        .await;
+        assert_eq!(toggle_sp.status, 200);
+
+        let settings_sp = dispatch_local_vpn_api(
+            &mgr,
+            "POST",
+            "/api/local-vpn/settings",
+            None,
+            br#"{"system_proxy":false,"use_rollback":false}"#,
+            true,
+        )
+        .await;
+        assert_eq!(settings_sp.status, 200);
+
+        let settings_sp_alias = dispatch_local_vpn_api(
+            &mgr,
+            "POST",
+            "/api/local-vpn/settings",
+            None,
+            br#"{"system_proxy_enabled":false,"use_rollback":false}"#,
+            true,
+        )
+        .await;
+        assert_eq!(settings_sp_alias.status, 200);
+
+        // 6. POST /api/local-vpn/core/sync routes cleanly to mgr.local_sync_core()
+        //    (returns 502 with informative error when server_url is empty).
+        let core_sync =
+            dispatch_local_vpn_api(&mgr, "POST", "/api/local-vpn/core/sync", None, b"{}", true)
+                .await;
+        assert_eq!(core_sync.status, 502);
+        let sync_json: serde_json::Value = serde_json::from_slice(&core_sync.body).unwrap();
+        assert!(sync_json["error"].as_str().unwrap_or("").contains("server_url"));
+
         mgr.shutdown().await;
     }
 }

@@ -936,9 +936,15 @@ async fn management_grants_platform_browser_needs_fresh_same_device_confirmation
     assert_eq!(send(&first, "").send().await.unwrap().status(), 403);
     let cookie = proof(&redeem(&app, &root, owner, &first).await);
     assert_eq!(send(&first, &cookie).send().await.unwrap().status(), 403);
+    // Home management proof unlocks tenant grants, while `/vpn/admin/*` stays
+    // strictly restricted to PersonalWeb trusted-workspace super-admin sessions.
+    assert_eq!(
+        check(&root, owner, &cookie).send().await.unwrap().status(),
+        200
+    );
     assert_eq!(
         check(&vpn, owner, &cookie).send().await.unwrap().status(),
-        200
+        403
     );
     let wrong = issue(&app, &second).await;
     assert_eq!(send(&wrong, &cookie).send().await.unwrap().status(), 403);

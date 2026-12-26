@@ -2,9 +2,294 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <v-container fluid class="pa-3 pa-md-5 vpn-view">
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         PERSONALWEB SUPER-ADMIN CONSOLE (`authStore.isSuperAdminWorkspace`)
+         Pure 4-tab Global VPN Super-Admin Console (ZERO personal client tabs!)
+    ═══════════════════════════════════════════════════════════════════════ -->
+    <template v-if="isSuperAdminConsole">
+      <div data-testid="vpn-superadmin-console">
+        <header class="vpn-header mb-4">
+          <div class="vpn-header-row">
+            <div class="vpn-title-block">
+              <div class="d-flex align-center flex-wrap ga-2">
+                <h1 class="mh-page-title vpn-page-title">
+                  {{ t('mh.vpn.superAdmin.title') }}
+                </h1>
+                <span
+                  v-if="tenantId"
+                  class="mh-presence vpn-live-pill mh-tabular"
+                  :class="onlineExitCount > 0 ? 'mh-presence--online vpn-live-pill--online' : 'mh-presence--offline'"
+                >
+                  <span class="mh-presence__dot" />
+                  {{ t('mh.vpn.home.onlineExitsBadge', { online: onlineExitCount, total: vpnStore.exits.length }) }}
+                </span>
+                <v-chip size="x-small" variant="tonal" color="primary">
+                  {{ t('mh.vpn.badge.admin') }}
+                </v-chip>
+              </div>
+              <p class="vpn-page-subtitle">
+                {{ t('mh.vpn.superAdmin.subtitle') }}
+              </p>
+            </div>
+
+            <div v-if="tenantId" class="vpn-header-actions">
+              <v-btn
+                variant="outlined"
+                size="small"
+                prepend-icon="mdi-refresh"
+                :loading="vpnStore.loadingTopology || vpnStore.loadingTemplate"
+                data-testid="vpn-sa-refresh-btn"
+                @click="refreshAll"
+              >
+                {{ t('common.refresh') }}
+              </v-btn>
+            </div>
+          </div>
+
+          <div v-if="tenantId" class="vpn-tabs-bar">
+            <v-tabs
+              v-model="superAdminTab"
+              color="primary"
+              density="comfortable"
+              class="vpn-module-tabs"
+              data-testid="vpn-superadmin-tabs"
+            >
+              <v-tab value="matrix" prepend-icon="mdi-grid" data-testid="vpn-sa-tab-matrix">
+                {{ t('mh.vpn.superAdmin.tabs.matrixNodes') }}
+              </v-tab>
+              <v-tab value="subscriptions" prepend-icon="mdi-account-key-outline" data-testid="vpn-sa-tab-subscriptions">
+                {{ t('mh.vpn.superAdmin.tabs.subscriptions') }}
+              </v-tab>
+              <v-tab value="policies" prepend-icon="mdi-tune-variant" data-testid="vpn-sa-tab-policies">
+                {{ t('mh.vpn.superAdmin.tabs.policies') }}
+              </v-tab>
+              <v-tab value="devices" prepend-icon="mdi-router-wireless" data-testid="vpn-sa-tab-devices">
+                {{ t('mh.vpn.superAdmin.tabs.devicePanels') }}
+              </v-tab>
+            </v-tabs>
+          </div>
+        </header>
+
+        <v-alert v-if="!tenantId" type="info" variant="tonal" class="mb-4">
+          {{ t('mh.vpn.selectOrgFirst') }}
+        </v-alert>
+
+        <template v-else>
+          <v-alert
+            v-if="vpnStore.error"
+            type="error"
+            variant="tonal"
+            density="compact"
+            class="mb-4"
+          >
+            {{ vpnStore.error }}
+          </v-alert>
+
+          <!-- Tab 1: 线路矩阵与节点 (2D Matrix + Lines & Exits + Node Roles & Capacity) -->
+          <section v-if="superAdminTab === 'matrix'" class="vpn-surface" data-testid="vpn-sa-panel-matrix">
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
+              <v-btn-toggle
+                v-model="saMatrixSub"
+                mandatory
+                density="compact"
+                variant="outlined"
+                divided
+                class="mh-segmented"
+                data-testid="vpn-sa-matrix-subtabs"
+              >
+                <v-btn value="matrix" size="small" data-testid="vpn-sa-matrix-sub-grid">
+                  {{ t('mh.vpn.superAdmin.sub.matrixLines') }}
+                </v-btn>
+                <v-btn value="nodes" size="small" data-testid="vpn-sa-matrix-sub-nodes">
+                  {{ t('mh.vpn.tabs.adminNodes') }}
+                </v-btn>
+              </v-btn-toggle>
+            </div>
+            <vpn-admin-matrix-tab
+              v-if="saMatrixSub === 'matrix'"
+              :tenant-id="tenantId"
+              initial-section="matrix"
+              :allowed-sections="['matrix', 'nodes']"
+            />
+            <vpn-admin-nodes-tab v-else :tenant-id="tenantId" />
+          </section>
+
+          <!-- Tab 2: 账号订阅 (1 Account = 1 Unique Subscription, all platform accounts) -->
+          <section v-else-if="superAdminTab === 'subscriptions'" class="vpn-surface" data-testid="vpn-sa-panel-subscriptions">
+            <vpn-admin-matrix-tab
+              :tenant-id="tenantId"
+              initial-section="subscriptions"
+              :allowed-sections="['subscriptions']"
+              :focus-user-id="focusUserIdFromRoute"
+            />
+          </section>
+
+          <!-- Tab 3: 权限分组、模板与转发策略 -->
+          <section v-else-if="superAdminTab === 'policies'" class="vpn-surface" data-testid="vpn-sa-panel-policies">
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
+              <v-btn-toggle
+                v-model="saPoliciesSub"
+                mandatory
+                density="compact"
+                variant="outlined"
+                divided
+                class="mh-segmented"
+                data-testid="vpn-sa-policies-subtabs"
+              >
+                <v-btn value="groups" size="small" data-testid="vpn-sa-policies-sub-groups">
+                  {{ t('mh.vpn.superAdmin.sub.groups') }}
+                </v-btn>
+                <v-btn value="templates" size="small" data-testid="vpn-sa-policies-sub-templates">
+                  {{ t('mh.vpn.tabs.adminTemplates') }}
+                </v-btn>
+                <v-btn value="transit" size="small" data-testid="vpn-sa-policies-sub-transit">
+                  {{ t('mh.vpn.tabs.adminTransit') }}
+                </v-btn>
+              </v-btn-toggle>
+            </div>
+
+            <vpn-admin-matrix-tab
+              v-if="saPoliciesSub === 'groups'"
+              :tenant-id="tenantId"
+              initial-section="groups"
+              :allowed-sections="['groups']"
+            />
+            <vpn-admin-transit-tab v-else-if="saPoliciesSub === 'transit'" :tenant-id="tenantId" />
+            <div v-else data-testid="vpn-admin-templates-panel">
+              <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+                <div>
+                  <div class="text-subtitle-2 font-weight-semibold">
+                    {{ t('mh.vpn.templates.title') }}
+                  </div>
+                  <div class="text-caption text-medium-emphasis">
+                    {{ t('mh.vpn.templates.subtitle') }}
+                  </div>
+                </div>
+                <v-btn
+                  size="small"
+                  variant="outlined"
+                  prepend-icon="mdi-sync"
+                  :loading="vpnStore.loadingTemplate"
+                  @click="syncAllTemplates"
+                >
+                  {{ t('mh.vpn.templates.syncBtn') }}
+                </v-btn>
+              </div>
+
+              <div class="vpn-template-grid mb-4">
+                <div
+                  v-for="tpl in templateCards"
+                  :key="tpl.id"
+                  class="vpn-template-card"
+                  :class="{ 'vpn-template-card--active': normalizedPreset === tpl.id }"
+                >
+                  <div class="d-flex align-center justify-space-between ga-2 mb-1">
+                    <span class="text-body-2 font-weight-semibold">{{ templateCardLabel(tpl) }}</span>
+                    <v-btn
+                      v-if="tpl.id !== NONE_TEMPLATE_PRESET"
+                      size="x-small"
+                      variant="text"
+                      color="primary"
+                      :data-testid="`vpn-admin-template-edit-${tpl.id}`"
+                      @click="selectTemplateForEdit(tpl)"
+                    >
+                      {{ t('mh.vpn.templates.adminSelectToEdit') }}
+                    </v-btn>
+                  </div>
+                  <div class="text-caption text-medium-emphasis mb-2">
+                    {{ tpl.description }}
+                  </div>
+                  <div class="d-flex align-center flex-wrap ga-2 text-caption mh-mono text-medium-emphasis mh-tabular">
+                    <span>{{ tpl.id }}</span>
+                    <span>·</span>
+                    <span>{{ t('mh.vpn.templates.stats', { groups: tpl.group_count, rules: tpl.rule_count }) }}</span>
+                    <span v-if="tpl.sha256 && tpl.sha256 !== 'builtin-none'">· #{{ tpl.sha256.slice(0, 8) }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-editor">
+                <div class="text-subtitle-2 font-weight-semibold mb-3">
+                  {{ t('mh.vpn.templates.adminUploadTitle') }}
+                </div>
+                <div class="d-flex flex-column ga-3">
+                  <v-row dense>
+                    <v-col cols="12" sm="4">
+                      <v-text-field
+                        v-model="adminTemplateDraft.id"
+                        :label="t('mh.vpn.templates.adminIdLabel')"
+                        density="compact"
+                        variant="outlined"
+                        hide-details
+                      />
+                    </v-col>
+                    <v-col cols="12" sm="4">
+                      <v-text-field
+                        v-model="adminTemplateDraft.name"
+                        :label="t('mh.vpn.templates.adminNameLabel')"
+                        density="compact"
+                        variant="outlined"
+                        hide-details
+                      />
+                    </v-col>
+                    <v-col cols="12" sm="4">
+                      <v-text-field
+                        v-model="adminTemplateDraft.description"
+                        :label="t('mh.vpn.templates.adminDescLabel')"
+                        density="compact"
+                        variant="outlined"
+                        hide-details
+                      />
+                    </v-col>
+                  </v-row>
+                  <v-textarea
+                    v-model="adminTemplateDraft.raw_yaml"
+                    :label="t('mh.vpn.templates.adminYamlLabel')"
+                    rows="7"
+                    density="compact"
+                    variant="outlined"
+                    hide-details
+                    class="mh-mono"
+                    data-testid="vpn-admin-template-yaml-input"
+                  />
+                  <div class="d-flex align-center justify-space-between ga-2">
+                    <span v-if="adminTemplateNotice" class="text-caption text-success">
+                      {{ adminTemplateNotice }}
+                    </span>
+                    <span v-else />
+                    <v-btn
+                      size="small"
+                      color="primary"
+                      prepend-icon="mdi-upload"
+                      :loading="vpnStore.savingTemplate"
+                      :disabled="!adminTemplateDraft.id.trim() || !adminTemplateDraft.raw_yaml.trim()"
+                      data-testid="vpn-admin-template-upload-btn"
+                      @click="uploadAdminTemplate"
+                    >
+                      {{ t('mh.vpn.templates.adminUploadBtn') }}
+                    </v-btn>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 4: 全网设备 VPN 面板 -->
+          <section v-else class="vpn-surface" data-testid="vpn-sa-panel-devices">
+            <vpn-device-panels-tab :tenant-id="tenantId" super-admin />
+          </section>
+        </template>
+      </div>
+    </template>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         PERSONAL ACCOUNT MODE (`!authStore.isSuperAdminWorkspace`, e.g. :443)
+         Strictly personal subscription + own device VPN panels (ZERO Admin tab!)
+    ═══════════════════════════════════════════════════════════════════════ -->
+    <template v-else>
     <!-- 2-Tier MeshHarbor Native Header (Matches GpuServersView & DevicesView) -->
-    <header class="vpn-header mb-4">
-      <!-- Tier 1: Title, Presence, Zone, Admin + Actions -->
+    <header class="vpn-header mb-4" data-testid="vpn-personal-console">
+      <!-- Tier 1: Title, Presence, Zone + Actions (ZERO Admin badge on :443) -->
       <div class="vpn-header-row">
         <div class="vpn-title-block">
           <div class="d-flex align-center flex-wrap ga-2">
@@ -34,14 +319,6 @@
                 }}
               </span>
             </span>
-            <v-chip
-              v-if="vpnStore.isAdmin"
-              size="x-small"
-              variant="tonal"
-              color="primary"
-            >
-              {{ t('mh.vpn.badge.admin') }}
-            </v-chip>
           </div>
           <p class="vpn-page-subtitle">
             {{ t('mh.vpn.subtitle') }}
@@ -216,14 +493,6 @@
             data-testid="vpn-tab-settings"
           >
             {{ t('mh.vpn.tabs.settings') }}
-          </v-tab>
-          <v-tab
-            v-if="vpnStore.isAdmin"
-            value="admin"
-            prepend-icon="mdi-shield-crown-outline"
-            data-testid="vpn-tab-admin"
-          >
-            {{ t('mh.vpn.tabs.admin') }}
           </v-tab>
         </v-tabs>
       </div>
@@ -1070,14 +1339,14 @@
               <div class="vpn-kpi-tile">
                 <div class="vpn-metric-label">
                   {{
-                    vpnStore.isAdmin
+                    isSuperAdminConsole
                       ? t('mh.vpn.home.authorizedEntriesRow')
                       : t('mh.vpn.home.availableRegionsKpiLabel')
                   }}
                 </div>
                 <div class="vpn-metric-value mh-tabular">
                   {{
-                    vpnStore.isAdmin
+                    isSuperAdminConsole
                       ? `${onlineAuthorizedEntryCount} / ${vpnStore.entries.length}`
                       : vpnStore.regions.length
                   }}
@@ -1117,8 +1386,13 @@
             </div>
           </section>
 
-          <!-- ROW 2.5: Subscriptions & Profiles (Auto-Synced Admin Subscription + Clash Verge External Profiles) -->
+          <!-- ROW 2.5: My Unique MeshHarbor Subscription -->
           <vpn-subscriptions-card :tenant-id="tenantId" @synced="refreshAll" />
+
+          <!-- ROW 2.75: Built-in Default Account-Scoped Per-Device VPN Panels -->
+          <section class="vpn-surface">
+            <vpn-device-panels-tab :tenant-id="tenantId" />
+          </section>
 
           <!-- ROW 3: Full-Width Website Reachability & Active Exit Region Overview (Pure User-Facing Clash Verge Module) -->
           <section
@@ -1206,7 +1480,7 @@
                   <div class="vpn-exit-geo-row">
                     <span class="vpn-runtime-row-key">
                       {{
-                        vpnStore.isAdmin
+                        isSuperAdminConsole
                           ? t('mh.vpn.home.exitSummaryChain')
                           : t('mh.vpn.home.exitSummaryRoute')
                       }}
@@ -1370,9 +1644,9 @@
             </div>
           </section>
 
-          <!-- Multi-Entry Load Balancing (Admin-Only, Grouped Cleanly By Zone Partition) -->
+          <!-- Multi-Entry Load Balancing (Super-Admin Workspace Only, Grouped By Zone) -->
           <section
-            v-if="vpnStore.isAdmin"
+            v-if="isSuperAdminConsole"
             class="vpn-surface"
             data-testid="vpn-connections-entry-loads"
           >
@@ -1511,7 +1785,7 @@
                       {{ path.group }}
                     </span>
                     <span
-                      v-if="vpnStore.isAdmin && path.chain_name"
+                      v-if="isSuperAdminConsole && path.chain_name"
                       class="vpn-subtle-tag vpn-subtle-tag--primary"
                     >
                       {{ path.chain_name }}
@@ -1522,7 +1796,7 @@
                   </div>
 
                   <div class="vpn-path-meta mh-mono mt-1">
-                    <template v-if="vpnStore.isAdmin">
+                    <template v-if="isSuperAdminConsole">
                       <span>{{ t('mh.vpn.connections.entryLabel') }}: {{ resolvePathEntryLabel(path) }}</span>
                       <span class="vpn-meta-sep">·</span>
                     </template>
@@ -1564,8 +1838,8 @@
             </div>
           </section>
 
-          <!-- Configured Multi-Hop Chains (Admin-Only) -->
-          <section v-if="vpnStore.isAdmin && effectiveTransitChains.length" class="vpn-surface">
+          <!-- Configured Multi-Hop Chains (Super-Admin Workspace Only) -->
+          <section v-if="isSuperAdminConsole && effectiveTransitChains.length" class="vpn-surface">
             <div class="vpn-card-head">
               <h2 class="vpn-card-title">
                 {{ t('mh.vpn.activePath.configuredChains') }}
@@ -2608,234 +2882,7 @@
         </div>
       </template>
 
-      <!-- ═══════════════════════════════════════════════════════════════════════
-           TAB 6: ADMIN — STRICTLY VPN ADMINS ONLY
-      ═══════════════════════════════════════════════════════════════════════ -->
-      <template v-else-if="activeTab === 'admin' && vpnStore.isAdmin">
-        <section class="vpn-surface" data-testid="vpn-admin-panel">
-          <div class="vpn-card-head vpn-admin-head">
-            <div class="d-flex align-center ga-2">
-              <v-icon size="18" color="primary">mdi-shield-crown-outline</v-icon>
-              <h2 class="vpn-card-title">
-                {{ t('mh.vpn.settings.adminSectionTitle') }}
-              </h2>
-            </div>
-            <v-btn-toggle
-              v-model="adminSubTab"
-              mandatory
-              density="compact"
-              variant="outlined"
-              divided
-              class="mh-segmented"
-              data-testid="vpn-admin-subtabs"
-            >
-              <v-btn value="nodes" size="small" data-testid="vpn-admin-subtab-nodes">
-                {{ t('mh.vpn.tabs.adminNodes') }}
-              </v-btn>
-              <v-btn value="transit" size="small" data-testid="vpn-admin-subtab-transit">
-                {{ t('mh.vpn.tabs.adminTransit') }}
-              </v-btn>
-              <v-btn value="grants" size="small" data-testid="vpn-admin-subtab-grants">
-                {{ t('mh.vpn.tabs.adminGrants') }}
-              </v-btn>
-              <v-btn value="matrix" size="small" data-testid="vpn-admin-subtab-matrix">
-                {{ trOr('mh.vpn.tabs.adminMatrix', 'Matrix & Subscriptions', '矩阵与订阅') }}
-              </v-btn>
-              <v-btn value="templates" size="small" data-testid="vpn-admin-subtab-templates">
-                {{ t('mh.vpn.tabs.adminTemplates') }}
-              </v-btn>
-            </v-btn-toggle>
-          </div>
-
-          <div
-            v-if="adminSubTab !== 'templates' && !vpnStore.canManageAdmin"
-            class="pa-4 rounded-lg border d-flex flex-column flex-sm-row align-start align-sm-center justify-space-between ga-4"
-            data-testid="vpn-admin-grant-gate"
-          >
-            <div class="d-flex align-start ga-3">
-              <v-icon size="22" color="warning" class="mt-1 flex-shrink-0">
-                mdi-shield-key-outline
-              </v-icon>
-              <div>
-                <div class="text-subtitle-2 font-weight-semibold">
-                  {{ t('mh.vpn.adminGrant.title') }}
-                </div>
-                <div class="text-body-2 text-medium-emphasis mt-1">
-                  {{ t('mh.vpn.adminGrant.body') }}
-                </div>
-              </div>
-            </div>
-            <div class="d-flex align-center ga-2 flex-shrink-0">
-              <v-btn
-                color="primary"
-                variant="flat"
-                size="small"
-                prepend-icon="mdi-devices"
-                data-testid="vpn-admin-pair-btn"
-                @click="pairing.open = true"
-              >
-                {{ t('mh.vpn.adminGrant.pairBtn') }}
-              </v-btn>
-              <v-btn
-                variant="outlined"
-                size="small"
-                prepend-icon="mdi-refresh"
-                :loading="vpnStore.loadingTopology"
-                data-testid="vpn-admin-grant-recheck-btn"
-                @click="refreshAll"
-              >
-                {{ t('mh.vpn.adminGrant.recheckBtn') }}
-              </v-btn>
-            </div>
-          </div>
-          <vpn-admin-nodes-tab v-else-if="adminSubTab === 'nodes'" :tenant-id="tenantId" />
-          <vpn-admin-transit-tab v-else-if="adminSubTab === 'transit'" :tenant-id="tenantId" />
-          <vpn-admin-grants-tab v-else-if="adminSubTab === 'grants'" :tenant-id="tenantId" />
-          <vpn-admin-matrix-tab v-else-if="adminSubTab === 'matrix'" :tenant-id="tenantId" />
-
-          <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates & YAML Editor -->
-          <div v-else data-testid="vpn-admin-templates-panel">
-            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-              <div>
-                <div class="text-subtitle-2 font-weight-semibold">
-                  {{ t('mh.vpn.templates.title') }}
-                </div>
-                <div class="text-caption text-medium-emphasis">
-                  {{ t('mh.vpn.templates.subtitle') }}
-                </div>
-              </div>
-              <v-btn
-                size="small"
-                variant="outlined"
-                prepend-icon="mdi-sync"
-                :loading="vpnStore.loadingTemplate"
-                @click="syncAllTemplates"
-              >
-                {{ t('mh.vpn.templates.syncBtn') }}
-              </v-btn>
-            </div>
-
-            <div class="vpn-template-grid mb-4">
-              <div
-                v-for="tpl in templateCards"
-                :key="tpl.id"
-                class="vpn-template-card"
-                :class="{ 'vpn-template-card--active': normalizedPreset === tpl.id }"
-              >
-                <div class="d-flex align-center justify-space-between ga-2 mb-1">
-                  <span class="text-body-2 font-weight-semibold">{{ templateCardLabel(tpl) }}</span>
-                  <v-btn
-                    v-if="tpl.id !== NONE_TEMPLATE_PRESET"
-                    size="x-small"
-                    variant="text"
-                    color="primary"
-                    :data-testid="`vpn-admin-template-edit-${tpl.id}`"
-                    @click="selectTemplateForEdit(tpl)"
-                  >
-                    {{ t('mh.vpn.templates.adminSelectToEdit') }}
-                  </v-btn>
-                </div>
-                <div class="text-caption text-medium-emphasis mb-2">
-                  {{ tpl.description }}
-                </div>
-                <div class="d-flex align-center flex-wrap ga-2 text-caption mh-mono text-medium-emphasis mh-tabular">
-                  <span>{{ tpl.id }}</span>
-                  <span>·</span>
-                  <span>{{ t('mh.vpn.templates.stats', { groups: tpl.group_count, rules: tpl.rule_count }) }}</span>
-                  <span v-if="tpl.sha256 && tpl.sha256 !== 'builtin-none'">· #{{ tpl.sha256.slice(0, 8) }}</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Upload / Edit ClashMeta YAML Template Editor -->
-            <div v-if="!vpnStore.canManageAdmin" class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-grant-gate">
-              <div class="d-flex flex-column flex-sm-row align-start align-sm-center justify-space-between ga-3">
-                <div>
-                  <div class="text-subtitle-2 font-weight-semibold">
-                    {{ t('mh.vpn.adminGrant.title') }}
-                  </div>
-                  <div class="text-caption text-medium-emphasis mt-1">
-                    {{ t('mh.vpn.adminGrant.body') }}
-                  </div>
-                </div>
-                <v-btn
-                  color="primary"
-                  variant="flat"
-                  size="small"
-                  prepend-icon="mdi-devices"
-                  data-testid="vpn-admin-template-pair-btn"
-                  @click="pairing.open = true"
-                >
-                  {{ t('mh.vpn.adminGrant.pairBtn') }}
-                </v-btn>
-              </div>
-            </div>
-            <div v-else class="vpn-admin-editor-wrap" data-testid="vpn-admin-template-editor">
-              <div class="text-subtitle-2 font-weight-semibold mb-3">
-                {{ t('mh.vpn.templates.adminUploadTitle') }}
-              </div>
-              <div class="d-flex flex-column ga-3">
-                <v-row dense>
-                  <v-col cols="12" sm="4">
-                    <v-text-field
-                      v-model="adminTemplateDraft.id"
-                      :label="t('mh.vpn.templates.adminIdLabel')"
-                      density="compact"
-                      variant="outlined"
-                      hide-details
-                    />
-                  </v-col>
-                  <v-col cols="12" sm="4">
-                    <v-text-field
-                      v-model="adminTemplateDraft.name"
-                      :label="t('mh.vpn.templates.adminNameLabel')"
-                      density="compact"
-                      variant="outlined"
-                      hide-details
-                    />
-                  </v-col>
-                  <v-col cols="12" sm="4">
-                    <v-text-field
-                      v-model="adminTemplateDraft.description"
-                      :label="t('mh.vpn.templates.adminDescLabel')"
-                      density="compact"
-                      variant="outlined"
-                      hide-details
-                    />
-                  </v-col>
-                </v-row>
-                <v-textarea
-                  v-model="adminTemplateDraft.raw_yaml"
-                  :label="t('mh.vpn.templates.adminYamlLabel')"
-                  rows="7"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-                  class="mh-mono"
-                  data-testid="vpn-admin-template-yaml-input"
-                />
-                <div class="d-flex align-center justify-space-between ga-2">
-                  <span v-if="adminTemplateNotice" class="text-caption text-success">
-                    {{ adminTemplateNotice }}
-                  </span>
-                  <span v-else />
-                  <v-btn
-                    size="small"
-                    color="primary"
-                    prepend-icon="mdi-upload"
-                    :loading="vpnStore.savingTemplate"
-                    :disabled="!adminTemplateDraft.id.trim() || !adminTemplateDraft.raw_yaml.trim()"
-                    data-testid="vpn-admin-template-upload-btn"
-                    @click="uploadAdminTemplate"
-                  >
-                    {{ t('mh.vpn.templates.adminUploadBtn') }}
-                  </v-btn>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </template>
+      <!-- Admin tab is strictly separated into PersonalWeb Super-Admin Console above -->
 
       <!-- ═══════════════════════════════════════════════════════════════════════
            TAB 2: PROXIES — UNIQUE HOME OF ROUTING TEMPLATE + CLASH CARDS
@@ -2959,6 +3006,7 @@
         </div>
       </div>
     </template>
+    </template>
   </v-container>
 </template>
 
@@ -3012,6 +3060,7 @@ import {
   type VpnTopologyPayload,
   type VpnUserProfileWire,
 } from '@/api/vpn'
+import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 import { useVpnStore, type VpnDisplayedActivePath } from '@/stores/vpn'
 import { pairing } from '@/composables/useBrowserPairing'
@@ -3019,12 +3068,13 @@ import VpnTemplateGroupsCard from '@/views/vpn/VpnTemplateGroupsCard.vue'
 import VpnGatewayTab from '@/views/vpn/VpnGatewayTab.vue'
 import VpnAdminNodesTab from '@/views/vpn/VpnAdminNodesTab.vue'
 import VpnAdminTransitTab from '@/views/vpn/VpnAdminTransitTab.vue'
-import VpnAdminGrantsTab from '@/views/vpn/VpnAdminGrantsTab.vue'
 import VpnAdminMatrixTab from '@/views/vpn/VpnAdminMatrixTab.vue'
 import VpnSubscriptionsCard from '@/views/vpn/VpnSubscriptionsCard.vue'
+import VpnDevicePanelsTab from '@/views/vpn/VpnDevicePanelsTab.vue'
 
-type VpnMainTab = 'home' | 'proxies' | 'connections' | 'rules' | 'settings' | 'admin'
-type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'matrix' | 'templates'
+type VpnMainTab = 'home' | 'proxies' | 'connections' | 'rules' | 'settings'
+type VpnSuperAdminTab = 'matrix' | 'subscriptions' | 'policies' | 'devices'
+type VpnAdminSubTab = 'nodes' | 'transit' | 'grants' | 'matrix' | 'templates' | 'subscriptions' | 'groups' | 'devices' | 'gateways'
 type VpnRulesSubTab = 'rules' | 'providers'
 
 const CUSTOM_RULE_TYPE_ITEMS = [
@@ -3052,8 +3102,47 @@ function trOr(key: string, en: string, zh: string, params?: Record<string, unkno
 }
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const tenantStore = useTenantStore()
 const vpnStore = useVpnStore()
+
+const isSuperAdminConsole = computed(() => authStore.isSuperAdminWorkspace)
+const superAdminTab = ref<VpnSuperAdminTab>('matrix')
+const saMatrixSub = ref<'matrix' | 'nodes'>('matrix')
+const saPoliciesSub = ref<'groups' | 'templates' | 'transit'>('groups')
+const focusUserIdFromRoute = computed(() => {
+  const raw = route.query?.user
+  const first = Array.isArray(raw) ? raw[0] : raw
+  return typeof first === 'string' && first.trim() ? first.trim() : null
+})
+
+function applyAdminQueryToSuperAdminTabs(raw: unknown) {
+  const first = Array.isArray(raw) ? raw[0] : raw
+  const val = String(first ?? '').trim().toLowerCase()
+  if (!val) return
+  if (val === 'nodes') {
+    superAdminTab.value = 'matrix'
+    saMatrixSub.value = 'nodes'
+  } else if (val === 'matrix') {
+    superAdminTab.value = 'matrix'
+    saMatrixSub.value = 'matrix'
+  } else if (val === 'subscriptions' || val === 'grants') {
+    superAdminTab.value = 'subscriptions'
+  } else if (val === 'groups') {
+    superAdminTab.value = 'policies'
+    saPoliciesSub.value = 'groups'
+  } else if (val === 'templates') {
+    superAdminTab.value = 'policies'
+    saPoliciesSub.value = 'templates'
+  } else if (val === 'transit') {
+    superAdminTab.value = 'policies'
+    saPoliciesSub.value = 'transit'
+  } else if (val === 'devices' || val === 'gateways') {
+    superAdminTab.value = 'devices'
+  }
+}
+
+applyAdminQueryToSuperAdminTabs(route.query?.admin)
 
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
@@ -3214,8 +3303,8 @@ function queryDeviceFromRoute(): string {
   return typeof raw === 'string' ? raw.trim() : ''
 }
 
-const VPN_MAIN_TABS: readonly VpnMainTab[] = ['home', 'proxies', 'connections', 'rules', 'settings', 'admin']
-const VPN_ADMIN_SUBTABS: readonly VpnAdminSubTab[] = ['nodes', 'transit', 'grants', 'matrix', 'templates']
+const VPN_MAIN_TABS: readonly VpnMainTab[] = ['home', 'proxies', 'connections', 'rules', 'settings']
+const VPN_ADMIN_SUBTABS: readonly VpnAdminSubTab[] = ['nodes', 'transit', 'grants', 'matrix', 'templates', 'subscriptions', 'groups', 'devices', 'gateways']
 
 function queryTabFromRoute(): VpnMainTab | null {
   const raw = route.query?.tab
@@ -3655,12 +3744,9 @@ const lanFailPolicyItems = computed(() => [
   { value: 'strict_vpn', title: t('mh.vpn.gateway.failPolicy.strictVpn') },
 ])
 
-// 5 user modules + 6th Admin-only module
+// Personal VPN tabs (Admin console is strictly isolated to PersonalWeb Super-Admin workspace)
 const initialRouteTab = queryTabFromRoute()
-const pendingAdminTabFromQuery = ref(initialRouteTab === 'admin')
-const activeTab = ref<VpnMainTab>(
-  initialRouteTab && initialRouteTab !== 'admin' ? initialRouteTab : 'home',
-)
+const activeTab = ref<VpnMainTab>(initialRouteTab ?? 'home')
 const proxiesTabVisited = ref(false)
 watch(
   activeTab,
@@ -3671,7 +3757,7 @@ watch(
   },
   { immediate: true, flush: 'sync' },
 )
-const adminSubTab = ref<VpnAdminSubTab>(queryAdminSubTabFromRoute() ?? 'nodes')
+const adminSubTab = ref<VpnAdminSubTab>(queryAdminSubTabFromRoute() ?? 'matrix')
 const profileSavedNotice = ref<string | null>(null)
 const probingAll = ref(false)
 const testingNodeMap = shallowRef<Record<string, boolean>>({})
@@ -3680,16 +3766,15 @@ const activeBatchCount = ref(0)
 const sortingFrozen = computed(() => activeBatchCount.value > 0)
 const memberProbeEpochs = new Map<string, number>()
 
-// Auto-reset admin tab, cached admin state, and editor draft cleanly if admin privilege flips false
+// Auto-clear admin caches when leaving PersonalWeb Super-Admin workspace
 watch(
-  () => vpnStore.isAdmin,
-  (isAdmin) => {
-    if (!isAdmin) {
-      if (activeTab.value === 'admin') {
-        activeTab.value = 'home'
-      }
+  isSuperAdminConsole,
+  (sa) => {
+    if (!sa) {
       resetAdminTemplateDraft()
       vpnStore.clearAdminState()
+    } else if (tenantId.value) {
+      void loadAll(tenantId.value, tenantGeneration)
     }
   },
 )
@@ -4448,7 +4533,7 @@ const nonAdminHiddenRelayTokens = computed(() => {
 })
 
 function sanitizeLiveConnectionChain(conn: { chain: string; chains: string[] }): string {
-  if (vpnStore.isAdmin) {
+  if (isSuperAdminConsole.value) {
     return conn.chain || '—'
   }
   const rawSegments = conn.chains.length
@@ -5019,7 +5104,7 @@ function formatActivePathLine(path: VpnDisplayedActivePath): string {
 }
 
 function formatConnectionPathSummary(path: VpnDisplayedActivePath): string {
-  if (vpnStore.isAdmin) {
+  if (isSuperAdminConsole.value) {
     return formatActivePathLine(path)
   }
   const parts: string[] = []
@@ -5038,7 +5123,7 @@ function formatConnectionPathSummary(path: VpnDisplayedActivePath): string {
 }
 
 function formatHomeActivePathLine(path: VpnDisplayedActivePath): string {
-  if (vpnStore.isAdmin) {
+  if (isSuperAdminConsole.value) {
     return formatSmartChainBadge(path)
   }
   const exitNode =
@@ -5116,7 +5201,7 @@ const effectiveTransitChains = computed(() => {
 const multipliedNodes = computed(() => {
   const seen = new Set<string>()
   const out = []
-  const sourceNodes = vpnStore.isAdmin
+  const sourceNodes = isSuperAdminConsole.value
     ? [...vpnStore.exits, ...vpnStore.entries]
     : vpnStore.exits
   for (const n of sourceNodes) {
@@ -5156,7 +5241,7 @@ const quotaSummaryText = computed(() => {
   const topo = vpnStore.topology
   const u = usageSummary.value
   if (!topo) return ''
-  if (topo.is_admin && (!u || (!u.traffic_quota_bytes && !u.speed_limit_mbps && !u.device_limit))) {
+  if (isSuperAdminConsole.value && (!u || (!u.traffic_quota_bytes && !u.speed_limit_mbps && !u.device_limit))) {
     return t('mh.vpn.quota.unlimitedAdmin')
   }
   if (!u) return t('mh.vpn.quota.unlimited')
@@ -5933,11 +6018,7 @@ async function loadAll(
     validDeviceId ? loadSelectedDevice(tid, validDeviceId, gen) : Promise.resolve(),
   ])
   if (!isCurrentGeneration(gen, tid)) return
-  if (vpnStore.isAdmin) {
-    if (pendingAdminTabFromQuery.value) {
-      pendingAdminTabFromQuery.value = false
-      activeTab.value = 'admin'
-    }
+  if (isSuperAdminConsole.value && vpnStore.isAdmin) {
     const allowLegacyRecheck = Boolean(opts.recheckAdminGrant && topo.can_manage_admin === undefined)
     if (vpnStore.canManageAdmin || allowLegacyRecheck) {
       await vpnStore.fetchAdminData(tid, { allowLegacyRecheck }).catch(() => {})
@@ -5949,8 +6030,7 @@ async function loadAll(
       vpnStore.clearAdminState()
     }
   } else {
-    pendingAdminTabFromQuery.value = false
-    if (activeTab.value === 'admin') activeTab.value = 'home'
+    // Non-PersonalWeb sessions (:443 personal web) NEVER call /vpn/admin/* endpoints.
     vpnStore.clearAdminState()
   }
 }
@@ -6827,11 +6907,12 @@ watch(
 
 watch(
   () => route.query?.admin,
-  () => {
+  (raw) => {
     const sub = queryAdminSubTabFromRoute()
     if (sub && sub !== adminSubTab.value) {
       adminSubTab.value = sub
     }
+    applyAdminQueryToSuperAdminTabs(raw)
   },
 )
 
@@ -6839,16 +6920,7 @@ watch(
   () => route.query?.tab,
   () => {
     const qTab = queryTabFromRoute()
-    if (!qTab) return
-    if (qTab === 'admin') {
-      if (vpnStore.isAdmin) {
-        pendingAdminTabFromQuery.value = false
-        activeTab.value = 'admin'
-      } else {
-        pendingAdminTabFromQuery.value = true
-      }
-    } else {
-      pendingAdminTabFromQuery.value = false
+    if (qTab) {
       activeTab.value = qTab
     }
   },

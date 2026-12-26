@@ -913,7 +913,7 @@ impl GpuManager {
             return;
         }
         let now_inst = Instant::now();
-        let targets: Vec<(String, ObjectId, ObjectId, &'static str, bool, u32)> = self
+        let targets: Vec<(String, ObjectId, ObjectId, bool, &'static str, bool, u32)> = self
             .ws_subs
             .iter()
             .filter_map(|entry| {
@@ -926,6 +926,7 @@ impl GpuManager {
                     sub.connection_id.clone(),
                     sub.user_id,
                     sub.tenant_id,
+                    sub.is_trusted_superadmin,
                     source,
                     read_only,
                     sub.interval_ms,
@@ -940,8 +941,18 @@ impl GpuManager {
         let mut projected: HashMap<(&'static str, bool, bool), routes::GpuHostFleetView> =
             HashMap::new();
         let mut revoked_any = false;
-        for (conn_id, user_id, tid, source, read_only, sub_iv) in targets {
-            if !routes::is_agent_visible_to_subscriber(state, tid, user_id, agent, source).await {
+        for (conn_id, user_id, tid, sub_is_trusted_superadmin, source, read_only, sub_iv) in targets
+        {
+            if !routes::is_agent_visible_to_subscriber(
+                state,
+                tid,
+                user_id,
+                sub_is_trusted_superadmin,
+                agent,
+                source,
+            )
+            .await
+            {
                 let mut drop_conn = false;
                 if let Some(mut sub) = self.ws_subs.get_mut(&conn_id) {
                     sub.visible_agents.remove(&agent_id);

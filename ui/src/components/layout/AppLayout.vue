@@ -139,8 +139,16 @@
           :to="`/tenant/${tenantId}/devices`"
           :active="isDevicesActive"
           prepend-icon="mdi-monitor-multiple"
-          :title="t(auth.platformActive ? 'mh.platformAccess.inventory' : 'mh.nav.devices')"
+          :title="t(auth.isSuperAdminWorkspace ? 'mh.platformAccess.inventory' : 'mh.nav.devices')"
           data-testid="nav-devices"
+        />
+        <v-list-item
+          v-if="caps.has('fleet')"
+          :to="`/tenant/${tenantId}/sharing`"
+          :active="isSharingActive"
+          prepend-icon="mdi-share-variant-outline"
+          :title="t('mh.nav.sharing')"
+          data-testid="nav-sharing"
         />
         <v-list-item
           v-if="showFleetNav"
@@ -188,71 +196,25 @@
         </template>
       </v-list>
 
-      <!-- 3. Personal -->
-      <v-divider class="my-1" />
-      <v-list v-if="!auth.platformActive" density="compact" nav class="nav-secondary-list">
-        <v-list-subheader v-if="!railActive" class="nav-section-header">
-          {{ t('nav.sectionPersonal') }}
-        </v-list-subheader>
-        <v-list-item
-          :to="{ path: '/my-devices', query: route.query.desktop === '1' ? { desktop: '1' } : {} }"
-          :active="isPersonalActive"
-          prepend-icon="mdi-laptop"
-          :title="t('mh.nav.myDevices')"
-          data-testid="personal-devices-nav"
-        />
-      </v-list>
-
-      <!-- 4. Admin (visible when user holds admin / member / invite / policy permissions) -->
-      <template v-if="tenantId && showAdminNav">
-        <v-divider class="my-1" />
-        <v-list density="compact" nav class="nav-secondary-list">
-          <v-list-subheader v-if="!railActive" class="nav-section-header">
-            {{ t('mh.nav.sectionAdmin') }}
-          </v-list-subheader>
-          <v-list-item
-            :to="`/tenant/${tenantId}/admin/members`"
-            :active="isOrganizationActive"
-            prepend-icon="mdi-office-building-cog-outline"
-            :title="t('mh.nav.organization')"
-            data-testid="nav-organization"
-          />
-        </v-list>
-      </template>
-
-      <!-- An eligible operator must explicitly switch this tab's view. -->
-      <template v-if="auth.platformAccess?.eligible || isPlatformAdmin || canApprove">
+      <!-- 3. Platform Super-Admin Console (PersonalWeb trusted_workspace ONLY) -->
+      <template v-if="auth.isSuperAdminWorkspace">
         <v-divider class="my-1" />
         <v-list density="compact" nav class="nav-secondary-list">
           <v-list-subheader v-if="!railActive" class="nav-section-header">
             {{ t('nav.sectionPlatform') }}
           </v-list-subheader>
           <v-list-item
-            v-if="auth.platformAccess?.eligible && !auth.platformActive"
-            prepend-icon="mdi-shield-key-outline"
-            :title="t('mh.platformAccess.enter')"
-            data-testid="platform-enter"
-            @click="openPlatform"
+            to="/accounts"
+            :active="isAccountsActive"
+            prepend-icon="mdi-account-multiple-outline"
+            :title="t('mh.nav.accounts')"
+            data-testid="nav-platform-accounts"
           />
           <v-list-item
-            v-if="isPlatformAdmin"
             to="/observability"
             prepend-icon="mdi-chart-timeline-variant-shimmer"
             :title="t('nav.observability')"
-          />
-          <v-list-item
-            v-if="canApprove"
-            to="/account-approval"
-            prepend-icon="mdi-account-check-outline"
-            :title="t('mh.nav.accountApprovals')"
-            data-testid="account-approval-nav"
-          />
-          <v-list-item
-            v-if="auth.platformActive && !isTrustedWorkspace"
-            prepend-icon="mdi-exit-to-app"
-            :title="t('mh.platformAccess.exit')"
-            data-testid="platform-exit"
-            @click="auth.exitPlatform()"
+            data-testid="nav-observability"
           />
         </v-list>
       </template>
@@ -279,19 +241,6 @@
       </v-app-bar-title>
 
       <template #append>
-        <v-btn
-          v-if="auth.platformActive && !isTrustedWorkspace"
-          prepend-icon="mdi-shield-check-outline"
-          color="primary"
-          variant="tonal"
-          class="text-none"
-          :aria-label="t('mh.platformAccess.exitAt', { until: platformUntil })"
-          :title="t('mh.platformAccess.exitAt', { until: platformUntil })"
-          data-testid="platform-active"
-          @click="auth.exitPlatform()"
-        >
-          {{ xs ? platformUntil : t('mh.platformAccess.activeUntil', { until: platformUntil }) }}
-        </v-btn>
         <v-btn icon="mdi-magnify" size="small" :aria-label="t('common.search')" @click="showSearch = true" />
         <v-btn
           :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
@@ -348,7 +297,7 @@
           <v-list density="compact">
             <v-list-item prepend-icon="mdi-account" :title="t('mh.layout.profile')" @click="goToProfile" />
             <v-list-item
-              v-if="tenantId && !isTrustedWorkspace"
+              v-if="tenantId && !auth.isSuperAdminWorkspace"
               prepend-icon="mdi-devices"
               :title="t('mh.pairing.title')"
               data-testid="pair-browser-menu"
@@ -405,12 +354,6 @@
 
     <!-- Global search dialog -->
     <search-dialog v-model="showSearch" />
-    <PlatformAccessDialog
-      v-if="showPlatform && auth.user"
-      :organization="pairingOrganization"
-      @close="showPlatform = false"
-      @entered="platformEntered"
-    />
     <BrowserPairingDialog
       v-if="pairing.open && pairingTenantId && auth.isAuthenticated"
       :key="pairingTenantId"
@@ -465,7 +408,6 @@ import {
   canSeeFleetNav,
   canViewExecAudit,
   canViewMonitoring,
-  hasPermission,
 } from '@/utils/permissions'
 import { useAgentStore } from '@/stores/agents'
 import { useNotificationStore } from '@/stores/notification'
@@ -476,7 +418,6 @@ import NotificationPanel from '@/components/layout/NotificationPanel.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
 import BrowserPairingDialog from '@/components/layout/BrowserPairingDialog.vue'
-import PlatformAccessDialog from '@/components/layout/PlatformAccessDialog.vue'
 import { pairing } from '@/composables/useBrowserPairing'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
@@ -565,31 +506,12 @@ function toggleTheme() {
 const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
-const isTrustedWorkspace = computed(() => Boolean(auth.platformAccess?.trusted_workspace))
-const showPlatform = ref(false)
-const checkingPlatformEntry = ref(false)
-const pairingTenantId = computed(() =>
-  showPlatform.value ? auth.platformAccess?.tenant_id ?? '' : tenantId.value,
-)
+const pairingTenantId = computed(() => tenantId.value)
 const pairingOrganization = computed(() =>
   tenantStore.tenants.find(tenant => tenant.id === pairingTenantId.value)?.name || pairingTenantId.value,
 )
-const platformUntil = computed(() =>
-  new Date((auth.platformAccess?.expires_at ?? 0) * 1000).toLocaleTimeString(currentLocale.value, {
-    hour: '2-digit', minute: '2-digit',
-  }),
-)
-const canApprove = computed(() =>
-  accountApproval.isOwner && (auth.platformActive || auth.platformAccess?.eligible === false),
-)
-
-function openPlatform() {
-  if (mobile.value) drawer.value = false
-  showPlatform.value = true
-}
 
 function platformEntered(id: string) {
-  showPlatform.value = false
   showSearch.value = false
   void router.replace(caps.has('fleet')
     ? { name: 'devices', params: { tenantId: id } }
@@ -597,54 +519,44 @@ function platformEntered(id: string) {
 }
 
 watch(() => auth.user?.id, () => {
-  showPlatform.value = false
   pairing.open = false
 }, { immediate: true })
-watch(tenantId, () => { if (!showPlatform.value) pairing.open = false })
+watch(tenantId, () => { pairing.open = false })
 watch(() => pairing.generation, () => {
-  if (!showPlatform.value) void auth.refreshPlatformAccess()
+  void auth.refreshPlatformAccess()
 })
 watch([() => auth.user?.id, () => route.query.platform], async ([id, requested]) => {
   if (!id || requested !== '1') return
   const query = { ...route.query }
   delete query.platform
   void router.replace({ query, hash: route.hash })
-  if (auth.platformActive) {
-    if ((route.name === 'my-devices' || route.name === 'dashboard') && auth.platformAccess?.tenant_id) {
+  // Only PersonalWeb trusted_workspace may enter Super-Admin mode; ordinary :443 stays personal.
+  if (auth.isSuperAdminWorkspace && auth.platformAccess?.tenant_id) {
+    if (route.name === 'my-devices' || route.name === 'dashboard') {
       platformEntered(auth.platformAccess.tenant_id)
     }
     return
   }
-  checkingPlatformEntry.value = true
-  try {
-    const access = auth.platformAccess ?? await auth.refreshPlatformAccess()
-    if (auth.user?.id !== id) return
-    if (auth.platformActive && access?.tenant_id) {
-      platformEntered(access.tenant_id)
-      return
-    }
-    openPlatform()
-  } finally {
-    checkingPlatformEntry.value = false
+  const access = auth.platformAccess ?? await auth.refreshPlatformAccess()
+  if (auth.user?.id !== id) return
+  if (auth.isSuperAdminWorkspace && access?.tenant_id) {
+    platformEntered(access.tenant_id)
   }
 }, { immediate: true })
-watch([() => auth.user?.id, () => auth.platformActive, () => auth.platformAccess?.eligible], ([id, active, eligible]) => {
+watch([() => auth.user?.id, () => auth.platformActive], ([id, active]) => {
   accountApproval.reset()
   if (!id || !auth.isAuthenticated || auth.leavingPlatform) return
-  if (!active && !showPlatform.value && !checkingPlatformEntry.value && !auth.platformAccess) {
+  if (!active && !auth.platformAccess) {
     void auth.refreshPlatformAccess()
-  } else if ((active || eligible === false) && route.name !== 'account-approval') {
-    void accountApproval.loadAccess(id)
   }
 }, { immediate: true })
 watch(
-  () => auth.platformActive,
+  () => auth.isSuperAdminWorkspace,
   (active) => {
-    if (!active || !auth.platformAccess?.trusted_workspace) return
-    showPlatform.value = false
+    if (!active) return
     pairing.open = false
     if (
-      auth.platformAccess.tenant_id &&
+      auth.platformAccess?.tenant_id &&
       (route.name === 'my-devices' || route.name === 'dashboard')
     ) {
       platformEntered(auth.platformAccess.tenant_id)
@@ -665,23 +577,13 @@ watch(
 )
 
 const showFleetNav = computed(
-  () => caps.has('fleet') && (auth.platformActive || canSeeFleetNav(tenantStore.myPermissions, tenantStore.isOwner)),
+  () => caps.has('fleet') && (auth.isSuperAdminWorkspace || canSeeFleetNav(tenantStore.myPermissions, tenantStore.isOwner)),
 )
 const canSeeExecAudit = computed(() =>
   canViewExecAudit(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const canSeeMonitoring = computed(() =>
   canViewMonitoring(tenantStore.myPermissions, tenantStore.isOwner),
-)
-const ADMIN_NAV_BITS = [1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6] // MANAGE_ROLES, MANAGE_TENANT, KICK_MEMBERS, BAN_MEMBERS, INVITE_MEMBERS
-const showAdminNav = computed(() => {
-  if (tenantStore.isOwner) return true
-  const mask = tenantStore.myPermissions
-  if (mask === null) return false
-  return ADMIN_NAV_BITS.some((bit) => hasPermission(mask, bit))
-})
-const isPlatformAdmin = computed(() => auth.isPlatformAdmin &&
-  (auth.platformActive || auth.platformAccess?.eligible !== true),
 )
 
 const monitoringTarget = computed(() =>
@@ -691,7 +593,10 @@ const monitoringTarget = computed(() =>
 )
 
 const isDevicesActive = computed(
-  () => route.name === 'devices' || route.name === 'agent-remote',
+  () => route.name === 'devices' || route.name === 'agent-remote' || route.name === 'device-vpn',
+)
+const isSharingActive = computed(
+  () => route.name === 'sharing' || route.name === 'device-shares',
 )
 const isNetworkActive = computed(
   () => Boolean(tenantId.value) && route.path.startsWith(`/tenant/${tenantId.value}/network`),
@@ -699,15 +604,11 @@ const isNetworkActive = computed(
 const isMonitoringActive = computed(
   () => Boolean(tenantId.value) && route.path.startsWith(`/tenant/${tenantId.value}/monitoring`),
 )
-const isPersonalActive = computed(
-  () => route.name === 'my-devices' || route.name === 'device-shares' || route.name === 'shared-remote',
-)
-const isOrganizationActive = computed(
+const isAccountsActive = computed(
   () =>
-    Boolean(tenantId.value) &&
-    (route.path.startsWith(`/tenant/${tenantId.value}/admin`) ||
-      route.path === `/tenant/${tenantId.value}/invites` ||
-      route.name === 'invites'),
+    route.name === 'platform-accounts' ||
+    route.name === 'account-approval' ||
+    (Boolean(tenantId.value) && route.path.startsWith(`/tenant/${tenantId.value}/admin`)),
 )
 
 watch(

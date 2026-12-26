@@ -375,6 +375,7 @@ export interface GpuCardView {
 
 export interface GpuHostView {
   agent_id: string
+  tenant_id?: string
   name: string
   display_name?: string | null
   os: string

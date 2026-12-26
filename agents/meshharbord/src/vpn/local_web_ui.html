@@ -1,75 +1,132 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>MeshHarbor VPN · Local Panel</title>
+<title>MeshHarbor VPN</title>
 <style>
-:root{--bg:#f5f5f7;--sf:#fff;--sf2:#f2f2f7;--bd:rgba(0,0,0,.09);--tx:#1d1d1f;--mu:#6e6e73;--ac:#007aff;--acbg:rgba(0,122,255,.11);--gn:#248a3d;--gnbg:rgba(52,199,89,.15);--or:#c96a00;--orbg:rgba(255,149,0,.16);--rd:#d70015;--rdbg:rgba(255,59,48,.13);--r:14px;--sh:0 1px 3px rgba(0,0,0,.06);--bar:rgba(245,245,247,.84)}
-@media(prefers-color-scheme:dark){:root{--bg:#000;--sf:#1c1c1e;--sf2:#2c2c2e;--bd:rgba(255,255,255,.12);--tx:#f5f5f7;--mu:#98989d;--ac:#0a84ff;--acbg:rgba(10,132,255,.18);--gn:#30d158;--gnbg:rgba(48,209,88,.18);--or:#ff9f0a;--orbg:rgba(255,159,10,.18);--rd:#ff453a;--rdbg:rgba(255,69,58,.18);--sh:0 1px 3px rgba(0,0,0,.45);--bar:rgba(28,28,30,.82)}}
+:root,[data-theme="dark"]{
+  --bg:#111318;--sf:#181b22;--sf2:#20242e;--sf3:#282d3a;
+  --bd:rgba(255,255,255,.08);--bd2:rgba(255,255,255,.15);
+  --tx:#f3f5f8;--mu:#8e96a8;
+  --ac:#5b8cff;--acbg:rgba(91,140,255,.16);--acring:rgba(91,140,255,.45);
+  --gn:#22c55e;--gnbg:rgba(34,197,94,.16);
+  --or:#f59e0b;--orbg:rgba(245,158,11,.16);
+  --rd:#f43f5e;--rdbg:rgba(244,63,94,.16);
+  --sh:0 2px 10px rgba(0,0,0,.28);--bar:rgba(24,27,34,.92);
+  --r:14px;--rsm:10px;--rcard:12px
+}
+[data-theme="light"]{
+  --bg:#f5f7fa;--sf:#ffffff;--sf2:#eef2f6;--sf3:#e3e9f0;
+  --bd:rgba(15,23,42,.08);--bd2:rgba(15,23,42,.15);
+  --tx:#0f172a;--mu:#64748b;
+  --ac:#3b82f6;--acbg:rgba(59,130,246,.12);--acring:rgba(59,130,246,.42);
+  --gn:#16a34a;--gnbg:rgba(22,163,74,.13);
+  --or:#d97706;--orbg:rgba(217,119,6,.13);
+  --rd:#e11d48;--rdbg:rgba(225,29,72,.12);
+  --sh:0 2px 10px rgba(15,23,42,.06);--bar:rgba(255,255,255,.92)
+}
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
 button,input,select,textarea{font:inherit;color:inherit}
-.topbar{position:sticky;top:0;z-index:20;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(18px);backdrop-filter:saturate(180%) blur(18px);border-bottom:1px solid var(--bd)}
-.topbar-in{max-width:1180px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
-.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15px;letter-spacing:-.01em}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--mu);flex:none}
+svg.ic{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.shell{display:flex;min-height:100vh}
+.rail{width:216px;flex:none;background:var(--sf);border-right:1px solid var(--bd);display:flex;flex-direction:column;position:sticky;top:0;height:100vh;padding:14px 12px;z-index:25}
+.brand{display:flex;align-items:center;gap:10px;padding:6px 8px 12px;border-bottom:1px solid var(--bd);margin-bottom:10px}
+.bico{width:30px;height:30px;border-radius:9px;background:var(--acbg);color:var(--ac);display:grid;place-items:center;flex:none}
+.btxt{min-width:0;flex:1}
+.bname{font-weight:700;font-size:14px;letter-spacing:-.01em;display:flex;align-items:center;gap:7px}
+.bsub{font-size:11px;color:var(--mu);margin-top:2px;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mu);flex:none}
 .dot.on{background:var(--gn);box-shadow:0 0 0 3px var(--gnbg)}
-.seg{display:inline-flex;background:var(--sf2);padding:3px;border-radius:10px;gap:2px;flex-wrap:wrap}
-.seg button{border:0;background:transparent;padding:5px 11px;border-radius:8px;cursor:pointer;font-weight:500;font-size:13px;color:var(--mu);transition:background .12s,color .12s}
-.seg button.active{background:var(--sf);color:var(--tx);box-shadow:var(--sh)}
-.wrap{max-width:1180px;margin:0 auto;padding:16px 16px 52px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:14px}
+.nav{display:flex;flex-direction:column;gap:3px;flex:1;overflow-y:auto}
+.nav button{border:0;background:transparent;color:var(--mu);padding:9px 11px;border-radius:var(--rsm);display:flex;align-items:center;gap:10px;font-weight:500;font-size:13.5px;cursor:pointer;text-align:left;transition:background .14s,color .14s}
+.nav button:hover{background:var(--sf2);color:var(--tx)}
+.nav button.active{background:var(--acbg);color:var(--ac);font-weight:600}
+.rail-ft{border-top:1px solid var(--bd);padding-top:10px;margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.spd-box{background:var(--sf2);border:1px solid var(--bd);border-radius:var(--rsm);padding:8px 10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;font-variant-numeric:tabular-nums;font-size:12px}
+.spd-item{display:flex;flex-direction:column;gap:1px}
+.spd-lbl{font-size:10px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}
+.spd-val{font-weight:600;white-space:nowrap}
+.spd-up{color:var(--ac)}.spd-dn{color:var(--gn)}
+.ft-acts{display:flex;gap:6px;align-items:center}
+.ft-acts .btn{flex:1;justify-content:center;padding:6px 8px}
+.mbar{display:none;position:sticky;top:0;z-index:24;background:var(--bar);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-bottom:1px solid var(--bd);padding:10px 14px;align-items:center;justify-content:space-between;gap:8px}
+.content{flex:1;min-width:0;padding:18px 22px 44px;max-width:1320px;margin:0 auto;width:100%}
+.phdr{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.phdr h1{margin:0;font-size:19px;font-weight:700;letter-spacing:-.02em}
+.panel{display:none}.panel.active{display:block}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:16px;box-shadow:var(--sh);margin-bottom:14px}
+.card h2,.card h3{margin:0 0 6px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.kgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:14px}
+.kpi{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:13px 15px;box-shadow:var(--sh);display:flex;flex-direction:column;justify-content:space-between;min-height:88px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin-bottom:14px}
-.card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:15px;box-shadow:var(--sh);margin-bottom:14px}
-.card h2,.card h3{margin:0 0 8px;font-size:15px;font-weight:600;letter-spacing:-.01em}
-.banner{border:1px solid var(--or);background:var(--orbg);border-radius:var(--r);padding:12px 15px;margin-bottom:14px;display:none}
-.banner.show{display:block}
-.binfo{border:1px solid var(--bd);background:var(--acbg);border-radius:var(--r);padding:11px 14px;margin-bottom:12px;font-size:13px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .srow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.k{font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;font-weight:600}
-.v{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;word-break:break-word}
+.k{font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+.v{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;word-break:break-word;margin-top:4px;letter-spacing:-.01em}
 .sub{font-size:12px;color:var(--mu);margin-top:4px;font-variant-numeric:tabular-nums;word-break:break-word}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--sf2);color:var(--mu);font-variant-numeric:tabular-nums}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;background:var(--sf2);color:var(--mu);font-variant-numeric:tabular-nums;white-space:nowrap}
 .pill.ok{background:var(--gnbg);color:var(--gn)}.pill.warn{background:var(--orbg);color:var(--or)}.pill.err{background:var(--rdbg);color:var(--rd)}.pill.ac{background:var(--acbg);color:var(--ac)}
-.btn{border:1px solid var(--bd);background:var(--sf);padding:7px 12px;border-radius:9px;cursor:pointer;font-weight:500;font-size:13px;transition:background .12s}
-.btn:hover{background:var(--sf2)}
-.btn.pri{background:var(--ac);border-color:transparent;color:#fff}.btn.pri:hover{filter:brightness(1.06)}
+.seg{display:inline-flex;background:var(--sf2);padding:3px;border-radius:var(--rsm);gap:2px;flex-wrap:wrap;border:1px solid var(--bd)}
+.seg button{border:0;background:transparent;padding:5px 12px;border-radius:8px;cursor:pointer;font-weight:500;font-size:12.5px;color:var(--mu);transition:background .14s,color .14s}
+.seg button:hover{color:var(--tx)}
+.seg button.active{background:var(--sf);color:var(--tx);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.18)}
+.btn{border:1px solid var(--bd2);background:var(--sf2);color:var(--tx);padding:7px 12px;border-radius:var(--rsm);cursor:pointer;font-weight:500;font-size:13px;display:inline-flex;align-items:center;gap:6px;transition:background .14s,border-color .14s,filter .14s}
+.btn:hover{background:var(--sf3);border-color:var(--acring)}
+.btn.pri{background:var(--ac);border-color:transparent;color:#fff}.btn.pri:hover{filter:brightness(1.08)}
 .btn.ok{background:var(--gn);border-color:transparent;color:#fff}
-.btn.dan{color:var(--rd);border-color:var(--rdbg);background:var(--rdbg)}
-.btn.sm{padding:4px 9px;font-size:12px;border-radius:7px}
+.btn.dan{color:var(--rd);border-color:var(--rdbg);background:var(--rdbg)}.btn.dan:hover{filter:brightness(1.08)}
+.btn.sm{padding:5px 10px;font-size:12px;border-radius:8px}
 .btn:disabled{opacity:.5;cursor:not-allowed}
-.inp,.sel,.ta{border:1px solid var(--bd);background:var(--sf2);padding:7px 10px;border-radius:9px;outline:none;min-width:0}
+.swbtn{border:1px solid var(--bd2);background:var(--sf2);padding:5px 10px 5px 8px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:500;color:var(--mu);transition:border-color .14s,background .14s,color .14s}
+.swbtn.on{border-color:var(--acring);background:var(--acbg);color:var(--tx)}
+.swtrk{width:28px;height:16px;border-radius:999px;background:var(--sf3);position:relative;transition:background .15s;flex:none}
+.swbtn.on .swtrk{background:var(--ac)}
+.swtrk::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:transform .15s}
+.swbtn.on .swtrk::after{transform:translateX(12px)}
+.inp,.sel,.ta{border:1px solid var(--bd2);background:var(--sf2);padding:7px 11px;border-radius:var(--rsm);outline:none;min-width:0;transition:border-color .14s,background .14s}
 .inp:focus,.sel:focus,.ta:focus{border-color:var(--ac);background:var(--sf)}
 .ta{width:100%;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45}
-.track{height:7px;background:var(--sf2);border-radius:999px;overflow:hidden;margin-top:8px}
-.fill{height:100%;background:var(--ac);border-radius:999px;transition:width .2s}
-.panel{display:none}.panel.active{display:block}
-.gcard{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);margin-bottom:10px;overflow:hidden}
-.ghead{width:100%;border:0;background:transparent;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
+.banner{border:1px solid var(--or);background:var(--orbg);border-radius:var(--r);padding:12px 16px;margin-bottom:14px;display:none}
+.banner.show{display:block}
+.binfo{border:1px solid var(--acring);background:var(--acbg);border-radius:var(--r);padding:11px 14px;margin-bottom:12px;font-size:13px}
+.track{height:6px;background:var(--sf2);border-radius:999px;overflow:hidden;margin-top:9px}
+.fill{height:100%;background:var(--ac);border-radius:999px;transition:width .25s}
+.chart-wrap{position:relative;height:152px;margin-top:8px;background:var(--sf2);border:1px solid var(--bd);border-radius:var(--rcard);overflow:hidden;padding:8px 8px 4px}
+.chart-svg{width:100%;height:100%;display:block}
+.gcard{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);margin-bottom:12px;overflow:hidden;box-shadow:var(--sh)}
+.ghead{width:100%;border:0;background:transparent;padding:12px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left}
 .ghead:hover{background:var(--sf2)}
-.gtitle{font-weight:600;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.gbody{padding:0 12px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:8px}
+.gtitle{font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14.5px}
+.gchev{color:var(--mu);transition:transform .16s;display:inline-flex}
+.gcard.collapsed .gchev{transform:rotate(-90deg)}
+.gbody{padding:2px 14px 14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(185px,1fr));gap:9px}
 .gcard.collapsed .gbody{display:none}
-.ntile{border:1px solid var(--bd);background:var(--sf2);border-radius:10px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;min-height:42px;user-select:none;transition:border-color .12s,background .12s}
-.ntile:hover{border-color:var(--ac)}
+.ntile{border:1px solid var(--bd);background:var(--sf2);border-radius:var(--rcard);padding:10px 11px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;cursor:pointer;min-height:66px;user-select:none;transition:border-color .14s,background .14s,transform .1s}
+.ntile:hover{border-color:var(--acring);background:var(--sf3)}
 .ntile.selected{border-color:var(--ac);background:var(--acbg);box-shadow:inset 0 0 0 1px var(--ac)}
-.nname{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
-.rttb{border:1px solid var(--bd);background:var(--sf);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;flex:none;cursor:pointer}
+.nname{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:100%}
+.nmeta{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ptag{font-size:10.5px;font-weight:600;color:var(--mu);background:var(--sf);border:1px solid var(--bd);padding:1px 6px;border-radius:6px;text-transform:uppercase;letter-spacing:.03em;max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rttb{border:1px solid var(--bd);background:var(--sf);border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;flex:none;cursor:pointer;transition:border-color .12s}
 .rttb:hover{border-color:var(--ac)}
-.rttb.fast{color:var(--gn)}.rttb.mid{color:var(--or)}.rttb.slow{color:var(--rd)}.rttb.none{color:var(--mu)}
+.rttb.fast{color:var(--gn);background:var(--gnbg);border-color:transparent}
+.rttb.mid{color:var(--or);background:var(--orbg);border-color:transparent}
+.rttb.slow{color:var(--rd);background:var(--rdbg);border-color:transparent}
+.rttb.tout{color:var(--mu);background:var(--sf3);border-color:transparent}
+.rttb.none{color:var(--mu)}
 .twrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
-th,td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
-th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mu);font-weight:600}
+th,td{padding:9px 10px;border-bottom:1px solid var(--bd);text-align:left;white-space:nowrap}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mu);font-weight:600}
 tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
 .ritem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-bottom:1px solid var(--bd);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
-.lbox{background:var(--sf2);border:1px solid var(--bd);border-radius:10px;padding:8px;max-height:480px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.lrow{display:flex;gap:8px;padding:3px 4px;border-bottom:1px solid var(--bd);align-items:flex-start;word-break:break-word}
+.lbox{background:var(--sf2);border:1px solid var(--bd);border-radius:var(--rcard);padding:8px;max-height:500px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.lrow{display:flex;gap:8px;padding:4px 5px;border-bottom:1px solid var(--bd);align-items:flex-start;word-break:break-word}
 .lrow:last-child{border-bottom:0}
 .lts{color:var(--mu);flex:none}
-.llvl{flex:none;font-weight:600;text-transform:uppercase;font-size:11px;padding:1px 6px;border-radius:6px;background:var(--sf)}
+.llvl{flex:none;font-weight:700;text-transform:uppercase;font-size:10.5px;padding:1px 6px;border-radius:6px;background:var(--sf)}
 .llvl.debug{color:var(--mu)}.llvl.info{color:var(--ac)}.llvl.warning{color:var(--or)}.llvl.error{color:var(--rd)}
 .lmsg{flex:1;min-width:0;white-space:pre-wrap}
 .fld{margin-bottom:10px}.fld label{display:block;font-size:12px;font-weight:600;color:var(--mu);margin-bottom:4px}
@@ -77,222 +134,302 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
 .chk input{width:16px;height:16px;accent-color:var(--ac);cursor:pointer}
 .kv{display:grid;grid-template-columns:125px 1fr;gap:7px 12px;font-size:13px;margin-top:10px}
 .kvk{color:var(--mu);font-weight:500}.kvv{word-break:break-all}
-.toast{position:fixed;right:16px;bottom:16px;z-index:60;padding:10px 14px;border-radius:10px;background:var(--tx);color:var(--bg);font-size:13px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.22);display:none;max-width:90vw}
+.toast{position:fixed;right:18px;bottom:18px;z-index:60;padding:10px 15px;border-radius:var(--rsm);background:var(--tx);color:var(--bg);font-size:13px;font-weight:500;box-shadow:0 10px 28px rgba(0,0,0,.3);display:none;max-width:90vw}
 .toast.show{display:block}
-.mbg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
+.mbg{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.52);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;padding:16px}
 .mbg.show{display:flex}
-.mdl{width:100%;max-width:420px;max-height:90vh;overflow:auto;background:var(--sf);border:1px solid var(--bd);border-radius:16px;padding:18px;box-shadow:0 16px 40px rgba(0,0,0,.3)}
-.mdl.wide{max-width:760px}
+.mdl{width:100%;max-width:430px;max-height:90vh;overflow:auto;background:var(--sf);border:1px solid var(--bd2);border-radius:16px;padding:18px;box-shadow:0 20px 48px rgba(0,0,0,.4)}
+.mdl.wide{max-width:780px}
 .frow{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.frow .inp{flex:1;min-width:155px}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.pre{background:var(--sf2);border:1px solid var(--bd);border-radius:9px;padding:10px;max-height:210px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre;margin-top:8px}
+.pre{background:var(--sf2);border:1px solid var(--bd);border-radius:var(--rsm);padding:10px;max-height:210px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre;margin-top:8px}
 .w100{width:100%}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}
+@media(max-width:820px){
+  .shell{flex-direction:column}
+  .mbar{display:flex}
+  .rail{position:fixed;left:0;right:0;bottom:0;top:auto;width:100%;height:auto;flex-direction:row;padding:4px 4px calc(4px + env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--bd);background:var(--bar);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+  .rail .brand,.rail .rail-ft{display:none}
+  .nav{flex-direction:row;justify-content:space-around;overflow-x:auto;gap:2px}
+  .nav button{flex-direction:column;gap:2px;padding:5px 6px;font-size:10.5px;min-width:48px;align-items:center}
+  .content{padding:12px 12px 84px}
+  .toast{bottom:72px}
+}
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="topbar-in">
-    <div class="brand"><span id="hdr-dot" class="dot"></span><span>MeshHarbor VPN</span><span id="hdr-central" class="pill">Local</span></div>
-    <nav class="seg" id="tabs" role="tablist">
-      <button type="button" data-tab="overview" class="active">Overview</button>
-      <button type="button" data-tab="proxies">Proxies</button>
-      <button type="button" data-tab="profiles">Profiles</button>
-      <button type="button" data-tab="connections">Connections</button>
-      <button type="button" data-tab="rules">Rules</button>
-      <button type="button" data-tab="logs">Logs</button>
-      <button type="button" data-tab="settings">Settings</button>
+<div class="mbar">
+  <div class="srow"><span id="m-dot" class="dot"></span><strong style="font-size:14.5px">MeshHarbor VPN</strong><span id="m-central" class="pill">Local</span></div>
+  <div class="srow">
+    <button type="button" id="m-theme" class="btn sm" title="Switch theme">Theme</button>
+    <button type="button" id="m-refresh" class="btn sm">Refresh</button>
+    <button type="button" id="m-logout" class="btn sm" style="display:none">Lock</button>
+  </div>
+</div>
+
+<div class="shell">
+  <aside class="rail">
+    <div class="brand">
+      <div class="bico"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3L4 7L4 12C4 16.9 7.4 20.6 12 22C16.6 20.6 20 16.9 20 12L20 7Z"/><path d="M9 12L11 14L15 10"/></svg></div>
+      <div class="btxt">
+        <div class="bname"><span id="hdr-dot" class="dot"></span><span>MeshHarbor VPN</span></div>
+        <div class="bsub"><span id="hdr-central" class="pill">Local</span><span id="hdr-core-badge" class="pill">—</span></div>
+      </div>
+    </div>
+
+    <nav class="nav" id="tabs" role="tablist">
+      <button type="button" data-tab="overview" class="active"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg><span>Overview</span></button>
+      <button type="button" data-tab="proxies"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12H21"/><path d="M12 3A14 14 0 0 1 16 12A14 14 0 0 1 12 21A14 14 0 0 1 8 12A14 14 0 0 1 12 3Z"/></svg><span>Proxies</span></button>
+      <button type="button" data-tab="profiles"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3L3 8L12 13L21 8Z"/><path d="M3 13L12 18L21 13"/><path d="M3 17L12 22L21 17"/></svg><span>Profiles</span></button>
+      <button type="button" data-tab="connections"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12H7L10 5L14 19L17 12H21"/></svg><span>Connections</span></button>
+      <button type="button" data-tab="rules"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6H20"/><path d="M4 12H20"/><path d="M4 18H20"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>Rules</span></button>
+      <button type="button" data-tab="logs"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9L10 12L7 15"/><path d="M12 15H17"/></svg><span>Logs</span></button>
+      <button type="button" data-tab="settings"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2L14 5L18 4L18 8L22 10L20 14L22 18L18 18L17 22L13 20L9 22L8 18L4 18L6 14L4 10L8 8L8 4L12 5Z"/></svg><span>Settings</span></button>
     </nav>
-    <div class="srow">
-      <button type="button" id="btn-refresh" class="btn sm">Refresh</button>
-      <button type="button" id="btn-logout" class="btn sm" style="display:none">Lock</button>
-    </div>
-  </div>
-</header>
 
-<main class="wrap">
-  <div id="rollback-banner" class="banner" role="alert">
-    <div class="row">
-      <div>
-        <div style="font-weight:600;color:var(--or)">Pending Router Change — Auto-Rollback Active</div>
-        <div id="rollback-countdown" class="sub" style="color:var(--tx)">Reverting automatically unless confirmed...</div>
+    <div class="rail-ft">
+      <div class="spd-box">
+        <div class="spd-item"><span class="spd-lbl">Up</span><span id="rail-up" class="spd-val spd-up">0 B/s</span></div>
+        <div class="spd-item"><span class="spd-lbl">Down</span><span id="rail-dn" class="spd-val spd-dn">0 B/s</span></div>
       </div>
-      <div class="srow">
-        <button type="button" id="btn-confirm-keep" class="btn ok sm">Confirm Keep</button>
-        <button type="button" id="btn-rollback-now" class="btn dan sm">Rollback Now</button>
+      <div class="ft-acts">
+        <button type="button" id="btn-theme" class="btn sm" title="Toggle Dark / Light">Light</button>
+        <button type="button" id="btn-refresh" class="btn sm" title="Refresh now">Refresh</button>
+        <button type="button" id="btn-logout" class="btn sm" style="display:none" title="Lock panel">Lock</button>
       </div>
     </div>
-  </div>
+  </aside>
 
-  <section id="tab-overview" class="panel active">
-    <div class="card">
+  <main class="content">
+    <div id="rollback-banner" class="banner" role="alert">
       <div class="row">
-        <div><h2 id="ov-title">VPN Gateway</h2><div id="ov-sub" class="sub">Loading local gateway status...</div></div>
+        <div>
+          <div style="font-weight:700;color:var(--or)">Pending Router Change — Auto-Rollback Active</div>
+          <div id="rollback-countdown" class="sub" style="color:var(--tx)">Reverting automatically unless confirmed...</div>
+        </div>
         <div class="srow">
-          <button type="button" id="btn-toggle" class="btn pri">Start VPN</button>
-          <button type="button" id="btn-rollback" class="btn">Rollback LKG</button>
-        </div>
-      </div>
-      <div class="row mt12">
-        <div class="srow"><span class="k" style="margin:0">Route</span><div class="seg" id="route-seg"><button type="button" data-route="rule">Rule</button><button type="button" data-route="global">Global</button><button type="button" data-route="direct">Direct</button></div></div>
-        <div class="srow"><span class="k" style="margin:0">Gateway</span><div class="seg" id="gw-seg"><button type="button" data-gw="proxy">Proxy</button><button type="button" data-gw="tun">TUN</button><button type="button" data-gw="router_mix">RouterMix</button></div></div>
-        <div class="srow"><button type="button" id="btn-cn" class="btn sm">CN Bypass: On</button><button type="button" id="btn-ad" class="btn sm">AdBlock: Off</button></div>
-      </div>
-    </div>
-    <div class="grid">
-      <div class="card"><div class="k">Core &amp; TLS-Fallback</div><div id="m-core" class="v">—</div><div id="m-tls" class="sub">Smart TLS-Fallback (🐟 漏网之鱼): —</div></div>
-      <div class="card"><div class="k">Active Subscription &amp; Quota</div><div id="m-sub" class="v">—</div><div id="m-quota" class="sub">—</div><div class="track"><div id="m-quota-bar" class="fill" style="width:0%"></div></div></div>
-      <div class="card"><div class="k">Live Throughput</div><div id="m-speed" class="v">↑0 B/s · ↓0 B/s</div><div id="m-traffic" class="sub">Total: ↑0 B / ↓0 B · 0 flows</div></div>
-      <div class="card"><div class="k">Firewall &amp; Listener Health</div><div id="m-fw-backend" class="v">—</div><div id="m-health-pills" class="srow mt8"></div><div id="m-urls" class="sub">—</div></div>
-    </div>
-    <div id="ov-err-card" class="card" style="display:none;border-color:var(--rd)"><div class="k" style="color:var(--rd)">Last Notice / Error</div><div id="ov-err" class="mono"></div></div>
-  </section>
-
-  <section id="tab-proxies" class="panel">
-    <div id="proxy-direct-notice" class="binfo" style="display:none">Direct mode is active — traffic bypasses proxy groups. Switch Route to Rule or Global on Overview to steer through proxies.</div>
-    <div class="card">
-      <div class="row">
-        <input id="group-filter" class="inp" type="search" placeholder="Filter groups or nodes..." style="flex:1;min-width:170px">
-        <div class="srow">
-          <span id="groups-prov" class="pill" style="display:none"></span>
-          <button type="button" id="btn-expand-all" class="btn sm">Expand All</button>
-          <button type="button" id="btn-collapse-all" class="btn sm">Collapse All</button>
-          <button type="button" id="btn-probe-main" class="btn sm pri">Test Latency</button>
+          <button type="button" id="btn-confirm-keep" class="btn ok sm">Confirm Keep</button>
+          <button type="button" id="btn-rollback-now" class="btn dan sm">Rollback Now</button>
         </div>
       </div>
     </div>
-    <div id="groups-container"></div>
-  </section>
 
-  <section id="tab-profiles" class="panel">
-    <div class="card">
-      <div class="row">
-        <div><h2>Profiles &amp; Overrides</h2><div id="sub-summary" class="sub">Assigned MeshHarbor VPN, external URLs, and local YAML profiles</div></div>
-        <div class="srow">
-          <button type="button" id="btn-global-overrides" class="btn sm">Global Overrides</button>
-          <button type="button" id="btn-import-local-yaml" class="btn sm">Import Local YAML</button>
-          <button type="button" id="btn-sub-sync-all" class="btn pri sm">Sync All</button>
+    <section id="tab-overview" class="panel active">
+      <div class="kgrid">
+        <div class="kpi"><div class="k">Upload</div><div id="m-up-spd" class="v spd-up">0 B/s</div><div class="sub">Live outbound rate</div></div>
+        <div class="kpi"><div class="k">Download</div><div id="m-dn-spd" class="v spd-dn">0 B/s</div><div class="sub">Live inbound rate</div></div>
+        <div class="kpi"><div class="k">Total Up</div><div id="m-tot-up" class="v">0 B</div><div class="sub">Session uploaded</div></div>
+        <div class="kpi"><div class="k">Total Down</div><div id="m-tot-dn" class="v">0 B</div><div class="sub">Session downloaded</div></div>
+        <div class="kpi"><div class="k">Connections</div><div id="m-conns" class="v">0</div><div id="m-conns-sub" class="sub">0 TCP · 0 UDP</div></div>
+        <div class="kpi">
+          <div class="row"><span class="k">Core / Engine</span><span id="m-core-pill" class="pill">—</span></div>
+          <div id="m-core" class="v" style="font-size:14.5px">—</div>
+          <div id="m-tls" class="sub">TLS-Fallback (🐟 漏网之鱼): —</div>
+          <div id="m-core-act" class="mt8" style="display:none"><button type="button" id="btn-ov-sync-core" class="btn pri sm">Sync Mihomo Core</button></div>
         </div>
       </div>
-      <div id="sub-list" class="mt12"></div>
-    </div>
-    <div class="card">
-      <h3>Import External Subscription URL</h3>
-      <form id="form-add-sub" class="frow">
-        <input id="sub-name" class="inp" type="text" placeholder="Profile name" required maxlength="128">
-        <input id="sub-url" class="inp" type="url" placeholder="Subscription URL" required maxlength="2048" style="flex:2">
-        <input id="sub-interval" class="inp" type="number" min="1" max="168" value="12" style="max-width:92px" title="Auto-refresh interval (hours)">
-        <button type="submit" class="btn pri">Add</button>
-      </form>
-    </div>
-  </section>
 
-  <section id="tab-connections" class="panel">
-    <div class="card">
-      <div class="row">
-        <div class="srow">
-          <div class="seg" id="conn-view-seg"><button type="button" data-cview="active" class="active">Active</button><button type="button" data-cview="closed">Closed</button></div>
-          <span id="conn-count" class="pill">0 live</span>
-          <span id="conn-trunc-pill" class="pill warn" style="display:none"></span>
-        </div>
-        <div class="srow" style="flex:1;justify-content:flex-end">
-          <input id="conn-filter" class="inp" type="search" placeholder="Filter host, sniff, IP, rule, chain..." style="flex:1;max-width:290px;min-width:140px">
-          <button type="button" id="btn-conn-pause" class="btn sm">Pause</button>
-          <button type="button" id="btn-close-all-conns" class="btn dan sm">Close All</button>
-        </div>
-      </div>
-      <div class="twrap mt10"><table><thead><tr><th>Net</th><th>Host</th><th>Rule</th><th>Chain</th><th>Traffic</th><th></th></tr></thead><tbody id="conn-tbody"></tbody></table></div>
-    </div>
-  </section>
-
-  <section id="tab-rules" class="panel">
-    <div class="card">
-      <h2>Custom Routing Rules</h2><div id="rules-meta" class="sub">Evaluated ahead of template rules</div>
-      <form id="form-add-rule" class="frow"><input id="rule-input" class="inp mono" type="text" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" required maxlength="256"><button type="submit" class="btn pri">Add Rule</button></form>
-      <div id="custom-rules-list" class="mt10"></div>
-    </div>
-    <div class="card">
-      <div class="row"><div><h3>Rule Providers</h3><div id="rp-meta" class="sub">Rule sets loaded by core</div></div><button type="button" id="btn-rp-refresh-all" class="btn pri sm">Update All</button></div>
-      <div class="twrap mt10"><table><thead><tr><th>Name</th><th>Behavior</th><th>Format</th><th>Vehicle</th><th>Rules</th><th>Updated</th><th></th></tr></thead><tbody id="rp-tbody"></tbody></table></div>
-    </div>
-    <div class="card">
-      <div class="row"><h3>Active Compiled Rules</h3><input id="active-rule-filter" class="inp" type="search" placeholder="Search active rules..." style="max-width:250px"></div>
-      <div id="active-rules-list" class="mt8" style="max-height:360px;overflow:auto"></div>
-    </div>
-  </section>
-
-  <section id="tab-logs" class="panel">
-    <div class="card">
-      <div class="row">
-        <div class="srow">
-          <select id="log-level" class="sel" title="Minimum log level"><option value="all">All Levels</option><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warn</option><option value="error">Error</option></select>
-          <span id="log-conn-pill" class="pill">Idle</span>
-        </div>
-        <div class="srow" style="flex:1;justify-content:flex-end">
-          <input id="log-filter" class="inp" type="search" placeholder="Search logs..." style="flex:1;max-width:270px;min-width:130px">
-          <button type="button" id="btn-log-pause" class="btn sm">Pause</button>
-          <button type="button" id="btn-log-copy" class="btn sm">Copy</button>
-          <button type="button" id="btn-log-clear" class="btn dan sm">Clear</button>
-        </div>
-      </div>
-      <div id="log-dropped-note" class="sub" style="color:var(--or);display:none"></div>
-      <div id="log-box" class="lbox mt10"></div>
-    </div>
-  </section>
-
-  <section id="tab-settings" class="panel">
-    <div class="grid2">
       <div class="card">
-        <div class="row"><h2>Core &amp; Proxy</h2><button type="button" id="btn-settings-reset" class="btn sm">Reload</button></div>
-        <div class="fld"><label for="set-port">Mixed Port</label><input id="set-port" class="inp w100" type="number" min="1024" max="65535" value="7890"></div>
-        <div class="fld"><label for="set-ipv6">IPv6 Policy</label><select id="set-ipv6" class="sel w100"><option value="disable">Disable</option><option value="prefer_ipv4">Prefer IPv4</option><option value="dual_stack">Dual Stack</option></select></div>
-        <div class="fld"><label for="set-log-level">Core Log Level</label><select id="set-log-level" class="sel w100"><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option><option value="silent">Silent</option></select></div>
-        <label class="chk"><input id="set-allow-lan" type="checkbox"><span>Allow LAN Clients</span></label>
-        <label class="chk"><input id="set-cn-bypass" type="checkbox"><span>CN Direct Bypass</span></label>
-        <label class="chk"><input id="set-adblock" type="checkbox"><span>AdBlock Rules</span></label>
-        <label class="chk"><input id="set-unified-delay" type="checkbox"><span>Unified Delay Measurement</span></label>
-        <label class="chk"><input id="set-tcp-concurrent" type="checkbox"><span>TCP Concurrent Dial</span></label>
-        <div class="mt10"><button type="button" id="btn-save-core" class="btn pri">Save Core Settings</button></div>
+        <div class="row">
+          <div><h2>Traffic Speed</h2><div class="sub">Real-time throughput across active flows</div></div>
+          <div class="srow">
+            <span class="pill ac">↑ Upload</span>
+            <span class="pill ok">↓ Download</span>
+            <span id="chart-peak" class="pill">Peak: 0 B/s</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="speed-chart" class="chart-svg" viewBox="0 0 600 130" preserveAspectRatio="none">
+            <line x1="0" y1="32" x2="600" y2="32" stroke="currentColor" stroke-opacity=".08" stroke-dasharray="4 4"/>
+            <line x1="0" y1="65" x2="600" y2="65" stroke="currentColor" stroke-opacity=".08" stroke-dasharray="4 4"/>
+            <line x1="0" y1="98" x2="600" y2="98" stroke="currentColor" stroke-opacity=".08" stroke-dasharray="4 4"/>
+            <path id="ch-dn-area" fill="#22c55e" fill-opacity=".14" d=""/>
+            <path id="ch-up-area" fill="#5b8cff" fill-opacity=".14" d=""/>
+            <path id="ch-dn-line" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linejoin="round" d=""/>
+            <path id="ch-up-line" fill="none" stroke="#5b8cff" stroke-width="2.2" stroke-linejoin="round" d=""/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div><h2 id="ov-title">VPN Gateway</h2><div id="ov-sub" class="sub">Loading gateway status...</div></div>
+          <div class="srow">
+            <button type="button" id="btn-toggle" class="btn pri">Start VPN</button>
+            <button type="button" id="btn-rollback" class="btn">Rollback LKG</button>
+          </div>
+        </div>
+        <div class="row mt12">
+          <div class="srow"><span class="k">Route</span><div class="seg" id="route-seg"><button type="button" data-route="rule">Rule</button><button type="button" data-route="global">Global</button><button type="button" data-route="direct">Direct</button></div></div>
+          <div class="srow"><span class="k">Mode</span><div class="seg" id="gw-seg"><button type="button" data-gw="off">Off</button><button type="button" data-gw="proxy">Proxy</button><button type="button" data-gw="tun">TUN</button><button type="button" data-gw="router_mix">Router Mix</button></div></div>
+          <div class="srow">
+            <button type="button" id="btn-sys-proxy" class="swbtn" style="display:none"><span class="swtrk"></span><span>System Proxy</span></button>
+            <button type="button" id="btn-allow-lan" class="swbtn" style="display:none"><span class="swtrk"></span><span>Allow LAN</span></button>
+            <button type="button" id="btn-cn" class="swbtn"><span class="swtrk"></span><span>CN Bypass</span></button>
+            <button type="button" id="btn-ad" class="swbtn"><span class="swtrk"></span><span>AdBlock</span></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card"><div class="k">Active Subscription &amp; Quota</div><div id="m-sub" class="v" style="font-size:16px">—</div><div id="m-quota" class="sub">—</div><div class="track"><div id="m-quota-bar" class="fill" style="width:0%"></div></div></div>
+        <div class="card"><div id="m-fw-k" class="k">Firewall &amp; Listener Health</div><div id="m-fw-backend" class="v" style="font-size:16px">—</div><div id="m-health-pills" class="srow mt8"></div><div id="m-urls" class="sub">—</div></div>
+      </div>
+
+      <div id="ov-err-card" class="card" style="display:none;border-color:var(--rd)"><div class="k" style="color:var(--rd)">Last Notice / Error</div><div id="ov-err" class="mono mt8"></div></div>
+    </section>
+
+    <section id="tab-proxies" class="panel">
+      <div id="proxy-direct-notice" class="binfo" style="display:none">Direct mode is active — traffic bypasses proxy groups. Switch Route to Rule or Global on Overview to steer through proxies.</div>
+      <div class="card">
+        <div class="row">
+          <input id="group-filter" class="inp" type="search" placeholder="Search proxy groups or nodes..." style="flex:1;min-width:170px">
+          <div class="srow">
+            <span id="groups-prov" class="pill" style="display:none"></span>
+            <button type="button" id="btn-sort-rtt" class="btn sm" title="Sort nodes by measured latency">Sort: Default</button>
+            <button type="button" id="btn-expand-all" class="btn sm">Expand</button>
+            <button type="button" id="btn-collapse-all" class="btn sm">Collapse</button>
+            <button type="button" id="btn-probe-main" class="btn sm pri">⚡ Test All</button>
+          </div>
+        </div>
+      </div>
+      <div id="groups-container"></div>
+    </section>
+
+    <section id="tab-profiles" class="panel">
+      <div class="card">
+        <div class="row">
+          <div><h2>Profiles &amp; Subscriptions</h2><div id="sub-summary" class="sub">Assigned MeshHarbor VPN, external URLs, and local YAML profiles</div></div>
+          <div class="srow">
+            <button type="button" id="btn-global-overrides" class="btn sm">Global Overrides</button>
+            <button type="button" id="btn-import-local-yaml" class="btn sm">Import Local YAML</button>
+            <button type="button" id="btn-sub-sync-all" class="btn pri sm">Sync All</button>
+          </div>
+        </div>
+        <div id="sub-list" class="mt12"></div>
       </div>
       <div class="card">
-        <h2>DNS Configuration</h2>
-        <div class="fld"><label for="set-dns-mode">DNS Mode</label><select id="set-dns-mode" class="sel w100"><option value="fake-ip">fake-ip (Fastest · Recommended)</option><option value="redir-host">redir-host (Real IP Mapping)</option></select></div>
-        <div class="fld"><label for="set-dns-ns">Custom Nameservers (line/comma; blank = inherit default)</label><textarea id="set-dns-ns" class="ta" rows="3" placeholder="223.5.5.5, 119.29.29.29, tls://dns.alidns.com"></textarea></div>
-        <div class="fld"><label for="set-dns-fb-mode">Fallback DNS Mode</label><select id="set-dns-fb-mode" class="sel w100"><option value="inherit">Inherit Default (Auto via Proxy)</option><option value="custom">Custom Servers</option><option value="disabled">Disabled</option></select></div>
-        <div class="fld"><label for="set-dns-fb">Fallback Nameservers (line/comma)</label><textarea id="set-dns-fb" class="ta" rows="2" placeholder="Default proxy-routed fallback" disabled></textarea></div>
-        <div class="fld"><label for="set-dns-filter">Fake-IP Filter Patterns (line/comma; blank = inherit default)</label><textarea id="set-dns-filter" class="ta" rows="3" placeholder="*.lan, +.local, +.ntp.org"></textarea></div>
-        <div class="mt10"><button type="button" id="btn-save-dns" class="btn pri">Save DNS (60s Rollback Guard)</button></div>
+        <h3>Add External Subscription URL</h3>
+        <form id="form-add-sub" class="frow">
+          <input id="sub-name" class="inp" type="text" placeholder="Profile name" required maxlength="128">
+          <input id="sub-url" class="inp" type="url" placeholder="Subscription URL (Clash / Mihomo YAML)" required maxlength="2048" style="flex:2">
+          <input id="sub-interval" class="inp" type="number" min="1" max="168" value="12" style="max-width:90px" title="Auto-refresh interval (hours)">
+          <button type="submit" class="btn pri">Add</button>
+        </form>
       </div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="row"><div><h2>Router Firewall &amp; LAN Device Control</h2><div class="sub">Dual fw4 nftables / fw3 iptables LAN policy with 60s auto-rollback protection</div></div><span id="set-fw-pill" class="pill">Backend: —</span></div>
-      <div class="grid2 mt10" style="margin-bottom:0">
-        <div>
-          <div class="fld"><label for="set-lan-ifaces">LAN Interfaces (blank = auto br-lan; e.g. br-lan)</label><input id="set-lan-ifaces" class="inp mono w100" type="text" placeholder="br-lan, eth1"></div>
-          <div class="fld"><label for="set-dev-policy">LAN Client Policy</label><select id="set-dev-policy" class="sel w100"><option value="all">All LAN Clients</option><option value="bypass">Bypass List (Exclude MACs / CIDRs)</option><option value="proxy_only">Proxy Only (Allowlist; empty proxies zero clients)</option></select></div>
-          <label class="chk"><input id="set-dns-hijack" type="checkbox"><span>DNS Port-53 Hijack (Intercept LAN &amp; Router-IP :53)</span></label>
+    <section id="tab-connections" class="panel">
+      <div class="card">
+        <div class="row">
+          <div class="srow">
+            <div class="seg" id="conn-view-seg"><button type="button" data-cview="active" class="active">Active</button><button type="button" data-cview="closed">Closed</button></div>
+            <span id="conn-count" class="pill">0 live</span>
+            <span id="conn-trunc-pill" class="pill warn" style="display:none"></span>
+          </div>
+          <div class="srow" style="flex:1;justify-content:flex-end">
+            <input id="conn-filter" class="inp" type="search" placeholder="Filter host, sniff, IP, rule, chain..." style="flex:1;max-width:260px;min-width:130px">
+            <select id="conn-sort" class="sel" title="Sort connections"><option value="default">Sort: Recent</option><option value="dl">Sort: Download</option><option value="ul">Sort: Upload</option><option value="host">Sort: Host</option></select>
+            <button type="button" id="btn-conn-pause" class="btn sm">Pause</button>
+            <button type="button" id="btn-close-all-conns" class="btn dan sm">Close All</button>
+          </div>
         </div>
-        <div>
-          <div class="fld"><label for="set-dev-macs">Device MAC Addresses (aa:bb:cc:dd:ee:ff)</label><textarea id="set-dev-macs" class="ta" rows="2" placeholder="aa:bb:cc:dd:ee:ff"></textarea></div>
-          <div class="fld"><label for="set-dev-cidrs">Device IP / CIDRs (line/comma)</label><textarea id="set-dev-cidrs" class="ta" rows="2" placeholder="192.168.1.50, 192.168.1.64/26"></textarea></div>
-        </div>
+        <div class="twrap mt10"><table><thead><tr><th>Net</th><th>Host</th><th>Rule</th><th>Chain</th><th>Traffic</th><th></th></tr></thead><tbody id="conn-tbody"></tbody></table></div>
       </div>
-      <div class="row mt8"><div class="sub">Armed with 60s rollback watchdog to protect router reachability.</div><button type="button" id="btn-save-router" class="btn pri">Apply Firewall Policy (60s Rollback Guard)</button></div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="row">
-        <div><h2>Core Maintenance</h2><div class="sub">Runtime actions without modifying saved preferences</div></div>
-        <div class="srow">
-          <button type="button" id="btn-flush-fakeip" class="btn">Flush Fake-IP</button>
-          <button type="button" id="btn-update-geodata" class="btn">Update GeoIP &amp; GeoSite</button>
-          <button type="button" id="btn-restart-core" class="btn dan">Restart Core</button>
+    <section id="tab-rules" class="panel">
+      <div class="card">
+        <h2>Custom Routing Rules</h2><div id="rules-meta" class="sub">Evaluated ahead of template rules</div>
+        <form id="form-add-rule" class="frow"><input id="rule-input" class="inp mono" type="text" placeholder="DOMAIN-SUFFIX,example.com,DIRECT" required maxlength="256"><button type="submit" class="btn pri">Add Rule</button></form>
+        <div id="custom-rules-list" class="mt10"></div>
+      </div>
+      <div class="card">
+        <div class="row"><div><h3>Rule Providers</h3><div id="rp-meta" class="sub">Rule sets loaded by core</div></div><button type="button" id="btn-rp-refresh-all" class="btn pri sm">Update All</button></div>
+        <div class="twrap mt10"><table><thead><tr><th>Name</th><th>Behavior</th><th>Format</th><th>Vehicle</th><th>Rules</th><th>Updated</th><th></th></tr></thead><tbody id="rp-tbody"></tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="row"><h3>Active Compiled Rules</h3><input id="active-rule-filter" class="inp" type="search" placeholder="Search active rules..." style="max-width:250px"></div>
+        <div id="active-rules-list" class="mt8" style="max-height:360px;overflow:auto"></div>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="panel">
+      <div class="card">
+        <div class="row">
+          <div class="srow">
+            <select id="log-level" class="sel" title="Minimum log level"><option value="all">All Levels</option><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warn</option><option value="error">Error</option></select>
+            <span id="log-conn-pill" class="pill">Idle</span>
+          </div>
+          <div class="srow" style="flex:1;justify-content:flex-end">
+            <input id="log-filter" class="inp" type="search" placeholder="Search logs..." style="flex:1;max-width:270px;min-width:130px">
+            <button type="button" id="btn-log-pause" class="btn sm">Pause</button>
+            <button type="button" id="btn-log-copy" class="btn sm">Copy</button>
+            <button type="button" id="btn-log-clear" class="btn dan sm">Clear</button>
+          </div>
+        </div>
+        <div id="log-dropped-note" class="sub" style="color:var(--or);display:none"></div>
+        <div id="log-box" class="lbox mt10"></div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="panel">
+      <div class="grid2">
+        <div class="card">
+          <div class="row"><h2>Core &amp; Proxy</h2><button type="button" id="btn-settings-reset" class="btn sm">Reload</button></div>
+          <div class="fld mt8"><label for="set-port">Mixed Port</label><input id="set-port" class="inp w100" type="number" min="1024" max="65535" value="7890"></div>
+          <div class="fld"><label for="set-ipv6">IPv6 Policy</label><select id="set-ipv6" class="sel w100"><option value="disable">Disable</option><option value="prefer_ipv4">Prefer IPv4</option><option value="dual_stack">Dual Stack</option></select></div>
+          <div class="fld"><label for="set-log-level">Core Log Level</label><select id="set-log-level" class="sel w100"><option value="debug">Debug</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option><option value="silent">Silent</option></select></div>
+          <label class="chk" id="wrap-set-sys-proxy" style="display:none"><input id="set-sys-proxy" type="checkbox"><span>OS System Proxy</span></label>
+          <label class="chk"><input id="set-allow-lan" type="checkbox"><span>Allow LAN Clients</span></label>
+          <label class="chk"><input id="set-cn-bypass" type="checkbox"><span>CN Direct Bypass</span></label>
+          <label class="chk"><input id="set-adblock" type="checkbox"><span>AdBlock Rules</span></label>
+          <label class="chk"><input id="set-unified-delay" type="checkbox"><span>Unified Delay Measurement</span></label>
+          <label class="chk"><input id="set-tcp-concurrent" type="checkbox"><span>TCP Concurrent Dial</span></label>
+          <div class="mt10"><button type="button" id="btn-save-core" class="btn pri">Save Core Settings</button></div>
+        </div>
+        <div class="card">
+          <h2>DNS Configuration</h2>
+          <div class="fld mt8"><label for="set-dns-mode">DNS Mode</label><select id="set-dns-mode" class="sel w100"><option value="fake-ip">fake-ip (Fastest · Recommended)</option><option value="redir-host">redir-host (Real IP Mapping)</option></select></div>
+          <div class="fld"><label for="set-dns-ns">Custom Nameservers (line/comma; blank = inherit)</label><textarea id="set-dns-ns" class="ta" rows="3" placeholder="223.5.5.5, 119.29.29.29, tls://dns.alidns.com"></textarea></div>
+          <div class="fld"><label for="set-dns-fb-mode">Fallback DNS Mode</label><select id="set-dns-fb-mode" class="sel w100"><option value="inherit">Inherit Default (Auto via Proxy)</option><option value="custom">Custom Servers</option><option value="disabled">Disabled</option></select></div>
+          <div class="fld"><label for="set-dns-fb">Fallback Nameservers (line/comma)</label><textarea id="set-dns-fb" class="ta" rows="2" placeholder="Default proxy-routed fallback" disabled></textarea></div>
+          <div class="fld"><label for="set-dns-filter">Fake-IP Filter Patterns (line/comma; blank = inherit)</label><textarea id="set-dns-filter" class="ta" rows="3" placeholder="*.lan, +.local, +.ntp.org"></textarea></div>
+          <div class="mt10"><button type="button" id="btn-save-dns" class="btn pri">Save DNS Settings</button></div>
         </div>
       </div>
-      <div id="maint-result" class="sub mt8"></div>
-    </div>
-  </section>
-</main>
+
+      <div id="router-fw-card" class="card">
+        <div class="row"><div><h2>Router Firewall &amp; LAN Device Control</h2><div class="sub">Dual fw4 nftables / fw3 iptables LAN policy with 60s auto-rollback protection</div></div><span id="set-fw-pill" class="pill">Backend: —</span></div>
+        <div class="grid2 mt10" style="margin-bottom:0">
+          <div>
+            <div class="fld"><label for="set-lan-ifaces">LAN Interfaces (blank = auto br-lan)</label><input id="set-lan-ifaces" class="inp mono w100" type="text" placeholder="br-lan, eth1"></div>
+            <div class="fld"><label for="set-dev-policy">LAN Client Policy</label><select id="set-dev-policy" class="sel w100"><option value="all">All LAN Clients</option><option value="bypass">Bypass List (Exclude MACs / CIDRs)</option><option value="proxy_only">Proxy Only (Allowlist; empty proxies zero clients)</option></select></div>
+            <label class="chk"><input id="set-dns-hijack" type="checkbox"><span>DNS Port-53 Hijack (Intercept LAN &amp; Router-IP :53)</span></label>
+          </div>
+          <div>
+            <div class="fld"><label for="set-dev-macs">Device MAC Addresses (aa:bb:cc:dd:ee:ff)</label><textarea id="set-dev-macs" class="ta" rows="2" placeholder="aa:bb:cc:dd:ee:ff"></textarea></div>
+            <div class="fld"><label for="set-dev-cidrs">Device IP / CIDRs (line/comma)</label><textarea id="set-dev-cidrs" class="ta" rows="2" placeholder="192.168.1.50, 192.168.1.64/26"></textarea></div>
+          </div>
+        </div>
+        <div class="row mt8"><div class="sub">Armed with 60s rollback watchdog to protect router reachability.</div><button type="button" id="btn-save-router" class="btn pri">Apply Firewall Policy (60s Rollback Guard)</button></div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div><h2>Core Maintenance</h2><div class="sub">Runtime actions without modifying saved preferences</div></div>
+          <div class="srow">
+            <span id="set-core-pill" class="pill">Core: —</span>
+            <button type="button" id="btn-sync-core" class="btn">Sync Mihomo Core</button>
+            <button type="button" id="btn-flush-fakeip" class="btn">Flush Fake-IP</button>
+            <button type="button" id="btn-update-geodata" class="btn">Update GeoIP &amp; GeoSite</button>
+            <button type="button" id="btn-restart-core" class="btn dan">Restart Core</button>
+          </div>
+        </div>
+        <div id="maint-result" class="sub mt8"></div>
+      </div>
+    </section>
+  </main>
+</div>
 
 <div id="auth-modal" class="mbg" role="dialog" aria-modal="true">
   <div class="mdl">
@@ -336,24 +473,46 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
 <script>
 (() => {
   'use strict';
+  const API_BASE = (typeof window.__MH_VPN_API_BASE__ === 'string' ? window.__MH_VPN_API_BASE__ : '').replace(/\/+$/, '');
+  const CENTRAL_AUTH = window.__MH_VPN_CENTRAL_AUTH__ === true;
   const $ = (id) => document.getElementById(id);
-  const on = (id, ev, fn) => $(id).addEventListener(ev, fn);
+  const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
   const btn = (cls, text, data) => { const b = el('button', cls, text); b.type = 'button'; if (data) for (const [k, v] of Object.entries(data)) b.dataset[k] = v; return b; };
   const clr = (n) => { while (n.firstChild) n.removeChild(n.firstChild); };
   const add = (p, ...cs) => { for (const c of cs) if (c) p.appendChild(c); return p; };
 
   const S = {
-    tab: 'overview', status: null, subs: null, groups: [], gMeta: {},
-    conns: [], closed: [], cView: 'active', cPaused: false,
+    tab: 'overview', status: null, subs: null, groups: [], gMeta: {}, nodeTypes: new Map(), sortRtt: false,
+    conns: [], closed: [], cView: 'active', cPaused: false, cSort: 'default',
     cPrev: null, cPrevGen: 0, cPrevTrunc: false,
     cMeta: { truncated: false, total_active: 0, runtime_generation: 0 },
     selConn: null, cRules: [], aRules: [], rProvs: [],
     logs: [], logSeq: 0, logGen: 0, logDropped: 0, logPaused: false,
     dnsBase: { ns: null, fb: null, flt: null },
+    caps: { host_os: 'linux', is_router: false, supports_router_mix: true, supports_system_proxy: false, supports_tun: true },
+    histUp: new Array(36).fill(0), histDn: new Array(36).fill(0),
     collapsed: new Set(), delays: new Map(), authReq: false, dirty: false,
     pendingId: null, rbExp: null, ed: { pid: null, ro: true }
   };
+
+  function applyTheme(t) {
+    const mode = t === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', mode);
+    const lbl = mode === 'dark' ? 'Light' : 'Dark';
+    $('btn-theme').textContent = lbl;
+    $('m-theme').textContent = lbl;
+    try { localStorage.setItem('mh_vpn_theme', mode); } catch (_) {}
+  }
+  (() => {
+    let saved = null;
+    try { saved = localStorage.getItem('mh_vpn_theme'); } catch (_) {}
+    if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) saved = 'light';
+    applyTheme(saved || 'dark');
+  })();
+  const toggleTheme = () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  on('btn-theme', 'click', toggleTheme);
+  on('m-theme', 'click', toggleTheme);
 
   let tmr = null;
   const toast = (m) => { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(tmr); tmr = setTimeout(() => t.classList.remove('show'), 2900); };
@@ -361,7 +520,24 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   const fmtExp = (s) => { const n = Number(s || 0); if (n <= 0) return 'never'; try { return new Date(n * 1000).toISOString().slice(0, 10) + ' UTC'; } catch (_) { return String(n); } };
   const fmtTs = (ms) => { const n = Number(ms || 0); if (!n) return '--:--:--'; try { return new Date(n).toISOString().slice(11, 23); } catch (_) { return String(ms); } };
   const splitL = (raw) => String(raw || '').split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean);
-  const rttCls = (ms) => ms == null ? 'none' : ms < 0 ? 'slow' : ms < 120 ? 'fast' : ms < 300 ? 'mid' : 'slow';
+  const rttCls = (ms) => ms == null ? 'none' : ms < 0 ? 'tout' : ms < 120 ? 'fast' : ms < 300 ? 'mid' : 'slow';
+  const fmtKind = (k) => {
+    const lo = String(k || '').toLowerCase();
+    if (!lo) return '';
+    if (lo === 'select' || lo === 'selector') return 'Selector';
+    if (lo === 'url-test' || lo === 'urltest') return 'URLTest';
+    if (lo === 'fallback') return 'Fallback';
+    if (lo === 'load-balance' || lo === 'loadbalance') return 'LoadBal';
+    if (lo.includes('shadowsocks') || lo === 'ss' || lo === 'ss2022') return 'SS';
+    if (lo.includes('vless')) return 'VLESS';
+    if (lo.includes('vmess')) return 'VMess';
+    if (lo.includes('hysteria')) return 'Hysteria2';
+    if (lo.includes('trojan')) return 'Trojan';
+    if (lo.includes('wireguard') || lo === 'wg') return 'WG';
+    if (lo === 'direct') return 'Direct';
+    if (lo.startsWith('reject')) return 'Reject';
+    return String(k).slice(0, 12);
+  };
 
   async function copyTxt(txt, lbl) {
     try {
@@ -373,13 +549,41 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
 
   async function api(method, path, body) {
     const o = { method, credentials: 'same-origin', headers: {} };
+    if (method !== 'GET') o.headers['X-Requested-With'] = 'MeshHarborVpnPanel';
     if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
-    const res = await fetch(path, o);
+    const url = path.startsWith('/') ? (API_BASE + path) : path;
+    const res = await fetch(url, o);
     let data = null;
     try { data = await res.json(); } catch (_) {}
-    if (res.status === 401) { $('auth-modal').classList.add('show'); $('auth-secret').focus(); throw new Error((data && data.error) || 'Authentication required'); }
+    if (res.status === 401) {
+      if (!CENTRAL_AUTH) { $('auth-modal').classList.add('show'); $('auth-secret').focus(); }
+      throw new Error((data && data.error) || 'Authentication required');
+    }
     if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
     return data;
+  }
+
+  function renderSpeedChart() {
+    const n = S.histUp.length;
+    const peak = Math.max(1024, ...S.histUp, ...S.histDn);
+    $('chart-peak').textContent = 'Peak: ' + fmtB(peak) + '/s';
+    const build = (arr) => {
+      const pts = [];
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 600;
+        const y = 124 - (Math.min(arr[i], peak) / peak) * 112;
+        pts.push([x.toFixed(1), y.toFixed(1)]);
+      }
+      let line = 'M' + pts[0][0] + ',' + pts[0][1];
+      for (let i = 1; i < pts.length; i++) line += ' L' + pts[i][0] + ',' + pts[i][1];
+      const area = line + ' L600,130 L0,130 Z';
+      return { line, area };
+    };
+    const up = build(S.histUp), dn = build(S.histDn);
+    $('ch-up-line').setAttribute('d', up.line);
+    $('ch-up-area').setAttribute('d', up.area);
+    $('ch-dn-line').setAttribute('d', dn.line);
+    $('ch-dn-area').setAttribute('d', dn.area);
   }
 
   function updateBanner() {
@@ -407,28 +611,85 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   function renderOverview(d) {
     const st = d.status || {};
     S.status = st;
-    S.authReq = Boolean(d.auth_required);
+    S.authReq = !CENTRAL_AUTH && Boolean(d.auth_required);
     $('btn-logout').style.display = S.authReq ? '' : 'none';
+    $('m-logout').style.display = S.authReq ? '' : 'none';
+    if (CENTRAL_AUTH) $('auth-modal').classList.remove('show');
+
+    const rmCap = d.supports_router_mix !== undefined
+      ? Boolean(d.supports_router_mix)
+      : (Boolean(st.firewall_backend && st.firewall_backend !== 'none') || st.gateway_mode === 'router_mix');
+    S.caps = {
+      host_os: d.host_os || 'linux',
+      is_router: Boolean(d.is_router),
+      supports_router_mix: rmCap,
+      supports_system_proxy: Boolean(d.supports_system_proxy),
+      supports_tun: d.supports_tun !== false
+    };
     syncRb(st);
 
-    $('hdr-dot').className = 'dot ' + (st.running ? 'on' : '');
-    const hc = $('hdr-central');
-    hc.textContent = d.central_server_online ? 'Central Online' : 'Offline · Local Mode';
-    hc.className = 'pill ' + (d.central_server_online ? 'ok' : 'warn');
+    const dotCls = 'dot ' + (st.running ? 'on' : '');
+    $('hdr-dot').className = dotCls;
+    $('m-dot').className = dotCls;
+    const cLbl = CENTRAL_AUTH ? 'Remote' : (d.central_server_online ? 'Central' : 'Local');
+    const cCls = 'pill ' + ((CENTRAL_AUTH || d.central_server_online) ? 'ok' : 'warn');
+    $('hdr-central').textContent = cLbl; $('hdr-central').className = cCls;
+    $('m-central').textContent = cLbl; $('m-central').className = cCls;
 
-    $('ov-title').textContent = st.running ? 'VPN Running' : 'VPN Stopped';
-    $('ov-sub').textContent = 'Gateway: ' + (st.gateway_mode || 'off') + ' · Route: ' + (st.route_mode || 'rule') + ' · Template: ' + (st.template_preset || 'xboard') + ' · Rev ' + (st.applied_rev || 0);
+    const coreOk = Boolean(st.core_installed);
+    const cb = $('hdr-core-badge');
+    cb.textContent = coreOk ? 'Mihomo' : 'Core Missing';
+    cb.className = 'pill ' + (coreOk ? 'ac' : 'warn');
+
+    const upBps = Number(st.tx_bps || 0), dnBps = Number(st.rx_bps || 0);
+    $('rail-up').textContent = fmtB(upBps) + '/s';
+    $('rail-dn').textContent = fmtB(dnBps) + '/s';
+    $('m-up-spd').textContent = fmtB(upBps) + '/s';
+    $('m-dn-spd').textContent = fmtB(dnBps) + '/s';
+    $('m-tot-up').textContent = fmtB(st.bytes_tx);
+    $('m-tot-dn').textContent = fmtB(st.bytes_rx);
+    const tcpN = Number(st.active_flows_tcp || 0), udpN = Number(st.active_flows_udp || 0);
+    $('m-conns').textContent = String(tcpN + udpN);
+    $('m-conns-sub').textContent = tcpN + ' TCP · ' + udpN + ' UDP';
+
+    S.histUp.push(upBps); S.histUp.shift();
+    S.histDn.push(dnBps); S.histDn.shift();
+    renderSpeedChart();
+
+    $('ov-title').textContent = st.running ? 'VPN Active' : 'VPN Stopped';
+    $('ov-sub').textContent = 'Mode: ' + (st.gateway_mode || 'off') + ' · Route: ' + (st.route_mode || 'rule') + ' · Template: ' + (st.template_preset || 'xboard') + ' · Rev ' + (st.applied_rev || 0);
     const tg = $('btn-toggle');
     tg.textContent = st.running ? 'Stop VPN' : 'Start VPN';
     tg.className = st.running ? 'btn dan' : 'btn pri';
+    $('btn-rollback').style.display = (S.caps.supports_router_mix || S.pendingId != null) ? '' : 'none';
 
+    const activeGw = st.running ? (st.gateway_mode || 'off') : 'off';
     document.querySelectorAll('#route-seg button').forEach((b) => b.classList.toggle('active', b.dataset.route === (st.route_mode || 'rule')));
-    document.querySelectorAll('#gw-seg button').forEach((b) => b.classList.toggle('active', b.dataset.gw === (st.gateway_mode || 'off')));
-    $('btn-cn').textContent = 'CN Bypass: ' + (st.cn_bypass ? 'On' : 'Off');
-    $('btn-ad').textContent = 'AdBlock: ' + (st.adblock_enabled ? 'On' : 'Off');
+    document.querySelectorAll('#gw-seg button').forEach((b) => {
+      if (b.dataset.gw === 'router_mix') b.style.display = S.caps.supports_router_mix ? '' : 'none';
+      if (b.dataset.gw === 'tun') b.style.display = S.caps.supports_tun ? '' : 'none';
+      b.classList.toggle('active', b.dataset.gw === activeGw);
+    });
+    const isDesktop = !S.caps.supports_router_mix && S.caps.supports_system_proxy;
+    const isHeadless = !S.caps.supports_router_mix && !S.caps.supports_system_proxy;
+    $('btn-sys-proxy').style.display = isDesktop ? '' : 'none';
+    $('btn-sys-proxy').classList.toggle('on', Boolean(st.system_proxy_enabled));
+    $('btn-allow-lan').style.display = isHeadless ? '' : 'none';
+    $('btn-allow-lan').classList.toggle('on', Boolean(st.allow_lan));
+    $('btn-cn').classList.toggle('on', Boolean(st.cn_bypass));
+    $('btn-ad').classList.toggle('on', Boolean(st.adblock_enabled));
 
     $('m-core').textContent = st.core_version || st.core_engine || 'Mihomo';
-    $('m-tls').textContent = 'Smart TLS-Fallback (🐟 漏网之鱼): ' + (st.tls_fallback_enabled ? 'Active' : 'Off');
+    const cp = $('m-core-pill');
+    cp.textContent = coreOk ? 'Installed' : 'Missing';
+    cp.className = 'pill ' + (coreOk ? 'ok' : 'warn');
+    $('m-core-act').style.display = coreOk ? 'none' : '';
+    const scp = $('set-core-pill');
+    scp.textContent = 'Core: ' + (coreOk ? 'Installed' : 'Missing');
+    scp.className = 'pill ' + (coreOk ? 'ok' : 'warn');
+    $('btn-sync-core').className = coreOk ? 'btn' : 'btn pri';
+    $('m-tls').textContent = 'TLS-Fallback (🐟 漏网之鱼): ' + (st.tls_fallback_enabled ? 'Active' : 'Off');
+
     $('m-sub').textContent = (st.active_profile_name || 'MeshHarbor VPN') + ' (' + (st.active_subscription_id || 'auto') + ')';
     const ui = st.subscription_userinfo;
     if (ui) {
@@ -439,18 +700,38 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
       $('m-quota').textContent = (st.subscription_node_count || 0) + ' nodes · rev ' + (st.subscription_revision || 0);
       $('m-quota-bar').style.width = '0%';
     }
-    $('m-speed').textContent = '↑' + fmtB(st.tx_bps) + '/s · ↓' + fmtB(st.rx_bps) + '/s';
-    $('m-traffic').textContent = 'Total: ↑' + fmtB(st.bytes_tx) + ' / ↓' + fmtB(st.bytes_rx) + ' · ' + ((st.active_flows_tcp || 0) + (st.active_flows_udp || 0)) + ' flows';
 
-    $('m-fw-backend').textContent = (st.firewall_backend || 'none') + (st.listen_addr ? ' · ' + st.listen_addr : '');
     const hp = $('m-health-pills');
     clr(hp);
-    add(hp,
-      healthPill('TCP', st.running ? true : null),
-      healthPill('UDP', st.udp_tproxy_healthy ?? null),
-      healthPill('DNS', st.dns_listener_healthy ?? null),
-      el('span', 'pill ac', 'Policy: ' + (st.router_device_policy || 'all'))
-    );
+    if (S.caps.supports_router_mix) {
+      $('m-fw-k').textContent = 'Firewall & Listener Health';
+      $('m-fw-backend').textContent = (st.firewall_backend || 'none') + (st.listen_addr ? ' · ' + st.listen_addr : '');
+      add(hp,
+        healthPill('TCP', st.running ? true : null),
+        healthPill('UDP', st.udp_tproxy_healthy ?? null),
+        healthPill('DNS', st.dns_listener_healthy ?? null),
+        el('span', 'pill ac', 'Policy: ' + (st.router_device_policy || 'all'))
+      );
+    } else if (isDesktop) {
+      $('m-fw-k').textContent = 'System Proxy & Listener';
+      $('m-fw-backend').textContent = st.listen_addr || 'Stopped';
+      add(hp,
+        healthPill('Proxy', st.running ? true : null),
+        el('span', 'pill ' + (st.system_proxy_enabled ? 'ok' : ''), 'System Proxy: ' + (st.system_proxy_enabled ? 'On' : 'Off')),
+        el('span', 'pill ac', S.caps.host_os)
+      );
+    } else {
+      $('m-fw-k').textContent = 'Listener & LAN Access';
+      $('m-fw-backend').textContent = st.listen_addr || 'Stopped';
+      add(hp,
+        healthPill('Proxy', st.running ? true : null),
+        el('span', 'pill ' + (st.allow_lan ? 'ok' : ''), 'Allow LAN: ' + (st.allow_lan ? 'On' : 'Off')),
+        el('span', 'pill ac', S.caps.host_os)
+      );
+    }
+    $('router-fw-card').style.display = S.caps.supports_router_mix ? '' : 'none';
+    $('wrap-set-sys-proxy').style.display = S.caps.supports_system_proxy ? '' : 'none';
+    $('btn-save-dns').textContent = S.caps.supports_router_mix ? 'Save DNS (60s Rollback Guard)' : 'Save DNS Settings';
     $('m-urls').textContent = (d.lan_urls && d.lan_urls.length) ? d.lan_urls.join(' · ') : (st.web_ui_listen || 'Local');
 
     const err = st.apply_error || st.subscription_last_error || st.last_error || '';
@@ -464,6 +745,16 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     if (m === 'rule') return S.groups.filter((g) => String(g.name || '').toUpperCase() !== 'GLOBAL');
     if (m === 'global') return S.groups.filter((g) => String(g.name || '').toUpperCase() === 'GLOBAL').concat(S.groups.filter((g) => String(g.name || '').toUpperCase() !== 'GLOBAL'));
     return S.groups;
+  }
+
+  function inferNodeProto(name, memberObj) {
+    if (memberObj && (memberObj.protocol || memberObj.type)) return fmtKind(memberObj.protocol || memberObj.type);
+    if (S.nodeTypes.has(name)) return S.nodeTypes.get(name);
+    const u = String(name || '').toUpperCase();
+    if (u === 'DIRECT') return 'Direct';
+    if (u.startsWith('REJECT')) return 'Reject';
+    if (u === 'PASS') return 'Pass';
+    return 'Node';
   }
 
   function renderGroups() {
@@ -485,14 +776,33 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     for (const g of orderedGroups()) {
       const mems = Array.isArray(g.members) ? g.members : [];
       const gOk = !q || g.name.toLowerCase().includes(q);
-      const list = gOk ? mems : mems.filter((m) => ((m && m.name) || String(m)).toLowerCase().includes(q));
+      let list = gOk ? mems.slice() : mems.filter((m) => ((m && m.name) || String(m)).toLowerCase().includes(q));
       if (!gOk && !list.length) continue;
       shown++;
 
+      if (S.sortRtt) {
+        const score = (m) => {
+          const mn = typeof m === 'string' ? m : (m.name || '');
+          const r = S.delays.has(mn) ? S.delays.get(mn) : (m && m.rtt_ms);
+          return (r == null || r < 0) ? 999999 : r;
+        };
+        list.sort((a, b) => score(a) - score(b));
+      }
+
       const card = el('div', 'gcard' + (S.collapsed.has(g.name) ? ' collapsed' : ''));
       const head = btn('ghead', null, { action: 'toggle-group', group: g.name });
-      const left = add(el('div', 'gtitle'), el('span', '', g.name), el('span', 'pill', g.type || g.kind || 'select'), g.selected ? el('span', 'pill ac', g.selected) : null);
-      const right = add(el('div', 'srow'), el('span', 'sub', list.length + ' nodes'), btn('btn sm', 'Probe', { action: 'probe-group', group: g.name }));
+      const left = add(
+        el('div', 'gtitle'),
+        el('span', 'gchev', '▾'),
+        el('span', '', g.name),
+        el('span', 'pill', fmtKind(g.type || g.kind || 'select') || 'Selector'),
+        g.selected ? el('span', 'pill ac', g.selected) : null
+      );
+      const right = add(
+        el('div', 'srow'),
+        el('span', 'sub', list.length + ' nodes'),
+        btn('btn sm', '⚡ Probe', { action: 'probe-group', group: g.name })
+      );
       add(head, left, right);
 
       const body = el('div', 'gbody');
@@ -502,9 +812,10 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
         const tile = el('div', 'ntile' + (g.selected === mn ? ' selected' : ''));
         tile.setAttribute('role', 'button'); tile.tabIndex = 0; tile.title = mn;
         tile.dataset.action = 'select-node'; tile.dataset.group = g.name; tile.dataset.member = mn;
-        const rb = btn('rttb ' + rttCls(rtt), rtt == null ? 'Test' : (rtt === -1 ? 'timeout' : rtt + 'ms'), { action: 'probe-node', group: g.name, proxy: mn });
+        const ptag = el('span', 'ptag', inferNodeProto(mn, typeof m === 'object' ? m : null));
+        const rb = btn('rttb ' + rttCls(rtt), rtt == null ? '⚡' : (rtt < 0 ? 'Timeout' : rtt + ' ms'), { action: 'probe-node', group: g.name, proxy: mn });
         rb.title = 'Test latency for ' + mn;
-        add(tile, el('span', 'nname', mn), rb);
+        add(tile, el('div', 'nname', mn), add(el('div', 'nmeta'), ptag, rb));
         body.appendChild(tile);
       }
       add(card, head, body);
@@ -599,11 +910,8 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
       for (const [id, pc] of S.cPrev.entries()) if (!next.has(id)) S.closed.unshift(Object.assign({}, pc));
       if (S.closed.length > 200) S.closed.length = 200;
     }
-    if (trunc || gen <= 0) {
-      resetConnContinuity();
-    } else {
-      S.cPrev = next; S.cPrevGen = gen; S.cPrevTrunc = false;
-    }
+    if (trunc || gen <= 0) { resetConnContinuity(); }
+    else { S.cPrev = next; S.cPrevGen = gen; S.cPrevTrunc = false; }
     S.conns = list;
     S.cMeta = { truncated: trunc, total_active: Number(d.total_active || list.length), runtime_generation: gen };
   }
@@ -611,7 +919,11 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   function renderConns() {
     const tb = $('conn-tbody'); clr(tb);
     const q = ($('conn-filter').value || '').trim().toLowerCase();
-    const act = S.cView === 'active', src = act ? S.conns : S.closed, frag = document.createDocumentFragment();
+    const act = S.cView === 'active', src = (act ? S.conns : S.closed).slice();
+    if (S.cSort === 'dl') src.sort((a, b) => Number(b.download || 0) - Number(a.download || 0));
+    else if (S.cSort === 'ul') src.sort((a, b) => Number(b.upload || 0) - Number(a.upload || 0));
+    else if (S.cSort === 'host') src.sort((a, b) => String(a.host || a.dst_ip || '').localeCompare(String(b.host || b.dst_ip || '')));
+    const frag = document.createDocumentFragment();
     let cnt = 0;
     for (const c of src) {
       const host = (c.host || c.dst_ip || '—') + (c.dst_port ? ':' + c.dst_port : '');
@@ -735,6 +1047,7 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     $('set-port').value = String((m && parseInt(m[1], 10)) || 7890);
     $('set-ipv6').value = st.ipv6_policy || 'prefer_ipv4';
     $('set-log-level').value = st.log_level || 'warning';
+    $('set-sys-proxy').checked = Boolean(st.system_proxy_enabled);
     $('set-allow-lan').checked = Boolean(st.allow_lan);
     $('set-cn-bypass').checked = Boolean(st.cn_bypass);
     $('set-adblock').checked = Boolean(st.adblock_enabled);
@@ -748,17 +1061,13 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     };
     $('set-dns-ns').value = S.dnsBase.ns ? S.dnsBase.ns.join('\n') : '';
     if (st.dns_fallback === null || st.dns_fallback === undefined) {
-      $('set-dns-fb-mode').value = 'inherit';
-      $('set-dns-fb').value = '';
+      $('set-dns-fb-mode').value = 'inherit'; $('set-dns-fb').value = '';
     } else if (Array.isArray(st.dns_fallback) && st.dns_fallback.length === 0) {
-      $('set-dns-fb-mode').value = 'disabled';
-      $('set-dns-fb').value = '';
+      $('set-dns-fb-mode').value = 'disabled'; $('set-dns-fb').value = '';
     } else if (Array.isArray(st.dns_fallback)) {
-      $('set-dns-fb-mode').value = 'custom';
-      $('set-dns-fb').value = st.dns_fallback.join('\n');
+      $('set-dns-fb-mode').value = 'custom'; $('set-dns-fb').value = st.dns_fallback.join('\n');
     } else {
-      $('set-dns-fb-mode').value = 'inherit';
-      $('set-dns-fb').value = '';
+      $('set-dns-fb-mode').value = 'inherit'; $('set-dns-fb').value = '';
     }
     syncDnsFbUi();
     $('set-dns-filter').value = S.dnsBase.flt ? S.dnsBase.flt.join('\n') : '';
@@ -776,18 +1085,21 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
       if (all || S.tab === 'proxies') {
         const g = await api('GET', '/api/local-vpn/groups');
         S.gMeta = g || {};
-        S.groups = (g && g.groups && Array.isArray(g.groups.groups)) ? g.groups.groups : (Array.isArray(g && g.groups) ? g.groups : []);
+        const gp = g && g.groups;
+        S.groups = (gp && Array.isArray(gp.groups)) ? gp.groups : (Array.isArray(gp) ? gp : []);
+        S.nodeTypes.clear();
+        for (const o of ((gp && Array.isArray(gp.outbounds)) ? gp.outbounds : [])) {
+          if (o && o.name) S.nodeTypes.set(o.name, fmtKind(o.type || o.protocol) || 'Node');
+        }
+        for (const grp of S.groups) {
+          if (grp && grp.name) S.nodeTypes.set(grp.name, fmtKind(grp.type || grp.kind) || 'Selector');
+        }
         renderGroups();
       }
       if (all || S.tab === 'profiles') renderSubs(await api('GET', '/api/local-vpn/subscriptions'));
       if (all || (S.tab === 'connections' && !S.cPaused)) {
-        try {
-          ingestConns(await api('GET', '/api/local-vpn/connections'));
-          renderConns();
-        } catch (ce) {
-          resetConnContinuity();
-          throw ce;
-        }
+        try { ingestConns(await api('GET', '/api/local-vpn/connections')); renderConns(); }
+        catch (ce) { resetConnContinuity(); throw ce; }
       }
       if (all || S.tab === 'rules') {
         const r = await api('GET', '/api/local-vpn/rules');
@@ -810,7 +1122,10 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     refresh(false);
   });
   on('btn-refresh', 'click', () => refresh(true));
-  on('btn-logout', 'click', async () => { await api('POST', '/api/local-vpn/logout').catch(() => {}); $('auth-modal').classList.add('show'); toast('Panel locked'); });
+  on('m-refresh', 'click', () => refresh(true));
+  const doLogout = async () => { await api('POST', '/api/local-vpn/logout').catch(() => {}); $('auth-modal').classList.add('show'); toast('Panel locked'); };
+  on('btn-logout', 'click', doLogout);
+  on('m-logout', 'click', doLogout);
   on('form-auth', 'submit', async (e) => {
     e.preventDefault(); $('auth-err').textContent = '';
     try { await api('POST', '/api/local-vpn/auth', { secret: $('auth-secret').value }); $('auth-secret').value = ''; $('auth-modal').classList.remove('show'); toast('Unlocked'); refresh(true); }
@@ -831,9 +1146,30 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     catch (e) { toast(e.message); }
   });
   on('route-seg', 'click', async (e) => { const b = e.target.closest('button[data-route]'); if (!b) return; try { await api('POST', '/api/local-vpn/mode', { route_mode: b.dataset.route }); toast('Route → ' + b.dataset.route); refresh(false); } catch (err) { toast(err.message); } });
-  on('gw-seg', 'click', async (e) => { const b = e.target.closest('button[data-gw]'); if (!b) return; try { const r = await api('POST', '/api/local-vpn/mode', { gateway_mode: b.dataset.gw }); syncRb(r, r.pending_apply_id, r.rollback_expires_at_ms); toast('Gateway → ' + b.dataset.gw); refresh(false); } catch (err) { toast(err.message); } });
+  on('gw-seg', 'click', async (e) => { const b = e.target.closest('button[data-gw]'); if (!b) return; try { const gw = b.dataset.gw; const r = await api('POST', '/api/local-vpn/mode', { gateway_mode: gw }); syncRb(r, r.pending_apply_id, r.rollback_expires_at_ms); toast('Mode → ' + gw); refresh(false); } catch (err) { toast(err.message); } });
+  on('btn-sys-proxy', 'click', async () => { try { const n = !(S.status && S.status.system_proxy_enabled); await api('POST', '/api/local-vpn/toggle', { system_proxy: n, confirm_rollback: false }); toast('System Proxy → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
+  on('btn-allow-lan', 'click', async () => { try { const n = !(S.status && S.status.allow_lan); await api('POST', '/api/local-vpn/mode', { allow_lan: n }); toast('Allow LAN → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
   on('btn-cn', 'click', async () => { try { const n = !(S.status && S.status.cn_bypass); await api('POST', '/api/local-vpn/mode', { cn_bypass: n }); toast('CN Bypass → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
   on('btn-ad', 'click', async () => { try { const n = !(S.status && S.status.adblock_enabled); await api('POST', '/api/local-vpn/mode', { adblock_enabled: n }); toast('AdBlock → ' + (n ? 'On' : 'Off')); refresh(false); } catch (e) { toast(e.message); } });
+  async function syncCore(b) {
+    b.disabled = true; const mr = $('maint-result'); mr.style.color = 'var(--mu)'; mr.textContent = 'Syncing Mihomo core...';
+    try {
+      const r = await api('POST', '/api/local-vpn/core/sync', {});
+      const st = r && r.status ? r.status : null;
+      if (st && st.apply_state === 'restart_required') {
+        mr.style.color = 'var(--am)';
+        mr.textContent = st.apply_error || 'Mihomo core updated on disk; restart core to activate.';
+        toast('Core updated — restart required');
+      } else {
+        const v = (st && (st.core_version || st.core_engine)) || 'ready';
+        mr.style.color = 'var(--gn)'; mr.textContent = 'Mihomo core synced: ' + v; toast('Mihomo core synced');
+      }
+      refresh(true);
+    } catch (e) { mr.style.color = 'var(--rd)'; mr.textContent = e.message || 'Core sync failed'; toast(e.message); }
+    finally { b.disabled = false; }
+  }
+  on('btn-ov-sync-core', 'click', () => syncCore($('btn-ov-sync-core')));
+  on('btn-sync-core', 'click', () => syncCore($('btn-sync-core')));
 
   // Proxies
   async function selectNode(tile) {
@@ -846,14 +1182,14 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
     if (np) {
       e.stopPropagation(); np.disabled = true; np.textContent = '...';
       try { const its = await api('POST', '/api/local-vpn/probe', { group: np.dataset.group, proxy: np.dataset.proxy }); for (const it of (its || [])) S.delays.set(it.target, it.ok && it.rtt_ms != null ? it.rtt_ms : -1); renderGroups(); }
-      catch (err) { toast(err.message); np.disabled = false; np.textContent = 'Test'; }
+      catch (err) { toast(err.message); np.disabled = false; np.textContent = '⚡'; }
       return;
     }
     const gp = e.target.closest('button[data-action="probe-group"]');
     if (gp) {
       e.stopPropagation(); gp.disabled = true; gp.textContent = '...';
       try { const its = await api('POST', '/api/local-vpn/probe', { group: gp.dataset.group }); for (const it of (its || [])) S.delays.set(it.target, it.ok && it.rtt_ms != null ? it.rtt_ms : -1); renderGroups(); toast('Probed ' + gp.dataset.group); }
-      catch (err) { toast(err.message); gp.disabled = false; gp.textContent = 'Probe'; }
+      catch (err) { toast(err.message); gp.disabled = false; gp.textContent = '⚡ Probe'; }
       return;
     }
     const tile = e.target.closest('.ntile[data-action="select-node"]');
@@ -863,6 +1199,7 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   });
   on('groups-container', 'keydown', (e) => { if (e.key !== 'Enter' && e.key !== ' ') return; const t = e.target.closest('.ntile[data-action="select-node"]'); if (t && e.target === t) { e.preventDefault(); selectNode(t); } });
   on('group-filter', 'input', renderGroups);
+  on('btn-sort-rtt', 'click', () => { S.sortRtt = !S.sortRtt; $('btn-sort-rtt').textContent = S.sortRtt ? 'Sort: Latency' : 'Sort: Default'; $('btn-sort-rtt').className = S.sortRtt ? 'btn sm pri' : 'btn sm'; renderGroups(); });
   on('btn-expand-all', 'click', () => { S.collapsed.clear(); renderGroups(); });
   on('btn-collapse-all', 'click', () => { for (const g of S.groups) S.collapsed.add(g.name); renderGroups(); });
   on('btn-probe-main', 'click', async () => {
@@ -906,6 +1243,7 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   // Connections
   on('conn-view-seg', 'click', (e) => { const b = e.target.closest('button[data-cview]'); if (!b) return; S.cView = b.dataset.cview; document.querySelectorAll('#conn-view-seg button').forEach((x) => x.classList.toggle('active', x === b)); renderConns(); });
   on('conn-filter', 'input', renderConns);
+  on('conn-sort', 'change', () => { S.cSort = $('conn-sort').value; renderConns(); });
   on('btn-conn-pause', 'click', () => { S.cPaused = !S.cPaused; $('btn-conn-pause').textContent = S.cPaused ? 'Resume' : 'Pause'; if (!S.cPaused) refresh(false); });
   on('btn-close-all-conns', 'click', async () => { try { await api('DELETE', '/api/local-vpn/connections'); toast('Closed all connections'); refresh(false); } catch (e) { toast(e.message); } });
   on('conn-tbody', 'click', async (e) => {
@@ -956,12 +1294,13 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   on('btn-save-core', 'click', () => {
     const port = parseInt($('set-port').value, 10);
     const p = { allow_lan: $('set-allow-lan').checked, cn_bypass: $('set-cn-bypass').checked, adblock_enabled: $('set-adblock').checked, ipv6_policy: $('set-ipv6').value, unified_delay: $('set-unified-delay').checked, tcp_concurrent: $('set-tcp-concurrent').checked, log_level: $('set-log-level').value };
+    if (S.caps.supports_system_proxy) p.system_proxy = $('set-sys-proxy').checked;
     if (port >= 1024 && port <= 65535) p.listen_port = port;
     saveSet(p, 'Core settings saved');
   });
   on('set-dns-fb-mode', 'change', syncDnsFbUi);
   on('btn-save-dns', 'click', () => {
-    const p = { dns_enhanced_mode: $('set-dns-mode').value, use_rollback: true };
+    const p = { dns_enhanced_mode: $('set-dns-mode').value };
     const ns = splitL($('set-dns-ns').value);
     if (ns.length) p.dns_nameservers = ns;
     else if (S.dnsBase.ns !== null) p.dns_nameservers = ['__inherit__'];
@@ -1008,6 +1347,7 @@ tbody tr.clk{cursor:pointer}tbody tr.clk:hover{background:var(--sf2)}
   for (const id of ['profile-modal', 'conn-modal']) on(id, 'click', (e) => { if (e.target === $(id)) $(id).classList.remove('show'); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('profile-modal').classList.remove('show'); $('conn-modal').classList.remove('show'); } });
 
+  renderSpeedChart();
   refresh(true);
   setInterval(() => { if (!document.hidden && !$('auth-modal').classList.contains('show')) refresh(false); }, 3000);
   setInterval(() => { if (S.pendingId != null) updateBanner(); }, 1000);

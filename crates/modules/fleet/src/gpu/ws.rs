@@ -28,6 +28,10 @@ pub(super) struct GpuWsSubscription {
     pub connection_id: String,
     pub user_id: ObjectId,
     pub tenant_id: ObjectId,
+    /// Captured on the authenticated browser WS task where task-local
+    /// `BrowserProof` is in scope, then revalidated against live config + DB on
+    /// every agent-report push.
+    pub is_trusted_superadmin: bool,
     pub interval_ms: u32,
     /// Authorized `agent_id -> (source, read_only)` snapshot for this subscriber.
     pub visible_agents: HashMap<ObjectId, (&'static str, bool)>,
@@ -69,6 +73,13 @@ impl WsHandler for GpuWs {
                     return Ok(());
                 };
 
+                let is_trusted_superadmin =
+                    meshharbor_core::grants::platform::trusted_superadmin_home(
+                        &self.state.core,
+                        ctx.principal,
+                    )
+                    .await
+                    .is_some();
                 let entries =
                     match visible_tenant_and_shared_gpu_agents(&self.state, tid, ctx.principal)
                         .await
@@ -94,6 +105,7 @@ impl WsHandler for GpuWs {
                         connection_id: ctx.connection_id.clone(),
                         user_id: ctx.principal,
                         tenant_id: tid,
+                        is_trusted_superadmin,
                         interval_ms,
                         visible_agents,
                         expires_at: Instant::now() + WS_SUB_TTL,

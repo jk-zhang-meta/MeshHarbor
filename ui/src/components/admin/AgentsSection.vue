@@ -570,12 +570,24 @@
                 :to="{ name: 'agent-remote', params: { tenantId: rowTenantId(item), agentId: item.id } }"
                 :aria-label="$t('mh.dev.connectTo', { name: deviceLabel(item) })"
               />
+              <v-btn
+                v-if="canOpenDeviceVpnPanel(item)"
+                icon="mdi-shield-lock-outline"
+                size="small"
+                variant="text"
+                color="primary"
+                :to="{ name: 'device-vpn', params: { tenantId: rowTenantId(item), agentId: item.id } }"
+                :aria-label="$t('mh.devMenu.vpnPanelFor', { name: deviceLabel(item) })"
+                :title="$t('mh.devMenu.vpnPanel')"
+                :data-testid="`device-vpn-btn-${item.id}`"
+              />
               <DeviceActionsMenu
                 :row="item"
                 :agent="agentFor(item)"
                 :client="clientFor(item)"
                 :node="nodeFor(item)"
                 :can-manage-agents="mayManageAgents"
+                :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
                 :network-mounted="caps.has('network')"
                 :update-busy="updateBusy === item.id"
                 :update-blocked="updateBlockedText(agentFor(item))"
@@ -1634,13 +1646,25 @@
                 >
                   {{ $t('mh.dev.connect') }}
                 </v-btn>
-                <v-spacer v-else />
+                <v-btn
+                  v-if="canOpenDeviceVpnPanel(item)"
+                  size="small"
+                  variant="outlined"
+                  prepend-icon="mdi-shield-lock-outline"
+                  :to="{ name: 'device-vpn', params: { tenantId: rowTenantId(item), agentId: item.id } }"
+                  :aria-label="$t('mh.devMenu.vpnPanelFor', { name: deviceLabel(item) })"
+                  :data-testid="`device-card-vpn-btn-${item.id}`"
+                >
+                  {{ $t('mh.devMenu.vpnPanel') }}
+                </v-btn>
+                <v-spacer v-else-if="item.kind !== 'agent'" />
                 <DeviceActionsMenu
                   :row="item"
                   :agent="agentFor(item)"
                   :client="clientFor(item)"
                   :node="nodeFor(item)"
                   :can-manage-agents="mayManageAgents"
+                  :can-open-vpn-panel="canOpenDeviceVpnPanel(item)"
                   :network-mounted="caps.has('network')"
                   :update-busy="updateBusy === item.id"
                   :update-blocked="updateBlockedText(agentFor(item))"
@@ -2305,25 +2329,25 @@ const auth = useAuthStore()
 const tenantStore = useTenantStore()
 const peerRelayStore = usePeerRelaysStore()
 const networkZonesStore = useNetworkZonesStore()
-const isPlatformAdmin = computed(() => Boolean(auth.user?.is_platform_admin))
-const isPlatformAdminActive = computed(() => {
-  if (deviceStore.platformAdminActive !== null) return deviceStore.platformAdminActive
-  return isPlatformAdmin.value
-})
-const guestFilterConfirmedDisallowed = computed(() => {
-  if (deviceStore.platformAdminActive === true) return false
-  if (auth.isAuthenticated && auth.platformAccess === null) return false
-  if (auth.platformAccess?.trusted_workspace === true && !auth.platformActive) return false
-  if (deviceStore.platformAdminActive === false) return true
-  if (!auth.user) return false
-  return !isPlatformAdmin.value
-})
+const isPlatformAdmin = computed(() => auth.isSuperAdminWorkspace)
+const isPlatformAdminActive = computed(() => auth.isSuperAdminWorkspace)
+const guestFilterConfirmedDisallowed = computed(() => !auth.isSuperAdminWorkspace)
 const mayManageAgents = computed(() =>
-  isPlatformAdmin.value || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
+  auth.isSuperAdminWorkspace || canManageAgents(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const isAdmin = computed(() =>
-  isPlatformAdmin.value || canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
+  auth.isSuperAdminWorkspace || canManageRelays(tenantStore.myPermissions, tenantStore.isOwner),
 )
+function canOpenDeviceVpnPanel(row: DeviceRow): boolean {
+  if (row.kind !== 'agent' || !caps.has('network') || row.is_guest || row.ephemeral) {
+    return false
+  }
+  if (auth.isSuperAdminWorkspace) return true
+  const uid = auth.user?.id
+  if (!uid) return false
+  const ownerId = row.owner_user_id || agentFor(row)?.owner_user_id
+  return Boolean(ownerId && ownerId === uid)
+}
 function rowTenantId(target?: { tenant_id?: string | null } | null): string {
   return target?.tenant_id || props.tenantId
 }
@@ -3305,6 +3329,13 @@ async function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   switch (action) {
     case 'settings': return void openSettingsDrawer(row)
     case 'edit': return openEdit(row)
+    case 'vpn-panel':
+      return caps.has('network') && !row.is_guest && !row.ephemeral
+        ? void router.push({
+            name: 'device-vpn',
+            params: { tenantId: rowTenantId(row), agentId: row.id },
+          })
+        : undefined
     case 'expose-service':
       return caps.has('network')
         ? void router.push({
@@ -4467,16 +4498,21 @@ onMounted(() => {
 })
 
 watch(
-  [isPlatformAdmin, () => auth.platformActive, () => pairing.generation],
-  ([admin, active, gen], [prevAdmin, prevActive, prevGen]) => {
+  [() => auth.isSuperAdminWorkspace, () => pairing.generation],
+  ([superAdmin, gen], [prevSuperAdmin, prevGen]) => {
     if (agentsSectionDisposed || !props.tenantId) return
-    const becameAdmin = admin && !prevAdmin
-    const platformToggled = active !== prevActive
+    const superAdminChanged = superAdmin !== prevSuperAdmin
     const pairingChanged = gen !== prevGen
-    if (!becameAdmin && !platformToggled && !pairingChanged) return
+    if (!superAdminChanged && !pairingChanged) return
+    if (!superAdmin) {
+      gridScope.value = 'tenant'
+      if (gridAccess.value === 'guest') {
+        gridAccess.value = null
+      }
+    }
     void agentStore.fetchAgents(
       props.tenantId,
-      becameAdmin || active ? { scope: 'all' } : undefined,
+      superAdmin ? { scope: 'all' } : undefined,
     )
     void fetchGrid()
   },

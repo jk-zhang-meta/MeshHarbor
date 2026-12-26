@@ -836,6 +836,20 @@ impl Module for NetworkState {
                 "/admin/transit-policies",
                 get(routes::vpn::list_transit_policies).put(routes::vpn::upsert_transit_policy),
             )
+            .route("/devices", get(routes::vpn::list_vpn_devices))
+            .route(
+                "/device/{agent_id}/panel-meta",
+                get(routes::vpn::get_device_vpn_panel_meta),
+            )
+            .route(
+                "/device/{agent_id}/panel",
+                get(routes::vpn::get_device_vpn_panel),
+            )
+            .route(
+                "/device/{agent_id}/panel/api/local-vpn/{*rest}",
+                any(routes::vpn::proxy_device_vpn_local_api)
+                    .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 4096)),
+            )
             .route("/gateway/{agent_id}", get(routes::vpn::get_gateway))
             .route(
                 "/gateway/{agent_id}/config",

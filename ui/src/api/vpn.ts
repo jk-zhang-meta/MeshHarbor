@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { api } from '@/api/client'
+import { appPath } from '@/utils/deployment'
 
 export type VpnNodeRole = 'none' | 'exit' | 'entry' | 'both'
 export type VpnTransitMode = 'auto' | 'pin_chain' | 'direct_only'
@@ -241,6 +242,59 @@ export interface VpnManageableGatewaySummary {
   gateway_modes?: string[]
   allowed_exit_node_ids?: string[]
   grant_exit_node_ids?: string[]
+}
+
+export interface VpnDeviceSummaryItem {
+  agent_id: string
+  tenant_id: string
+  tenant_name?: string | null
+  owner_user_id: string
+  owner_email?: string | null
+  owner_display_name?: string | null
+  name: string
+  display_name?: string | null
+  os: string
+  version: string
+  online: boolean
+  supports_local_panel: boolean
+  panel_block_reason?: string | null
+  enabled: boolean
+  gateway_mode: VpnGatewayMode
+  route_mode: VpnRouteMode
+  gateway_modes?: string[]
+  allowed_exit_node_ids?: string[]
+  grant_exit_node_ids?: string[]
+  applied_rev: number
+  apply_state: VpnGatewayApplyState
+}
+
+export interface VpnDeviceListResponse {
+  is_super_admin: boolean
+  devices: VpnDeviceSummaryItem[]
+}
+
+export interface VpnSelectableExitSummary {
+  node_id: string
+  display_name: string
+  region: string
+  region_label: string
+  online: boolean
+}
+
+export interface VpnDevicePanelMetaResponse {
+  agent_id: string
+  tenant_id: string
+  agent_name: string
+  os: string
+  version: string
+  online: boolean
+  supports_local_panel: boolean
+  panel_block_reason?: string | null
+  is_super_admin: boolean
+  can_update: boolean
+  allowed_exit_node_ids: string[]
+  grant_exit_node_ids: string[]
+  selectable_exits?: VpnSelectableExitSummary[]
 }
 
 export interface VpnUserProfileWire {
@@ -783,6 +837,7 @@ export interface VpnSubscriptionRecord {
   email?: string | null
   group_ids: string[]
   suspended: boolean
+  allow_direct_exit?: boolean
   expires_at_ms?: number | null
   traffic_quota_bytes?: number | null
   traffic_used_bytes: number
@@ -790,6 +845,8 @@ export interface VpnSubscriptionRecord {
   next_reset_at_ms?: number | null
   speed_limit_mbps?: number | null
   device_limit?: number | null
+  max_concurrent_flows?: number | null
+  configured_max_concurrent_flows?: number | null
   active_devices?: number | null
   sub_token_rev?: number | null
   revision?: number | null
@@ -854,11 +911,13 @@ export interface VpnAdminSubscriptionsResponse {
 export interface SaveAdminSubscriptionRequest {
   group_ids: string[]
   suspended?: boolean
+  allow_direct_exit?: boolean
   expires_at_ms?: number | null
   traffic_quota_bytes?: number | null
   traffic_reset_day?: number | null
   speed_limit_mbps?: number | null
   device_limit?: number | null
+  max_concurrent_flows?: number | null
 }
 
 export interface VpnAdminUsageSummaryResponse {
@@ -2831,6 +2890,24 @@ export const vpnApi = {
     return api.put<SaveCustomSubscriptionsResponse>(
       `/tenant/${encodeURIComponent(tenantId)}/vpn/profiles/subscriptions`,
       body,
+    )
+  },
+
+  listDevices(tenantId: string): Promise<VpnDeviceListResponse> {
+    return api.get<VpnDeviceListResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/devices`,
+    )
+  },
+
+  getDevicePanelMeta(tenantId: string, agentId: string): Promise<VpnDevicePanelMetaResponse> {
+    return api.get<VpnDevicePanelMetaResponse>(
+      `/tenant/${encodeURIComponent(tenantId)}/vpn/device/${encodeURIComponent(agentId)}/panel-meta`,
+    )
+  },
+
+  devicePanelUrl(tenantId: string, agentId: string): string {
+    return appPath(
+      `/api/tenant/${encodeURIComponent(tenantId)}/vpn/device/${encodeURIComponent(agentId)}/panel`,
     )
   },
 }

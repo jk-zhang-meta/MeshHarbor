@@ -295,6 +295,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/platform/access", get(routes::platform_access::get)
             .post(routes::platform_access::confirm)
             .delete(routes::platform_access::leave))
+        .route(
+            "/platform/accounts",
+            get(routes::platform_accounts::list).post(routes::platform_accounts::create),
+        )
+        .route(
+            "/platform/accounts/{user_id}",
+            delete(routes::platform_accounts::delete_account),
+        )
+        .route(
+            "/platform/accounts/{user_id}/review",
+            post(routes::platform_accounts::review),
+        )
+        .route(
+            "/platform/accounts/{user_id}/reset-password",
+            post(routes::platform_accounts::reset_password),
+        )
+        .route(
+            "/platform/accounts/{user_id}/resend-activation",
+            post(routes::platform_accounts::resend_activation),
+        )
         .route("/cluster/status", get(routes::cluster::status))
         .nest("/auth", auth_routes)
         .nest("/user", user_routes)

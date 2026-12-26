@@ -417,6 +417,26 @@
       "methods": "DELETE,GET,HEAD,POST"
     },
     {
+      "path": "/api/platform/accounts",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/platform/accounts/{user_id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/platform/accounts/{user_id}/resend-activation",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/platform/accounts/{user_id}/reset-password",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/platform/accounts/{user_id}/review",
+      "methods": "POST"
+    },
+    {
       "path": "/api/platform/invite-cleanup-retry",
       "methods": "POST"
     },
@@ -1027,6 +1047,22 @@
     {
       "path": "/api/tenant/{tenant_id}/vpn/admin/transit-policies",
       "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/device/{agent_id}/panel",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/device/{agent_id}/panel-meta",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/device/{agent_id}/panel/api/local-vpn/{*rest}",
+      "methods": "*"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/vpn/devices",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tenant/{tenant_id}/vpn/gateway/{agent_id}",
@@ -2296,7 +2332,7 @@
           {
             "index": "uq_overlay_blocks_single_assigned",
             "op": "drop_index_if_present",
-            "why": "multi-block schema — one-block-per-network guard removed"
+            "why": "multi-block schema \u2014 one-block-per-network guard removed"
           }
         ]
       },
@@ -5023,7 +5059,7 @@
             "op": "ensure_unique_partial_index",
             "predicate": "state = 'assigned'",
             "table": "overlay_blocks",
-            "why": "single-block schema — one assigned block per network guard"
+            "why": "single-block schema \u2014 one assigned block per network guard"
           }
         ]
       },
@@ -6674,6 +6710,7 @@
     "rc:agent.gpu_report",
     "rc:vpn.gateway_status",
     "rc:vpn.gateway_probe_result",
+    "rc:vpn.local_api_proxy_resp",
     "rc:vpn.usage_report",
     "rc:ingress.telemetry",
     "rc:ingress.dial",
@@ -6775,6 +6812,7 @@
     "rc:vpn.node_auth",
     "rc:vpn.gateway_config",
     "rc:vpn.gateway_probe",
+    "rc:vpn.local_api_proxy_req",
     "rc:ingress.map",
     "rc:ingress.dial_error",
     "rc:ingress.accept",
@@ -6874,6 +6912,7 @@
     "rc:tunnel.udp.request": "network",
     "rc:vpn.gateway_probe_result": "network",
     "rc:vpn.gateway_status": "network",
+    "rc:vpn.local_api_proxy_resp": "network",
     "rc:vpn.usage_report": "network"
   }
 }

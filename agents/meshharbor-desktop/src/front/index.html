@@ -47,6 +47,16 @@
           </svg>
           <span data-i18n="nav.devices">Devices</span>
         </a>
+        <a href="#/account" data-view="account" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="18" cy="5" r="3"></circle>
+            <circle cx="6" cy="12" r="3"></circle>
+            <circle cx="18" cy="19" r="3"></circle>
+            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+          </svg>
+          <span data-i18n="nav.account">Sharing &amp; Invitations</span>
+        </a>
         <a href="#/gpu" data-view="gpu" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4" y="4" width="16" height="16" rx="2"></rect>
@@ -68,19 +78,6 @@
             <circle cx="12" cy="11" r="3"></circle>
           </svg>
           <span data-i18n="nav.vpn">VPN &amp; Proxy</span>
-        </a>
-        <a href="#/account" data-view="account" hidden>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="7" r="4"></circle><path d="M4 22v-3a8 8 0 0 1 16 0v3"></path></svg>
-          <span data-i18n="nav.account">My devices &amp; sharing</span>
-        </a>
-        <a href="#/tunnels" data-view="tunnels" hidden>
-          <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="17 1 21 5 17 9"></polyline>
-            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
-            <polyline points="7 23 3 19 7 15"></polyline>
-            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
-          </svg>
-          <span data-i18n="nav.routes">Routes</span>
         </a>
         <a href="#/recordings" data-view="recordings">
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -445,18 +442,100 @@
            see, as the server lists them (devices.js + grid.js), and the mesh
            graph of the same set (mesh.js). -->
       <section id="view-account" class="view" hidden>
-        <div class="view-head"><h2 data-i18n="acc.title">My devices &amp; sharing</h2></div>
-        <p class="view-sub" data-i18n="acc.sub">Your personal device inventory and the centre's authoritative sharing records — separate from this node's organization network.</p>
-        <div class="card">
-          <h3 data-i18n="acc.cardTitle">Personal account</h3>
-          <p data-i18n="acc.cardBody">Sign in inside the built-in account window. See device counts, shares received and sent, permissions, creation/expiry times and revocations. Revoked and expired records remain visible.</p>
-          <div class="actions">
-            <button type="button" class="primary" id="account-devices" data-i18n="acc.btnDevices">My devices &amp; counts</button>
-            <button type="button" id="account-received" data-i18n="acc.btnReceived">Shared with me</button>
-            <button type="button" id="account-sent" data-i18n="acc.btnSent">Shared by me</button>
+        <div class="view-head">
+          <h2 data-i18n="acc.title">Sharing &amp; Invitations</h2>
+          <div class="actions actions-compact">
+            <button type="button" class="sm" id="acc-refresh-btn" data-i18n="common.refresh">Refresh</button>
+            <button type="button" class="sm" id="account-sent" data-i18n="acc.openWebSharing">Open in Web…</button>
           </div>
-          <p id="account-error" role="alert" hidden></p>
-          <p class="muted" data-i18n="acc.footnote">Account sign-in and sharing permissions are enforced by the centre. This window never borrows the device service's credentials. Desktop/file sessions use the existing supported viewer or browser.</p>
+        </div>
+        <p class="view-sub" data-i18n="acc.sub">Manage devices shared with you, share your own devices with other accounts, and control temporary invitations on this computer.</p>
+
+        <p id="account-notice" class="banner banner-ok small" role="status" hidden></p>
+        <p id="account-error" class="banner banner-warn small" role="alert" hidden></p>
+
+        <!-- Section A: Shared with me -->
+        <div class="card" id="acc-received-card">
+          <div class="card-title-row">
+            <h3 data-i18n="acc.received.title">Shared with me</h3>
+            <div class="actions actions-compact">
+              <span id="acc-received-count" class="chip chip-muted">0</span>
+              <button type="button" class="sm" id="account-received" data-i18n="acc.received.openWeb">Open received in Web…</button>
+            </div>
+          </div>
+          <p class="muted small card-desc" data-i18n="acc.received.sub">Devices other accounts have shared with you. Connect directly with one click.</p>
+          <p id="acc-received-empty" class="muted small mh-empty-state" data-i18n="acc.received.empty">No devices are currently shared with you.</p>
+          <div id="acc-received-list" class="inv-summary-list"></div>
+        </div>
+
+        <!-- Section B: Share my devices & Sent shares -->
+        <div class="card" id="acc-sent-card">
+          <div class="card-title-row">
+            <h3 data-i18n="acc.sent.title">Sent shares</h3>
+            <span id="acc-sent-count" class="chip chip-muted">0</span>
+          </div>
+          <p class="muted small card-desc" data-i18n="acc.sent.sub">Share one of your own devices with another MeshHarbor account, or revoke an active share immediately.</p>
+
+          <details id="acc-create-share-details" class="mb-2">
+            <summary data-i18n="acc.shareForm.summary">Share a device…</summary>
+            <form id="acc-share-form" class="form-narrow" autocomplete="off">
+              <label>
+                <span data-i18n="acc.shareForm.device">Device</span>
+                <select id="acc-share-device" required></select>
+              </label>
+              <label>
+                <span data-i18n="acc.shareForm.recipient">Recipient (email or username)</span>
+                <input id="acc-share-recipient" type="text" placeholder="user@example.com" data-i18n-placeholder="acc.shareForm.recipientPlaceholder" autocomplete="off" required />
+              </label>
+              <div class="actions actions-compact">
+                <label class="inline-check"><input type="checkbox" id="acc-share-view" checked /> <span data-i18n="acc.shareForm.permView">View screen</span></label>
+                <label class="inline-check"><input type="checkbox" id="acc-share-control" /> <span data-i18n="acc.shareForm.permControl">Control keyboard &amp; mouse</span></label>
+                <label class="inline-check"><input type="checkbox" id="acc-share-files" /> <span data-i18n="acc.shareForm.permFiles">File transfer</span></label>
+              </div>
+              <label>
+                <span data-i18n="acc.shareForm.duration">Duration</span>
+                <select id="acc-share-duration">
+                  <option value="3600" data-i18n="acc.shareForm.dur1h">1 hour</option>
+                  <option value="86400" selected data-i18n="acc.shareForm.dur24h">24 hours</option>
+                  <option value="604800" data-i18n="acc.shareForm.dur7d">7 days</option>
+                  <option value="2592000" data-i18n="acc.shareForm.dur30d">30 days</option>
+                  <option value="permanent" data-i18n="acc.shareForm.durPermanent">Permanent (until revoked)</option>
+                </select>
+              </label>
+              <div class="actions actions-compact">
+                <button type="submit" class="primary sm" id="acc-share-submit" data-i18n="acc.shareForm.submit">Create share</button>
+                <button type="button" class="sm" id="acc-share-advanced-web" data-i18n="acc.shareForm.advancedWeb">Advanced / SSH sharing in Web…</button>
+              </div>
+              <p id="acc-share-form-msg" class="small" role="status" hidden></p>
+            </form>
+          </details>
+
+          <p id="acc-sent-empty" class="muted small mh-empty-state" data-i18n="acc.sent.empty">You haven’t shared any devices yet.</p>
+          <div id="acc-sent-list" class="inv-summary-list"></div>
+        </div>
+
+        <!-- Section C: This device's temporary invitations -->
+        <div class="card" id="acc-invitations-card">
+          <div class="card-title-row">
+            <h3 data-i18n="acc.invites.title">Temporary invitations on this device</h3>
+            <span id="acc-inv-count" class="chip chip-muted">0</span>
+          </div>
+          <p class="muted small card-desc" data-i18n="acc.invites.sub">Join a temporary access invitation with an 8-digit code, adjust allowed permissions, or leave anytime.</p>
+
+          <form id="acc-join-form" class="form-narrow" autocomplete="off">
+            <label>
+              <span data-i18n="acc.invites.codeLabel">Join with invite code</span>
+              <div class="actions actions-compact">
+                <input id="acc-join-code" type="text" placeholder="1234-5678" data-i18n-placeholder="acc.invites.codePlaceholder" spellcheck="false" autocomplete="off" />
+                <button type="submit" class="primary sm" id="acc-join-preview-btn" data-i18n="acc.invites.reviewBtn">Review &amp; Join</button>
+              </div>
+            </label>
+            <div id="acc-join-preview-box" class="banner banner-warn small" hidden></div>
+            <p id="acc-join-msg" class="small" role="status" hidden></p>
+          </form>
+
+          <p id="acc-inv-empty" class="muted small mh-empty-state" data-i18n="acc.invites.empty">This device has no active temporary invitations.</p>
+          <div id="acc-inv-list" class="inv-summary-list"></div>
         </div>
       </section>
       <section id="view-devices" class="view" hidden>
@@ -908,7 +987,7 @@
           </div>
         </div>
 
-        <!-- Clean Clash Verge Rev top-level tabs + Admin-only tab -->
+        <!-- Clean Clash Verge Rev 7-tab personal client -->
         <div class="vpn-subtabs" id="vpn-subtabs" role="tablist">
           <button type="button" class="vpn-subtab active" data-vpn-tab="home" role="tab" aria-selected="true" data-i18n="vpn.tab.home">Home</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="proxies" role="tab" aria-selected="false" data-i18n="vpn.tab.proxies">Proxies</button>
@@ -917,7 +996,6 @@
           <button type="button" class="vpn-subtab" data-vpn-tab="rules" role="tab" aria-selected="false" data-i18n="vpn.tab.rules">Rules</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="logs" role="tab" aria-selected="false" data-i18n="vpn.tab.logs">Logs</button>
           <button type="button" class="vpn-subtab" data-vpn-tab="settings" role="tab" aria-selected="false" data-i18n="vpn.tab.settings">Settings</button>
-          <button type="button" class="vpn-subtab" id="vpn-tab-admin" data-vpn-tab="admin" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.admin">Admin</button>
         </div>
 
         <div id="vpn-invited-gate" class="banner banner-warn" hidden>
@@ -1876,329 +1954,6 @@
               </div>
             </div>
           </div>
-
-          <!-- ══════════ TAB 6: 管理 (ADMIN — STRICTLY VPN ADMINS ONLY) ══════════ -->
-          <div id="vpn-panel-admin" hidden>
-            <div class="card">
-              <div class="card-title-row">
-                <h3 data-i18n="vpn.settings.adminTitle">VPN Administration</h3>
-                <div class="vpn-seg-group" id="vpn-admin-subtabs" role="tablist">
-                  <button type="button" class="vpn-seg-btn active" data-vpn-admin-sub="nodes" data-vpn-admin-tab="1" role="tab" aria-selected="true" hidden data-i18n="vpn.tab.adminNodes">Node Roles &amp; Protocols</button>
-                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="transit" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTransit">Transit Policies</button>
-                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="grants" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminGrants">Account Grants</button>
-                  <button type="button" class="vpn-seg-btn" data-vpn-admin-sub="templates" data-vpn-admin-tab="1" role="tab" aria-selected="false" hidden data-i18n="vpn.tab.adminTemplates">Templates</button>
-                </div>
-              </div>
-
-              <!-- Browser-paired management grant gate (shown cleanly instead of 403 error banner) -->
-              <div id="vpn-admin-grant-gate" class="vpn-admin-grant-gate" hidden>
-                <div class="vpn-admin-grant-gate-copy">
-                  <div class="vpn-admin-grant-gate-title" data-i18n="vpn.admin.grantGateTitle">Manage VPN organization settings in your browser</div>
-                  <p class="muted small vpn-admin-grant-gate-body" data-i18n="vpn.admin.grantGateBody">
-                    Editing VPN nodes, transit policies, and account grants requires a management grant from a paired browser or approved management device.
-                  </p>
-                </div>
-                <div class="vpn-admin-grant-gate-actions">
-                  <button type="button" id="vpn-btn-open-admin-web" class="primary sm" data-i18n="vpn.admin.grantGateOpenWeb">Open VPN Admin in Browser</button>
-                  <button type="button" id="vpn-btn-admin-grant-retry" class="ghost sm" data-i18n="vpn.admin.grantGateRecheck">Recheck Access</button>
-                </div>
-              </div>
-
-              <!-- Admin Sub-Tab 1: Node Roles & Multi-Protocol Ingress (Master-Detail) -->
-              <div id="vpn-panel-admin-nodes">
-                <p class="muted small card-desc" data-i18n="vpn.admin.nodesSub">
-                  Configure Exit / Entry / Both roles, region tags, public hosts, and multi-protocol listeners.
-                </p>
-                <div class="vpn-admin-nodes-toolbar" id="vpn-admin-nodes-toolbar">
-                  <input type="search" id="vpn-admin-nodes-search" class="vpn-inline-search vpn-admin-nodes-search" data-i18n-placeholder="vpn.admin.nodesSearchPlaceholder" placeholder="Search servers by name, host, IP, region…" spellcheck="false" />
-                  <div class="vpn-seg-group vpn-admin-role-filter" id="vpn-admin-nodes-role-filter" role="group" data-i18n-aria-label="vpn.admin.roleFilterAria" aria-label="Filter servers by role">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-admin-role="all" data-i18n="vpn.admin.roleFilter.all">All</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="entry" data-i18n="vpn.admin.roleFilter.entry">Entry</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="exit" data-i18n="vpn.admin.roleFilter.exit">Exit</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="both" data-i18n="vpn.admin.roleFilter.both">Both</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-role="none" data-i18n="vpn.admin.roleFilter.none">Off</button>
-                  </div>
-                  <div class="vpn-seg-group vpn-admin-view-toggle" id="vpn-admin-nodes-view-toggle" role="group" data-i18n-aria-label="vpn.admin.viewToggleAria" aria-label="Switch server list layout">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-admin-nodes-view="cards" data-i18n="vpn.admin.viewCards">Cards</button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-admin-nodes-view="list" data-i18n="vpn.admin.viewList">List</button>
-                  </div>
-                </div>
-                <div id="vpn-admin-nodes-list" class="vpn-admin-nodes-master is-cards"></div>
-
-                <!-- Slide-Over Detail Drawer for Selected Server -->
-                <div id="vpn-admin-node-drawer" class="vpn-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="vpn-admin-drawer-title">
-                  <div class="vpn-drawer-panel" id="vpn-admin-drawer-panel">
-                    <div class="vpn-drawer-head">
-                      <div class="vpn-drawer-title-group">
-                        <span class="dot dot-off" id="vpn-admin-drawer-dot" aria-hidden="true"></span>
-                        <div class="vpn-drawer-title-copy">
-                          <h4 id="vpn-admin-drawer-title" class="vpn-drawer-title">—</h4>
-                          <span id="vpn-admin-drawer-sub" class="muted small mono"></span>
-                        </div>
-                      </div>
-                      <div class="vpn-drawer-head-right">
-                        <span id="vpn-admin-drawer-status-chip" class="chip chip-muted mono" hidden></span>
-                        <button type="button" id="vpn-admin-drawer-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.admin.drawerClose" aria-label="Close server details">×</button>
-                      </div>
-                    </div>
-                    <div id="vpn-admin-drawer-discard-bar" class="vpn-drawer-discard-bar" hidden>
-                      <span class="small" data-i18n="vpn.admin.drawerUnsavedPrompt">You have unsaved changes for this server.</span>
-                      <div class="vpn-drawer-discard-actions">
-                        <button type="button" id="vpn-admin-drawer-keep" class="secondary sm" data-i18n="vpn.admin.drawerKeepEditing">Keep Editing</button>
-                        <button type="button" id="vpn-admin-drawer-discard" class="danger sm" data-i18n="vpn.admin.drawerDiscard">Discard</button>
-                      </div>
-                    </div>
-                    <div id="vpn-admin-drawer-body" class="vpn-drawer-body"></div>
-                    <div class="vpn-drawer-foot">
-                      <button type="button" id="vpn-admin-drawer-reset" class="ghost sm" data-i18n="vpn.admin.drawerResetDraft">Reset Draft</button>
-                      <div class="vpn-drawer-foot-right">
-                        <button type="button" id="vpn-admin-drawer-cancel" class="secondary sm" data-i18n="common.cancel">Cancel</button>
-                        <button type="button" id="vpn-admin-drawer-save" class="primary sm" data-i18n="common.save">Save</button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Admin Sub-Tab 2: Transit Policies -->
-              <div id="vpn-panel-admin-transit" hidden>
-                <div class="vpn-admin-entry-loads-panel" id="vpn-admin-entry-loads-panel">
-                  <div class="card-title-row vpn-admin-subhead">
-                    <div>
-                      <h4 data-i18n="vpn.connections.entriesTitle">Multi-Entry Load Balancing</h4>
-                      <p class="muted small card-desc" data-i18n="vpn.connections.entriesSub">
-                        Live flow distribution across entries grouped by zone/region (Interactive / Bulk / UDP).
-                      </p>
-                    </div>
-                    <span id="vpn-admin-entries-count" class="chip chip-muted mono">0</span>
-                  </div>
-                  <div id="vpn-admin-entry-loads" class="vpn-lb-zone-grid"></div>
-                </div>
-                <p class="muted small card-desc" data-i18n="vpn.admin.transitSub">
-                  Choose automatic path selection, pin mandatory Entry transit chains, or force direct-only paths.
-                </p>
-                <div class="vpn-transit-composer" id="vpn-transit-form">
-                  <div class="vpn-transit-composer-top">
-                    <div class="vpn-field">
-                      <label class="vpn-field-label" for="vpn-transit-exit" data-i18n="vpn.transit.targetExit">Target exit</label>
-                      <select id="vpn-transit-exit"></select>
-                    </div>
-                    <div class="vpn-field">
-                      <label class="vpn-field-label" for="vpn-transit-user" data-i18n="vpn.transit.targetUser">Target account</label>
-                      <select id="vpn-transit-user"></select>
-                    </div>
-                    <div class="vpn-field vpn-transit-mode-field">
-                      <span class="vpn-field-label" data-i18n="vpn.transit.mode">Mode</span>
-                      <div class="vpn-seg-group vpn-transit-mode-seg" id="vpn-transit-mode-seg" role="group" data-i18n-aria-label="vpn.transit.modeAria" aria-label="Transit routing mode">
-                        <button type="button" class="vpn-seg-btn active" data-vpn-transit-mode="auto" aria-pressed="true" data-i18n="vpn.transit.modeAuto">Auto</button>
-                        <button type="button" class="vpn-seg-btn" data-vpn-transit-mode="pin_chain" aria-pressed="false" data-i18n="vpn.transit.modePin">Pin Chain</button>
-                        <button type="button" class="vpn-seg-btn" data-vpn-transit-mode="direct_only" aria-pressed="false" data-i18n="vpn.transit.modeDirect">Direct Only</button>
-                      </div>
-                      <select id="vpn-transit-mode" hidden aria-hidden="true" tabindex="-1">
-                        <option value="auto" data-i18n="vpn.transit.modeAuto">Auto</option>
-                        <option value="pin_chain" data-i18n="vpn.transit.modePin">Pin Chain</option>
-                        <option value="direct_only" data-i18n="vpn.transit.modeDirect">Direct Only</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="vpn-transit-composer-pickers">
-                    <div class="vpn-transit-pick-group" id="vpn-transit-entries-group">
-                      <div class="vpn-pick-sec-head">
-                        <div class="vpn-pick-sec-title-wrap">
-                          <span class="vpn-field-label" data-i18n="vpn.transit.pinnedEntries">Pinned entry order</span>
-                          <span class="muted small vpn-pick-hint" data-i18n="vpn.transit.pinnedHint">Click in priority order</span>
-                        </div>
-                        <button type="button" id="vpn-transit-entries-clear" class="ghost sm vpn-pick-action-btn" data-i18n="vpn.transit.clear">Clear</button>
-                      </div>
-                      <div id="vpn-transit-entries-box" class="vpn-pick-grid"></div>
-                    </div>
-                    <div class="vpn-transit-pick-group" id="vpn-transit-protos-group">
-                      <div class="vpn-pick-sec-head">
-                        <div class="vpn-pick-sec-title-wrap">
-                          <span class="vpn-field-label" data-i18n="vpn.transit.protocolOrder">Protocol priority</span>
-                          <span class="muted small vpn-pick-hint" data-i18n="vpn.transit.protoHint">Click in fallback order</span>
-                        </div>
-                        <button type="button" id="vpn-transit-protos-clear" class="ghost sm vpn-pick-action-btn" data-i18n="vpn.transit.clear">Clear</button>
-                      </div>
-                      <div id="vpn-transit-protos-box" class="vpn-pick-grid"></div>
-                    </div>
-                  </div>
-                  <div class="vpn-transit-composer-foot">
-                    <div class="vpn-switch-row vpn-switch-row-inline">
-                      <button type="button" id="vpn-transit-no-udp" class="vpn-ios-switch" role="switch" aria-checked="false" aria-labelledby="vpn-transit-no-udp-label">
-                        <span class="vpn-ios-switch-thumb" aria-hidden="true"></span>
-                      </button>
-                      <div class="vpn-switch-copy">
-                        <span id="vpn-transit-no-udp-label" class="vpn-switch-title" data-i18n="vpn.transit.forbidUdp">Forbid direct UDP</span>
-                        <span class="vpn-switch-desc" data-i18n="vpn.transit.forbidUdpDesc">Route UDP traffic through entry relays instead of direct exit.</span>
-                      </div>
-                    </div>
-                    <button type="button" id="vpn-transit-save" class="primary sm" data-i18n="vpn.transit.save">Save policy</button>
-                  </div>
-                </div>
-                <div id="vpn-admin-transit-list" class="vpn-admin-stack"></div>
-              </div>
-
-              <!-- Admin Sub-Tab 3: Dual-Dimension Account Grants (Master-Detail) -->
-              <div id="vpn-panel-admin-grants" hidden>
-                <p class="muted small card-desc" data-i18n="vpn.admin.grantsSub">
-                  Assign allowed Exits, allowed Entries, and direct-exit permissions per account. Saving immediately rotates credentials and revokes removed paths.
-                </p>
-                <div class="vpn-admin-grants-toolbar" id="vpn-admin-grants-toolbar">
-                  <input type="search" id="vpn-admin-grants-search" class="vpn-inline-search vpn-admin-grants-search" data-i18n-placeholder="vpn.grants.searchPlaceholder" placeholder="Search accounts by name or email…" spellcheck="false" />
-                  <div class="vpn-seg-group vpn-admin-grants-filter" id="vpn-admin-grants-filter" role="group" data-i18n-aria-label="vpn.grants.filterAria" aria-label="Filter accounts">
-                    <button type="button" class="vpn-seg-btn active" data-vpn-grants-filter="all" aria-pressed="true">
-                      <span data-i18n="vpn.grants.filterAll">All</span>
-                      <span id="vpn-grants-count-all" class="vpn-seg-count mono">0</span>
-                    </button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-grants-filter="configured" aria-pressed="false">
-                      <span data-i18n="vpn.grants.filterConfigured">Configured</span>
-                      <span id="vpn-grants-count-configured" class="vpn-seg-count mono">0</span>
-                    </button>
-                    <button type="button" class="vpn-seg-btn" data-vpn-grants-filter="unconfigured" aria-pressed="false">
-                      <span data-i18n="vpn.grants.filterUnconfigured">Unconfigured</span>
-                      <span id="vpn-grants-count-unconfigured" class="vpn-seg-count mono">0</span>
-                    </button>
-                  </div>
-                </div>
-                <div id="vpn-admin-grants-list" class="vpn-grants-list"></div>
-
-                <!-- Slide-Over Detail Drawer for Selected Account Grants -->
-                <div id="vpn-grant-drawer" class="vpn-drawer-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="vpn-grant-drawer-title">
-                  <div class="vpn-drawer-panel" id="vpn-grant-drawer-panel">
-                    <div class="vpn-drawer-head">
-                      <div class="vpn-drawer-title-group">
-                        <span class="vpn-grant-avatar vpn-grant-avatar-lg" id="vpn-grant-drawer-avatar" aria-hidden="true">U</span>
-                        <div class="vpn-drawer-title-copy">
-                          <h4 id="vpn-grant-drawer-title" class="vpn-drawer-title">—</h4>
-                          <span id="vpn-grant-drawer-sub" class="muted small"></span>
-                        </div>
-                      </div>
-                      <div class="vpn-drawer-head-right">
-                        <span id="vpn-grant-drawer-rev" class="chip chip-muted mono">rev 0</span>
-                        <button type="button" id="vpn-grant-drawer-close" class="ghost sm vpn-icon-btn" data-i18n-aria-label="vpn.grants.drawerClose" aria-label="Close account grants">×</button>
-                      </div>
-                    </div>
-                    <div id="vpn-grant-drawer-body" class="vpn-drawer-body"></div>
-                    <div class="vpn-drawer-foot">
-                      <button type="button" id="vpn-grant-drawer-reset-traffic" class="secondary sm" data-i18n="vpn.grants.resetTraffic">Reset Traffic</button>
-                      <div class="vpn-drawer-foot-right">
-                        <button type="button" id="vpn-grant-drawer-cancel" class="secondary sm" data-i18n="common.cancel">Cancel</button>
-                        <button type="button" id="vpn-grant-drawer-save" class="primary sm" data-i18n="vpn.grants.savePush">Save &amp; Push</button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Admin Sub-Tab 4: Server-Hosted Routing Templates -->
-              <div id="vpn-panel-admin-templates" hidden>
-                <div class="card-title-row vpn-admin-subhead">
-                  <div>
-                    <h4 data-i18n="vpn.templates.title">Server-Hosted Routing Templates</h4>
-                    <p class="muted small card-desc" data-i18n="vpn.templates.subtitle">
-                      Downloaded dynamically from your server — zero hardcoded rules in client apps.
-                    </p>
-                  </div>
-                  <button type="button" id="vpn-btn-sync-tpl-admin" class="secondary sm" data-i18n="vpn.templates.syncBtn">Sync Template</button>
-                </div>
-                <div id="vpn-templates-list" class="vpn-templates-grid"></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="view-tunnels" class="view" hidden>
-        <div class="view-head"><h2 data-i18n="tn.title">Routes</h2></div>
-        <p class="view-sub" data-i18n="tn.sub">
-          Declared routes are supervised by the device service — they come back
-          on every restart until removed.
-        </p>
-
-        <!-- FR-84 D1: a failed refresh keeps the tables below as they were and
-             says so here (since when, how often, why); cleared on recovery. -->
-        <p id="tn-stale" class="banner banner-warn small" hidden></p>
-
-        <div class="card">
-          <h3 data-i18n="tn.declaredTitle">Declared routes</h3>
-          <p id="tn-empty" class="muted small mh-empty-state" hidden data-i18n="tn.empty">
-            No declared routes yet — add one below.
-          </p>
-          <div class="tbl-wrap">
-            <table id="tn-table" class="tbl" hidden>
-              <thead>
-                <tr>
-                  <th data-i18n="tn.col.id">ID</th>
-                  <th data-i18n="tn.col.kind">Kind</th>
-                  <th data-i18n="tn.col.local">Local</th>
-                  <th data-i18n="tn.col.remote">Remote</th>
-                  <th data-i18n="tn.col.device">Device</th>
-                  <th data-i18n="tn.col.state">State</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody id="tn-body"></tbody>
-            </table>
-          </div>
-
-          <details id="tn-add">
-            <summary id="tn-form-title" data-i18n="tn.form.addSummary">Add route…</summary>
-            <form id="tn-form" class="form-narrow" autocomplete="off">
-              <label><span data-i18n="tn.form.targetDevice">Target device</span>
-                <select id="tn-node"></select>
-              </label>
-              <input
-                id="tn-custom-node"
-                type="text"
-                placeholder="24-hex agent id"
-                data-i18n-placeholder="tn.form.customNodePlaceholder"
-                spellcheck="false"
-                hidden
-              />
-              <label><span data-i18n="tn.form.localPort">Local port</span>
-                <input id="tn-local" type="number" min="1" max="65535" required />
-              </label>
-              <label><span data-i18n="tn.form.remote">Remote (host:port — leave empty for SOCKS5)</span>
-                <input id="tn-remote" type="text" placeholder="10.0.0.5:5432" spellcheck="false" />
-              </label>
-              <label><span data-i18n="tn.form.transport">Transport</span>
-                <select id="tn-transport">
-                  <option value="" selected data-i18n="tn.form.transportAuto">auto</option>
-                  <option value="quic">quic</option>
-                  <option value="webrtc">webrtc</option>
-                </select>
-              </label>
-              <label><span data-i18n="tn.form.routeId">Route id (optional)</span>
-                <input id="tn-id" type="text" placeholder="generated when empty" data-i18n-placeholder="tn.form.routeIdPlaceholder" spellcheck="false" />
-              </label>
-              <div class="actions">
-                <button type="submit" id="tn-submit" class="primary" data-i18n="tn.addRoute">Add route</button>
-                <button type="button" id="tn-cancel" hidden data-i18n="common.cancel">Cancel</button>
-              </div>
-              <p id="tn-form-error" class="error small" hidden></p>
-            </form>
-          </details>
-        </div>
-
-        <div class="card" id="tn-flows-card" hidden>
-          <h3 data-i18n="tn.flowsTitle">Live forwards</h3>
-          <div class="tbl-wrap">
-            <table id="tn-flows-table" class="tbl">
-              <thead>
-                <tr>
-                  <th data-i18n="tn.col.kind">Kind</th>
-                  <th data-i18n="tn.col.local">Local</th>
-                  <th data-i18n="tn.col.target">Target</th>
-                  <th data-i18n="tn.col.device">Device</th>
-                  <th data-i18n="tn.col.transport">Transport</th>
-                  <th data-i18n="tn.col.conns">Conns</th>
-                  <th data-i18n="tn.col.traffic">Traffic</th>
-                </tr>
-              </thead>
-              <tbody id="tn-flows-body"></tbody>
-            </table>
-          </div>
         </div>
       </section>
 
@@ -3009,7 +2764,6 @@
     <script src="vpn/logs.js"></script>
     <script src="vpn.js"></script>
     <script src="account.js"></script>
-    <script src="tunnels.js"></script>
     <script src="recordings.js"></script>
     <script src="editor.js"></script>
     <script src="settings.js"></script>

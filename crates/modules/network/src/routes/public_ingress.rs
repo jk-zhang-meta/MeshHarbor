@@ -1390,8 +1390,11 @@ async fn authorize_route_mutation(
     route: &PublicIngressRoute,
     require_lan_admin: bool,
 ) -> Result<(), ApiError> {
-    if guards::is_platform_admin(&state.core, auth.user_id) {
-        guards::require_member_or_platform_admin(&state.core, route.tenant_id, auth.user_id)
+    if meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+        .await
+        .is_some()
+    {
+        guards::require_member_or_active_admin(&state.core, route.tenant_id, auth.user_id, true)
             .await?;
         return Ok(());
     }
@@ -1436,7 +1439,10 @@ pub async fn list_edges(
     headers: HeaderMap,
     Query(query): Query<EdgesQuery>,
 ) -> Result<Json<PublicIngressEdgesResponse>, ApiError> {
-    let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let requested_tid = query
         .tenant_id
         .as_deref()
@@ -1466,7 +1472,7 @@ pub async fn list_edges(
             (agents, HashMap::new(), refs)
         } else {
             let tid = guards::parse_tid(requested_tid.unwrap())?;
-            guards::require_member_or_platform_admin(&state.core, tid, auth.user_id).await?;
+            guards::require_member_or_active_admin(&state.core, tid, auth.user_id, true).await?;
             let agents = state.fleet.agents.list_all_active_for_tenant(tid).await?;
             let refs = state
                 .public_ingress
@@ -1690,7 +1696,10 @@ pub async fn list_routes(
     headers: HeaderMap,
     Query(query): Query<ListRoutesQuery>,
 ) -> Result<Json<PublicIngressRoutesResponse>, ApiError> {
-    let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let requested_tid = query
         .tenant_id
         .as_deref()
@@ -1708,7 +1717,7 @@ pub async fn list_routes(
             state.public_ingress.list_all_active().await?
         } else {
             let tid = guards::parse_tid(requested_tid.unwrap())?;
-            guards::require_member_or_platform_admin(&state.core, tid, auth.user_id).await?;
+            guards::require_member_or_active_admin(&state.core, tid, auth.user_id, true).await?;
             state.public_ingress.list_by_tenant(tid).await?
         }
     } else if let Some(raw_tid) = requested_tid {
@@ -1786,7 +1795,10 @@ pub async fn create_route(
     headers: HeaderMap,
     Json(body): Json<CreatePublicIngressRequest>,
 ) -> Result<Json<PublicIngressRouteResponse>, PublicIngressError> {
-    let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     let slug = validate_ingress_slug_with_settings(&body.slug, &state.settings.public_ingress)?;
     let custom_domain = normalize_optional_domain(
         body.custom_domain.as_deref(),
@@ -1857,7 +1869,7 @@ pub async fn create_route(
 
     // Authorize caller against target tenant & target device.
     let is_admin = if is_padmin {
-        guards::require_member_or_platform_admin(&state.core, tenant_id, auth.user_id).await?;
+        guards::require_member_or_active_admin(&state.core, tenant_id, auth.user_id, true).await?;
         true
     } else {
         let perms = state
@@ -2067,7 +2079,10 @@ pub async fn update_route(
         .await?
         .ok_or_else(|| ApiError::NotFound("Public ingress route not found".to_string()))?;
 
-    let is_padmin = guards::is_platform_admin(&state.core, auth.user_id);
+    let is_padmin =
+        meshharbor_core::grants::platform::trusted_superadmin_home(&state.core, auth.user_id)
+            .await
+            .is_some();
     // Load existing backing OverlayService BEFORE authorization so a non-admin
     // device owner cannot weaken `access_mode`/`ip_allowlist` on an admin-created
     // `Lan` route simply by omitting `target`.

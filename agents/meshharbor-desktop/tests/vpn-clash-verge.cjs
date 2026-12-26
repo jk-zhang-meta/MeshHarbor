@@ -414,7 +414,7 @@ function createDomRealm(opts) {
     allRegisteredButtons.set(selectorKey, arr);
     return arr;
   };
-  makeGroupButtons('#vpn-subtabs .vpn-subtab', 'vpnTab', ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings', 'admin']);
+  makeGroupButtons('#vpn-subtabs .vpn-subtab', 'vpnTab', ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings']);
   makeGroupButtons('#vpn-route-mode .vpn-seg-btn', 'vpnRouteMode', ['rule', 'global', 'direct']);
   makeGroupButtons('#vpn-proxies-route-mode .vpn-seg-btn', 'vpnRouteMode', ['rule', 'global', 'direct']);
   makeGroupButtons('#vpn-preset .vpn-seg-btn', 'vpnPreset', ['xboard', 'none']);
@@ -599,18 +599,15 @@ function checkStaticContracts() {
   assert.ok(vpnStart > 0 && vpnEnd > vpnStart, 'index.html must contain #view-vpn');
   const vpnHtml = htmlSrc.slice(vpnStart, vpnEnd);
 
-  // Exact 8 Clash Verge Rev + Admin tabs
+  // Exact 7 Clash Verge Rev personal tabs (Admin console lives exclusively in PersonalWeb Super-Admin)
   const tabs = [...vpnHtml.matchAll(/data-vpn-tab="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(
     tabs,
-    ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings', 'admin'],
-    'index.html must expose exact 8 VPN tabs (Home, Proxies, Profiles, Connections, Rules, Logs, Settings, Admin)',
+    ['home', 'proxies', 'profiles', 'connections', 'rules', 'logs', 'settings'],
+    'index.html must expose exact 7 personal VPN tabs (Home, Proxies, Profiles, Connections, Rules, Logs, Settings)',
   );
-  assert.match(
-    vpnHtml,
-    /<button[^>]*data-vpn-tab="admin"[^>]*data-vpn-admin-tab="1"[^>]*\bhidden\b/,
-    'Admin tab must stay hidden by default',
-  );
+  assert.ok(!vpnHtml.includes('data-vpn-tab="admin"'), 'Desktop must NOT render an Admin VPN tab');
+  assert.ok(!vpnHtml.includes('id="vpn-panel-admin"'), 'Desktop must NOT render #vpn-panel-admin');
   for (const tab of tabs) {
     assert.ok(vpnHtml.includes(`id="vpn-panel-${tab}"`), `index.html missing #vpn-panel-${tab}`);
   }
@@ -2030,16 +2027,15 @@ async function testGrantGateNestedProbeAndAuditRegressions() {
   h.setView('vpn');
   await flushMicrotasks();
 
-  // 1. Admin tab with `can_manage_admin: false` must show grant gate, ZERO admin HTTP calls, ZERO error banner.
+  // 1. Desktop is strictly a 7-tab personal client: even when `topology.is_admin === true`,
+  //    attempting `switchTab('admin')` falls back to `'home'` with ZERO admin HTTP/IPC calls
+  //    and ZERO error banner!
   h.api.switchTab('admin');
   await flushMicrotasks();
-  assert.equal(adminCalls, 0, 'Must NOT call admin APIs when can_manage_admin === false');
-  assert.equal(h.byId.get('vpn-admin-grant-gate').hidden, false, 'Grant gate must be visible on Admin tab');
+  assert.equal(adminCalls, 0, 'Desktop must NEVER call /vpn/admin/* APIs even for admin accounts');
+  assert.equal(h.byId.get('vpn-panel-home').hidden, false, 'Attempting admin tab must fall back to personal Home');
   assert.equal(h.byId.get('vpn-error').hidden, true, 'Must NOT show generic VPN load error banner');
-  h.byId.get('vpn-btn-open-admin-web').click();
-  await flushMicrotasks();
-  assert.equal(openWebCalls.length, 1, 'Open VPN Admin in Browser must call cmd_open_vpn_web once');
-  assert.equal(openWebCalls[0].tab, 'admin', 'Open VPN Admin in Browser must pass tab=admin');
+  assert.equal(openWebCalls.length, 0, 'Desktop must not show Admin web handoff gate');
 
   // 2. Test All must skip redundant probe of nested-only service group AND propagate leaf RTT onto nested groups (NOT Timeout!).
   h.api.switchTab('proxies');

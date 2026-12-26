@@ -237,50 +237,41 @@ async function testVpnDirtyLeaseAndSubtabRestore() {
   assert.equal(leaseEvents[leaseEvents.length - 1].kind, 'vpn_draft_dirty');
   assert.equal(leaseEvents[leaseEvents.length - 1].active, false);
 
-  // Transit form draft dirty acquires vpn_draft_dirty, and saving releases it!
-  elems['vpn-transit-mode'].value = 'pin_chain';
-  elems['vpn-transit-mode'].emit('change');
-  assert.equal(realm.window.MeshHarborVpn.hasDirtyDrafts(), true);
-  assert.equal(leaseEvents[leaseEvents.length - 1].active, true);
-
-  elems['vpn-transit-save'].emit('click');
-  await flushMicrotasks();
-  assert.equal(realm.window.MeshHarborVpn.hasDirtyDrafts(), false);
-  assert.equal(leaseEvents[leaseEvents.length - 1].active, false);
-
   // Simulate Tier 2 recreation into a fresh JS document with route query `?tab=rules`.
   currentQueryStr = 'tab=rules';
   const ctx2 = vm.createContext(realm);
   vm.runInContext(fs.readFileSync(path.join(frontDir, 'vpn.js'), 'utf8'), ctx2);
   assert.equal(realm.window.MeshHarborVpn.getState().tab, 'rules', 'VPN subtab must restore after recreation');
 
-  // Switch to Admin 6th tab + Templates subtab -> reports `/vpn?tab=admin&admin=templates`!
+  // Desktop is strictly a 7-tab personal client: switching to 'admin' or restoring `?tab=admin`
+  // must always clamp cleanly back to `home`, even when topology reports `is_admin: true`.
   await realm.window.MeshHarborVpn.refreshLive(true);
   await flushMicrotasks();
   realm.window.MeshHarborVpn.switchTab('admin');
-  realm.window.MeshHarborVpn.switchAdminSubTab('templates');
+  assert.equal(
+    realm.window.MeshHarborVpn.getState().tab,
+    'home',
+    'Desktop must never activate an admin VPN tab even when topology.is_admin is true',
+  );
   assert.ok(
-    reportedRoutes.includes('/vpn?tab=admin&admin=templates'),
-    'switching Admin Templates subtab must report /vpn?tab=admin&admin=templates',
+    !reportedRoutes.some((r) => r.includes('tab=admin')),
+    'Desktop must never report an admin VPN route',
   );
 
-  // Tier 2 recreation with `?tab=admin&admin=templates` restores pending admin tab, and
-  // if topology resolves as non-admin, auto-switches cleanly back to `home`!
+  // Seed localStorage with a non-home tab ('rules') BEFORE recreating on `?tab=admin`,
+  // proving `?tab=admin` explicitly resolves to 'home' rather than falling through to storage!
+  realm.window.MeshHarborVpn.switchTab('rules');
+  assert.equal(realm.window.MeshHarborVpn.getState().tab, 'rules');
+
   currentQueryStr = 'tab=admin&admin=templates';
-  const origInvoke = realm.window.MeshHarbor.invoke;
-  realm.window.MeshHarbor.invoke = async (cmd) => {
-    if (cmd === 'cmd_vpn_topology') return { is_admin: false, nodes: [], available_templates: [] };
-    return origInvoke(cmd);
-  };
   const ctx3 = vm.createContext(realm);
   vm.runInContext(fs.readFileSync(path.join(frontDir, 'vpn.js'), 'utf8'), ctx3);
-  assert.equal(realm.window.MeshHarborVpn.getState().adminSubTab, 'templates');
   await realm.window.MeshHarborVpn.refreshLive(true);
   await flushMicrotasks();
   assert.equal(
     realm.window.MeshHarborVpn.getState().tab,
     'home',
-    'Non-admin topology after recreation on ?tab=admin must auto-revert cleanly to home',
+    'Desktop recreation on ?tab=admin must explicitly clamp to home even when rules was stored',
   );
 }
 

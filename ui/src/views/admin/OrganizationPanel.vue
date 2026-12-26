@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-2 pa-md-4 pa-xl-6">
+  <PlatformAccountsView v-if="auth.isSuperAdminWorkspace" />
+  <v-container v-else fluid class="pa-2 pa-md-4 pa-xl-6">
     <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
       <div>
         <h1 class="text-h5 text-md-h4">{{ t('mh.org.title') }}</h1>
@@ -92,7 +93,9 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useTenantStore } from '@/stores/tenant'
+import { useAuthStore } from '@/stores/auth'
 import { canManageInvites } from '@/utils/permissions'
+import PlatformAccountsView from '@/views/admin/PlatformAccountsView.vue'
 import MembersSection from '@/components/admin/MembersSection.vue'
 import InviteManageView from '@/views/invite/InviteManageView.vue'
 import SettingsSection from '@/components/admin/SettingsSection.vue'
@@ -103,6 +106,7 @@ type MembersSub = 'members' | 'invites'
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const tenantStore = useTenantStore()
 
 const tenantId = computed(() => String(route.params.tenantId || tenantStore.current?.id || ''))
